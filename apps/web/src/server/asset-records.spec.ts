@@ -13,6 +13,7 @@ import {
   fetchInspections,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
+  insuranceComparisonTarget,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
   recordInspection,
@@ -27,7 +28,11 @@ import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
-import { submitInsuranceReview } from '@/app/assets/[id]/insurance-actions';
+import {
+  submitInsuranceReview,
+  type InsuranceReviewState,
+} from '@/app/assets/[id]/insurance-actions';
+import { pageContext, pageParamsWithContext } from './page-context';
 import { currentSession } from './current-session';
 
 jest.mock('./current-session', () => ({
@@ -1007,6 +1012,28 @@ describe('reading', () => {
       const submit = (form: FormData, id = ASSET, renewalPolicyId: string | null = null) =>
         submitInsuranceReview(id, renewalPolicyId, { kind: 'IDLE' }, form);
 
+      function expectRecovery(
+        result: InsuranceReviewState,
+        kind: 'CHANGED' | 'UNAVAILABLE',
+        renewalPolicyId?: string,
+      ): Record<string, string> {
+        expect(result).toEqual({ kind, comparisonHref: expect.any(String) });
+        if (!('comparisonHref' in result) || !result.comparisonHref)
+          throw new Error('Missing link');
+        const url = new URL(result.comparisonHref, 'https://web.test');
+        expect(url.origin).toBe('https://web.test');
+        expect(url.pathname).toBe(`/assets/${ASSET}`);
+        expect(url.hash).toBe('#insurance-quotes');
+        const query = Object.fromEntries(url.searchParams);
+        expect(query).toEqual({
+          ...(renewalPolicyId && { renewalPolicyId }),
+          recompare: expect.any(String),
+          ctx: pageContext(manager),
+        });
+        expect(url.searchParams.size).toBe(Object.keys(query).length);
+        return query;
+      }
+
       beforeEach(() => {
         jest.mocked(currentSession).mockResolvedValue(manager);
       });
@@ -1116,9 +1143,11 @@ describe('reading', () => {
       ] as const)('never requests a quote for a %s policy', async (_, policies) => {
         const form = await selection(true);
         const { impl, urls } = answering(policies);
-        expect(await withFetch(impl, () => submit(form, ASSET, renewal.id))).toEqual({
-          kind: 'UNAVAILABLE',
-        });
+        expectRecovery(
+          await withFetch(impl, () => submit(form, ASSET, renewal.id)),
+          'UNAVAILABLE',
+          renewal.id,
+        );
         expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
       });
 
@@ -1159,7 +1188,39 @@ describe('reading', () => {
               : answering(quote, status).impl(url, init),
           () => submit(form, ASSET, renewal.id),
         );
-        expect(result).toEqual({ kind });
+        if (status === 403 || status === 404) expect(result).toEqual({ kind: 'UNAVAILABLE' });
+        else expectRecovery(result, kind, renewal.id);
+      });
+
+      it.each([403, 404])('does not link to an inaccessible policy list (%i)', async (status) => {
+        const form = await selection(true);
+        const { impl, urls } = answering([renewal], status);
+        expect(await withFetch(impl, () => submit(form, ASSET, renewal.id))).toEqual({
+          kind: 'UNAVAILABLE',
+        });
+        expect(urls).toHaveLength(1);
+      });
+
+      it('resolves a renewal retry only in its original organization and with one matching policy', async () => {
+        const form = await selection(true);
+        const result = await withFetch(answering([]).impl, () => submit(form, ASSET, renewal.id));
+        const query = expectRecovery(result, 'UNAVAILABLE', renewal.id);
+        const page = await pageParamsWithContext(manager, query);
+        const policies = { kind: 'OK' as const, data: [renewal] };
+        expect(insuranceComparisonTarget(page, policies)).toEqual({
+          renewal,
+          requireSelection: true,
+        });
+        for (const data of [[], [renewal, renewal]]) {
+          expect(insuranceComparisonTarget(page, { kind: 'OK', data })?.renewal).toBeNull();
+        }
+        const switched = {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        };
+        const rejected = await pageParamsWithContext(switched, query);
+        expect(insuranceComparisonTarget(rejected, policies)).toBeUndefined();
       });
 
       it('withholds the preview if ownership changes between listing and quoting', async () => {
@@ -1238,7 +1299,7 @@ describe('reading', () => {
       it('requires a new review if coverage starts overlapping while offers are unchanged', async () => {
         const form = await selection();
         const { impl } = answering({ ...both, coverageOverlap: true });
-        expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'CHANGED' });
+        expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
       });
 
       it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
@@ -1249,7 +1310,7 @@ describe('reading', () => {
             ...both,
             offers: { ...both.offers, sampleB: { ...selected, ...change } },
           });
-          expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'CHANGED' });
+          expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
         },
       );
 
@@ -1261,9 +1322,31 @@ describe('reading', () => {
           validFrom: '2027-01-12T00:00:00Z',
           validTo: '2028-01-12T00:00:00Z',
         };
-        expect(await withFetch(answering({ ...both, window }).impl, () => submit(form))).toEqual({
-          kind: 'CHANGED',
+        expectRecovery(
+          await withFetch(answering({ ...both, window }).impl, () => submit(form)),
+          'CHANGED',
+        );
+      });
+
+      it('gives each expired offer a fresh new-policy URL without replaying the selection', async () => {
+        const form = await selection();
+        jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+        const { impl, urls } = answering(both);
+        const first = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
+        const second = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
+        expect(first.recompare).not.toBe(second.recompare);
+        expect(urls).toHaveLength(2);
+        const policies = { kind: 'OK' as const, data: [renewal] };
+        expect(
+          insuranceComparisonTarget(await pageParamsWithContext(manager, first), policies),
+        ).toEqual({
+          renewal: undefined,
+          requireSelection: true,
         });
+        const ambiguous = { ...first, recompare: ['one', 'two'] };
+        expect(
+          insuranceComparisonTarget(await pageParamsWithContext(manager, ambiguous), policies),
+        ).toBeUndefined();
       });
 
       it.each([
@@ -1277,7 +1360,9 @@ describe('reading', () => {
         async (status, data) => {
           const form = await selection();
           const { impl, urls } = answering(data, status);
-          expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'UNAVAILABLE' });
+          const result = await withFetch(impl, () => submit(form));
+          if (status === 403 || status === 404) expect(result).toEqual({ kind: 'UNAVAILABLE' });
+          else expectRecovery(result, 'UNAVAILABLE');
           expect(urls).toHaveLength(1);
         },
       );

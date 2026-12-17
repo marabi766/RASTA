@@ -49,6 +49,7 @@ import { renderableDate, utcInstant } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import type { PageParamsResult } from './page-context';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
@@ -322,6 +323,29 @@ export type InsuranceQuoteRead = ReadResult<InsuranceQuoteResponse> & {
   readonly review?: InsuranceReviewForm;
 };
 
+function uniquePolicy(
+  policies: ReadResult<InsurancePolicySummary[]> | undefined,
+  id: unknown,
+): InsurancePolicySummary | null {
+  if (policies?.kind !== 'OK') return null;
+  const matches = policies.data.filter((policy) => policy.id === id);
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+/** An empty query after an organization switch must not start a new-policy comparison. */
+export function insuranceComparisonTarget(
+  page: PageParamsResult,
+  policies: ReadResult<InsurancePolicySummary[]>,
+): { renewal: InsurancePolicySummary | null | undefined; requireSelection: boolean } | undefined {
+  if (page.kind === 'rejected') return undefined;
+  const { renewalPolicyId, recompare } = page.params;
+  if (recompare !== undefined && !z.string().uuid().safeParse(recompare).success) return undefined;
+  return {
+    renewal: renewalPolicyId === undefined ? undefined : uniquePolicy(policies, renewalPolicyId),
+    requireSelection: recompare !== undefined,
+  };
+}
+
 // Bind the disclosed gap or overlap even if dates and prices stay the same.
 // Keep amounts and policy details out of the token.
 function termsDigest(
@@ -394,7 +418,7 @@ export async function reviewInsuranceQuote(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-): Promise<InsuranceReviewResult> {
+): Promise<InsuranceReviewResult | undefined> {
   const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
   if (
     !selection ||
@@ -402,19 +426,21 @@ export async function reviewInsuranceQuote(
     selection.renewalPolicyId !== renewalPolicyId ||
     !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
   ) {
-    return { kind: 'UNAVAILABLE' };
+    // Unverified form arguments must never become a recovery URL.
+    return undefined;
   }
   // Never downgrade a missing or ambiguous renewal to a new-policy quote.
   let renewal: InsurancePolicySummary | undefined;
   if (selection.renewalPolicyId !== null) {
     const policies = await fetchInsurancePolicies(session, selection.assetId);
-    if (policies?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
-    const matches = policies.data.filter((policy) => policy.id === selection.renewalPolicyId);
-    if (matches.length !== 1 || !matches[0]) return { kind: 'UNAVAILABLE' };
-    renewal = matches[0];
+    if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
+    const policy = uniquePolicy(policies, selection.renewalPolicyId);
+    if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
+    renewal = policy;
   }
   // The scoped quote GET checks current ownership and overlaps again after the list read.
   const result = await readInsuranceQuotes(session, selection.assetId, renewal);
+  if (result?.kind === 'FORBIDDEN' || result?.kind === 'NOT_FOUND') return undefined;
   if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
   const { sample } = selection;
   const offer = result.data.offers[sample];

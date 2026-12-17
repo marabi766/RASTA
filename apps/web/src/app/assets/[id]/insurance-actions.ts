@@ -1,13 +1,18 @@
 'use server';
 
+import { randomUUID } from 'node:crypto';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import { reviewInsuranceQuote, type InsuranceReviewResult } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import { pageHref } from '@/server/page-context';
 
 export type InsuranceReviewState =
-  { kind: 'IDLE' } | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' } | InsuranceReviewResult;
+  | { kind: 'IDLE' }
+  | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
+  | { kind: 'CHANGED' | 'UNAVAILABLE'; comparisonHref?: string }
+  | Extract<InsuranceReviewResult, { kind: 'REVIEWED' }>;
 
 export async function submitInsuranceReview(
   assetId: string,
@@ -27,5 +32,16 @@ export async function submitInsuranceReview(
 
   const selections = form.getAll(BASELINE_FIELD);
   if (selections.length !== 1) return { kind: 'UNAVAILABLE' };
-  return reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
+  const result = await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
+  if (!result) return { kind: 'UNAVAILABLE' };
+  if (result.kind === 'REVIEWED') return result;
+
+  // A distinct URL forces a document GET even on a second retry at the same anchor.
+  return {
+    kind: result.kind,
+    comparisonHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#insurance-quotes`, {
+      renewalPolicyId,
+      recompare: randomUUID(),
+    }),
+  };
 }

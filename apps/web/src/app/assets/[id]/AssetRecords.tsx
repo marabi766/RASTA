@@ -47,7 +47,13 @@ import { InsuranceReview } from './InsuranceReview';
 
 export interface AssetRecordsProps {
   readonly quotes?: InsuranceQuoteRead | undefined;
-  readonly quoteLinks?: { readonly context: string; readonly assetId: string } | undefined;
+  readonly quoteLinks?:
+    | {
+        readonly context: string;
+        readonly assetId: string;
+        readonly requireSelection?: boolean;
+      }
+    | undefined;
   readonly renewal?: InsurancePolicySummary | null | undefined;
   readonly policies: ReadResult<InsurancePolicySummary[]> | null | undefined;
   readonly inspections: ReadResult<InspectionSummary[]>;
@@ -440,7 +446,12 @@ export function AssetRecords({
               quotes.review?.assetId === quoteLinks.assetId &&
               quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (
                 <InsuranceReview
-                  key={JSON.stringify([quoteLinks.context, quotes.review.tokens])}
+                  key={JSON.stringify([
+                    quoteLinks.context,
+                    quoteLinks.requireSelection,
+                    quotes.review.tokens,
+                  ])}
+                  requireSelection={quoteLinks.requireSelection ?? false}
                   review={quotes.review}
                   samples={samples}
                 />

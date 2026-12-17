@@ -97,9 +97,11 @@ function reviewMessage(state: InsuranceReviewState): string | null {
         ? 'فرم معتبر نیست. صفحه را تازه کنید.'
         : SESSION_REFUSAL_MESSAGES[state.reason];
     case 'CHANGED':
-      return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. صفحه را تازه کنید و دوباره مقایسه کنید.';
+      return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
     case 'UNAVAILABLE':
-      return 'بررسی این پیشنهاد در دسترس نیست. صفحه را تازه کنید و دوباره تلاش کنید.';
+      return state.comparisonHref
+        ? 'بررسی این پیشنهاد در دسترس نیست. پس از مقایسهٔ دوباره، از میان پیشنهادهای موجود انتخاب کنید.'
+        : 'بررسی این پیشنهاد در دسترس نیست. صفحه را تازه کنید و دوباره تلاش کنید.';
     default:
       return null;
   }
@@ -108,9 +110,11 @@ function reviewMessage(state: InsuranceReviewState): string | null {
 export function InsuranceReview({
   review,
   samples,
+  requireSelection,
 }: {
   review: InsuranceReviewForm;
   samples: Labels;
+  requireSelection: boolean;
 }): ReactElement {
   const [state, action, pending] = useActionState(
     submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
@@ -122,7 +126,8 @@ export function InsuranceReview({
   const choices = SAMPLES.filter(
     (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
   );
-  const [selected, select] = useState(choices[0]);
+  const [selected, select] = useState(requireSelection ? undefined : choices[0]);
+  const chooseOffer = renewal || requireSelection;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -135,11 +140,13 @@ export function InsuranceReview({
         با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
         بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
       </p>
-      {renewal && !message && preview && selected ? (
+      {chooseOffer && !message ? (
         <>
-          {choices.length > 1 && (
+          {(choices.length > 1 || requireSelection) && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
-              <legend className="mb-2 text-sm">پیشنهاد تمدید را انتخاب کنید</legend>
+              <legend className="mb-2 text-sm">
+                {renewal ? 'پیشنهاد تمدید را انتخاب کنید' : 'پیشنهاد بیمه را انتخاب کنید'}
+              </legend>
               {choices.map((id) => (
                 <label key={id} htmlFor={`${groupId}-${id}`} className="flex items-center gap-2">
                   <input
@@ -155,12 +162,14 @@ export function InsuranceReview({
               ))}
             </fieldset>
           )}
-          <RenewalComparison preview={preview} sample={selected} label={samples[selected]} />
+          {renewal && preview && selected && (
+            <RenewalComparison preview={preview} sample={selected} label={samples[selected]} />
+          )}
         </>
       ) : null}
       <div className="grid gap-3 sm:grid-cols-2">
         {choices.map((id) =>
-          !renewal || (!message && id === selected) ? (
+          !message && (!chooseOffer || id === selected) ? (
             <form key={id} action={action}>
               <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
               <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
@@ -175,8 +184,15 @@ export function InsuranceReview({
         {pending ? (
           <p>در حال بررسی دوبارهٔ پیشنهاد…</p>
         ) : message ? (
-          <Alert tone="info">{message}</Alert>
-        ) : state.kind === 'REVIEWED' && (!renewal || state.sample === selected) ? (
+          <div className="flex flex-col gap-2">
+            <Alert tone="info">{message}</Alert>
+            {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
+              <a className="text-sm underline underline-offset-4" href={state.comparisonHref}>
+                {renewal ? 'بازگشت به مقایسهٔ تازهٔ تمدید' : 'بازگشت به مقایسهٔ تازهٔ بیمه'}
+              </a>
+            )}
+          </div>
+        ) : state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected) ? (
           <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
             <h4 className="font-bold">شرایط آزمایشی {samples[state.sample]}</h4>
             <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
