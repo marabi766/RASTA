@@ -12,7 +12,22 @@ import { EnvKekProvider } from '../rfq/key-provider';
 import { type openingBids, writeOpeningProof } from '../rfq/opening-proof';
 import { SUPPLIER_SERVICE, type StandingOfOrganization } from '../rfq/supplier-standing.client';
 import { bindSelection, type SelectionBinding, type SelectionEvidence } from './selection';
-import { withBuyerSelection } from './selection-command';
+import { EventPublisher } from '../events/publisher';
+import { lockOpeningRows, openingSnapshot, verifyEnvelopes } from '../quotation/opening';
+import { checkReceipts, assertLocalReceipts } from '../quotation/receipt-check';
+import type { ApprovalTerms } from './approval-terms';
+import { withBuyerApprovalTerms, withBuyerSelection } from './selection-command';
+
+jest.mock('../quotation/opening', () => ({
+  ...jest.requireActual<typeof import('../quotation/opening')>('../quotation/opening'),
+  lockOpeningRows: jest.fn(),
+  openingSnapshot: jest.fn(),
+  verifyEnvelopes: jest.fn(),
+}));
+jest.mock('../quotation/receipt-check', () => ({
+  checkReceipts: jest.fn(),
+  assertLocalReceipts: jest.fn(),
+}));
 
 const organizationId = 'ORG_' + '1'.repeat(26);
 const rfqId = 'RFQ_' + '2'.repeat(26);
@@ -624,6 +639,8 @@ async function commandFixture() {
     );
   }
   return {
+    deps,
+    writer,
     execute,
     consume,
     read,
@@ -877,5 +894,172 @@ describe('buyer selection command', () => {
     await expect(f.execute()).rejects.toMatchObject(forbidden);
     expect(f.findRfq).not.toHaveBeenCalled();
     expect(f.read).not.toHaveBeenCalled();
+  });
+});
+
+describe('internal buyer approval terms', () => {
+  const unitPriceMinor = '9007199254740993';
+  const amountMinor = '333266372425416741';
+  const opened = {
+    quotationId: first.id,
+    supplierOrganizationId: first.supplierOrganizationId,
+    status: 'SUBMITTED' as const,
+    receivedAt: openedAt.toISOString(),
+    content: { unitPriceMinor, answers: [{ criterionCode: 'fit', answer: 'پاسخ محرمانه' }] },
+  };
+
+  async function setup() {
+    const f = await commandFixture();
+    const publisher = new EventPublisher(f.env);
+    const enqueue = jest.spyOn(publisher, 'enqueue').mockResolvedValue(undefined);
+    const deps = { ...f.deps, publisher, evidence: { fetchChain: jest.fn() } };
+    const audit = {
+      rfqId,
+      genesis: '0'.repeat(64),
+      head: 'a'.repeat(64),
+      links: [
+        {
+          seq: 1,
+          quotationId: first.id,
+          revision: first.revision,
+          receivedAt: openedAt.toISOString(),
+          contentCommitment: first.contentCommitment,
+          ciphertextSha256: 'c'.repeat(64),
+          previousReceipt: '0'.repeat(64),
+          receipt: 'a'.repeat(64),
+        },
+      ],
+    };
+    jest.mocked(checkReceipts).mockResolvedValue(audit);
+    jest.mocked(openingSnapshot).mockResolvedValue('snapshot');
+    jest.mocked(verifyEnvelopes).mockImplementation((_keys, locked, rows, _audit, items) => {
+      expect(locked).toBe(rfq);
+      expect(rows).toEqual([first]);
+      items?.push(opened);
+    });
+    const consume = jest.fn(async (tx: ExtendedPrismaClient, terms: ApprovalTerms) => {
+      expect(tx).toBe(f.writer);
+      expect(Object.isFrozen(terms)).toBe(true);
+      expect(terms).toMatchObject({
+        organizationId,
+        rfqId,
+        quotationId: first.id,
+        revision: first.revision,
+        quantity: 37,
+        unitPriceMinor,
+        amountMinor,
+      });
+      expect(terms).not.toHaveProperty('content');
+    });
+    function execute(
+      command: unknown = choice,
+      context: Partial<typeof buyer> = {},
+    ): Promise<void> {
+      return runWithContext({ ...buyer, ...context }, () =>
+        withBuyerApprovalTerms(deps, rfqId, command, consume),
+      );
+    }
+    return { ...f, execute, consume, enqueue, audit };
+  }
+
+  it('rechecks the complete opening under lock, decrypts only the winner and records a price-free read', async () => {
+    const f = await setup();
+    await expect(f.execute()).resolves.toBeUndefined();
+    expect(lockOpeningRows).toHaveBeenCalledWith(f.writer, rfq);
+    expect(assertLocalReceipts).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId, id: rfqId, status: 'CLOSED' }),
+      f.writer.quotationReceipt,
+      f.audit,
+    );
+    expect(openingSnapshot).toHaveBeenCalledWith(
+      f.writer,
+      expect.anything(),
+      bids,
+      f.audit,
+      f.deps.keys,
+    );
+    expect(verifyEnvelopes).toHaveBeenCalledTimes(1);
+    expect(f.consume).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledWith(
+      f.writer,
+      expect.objectContaining({
+        eventName: 'QUOTATION_ACCESSED',
+        payload: expect.objectContaining({ outcome: 'READ' }),
+      }),
+    );
+    expect(f.enqueue.mock.calls[0]![1].payload).toStrictEqual({
+      organizationId,
+      rfqId,
+      action: 'READ_BUYER_QUOTATIONS',
+      outcome: 'READ',
+      accessedAt: rfq.updatedAt.toISOString(),
+    });
+  });
+
+  it('rejects injected money, foreign tenants and unauthorized token or live roles before audit lookup', async () => {
+    const f = await setup();
+    const roles = [...buyer.roles, 'UNION_ADMIN'];
+    await expect(f.execute({ ...choice, amountMinor })).rejects.toMatchObject({ status: 400 });
+    await expect(
+      f.execute(choice, {
+        organizationId: first.supplierOrganizationId,
+        organizationIds: [first.supplierOrganizationId],
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.execute(choice, { roles })).rejects.toMatchObject({ status: 403 });
+    f.read.mockResolvedValueOnce({ ...live, memberships: [{ organizationId, roles }] });
+    await expect(f.execute()).rejects.toMatchObject({ status: 403 });
+    expect(f.fetchStanding).not.toHaveBeenCalled();
+    expect(checkReceipts).not.toHaveBeenCalled();
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('withholds terms if live authority expires while staging the audit', async () => {
+    const f = await setup();
+    f.enqueue.mockImplementationOnce(async () => {
+      jest
+        .spyOn(f.clock, 'now')
+        .mockResolvedValueOnce(
+          new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
+        );
+    });
+    await expect(f.execute()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.consume).not.toHaveBeenCalled();
+    expect(f.enqueue.mock.calls[1]![1].payload).toMatchObject({ outcome: 'DENIED' });
+  });
+  it('rejects a stale signed snapshot or wrong revision receipt before decryption', async () => {
+    const f = await setup();
+    jest.mocked(openingSnapshot).mockResolvedValueOnce('other');
+    await expect(f.execute()).rejects.toMatchObject({ status: 422 });
+    f.audit.links[0]!.revision--;
+    await expect(f.execute()).rejects.toMatchObject({ status: 409 });
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('rejects substitution of a different opened quotation before consumption', async () => {
+    const f = await setup();
+    jest.mocked(verifyEnvelopes).mockImplementationOnce((_keys, _locked, _rows, _audit, items) => {
+      items?.push({
+        ...opened,
+        quotationId: second.id,
+        supplierOrganizationId: second.supplierOrganizationId,
+      });
+    });
+    await expect(f.execute()).rejects.toMatchObject({ status: 404 });
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('retains the read audit after the consumer transaction fails without retrying consumption', async () => {
+    const f = await setup();
+    const failure = RastaError.internal('Consumer failed');
+    f.consume.mockRejectedValueOnce(failure);
+    await expect(f.execute()).rejects.toBe(failure);
+    expect(f.consume).toHaveBeenCalledTimes(1);
+    expect(f.enqueue.mock.calls.map(([, event]) => event.payload)).toMatchObject([
+      { outcome: 'READ' },
+      { outcome: 'READ' },
+    ]);
   });
 });

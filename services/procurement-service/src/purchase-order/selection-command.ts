@@ -1,7 +1,23 @@
-import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
+import { ERROR_CODES, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { currentActor, RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 import { rfqEnabled } from '../config/env';
+import type { EventPublisher } from '../events/publisher';
+import type { Rfq } from '../generated/prisma';
+import type { ReviewedQuotation } from '../quotation/dto';
+import {
+  integrityFailure,
+  lockOpeningRows,
+  openingRows,
+  openingSnapshot,
+  verifyEnvelopes,
+} from '../quotation/opening';
+import { recordQuotationAccess } from '../quotation/quotation-access-log';
+import { assertLocalReceipts, checkReceipts } from '../quotation/receipt-check';
+import { confirmsReview } from '../rfq/opening-proof';
+import { CLOSED_VERSION } from '../rfq/opening-replay';
+import type { RfqChain, RfqEvidenceSource } from '../rfq/rfq-evidence.client';
+import { CLOSED_RFQ_STATES } from '../rfq/rfq.state-machine';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
 import { openingId } from '../rfq/opening.dto';
@@ -16,9 +32,10 @@ import {
   type SupplierStandingSource,
   withStandingAudit,
 } from '../rfq/supplier-standing.client';
-import { bindSelection, type SelectionBinding } from './selection';
+import { bindApprovalTerms, type ApprovalTerms } from './approval-terms';
+import { bindLockedSelection, type SelectionBinding } from './selection';
 
-type BuyerSelectionDependencies = Parameters<typeof bindSelection>[1] & {
+type BuyerSelectionDependencies = Parameters<typeof bindLockedSelection>[1] & {
   readonly prisma: Pick<PrismaService, 'client' | 'transaction'>;
   readonly repository: Pick<RfqRepository, 'findRfq' | 'lockRfq'>;
   readonly memberships: Pick<OpeningMemberships, 'read'>;
@@ -110,16 +127,7 @@ async function readWinner(
   return { key, supplierId: supplier.data, receipt, standing };
 }
 
-/**
- * ADR-070 §6. Only the RFQ id and choice come from the buyer. Consume the binding
- * under the same RFQ lock. It is neither an approval nor a reusable credential.
- */
-export async function withBuyerSelection<T>(
-  deps: BuyerSelectionDependencies,
-  rfqId: string,
-  command: unknown,
-  consume: (tx: ExtendedPrismaClient, binding: SelectionBinding) => Promise<T>,
-): Promise<T> {
+async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string, command: unknown) {
   const { access, env, memberships, prisma, repository } = deps;
   if (!rfqEnabled(env.RASTA_PROVINCE_PROFILE)) throw RastaError.forbidden('RFQ is disabled');
   access.assertProcurementEnabled();
@@ -146,25 +154,29 @@ export async function withBuyerSelection<T>(
 
   const parsed = choiceSchema.safeParse(command);
   if (!parsed.success) throw RastaError.validation([]);
-  const { expectedVersion, quotationId } = parsed.data;
+  const choice = parsed.data;
+  const { expectedVersion, quotationId } = choice;
   if (expectedVersion !== rfq.version) throw RastaError.optimisticLockFailed('Rfq', rfqId);
   if (rfq.status !== 'EVALUATED' || rfq.cancelledAt || !rfq.closedAt)
     throw new RastaError('CONFLICT', 'Selection requires an evaluated RFQ');
   assertFreshMemberships(live.asOf, await deps.clock.now(prisma.client), env);
-  const winner = await readWinner(deps, {
-    organizationId: caller.organizationId,
-    rfqId,
-    quotationId,
-  });
+  const prefetchWinner = (): Promise<WinnerSnapshot | null> =>
+    readWinner(deps, {
+      organizationId: caller.organizationId,
+      rfqId,
+      quotationId,
+    });
 
-  return prisma.transaction(async (tx) => {
-    const binding = await bindSelection(tx, deps, rfqId, { live }, parsed.data).catch(
-      (error: unknown) => {
-        if (error instanceof RastaError && error.code === 'OPTIMISTIC_LOCK_FAILED')
-          throw selectionRefusal('PURCHASE_ORDER_INPUT_CHANGED');
-        throw error;
-      },
-    );
+  async function lock(tx: ExtendedPrismaClient, winner: WinnerSnapshot | null) {
+    const {
+      binding,
+      rfq: locked,
+      contentCommitment,
+    } = await bindLockedSelection(tx, deps, rfqId, { live }, choice).catch((error: unknown) => {
+      if (error instanceof RastaError && error.code === 'OPTIMISTIC_LOCK_FAILED')
+        throw selectionRefusal('PURCHASE_ORDER_INPUT_CHANGED');
+      throw error;
+    });
     if (
       !winner ||
       binding.organizationId !== winner.key.organizationId ||
@@ -172,17 +184,166 @@ export async function withBuyerSelection<T>(
       binding.rfqVersion !== expectedVersion ||
       binding.quotationId !== winner.key.quotationId ||
       binding.revision !== winner.key.revision ||
+      contentCommitment !== winner.key.contentCommitment ||
       binding.supplierOrganizationId !== winner.supplierId ||
       (await receiptOf(tx, winner.key)) !== winner.receipt
     )
       throw selectionRefusal('PURCHASE_ORDER_INPUT_CHANGED');
 
-    const now = await deps.clock.now(tx);
-    assertFreshMemberships(live.asOf, now, env);
-    await withStandingAudit('issue', rfqId, async () => {
-      if (winner.standing instanceof RastaError) throw winner.standing;
-      assertFreshStanding(winner.standing, now, env);
-    });
+    const assertFresh = async (): Promise<void> => {
+      const now = await deps.clock.now(tx);
+      assertFreshMemberships(live.asOf, now, env);
+      await withStandingAudit('issue', rfqId, async () => {
+        if (winner.standing instanceof RastaError) throw winner.standing;
+        assertFreshStanding(winner.standing, now, env);
+      });
+    };
+    await assertFresh();
+    return { binding, rfq: locked, winner, assertFresh };
+  }
+  return { rfq, tokenRoles: caller.roles, liveRoles: roles ?? [], prefetchWinner, lock };
+}
+
+/**
+ * ADR-070 §6. Only the RFQ id and choice come from the buyer. Consume the binding
+ * under the same RFQ lock. It is neither an approval nor a reusable credential.
+ */
+export async function withBuyerSelection<T>(
+  deps: BuyerSelectionDependencies,
+  rfqId: string,
+  command: unknown,
+  consume: (tx: ExtendedPrismaClient, binding: SelectionBinding) => Promise<T>,
+): Promise<T> {
+  const selection = await prepareSelection(deps, rfqId, command);
+  const winner = await selection.prefetchWinner();
+  return deps.prisma.transaction(async (tx) => {
+    const { binding } = await selection.lock(tx, winner);
     return consume(tx, binding);
   });
+}
+
+type ApprovalDependencies = BuyerSelectionDependencies & {
+  readonly evidence: RfqEvidenceSource;
+  readonly publisher: EventPublisher;
+};
+
+type PreparedSelection = Awaited<ReturnType<typeof prepareSelection>>;
+type LockedSelection = Awaited<ReturnType<PreparedSelection['lock']>>;
+
+function atClose(rfq: Rfq): Rfq {
+  if (
+    rfq.status !== 'EVALUATED' ||
+    !rfq.closedAt ||
+    rfq.cancelledAt ||
+    rfq.version !== CLOSED_VERSION + CLOSED_RFQ_STATES.indexOf('EVALUATED')
+  )
+    integrityFailure();
+  return { ...rfq, status: 'CLOSED', version: CLOSED_VERSION, updatedAt: rfq.closedAt };
+}
+
+async function reviewEvidence(
+  deps: ApprovalDependencies,
+  { rfq, tokenRoles, liveRoles }: PreparedSelection,
+): Promise<RfqChain> {
+  // Buyer command authority alone never grants access to sealed prices.
+  for (const roles of [tokenRoles, liveRoles]) {
+    deps.access.assertRfqBuyerRole({ organizationId: rfq.organizationId, roles }, 'read');
+    if (
+      roles.includes('UNION_ADMIN') ||
+      !deps.env.PROCUREMENT_RFQ_OPEN_ROLES.some((role) => roles.includes(role))
+    )
+      throw RastaError.forbidden('RFQ opening role required');
+  }
+  return checkReceipts(atClose(rfq), {
+    access: deps.access,
+    evidence: deps.evidence,
+    quotationReceipt: deps.prisma.client.quotationReceipt,
+  });
+}
+
+async function verifiedTerms(
+  tx: ExtendedPrismaClient,
+  { keys }: ApprovalDependencies,
+  { binding, rfq, winner, assertFresh }: LockedSelection,
+  audit: RfqChain,
+): Promise<ApprovalTerms> {
+  const closed = atClose(rfq);
+  await lockOpeningRows(tx, rfq);
+  const rows = await openingRows(tx, rfq);
+  await assertLocalReceipts(closed, tx.quotationReceipt, audit);
+  const snapshot = await openingSnapshot(tx, closed, rows, audit, keys);
+  if (!(await confirmsReview(tx, keys, rfq, snapshot))) integrityFailure();
+
+  // Verify the whole opening, but decrypt only the selected envelope.
+  const row = rows.find((bid) => bid.id === binding.quotationId);
+  if (
+    !row ||
+    row.status !== 'SUBMITTED' ||
+    row.withdrawnAt !== null ||
+    row.revision !== binding.revision ||
+    row.supplierOrganizationId !== binding.supplierOrganizationId ||
+    row.contentCommitment !== winner.key.contentCommitment ||
+    !audit.links.some(
+      (link) =>
+        link.quotationId === row.id &&
+        link.revision === row.revision &&
+        link.receipt === winner.receipt,
+    )
+  )
+    throw selectionRefusal('PURCHASE_ORDER_INPUT_CHANGED');
+  await assertFresh();
+  const items: ReviewedQuotation[] = [];
+  verifyEnvelopes(keys, rfq, [row], audit, items);
+  const [opened] = items;
+  if (!opened || items.length !== 1) integrityFailure();
+  return bindApprovalTerms(binding, {
+    ...opened,
+    organizationId: row.organizationId,
+    rfqId: row.rfqId,
+    revision: row.revision,
+    withdrawnAt: row.withdrawnAt,
+  });
+}
+
+/** ADR-070 §§4,6. Internal only. No price-bearing command result or reusable grant. */
+export async function withBuyerApprovalTerms(
+  deps: ApprovalDependencies,
+  rfqId: string,
+  command: unknown,
+  consume: (tx: ExtendedPrismaClient, terms: ApprovalTerms) => Promise<void>,
+): Promise<void> {
+  const selection = await prepareSelection(deps, rfqId, command);
+  const { organizationId } = selection.rfq;
+  const log = async (tx: ExtendedPrismaClient, error?: RastaError): Promise<void> => {
+    await recordQuotationAccess(tx, deps.publisher, deps.keys, {
+      action: 'READ_BUYER_QUOTATIONS',
+      organizationId,
+      rfqId,
+      at: await deps.clock.now(tx),
+      outcome: !error ? 'READ' : error.status === 422 ? 'INCONSISTENT' : 'DENIED',
+      missingRole: error?.code === ERROR_CODES.INSUFFICIENT_ROLE,
+    });
+  };
+
+  let disclosed = false;
+  try {
+    const audit = await reviewEvidence(deps, selection);
+    const winner = await selection.prefetchWinner();
+    await deps.prisma.transaction(
+      async (tx) => {
+        const locked = await selection.lock(tx, winner);
+        const terms = await verifiedTerms(tx, deps, locked, audit);
+        await log(tx);
+        await locked.assertFresh();
+        disclosed = true;
+        await consume(tx, terms);
+      },
+      { timeoutMs: deps.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS },
+    );
+  } catch (error) {
+    // Roll back consumer work first. Retain the access attempt even on rollback.
+    if (disclosed) await deps.prisma.transaction((tx) => log(tx));
+    else if (error instanceof RastaError) await deps.prisma.transaction((tx) => log(tx, error));
+    throw error;
+  }
 }
