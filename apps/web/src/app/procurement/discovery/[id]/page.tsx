@@ -17,6 +17,7 @@ import {
   PageHeader,
   Section,
   StatusBadge,
+  TableScroll,
   TopBar,
 } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
@@ -34,6 +35,7 @@ import {
   fetchBuyerQuotations,
   fetchRfq,
   type BuyerEvaluation,
+  type BuyerReview,
   type RfqDetail,
 } from '@/server/rfqs';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
@@ -370,6 +372,68 @@ function RfqDetails({
   );
 }
 
+function QuotationComparison({
+  criteria,
+  items,
+}: {
+  criteria: RfqDetail['criteria'];
+  items: Extract<BuyerReview, { opened: true }>['items'];
+}): React.JSX.Element {
+  const columns = items.map(({ quotationId, content }) => ({
+    quotationId,
+    price: formatMoney(content.unitPriceMinor),
+    answers: new Map(content.answers.map(({ criterionCode, answer }) => [criterionCode, answer])),
+  }));
+  const title = 'مقایسه پیشنهادهای گشوده‌شده';
+  const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
+  return (
+    <TableScroll label={title}>
+      <table className="w-full text-start text-sm">
+        <caption className="py-2 text-start font-semibold">{title}</caption>
+        <thead>
+          <tr>
+            <th scope="col" className={rowHeader}>
+              شناسه پیشنهاد
+            </th>
+            {columns.map(({ quotationId }) => (
+              <th key={quotationId} scope="col" className="min-w-52 p-3 text-start wrap-anywhere">
+                <Identifier>{quotationId}</Identifier>
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          <tr className="border-t border-border">
+            <th scope="row" className={rowHeader}>
+              قیمت واحد
+            </th>
+            {columns.map(({ quotationId, price }) => (
+              <td key={quotationId} className="p-3 whitespace-nowrap">
+                <bdi>{price}</bdi>
+              </td>
+            ))}
+          </tr>
+          {criteria.map(({ code, label }) => (
+            <tr key={code} className="border-t border-border align-top">
+              <th scope="row" className={rowHeader}>
+                <IsolatedText>{label}</IsolatedText>
+                <div className="text-xs font-normal text-content-muted">
+                  <Identifier>{code}</Identifier>
+                </div>
+              </th>
+              {columns.map(({ quotationId, answers }) => (
+                <td key={quotationId} className="max-w-80 p-3 whitespace-pre-wrap wrap-anywhere">
+                  <IsolatedText>{answers.get(code)}</IsolatedText>
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableScroll>
+  );
+}
+
 async function buyerQuotations({
   assess,
   session,
@@ -423,6 +487,9 @@ async function buyerQuotations({
         <Alert tone="warning">دسترسی به ثبت ارزیابی تأیید نشد.</Alert>
       )}
       <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
+      {data.opened && data.items.length > 1 && (
+        <QuotationComparison criteria={rfq.criteria} items={data.items} />
+      )}
       <ol className="flex flex-col gap-3">
         {data.opened
           ? data.items.map((item) => {
