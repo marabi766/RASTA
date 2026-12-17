@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 import { AggregationActions } from './AggregationActions';
 import { submitAggregationCancel } from './cancel-actions';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { IssueForm } from './IssueForm';
 import { loadRfqSuppliers, submitRfqIssue } from './issue-actions';
 
@@ -10,6 +10,9 @@ jest.mock('./issue-actions', () => ({ submitRfqIssue: jest.fn(), loadRfqSupplier
 const tokens = { csrfToken: 'csrf', baseline: 'initial-token' };
 const pickerFields = { ...tokens, canBrowseSuppliers: true };
 const browseLabel = 'انتخاب از فهرست تأمین‌کنندگان';
+const reviewLabel = 'بازبینی استعلام محرمانه';
+const confirmLabel = 'تأیید و صدور استعلام محرمانه';
+const editLabel = 'ویرایش استعلام';
 
 function changeWeight(index: number, value: string): void {
   fireEvent.change(screen.getAllByLabelText(/وزن به واحد پایه/)[index]!, { target: { value } });
@@ -19,7 +22,7 @@ it('recalculates the allocation on edits, additions and removals and blocks dire
   const submit = jest.mocked(submitRfqIssue).mockClear();
   const lock = jest.fn();
   render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} onLockChange={lock} />);
-  const issue = screen.getByRole<HTMLButtonElement>('button', { name: 'صدور استعلام محرمانه' });
+  const issue = screen.getByRole<HTMLButtonElement>('button', { name: reviewLabel });
   const status = screen.getByRole('status');
   const form = issue.form;
   if (!form) throw new Error('Missing issue form');
@@ -51,7 +54,7 @@ it('recalculates the allocation on edits, additions and removals and blocks dire
 it('requires every weight even when the valid rows already allocate the full total', () => {
   const submit = jest.mocked(submitRfqIssue).mockClear();
   render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} />);
-  const issue = screen.getByRole<HTMLButtonElement>('button', { name: 'صدور استعلام محرمانه' });
+  const issue = screen.getByRole<HTMLButtonElement>('button', { name: reviewLabel });
   const form = issue.form;
   if (!form) throw new Error('Missing issue form');
   changeWeight(0, '10000');
@@ -72,11 +75,12 @@ it('requires every weight even when the valid rows already allocate the full tot
   expect(submit).not.toHaveBeenCalled();
 });
 
-it('submits a balanced pair of criteria with the original digits and signed fields', async () => {
+it('reviews both weighted criteria and requires fresh confirmation after validation fails', async () => {
   const href = '/procurement/discovery/RFQ-1';
   const submit = jest
     .mocked(submitRfqIssue)
     .mockClear()
+    .mockResolvedValueOnce({ kind: 'INVALID', message: 'مهلت را تغییر دهید.' })
     .mockResolvedValueOnce({ kind: 'CONFIRMED', href });
   render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} />);
   fireEvent.change(screen.getByLabelText(/ماهیت خرید/), { target: { value: 'INQUIRY' } });
@@ -97,13 +101,35 @@ it('submits a balanced pair of criteria with the original digits and signed fiel
   }
   changeWeight(0, ' ۷۵۰۰ ');
   changeWeight(1, '٢٥٠٠');
-  const issue = screen.getByRole<HTMLButtonElement>('button', { name: 'صدور استعلام محرمانه' });
+  const issue = screen.getByRole<HTMLButtonElement>('button', { name: reviewLabel });
   expect(issue.disabled).toBe(false);
   fireEvent.click(issue);
-  await screen.findByText('صدور استعلام تأیید شد.');
+  const summary = within(screen.getByRole('region', { name: reviewLabel }));
+  expect(summary.getByText('ORG-B')).toBeTruthy();
+  for (const [title, code, weight] of [
+    ['کیفیت', 'QUALITY', '۷٬۵۰۰'],
+    ['تحویل', 'DELIVERY', '۲٬۵۰۰'],
+  ] as const) {
+    const row = summary.getByText(title).closest('li');
+    expect(row?.textContent).toContain(code);
+    expect(row?.textContent).toContain(`قبول یا رد، حداکثر امتیاز ۱، وزن ${weight} واحد پایه`);
+  }
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: confirmLabel }));
+  await screen.findByText('مهلت را تغییر دهید.');
+  expect(screen.queryByRole('button', { name: confirmLabel })).toBeNull();
+  fireEvent.change(screen.getByLabelText(/مهلت دریافت پیشنهادها/), {
+    target: { value: '۱۴۰۵/۰۶/۲۹ ۱۲:۳۰' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: reviewLabel }));
+  expect(screen.getByText('۱۴۰۵/۰۶/۲۹ ۱۲:۳۰')).toBeTruthy();
   expect(submit).toHaveBeenCalledTimes(1);
-  const [previous, post] = submit.mock.calls[0]!;
+  fireEvent.click(screen.getByRole('button', { name: confirmLabel }));
+  await screen.findByText('صدور استعلام تأیید شد.');
+  expect(submit).toHaveBeenCalledTimes(2);
+  const [previous, post] = submit.mock.calls[1]!;
   expect(previous).toBeNull();
+  expect(post.get('quotationClosingAt')).toBe('2026-09-20T12:30');
   expect(post.get('csrf')).toBe(tokens.csrfToken);
   expect(post.get('baseline')).toBe(tokens.baseline);
   expect(post.get('weightBp.0')).toBe(' ۷۵۰۰ ');
@@ -133,7 +159,7 @@ it('keeps the draft through empty pages and lookup failure', async () => {
   expect(screen.getByDisplayValue('ORG-B')).toBe(field);
 });
 
-it('combines manual and paged selections and retries the frozen criteria and invitations', async () => {
+it('edits paged and manual invitations before confirming and retries only the exact signed post', async () => {
   const load = jest.mocked(loadRfqSuppliers).mockClear();
   const first = {
     kind: 'OK' as const,
@@ -153,7 +179,15 @@ it('combines manual and paged selections and retries the frozen criteria and inv
   submit
     .mockRejectedValueOnce(new Error('sealed-sentinel'))
     .mockResolvedValueOnce({ kind: 'CONFIRMED', href });
-  render(<IssueForm fields={pickerFields} maxCriteria={50} natures={['INQUIRY']} />);
+  const lock = jest.fn();
+  render(
+    <IssueForm
+      fields={pickerFields}
+      maxCriteria={50}
+      natures={['INQUIRY', 'RFP']}
+      onLockChange={lock}
+    />,
+  );
   const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
   const form = field.closest('form');
   if (!form) throw new Error('Missing issue form');
@@ -185,22 +219,67 @@ it('combines manual and paged selections and retries the frozen criteria and inv
   expect(form.checkValidity()).toBe(true);
   fireEvent.submit(form);
   fireEvent.submit(form);
+  const review = within(screen.getByRole('region', { name: reviewLabel }));
+  expect(review.getByText('استعلام')).toBeTruthy();
+  expect(review.getByText('مهلت دریافت پیشنهادها به وقت تهران')).toBeTruthy();
+  expect(review.getByText('۱۴۰۵/۰۶/۲۸ ۲۳:۵۹')).toBeTruthy();
+  expect(review.getByText('ORG-B')).toBeTruthy();
+  expect(review.getByText('ORG-C').closest('li')?.textContent).toContain('قطعه ساز');
+  expect(review.getByText('ORG-D').closest('li')?.textContent).toContain('تجهیزات');
+  expect(review.getByText('کیفیت').closest('li')?.textContent).toContain('۱۰٬۰۰۰ واحد پایه');
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: editLabel }));
+  expect(screen.queryByRole('button', { name: confirmLabel })).toBeNull();
+  expect(screen.getByRole('checkbox', { checked: true })).toBe(previous);
+  fireEvent.change(field, { target: { value: 'ORG-D\nORG-C\n ORG-D ' } });
+  fireEvent.click(screen.getByRole('button', { name: reviewLabel }));
+  expect(screen.getByText(/شناسهٔ غیرتکراری/)).toBeTruthy();
+  fireEvent.change(field, { target: { value: 'ORG-D\nORG-C' } });
+  fireEvent.change(screen.getByLabelText(/ماهیت خرید/), { target: { value: 'RFP' } });
+  fireEvent.change(screen.getByLabelText(/عنوان معیار/), { target: { value: 'کیفیت ساخت' } });
+  fireEvent.click(screen.getByRole('button', { name: reviewLabel }));
+  const revised = within(screen.getByRole('region', { name: reviewLabel }));
+  expect(revised.queryByText('ORG-B')).toBeNull();
+  expect(revised.getByText('ORG-D')).toBeTruthy();
+  expect(revised.getByText('ORG-C')).toBeTruthy();
+  expect(revised.getByText('درخواست پیشنهاد')).toBeTruthy();
+  expect(revised.getByText('کیفیت ساخت')).toBeTruthy();
+  expect(submit).not.toHaveBeenCalled();
+  expect(lock).not.toHaveBeenCalled();
+  // Neither later DOM changes nor an implicit submission can replace the reviewed post.
+  fireEvent.change(field, { target: { value: 'ORG-X' } });
+  const confirm = screen.getByRole('button', { name: confirmLabel });
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
   const retry = await screen.findByRole('button', { name: 'بررسی دوباره همین درخواست' });
   expect(submit).toHaveBeenCalledTimes(1);
+  expect(lock).toHaveBeenLastCalledWith('locked');
+  expect(screen.queryByRole('button', { name: editLabel })).toBeNull();
+  expect(screen.queryByText('مشاهده استعلام')).toBeNull();
   expect(document.body.innerHTML).not.toContain('sealed-sentinel');
   expect(screen.queryByLabelText(/شناسه سازمان‌های دعوت/)).toBeNull();
   expect(screen.queryByLabelText(/وزن به واحد پایه/)).toBeNull();
   expect(screen.queryByText(/مجموع وزن‌های معتبر/)).toBeNull();
-  fireEvent.click(retry);
-  expect((await screen.findByText('مشاهده استعلام')).closest('a')?.getAttribute('href')).toBe(href);
   const post = submit.mock.calls[0]![1];
+  const submitted = Array.from(post.entries());
+  expect(submit.mock.calls[0]![0]).toBeNull();
+  expect(post.get('csrf')).toBe(tokens.csrfToken);
+  expect(post.get('baseline')).toBe(tokens.baseline);
+  expect(post.get('procurementNature')).toBe('RFP');
   expect(post.get('quotationClosingAt')).toBe('2026-09-19T23:59');
-  expect(post.getAll('invitedSupplierOrganizationIds')).toEqual(['ORG-B\nORG-D\nORG-C']);
+  expect(post.getAll('invitedSupplierOrganizationIds')).toEqual(['ORG-D\nORG-C']);
   expect(post.get('code.0')).toBe('QUALITY');
+  expect(post.get('label.0')).toBe('کیفیت ساخت');
   expect(post.get('weightBp.0')).toBe('۱۰۰۰۰');
   expect(post.has('code.1')).toBe(false);
+  fireEvent.click(retry);
+  expect((await screen.findByText('مشاهده استعلام')).closest('a')?.getAttribute('href')).toBe(href);
+  expect(submit).toHaveBeenCalledTimes(2);
   expect(submit.mock.calls[1]![0]).toEqual({ kind: 'UNCONFIRMED', correlationId: '-' });
   expect(submit.mock.calls[1]![1]).toBe(post);
+  // The signed baseline is the only carrier of the server-minted submission ID.
+  expect(submit.mock.calls[1]![1].get('baseline')).toBe(tokens.baseline);
+  expect(Array.from(submit.mock.calls[1]![1].entries())).toEqual(submitted);
 });
 
 const mockRefresh = jest.fn();

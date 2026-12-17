@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
+import { toJalaliInput } from '@/lib/format/jalali-input';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import type { IssueFields, IssueResult } from '@/server/rfq-issue';
@@ -10,12 +11,19 @@ import {
   ButtonLink,
   Field,
   Identifier,
+  IsolatedText,
   JalaliDateInput,
   controlClassName,
 } from '@/ui';
 import { loadRfqSuppliers, submitRfqIssue, type RfqSupplierPage } from './issue-actions';
 
-function Invitees({ fields }: { fields: IssueFields }): React.JSX.Element {
+function Invitees({
+  fields,
+  onSelect,
+}: {
+  fields: IssueFields;
+  onSelect: (id: string, name: string) => void;
+}): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [page, setPage] = useState<RfqSupplierPage | null>(null);
   const [history, setHistory] = useState<(string | null)[]>([]);
@@ -84,7 +92,10 @@ function Invitees({ fields }: { fields: IssueFields }): React.JSX.Element {
                     aria-label={`${displayName} ${organizationId}`}
                     type="checkbox"
                     checked={selected.has(organizationId)}
-                    onChange={(event) => toggle(organizationId, event.target.checked)}
+                    onChange={(event) => {
+                      if (event.target.checked) onSelect(organizationId, displayName);
+                      toggle(organizationId, event.target.checked);
+                    }}
                   />
                   <bdi className="break-words">{displayName}</bdi>
                   <Identifier>{organizationId}</Identifier>
@@ -257,6 +268,73 @@ function Criterion({
   );
 }
 
+interface Review {
+  post: FormData;
+  deadline: string;
+  invitees: string[];
+  weights: number[];
+}
+
+function IssueReview({
+  review,
+  names,
+}: {
+  review: Review;
+  names: ReadonlyMap<string, string>;
+}): React.JSX.Element {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  const value = (name: string): string => String(review.post.get(name) ?? '').trim();
+  return (
+    <section
+      aria-label="بازبینی استعلام محرمانه"
+      className="grid min-w-0 gap-3 rounded-lg border border-border p-4"
+    >
+      <h3 ref={heading} tabIndex={-1} className="font-bold">
+        بازبینی استعلام محرمانه
+      </h3>
+      <dl className="grid gap-2 sm:grid-cols-2">
+        <div>
+          <dt className="text-sm text-content-subtle">ماهیت خرید</dt>
+          <dd>{tenderNatureLabel(value('procurementNature'))}</dd>
+        </div>
+        <div>
+          <dt className="text-sm text-content-subtle">مهلت دریافت پیشنهادها به وقت تهران</dt>
+          <dd>
+            <bdi dir="ltr">{review.deadline}</bdi>
+          </dd>
+        </div>
+      </dl>
+      <h4 className="font-medium">
+        تأمین‌کنندگان دعوت‌شده ({toPersianDigits(String(review.invitees.length))})
+      </h4>
+      <ul className="grid gap-2">
+        {review.invitees.map((id) => (
+          <li key={id} className="flex flex-wrap gap-2">
+            {names.has(id) && <IsolatedText>{names.get(id)}</IsolatedText>}
+            <Identifier>{id}</Identifier>
+          </li>
+        ))}
+      </ul>
+      <h4 className="font-medium">معیارهای ارزیابی</h4>
+      <ol className="grid gap-2">
+        {review.weights.map((weight, i) => (
+          <li key={i} className="break-words border-t border-border pt-2">
+            <IsolatedText className="font-medium">{value(`label.${i}`)}</IsolatedText>{' '}
+            <Identifier>{value(`code.${i}`)}</Identifier>
+            <p>
+              {scoringMethodLabel(value(`scoringMethod.${i}`))}، حداکثر امتیاز{' '}
+              <IsolatedText>{toPersianDigits(value(`maxScore.${i}`))}</IsolatedText>، وزن{' '}
+              {formatWeight(weight)} واحد پایه
+            </p>
+          </li>
+        ))}
+      </ol>
+      <p>پس از صدور، معیارها قابل تغییر نیستند.</p>
+    </section>
+  );
+}
+
 export function IssueForm({
   fields,
   onLockChange,
@@ -280,27 +358,45 @@ export function IssueForm({
   const [result, setResult] = useState<IssueResult | null>(null);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
-  const held = useRef<FormData | null>(null);
+  const [names, setNames] = useState(new Map<string, string>());
+  const [review, setReview] = useState<Review | null>(null);
   const retry = result?.kind === 'UNCONFIRMED' ? result : null;
-  async function send(event: FormEvent<HTMLFormElement>): Promise<void> {
+
+  // Submitting the editor (including Enter) can only open the review.
+  function preview(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!ready || sending.current) return;
-    if (!retry && !balanced) return;
-    const post = retry ? held.current : new FormData(event.currentTarget);
-    if (!post) return;
-    // Only send the weights the buyer saw balanced. Retries reuse the sealed post.
-    if (!retry && rows.some((row, i) => post.get(`weightBp.${i}`) !== row.weight)) return;
+    if (!ready || sending.current || review || !balanced || !event.currentTarget.reportValidity())
+      return;
+    const post = new FormData(event.currentTarget);
+    if (rows.some((row, i) => post.get(`weightBp.${i}`) !== row.weight)) return;
+    const deadline = toJalaliInput(String(post.get('quotationClosingAt') ?? ''));
+    if (!deadline) return;
+    const invitees = String(post.get('invitedSupplierOrganizationIds') ?? '')
+      .trim()
+      .split(/\r?\n/)
+      .map((id) => id.trim());
+    if (invitees.includes('') || new Set(invitees).size !== invitees.length) {
+      setResult({ kind: 'INVALID', message: 'در هر سطر یک شناسهٔ غیرتکراری وارد کنید.' });
+      return;
+    }
+    setResult(null);
+    setReview({ post, deadline, invitees, weights: weights.filter((weight) => weight !== null) });
+  }
+
+  async function send(): Promise<void> {
+    if (!review || sending.current) return;
+    // The signed baseline carries the submission ID. Never rebuild a reviewed post on retry.
+    const { post } = review;
     sending.current = true;
     setPending(true);
     onLockChange?.('pending');
     try {
       const response = await submitRfqIssue(retry, post);
-      held.current = response.kind === 'UNCONFIRMED' ? post : null;
+      if (response.kind === 'INVALID') setReview(null);
       setResult(response);
       onLockChange?.(response.kind === 'INVALID' ? null : 'locked');
     } catch {
       onLockChange?.('locked');
-      held.current = post;
       setResult(retry ?? { kind: 'UNCONFIRMED', correlationId: '-' });
     } finally {
       sending.current = false;
@@ -322,13 +418,17 @@ export function IssueForm({
     <form
       dir="rtl"
       method="post"
-      onSubmit={send}
+      onSubmit={preview}
       autoComplete="off"
       spellCheck={false}
       className="flex flex-col gap-4"
     >
       {!retry && (
-        <fieldset className="flex min-w-0 flex-col gap-4" disabled={!ready || pending}>
+        <fieldset
+          hidden={!!review}
+          className={review ? 'hidden' : 'flex min-w-0 flex-col gap-4'}
+          disabled={!ready || !!review}
+        >
           <input type="hidden" name={CSRF_FIELD} value={fields.csrfToken} />
           <input type="hidden" name={BASELINE_FIELD} value={fields.baseline} />
           <div className="grid gap-3 sm:grid-cols-2">
@@ -356,7 +456,10 @@ export function IssueForm({
               )}
             </Field>
           </div>
-          <Invitees fields={fields} />
+          <Invitees
+            fields={fields}
+            onSelect={(id, name) => setNames((current) => new Map(current).set(id, name))}
+          />
           <p>مجموع وزن معیارها باید دقیقاً ۱۰٬۰۰۰ واحد پایه باشد.</p>
           {rows.map(({ key, weight }, index) => (
             <Criterion
@@ -403,9 +506,34 @@ export function IssueForm({
           را ببینید. شناسه پیگیری <Identifier>{retry.correlationId}</Identifier>
         </Alert>
       )}
-      <Button type="submit" disabled={!ready || pending || (!retry && !balanced)}>
-        {pending ? 'در حال بررسی…' : retry ? 'بررسی دوباره همین درخواست' : 'صدور استعلام محرمانه'}
-      </Button>
+      {review ? (
+        <>
+          {!retry && <IssueReview review={review} names={names} />}
+          <div className="flex flex-wrap gap-3">
+            {!retry && (
+              <Button
+                type="button"
+                tone="secondary"
+                disabled={pending}
+                onClick={() => setReview(null)}
+              >
+                ویرایش استعلام
+              </Button>
+            )}
+            <Button type="button" disabled={pending} onClick={() => void send()}>
+              {pending
+                ? 'در حال بررسی…'
+                : retry
+                  ? 'بررسی دوباره همین درخواست'
+                  : 'تأیید و صدور استعلام محرمانه'}
+            </Button>
+          </div>
+        </>
+      ) : (
+        <Button type="submit" disabled={!ready || !balanced}>
+          بازبینی استعلام محرمانه
+        </Button>
+      )}
     </form>
   );
 }
