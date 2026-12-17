@@ -202,7 +202,11 @@ export class InsuranceService {
     }
   }
 
-  async compareQuotes(assetId: string, renewalPolicyId?: string): Promise<InsuranceComparison> {
+  async compareQuotes(
+    assetId: string,
+    renewalPolicyId?: string,
+    reviewedGeneration?: number,
+  ): Promise<InsuranceComparison> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const asset = await this.repository.client.asset.findFirst({
@@ -244,6 +248,11 @@ export class InsuranceService {
     const now = new Date();
     if (renewalPolicyId === undefined) return quotes.compare(now);
 
+    // A policy may follow the vehicle (Q-66). A reviewed renewal must still
+    // belong to the same ownership episode as the quote, even after a return.
+    if (reviewedGeneration !== undefined && reviewedGeneration !== asset.ownershipGeneration) {
+      throw RastaError.notFound('Asset', assetId);
+    }
     const policies = asset.policies.filter(
       (row) =>
         row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
