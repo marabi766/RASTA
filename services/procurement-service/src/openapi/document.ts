@@ -21,6 +21,7 @@ import { aggregationSettingViewSchema, recordAggregationSettingSchema } from '..
 import {
   aggregationViewSchema,
   cancelAggregationSchema,
+  authenticatedCancellationReceiptSchema,
   authenticatedDemandReceiptSchema,
   authenticatedWithdrawalReceiptSchema,
   demandViewSchema,
@@ -119,7 +120,10 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   },
   'GET /v1/aggregations': { status: '200', schema: cursorPageOf(aggregationViewSchema) },
   'GET /v1/aggregations/{id}': { status: '200', schema: aggregationViewSchema },
-  'POST /v1/aggregations/{id}/cancel': { status: '200', schema: aggregationViewSchema },
+  'POST /v1/aggregations/{id}/cancel': {
+    status: '200',
+    schema: authenticatedCancellationReceiptSchema,
+  },
   'GET /v1/aggregation-settings': { status: '200', schema: aggregationSettingViewSchema },
   'POST /v1/aggregation-settings': { status: '201', schema: aggregationSettingViewSchema },
   'POST /v1/aggregations/{id}/rfq': { status: '201', schema: rfqViewSchema },

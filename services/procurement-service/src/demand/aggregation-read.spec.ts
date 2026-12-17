@@ -1100,10 +1100,30 @@ describe('cancellation under lock', () => {
     Object.assign(app.get(DatabaseClock), {
       now: jest.fn().mockResolvedValue(cancelled.cancelledAt),
     });
-    const send = () =>
-      request(app.getHttpServer()).post(url).set('Idempotency-Key', key).send(cancel);
+    const send = (credential = authorization) =>
+      request(app.getHttpServer())
+        .post(url)
+        .set('Authorization', credential)
+        .set('Idempotency-Key', key)
+        .send(cancel);
     return { ...state, app, repo, enqueue, send };
   }
+
+  it('requires a bearer credential before claiming a cancellation key', async () => {
+    const { app, repo, idempotencyKey, enqueue } = await setup();
+    try {
+      const response = await request(app.getHttpServer())
+        .post(url)
+        .set('Idempotency-Key', key)
+        .send(cancel)
+        .expect(403);
+      expect(response.body).not.toHaveProperty('receiptTag');
+      for (const effect of [idempotencyKey.create, repo.cancelWindow, enqueue])
+        expect(effect).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 
   it.each([
     ['another READY window', { id: 'AGG_other' }],
@@ -1264,7 +1284,10 @@ describe('cancellation under lock', () => {
         closesAt: new Date(row.closesAt),
         closedAt: new Date(extended.closedAt!),
       });
-      await send().expect(200, toAggregationView(row, undefined));
+      expect((await send().expect(200)).body).toStrictEqual({
+        ...toAggregationView(row, undefined),
+        receiptTag,
+      });
       expect(enqueue).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     } finally {
@@ -1275,7 +1298,8 @@ describe('cancellation under lock', () => {
   it('cancels the requested window once across a retry', async () => {
     const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
     try {
-      await send().expect(200, view);
+      const first = await send().expect(200);
+      expect(first.body).toStrictEqual({ ...view, receiptTag });
       const receipt = idempotencyKey.updateMany.mock.calls[0]![0].data;
       expect(receipt).toMatchObject({
         state: 'COMPLETED',
@@ -1285,7 +1309,11 @@ describe('cancellation under lock', () => {
       repo.findAggregation.mockResolvedValue(cancelled);
       idempotencyKey.create.mockRejectedValue(duplicate);
       idempotencyKey.findFirst.mockResolvedValue({ ...retained, ...receipt });
-      await send().expect(200, view);
+      expect(receipt.responseBody).toStrictEqual(view);
+      await send().expect(200, first.body);
+      const refreshed = await send(authorization + '2').expect(200);
+      expect(refreshed.body).toStrictEqual({ ...view, receiptTag });
+      expect(refreshed.body.receiptTag).not.toBe(first.body.receiptTag);
       expect(repo.cancelWindow).toHaveBeenCalledWith(client, ready, {
         by: buyer.userId,
         reason: cancel.reason,
@@ -1450,9 +1478,7 @@ it.each([
       demands.findDemand.mockResolvedValue(withdrawn);
       demands.findAggregation.mockResolvedValue(cancelled);
       const replay = await send(existing, body).expect(status);
-      expect(replay.body).toStrictEqual(
-        url === requests || id === demand.id ? { ...view, receiptTag } : view,
-      );
+      expect(replay.body).toStrictEqual(url === settings ? view : { ...view, receiptTag });
       const conflict = await send(existing, changed).expect(409);
       expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 

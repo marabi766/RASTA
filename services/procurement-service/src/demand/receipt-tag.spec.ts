@@ -1,10 +1,11 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import {
+  authenticatedCancellationReceiptSchema,
   authenticatedDemandReceiptSchema,
   authenticatedWithdrawalReceiptSchema,
   type DemandView,
 } from './dto';
-import { demandReceiptSigner } from './receipt-tag';
+import { cancellationReceiptSigner, demandReceiptSigner } from './receipt-tag';
 
 const buyer: RequestContext = {
   requestId: 'req-1',
@@ -118,4 +119,69 @@ describe('demand receipts', () => {
       });
     },
   );
+});
+
+// Shared known answer with the portal's discovery/routes.spec.tsx.
+it('binds a cancellation to the issuer, tenant, submission, command and complete snapshot', () => {
+  const issuer = { ...buyer, subject: 'user', organizationId: 'ORG-A', organizationIds: ['ORG-A'] };
+  const claims = encode({
+    org_id: issuer.organizationId,
+    org_ids: issuer.organizationIds,
+    org_roles: ['ORG-A:PROCUREMENT_USER'],
+    sub: issuer.subject,
+    rasta_uid: issuer.userId,
+  });
+  const credential = `Bearer ${encode({ alg: 'none' })}.${claims}.signature`;
+  const command = { id: 'AGG-1', expectedVersion: 4, reason: 'synthetic-reason' };
+  const view = {
+    id: command.id,
+    organizationId: issuer.organizationId,
+    productId: 'product-marker',
+    status: 'CANCELLED' as const,
+    openedAt: '2026-12-14T08:00:00.000Z',
+    closesAt: '2026-12-16T08:00:00.000Z',
+    totalQuantity: 5,
+    demandCount: 2,
+    extensionCount: 1,
+    setting: {
+      windowHours: 24,
+      minQuantity: 5,
+      shortfallPolicy: 'EXTEND' as const,
+      settingVersion: 7,
+    },
+    closedAt: '2026-12-16T08:00:00.000Z',
+    cancelledAt: '2026-12-17T08:00:00.000Z',
+    cancelReason: command.reason,
+    rfqId: null,
+    version: 5,
+  };
+  const receiptTag = '8eb052753d278adfa7fde0089c5f2203802a8203469d72c353bb8940f0af5c31';
+  runWithContext(issuer, () => {
+    const sign = cancellationReceiptSigner(
+      credential,
+      issuer.organizationId,
+      submissionId,
+      command,
+    );
+    expect(authenticatedCancellationReceiptSchema.parse(sign(view))).toStrictEqual({
+      ...view,
+      receiptTag,
+    });
+    expect(() => sign({ ...view, organizationId: 'ORG-B' })).toThrow();
+    expect(
+      cancellationReceiptSigner(credential, issuer.organizationId, 'other-key', command)(view)
+        .receiptTag,
+    ).not.toBe(receiptTag);
+  });
+  for (const patch of [{ subject: 'another' }, { userId: 'USR_2' }]) {
+    runWithContext({ ...issuer, ...patch }, () => {
+      const sign = cancellationReceiptSigner(
+        credential,
+        issuer.organizationId,
+        submissionId,
+        command,
+      );
+      expect(sign(view).receiptTag).not.toBe(receiptTag);
+    });
+  }
 });

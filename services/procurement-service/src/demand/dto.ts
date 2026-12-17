@@ -217,6 +217,16 @@ export const aggregationViewSchema = z
   .strict();
 export type AggregationView = z.infer<typeof aggregationViewSchema>;
 
+export const authenticatedCancellationReceiptSchema = aggregationViewSchema.extend({
+  receiptTag: authenticatedDemandReceiptSchema.shape.receiptTag.describe(
+    'HMAC-SHA256 (aggregation-cancellation-receipt:v1) binding issuer, organization, submission, ' +
+      'aggregation, expected version, reason and result. Regenerated with the request credential on replay.',
+  ),
+});
+export type AuthenticatedCancellationReceipt = z.infer<
+  typeof authenticatedCancellationReceiptSchema
+>;
+
 export interface CursorPage<T> {
   items: T[];
   nextCursor: string | null;

@@ -1386,6 +1386,11 @@
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (aggregation-cancellation-receipt:v1) binding issuer, organization, submission, aggregation, expected version, reason and result. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -1403,7 +1408,8 @@
                     "cancelledAt",
                     "cancelReason",
                     "rfqId",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }

@@ -81,7 +81,9 @@ describe('cancelling an aggregation', () => {
       totalQuantity: 5,
       demandCount: 2,
     });
-    expect((await as.aggregation(aggregation.id)).body).toEqual(cancelled.body);
+    const { receiptTag, ...view } = cancelled.body;
+    expect(receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    expect((await as.aggregation(aggregation.id)).body).toEqual(view);
     const [event, ...more] = await events(organizationId, 'AGGREGATION_CANCELLED');
     expect(more).toEqual([]);
     expect(event).toEqual({
@@ -161,7 +163,14 @@ describe('cancelling an aggregation', () => {
     );
     expect(first.status).toBe(200);
     expect(replay.status).toBe(200);
+    expect(first.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
     expect(replay.body).toEqual(first.body);
+    const crossed = await client(api, actor(organizationId, ['ORGANIZATION_ADMIN']))
+      .cancel(aggregation.id, aggregation.version, 'not needed any more', k)
+      .expect(409);
+    expect(crossed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(crossed.body).not.toHaveProperty('receiptTag');
+    expect(crossed.text).not.toContain('not needed any more');
 
     const again = await admin.cancel(aggregation.id, first.body.version);
     expect(again.status).toBe(422);

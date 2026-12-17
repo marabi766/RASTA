@@ -25,6 +25,7 @@ import {
   submitDemandSchema,
   withdrawDemandSchema,
   type AggregationView,
+  type AuthenticatedCancellationReceipt,
   type AuthenticatedDemandReceipt,
   type CancelAggregationDto,
   type CursorPage,
@@ -35,7 +36,7 @@ import {
   type WithdrawDemandDto,
 } from './dto';
 import { DemandService } from './demand.service';
-import { demandReceiptSigner } from './receipt-tag';
+import { cancellationReceiptSigner, demandReceiptSigner } from './receipt-tag';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
 export const SUBMIT_DEMAND_ENDPOINT = 'POST /v1/demand-requests';
@@ -243,18 +244,25 @@ export class AggregationController {
     @Param('id') id: string,
     @Body(zodPipe(cancelAggregationSchema)) dto: CancelAggregationDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<AggregationView> {
-    this.access.assertRfqIssuer();
+  ): Promise<AuthenticatedCancellationReceipt> {
+    const { organizationId } = this.access.assertRfqIssuer();
     const key = idempotentRequest(headers);
+    const command = { id, ...dto };
+    const sign = cancellationReceiptSigner(
+      headers['authorization'],
+      organizationId,
+      key.key,
+      command,
+    );
     await this.demands.assertIssuerAggregationVisible(id);
     const { result } = await this.idempotency.execute<AggregationView>(
       CANCEL_AGGREGATION_ENDPOINT,
       key,
-      { id, ...dto },
+      command,
       200,
       (fence) => this.demands.cancelAggregation(id, dto, fence),
       { project: (stored) => this.demands.replayCancellation(id, dto, stored) },
     );
-    return result;
+    return sign(result);
   }
 }
