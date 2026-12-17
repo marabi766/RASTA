@@ -672,6 +672,100 @@ describe('reward module selection', () => {
       expect(seen).toEqual(rows.map(({ id }) => id));
     });
 
+    it('filters purchases before take, continues tied purchases and clears back to all grants', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const unrelated = Array.from({ length: 100 }, (_, i) => ({
+        ...grant,
+        id: rewardId(103 - i),
+      }));
+      const purchases = [2, 1].map((index) => ({
+        ...grant,
+        triggerEvent,
+        id: rewardId(index),
+        grantedAt: new Date(at.getTime() - 1),
+      }));
+      const rows = [...unrelated, ...purchases];
+      const totalPoints = rows.length * grant.points;
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints,
+      });
+      tx.reward.findMany.mockImplementation(({ where, take }) =>
+        rows
+          .filter((row) => !where.triggerEvent || row.triggerEvent === where.triggerEvent)
+          .slice(0, take),
+      );
+      const read = () => api('driver').get(root + '/me');
+      const first = await read().query({ triggerEvent, limit: 1 }).expect(200);
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: { ...owner, triggerEvent },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        take: 2,
+      });
+      expect(first.body).toMatchObject({
+        balance: { ...owner, totalPoints },
+        rewards: [{ id: rewardId(2), triggerEvent }],
+        nextCursor: rewardId(2),
+      });
+      const cursor = first.body.nextCursor;
+      tx.reward.findFirst.mockResolvedValueOnce(purchases[0]);
+      tx.reward.findMany.mockResolvedValueOnce(purchases.slice(1));
+      const tail = await read().query({ triggerEvent, limit: 1, cursor }).expect(200);
+      expect(tx.reward.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { ...owner, triggerEvent, id: cursor } }),
+      );
+      const grantedAt = purchases[0]?.grantedAt;
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: {
+          ...owner,
+          triggerEvent,
+          OR: [{ grantedAt: { lt: grantedAt } }, { grantedAt, id: { lt: cursor } }],
+        },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        take: 2,
+      });
+      expect(tail.body).toMatchObject({ balance: { totalPoints }, rewards: [{ id: rewardId(1) }] });
+      expect(tail.body).not.toHaveProperty('nextCursor');
+      const all = await read().query({ limit: 100 }).expect(200);
+      expect(all.body.rewards).toHaveLength(100);
+      expect(all.body.nextCursor).toBe(rewardId(4));
+      expect(all.body.balance.totalPoints).toBe(totalPoints);
+    });
+
+    it('rejects invalid filters and anchors outside the caller’s purchase history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const cursor = rewardId(1);
+      for (const invalid of ['', 'USAGE_RECORDED', [triggerEvent, triggerEvent]]) {
+        await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent: invalid, cursor })
+          .expect(400);
+      }
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+      for (const row of [
+        { ...grant, id: cursor },
+        { ...grant, id: cursor, triggerEvent, userId: 'USR_admin' },
+        { ...grant, id: cursor, triggerEvent, organizationId: tenantB },
+      ]) {
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent, cursor })
+          .expect(400);
+        expect(response.body).toMatchObject({
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expectNotDisclosed(response.body, [cursor, tenantB, 'USR_admin', grant.journalId]);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+    });
+
     it('rejects unknown, cross-organization and cross-member anchors identically before reading the balance', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;

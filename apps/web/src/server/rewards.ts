@@ -31,7 +31,9 @@ const maxGrantPoints = 1_000_000;
 const maxTotalPoints = 2_147_483_647;
 const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
 const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
-const grantTrigger = z.enum([...participationTrigger.options, 'ORDER_COMPLETED']);
+export const PURCHASE_HISTORY = 'purchases';
+const purchaseTrigger = 'ORDER_COMPLETED';
+const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
   grantedAt: utcInstant,
@@ -75,14 +77,16 @@ export async function fetchMyRewards(
   session: WebSession,
   expanded = false,
   cursor?: string | string[],
-): Promise<ReadResult<MyRewards> | { kind: 'INVALID_CURSOR'; correlationId?: string }> {
+  history?: string | string[],
+): Promise<ReadResult<MyRewards> | { kind: 'INVALID_HISTORY'; correlationId?: string }> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   if (
     cursor !== undefined &&
     (!expanded || typeof cursor !== 'string' || !grantCursor.safeParse(cursor).success)
   ) {
-    return { kind: 'INVALID_CURSOR' };
+    return { kind: 'INVALID_HISTORY' };
   }
   const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
   const schema = z
@@ -94,6 +98,11 @@ export async function fetchMyRewards(
       nextCursor: grantCursor.optional(),
     })
     .refine(({ balance, rewards, nextCursor }) => {
+      if (
+        history === PURCHASE_HISTORY &&
+        rewards.some((row) => row.triggerEvent !== purchaseTrigger)
+      )
+        return false;
       if (
         nextCursor !== undefined &&
         (rewards.length !== limit || rewards.at(-1)?.id !== nextCursor)
@@ -109,14 +118,14 @@ export async function fetchMyRewards(
       );
     });
 
-  const path = expanded ? `/v1/rewards/me?limit=${limit}` : '/v1/rewards/me';
-  const result = await readFromGateway(
-    session,
-    cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path,
-    schema,
-  );
+  const path = '/v1/rewards/me';
+  const query = new URLSearchParams();
+  if (expanded) query.set('limit', String(limit));
+  if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
+  if (cursor) query.set('cursor', cursor);
+  const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
   if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)
-    return { kind: 'INVALID_CURSOR', correlationId: result.correlationId };
+    return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
   const { balance, rewards, nextCursor } = result.data;
   return {
