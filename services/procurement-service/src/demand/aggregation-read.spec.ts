@@ -1304,6 +1304,14 @@ describe('withdrawal under lock', () => {
     status: 'OPEN',
     closedAt: null,
     rfqId: null,
+    updatedAt: issued.openedAt,
+  };
+  const afterLeave = {
+    ...open,
+    totalQuantity: 11n,
+    demandCount: 1,
+    version: open.version + 1,
+    updatedAt: new Date(withdrawn.updatedAt),
   };
   const otherTenant = { organizationId: 'ORG-B' };
   const otherProduct = { productId: 'PRD_other' };
@@ -1313,11 +1321,15 @@ describe('withdrawal under lock', () => {
   async function setup() {
     const state = completedStore(reason, demand.id, 200, toDemandView(withdrawn));
     const app = await startApp(procurementOnly, { ...buyer, path: url }, { store: state.store });
+    const writes = new DemandRepository(app.get(PrismaService));
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const findFirst = jest.fn().mockResolvedValue(afterLeave);
+    Object.assign(state.client, { demandAggregation: { updateMany, findFirst } });
     const repo = Object.assign(jest.mocked(app.get(DemandRepository)), {
       lockWindow: jest.fn().mockResolvedValue(open),
       lockDemand: jest.fn().mockResolvedValue(demand),
       withdraw: jest.fn().mockResolvedValue(withdrawn),
-      leave: jest.fn(),
+      leave: jest.fn(writes.leave.bind(writes)),
     });
     const enqueue = jest.fn();
     state.client.$queryRaw.mockResolvedValue([{ held: 1 }]);
@@ -1332,7 +1344,7 @@ describe('withdrawal under lock', () => {
         .set('Authorization', credential)
         .set('Idempotency-Key', key)
         .send(reason);
-    return { ...state, app, repo, enqueue, send };
+    return { ...state, app, repo, enqueue, send, updateMany, findFirst };
   }
 
   it.each([
@@ -1450,10 +1462,110 @@ describe('withdrawal under lock', () => {
     }
   });
 
+  it.each([
+    ['missing row', null],
+    ['foreign tenant', otherTenant],
+    ['different window', otherWindow],
+    ['different product', otherProduct],
+    ['closed window', { status: 'READY' }],
+    ['changed deadline', { closesAt: open.openedAt }],
+    ['changed threshold', { minQuantity: open.minQuantity + 1 }],
+    ['unchanged quantity', { totalQuantity: open.totalQuantity }],
+    ['excess reduction', { totalQuantity: afterLeave.totalQuantity - 1n }],
+    ['unchanged count', { demandCount: open.demandCount }],
+    ['stale timestamp', { updatedAt: open.updatedAt }],
+    ['stale version', { version: open.version }],
+    ['skipped version', { version: afterLeave.version + 1 }],
+    ['unexpected RFQ', { rfqId: issued.rfqId }],
+    ['private cancellation reason', { cancelReason: 'private cancellation' }],
+  ] as const)('rejects a post-withdrawal %s before publication or completion', async (_, patch) => {
+    const { app, findFirst, updateMany, enqueue, send, idempotencyKey, transaction } =
+      await setup();
+    try {
+      findFirst.mockResolvedValueOnce(patch && { ...afterLeave, ...patch });
+      const response = await send().expect(500);
+      expect(response.body).toStrictEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred',
+        path: url,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(updateMany).toHaveBeenCalledTimes(1);
+      expect(findFirst).toHaveBeenCalledTimes(1);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: buyer.organizationId,
+          endpoint: WITHDRAW_DEMAND_ENDPOINT,
+          key,
+          state: 'IN_PROGRESS',
+          claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+        },
+      });
+
+      await send().expect(200);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['partial', 2, 7n, 1],
+    ['final', 1, 0n, 0],
+  ] as const)('preserves exact totals on a %s withdrawal', async (_, count, remaining, left) => {
+    const { app, repo, findFirst, updateMany, enqueue, send, idempotencyKey } = await setup();
+    try {
+      const quantity = 5;
+      const locked = { ...open, totalQuantity: remaining + BigInt(quantity), demandCount: count };
+      repo.lockWindow.mockResolvedValue(locked);
+      repo.findDemand.mockResolvedValue({ ...demand, quantity });
+      repo.lockDemand.mockResolvedValue({ ...demand, quantity });
+      repo.withdraw.mockResolvedValue({ ...withdrawn, quantity });
+      const change = {
+        totalQuantity: remaining,
+        demandCount: left,
+        updatedAt: withdrawn.updatedAt,
+        status: 'OPEN',
+        version: locked.version + 1,
+      };
+      findFirst.mockResolvedValue({ ...locked, ...change });
+
+      await send().expect(200);
+      const where = { organizationId: buyer.organizationId, id: locked.id };
+      expect(updateMany).toHaveBeenCalledWith({
+        where: { ...where, status: 'OPEN', version: locked.version },
+        data: change,
+      });
+      expect(findFirst).toHaveBeenCalledWith({ where });
+      expect(updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+        findFirst.mock.invocationCallOrder[0]!,
+      );
+      expect(findFirst.mock.invocationCallOrder[0]).toBeLessThan(
+        enqueue.mock.invocationCallOrder[0]!,
+      );
+      expect(enqueue.mock.calls[0]![1]).toMatchObject({
+        eventName: 'DEMAND_WITHDRAWN',
+        payload: { quantity },
+      });
+      for (const effect of [updateMany, findFirst, enqueue, idempotencyKey.updateMany])
+        expect(effect).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('allows withdrawal exactly at opening', async () => {
-    const { app, repo, send, client } = await setup();
+    const { app, repo, send, client, findFirst } = await setup();
     try {
       const now = open.openedAt;
+      findFirst.mockResolvedValue({ ...afterLeave, updatedAt: now });
       jest.mocked(app.get(DatabaseClock).now).mockResolvedValue(now);
       repo.withdraw.mockResolvedValue({ ...withdrawn, withdrawnAt: now, updatedAt: now });
       await send().expect(200);
