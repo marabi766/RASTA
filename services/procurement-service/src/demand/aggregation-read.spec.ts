@@ -632,12 +632,29 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       ['wrong product', { productId: 'PRD_other' }],
       ['closed window', { status: 'READY' }],
       ['invalid window ID', { id: path === 'join' ? '' : 'AGG_other' }],
+      ['empty interval', { openedAt: open.openedAt, closesAt: open.openedAt }],
+      [
+        'future window',
+        { openedAt: new Date(open.closesAt.getTime() + 1), closesAt: nextClosesAt },
+      ],
+      ...(ends
+        ? [
+            ['reread closing exactly now', { closesAt: open.closesAt }] as const,
+            [
+              'reread already expired',
+              { closesAt: new Date(open.closesAt.getTime() - 1) },
+            ] as const,
+          ]
+        : []),
       ...(opens ? [['missing inserted window', null] as const] : []),
     ] as const)('rejects %s without completing the claim', async (_label, mismatch) => {
-      const { app, repo, end, enqueue, send, idempotencyKey } = await setup(mismatch);
+      const { app, repo, end, enqueue, send, idempotencyKey, transaction } = await setup(mismatch);
       try {
         const response = await send().expect(500);
         expect(response.body.code).toBe('INTERNAL_ERROR');
+        await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+        });
         for (const value of ['ORG-B', 'PRD_other', 'AGG_other', open.id, submit.note])
           expect(response.text).not.toContain(value);
         expect(end).toHaveBeenCalledTimes(ends ? 1 : 0);
@@ -658,6 +675,30 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         await app.close();
       }
     });
+
+    if (path === 'open') {
+      it('aborts when the database clock regresses after creation', async () => {
+        const { app, repo, end, enqueue, send, now, idempotencyKey } = await setup();
+        try {
+          const clock = jest.mocked(app.get(DatabaseClock).now);
+          clock.mockResolvedValueOnce(now).mockResolvedValueOnce(new Date(now.getTime() - 1));
+          await send().expect(500);
+          expect(clock).toHaveBeenCalledTimes(2);
+          expect(repo.openWindow).toHaveBeenCalledTimes(1);
+          for (const effect of [
+            end,
+            repo.insertDemand,
+            repo.join,
+            enqueue,
+            idempotencyKey.updateMany,
+          ])
+            expect(effect).not.toHaveBeenCalled();
+          expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+        } finally {
+          await app.close();
+        }
+      });
+    }
 
     it('joins the intended window and completes the receipt once', async () => {
       const { app, client, repo, end, enqueue, send, now, idempotencyKey } = await setup();
@@ -681,7 +722,7 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         };
         expect(repo.insertDemand).toHaveBeenCalledTimes(1);
         const snapshot = toDemandView({ ...demand, ...repo.insertDemand.mock.calls[0]![1] });
-        expect(snapshot).toMatchObject(scope);
+        expect(snapshot).toMatchObject({ ...scope, submittedAt: now.toISOString() });
         expect(response.body).toStrictEqual({ ...snapshot, receiptTag });
         expect(repo.join).toHaveBeenCalledTimes(1);
         expect(repo.join).toHaveBeenCalledWith(
@@ -840,6 +881,38 @@ describe('withdrawal under lock', () => {
           claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
         },
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['before opening', new Date(open.openedAt.getTime() - 1), 500],
+    ['exactly at closing', open.closesAt, 422],
+  ] as const)('rejects withdrawal %s without effects', async (_label, now, status) => {
+    const { app, repo, enqueue, send, idempotencyKey } = await setup();
+    try {
+      jest.mocked(app.get(DatabaseClock).now).mockResolvedValue(now);
+      repo.withdraw.mockResolvedValue({ ...withdrawn, withdrawnAt: now, updatedAt: now });
+      const response = await send().expect(status);
+      if (status === 422) expect(response.body.details[0].code).toBe('AGGREGATION_WINDOW_ENDED');
+      else expect(response.body.code).toBe('INTERNAL_ERROR');
+      for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
+        expect(effect).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('allows withdrawal exactly at opening', async () => {
+    const { app, repo, send, client } = await setup();
+    try {
+      const now = open.openedAt;
+      jest.mocked(app.get(DatabaseClock).now).mockResolvedValue(now);
+      repo.withdraw.mockResolvedValue({ ...withdrawn, withdrawnAt: now, updatedAt: now });
+      await send().expect(200);
+      expect(repo.leave).toHaveBeenCalledWith(client, open, demand.quantity, now);
     } finally {
       await app.close();
     }

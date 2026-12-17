@@ -54,12 +54,20 @@ function submissionWindow(
     window.organizationId !== acting.organizationId ||
     window.productId !== productId ||
     window.status !== INITIAL_AGGREGATION_STATE ||
+    !(window.openedAt.getTime() < window.closesAt.getTime()) ||
     !window.id ||
     (expectedId !== undefined && window.id !== expectedId)
   ) {
     throw RastaError.internal('Inconsistent demand aggregation window');
   }
   return window;
+}
+
+/** After handling a due window, a clock regression or stale reread must abort the transaction. */
+function assertWindowContains(window: DemandAggregation, now: Date): void {
+  const at = now.getTime();
+  if (window.openedAt.getTime() <= at && at < window.closesAt.getTime()) return;
+  throw RastaError.internal('Inconsistent demand aggregation window');
 }
 
 /** Fresh and replayed cancellation receipts require the same recorded decision. */
@@ -144,6 +152,9 @@ export class DemandService {
           opened = true;
         }
       }
+
+      // Check the final locked row before even the capacity refusal that can commit an extension.
+      assertWindowContains(window, now);
 
       // The window's total becomes the quantity of an RFQ and a purchase order: it stays within
       // what they can state (ADR-070 § 2). Refused here, under the lock, so nothing is written —
@@ -284,6 +295,8 @@ export class DemandService {
           { demandId: id, aggregationId: window.id },
         );
       }
+
+      assertWindowContains(window, now);
 
       // Only the withdrawal fields may change. Bind the entire reread to the locked row
       // before releasing quantity, publishing the event or retaining a private response.
