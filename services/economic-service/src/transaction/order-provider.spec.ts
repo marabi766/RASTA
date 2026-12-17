@@ -8,6 +8,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { toTransactionDetailView } from '../shared/views';
 import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
+import { TransactionRepository } from './transaction.repository';
 import { TransactionService } from './transaction.service';
 
 const parts = { provinceId: 'sample', modules: ['parts'] };
@@ -531,6 +532,111 @@ it.each([
   );
   expect(repository.createForSource).not.toHaveBeenCalled();
 });
+
+it('scopes the source lookup to the payer and loads the retained commission line', async () => {
+  const findFirst = jest.fn().mockResolvedValue(null);
+  const tx = { transaction: { findFirst } };
+  const repository = new TransactionRepository({ client: tx } as never);
+  const { sourceType, sourceReference } = orderFact;
+  await runWithContext(saga, () =>
+    repository.findBySource(tx as never, payer, sourceType, sourceReference),
+  );
+  expect(findFirst).toHaveBeenCalledWith({
+    where: { organizationId: payer, sourceType, sourceReference },
+    select: expect.objectContaining({ commission: { select: { businessLine: true } } }),
+  });
+});
+
+describe.each(['existing row', 'concurrent winner'])(
+  'authorised obligation replay — %s',
+  (path) => {
+    const concurrent = path === 'concurrent winner';
+    const fact = {
+      ...orderFact,
+      businessLine: 'PARTS',
+      grossAmountMinor: 9_007_199_254_740_993n,
+    } as const;
+
+    function replay(changes: Record<string, unknown>, businessLine: 'PARTS' | null = 'PARTS') {
+      const { service, repository, tx, commissions, ledger } = fixture(allOrders);
+      const stored = {
+        ...fact,
+        id,
+        businessLine,
+        status: 'SETTLED',
+        occurredAt: new Date('2026-01-01T03:30:00+03:30'),
+        ...changes,
+      };
+      if (concurrent) {
+        repository.findBySource.mockResolvedValueOnce(null);
+        repository.createForSource.mockResolvedValue(false);
+      }
+      repository.findBySource.mockResolvedValue(stored);
+      const result = runWithContext(saga, () =>
+        service.recordAuthorisedObligation(tx as never, {
+          ...fact,
+          businessLine,
+          causationId: 'EVT_REDELIVERY',
+        }),
+      );
+      function checkEffects(): void {
+        expect(repository.findBySource.mock.calls).toEqual(
+          Array(concurrent ? 2 : 1).fill([tx, payer, fact.sourceType, fact.sourceReference]),
+        );
+        expect(commissions.pricingOf).toHaveBeenCalledTimes(concurrent ? 1 : 0);
+        expect(repository.createForSource).toHaveBeenCalledTimes(concurrent ? 1 : 0);
+        expect(repository.transition).not.toHaveBeenCalled();
+        expect(ledger.enqueue).not.toHaveBeenCalled();
+        expect(ledger.post).not.toHaveBeenCalled();
+      }
+      return { result, checkEffects };
+    }
+
+    it.each(['PARTS', null] as const)(
+      'accepts an equivalent redelivery with line %s',
+      async (line) => {
+        const { result, checkEffects } = replay({}, line);
+        await expect(result).resolves.toEqual({ id, created: false });
+        checkEffects();
+      },
+    );
+
+    it.each([
+      ['payer', { organizationId: 'ORG-OTHER' }],
+      ['source type', { sourceType: 'OTHER' }],
+      ['reference', { sourceReference: 'ORD_OTHER' }],
+      ['selected type', { transactionType: 'PROCUREMENT_ORDER' }],
+      ['selected line', { businessLine: 'PROCUREMENT' }],
+      ['absent line', { businessLine: null }],
+      ['payee', { counterpartyOrganizationId: 'ORG-OTHER' }],
+      ['amount', { grossAmountMinor: fact.grossAmountMinor - 1n }],
+      ['currency', { currency: 'USD' }],
+      ['instant', { occurredAt: new Date(fact.occurredAt.getTime() + 1) }],
+    ] as const)('withholds the ID for a different %s', async (_field, changes) => {
+      const { result, checkEffects } = replay(changes);
+      await expect(result).rejects.toMatchObject({
+        code: 'CONFLICT',
+        message: 'Inconsistent obligation for this source fact',
+        details: undefined,
+        internalContext: undefined,
+      });
+      checkEffects();
+    });
+
+    it.each([
+      { transactionType: 'MAINTENANCE_SERVICE' },
+      { businessLine: 'INSURANCE' },
+      { commission: { businessLine: 'INSURANCE' } },
+    ])('refuses disabled stored dimensions %p', async (changes) => {
+      const { result, checkEffects } = replay(changes);
+      await expect(result).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+        message: expect.not.stringContaining(id),
+      });
+      checkEffects();
+    });
+  },
+);
 
 it.each<[ProvinceProfileInput, string]>([
   [parts, 'PROCUREMENT_ORDER'],

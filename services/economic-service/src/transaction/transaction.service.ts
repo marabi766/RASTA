@@ -7,6 +7,7 @@ import { WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import {
   TransactionRepository,
+  type SourceObligation,
   type TransactionFilter,
   type TransactionRow,
 } from './transaction.repository';
@@ -324,7 +325,7 @@ export class TransactionService {
    * under a new event id would otherwise create a second obligation for one
    * repair. The read below is only the fast path: two such events processed
    * concurrently both miss it, and it is `ux_transaction_source_fact` that
-   * decides — the loser writes nothing and returns the winner's row.
+   * decides. Both paths may reuse only an eligible row with the same terms.
    */
   async recordAuthorisedObligation(
     tx: ExtendedPrismaClient,
@@ -352,13 +353,34 @@ export class TransactionService {
     },
   ): Promise<{ id: string; created: boolean }> {
     this.assertCreationEnabled(input.transactionType, input.businessLine);
+
+    // A redelivery can have a new event id and the obligation may have
+    // advanced since recording. Neither changes the authorised source fact.
+    const replay = (stored: SourceObligation): { id: string; created: false } => {
+      this.assertProviderEnabled(stored);
+      if (
+        stored.organizationId !== input.organizationId ||
+        stored.sourceType !== input.sourceType ||
+        stored.sourceReference !== input.sourceReference ||
+        stored.transactionType !== input.transactionType ||
+        stored.businessLine !== input.businessLine ||
+        stored.counterpartyOrganizationId !== input.counterpartyOrganizationId ||
+        stored.grossAmountMinor !== input.grossAmountMinor ||
+        stored.currency !== input.currency ||
+        stored.occurredAt.getTime() !== input.occurredAt.getTime()
+      ) {
+        throw new RastaError('CONFLICT', 'Inconsistent obligation for this source fact');
+      }
+      return { id: stored.id, created: false };
+    };
+
     const existing = await this.repository.findBySource(
       tx,
       input.organizationId,
       input.sourceType,
       input.sourceReference,
     );
-    if (existing) return { id: existing.id, created: false };
+    if (existing) return replay(existing);
 
     const id = `${ID_PREFIXES.transaction}_${ulid()}`;
     // At the approval's own time, under the cutover: an approval given before
@@ -413,7 +435,7 @@ export class TransactionService {
       if (!winner) {
         throw RastaError.internal('An obligation for this source fact conflicted and vanished');
       }
-      return { id: winner.id, created: false };
+      return replay(winner);
     }
 
     await this.announce(

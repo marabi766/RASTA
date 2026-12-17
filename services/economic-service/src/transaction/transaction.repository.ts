@@ -14,6 +14,24 @@ import { transactionHistoryScope } from '../shared/history';
 import { after, resolveCursor } from '../shared/cursor';
 import { STATEMENT_SOURCE_TYPE } from './dto';
 
+const sourceObligationSelect = {
+  id: true,
+  organizationId: true,
+  sourceType: true,
+  sourceReference: true,
+  transactionType: true,
+  businessLine: true,
+  commission: { select: { businessLine: true } },
+  counterpartyOrganizationId: true,
+  grossAmountMinor: true,
+  currency: true,
+  occurredAt: true,
+} satisfies Prisma.TransactionSelect;
+
+export type SourceObligation = Prisma.TransactionGetPayload<{
+  select: typeof sourceObligationSelect;
+}>;
+
 /** How a transaction list may be narrowed. */
 export interface TransactionFilter {
   status?: TransactionStatus;
@@ -233,9 +251,12 @@ export class TransactionRepository {
     organizationId: string,
     sourceType: string,
     sourceReference: string,
-  ) {
+  ): Promise<SourceObligation | null> {
     return runUnscoped('an inbound event names its own organization, not the reader', () =>
-      tx.transaction.findFirst({ where: { organizationId, sourceType, sourceReference } }),
+      tx.transaction.findFirst({
+        where: { organizationId, sourceType, sourceReference },
+        select: sourceObligationSelect,
+      }),
     );
   }
 

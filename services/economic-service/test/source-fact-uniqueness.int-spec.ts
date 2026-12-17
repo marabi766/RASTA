@@ -32,7 +32,8 @@ describe('source fact uniqueness — concurrency, duplicate and tenant isolation
     businessLine: 'MAINTENANCE' as const,
     grossAmountMinor: 480_000n,
     currency: 'IRR',
-    occurredAt: new Date(),
+    // Redelivery changes the event id, never the instant of approval.
+    occurredAt: new Date('2026-01-01T00:00:00Z'),
     sourceType: 'MAINTENANCE_REQUEST',
     sourceReference: reference,
     causationId: ulid(),
