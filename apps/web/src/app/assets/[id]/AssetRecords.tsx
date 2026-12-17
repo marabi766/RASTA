@@ -636,7 +636,7 @@ export function AssetRecords({
           {renewal !== undefined && quoteLinks ? (
             <a
               className="text-sm underline underline-offset-4"
-              href={comparisonPath(quoteLinks.assetId)}
+              href={freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)}
             >
               بازگشت به مقایسهٔ عمومی بیمه
             </a>
