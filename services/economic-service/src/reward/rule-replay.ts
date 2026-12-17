@@ -4,7 +4,9 @@ import { z } from 'zod';
 import { ECONOMIC_EVENTS, rewardRuleChangedPayload } from '../events/events';
 import { Prisma } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
-import { hashRequestBody, requestActor } from '../shared/idempotency';
+import { canonicalForm, canonicalText } from '../shared/canonical';
+import { hashRequestBody, requestActor, targeted } from '../shared/idempotency';
+import { nextValidTo } from '../shared/rule-validity';
 import { toRewardRuleView, type RewardRuleRow } from '../shared/views';
 import type {
   CreateParticipationRuleDto,
@@ -12,9 +14,10 @@ import type {
   ParticipationRuleApiView,
   RecognitionRuleApiView,
   RewardRuleApiView,
+  UpdateRewardRuleDto,
   legacyCreateRewardRuleSchema,
 } from './dto';
-import { REWARD_FINGERPRINT_VERSION } from './dto';
+import { REWARD_FINGERPRINT_VERSION, updateRewardRuleSchema } from './dto';
 import { toParticipationRuleApiView } from './participation-views';
 import { toRecognitionRuleApiView } from './recognition-views';
 
@@ -23,6 +26,57 @@ type RewardRequest = z.infer<typeof legacyCreateRewardRuleSchema>;
 
 function requireMatch(matches: unknown): asserts matches {
   if (!matches) throw RastaError.idempotencyKeyReused();
+}
+
+function auditInstant(value: string): Date {
+  const instant = new Date(value);
+  requireMatch(Number.isFinite(instant.getTime()) && instant.toISOString() === value);
+  return instant;
+}
+
+function verifyPatch(
+  dto: UpdateRewardRuleDto,
+  { ruleId, before, after, changedAt }: z.infer<typeof rewardRuleChangedPayload>,
+  receipt: { requestHash: string; canonicalHash: string | null; createdAt: Date; expiresAt: Date },
+): void {
+  const at = auditInstant(changedAt);
+  requireMatch(at >= receipt.createdAt && at < receipt.expiresAt);
+  requireMatch(before && updateRewardRuleSchema.shape.status.safeParse(before.status).success);
+  const current = {
+    validFrom: auditInstant(before.validFrom),
+    validTo: before.validTo === null ? null : auditInstant(before.validTo),
+  };
+  let validTo = before.validTo;
+  if (dto.validTo !== undefined) {
+    // Apply the original window rules at the time of the write, even on a delayed retry.
+    try {
+      validTo = nextValidTo(current, dto.validTo, at)?.toISOString() ?? null;
+    } catch (error) {
+      if (error instanceof RastaError) throw RastaError.idempotencyKeyReused();
+      throw error;
+    }
+  }
+
+  // Only an explicitly patched label can have equivalent line endings on retry.
+  let label = before.label;
+  if (dto.label !== undefined) {
+    requireMatch(canonicalText(after.label) === canonicalText(dto.label));
+    label = after.label;
+    if (receipt.requestHash === hashRequestBody(targeted(ruleId, dto))) {
+      requireMatch(label === dto.label);
+    } else if (receipt.requestHash === receipt.canonicalHash) {
+      requireMatch(label === canonicalText(dto.label));
+    }
+  }
+  // A timestamp's original spelling is lost in storage. Otherwise we can also
+  // recover and check the exact as-executed request from the audited label.
+  if (typeof dto.validTo !== 'string') {
+    const original = dto.label === undefined ? dto : { ...dto, label };
+    requireMatch(receipt.requestHash === hashRequestBody(targeted(ruleId, original)));
+  }
+  requireMatch(
+    isDeepStrictEqual(after, { ...before, status: dto.status ?? before.status, validTo, label }),
+  );
 }
 
 // Return only a new API view. No field, even a nested one, is copied from the receipt.
@@ -233,8 +287,15 @@ export class RuleReplay {
     return this.verifiedChange(stored, row, envelope.data.payload);
   }
 
-  async update(key: string, id: string, stored: unknown): Promise<RewardRuleApiView> {
+  async update(
+    key: string,
+    id: string,
+    dto: UpdateRewardRuleDto,
+    stored: unknown,
+  ): Promise<RewardRuleApiView> {
     const receipt = await this.receipt(RULE_ENDPOINT.update, key, stored);
+    const request = targeted(id, dto);
+    requireMatch(receipt.canonicalHash === hashRequestBody(canonicalForm(request) ?? request));
     const organizationId = getOrganizationId();
     const actor = getContext().userId;
     const row = await runUnscoped('recheck access to the tenant or platform rule', () =>
@@ -277,6 +338,7 @@ export class RuleReplay {
     requireMatch(envelope.success);
     const { ruleId, change, changedBy } = envelope.data.payload;
     requireMatch(change === 'UPDATED' && ruleId === id && changedBy === actor);
+    verifyPatch(dto, envelope.data.payload, receipt);
     return this.verifiedChange(stored, row, envelope.data.payload);
   }
 

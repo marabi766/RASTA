@@ -24,11 +24,13 @@ import {
   createRecognitionRuleSchema,
   createRewardRuleSchema,
   legacyCreateRewardRuleSchema,
+  type UpdateRewardRuleDto,
 } from './dto';
 import { ParticipationService } from './participation.service';
 import { RecognitionService } from './recognition.service';
 import { RewardController } from './reward.controller';
 import { RewardService } from './reward.service';
+import { rewardChangeCause } from './rule-reservation';
 
 const root = '/v1/rewards';
 const key = 'reward-profile-key';
@@ -387,10 +389,11 @@ describe('reward module selection', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  const deactivate = { status: 'INACTIVE' };
+  const deactivate = { status: 'INACTIVE' } as const;
   async function editable(organizationId: string | null = 'ORG_A') {
     harness = await start(profile('rewards'), LegacyRewardService);
     const { db, api } = harness;
+    db.$queryRaw.mockImplementation(() => [{ at: new Date() }]);
     const row = {
       ...rule,
       id: 'RWR_1',
@@ -409,11 +412,11 @@ describe('reward module selection', () => {
       updatedAt: new Date(),
       updatedBy: 'USR_creator',
     };
-    db.rewardRule.findUnique.mockResolvedValue(row);
+    let current = row;
+    db.rewardRule.findUnique.mockImplementation(() => Promise.resolve(current));
     db.rewardRule.update.mockImplementation(({ data }) => {
-      const updated = { ...row, ...data };
-      db.rewardRule.findUnique.mockResolvedValue(updated);
-      return updated;
+      current = { ...current, ...data };
+      return current;
     });
     const patch = (actor = 'admin', value = key, id = row.id) =>
       api(actor)
@@ -446,6 +449,95 @@ describe('reward module selection', () => {
     expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(2);
     expect(enqueue).toHaveBeenCalledTimes(2);
     expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<[string, UpdateRewardRuleDto, object, object]>([
+    ['unrequested label', deactivate, {}, { label: 'hidden' }],
+    ['unrequested end', deactivate, {}, { validTo: '2099-01-01T00:00:00.000Z' }],
+    ['wrong requested status', deactivate, {}, { status: 'ACTIVE' }],
+    ['changed points', deactivate, { points: 100 }, {}],
+    ['changed money', deactivate, { creditPerPointMinor: '9007199254740992' }, {}],
+    ['changed scope', deactivate, { organizationId: 'ORG_B' }, {}],
+    ['changed condition', deactivate, { condition: { private: 'hidden' } }, {}],
+    ['wrong label', { label: 'درخواست' }, {}, { label: 'hidden' }],
+    ['altered line endings', { label: 'الف\r\nدوم' }, {}, { label: 'الف\nدوم' }],
+    ['unrequested status', { label: '' }, {}, { status: 'INACTIVE' }],
+    ['ignored clear', { validTo: null }, {}, { validTo: '2099-01-01T00:00:00.000Z' }],
+    ['reopened expired rule', { validTo: null }, { validTo: '2000-01-01T00:00:00.000Z' }, {}],
+  ])('rejects a matching PATCH audit and receipt with %s', async (_, body, prior, result) => {
+    const { patch, db, receipt, enqueue } = await editable();
+    const first = await patch().send(body).expect(200);
+    const audit = enqueue.mock.calls[0][1];
+    Object.assign(audit.payload.before, prior);
+    Object.assign(audit.payload.after, result);
+    receipt().responseBody = { ...first.body, ...result };
+    const refused = await patch().send(body).expect(409);
+    expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(refused.text).not.toContain('hidden');
+    expect(refused.text).not.toContain('"9007199254740992"');
+    expect(refused.text).not.toContain('"9007199254740993"');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(
+      body.status === 'INACTIVE' ? 1 : 0,
+    );
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks the targeted canonical PATCH even when the as-sent hash still matches', async () => {
+    const { patch, receipt, enqueue, store, db } = await editable();
+    await patch().send(deactivate).expect(200);
+    const record = receipt();
+    record.canonicalHash = store.hash({ id: 'RWR_2', body: deactivate });
+    const audit = enqueue.mock.calls[0][1];
+    db.outboxMessage.findMany.mockResolvedValue([
+      {
+        payload: {
+          ...audit,
+          tenantId: audit.organizationId,
+          causationId: rewardChangeCause(record),
+        },
+      },
+    ]);
+    const refused = await patch().send(deactivate).expect(409);
+    expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the executed label spelling on a canonical retry and rejects a substituted spelling', async () => {
+    const { patch, receipt, enqueue } = await editable();
+    const first = await patch().send({ label: 'الف\r\nدوم' }).expect(200);
+    const retry = { label: 'الف\nدوم' };
+    await patch().send(retry).expect(200, first.body);
+    enqueue.mock.calls[0][1].payload.after.label = retry.label;
+    receipt().responseBody = { ...first.body, ...retry };
+    await patch().send(retry).expect(409);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays canonical PATCH retries after the original end and later edits', async () => {
+    const { patch, db, enqueue, row } = await editable(null);
+    const end = new Date(row.validFrom.getTime() + 60_000);
+    const body = { ...deactivate, label: 'الف\r\nدوم', validTo: end.toISOString() };
+    const first = await patch().send(body).expect(200);
+    const audit = enqueue.mock.calls[0][1];
+    const reopen = { status: 'ACTIVE', validTo: null, label: '' };
+    const later = await patch('admin', 'reopen-key').send(reopen).expect(200);
+    expect(later.body).toMatchObject(reopen);
+    await patch('admin', 'reopen-key').send(reopen).expect(200, later.body);
+    db.outboxMessage.findMany.mockResolvedValue([
+      { payload: { ...audit, tenantId: audit.organizationId } },
+    ]);
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout'] });
+    try {
+      jest.setSystemTime(end.getTime() + 1);
+      await patch()
+        .send({ ...body, label: 'الف\nدوم', validTo: end.toISOString().replace('Z', '000Z') })
+        .expect(200, first.body);
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledTimes(2);
   });
 
   it('blocks a duplicate while a platform rule change is committing', async () => {

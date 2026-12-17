@@ -361,7 +361,7 @@ export class RewardController {
       targeted(id, dto),
       200,
       (answer) => this.rewards.updateRule(id, dto, answer.map(toRewardRuleView), key),
-      ruleReplay((stored) => this.replays.update(key, id, stored)),
+      ruleReplay((stored) => this.replays.update(key, id, dto, stored)),
     );
   }
 }
