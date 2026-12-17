@@ -68,6 +68,7 @@ interface Choice {
 interface Checkout {
   choices: ReadonlyMap<string, Choice>;
   quantity: string;
+  count: string | null;
   setQuantity: (quantity: string) => void;
   selected: string;
   choose: (offerId: string) => void;
@@ -94,11 +95,18 @@ export function OfferSelection({ children }: { children: ReactNode }): React.JSX
   );
 }
 
-// An unnamed editor outside both forms. Only checkout sends the shared quantity.
+// Only the canonical count from an editable checkout may travel in the sort URL.
+export function SortQuantity(): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  if (!checkout?.choices.size || checkout.count === null) return null;
+  return <input type="hidden" name="quantity" value={checkout.count} />;
+}
+
+// An unnamed editor outside both forms. Keep the buyer's original digits here.
 export function ComparisonQuantity(): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
   if (!checkout?.choices.size) return null;
-  const invalid = checkout.quantity !== '' && canonicalQuantity(checkout.quantity) === null;
+  const invalid = checkout.quantity !== '' && checkout.count === null;
   return (
     <Field
       className="my-4 max-w-sm"
@@ -484,6 +492,7 @@ function OrderEntry({
     register({
       choices,
       quantity,
+      count,
       setQuantity,
       selected: offerId,
       choose(id) {
