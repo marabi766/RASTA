@@ -46,6 +46,9 @@ function appPathsFor(modules) {
   if (modules.includes('procurement')) {
     paths['/procurement/demands/page'] = demandsPage;
     paths['/procurement/demands/[id]/page'] = 'app/procurement/demands/[id]/page.js';
+    paths['/procurement/discovery/page'] = 'app/procurement/discovery/page.js';
+    paths['/procurement/discovery/aggregations/[id]/page'] =
+      'app/procurement/discovery/aggregations/[id]/page.js';
   }
   return paths;
 }
@@ -554,9 +557,6 @@ for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq
         // Keep the compiled file and remove only its manifest entry before measuring the pin.
         const paths = appPathsFor(modules);
         delete paths[route];
-        const discovery = 'app/procurement/discovery/page.js';
-        paths['/procurement/discovery/page'] = discovery;
-        put(join(build, dirname(appPathsManifest), discovery), routeCode);
         put(join(build, appPathsManifest), JSON.stringify(paths));
       });
       const result = pack();

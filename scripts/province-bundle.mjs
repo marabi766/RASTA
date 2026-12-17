@@ -36,7 +36,12 @@ const REQUIRED_MODULE_PATHS = {
     '/orders/page',
     '/orders/[id]/page',
   ],
-  procurement: ['/procurement/demands/page', '/procurement/demands/[id]/page'],
+  procurement: [
+    '/procurement/demands/page',
+    '/procurement/demands/[id]/page',
+    '/procurement/discovery/page',
+    '/procurement/discovery/aggregations/[id]/page',
+  ],
 };
 
 /** @param {string} root @param {string} path */

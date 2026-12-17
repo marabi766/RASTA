@@ -177,7 +177,7 @@ async function gatewayFixture(t, env) {
   return { requests, headers: { authorization: 'Bearer ' + token } };
 }
 
-async function probe(t, app, port, gateway) {
+async function probe(app, port, gateway) {
   const get = (path, headers) => {
     const url = 'http://' + host + ':' + port + path;
     const signal = AbortSignal.timeout(5000);
@@ -225,13 +225,7 @@ async function probe(t, app, port, gateway) {
     return;
   }
   assert.equal(app, 'web');
-  const pages = JSON.parse(
-    readFileSync(join(runtime, app, '.next/server/app-paths-manifest.json'), 'utf8'),
-  );
-  const enabled = ['/orders', '/procurement/demands'];
-  if (pages['/procurement/discovery/page']) enabled.push('/procurement/discovery');
-  else t.diagnostic('RFQ discovery page absent from build. RFQ coverage is gateway only.');
-  for (const path of enabled) {
+  for (const path of ['/orders', '/procurement/demands', '/procurement/discovery']) {
     const response = await get(path);
     assert.equal(response.status, 307, path);
     const location = new URL(response.headers.get('location'), response.url);
@@ -311,7 +305,7 @@ async function boot(t, app, port, db) {
           !app.endsWith('-service'),
           'Service accepted traffic without database verification',
         );
-        await probe(t, app, event.port, gateway);
+        await probe(app, event.port, gateway);
         listening = true;
         child.kill('SIGTERM');
       }
