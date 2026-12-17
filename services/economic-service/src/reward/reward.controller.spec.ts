@@ -69,8 +69,15 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       };
     },
   };
-  let reservation: IdempotencyKey | undefined;
+  const reservations = new Map<string, IdempotencyKey>();
+  const address = ({
+    organizationId,
+    endpoint,
+    key,
+  }: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'>): string =>
+    JSON.stringify([organizationId, endpoint, key]);
   const receipt = (): IdempotencyKey => {
+    const reservation = reservations.values().next().value;
     if (!reservation) throw new Error('Missing test reservation');
     return reservation;
   };
@@ -90,26 +97,43 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   }
   const rewardRule = rules();
   const snapshot = {
-    $queryRaw: jest.fn().mockResolvedValue([{ now: new Date() }]),
+    $queryRaw: jest.fn().mockResolvedValue([{ now: new Date(), at: new Date() }]),
     participationRule: rules(),
     recognitionRule: rules(),
-    rewardRule: { ...rewardRule, findFirst: rewardRule.findUnique },
+    rewardRule: {
+      ...rewardRule,
+      findUniqueOrThrow: rewardRule.findUnique,
+      update: jest.fn(),
+      findFirst: rewardRule.findUnique,
+    },
     rewardRuleStatusHistory: { create: jest.fn() },
     outboxMessage: { findMany: jest.fn() },
     idempotencyKey: {
-      findUnique: jest.fn(() => reservation ?? null),
-      findUniqueOrThrow: jest.fn(receipt),
+      findUnique: jest
+        .fn()
+        .mockImplementation(
+          ({ where }) => reservations.get(address(where.organizationId_endpoint_key)) ?? null,
+        ),
+      findUniqueOrThrow: jest
+        .fn()
+        .mockImplementation(({ where }) =>
+          reservations.get(address(where.organizationId_endpoint_key)),
+        ),
       create: jest.fn().mockImplementation(({ data }) => {
-        if (reservation)
+        if (reservations.has(address(data)))
           throw new Prisma.PrismaClientKnownRequestError('duplicate', {
             code: 'P2002',
             clientVersion: 'test',
           });
-        reservation = { ...data, createdAt: new Date() };
+        const reservation = { ...data, createdAt: new Date() };
+        reservations.set(address(data), reservation);
         return reservation;
       }),
-      updateMany: jest.fn().mockImplementation(({ data }) => {
-        Object.assign(receipt(), data);
+      updateMany: jest.fn().mockImplementation(({ data, where }) => {
+        const pending = reservations.get(address(where));
+        if (!pending || pending.claimToken !== where.claimToken || pending.state !== where.state)
+          return { count: 0 };
+        Object.assign(pending, data);
         return { count: 1 };
       }),
       deleteMany: jest.fn(),
@@ -327,7 +351,9 @@ describe('reward module selection', () => {
     await expect(
       rewards.createRule(createRewardRuleSchema.parse(rule), new IdempotentAnswer(store, store)),
     ).rejects.toThrow(unavailable);
-    await expect(rewards.updateRule('RUL_1', { status: 'ACTIVE' })).rejects.toThrow(unavailable);
+    await expect(
+      rewards.updateRule('RUL_1', { status: 'ACTIVE' }, new IdempotentAnswer(store, store)),
+    ).rejects.toThrow(unavailable);
     await expect(
       app
         .get(ParticipationService)
@@ -348,6 +374,134 @@ describe('reward module selection', () => {
     expect(storage).not.toHaveBeenCalled();
     expect(replay).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
+  });
+
+  const deactivate = { status: 'INACTIVE' };
+  async function editable(organizationId: string | null = 'ORG_A') {
+    harness = await start(profile('rewards'), LegacyRewardService);
+    const { db, api } = harness;
+    const row = {
+      ...rule,
+      id: 'RWR_1',
+      organizationId,
+      rewardType: 'POINTS',
+      condition: null,
+      creditPerPointMinor: 9007199254740993n,
+      periodCap: null,
+      periodType: null,
+      validFrom: new Date(),
+      validTo: null,
+      status: 'ACTIVE',
+      label: null,
+      createdAt: new Date(),
+      createdBy: 'USR_creator',
+      updatedAt: new Date(),
+      updatedBy: 'USR_creator',
+    };
+    db.rewardRule.findUnique.mockResolvedValue(row);
+    db.rewardRule.update.mockImplementation(({ data }) => {
+      const updated = { ...row, ...data };
+      db.rewardRule.findUnique.mockResolvedValue(updated);
+      return updated;
+    });
+    const patch = (actor = 'admin', value = key, id = row.id) =>
+      api(actor)
+        .patch(root + '/rules/' + id)
+        .set('Idempotency-Key', value);
+    return { ...harness, row, patch };
+  }
+
+  it('replays the original PATCH after reactivation without another status transition', async () => {
+    const { patch, db, enqueue } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    expect(first.body).toMatchObject({ ...deactivate, creditPerPointMinor: '9007199254740993' });
+    const audit = enqueue.mock.calls[0][1];
+    await patch('admin', 'reactivate-key').send({ status: 'ACTIVE' }).expect(200);
+    db.outboxMessage.findMany.mockResolvedValue([
+      { payload: { ...audit, tenantId: audit.organizationId } },
+    ]);
+    await patch().send(deactivate).expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'ORG_A',
+          aggregateId: 'RWR_1',
+          payload: { path: ['causationId'], equals: audit.causationId },
+        }),
+      }),
+    );
+    expect((await db.rewardRule.findUnique()).status).toBe('ACTIVE');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks a duplicate while a platform rule change is committing', async () => {
+    const { patch, db, enqueue } = await editable(null);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      db.rewardRuleStatusHistory.create.mockImplementationOnce(() => {
+        resolve();
+        return pending;
+      });
+    });
+    const first = patch()
+      .send(deactivate)
+      .expect(200)
+      .then((response) => response);
+    try {
+      await Promise.race([entered, first]);
+      await patch().send(deactivate).expect(409);
+    } finally {
+      release();
+    }
+    const committed = await first;
+    await patch().send(deactivate).expect(200, committed.body);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds PATCH to the actor, organization, rule and terms and rechecks access', async () => {
+    const { api, patch, db, app, run, row } = await editable();
+    await api('admin')
+      .patch(root + '/rules/' + row.id)
+      .send(deactivate)
+      .expect(400);
+    await patch().send(deactivate).expect(200);
+    await patch().send({ status: 'ACTIVE' }).expect(409);
+    await patch('admin', key, 'RWR_2').send(deactivate).expect(409);
+    await patch('second').send(deactivate).expect(409);
+    db.$queryRaw.mockImplementation((sql: TemplateStringsArray, ...values: unknown[]) =>
+      sql.join('').includes('FROM reward_rule') && values.includes('ORG_B')
+        ? []
+        : [{ at: new Date() }],
+    );
+    await patch('other').send(deactivate).expect(404);
+    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, 'ORG_B']);
+    db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, organizationId: 'ORG_B' });
+    await patch().send(deactivate).expect(409);
+    run.mockClear();
+    await patch('driver').send(deactivate).expect(403);
+    await patch('auditor').send(deactivate).expect(403);
+    Object.defineProperty(app.get(RewardService), 'moduleEnabled', { value: false });
+    await patch().send(deactivate).expect(403);
+    expect(run).not.toHaveBeenCalled();
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an unconfirmed PATCH receipt without exposing stored amounts', async () => {
+    const { patch, db, receipt } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    db.outboxMessage.findMany.mockResolvedValueOnce([]);
+    await patch().send(deactivate).expect(409);
+    receipt().responseBody = { ...first.body, creditPerPointMinor: '123456789' };
+    const refused = await patch().send(deactivate).expect(409);
+    expect(refused.text).not.toContain('"123456789"');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
   });
 
   const paid = {

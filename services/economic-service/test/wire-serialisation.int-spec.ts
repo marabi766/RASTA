@@ -167,6 +167,7 @@ describe('responses serialised without the bigint shim', () => {
 
       const updated = await request(http)
         .patch(`/v1/rewards/rules/${created.body.id}`)
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
         .send({ label: `${label}-renamed` })
         .expect(200);

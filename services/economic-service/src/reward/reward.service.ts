@@ -30,7 +30,7 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { Prisma } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
-import { rewardCreationCause, RULE_ENDPOINT } from './rule-reservation';
+import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
 
@@ -669,24 +669,7 @@ export class RewardService {
           },
         }),
       );
-      const reservation = key
-        ? await tx.idempotencyKey.findUniqueOrThrow({
-            where: {
-              organizationId_endpoint_key: {
-                organizationId: getOrganizationId(),
-                endpoint: RULE_ENDPOINT.reward,
-                key,
-              },
-            },
-            select: { organizationId: true, key: true, claimToken: true, actorHash: true },
-          })
-        : undefined;
-      await this.recordRuleChange(tx, {
-        rule: created,
-        before: null,
-        actor,
-        ...(reservation ? { causationId: rewardCreationCause(reservation) } : {}),
-      });
+      await this.recordRuleChange(tx, { rule: created, before: null, actor, key });
       await answer.respond(tx, created);
       return created;
     });
@@ -703,21 +686,30 @@ export class RewardService {
    * when it is (ADR-033 § 3, as amended). The window only moves forward
    * ({@link nextValidTo}).
    */
-  async updateRule(id: string, dto: UpdateRewardRuleDto) {
+  async updateRule(
+    id: string,
+    dto: UpdateRewardRuleDto,
+    answer: IdempotentAnswer<RewardRuleRow>,
+    key?: string,
+  ): Promise<RewardRuleRow> {
     this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
       await lockRewardConfiguration(tx, 'write');
+      const organizationId = getOrganizationId();
+      const where = { id, OR: [{ organizationId }, { organizationId: null }] };
       const locked = await runUnscoped(
         'reward rules may be platform-wide',
         () =>
-          tx.$queryRaw<{ id: string }[]>`SELECT id FROM reward_rule WHERE id = ${id} FOR UPDATE`,
+          tx.$queryRaw<{ id: string }[]>`SELECT id FROM reward_rule
+            WHERE id = ${id} AND (organization_id = ${organizationId} OR organization_id IS NULL)
+            FOR UPDATE`,
       );
       if (locked.length === 0) throw RastaError.notFound('RewardRule', id);
 
       const existing = await runUnscoped('reward rules may be platform-wide', () =>
-        tx.rewardRule.findUniqueOrThrow({ where: { id } }),
+        tx.rewardRule.findUniqueOrThrow({ where }),
       );
 
       const [clock] = await tx.$queryRaw<
@@ -726,7 +718,7 @@ export class RewardService {
       if (!clock) throw RastaError.internal('Rule change clock unavailable');
       const updated = await runUnscoped('reward rules may be platform-wide', () =>
         tx.rewardRule.update({
-          where: { id },
+          where,
           data: {
             ...(dto.status !== undefined ? { status: dto.status } : {}),
             ...(dto.validTo !== undefined
@@ -746,7 +738,8 @@ export class RewardService {
           }),
         );
       }
-      await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
+      await this.recordRuleChange(tx, { rule: updated, before: existing, actor, key });
+      await answer.respond(tx, updated);
       return updated;
     });
   }
@@ -763,13 +756,22 @@ export class RewardService {
       rule: RewardRuleRow;
       before: RewardRuleRow | null;
       actor: string;
-      causationId?: string;
+      key: string | undefined;
     },
   ): Promise<void> {
+    const { key } = input;
+    const endpoint = input.before ? RULE_ENDPOINT.update : RULE_ENDPOINT.reward;
+    const reservation = key
+      ? await tx.idempotencyKey.findUniqueOrThrow({
+          where: {
+            organizationId_endpoint_key: { organizationId: getOrganizationId(), endpoint, key },
+          },
+        })
+      : undefined;
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.REWARD_RULE_CHANGED,
       aggregateId: input.rule.id,
-      ...(input.causationId ? { causationId: input.causationId } : {}),
+      ...(reservation ? { causationId: rewardChangeCause(reservation) } : {}),
       organizationId: input.rule.organizationId ?? getOrganizationId(),
       payload: {
         ruleId: input.rule.id,

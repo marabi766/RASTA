@@ -219,6 +219,7 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
                 change === 'close'
                   ? { validTo: '2089-01-01T00:00:00Z' }
                   : { status: change === 'activate' ? 'ACTIVE' : 'INACTIVE' },
+                unanswered(),
               ),
             );
       await enteredWriter;
@@ -301,11 +302,11 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
     const reader = consumer.handle(e);
     await selection;
     let settled = false;
-    const writer = admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' })).finally(
-      () => {
-        settled = true;
-      },
-    );
+    const writer = admin(() =>
+      wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }, unanswered()),
+    ).finally(() => {
+      settled = true;
+    });
     try {
       let blocked = false;
       const deadline = Date.now() + 5000;

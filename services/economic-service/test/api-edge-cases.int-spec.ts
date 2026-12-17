@@ -371,6 +371,7 @@ describe('economic edge cases', () => {
       for (const terms of [{ points: 20 }, { creditPerPointMinor: '2000' }, { periodCap: 100 }]) {
         const refused = await request(http)
           .patch(`/v1/rewards/rules/${ruleId}`)
+          .set('idempotency-key', id('api-reward-update'))
           .set('authorization', asSystem())
           .send(terms)
           .expect(400);
@@ -379,6 +380,7 @@ describe('economic edge cases', () => {
 
       const closed = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
         .send({
           validTo: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
@@ -391,6 +393,7 @@ describe('economic edge cases', () => {
 
       const reopened = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
         .send({ validTo: null })
         .expect(200);
@@ -398,6 +401,7 @@ describe('economic edge cases', () => {
 
       const backdated = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
         .send({ validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString() })
         .expect(422);
@@ -425,6 +429,7 @@ describe('economic edge cases', () => {
     it('answers 404 for a rule that does not exist, and lists all triggers', async () => {
       await request(http)
         .patch('/v1/rewards/rules/RWR_0000000000000000000000000')
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE' })
         .expect(404);

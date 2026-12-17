@@ -171,6 +171,7 @@ const IDEMPOTENT_ROUTES = new Set([
   // A retried monetised rule was a second rule paying for the same fact
   // (economic audit F1). Required by the service, as the two above.
   'POST /v1/rewards/rules',
+  'PATCH /v1/rewards/rules/{id}',
 ]);
 
 /**

@@ -175,16 +175,22 @@ describe('rule change audit records', () => {
 
     await request(http)
       .patch(`/v1/rewards/rules/${ruleId}`)
+      .set('idempotency-key', id('api-reward-update'))
       .set('authorization', asSystem())
       .send({ creditPerPointMinor: '1000' })
       .expect(400);
     expect(await recordsFor('REWARD_RULE_CHANGED', ruleId)).toHaveLength(1);
 
-    await request(http)
-      .patch(`/v1/rewards/rules/${ruleId}`)
-      .set('authorization', asSystem())
-      .send({ status: 'INACTIVE' })
-      .expect(200);
+    const updateKey = id('api-reward-update');
+    const actor = asSystem();
+    const deactivate = () =>
+      request(http)
+        .patch(`/v1/rewards/rules/${ruleId}`)
+        .set('idempotency-key', updateKey)
+        .set('authorization', actor)
+        .send({ status: 'INACTIVE' });
+    const first = await deactivate().expect(200);
+    await deactivate().expect(200, first.body);
 
     const records = await recordsFor('REWARD_RULE_CHANGED', ruleId);
     expect(records).toHaveLength(2);
@@ -193,5 +199,14 @@ describe('rule change audit records', () => {
       before: { status: 'ACTIVE', points: 7 },
       after: { status: 'INACTIVE', points: 7 },
     });
+
+    await request(http)
+      .patch(`/v1/rewards/rules/${ruleId}`)
+      .set('idempotency-key', id('api-reward-reactivate'))
+      .set('authorization', actor)
+      .send({ status: 'ACTIVE' })
+      .expect(200);
+    await deactivate().expect(200, first.body);
+    expect(await recordsFor('REWARD_RULE_CHANGED', ruleId)).toHaveLength(3);
   });
 });

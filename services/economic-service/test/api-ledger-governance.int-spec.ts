@@ -434,6 +434,7 @@ describe('ledger and governance API', () => {
     // PATCH may change is the window, the status and the label.
     const updated = await request(http)
       .patch(`/v1/rewards/rules/${created.body.id}`)
+      .set('idempotency-key', id('api-reward-update'))
       .set('authorization', asSystem())
       .send({ label: 'بازبینی‌شده' })
       .expect(200);

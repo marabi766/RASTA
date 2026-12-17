@@ -158,9 +158,15 @@ describe('enrichOpenApiDocument', () => {
     // does not (api-gateway routes.ts), so it is this document that tells a
     // client a retry is safe only with one.
     const document = emptyDocument();
-    document.paths = { '/v1/rewards/rules': { post: nest('201') } } as never;
+    document.paths = {
+      '/v1/rewards/rules': { post: nest('201') },
+      '/v1/rewards/rules/{id}': { patch: nest('200') },
+    } as never;
 
     const enriched = enrichOpenApiDocument(document);
+    expect(enriched.paths['/v1/rewards/rules/{id}']?.patch?.parameters).toContainEqual(
+      expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true }),
+    );
     const create = (enriched.paths['/v1/rewards/rules'] as Record<string, never>)
       .post as unknown as {
       parameters: { name: string; in: string; required: boolean }[];
