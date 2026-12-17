@@ -37,7 +37,10 @@ describe('enrichOpenApiDocument', () => {
       {
         name: 'status',
         required: false,
-        schema: { type: 'string', enum: ['DRAFT', 'PUBLISHED', 'WITHDRAWN', 'LOW_STOCK'] },
+        schema: {
+          type: 'string',
+          enum: ['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN', 'LOW_STOCK'],
+        },
       },
       { name: 'q', required: false, schema: { type: 'string' } },
       { name: 'cursor', required: false, schema: { type: 'string' } },

@@ -164,29 +164,39 @@ describe('supplier offer pages', () => {
     await expect(list({})).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   });
 
-  it.each(['DRAFT', 'PUBLISHED', 'WITHDRAWN'])(
+  it.each(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN'])(
     'paginates only the active seller’s %s offers across mixed inventory',
     async (status) => {
-      const { rows, list } = fixture(0);
+      const { rows, list, findMany } = fixture(0);
+      const otherStatus = status === 'SUSPENDED' ? 'PUBLISHED' : 'SUSPENDED';
       rows.push(
-        offer(9, 'ORG_A', 'SUSPENDED'),
+        offer(9, 'ORG_A', otherStatus),
         offer(8, 'ORG_A', status),
         offer(7, 'ORG_B', status),
         offer(6, 'ORG_A', status === 'DRAFT' ? 'PUBLISHED' : 'DRAFT'),
         offer(5, 'ORG_A', status),
         offer(4, 'ORG_B', status),
         offer(3, 'ORG_A', status),
-        offer(2, 'ORG_A', 'SUSPENDED'),
+        offer(2, 'ORG_A', otherStatus),
         offer(1, 'ORG_A', status),
         offer(0, 'ORG_B', status),
       );
-      const query = { status, limit: '2' };
+      const query = { status, q: 'oil-', limit: '2' };
       const first = ownOffersPageSchema.parse(await list(query));
       expect(first.items.map((row) => row.id)).toEqual([offer(8).id, offer(5).id]);
       expect(first.nextCursor).toBe(offer(5).id);
       const last = await list({ ...query, cursor: first.nextCursor });
       expect(last.items.map((row) => row.id)).toEqual([offer(3).id, offer(1).id]);
       expect(last.nextCursor).toBeNull();
+      const match = { contains: query.q, mode: 'insensitive' };
+      for (const [{ where }] of findMany.mock.calls) {
+        expect(where).toMatchObject({
+          organizationId: 'ORG_A',
+          status,
+          product: { status: 'ACTIVE' },
+          OR: [{ id: query.q }, { product: { OR: [{ name: match }, { sku: match }] } }],
+        });
+      }
       expect((await list({})).items).toHaveLength(7);
       for (const cursor of [offer(7).id, offer(6).id]) {
         await expect(list({ ...query, cursor })).rejects.toMatchObject({
@@ -316,7 +326,7 @@ describe('supplier offer pages', () => {
 
   it.each([
     { status: ['DRAFT', 'PUBLISHED'] },
-    { status: 'SUSPENDED' },
+    { status: 'UNKNOWN' },
     { status: '' },
     { q: '   ' },
     { q: ['one', 'two'] },

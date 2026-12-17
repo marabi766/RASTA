@@ -41,7 +41,7 @@ const sellerOffer = z.object({
   leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
 });
 
-export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN', 'LOW_STOCK']);
+export const sellerOfferFilter = z.enum([...sellerOffer.shape.status.options, 'LOW_STOCK']);
 const sellerOfferQuery = catalogueQuery.refine((value) => !/\p{Cc}/u.test(value)).optional();
 
 export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<string | undefined> {

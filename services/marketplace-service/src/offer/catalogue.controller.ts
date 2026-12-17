@@ -170,6 +170,7 @@ export class OfferController {
     summary: 'List the caller’s own offers',
     description:
       'Offers in the calling organization, descending by ID. Omit status for all states. ' +
+      'SUSPENDED lists suspended offers without changing their publication status. ' +
       'LOW_STOCK selects published offers with available quantity below their minimum, including zero, before pagination. ' +
       'Optional products lists active catalogue entries referenced on this page, keyed by productId. ' +
       'Optional q (1–200 trimmed characters) searches offers for active products by exact, case-sensitive offer ID ' +
