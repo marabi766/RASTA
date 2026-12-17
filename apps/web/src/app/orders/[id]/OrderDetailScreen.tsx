@@ -10,6 +10,9 @@ import {
   TableScroll,
 } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
+import { contextTagFor } from '@/server/context-tag';
+import { webServerEnv } from '@/server/env';
 import {
   BRANCH_EXPLANATIONS,
   COMMAND_LABELS,
@@ -40,14 +43,13 @@ import { ownValue } from '@/lib/own-key';
  * its supplier "accept" and its buyer nothing but the wait. Nothing here maps
  * a status to a button; that mapping is the one a client gets wrong.
  *
- * `mintSubmissionId` is passed in rather than imported so this stays a pure
- * function of its props, renderable in a test, while the page mints the ids —
- * an id is bound to the signed-in session, which only the page has.
+ * The page mints submission ids bound to the signed-in session. Revisiting
+ * the marketplace is only navigation and never needs a submission id.
  */
 
 export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
-  /** The active organization is the buyer. This selects copy only, never commands. */
+  /** The active organization is the buyer. Selects guidance and links only. */
   readonly isBuyer?: boolean;
   readonly csrfToken: string;
   /** One fresh id per form — `submission.ts`: one per form, never shared. */
@@ -96,7 +98,10 @@ function Stepper({ order }: { order: Order }) {
   );
 }
 
-function Lines({ order }: { order: Order }) {
+// A historical line is readable even when its id cannot name a catalogue route.
+const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
+
+function Lines({ order, comparisonContext }: { order: Order; comparisonContext: string | null }) {
   return (
     <TableScroll label="اقلام سفارش">
       <table className="w-full text-sm [&_td]:whitespace-nowrap [&_td]:p-2 [&_th]:px-2">
@@ -128,6 +133,24 @@ function Lines({ order }: { order: Order }) {
                 <span className="block text-xs text-content-muted">
                   شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
                 </span>
+                {comparisonContext && PRODUCT_SEGMENT.test(line.productId) ? (
+                  <a
+                    className="mt-1 inline-block text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    href={contextHref(
+                      comparisonContext,
+                      `/marketplace/${encodeURIComponent(line.productId)}`,
+                      { sort: 'PRICE_ASC' },
+                    )}
+                    referrerPolicy="no-referrer"
+                  >
+                    مقایسهٔ پیشنهادهای فعلی
+                    <span className="sr-only">
+                      {' '}
+                      برای <IsolatedText>{line.productName}</IsolatedText>{' '}
+                      <Identifier>{line.productId}</Identifier>
+                    </span>
+                  </a>
+                ) : null}
               </th>
               <td>{toPersianDigits(String(line.quantity))}</td>
               <td>
@@ -301,6 +324,13 @@ export function OrderDetailScreen({
 
   const order = result.data;
   const branch = ownValue(BRANCH_EXPLANATIONS, order.status);
+  // The page checks the active organization against this buyer before setting isBuyer.
+  const comparisonContext =
+    isBuyer &&
+    order.status === 'COMPLETED' &&
+    order.lines.some((line) => PRODUCT_SEGMENT.test(line.productId))
+      ? contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.buyerOrganizationId)
+      : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -367,7 +397,13 @@ export function OrderDetailScreen({
 
       <Section headingId="order-lines" title="اقلام و مبلغ">
         <OrderAmountNotice mode={demoMode} />
-        <Lines order={order} />
+        {comparisonContext ? (
+          <p className="my-2 text-sm text-content-muted">
+            قیمت و موجودی ممکن است تغییر کرده باشد. برای خرید دوباره، پیشنهادهای فعلی را مقایسه کنید
+            و تعداد را دوباره وارد کنید.
+          </p>
+        ) : null}
+        <Lines order={order} comparisonContext={comparisonContext} />
       </Section>
 
       {returns ? (
