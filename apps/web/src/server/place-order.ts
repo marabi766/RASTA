@@ -21,7 +21,7 @@ import {
   type PlaceOrderFormValues,
 } from '@/lib/place-order-fields';
 
-import { offerTermsDigest, type DrawnOffer } from './offer-stamp';
+import { matchesPlacementTerms, type DrawnOffer } from './offer-stamp';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -273,12 +273,14 @@ export async function placeOrder(
       line.offerVersion !== submitted.offerVersion ||
       line.offerId !== drawn.offerId ||
       line.offerVersion !== drawn.version ||
-      offerTermsDigest({
+      !matchesPlacementTerms(session, drawn, {
+        id: line.offerId,
+        version: line.offerVersion,
         productId: line.productId,
         supplierOrganizationId: order.supplierOrganizationId,
         unitPriceMinor: line.unitPriceMinor,
         currency: line.currency,
-      }) !== drawn.termsDigest ||
+      }) ||
       line.quantity !== submitted.quantity ||
       line.currency !== order.currency ||
       BigInt(line.unitPriceMinor) * BigInt(line.quantity) !== BigInt(line.lineTotalMinor) ||

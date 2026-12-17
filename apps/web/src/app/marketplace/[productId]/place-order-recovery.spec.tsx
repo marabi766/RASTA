@@ -2,6 +2,9 @@ import { Component, type ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { refuseBeforeBody } from '@/server/request-gate';
+import { drawnOffer, stampOffer } from '@/server/offer-stamp';
+import { mintSubmissionId } from '@/server/submission';
+import { actingAccessToken } from '@/test/session-token';
 import { sealSession, type WebSession } from '@/server/session';
 import type { Offer } from '@/server/marketplace';
 
@@ -45,6 +48,15 @@ jest.mock('next/link', () => ({
 
 const SECRET = 'a-session-secret-that-is-long-enough-to-be-one';
 const SESSION_MAX_AGE = 3600;
+
+Object.assign(process.env, {
+  API_GATEWAY_URL: 'http://gateway.test:3000',
+  OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+  OIDC_CLIENT_ID: 'rasta-web',
+  WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  WEB_SESSION_SECRET: SECRET,
+  WEB_SESSION_MAX_AGE_SECONDS: String(SESSION_MAX_AGE),
+});
 
 const SESSION: WebSession = {
   subject: 'user-1',
@@ -133,7 +145,7 @@ function plant(overrides: Record<string, unknown> = {}, binding = LOGIN_1) {
   window.sessionStorage.setItem(
     keyFor('rasta.unresolved-order.', binding, 'PRD_1'),
     JSON.stringify({
-      v: 1,
+      v: 2,
       submissionId: KEY,
       values: { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-OFR_1' },
       correlationId: 'COR_ORIGINAL',
@@ -438,6 +450,33 @@ describe('an unresolved order survives a navigation (F1)', () => {
     expect(container.querySelector('[name="submission"]')).not.toHaveValue(PAGE_KEY);
   });
 
+  it('resends the original signed stamp and submission after a full remount and reprice', async () => {
+    const buyer = { ...SESSION, accessToken: actingAccessToken('ORG-DEH-0001') };
+    const submissionId = mintSubmissionId(buyer);
+    const stamp = stampOffer(buyer, OFFER);
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    const first = loadPage({ submissionId, offerStamps: { [OFFER.id]: stamp } });
+    await fillAndSend(first.container);
+    first.unmount();
+
+    const updated = { ...OFFER, version: 2, unitPriceMinor: '500000' };
+    const second = loadPage({
+      submissionId: mintSubmissionId(buyer),
+      offers: [updated],
+      offerStamps: { [OFFER.id]: stampOffer(buyer, updated) },
+    });
+    expect(screen.queryByRole('combobox')).toBeNull();
+    submit.mockRejectedValueOnce(new Error('retry response lost'));
+    await retry(second.container);
+    expect(submit).toHaveBeenCalledTimes(2);
+    const form = submit.mock.calls[1]![1];
+    expect(form.get('submission')).toBe(submissionId);
+    expect(form.get('quantity')).toBe('3');
+    const restored = form.get('offerStamp:OFR_1');
+    expect(restored).toBe(stamp);
+    expect(drawnOffer(buyer, restored, OFFER.id)?.version).toBe(OFFER.version);
+  });
+
   it('a refresh after a lost response restores the first key and stamp despite a reprice', async () => {
     submit.mockRejectedValueOnce(new Error('lost response'));
     const first = render(<PlaceOrderForm {...pageProps()} />);
@@ -475,6 +514,49 @@ describe('an unresolved order survives a navigation (F1)', () => {
     await act(async () => answer({ ...UNCONFIRMED, retryRefused: true }));
     expect(screen.getByRole('link', { name: 'شروع سفارش تازه' })).toBeInTheDocument();
     expect(stored()).toMatchObject({ submissionId: KEY });
+  });
+
+  it('removes a legacy stamp but keeps the unresolved order and attempt across reloads', () => {
+    const savedAt = Date.now();
+    const attempt = 'a'.repeat(32);
+    plant({
+      v: 1,
+      savedAt,
+      attempt,
+      values: { ...UNCONFIRMED.values, offerStamp: 'legacy-stamp' },
+    });
+    const first = loadPage();
+    expect(screen.getByText(/اطلاعات پیشنهاد اولیه/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(stored()).toMatchObject({
+      submissionId: KEY,
+      savedAt,
+      attempt,
+      correlationId: 'COR_ORIGINAL',
+      values: { ...UNCONFIRMED.values, offerStamp: '' },
+    });
+    first.unmount();
+    loadPage();
+    expect(screen.getByText(/COR_ORIGINAL/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unanswered legacy send visible if storage refuses the cleanup', () => {
+    plant({ v: 1, pending: true, correlationId: null });
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      loadPage();
+      expect(write).toHaveBeenCalled();
+      expect(screen.getByText(/اطلاعات پیشنهاد اولیه/)).toBeInTheDocument();
+      expect(screen.queryByRole('button')).toBeNull();
+      expect(stored()).toMatchObject({ submissionId: KEY, pending: true });
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('does not substitute a fresh stamp for a legacy request without one', () => {

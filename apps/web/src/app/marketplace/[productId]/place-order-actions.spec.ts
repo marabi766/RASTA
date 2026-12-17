@@ -4,7 +4,8 @@
 import { createHmac } from 'node:crypto';
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
-import { offerTermsDigest, stampOffer } from '@/server/offer-stamp';
+import { signPayload } from '@/server/signed-payload';
+import { drawnOffer, stampOffer } from '@/server/offer-stamp';
 import { offerStampField } from '@/lib/place-order-fields';
 import type * as OrderWrites from '@/server/place-order';
 import type { WebSession } from '@/server/session';
@@ -230,7 +231,7 @@ describe('placing an order — what the service answers', () => {
       SESSION,
       { lines: [{ offerId: 'OFR_SEED_AGGREGATE_D2', offerVersion: DRAWN, quantity: 3 }] },
       submission,
-      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
     expect(landing(redirect.mock.calls[0]![0] as string, SESSION, 'ORD_1', ['PLACED'])).toEqual({
       path: '/orders/ORD_1',
@@ -589,7 +590,7 @@ describe('the offer version is the one the page drew (D-156)', () => {
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       expect.any(String),
-      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
   });
 
@@ -610,6 +611,22 @@ describe('the offer version is the one the page drew (D-156)', () => {
         offerStamp: stampOffer(
           { ...SESSION, csrfToken: 'another-login' },
           { ...TERMS, id: GOOD.offerId, version: DRAWN },
+        ),
+      }),
+    ],
+    [
+      'a correctly signed legacy price digest',
+      () => ({
+        ...GOOD,
+        offerStamp: signPayload(
+          SESSION,
+          'place-order-offer-version',
+          {
+            offerId: GOOD.offerId,
+            version: DRAWN,
+            termsDigest: 'A'.repeat(43),
+          },
+          3600,
         ),
       }),
     ],
@@ -645,7 +662,7 @@ describe('the offer version is the one the page drew (D-156)', () => {
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       submission,
-      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
   });
 

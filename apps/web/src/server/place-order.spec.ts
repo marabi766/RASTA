@@ -11,7 +11,7 @@ import {
   placeOrderRequest,
 } from './place-order';
 import { EMPTY_PLACE_ORDER_FORM, OFFER_CHANGED_MESSAGE } from '@/lib/place-order-fields';
-import { offerTermsDigest } from './offer-stamp';
+import { drawnOffer, stampOffer } from './offer-stamp';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -34,7 +34,12 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
-const SESSION = { accessToken: ACCESS_TOKEN_VALUE, organizationId: 'ORG-DEH-0001' } as WebSession;
+const SESSION = {
+  subject: 'user-1',
+  csrfToken: 'test-login',
+  accessToken: ACCESS_TOKEN_VALUE,
+  organizationId: 'ORG-DEH-0001',
+} as WebSession;
 const SUBMISSION = 'sub_AAAAAAAAAAAAAAAAAAAA';
 
 function form(fields: Record<string, string>): FormData {
@@ -181,14 +186,14 @@ const RECEIPT = {
 };
 
 function send(fetchImpl: jest.Mock, session: WebSession = SESSION): ReturnType<typeof placeOrder> {
-  const drawn = {
-    offerId: LINE.offerId,
+  const token = stampOffer(SESSION, {
+    ...LINE,
+    id: LINE.offerId,
     version: LINE.offerVersion,
-    termsDigest: offerTermsDigest({
-      ...LINE,
-      supplierOrganizationId: RECEIPT.supplierOrganizationId,
-    }),
-  };
+    supplierOrganizationId: RECEIPT.supplierOrganizationId,
+  });
+  const drawn = drawnOffer(SESSION, token, LINE.offerId);
+  if (!drawn) throw new Error('Invalid test stamp');
   return placeOrder(session, REQUEST, SUBMISSION, drawn, fetchImpl as unknown as typeof fetch);
 }
 
@@ -215,6 +220,13 @@ describe('what reaches the gateway', () => {
       kind: 'CREATED',
       data: { id: RECEIPT.id },
       correlationId: expect.any(String),
+    });
+  });
+
+  it('keeps the result unresolved when the terms were drawn for another buyer', async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse(201, RECEIPT));
+    expect(await send(fetchImpl, { ...SESSION, subject: 'user-2' })).toMatchObject({
+      kind: 'UNKNOWN_OUTCOME',
     });
   });
 

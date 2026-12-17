@@ -1,9 +1,10 @@
 /**
  * @jest-environment node
  */
+import { createHash } from 'node:crypto';
 import type { WebSession } from './session';
 import { signPayload } from './signed-payload';
-import { drawnOffer, offerTermsDigest, stampOffer } from './offer-stamp';
+import { drawnOffer, stampOffer } from './offer-stamp';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -43,8 +44,52 @@ describe('an offer stamp', () => {
     expect(drawnOffer(session(), stampOffer(session(), OFFER), OFFER.id)).toEqual({
       offerId: OFFER.id,
       version: OFFER.version,
-      termsDigest: offerTermsDigest(OFFER),
+      termsTag: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
     });
+  });
+
+  it('exposes only the offer, version, expiry and a private tag in the readable body', () => {
+    const [body] = stampOffer(session(), OFFER).split('.');
+    const payload = JSON.parse(Buffer.from(body!, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    const publicDigest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          OFFER.productId,
+          OFFER.supplierOrganizationId,
+          OFFER.unitPriceMinor,
+          OFFER.currency,
+        ]),
+      )
+      .digest('base64url');
+    expect(payload).toEqual({
+      offerId: OFFER.id,
+      version: OFFER.version,
+      exp: expect.any(Number),
+      termsTag: expect.any(String),
+    });
+    expect(payload.termsTag).not.toBe(publicDigest);
+  });
+
+  it('separates equal terms by buyer organization, person, login, offer and version', () => {
+    function tag(buyer: WebSession, offer = OFFER): string {
+      const stamp = drawnOffer(buyer, stampOffer(buyer, offer), offer.id);
+      if (!stamp) throw new Error('Invalid test stamp');
+      return stamp.termsTag;
+    }
+    const original = tag(session());
+    expect(tag(session())).toBe(original);
+    const tags = [
+      original,
+      tag(session({ organizationId: 'ORG-OTHER', accessToken: actingAccessToken('ORG-OTHER') })),
+      tag(session({ subject: 'user-2' })),
+      tag(session({ csrfToken: 'new-login' })),
+      tag(session(), { ...OFFER, id: 'OFR_OTHER' }),
+      tag(session(), { ...OFFER, version: OFFER.version + 1 }),
+    ];
+    expect(new Set(tags).size).toBe(tags.length);
   });
 
   it.each([
@@ -56,7 +101,9 @@ describe('an offer stamp', () => {
     const token = stampOffer(session(), { ...OFFER, ...change });
     const drawn = drawnOffer(session(), token, OFFER.id);
     expect(drawn).not.toBeNull();
-    expect(drawn?.termsDigest).not.toBe(offerTermsDigest(OFFER));
+    expect(drawn?.termsTag).not.toBe(
+      drawnOffer(session(), stampOffer(session(), OFFER), OFFER.id)?.termsTag,
+    );
   });
 
   it('refuses a correctly signed legacy stamp without terms', () => {
@@ -96,7 +143,7 @@ describe('an offer stamp', () => {
     expect(drawnOffer(session(), token, OFFER.id, drawnAt + 3_601_000)).toBeNull();
   });
 
-  it.each([{ version: 2 }, { termsDigest: offerTermsDigest({ ...OFFER, unitPriceMinor: '900' }) }])(
+  it.each([{ version: 2 }, { termsTag: 'A'.repeat(43) }])(
     'rejects a tampered payload (%p)',
     (change) => {
       const token = stampOffer(session(), OFFER);
