@@ -777,8 +777,8 @@ export class CatalogueService {
     }
   }
 
-  /** A supplier's own offers, in whatever state. */
-  async listOwnOffers({ cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
+  /** A supplier's own offers, optionally restricted to one status. */
+  async listOwnOffers({ status, cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
     const organizationId = getOrganizationId();
     // Read the anchor and one extra row in the same tenant-scoped snapshot.
@@ -787,11 +787,13 @@ export class CatalogueService {
     const end = start + limit;
     const take = end + 1;
     const rows = await this.prisma.client.offer.findMany({
-      where: { organizationId, ...(cursor && { id: { lte: cursor } }) },
+      where: { organizationId, ...(status && { status }), ...(cursor && { id: { lte: cursor } }) },
       orderBy: { id: 'desc' },
       take,
     });
-    if (cursor && (rows[0]?.id !== cursor || rows[0].organizationId !== organizationId)) {
+    const matches = (row: (typeof rows)[number]): boolean =>
+      row.organizationId === organizationId && (status === undefined || row.status === status);
+    if (cursor && (rows[0]?.id !== cursor || !matches(rows[0]))) {
       throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
     }
     // Validate the full sequence before projection, including the anchor and lookahead.
@@ -799,9 +801,7 @@ export class CatalogueService {
       rows.length > take ||
       rows.some((row, index) => {
         const previous = rows[index - 1];
-        return (
-          row.organizationId !== organizationId || (previous !== undefined && row.id >= previous.id)
-        );
+        return !matches(row) || (previous !== undefined && row.id >= previous.id);
       })
     ) {
       throw RastaError.internal('Invalid seller offer page');

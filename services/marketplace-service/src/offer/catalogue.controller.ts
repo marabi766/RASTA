@@ -169,8 +169,9 @@ export class OfferController {
   @ApiOperation({
     summary: 'List the caller’s own offers',
     description:
-      'All states including drafts, descending by ID within the calling organization. ' +
-      'Pass nextCursor as cursor to continue. A null nextCursor ends the list.',
+      'Offers in the calling organization, descending by ID. Omit status for all states. ' +
+      'Pass nextCursor as cursor with the same status, or restart if the anchor no longer matches. ' +
+      'A null nextCursor ends the list.',
   })
   async listOwn(
     @Query(zodPipe(listOwnOffersQuerySchema)) query: ListOwnOffersQuery,

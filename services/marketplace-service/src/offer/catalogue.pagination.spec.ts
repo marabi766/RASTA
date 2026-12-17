@@ -4,7 +4,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { CatalogueService } from './catalogue.service';
 import { listOwnOffersQuerySchema, ownOffersPageSchema, type OwnOffersPage } from './dto';
 
-function offer(n: number, organizationId = 'ORG_A') {
+function offer(n: number, organizationId = 'ORG_A', status = 'DRAFT') {
   return {
     organizationId,
     id: 'OFR_' + String(n).padStart(4, '0'),
@@ -16,7 +16,7 @@ function offer(n: number, organizationId = 'ORG_A') {
     minimumQuantity: 1,
     version: 1,
     updatedAt: new Date('2026-10-20T12:00:00.001Z'),
-    status: 'DRAFT',
+    status,
   };
 }
 
@@ -29,14 +29,17 @@ function fixture(count: number) {
       orderBy,
       take,
     }: {
-      where: { organizationId: string; id?: { lte: string } };
+      where: { organizationId: string; status?: string; id?: { lte: string } };
       orderBy: { id: string };
       take: number;
     }) => {
       expect(orderBy).toEqual({ id: 'desc' });
       return rows
         .filter(
-          (r) => r.organizationId === where.organizationId && (!where.id || r.id <= where.id.lte),
+          (r) =>
+            r.organizationId === where.organizationId &&
+            (!where.status || r.status === where.status) &&
+            (!where.id || r.id <= where.id.lte),
         )
         .sort((a, b) => b.id.localeCompare(a.id))
         .slice(0, take);
@@ -70,6 +73,45 @@ function fixture(count: number) {
 }
 
 describe('supplier offer pages', () => {
+  it.each(['DRAFT', 'PUBLISHED', 'WITHDRAWN'])(
+    'paginates only the active seller’s %s offers across mixed inventory',
+    async (status) => {
+      const { rows, list } = fixture(0);
+      rows.push(
+        offer(9, 'ORG_A', 'SUSPENDED'),
+        offer(8, 'ORG_A', status),
+        offer(7, 'ORG_B', status),
+        offer(6, 'ORG_A', status === 'DRAFT' ? 'PUBLISHED' : 'DRAFT'),
+        offer(5, 'ORG_A', status),
+        offer(4, 'ORG_B', status),
+        offer(3, 'ORG_A', status),
+        offer(2, 'ORG_A', 'SUSPENDED'),
+        offer(1, 'ORG_A', status),
+        offer(0, 'ORG_B', status),
+      );
+      const query = { status, limit: '2' };
+      const first = ownOffersPageSchema.parse(await list(query));
+      expect(first.items.map((row) => row.id)).toEqual([offer(8).id, offer(5).id]);
+      expect(first.nextCursor).toBe(offer(5).id);
+      const last = await list({ ...query, cursor: first.nextCursor });
+      expect(last.items.map((row) => row.id)).toEqual([offer(3).id, offer(1).id]);
+      expect(last.nextCursor).toBeNull();
+      expect((await list({})).items).toHaveLength(7);
+      for (const cursor of [offer(7).id, offer(6).id]) {
+        await expect(list({ ...query, cursor })).rejects.toMatchObject({
+          status: 400,
+          code: 'VALIDATION_FAILED',
+        });
+      }
+    },
+  );
+
+  it('rejects a lookahead outside the requested status', async () => {
+    const { list, findMany } = fixture(0);
+    findMany.mockReturnValueOnce([offer(2), offer(1, 'ORG_A', 'PUBLISHED')]);
+    await expect(list({ status: 'DRAFT', limit: '1' })).rejects.toMatchObject({ status: 500 });
+  });
+
   it('reads restored units up to the storage limit in the seller organization only', async () => {
     const { rows, list } = fixture(2);
     rows[0]!.availableQuantity = 10_000_001;
@@ -182,6 +224,9 @@ describe('supplier offer pages', () => {
   });
 
   it.each([
+    { status: ['DRAFT', 'PUBLISHED'] },
+    { status: 'SUSPENDED' },
+    { status: '' },
     { limit: '0' },
     { limit: '101' },
     { limit: '1.2' },

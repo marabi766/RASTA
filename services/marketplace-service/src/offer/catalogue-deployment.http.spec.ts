@@ -226,6 +226,27 @@ describe('catalogue deployment access', () => {
     },
   );
 
+  it('validates a single seller status before querying the active organization', async () => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    const client = request(app.getHttpServer());
+    await client
+      .get('/v1/offers?status=DRAFT&status=PUBLISHED')
+      .set('Authorization', 'Bearer ' + seller)
+      .expect(400);
+    await client
+      .get('/v1/offers?status=WITHDRAWN')
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect(403);
+    expect(findMany).not.toHaveBeenCalled();
+    await client
+      .get('/v1/offers?status=WITHDRAWN')
+      .set('Authorization', 'Bearer ' + seller)
+      .expect(200, { items: [], nextCursor: null });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId: 'ORG_TEST', status: 'WITHDRAWN' } }),
+    );
+  });
+
   it('keeps seller reads authenticated, role restricted and tenant scoped with parts enabled', async () => {
     env.RASTA_PROVINCE_PROFILE = enabled;
     const client = request(app.getHttpServer());
