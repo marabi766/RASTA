@@ -112,9 +112,14 @@ const UPKEEP_INTERVAL_MS = 30_000;
 const MODULE_DISABLED = 'Module disabled for this deployment';
 const INCOMPLETE_RFQ = 'Enabled RFQ requires the complete reviewed RFQ registration';
 const RFQ_ROOT = { path: 'rfqs', version: '1' };
-const QUOTATION_READS = [':id/quotations', ':id/comparison'];
-const OPEN_QUOTATIONS = ':id/open-quotations';
-const RECORD_EVALUATION = ':id/evaluations';
+const OPENING_ROUTES = {
+  reads: [':id/quotations'],
+  commands: [':id/open-quotations'],
+} as const;
+const EVALUATION_ROUTES = {
+  reads: [':id/evaluation'],
+  commands: [':id/evaluations', ':id/evaluate'],
+} as const;
 
 function denyDisabledRfq(): never {
   throw RastaError.forbidden(MODULE_DISABLED);
@@ -145,13 +150,13 @@ const disabledQuotationService = Object.freeze({
 @Controller(RFQ_ROOT)
 class DisabledRfqController {
   @RequirePlatformUserId()
-  @Get(QUOTATION_READS)
+  @Get([...OPENING_ROUTES.reads, ...EVALUATION_ROUTES.reads])
   denyRead(): never {
     return denyDisabledRfq();
   }
 
   @RequirePlatformUserId()
-  @Post([OPEN_QUOTATIONS, RECORD_EVALUATION])
+  @Post([...OPENING_ROUTES.commands, ...EVALUATION_ROUTES.commands])
   denyCommand(): never {
     return denyDisabledRfq();
   }
@@ -161,7 +166,10 @@ const evidenceDependencies = [InternalTokenService] as const;
 
 // Keep enabled bindings aligned with the disabled HTTP surface. A decorated
 // class alone can be empty, point to the wrong operation or bypass a guard.
-function hasRfqRoutes(controller: Type, command: string, reads: string[] = []): boolean {
+function hasRfqRoutes(
+  controller: Type,
+  routes: typeof OPENING_ROUTES | typeof EVALUATION_ROUTES,
+): boolean {
   if (
     Reflect.getMetadata(CONTROLLER_WATERMARK, controller) !== true ||
     Reflect.getMetadata(PATH_METADATA, controller) !== RFQ_ROOT.path ||
@@ -169,8 +177,9 @@ function hasRfqRoutes(controller: Type, command: string, reads: string[] = []): 
   )
     return false;
 
-  const missing = new Map<string, RequestMethod>([[command, RequestMethod.POST]]);
-  for (const path of reads) missing.set(path, RequestMethod.GET);
+  const missing = new Map<string, RequestMethod>();
+  for (const path of routes.commands) missing.set(path, RequestMethod.POST);
+  for (const path of routes.reads) missing.set(path, RequestMethod.GET);
   const metadata = new Reflector();
   for (const name of new MetadataScanner().getAllMethodNames(controller.prototype)) {
     const handler = Reflect.get(controller.prototype, name);
@@ -240,8 +249,8 @@ function completeRegistration(
 
   const { evidence, evidenceToken } = registration;
   return (
-    hasRfqRoutes(registration.openingController, OPEN_QUOTATIONS, QUOTATION_READS) &&
-    hasRfqRoutes(registration.evaluationController, RECORD_EVALUATION) &&
+    hasRfqRoutes(registration.openingController, OPENING_ROUTES) &&
+    hasRfqRoutes(registration.evaluationController, EVALUATION_ROUTES) &&
     (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
     !reservedTokens.has(evidenceToken) &&
     !!evidence &&

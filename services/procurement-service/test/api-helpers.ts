@@ -307,9 +307,10 @@ export function client(
     openQuotations: (id: string, body: object, k?: string) =>
       post(`/v1/rfqs/${id}/open-quotations`, body, k),
     quotations: (id: string) => get(`/v1/rfqs/${id}/quotations`),
-    comparison: (id: string) => get(`/v1/rfqs/${id}/comparison`),
+    evaluation: (id: string) => get(`/v1/rfqs/${id}/evaluation`),
     recordEvaluation: (id: string, body: object, k?: string) =>
       post(`/v1/rfqs/${id}/evaluations`, body, k),
+    evaluate: (id: string, body: object, k?: string) => post(`/v1/rfqs/${id}/evaluate`, body, k),
     cancelRfq: (
       id: string,
       expectedVersion: number,

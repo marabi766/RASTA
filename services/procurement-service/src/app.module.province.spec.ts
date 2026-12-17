@@ -60,12 +60,12 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 // Copy the module exports so routing tests can replace the binding without a runtime injection hook.
 jest.mock('./province-rfq', () => ({
   __esModule: true,
-  ...jest.requireActual<typeof import('./province-rfq')>('./province-rfq'),
+  ...jest.requireActual<typeof provincialRfq>('./province-rfq'),
 }));
 
 jest.mock('../test/supplier-stub', () => ({
   __esModule: true,
-  ...jest.requireActual<typeof import('../test/supplier-stub')>('../test/supplier-stub'),
+  ...jest.requireActual<typeof supplierStub>('../test/supplier-stub'),
 }));
 
 const now = new Date('2026-12-01T00:00:00Z');
@@ -433,7 +433,7 @@ const memberships = jest.fn();
 const evidence = jest.fn();
 const evaluation = jest.fn();
 const qualify = jest.fn();
-const readQuotations = jest.fn();
+const dispatch = jest.fn();
 const evidenceToken = Symbol('test-rfq-evidence');
 
 class OpeningMembershipsProbe {
@@ -467,6 +467,13 @@ class EvaluationProbe {
     qualify(caller.organizationId, id, quotationId, getContext().userId);
     return this.client.unavailable();
   }
+
+  accessEvaluation(id: string, operation: 'evaluation' | 'evaluate'): never {
+    const caller = this.access.assertRfqCaller();
+    this.access.assertRfqBuyerRole(caller, operation === 'evaluation' ? 'read' : 'command');
+    dispatch(caller.organizationId, id, operation, getContext().userId);
+    return this.client.unavailable();
+  }
 }
 
 @Controller({ path: 'rfqs', version: '1' })
@@ -478,6 +485,18 @@ class EvaluationControllerProbe {
   check(@Param('id') id: string, @Body('quotationId') quotationId: string): never {
     return this.evaluation.check(id, quotationId);
   }
+
+  @RequirePlatformUserId()
+  @Get(':id/evaluation')
+  read(@Param('id') id: string): never {
+    return this.evaluation.accessEvaluation(id, 'evaluation');
+  }
+
+  @RequirePlatformUserId()
+  @Post(':id/evaluate')
+  freeze(@Param('id') id: string): never {
+    return this.evaluation.accessEvaluation(id, 'evaluate');
+  }
 }
 
 @Injectable()
@@ -488,10 +507,10 @@ class OpeningProbe {
     @Inject(RFQ_KEY_PROVIDER) private readonly keys: EnvKekProvider,
   ) {}
 
-  read(id: string, operation: 'quotations' | 'comparison'): never {
+  read(id: string): never {
     const caller = this.access.assertRfqCaller();
     this.access.assertRfqBuyerRole(caller, 'read');
-    readQuotations(caller.organizationId, id, operation, getContext().userId);
+    dispatch(caller.organizationId, id, 'quotations', getContext().userId);
     throw RastaError.upstreamUnavailable('rfq-quotations');
   }
 
@@ -510,13 +529,7 @@ class OpeningControllerProbe {
   @RequirePlatformUserId()
   @Get(':id/quotations')
   quotations(@Param('id') id: string): never {
-    return this.opening.read(id, 'quotations');
-  }
-
-  @RequirePlatformUserId()
-  @Get(':id/comparison')
-  comparison(@Param('id') id: string): never {
-    return this.opening.read(id, 'comparison');
+    return this.opening.read(id);
   }
 
   @RequirePlatformUserId()
@@ -609,10 +622,33 @@ class ServiceControllerProbe extends EvaluationControllerProbe {}
 @SkipTenantScope('synthetic invalid RFQ registration')
 class UnscopedControllerProbe extends EvaluationControllerProbe {}
 
+class WrongFreezeVerbProbe extends EvaluationControllerProbe {
+  @RequirePlatformUserId()
+  @Get(':id/evaluate')
+  override freeze(id: string): never {
+    return super.freeze(id);
+  }
+}
+
+class ExtraComparisonProbe extends OpeningControllerProbe {
+  @RequirePlatformUserId()
+  @Get(':id/comparison')
+  comparison(): never {
+    throw new Error('Unexpected dispatch');
+  }
+}
+
+it('rejects an opening controller that also exposes comparison', async () => {
+  await expect(
+    bootProfile(mixed, { ...probeRegistration, openingController: ExtraComparisonProbe }),
+  ).rejects.toThrow(missingRegistration);
+});
+
 it.each([
   { reason: 'duplicate controller', controller: OpeningControllerProbe },
   { reason: 'service in place of a controller', controller: EvidenceProbe },
   { reason: 'missing route', controller: EmptyControllerProbe },
+  { reason: 'wrong freeze verb', controller: WrongFreezeVerbProbe },
   { reason: 'missing platform user requirement', controller: UnlinkedControllerProbe },
   { reason: 'public route', controller: PublicControllerProbe },
   { reason: 'service route', controller: ServiceControllerProbe },
@@ -695,6 +731,29 @@ it.each([
   expect(() => AppModule.forRoot(startup)).toThrow(missingRegistration);
 });
 
+async function assertProtectedRoutes(app: INestApplication, id: string): Promise<void> {
+  const api = request(app.getHttpServer());
+  const unlinked = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: null });
+  for (const action of ['open-quotations', 'evaluations', 'evaluate']) {
+    const path = `/v1/rfqs/${id}/${action}`;
+    await api.post(path).expect(401);
+    await api
+      .post(path)
+      .set('Authorization', `Bearer ${unlinked}`)
+      .set('Idempotency-Key', key())
+      .expect(403);
+  }
+  for (const action of ['quotations', 'evaluation']) {
+    const path = `/v1/rfqs/${id}/${action}`;
+    await api.get(path).expect(401);
+    await api.get(path).set('Authorization', `Bearer ${unlinked}`).expect(403);
+  }
+  await api
+    .get(`/v1/rfqs/${id}/comparison`)
+    .set('Authorization', `Bearer ${firstBuyer}`)
+    .expect(404);
+}
+
 it.each([
   { modules: mixed, enabled: true, register: true },
   { modules: ['parts', 'procurement', 'rfq'], enabled: true, register: true },
@@ -717,46 +776,42 @@ it.each([
     );
     running = app;
     expect(resolveRegistration).toHaveBeenCalledTimes(Number(enabled));
-    const api = request(app.getHttpServer());
     const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
     const quotationId = 'QUO_PRIVATE_SYNTHETIC_1';
     const body = { quotationId, kind: 'QUALIFICATION', qualified: true };
     const opening = { expectedVersion: 1 };
-    for (const action of ['open-quotations', 'evaluations']) {
-      await api.post(`/v1/rfqs/${id}/${action}`).expect(401);
-    }
-    for (const action of ['quotations', 'comparison']) {
-      await api.get(`/v1/rfqs/${id}/${action}`).expect(401);
-    }
-    const unlinked = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: null });
+    await assertProtectedRoutes(app, id);
     for (const [caller, status] of [
       [client({ app }, 'unknown'), 401],
-      [client({ app }, unlinked), 403],
       [client({ app }, actor(bidderId, ['SUPPLIER'])), 403],
       [client({ app }, firstBuyer, { 'X-Organization-Id': bidderId }), 403],
     ] as const) {
       await caller.openQuotations(id, opening).expect(status);
       await caller.recordEvaluation(id, body).expect(status);
       await caller.quotations(id).expect(status);
-      await caller.comparison(id).expect(status);
+      await caller.evaluation(id).expect(status);
+      await caller.evaluate(id, opening).expect(status);
     }
     const reader = client({ app }, buyer(buyerId));
     await reader.openQuotations(id, opening).expect(403);
     await reader.recordEvaluation(id, body).expect(403);
+    await reader.evaluate(id, opening).expect(403);
     expect(check).not.toHaveBeenCalled();
     expect(qualify).not.toHaveBeenCalled();
-    expect(readQuotations).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
     expect(configured).not.toHaveBeenCalled();
 
     // Routing probes stop at the dependency boundary without returning any buyer data.
     for (const token of [firstBuyer, secondBuyer]) {
       const caller = client({ app }, token);
       const evaluationKey = key();
+      const freezeKey = key();
       for (const operation of [
         () => caller.openQuotations(id, opening),
         () => caller.recordEvaluation(id, body, evaluationKey),
         () => caller.quotations(id),
-        () => caller.comparison(id),
+        () => caller.evaluation(id),
+        () => caller.evaluate(id, opening, freezeKey),
       ]) {
         const result = await operation().expect(enabled ? 503 : 403);
         expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
@@ -764,15 +819,20 @@ it.each([
         expect(result.text).not.toContain(quotationId);
         expect(result.body).not.toHaveProperty('items');
       }
-      if (!enabled) await caller.recordEvaluation(id, body, evaluationKey).expect(403);
+      if (!enabled) {
+        await caller.recordEvaluation(id, body, evaluationKey).expect(403);
+        await caller.evaluate(id, opening, freezeKey).expect(403);
+      }
     }
-    expect(readQuotations.mock.calls).toEqual(
+    expect(dispatch.mock.calls).toEqual(
       enabled
         ? [
             [buyerId, id, 'quotations', 'U1'],
-            [buyerId, id, 'comparison', 'U1'],
+            [buyerId, id, 'evaluation', 'U1'],
+            [buyerId, id, 'evaluate', 'U1'],
             [buyerId, id, 'quotations', 'U2'],
-            [buyerId, id, 'comparison', 'U2'],
+            [buyerId, id, 'evaluation', 'U2'],
+            [buyerId, id, 'evaluate', 'U2'],
           ]
         : [],
     );
@@ -1063,6 +1123,17 @@ const reviewedProfiles =
   process.env.REQUIRE_REVIEWED_RFQ === '1' || provincialRfq.reviewedRfqRegistration()
     ? describe
     : describe.skip;
+reviewedProfiles.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }) => {
+  it('boots with the reviewed controllers and protects opening, evaluation and freeze', async () => {
+    const { app, repository, enqueue } = await bootProfile(modules);
+    running = app;
+    await assertProtectedRoutes(app, 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA');
+    expect(repository.lockRfq).not.toHaveBeenCalled();
+    expect(repository.moveRfq).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+});
+
 reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules }) => {
   it.each(['bidder conflict', 'buyer revocation'])(
     'refuses a new %s with the same token',
