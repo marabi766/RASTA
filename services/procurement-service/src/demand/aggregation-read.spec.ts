@@ -689,6 +689,102 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       return { ...state, app, repo, end, enqueue, send, now };
     }
 
+    type Selection = Pick<DemandAggregation, 'id' | 'organizationId' | 'productId' | 'status'>;
+    const selection: Selection = {
+      id: open.id,
+      organizationId: open.organizationId,
+      productId: submit.productId,
+      status: 'OPEN',
+    };
+
+    async function setupOpenLock(rows: readonly Selection[], reread: Selection | null) {
+      const state = await setup();
+      const { app, client, repo } = state;
+      const repository = new DemandRepository(app.get(PrismaService));
+      repo.lockOpenWindow.mockImplementation(repository.lockOpenWindow.bind(repository));
+      client.$queryRaw.mockImplementation(async (sql) =>
+        sql.join('?').includes('FROM demand_aggregation') ? [...rows] : [{ held: 1 }],
+      );
+      const findFirst = jest.fn().mockResolvedValue(reread);
+      Object.assign(client, { demandAggregation: { findFirst } });
+      return { ...state, findFirst };
+    }
+
+    if (path === 'join') {
+      it.each([
+        ['duplicate lock', [selection, selection], undefined],
+        ['missing lock ID', [{ ...selection, id: '' }], undefined],
+        ['foreign lock', [{ ...selection, organizationId: 'ORG-B' }], undefined],
+        ['wrong product lock', [{ ...selection, productId: 'PRD_other' }], undefined],
+        ['closed lock', [{ ...selection, status: 'READY' }], undefined],
+        ['missing reread', [selection], null],
+        ['swapped ID', [selection], { ...open, id: 'AGG_other' }],
+        ['swapped tenant', [selection], { ...open, organizationId: 'ORG-B' }],
+        ['swapped product', [selection], { ...open, productId: 'PRD_other' }],
+        ['closed reread', [selection], { ...open, status: 'READY' }],
+      ] as const)('rejects an inconsistent OPEN selection (%s)', async (_label, rows, reread) => {
+        const { app, repo, findFirst, end, enqueue, send, idempotencyKey } = await setupOpenLock(
+          rows,
+          reread === undefined ? open : reread,
+        );
+        try {
+          const response = await send().expect(409);
+          expect(response.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+          for (const value of ['ORG-B', 'PRD_other', 'AGG_other', open.id, submit.note])
+            expect(response.text).not.toContain(value);
+          expect(findFirst).toHaveBeenCalledTimes(reread === undefined ? 0 : 1);
+          for (const effect of [
+            repo.openWindow,
+            end,
+            repo.insertDemand,
+            repo.join,
+            enqueue,
+            idempotencyKey.updateMany,
+          ])
+            expect(effect).not.toHaveBeenCalled();
+          expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+        } finally {
+          await app.close();
+        }
+      });
+    }
+
+    if (path === 'join' || path === 'open') {
+      it('creates only on empty selection and otherwise joins the locked OPEN window', async () => {
+        const { app, client, repo, findFirst, enqueue, send } = await setupOpenLock(
+          opens ? [] : [selection],
+          open,
+        );
+        try {
+          const response = await send().expect(201);
+          const locks = client.$queryRaw.mock.calls.filter(([sql]) =>
+            sql.join('?').includes('FROM demand_aggregation'),
+          );
+          expect(locks).toHaveLength(1);
+          const [sql, ...values] = locks[0]!;
+          expect(sql.join('?').replace(/\s+/g, ' ').trim()).toBe(
+            'SELECT id, organization_id AS "organizationId", product_id AS "productId", status ' +
+              "FROM demand_aggregation WHERE organization_id = ? AND product_id = ? AND status = 'OPEN' FOR UPDATE",
+          );
+          expect(values).toEqual([buyer.organizationId, submit.productId]);
+          expect(findFirst).toHaveBeenCalledTimes(opens ? 0 : 1);
+          if (!opens) expect(findFirst).toHaveBeenCalledWith({ where: selection });
+          expect(repo.openWindow).toHaveBeenCalledTimes(opens ? 1 : 0);
+          const aggregationId = opens ? repo.openWindow.mock.calls[0]![1].id : selection.id;
+          expect(response.body.aggregationId).toBe(aggregationId);
+          expect(repo.join).toHaveBeenCalledWith(
+            client,
+            expect.objectContaining({ ...selection, id: aggregationId }),
+            submit.quantity,
+            open.openedAt,
+          );
+          expect(enqueue).toHaveBeenCalledTimes(1);
+        } finally {
+          await app.close();
+        }
+      });
+    }
+
     async function setupJoin() {
       const state = await setup();
       const { app, client, repo } = state;

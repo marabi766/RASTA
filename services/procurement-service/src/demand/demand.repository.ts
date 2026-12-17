@@ -38,13 +38,39 @@ export class DemandRepository {
     organizationId: string,
     productId: string,
   ): Promise<DemandAggregation | null> {
-    const locked = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM demand_aggregation
+    type Selection = Pick<DemandAggregation, 'id' | 'organizationId' | 'productId' | 'status'>;
+    const locked = await tx.$queryRaw<Selection[]>`
+      SELECT id, organization_id AS "organizationId", product_id AS "productId", status
+      FROM demand_aggregation
       WHERE organization_id = ${organizationId} AND product_id = ${productId} AND status = 'OPEN'
       FOR UPDATE`;
-    const id = locked[0]?.id;
-    if (!id) return null;
-    return tx.demandAggregation.findFirst({ where: { organizationId, id } });
+    // Only an empty lock result permits creation. A lost or substituted row must abort submission.
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (
+      locked.length !== 1 ||
+      typeof row?.id !== 'string' ||
+      !row.id.trim() ||
+      row.organizationId !== organizationId ||
+      row.productId !== productId ||
+      row.status !== 'OPEN'
+    ) {
+      throw new RastaError('OPTIMISTIC_LOCK_FAILED', 'Inconsistent open demand aggregation lock');
+    }
+
+    const { id } = row;
+    const window = await tx.demandAggregation.findFirst({
+      where: { organizationId, productId, id, status: 'OPEN' },
+    });
+    if (
+      window?.id !== id ||
+      window.organizationId !== organizationId ||
+      window.productId !== productId ||
+      window.status !== 'OPEN'
+    ) {
+      throw RastaError.optimisticLockFailed('DemandAggregation', id);
+    }
+    return window;
   }
 
   /** Reread only the caller's locked window. A later read could see a row the lock missed. */
