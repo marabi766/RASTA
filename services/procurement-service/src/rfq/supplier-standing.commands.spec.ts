@@ -374,6 +374,23 @@ it('cannot publish or complete a claim when the inserted RFQ is missing', async 
   expect(f.fence.complete).not.toHaveBeenCalled();
 });
 
+it.each(['issuedAt', 'quotationClosingAt'] as const)(
+  'rejects an in-place mutation of %s during RFQ insertion',
+  async (field) => {
+    const f = issueFixture();
+    const insert = f.rfqs.insertRfq.getMockImplementation()!;
+    f.rfqs.insertRfq.mockImplementationOnce((tx: unknown, input: NewRfq) => {
+      input[field].setTime(Date.parse(later));
+      return insert(tx, input);
+    });
+
+    await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.rfqs.buyerRecord).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
+  },
+);
+
 it.each([
   ['generated ID', { id: 'RFQ_OTHER' }],
   ['buyer', { organizationId: 'ORG-FOREIGN' }],
@@ -434,6 +451,7 @@ it('accepts the same invitees in storage order and binds the receipt to the issu
     f.demandAggregation.findFirst.mock.invocationCallOrder[0]!,
   );
   const event = rfqIssuedPayloadSchema.parse(f.publisher.enqueue.mock.calls[0]![1].payload);
+  expect(event).toMatchObject({ issuedAt: at, quotationClosingAt: closing });
   expect(receipt).toMatchObject({
     id: input.id,
     organizationId: buyer,
