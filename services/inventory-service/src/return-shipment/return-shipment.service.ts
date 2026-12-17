@@ -8,7 +8,7 @@ import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { Command } from '../shared/command';
 import { CommandRunner } from '../shared/command-runner';
-import { pageOf, type CursorPage } from '../shared/dto';
+import { pageOf, quantitySchema, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
 import { ENV } from '../tokens';
 import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
@@ -29,6 +29,7 @@ import {
 } from './return-shipment.repository';
 import {
   dispatchReservationIdSchema,
+  MAX_RETURN_SHIPMENT_LINES,
   RETURN_SHIPMENT_STATES,
   returnShipmentViewSchema,
 } from './dto';
@@ -614,12 +615,13 @@ export class ReturnShipmentService {
         );
       }
 
-      // Arithmetic second: per line, exactly what was received goes somewhere.
+      // Only a complete receipt can establish that nothing arrived.
       const lines = (await this.shipments.linesOf([locked], tx)).get(locked.id) ?? [];
+      const received = verifiedReceipts(lines, locked.lineCount);
 
       // Nothing arrived: what that resolves to is not decided (Q-133 (4)), so it is resolved —
       // with no disposition — only where the deployment says so, and otherwise refused by name.
-      const nothingReceived = lines.every((line) => (line.receivedQuantity ?? 0) === 0);
+      const nothingReceived = [...received.values()].every((quantity) => quantity === 0);
       if (nothingReceived && !this.env.INVENTORY_RETURN_RESOLVE_NOTHING_RECEIVED) {
         throw refusal(
           'returnShipment',
@@ -630,14 +632,13 @@ export class ReturnShipmentService {
         );
       }
 
-      const known = new Set(lines.map((line) => line.orderLineId));
       const sent = new Map<string, number>();
       for (const row of dto.dispositions) {
         sent.set(row.orderLineId, (sent.get(row.orderLineId) ?? 0) + row.quantity);
       }
       const balanced =
-        [...sent.keys()].every((orderLineId) => known.has(orderLineId)) &&
-        lines.every((line) => (sent.get(line.orderLineId) ?? 0) === (line.receivedQuantity ?? 0));
+        [...sent.keys()].every((orderLineId) => received.has(orderLineId)) &&
+        [...received].every(([orderLineId, quantity]) => (sent.get(orderLineId) ?? 0) === quantity);
       if (!balanced) {
         throw refusal(
           'returnShipment',
@@ -834,6 +835,33 @@ function senderCannotMove(): RastaError {
   return RastaError.forbidden(
     'A return shipment is moved by the owner of its destination warehouse; its sender reads it',
   );
+}
+
+function verifiedReceipts(
+  lines: readonly ReturnShipmentLineRow[],
+  lineCount: number,
+): ReadonlyMap<string, number> {
+  const received = new Map<string, number>();
+  const ids = new Set<string>();
+  if (lines.length !== lineCount || lineCount < 1 || lineCount > MAX_RETURN_SHIPMENT_LINES) {
+    throw RastaError.internal('Return shipment receipt could not be verified');
+  }
+  for (const { id, orderLineId, expectedQuantity, receivedQuantity } of lines) {
+    if (
+      ids.has(id) ||
+      received.has(orderLineId) ||
+      !quantitySchema.safeParse(expectedQuantity).success ||
+      receivedQuantity === null ||
+      !Number.isInteger(receivedQuantity) ||
+      receivedQuantity < 0 ||
+      receivedQuantity > expectedQuantity
+    ) {
+      throw RastaError.internal('Return shipment receipt could not be verified');
+    }
+    ids.add(id);
+    received.set(orderLineId, receivedQuantity);
+  }
+  return received;
 }
 
 /** What every return-shipment event says about the shipment (`@rasta/contracts`, inventory-returns). */
