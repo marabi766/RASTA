@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 
 import { MAX_QUANTITY, demandFormSchema } from '@/lib/demand-commands';
 import { toLatinDigits } from '@/lib/format';
-import { Alert } from '@/ui';
+import { Alert, Button } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../ProcurementFacts';
 
 export interface AggregationSnapshot {
@@ -67,10 +67,12 @@ export function AggregationPreview({
   snapshot,
   productId,
   quantity,
+  onFill,
 }: {
   snapshot: AggregationSnapshot;
   productId: string;
   quantity: string;
+  onFill: (form: HTMLFormElement, amount: number) => void;
 }): React.JSX.Element | null {
   const open = useWindowOpen(snapshot.closesAt);
   if (productId !== snapshot.productId) return null;
@@ -82,6 +84,8 @@ export function AggregationPreview({
     );
   }
 
+  // Replace the draft with the snapshot shortfall, regardless of earlier edits.
+  const shortfall = snapshot.minQuantity - snapshot.totalQuantity;
   return (
     <section aria-label="برآورد تجمیع" className="grid gap-3 rounded-lg border border-border p-3">
       <dl className="grid gap-3 sm:grid-cols-3">
@@ -91,6 +95,21 @@ export function AggregationPreview({
           <ProcurementTime value={snapshot.closesAt} />
         </Fact>
       </dl>
+      {shortfall > 0 && (
+        <Button
+          type="button"
+          tone="secondary"
+          className="justify-self-start"
+          onClick={({ currentTarget }) => {
+            // A background tab may still show the button after the deadline.
+            if (currentTarget.form && Date.now() < Date.parse(snapshot.closesAt)) {
+              onFill(currentTarget.form, shortfall);
+            }
+          }}
+        >
+          درج مقدار باقی‌مانده تا آستانه ({formatCount(shortfall)})
+        </Button>
+      )}
       <div role="status" aria-atomic="true">
         {projection(snapshot, quantity)}
       </div>

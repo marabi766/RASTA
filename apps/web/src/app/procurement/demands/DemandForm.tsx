@@ -90,11 +90,25 @@ export function DemandForm({
       : undefined;
 
   function updateDraft(event: React.ChangeEvent<HTMLInputElement>): void {
-    const fields = event.currentTarget.form?.elements;
-    const product = fields?.namedItem('productId');
-    const quantity = fields?.namedItem('quantity');
+    const form = event.currentTarget.form;
+    if (form) syncDraft(form);
+  }
+
+  function syncDraft(form: HTMLFormElement, fill?: number): void {
+    const product = form.elements.namedItem('productId');
+    const quantity = form.elements.namedItem('quantity');
+    const productId = product instanceof HTMLInputElement ? product.value : '';
+    if (
+      fill !== undefined &&
+      productId === preview?.productId &&
+      quantity instanceof HTMLInputElement &&
+      !quantity.disabled
+    ) {
+      quantity.value = String(fill);
+      quantity.focus();
+    }
     setDraft({
-      productId: product instanceof HTMLInputElement ? product.value : '',
+      productId,
       quantity: quantity instanceof HTMLInputElement ? quantity.value : '',
     });
   }
@@ -206,6 +220,7 @@ export function DemandForm({
             draft?.productId ?? (state.kind === 'IDLE' ? preview.productId : values.productId)
           }
           quantity={draft?.quantity ?? values.quantity}
+          onFill={syncDraft}
         />
       )}
 

@@ -80,8 +80,13 @@ const open: AggregationRecord = {
   rfqId: null,
   version: 1,
 };
-const expired = {
+const short = {
   ...open,
+  totalQuantity: 7,
+  setting: { ...open.setting, minQuantity: 10 },
+};
+const expired = {
+  ...short,
   openedAt: new Date(now - 3 * hour).toISOString(),
   closesAt: open.openedAt,
 };
@@ -105,6 +110,7 @@ function editQuantity(value: string): void {
 }
 
 const previewName = { name: 'برآورد تجمیع' };
+const fillName = { name: /درج مقدار باقی‌مانده تا آستانه/ };
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -210,12 +216,67 @@ it('projects below, at and above the authorized threshold without sending a comm
   expect(submitDemand).not.toHaveBeenCalled();
 });
 
+it('fills the editable shortfall from 7 to 10 without submitting or changing the retry fields', async () => {
+  jest.mocked(callGateway).mockResolvedValue({ data: short, correlationId: 'detail' });
+  render(await page());
+  const draft = form();
+  const before = new FormData(draft);
+  expect(before.get('quantity')).toBe('');
+  const submit = jest.fn();
+  draft.addEventListener('submit', submit);
+  const panel = within(screen.getByRole('region', previewName));
+  const fill = panel.getByRole('button', fillName);
+  expect(fill.textContent).toContain('۳');
+  fireEvent.click(fill);
+  expect(new FormData(draft).getAll('quantity')).toEqual(['3']);
+  expect(panel.getByText('جمع برآوردی با نیاز شما').nextElementSibling?.textContent).toBe('۱۰');
+  expect(panel.getByText('مقدار باقی‌مانده تا آستانه').nextElementSibling?.textContent).toBe('۰');
+  editQuantity('۲');
+  expect(new FormData(draft).get('quantity')).toBe('۲');
+  expect(panel.getByText('جمع برآوردی با نیاز شما').nextElementSibling?.textContent).toBe('۹');
+  fireEvent.click(fill);
+  const after = new FormData(draft);
+  expect(after.get('quantity')).toBe('3');
+  for (const field of ['productId', CSRF_FIELD, SUBMISSION_FIELD, REPLAY_FIELD]) {
+    expect(after.getAll(field)).toEqual(before.getAll(field));
+  }
+  expect(submit).not.toHaveBeenCalled();
+  expect(submitDemand).not.toHaveBeenCalled();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([10, 11])('offers no fill when the total %i meets or exceeds 10', async (totalQuantity) => {
+  jest.mocked(callGateway).mockResolvedValue({
+    data: { ...short, totalQuantity },
+    correlationId: 'detail',
+  });
+  render(await page());
+  expect(screen.getByRole('region', previewName)).toBeTruthy();
+  expect(screen.queryByRole('button', fillName)).toBeNull();
+  expect(new FormData(form()).get('quantity')).toBe('');
+});
+
+it('rechecks the actual form product on click even without a change event', async () => {
+  jest.mocked(callGateway).mockResolvedValue({ data: short, correlationId: 'detail' });
+  render(await page());
+  const draft = form();
+  draft.querySelector<HTMLInputElement>('[name="productId"]')!.value =
+    'PRD_01J00000000000000000000002';
+  fireEvent.click(screen.getByRole('button', fillName));
+  expect(new FormData(draft).get('quantity')).toBe('');
+  expect(screen.queryByRole('region', previewName)).toBeNull();
+  expect(submitDemand).not.toHaveBeenCalled();
+});
+
 it('drops the estimate on a product mismatch and starts a fresh draft for a changed product', async () => {
+  jest.mocked(callGateway).mockResolvedValue({ data: short, correlationId: 'detail' });
   const view = render(await page());
   editQuantity('2');
+  expect(screen.getByRole('button', fillName)).toBeTruthy();
   expect(screen.getByText('جمع برآوردی با نیاز شما')).toBeTruthy();
   const productId = 'PRD_01J00000000000000000000002';
   fireEvent.change(form().querySelector('[name="productId"]')!, { target: { value: productId } });
+  expect(screen.queryByRole('button', fillName)).toBeNull();
   editQuantity('4');
   expect(screen.queryByRole('region', previewName)).toBeNull();
   jest
@@ -228,9 +289,26 @@ it('drops the estimate on a product mismatch and starts a fresh draft for a chan
   expect(submitDemand).not.toHaveBeenCalled();
 });
 
+it('ignores a fill click at the deadline before the timer runs', async () => {
+  jest.useFakeTimers({ now });
+  try {
+    jest.mocked(callGateway).mockResolvedValue({ data: short, correlationId: 'detail' });
+    render(await page());
+    editQuantity('1');
+    const fill = screen.getByRole('button', fillName);
+    jest.setSystemTime(new Date(short.closesAt));
+    fireEvent.click(fill);
+    expect(new FormData(form()).get('quantity')).toBe('1');
+    expect(submitDemand).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it('retires the estimate at the closing instant even if the buyer stops typing', async () => {
   jest.useFakeTimers({ now });
   try {
+    jest.mocked(callGateway).mockResolvedValue({ data: short, correlationId: 'detail' });
     render(await page());
     editQuantity('۱');
     expect(screen.getByText('جمع برآوردی با نیاز شما')).toBeTruthy();
@@ -238,6 +316,7 @@ it('retires the estimate at the closing instant even if the buyer stops typing',
       jest.advanceTimersByTime(hour);
     });
     expect(screen.queryByRole('region', previewName)).toBeNull();
+    expect(screen.queryByRole('button', fillName)).toBeNull();
     expect(screen.getByText(/مهلت این پنجره گذشته است/)).toBeTruthy();
     editQuantity('2');
     expect(screen.queryByRole('region', previewName)).toBeNull();
@@ -255,20 +334,22 @@ it('includes the opening instant and excludes the closing instant', () => {
 
 it.each([
   ['expired before sweep', expired],
-  ['closed', { ...expired, status: 'READY', closedAt: expired.closesAt }],
+  ['closed', { ...expired, totalQuantity: 10, status: 'READY', closedAt: expired.closesAt }],
+  ['lapsed', { ...expired, status: 'LAPSED', closedAt: expired.closesAt }],
   [
     'future',
     { ...open, openedAt: open.closesAt, closesAt: new Date(now + 3 * hour).toISOString() },
   ],
   ['invalid product', { ...open, productId: 'other' }],
-  ['foreign organization', { ...open, organizationId: 'ORG-B' }],
-  ['another window', { ...open, id: 'AGG-2' }],
+  ['foreign organization', { ...short, organizationId: 'ORG-B' }],
+  ['another window', { ...short, id: 'AGG-2' }],
 ] as const)('suppresses the shortcut and rejects a stale link for %s', async (_label, row) => {
   jest.mocked(callGateway).mockResolvedValue({ data: row, correlationId: 'detail' });
   const view = render(await detail());
   expect(screen.queryByRole('link', { name: actionName })).toBeNull();
   view.rerender(await page());
   expect(screen.queryByRole('button', { name: 'ثبت نیاز' })).toBeNull();
+  expect(screen.queryByRole('button', fillName)).toBeNull();
   expect(screen.queryByRole('region', previewName)).toBeNull();
   expect(screen.getByText('باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد.')).toBeTruthy();
   expect(view.container.textContent).not.toContain(row.productId);
