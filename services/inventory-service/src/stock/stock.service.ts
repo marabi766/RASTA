@@ -22,7 +22,7 @@ import type {
 } from './dto';
 import { stockChangeViewSchema } from './dto';
 import { stockFacts } from './facts';
-import { StockRepository } from './stock.repository';
+import { type StockItemRow, StockRepository } from './stock.repository';
 import { toStockItemView, toStockMovementView } from './views';
 
 /**
@@ -62,9 +62,7 @@ export class StockService {
   async assertCanAdjust(stockItemId: string): Promise<void> {
     const { organizationId } = this.access.assertOperator();
     const item = await this.stock.findItem(organizationId, stockItemId);
-    if (!item || item.organizationId !== organizationId || item.id !== stockItemId) {
-      throw RastaError.notFound('StockItem', stockItemId);
-    }
+    assertStockIdentity(item, organizationId, stockItemId);
   }
 
   /** Stock arrived: on hand grows. The stock item is created on its product's first receipt. */
@@ -88,7 +86,11 @@ export class StockService {
           at: createdAt,
         });
         const locked = await this.stock.lock(tx, acting.organizationId, itemId);
-        if (!locked) throw RastaError.notFound('StockItem', itemId);
+        assertStockIdentity(locked, acting.organizationId, itemId);
+        // The receipt names the warehouse and product independently of ensureItem's ID.
+        if (locked.warehouseId !== dto.warehouseId || locked.productId !== dto.productId) {
+          throw RastaError.notFound('StockItem', itemId);
+        }
         const candidates = await this.expiry.lockCandidates(tx, locked);
         return { locked, candidates };
       },
@@ -167,7 +169,7 @@ export class StockService {
       stockOverdrawn,
       async (tx) => {
         const locked = await this.stock.lock(tx, acting.organizationId, dto.stockItemId);
-        if (!locked) throw RastaError.notFound('StockItem', dto.stockItemId);
+        assertStockIdentity(locked, acting.organizationId, dto.stockItemId);
         const candidates = await this.expiry.lockCandidates(tx, locked);
         return { locked, candidates };
       },
@@ -350,6 +352,18 @@ export class StockService {
     if (!stockChangeViewSchema.safeParse(stored).success || !isDeepStrictEqual(stored, expected)) {
       throw invalidReplay();
     }
+  }
+}
+
+type StockIdentity = Pick<StockItemRow, 'organizationId' | 'id'>;
+
+function assertStockIdentity(
+  item: StockIdentity | null,
+  organizationId: string,
+  stockItemId: string,
+): asserts item is StockIdentity {
+  if (!item || item.organizationId !== organizationId || item.id !== stockItemId) {
+    throw RastaError.notFound('StockItem', stockItemId);
   }
 }
 
