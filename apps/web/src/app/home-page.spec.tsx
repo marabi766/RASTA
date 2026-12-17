@@ -29,6 +29,11 @@ jest.mock('next/navigation', () => ({
     throw new Error(`NEXT_REDIRECT:${url}`);
   },
 }));
+jest.mock('@/server/env', () => {
+  const { randomBytes } = jest.requireActual<typeof import('node:crypto')>('node:crypto');
+  const WEB_SESSION_SECRET = randomBytes(32).toString('hex');
+  return { webServerEnv: () => ({ WEB_SESSION_SECRET }) };
+});
 jest.mock('@/server/current-session', () => ({
   currentSession: async () => ({
     subject: 'USR_1',
@@ -213,7 +218,7 @@ describe('the page', () => {
 });
 
 describe('organization purchasing shortcuts', () => {
-  it('links the authorized buyer directly to the parts market, orders and pooled demand', async () => {
+  it('keeps receipt confirmation beside orders and before pooled demand for a buyer', async () => {
     mockToken.current = tokenFor(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
     mockNavigation.push(
       { href: '/orders', label: 'سفارش‌ها' },
@@ -223,9 +228,13 @@ describe('organization purchasing shortcuts', () => {
     user = makeUser();
     const { container } = await renderHome();
     const links = Array.from(container.querySelectorAll('[aria-labelledby="home-shortcuts"] a'));
-    expect(links.slice(0, 3).map((a) => a.getAttribute('href'))).toEqual([
-      '/marketplace', '/orders', '/procurement/demands',
+    expect(links.slice(0, 4).map((a) => a.getAttribute('href'))).toEqual([
+      '/marketplace',
+      '/orders',
+      expect.stringMatching(/^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/),
+      '/procurement/demands',
     ]);
+    expect(links[2]?.getAttribute('aria-label')).toBe('سفارش‌های در انتظار تأیید دریافت');
   });
   it('never adds buyer actions for an auditor', async () => {
     mockToken.current = tokenFor(['AUDITOR']);
@@ -233,6 +242,7 @@ describe('organization purchasing shortcuts', () => {
     user = makeUser();
     const { container } = await renderHome();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]')).toBeNull();
+    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/orders?"]')).toBeNull();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]')).toBeNull();
   });
 });

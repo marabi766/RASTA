@@ -12,6 +12,7 @@ import {
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
+import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
@@ -42,9 +43,10 @@ import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const HOME_SHORTCUT_LIMIT = 6;
+const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', SUPPLIER_CONFIRMATIONS, SELLER_OFFERS,
+  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SELLER_OFFERS,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
@@ -62,6 +64,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
+  [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
@@ -124,18 +127,25 @@ export default async function HomePage() {
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const seller = visibleDestinations.has(SELLER_OFFERS);
-  const supplierQueue = actingOrganization && seller && visibleDestinations.has('/orders')
-    ? {
+  const queues = new Map<string, { href: string; label: string }>();
+  if (actingOrganization && visibleDestinations.has('/orders')) {
+    if (canPlaceOrder(roles)) {
+      queues.set(BUYER_RECEIPTS, {
+        href: pageHref(session, '/orders', { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' }),
+        label: 'سفارش‌های در انتظار تأیید دریافت',
+      });
+    }
+    if (seller) {
+      queues.set(SUPPLIER_CONFIRMATIONS, {
         href: pageHref(session, '/orders', { role: 'SUPPLIER', status: 'FUNDS_HELD' }),
         label: 'سفارش‌های در انتظار تأیید فروشنده',
-      }
-    : undefined;
-  // Keep both confidential RFQ shortcuts reachable alongside seller tools.
-  const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + (supplierQueue ? 1 : 0);
+      });
+    }
+  }
+  // Keep both confidential RFQ shortcuts reachable alongside order queues and seller tools.
+  const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size;
   const shortcuts = workOrder.flatMap(href => {
-    const item = href === SUPPLIER_CONFIRMATIONS
-      ? supplierQueue
-      : navigation.find(entry => (entry.destination ?? entry.href) === href);
+    const item = queues.get(href) ?? navigation.find(entry => (entry.destination ?? entry.href) === href);
     if (!item) return [];
     const label = href === '/marketplace' ? 'بازارگاه قطعات'
       : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
@@ -216,7 +226,7 @@ export default async function HomePage() {
           <h2 id="home-shortcuts" className="text-lg font-bold text-content">دسترسی سریع</h2>
           <ul className={styles.shortcutGrid}>
             {shortcuts.map(({ href, label, destination }) => {
-              const Icon = destination === SUPPLIER_CONFIRMATIONS ? ClipboardCheck : portalNavAppearance(destination)?.icon;
+              const Icon = queues.has(destination) ? ClipboardCheck : portalNavAppearance(destination)?.icon;
               const descriptionId = `shortcut-${destination.replace(/^\//, '').replace(/[^a-z0-9-]/g, '-')}`;
               return (
                 <li key={href}>
