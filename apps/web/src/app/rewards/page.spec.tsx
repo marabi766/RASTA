@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
+import { pageContext, pageHref } from '@/server/page-context';
 import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -10,7 +11,10 @@ import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
-  webServerEnv: () => ({ API_GATEWAY_URL: 'http://gateway.test:3000' }),
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 'test-only-rewards-page-context',
+  }),
 }));
 jest.mock('@/server/credential-fetch', () => ({
   ...jest.requireActual<typeof import('@/server/credential-fetch')>('@/server/credential-fetch'),
@@ -33,6 +37,7 @@ const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
 const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
 const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
+const expandedUrl = rewardsUrl + '?limit=100';
 const asOf = '2026-04-04T10:00:00.000Z';
 const noRule = {
   ...owner,
@@ -120,6 +125,7 @@ const recentWindow = Array.from({ length: 25 }, (_, index) => ({
   ...grant,
   id: 'private-recent-' + index,
 }));
+const olderGrant = { ...grant, points: 47, grantedAt: '2026-03-01T10:00:00.000Z' };
 
 function member(roles: string[] = ['DRIVER'], claims: Record<string, unknown> = {}): WebSession {
   return {
@@ -147,7 +153,9 @@ function answer(
   recognitionStatus = 200,
 ): void {
   gateway.mockImplementation(async (url) => {
-    if (String(url) === rewardsUrl) return Response.json(data, { status });
+    if (String(url) === rewardsUrl || String(url) === expandedUrl) {
+      return Response.json(data, { status });
+    }
     if (String(url) === rewardsUrl + '/recognition') {
       if (recognition instanceof Error) throw recognition;
       return Response.json(recognition, { status: recognitionStatus });
@@ -158,8 +166,8 @@ function answer(
   });
 }
 
-async function render(): Promise<string> {
-  const html = renderToStaticMarkup(await RewardsPage());
+async function render(query: Record<string, string | string[] | undefined> = {}): Promise<string> {
+  const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
   expect(nonStandardSpelling(html)).toBeNull();
   return html;
 }
@@ -188,7 +196,7 @@ it.each([
     const readers = await import('@/server/rewards');
     const { currentSession: session } = await import('@/server/current-session');
     const { credentialFetch: request } = await import('@/server/credential-fetch');
-    await expect(page()).rejects.toThrow('not found');
+    await expect(page({ searchParams: Promise.resolve({}) })).rejects.toThrow('not found');
     expect(session).not.toHaveBeenCalled();
     expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
@@ -253,6 +261,7 @@ it('reads only the active user’s rewards, participation and recognition with u
   expect(html).toContain('ثبت کارکرد');
   expect(html).toContain('تکمیل تعمیر و نگهداری');
   expect(html).toContain(grant.grantedAt);
+  expect(html).not.toContain('نمایش تا ۱۰۰ مورد اخیر');
   expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
 });
 
@@ -305,12 +314,101 @@ it.each([
   });
 });
 
-it('keeps the cumulative balance when only the latest 25 grants are returned', async () => {
-  answer({ balance, rewards: recentWindow });
-  const html = await render();
-  expect(html).toContain('۱٬۲۳۴');
-  expect(html.match(/۱۵ امتیاز/g)).toHaveLength(25);
-  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+it('expands and collapses 26 grants without replacing the cumulative balance with a window sum', async () => {
+  const history = [...recentWindow, olderGrant];
+  gateway.mockImplementation(async (url) => {
+    if (String(url) === rewardsUrl)
+      return Response.json({ balance, rewards: history.slice(0, 25) });
+    if (String(url) === expandedUrl) return Response.json({ balance, rewards: history });
+    if (String(url) === rewardsUrl + '/participation') return Response.json(noRule);
+    if (String(url) === rewardsUrl + '/recognition') return Response.json(noRecognition);
+    throw new Error('unexpected gateway path');
+  });
+
+  const initial = await render();
+  const href = pageHref(member(), '/rewards', { limit: '100' });
+  expect(initial).toContain(`href="${href.replace('&', '&amp;')}#recent-grants"`);
+  const expanded = await render(
+    Object.fromEntries(new URL(href, 'https://portal.test').searchParams),
+  );
+  expect(expanded).toContain('۴۷ امتیاز');
+  expect(expanded).toContain(olderGrant.grantedAt);
+  expect(expanded).toContain('نمایش فقط ۲۵ مورد اخیر');
+  expect(expanded).toContain('href="/rewards#recent-grants"');
+  const collapsed = await render();
+  for (const html of [initial, collapsed]) {
+    expect(html).toContain('نمایش تا ۱۰۰ مورد اخیر');
+    expect(html).not.toContain('۴۷ امتیاز');
+    const dates = Array.from(html.matchAll(/dateTime="([^"]+)"/gi), ([, instant]) => instant);
+    expect(dates).toEqual(recentWindow.map(({ grantedAt }) => grantedAt));
+  }
+  for (const html of [initial, expanded, collapsed]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html.match(/۱۵ امتیاز/g)).toHaveLength(25);
+    expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+  }
+  const reads = gateway.mock.calls.filter(([url]) =>
+    [rewardsUrl, expandedUrl].includes(String(url)),
+  );
+  expect(reads.map(([url]) => String(url))).toEqual([rewardsUrl, expandedUrl, rewardsUrl]);
+  for (const [, init] of reads) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
+});
+
+it.each([
+  { ...olderGrant, organizationId: 'ORG-B' },
+  { ...olderGrant, userId: 'USR-B' },
+  { ...olderGrant, id: recentWindow[0]?.id },
+  { ...olderGrant, points: balance.totalPoints },
+])('withholds the entire expanded result when grant 26 is inconsistent (case %#)', async (row) => {
+  answer({ balance, rewards: [...recentWindow, row] });
+  const html = await render({ ctx: pageContext(member()), limit: '100' });
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl);
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|۴۷ امتیاز|private-|ORG-B|USR-B/);
+});
+
+it('accepts 100 distinct grants and rejects a 101st grant', async () => {
+  const rewards = Array.from({ length: 100 }, (_, id) => ({ ...grant, id: String(id), points: 1 }));
+  const query = { ctx: pageContext(member()), limit: '100' };
+  answer({ balance, rewards });
+  expect((await render(query)).match(/ثبت کارکرد/g)).toHaveLength(100);
+  answer({ balance, rewards: [...rewards, olderGrant] });
+  expect(await render(query)).toContain('دریافت امتیازها ممکن نشد');
+});
+
+it('resets missing, stale, repeated or unsupported history choices in the active organization', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:OPERATOR'],
+  });
+  const switched = { ...session, organizationId: 'ORG-B' };
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  const ctx = pageContext(switched);
+  answer({ balance: { ...balance, organizationId: 'ORG-B', totalPoints: 12 }, rewards: [] });
+  for (const query of [
+    { limit: '100' },
+    { ctx: pageContext(session), limit: '100' },
+    { ctx, limit: ['100', '100'] },
+    { ctx, limit: '101' },
+  ]) {
+    const html = await render(query);
+    expect(html).toContain('>۱۲</dd>');
+    expect(html).not.toContain('۱٬۲۳۴');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      rewardsUrl,
+      rewardsUrl + '/participation',
+      rewardsUrl + '/recognition',
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+    }
+    gateway.mockClear();
+  }
 });
 
 it.each([
