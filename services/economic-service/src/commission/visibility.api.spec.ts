@@ -7,6 +7,7 @@ import request from 'supertest';
 import { commissionRuleChangedPayloadV2, ECONOMIC_EVENTS } from '../events/events';
 import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { IdempotencyStore } from '../shared/idempotency';
 import { INVALID_CURSOR_MESSAGE } from '../shared/cursor';
 import type { CommissionRow, CommissionRuleRow } from '../shared/views';
 import { ENV } from '../tokens';
@@ -166,12 +167,38 @@ describe('commission HTTP visibility', () => {
       updatedAt: shared.appliedAt,
     })),
     findUniqueOrThrow: jest.fn(),
+    findFirst: jest.fn(),
     update: jest.fn(),
     findMany: jest.fn(async ({ where }: { where: RuleWhere }) =>
       rules.filter((row) => matchesScope(row, where)),
     ),
   };
-  const tx = { commissionRule, $queryRaw: jest.fn() };
+  let subject = 'admin-one';
+  let organizationId = shared.organizationId;
+  type Key = { organizationId: string; endpoint: string; key: string };
+  const index = (row: Key): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
+  const records = new Map<string, Record<string, unknown>>();
+  const idempotencyKey = {
+    create({ data }: { data: Key }): void {
+      if (records.has(index(data))) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      records.set(index(data), { ...data });
+    },
+    findUnique({ where }: { where: { organizationId_endpoint_key: Key } }) {
+      return records.get(index(where.organizationId_endpoint_key));
+    },
+    updateMany({ where, data }: { where: Key; data: object }) {
+      const row = records.get(index(where));
+      if (!row) return { count: 0 };
+      expect(row).toMatchObject(where);
+      Object.assign(row, data);
+      return { count: 1 };
+    },
+    deleteMany({ where }: { where: Key }) {
+      expect(records.get(index(where))).toMatchObject(where);
+      return { count: Number(records.delete(index(where))) };
+    },
+  };
+  const tx = { idempotencyKey, commissionRule, $queryRaw: jest.fn() };
   const transaction = jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx));
   const enqueue = jest.fn<Promise<void>, [unknown, { payload: unknown }]>();
 
@@ -180,13 +207,23 @@ describe('commission HTTP visibility', () => {
       controllers: [CommissionController],
       providers: [
         CommissionService,
+        IdempotencyStore,
         RolesGuard,
         {
           provide: PrismaService,
-          useValue: { client: { commission, commissionRule }, transaction },
+          useValue: {
+            client: {
+              commission,
+              commissionRule,
+              idempotencyKey,
+              $transaction: (work: (client: typeof tx) => Promise<unknown>) =>
+                work({ ...tx, $queryRaw: jest.fn() }),
+            },
+            transaction,
+          },
         },
         { provide: LedgerService, useValue: { enqueue } },
-        { provide: ENV, useValue: env },
+        { provide: ENV, useValue: Object.assign(env, { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 }) },
       ],
     })
       .useMocker(() => ({}))
@@ -201,8 +238,10 @@ describe('commission HTTP visibility', () => {
           startedAt: Date.now(),
           authType: 'USER',
           userId: 'USR_READER',
-          organizationId: shared.organizationId,
-          organizationIds: [shared.organizationId],
+          subject,
+          issuer: 'https://issuer.example',
+          organizationId,
+          organizationIds: [organizationId],
           roles,
         },
         next,
@@ -224,6 +263,10 @@ describe('commission HTTP visibility', () => {
   });
 
   beforeEach(() => {
+    subject = 'admin-one';
+    organizationId = shared.organizationId;
+    records.clear();
+    commissionRule.findFirst.mockReset();
     commission.findFirst.mockClear();
     commission.findMany.mockClear();
     commissionRule.findMany.mockClear();
@@ -295,7 +338,7 @@ describe('commission HTTP visibility', () => {
         });
     }
 
-    function edit(row: CommissionRuleRow): request.Test {
+    function edit(row: CommissionRuleRow, body: object = { label: 'نمونه' }): request.Test {
       const { organizationId, businessLine, transactionType } = row;
       tx.$queryRaw.mockResolvedValueOnce([{ organizationId, businessLine, transactionType }]);
       commissionRule.findUniqueOrThrow.mockResolvedValue(row);
@@ -306,7 +349,7 @@ describe('commission HTTP visibility', () => {
           updatedAt: shared.appliedAt,
         }),
       );
-      return request(app.getHttpServer()).patch(`${path}/rules/${row.id}`).send({ label: 'نمونه' });
+      return request(app.getHttpServer()).patch(`${path}/rules/${row.id}`).send(body);
     }
 
     function expectNoChanges(): void {
@@ -338,6 +381,127 @@ describe('commission HTTP visibility', () => {
         },
       });
     }
+
+    async function raceRetry(
+      command: request.Test,
+      retry: () => request.Test,
+    ): Promise<request.Response> {
+      let release!: () => void;
+      let started!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pending = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      enqueue.mockImplementationOnce(async () => {
+        started();
+        await blocked;
+      });
+      const first = command.then((response) => response);
+      try {
+        await Promise.race([pending, first]);
+        await retry()
+          .expect(409)
+          .expect('Retry-After', /[0-9]+/);
+      } finally {
+        release();
+      }
+      return first;
+    }
+
+    it('returns one receipt and publishes one event for concurrent keyed creates', async () => {
+      env.RASTA_PROVINCE_PROFILE = partsOnly;
+      const post = (row = partsOwn) => create(row).set('idempotency-key', 'create-1');
+      const { body } = await raceRetry(post().expect(201), post);
+      expect(body.maxAmountMinor).toBe('9007199254740993');
+      expect(body).not.toHaveProperty('actor');
+      commissionRule.findFirst.mockResolvedValue({ ...partsOwn, id: body.id });
+      await post().expect(201, body);
+      await post({ ...partsOwn, rateBasisPoints: 126 }).expect(409);
+      subject = 'admin-two';
+      await post().expect(409);
+      subject = 'admin-one';
+      env.RASTA_PROVINCE_PROFILE = rfq;
+      await post().expect(403);
+      expect(commissionRule.create).toHaveBeenCalledTimes(1);
+      expectChange(partsOwn, 'CREATED');
+    });
+
+    it('publishes one update for concurrent edits and blocks replay when only the type is disabled', async () => {
+      env.RASTA_PROVINCE_PROFILE = both;
+      const key = 'mixed-edit';
+      const retry = () =>
+        request(app.getHttpServer())
+          .patch(path + '/rules/' + mixed.id)
+          .set('idempotency-key', key)
+          .send({ label: 'نمونه' });
+      const first = await raceRetry(edit(mixed).set('idempotency-key', key).expect(200), retry);
+      commissionRule.findFirst.mockResolvedValue(mixed);
+      await retry().expect(200, first.body);
+      env.RASTA_PROVINCE_PROFILE = profile(['parts', 'procurement']);
+      await retry().expect(403);
+      expect(commissionRule.update).toHaveBeenCalledTimes(1);
+      expectChange(mixed, 'UPDATED');
+    });
+
+    it('replays a withdrawal after reinstatement without ending the active rate', async () => {
+      env.RASTA_PROVINCE_PROFILE = partsOnly;
+      const future = { ...partsOwn, validFrom: new Date('2027-01-01T00:00:00Z') };
+      const withdrawal = { status: 'INACTIVE' };
+      const key = 'withdraw-1';
+      const first = await edit(future, withdrawal).set('idempotency-key', key).expect(200);
+      expect(first.body.status).toBe('INACTIVE');
+      const restored = await edit({ ...future, ...withdrawal }, { status: 'ACTIVE' })
+        .set('idempotency-key', 'restore-1')
+        .expect(200);
+      expect(restored.body.status).toBe('ACTIVE');
+      commissionRule.findFirst.mockResolvedValue(future);
+      const retry = (id = future.id, body: object = withdrawal) =>
+        request(app.getHttpServer())
+          .patch(path + '/rules/' + id)
+          .set('idempotency-key', key)
+          .send(body);
+      await retry().expect(200, first.body);
+      expect(commissionRule.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: future.id, organizationId: tenant } }),
+      );
+      await retry('other-rule').expect(409);
+      await retry(future.id, { status: 'ACTIVE' }).expect(409);
+      subject = 'admin-two';
+      await retry().expect(409);
+      subject = 'admin-one';
+      roles = ['SYSTEM_ADMIN', 'AUDITOR'];
+      await retry().expect(403);
+      roles = ['SYSTEM_ADMIN'];
+      env.RASTA_PROVINCE_PROFILE = rfq;
+      await retry().expect(403);
+      expect(commissionRule.update).toHaveBeenCalledTimes(2);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+    });
+
+    it('isolates keys by requesting tenant and refuses damaged receipts', async () => {
+      const post = () => create(rfqWide).set('idempotency-key', 'create-2');
+      const { body } = await post().expect(201);
+      commissionRule.findFirst.mockResolvedValue(rfqWide);
+      const [record] = records.values();
+      Object.assign(record!, {
+        responseBody: { actor: 'USR_READER', rule: { ...body, rateBasisPoints: 999 } },
+      });
+      await post().expect(500);
+      organizationId = 'another-tenant';
+      const other = await post().expect(201);
+      expect(other.body.id).not.toBe(body.id);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects invalid keys and releases a disabled command without effects', async () => {
+      for (const key of ['short', 'x'.repeat(129)])
+        await create(partsOwn).set('idempotency-key', key).expect(400);
+      await create(partsOwn).set('idempotency-key', 'disabled-1').expect(403);
+      expect(records.size).toBe(0);
+      expectNoChanges();
+    });
 
     it('requires a business line for new rules even when the legacy type is enabled', async () => {
       env.RASTA_PROVINCE_PROFILE = partsOnly;

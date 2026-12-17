@@ -1,6 +1,19 @@
-import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { canonicalBodyPipe } from '../shared/canonical';
+import { IdempotencyStore, targeted } from '../shared/idempotency';
+import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { CommissionService } from './commission.service';
 import { assertNotAuditor } from '../access/access';
 import {
@@ -14,11 +27,34 @@ import {
   listCommissionRulesQuerySchema,
   listCommissionsQuerySchema,
   updateCommissionRuleSchema,
+  type CommissionRuleView,
   type CreateCommissionRuleDto,
   type ListCommissionRulesQuery,
   type ListCommissionsQuery,
   type UpdateCommissionRuleDto,
 } from './dto';
+
+interface RuleReceipt {
+  actor: string;
+  rule: CommissionRuleView;
+}
+
+function ruleReceipt({ actor, rule }: { actor: string; rule: CommissionRuleRow }): RuleReceipt {
+  return { actor, rule: toCommissionRuleView(rule) };
+}
+
+const MAX_KEY_LENGTH = 128;
+
+function ruleKey(value: string): string {
+  const key = requireIdempotencyKey(value);
+  if (key.length > MAX_KEY_LENGTH) {
+    throw RastaError.validation(
+      [{ path: 'headers.idempotency-key', message: 'Idempotency-Key too long' }],
+      'Invalid Idempotency-Key',
+    );
+  }
+  return key;
+}
 
 /**
  * The commission API (docs/06 § 6.10, docs/10 § 10.7).
@@ -43,7 +79,10 @@ import {
 @ApiTags('commissions')
 @Controller({ path: 'commissions', version: '1' })
 export class CommissionController {
-  constructor(private readonly commissions: CommissionService) {}
+  constructor(
+    private readonly commissions: CommissionService,
+    private readonly idempotency: IdempotencyStore,
+  ) {}
 
   // ---- Charges -------------------------------------------------------------
 
@@ -112,10 +151,21 @@ export class CommissionController {
       'one. Label demonstration data "نمونه — نیازمند تصویب" so a sample rate can never be ' +
       'mistaken for an approved one.',
   })
-  async createRule(@Body(zodPipe(createCommissionRuleSchema)) dto: CreateCommissionRuleDto) {
+  async createRule(
+    @Headers('idempotency-key') key: string | undefined,
+    @Body(canonicalBodyPipe(createCommissionRuleSchema)) dto: CreateCommissionRuleDto,
+  ): Promise<CommissionRuleView> {
     assertNotAuditor();
-    const rule = await this.commissions.createRule(dto);
-    return toCommissionRuleView(rule as CommissionRuleRow);
+    if (key === undefined) return toCommissionRuleView(await this.commissions.createRule(dto));
+    const receipt = await this.idempotency.run<RuleReceipt, string>(
+      'POST /v1/commissions/rules',
+      ruleKey(key),
+      dto,
+      201,
+      (answer) => this.commissions.createRule(dto, answer.map(ruleReceipt)),
+      this.ruleReplay(201),
+    );
+    return receipt.rule;
   }
 
   @Patch('rules/:id')
@@ -139,10 +189,36 @@ export class CommissionController {
   })
   async updateRule(
     @Param('id') id: string,
-    @Body(zodPipe(updateCommissionRuleSchema)) dto: UpdateCommissionRuleDto,
-  ) {
+    @Headers('idempotency-key') key: string | undefined,
+    @Body(canonicalBodyPipe(updateCommissionRuleSchema)) dto: UpdateCommissionRuleDto,
+  ): Promise<CommissionRuleView> {
     assertNotAuditor();
-    const rule = await this.commissions.updateRule(id, dto);
-    return toCommissionRuleView(rule as CommissionRuleRow);
+    if (key === undefined) return toCommissionRuleView(await this.commissions.updateRule(id, dto));
+    const receipt = await this.idempotency.run<RuleReceipt, string>(
+      'PATCH /v1/commissions/rules/:id',
+      ruleKey(key),
+      targeted(id, dto),
+      200,
+      (answer) => this.commissions.updateRule(id, dto, answer.map(ruleReceipt)),
+      this.ruleReplay(200, id),
+    );
+    return receipt.rule;
+  }
+
+  private ruleReplay(expectedStatus: number, target?: string) {
+    return {
+      bindResponse: { recordedActor: (actor: string) => actor },
+      mayReplay: async (stored: RuleReceipt | undefined): Promise<string> => {
+        if (!stored || typeof stored.actor !== 'string')
+          throw RastaError.internal('Invalid commission receipt');
+        await this.commissions.authorizeRuleReplay(stored.rule, target);
+        return stored.actor;
+      },
+      stored: (stored: RuleReceipt, status: number | null, _evidence: string, verified?: true) => {
+        if (!verified || status !== expectedStatus)
+          throw RastaError.internal('Invalid commission receipt');
+        return stored;
+      },
+    };
   }
 }

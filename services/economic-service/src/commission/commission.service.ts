@@ -15,6 +15,7 @@ import {
   type CommissionSubject,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
+import type { IdempotentAnswer } from '../shared/idempotency';
 import { formatMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
@@ -25,7 +26,11 @@ import { visibleHistoryDimensions } from '../config/province-profile';
 import { historyLineScope, transactionHistoryScope } from '../shared/history';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
-import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
+import type {
+  CommissionRuleView as RuleReceipt,
+  CreateCommissionRuleDto,
+  UpdateCommissionRuleDto,
+} from './dto';
 
 /**
  * Commission: the rules, and what they produced (docs/10 § 10.7, ADR-023).
@@ -368,7 +373,10 @@ export class CommissionService {
    * (`ex_commission_rule_*_no_overlap`), and two concurrent creates cannot
    * both pass; the loser is a 409.
    */
-  async createRule(dto: CreateCommissionRuleDto): Promise<CommissionRuleRow> {
+  async createRule(
+    dto: CreateCommissionRuleDto,
+    answer?: IdempotentAnswer<{ actor: string; rule: CommissionRuleRow }>,
+  ): Promise<CommissionRuleRow> {
     const scope = {
       organizationId: dto.organizationId ?? null,
       businessLine: dto.businessLine,
@@ -416,6 +424,7 @@ export class CommissionService {
           () => tx.commissionRule.create({ data }),
         );
         await this.recordRuleChange(tx, { rule: created, before: null, actor });
+        await answer?.respond(tx, { actor, rule: created });
         return created;
       })
       .catch(overlapAsConflict);
@@ -451,7 +460,11 @@ export class CommissionService {
    * change was actually applied to; and under the scope lock, so no pricing
    * reads the scope between this change and its commit (R2).
    */
-  async updateRule(id: string, dto: UpdateCommissionRuleDto): Promise<CommissionRuleRow> {
+  async updateRule(
+    id: string,
+    dto: UpdateCommissionRuleDto,
+    answer?: IdempotentAnswer<{ actor: string; rule: CommissionRuleRow }>,
+  ): Promise<CommissionRuleRow> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma
@@ -489,6 +502,7 @@ export class CommissionService {
         );
 
         await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
+        await answer?.respond(tx, { actor, rule: updated });
         return updated;
       })
       .catch(overlapAsConflict);
@@ -525,6 +539,34 @@ export class CommissionService {
   private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
     const { lines, types } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
     return { lines, types: types.filter((type) => type !== 'WALLET_TOP_UP') };
+  }
+
+  /** Recheck the immutable scope under today's profile. Later edits must not replace the original answer. */
+  async authorizeRuleReplay(stored: RuleReceipt | undefined, target?: string): Promise<void> {
+    if (
+      !stored ||
+      typeof stored.id !== 'string' ||
+      (target !== undefined && stored.id !== target) ||
+      (stored.organizationId !== null && typeof stored.organizationId !== 'string')
+    ) {
+      throw RastaError.internal('Invalid commission receipt target');
+    }
+    const scope = await runUnscoped(
+      'SYSTEM_ADMIN manages platform and negotiated rules by exact scope',
+      () =>
+        this.prisma.client.commissionRule.findFirst({
+          where: { id: stored.id, organizationId: stored.organizationId },
+          select: { organizationId: true, businessLine: true, transactionType: true },
+        }),
+    );
+    if (
+      !scope ||
+      scope.businessLine !== stored.businessLine ||
+      scope.transactionType !== stored.transactionType
+    ) {
+      throw RastaError.forbidden('Commission rule scope unavailable');
+    }
+    this.assertRuleEnabled(scope);
   }
 
   /** ADR-045: every specified dimension must be enabled, including on legacy rules. */

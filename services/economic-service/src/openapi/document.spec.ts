@@ -110,10 +110,20 @@ describe('enrichOpenApiDocument', () => {
     const document = emptyDocument();
     document.paths = {
       '/v1/commissions/rules': { post: nest('201'), get: nest('200') },
+      '/v1/commissions/rules/{id}': { patch: nest('200') },
       '/v1/commissions': { get: nest('200') },
     } as never;
 
     const enriched = enrichOpenApiDocument(document);
+    for (const operation of [
+      enriched.paths['/v1/commissions/rules']?.post,
+      enriched.paths['/v1/commissions/rules/{id}']?.patch,
+    ]) {
+      expect(operation?.parameters).toContainEqual(
+        expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false }),
+      );
+      expect(operation?.responses['409']).toHaveProperty(['headers', 'Retry-After']);
+    }
     const rules = enriched.paths['/v1/commissions/rules'] as Record<string, never>;
     const body = JSON.stringify((rules.post as unknown as { requestBody: unknown }).requestBody);
     // Required, closed to the seven lines of the contract — never free text.

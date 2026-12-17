@@ -137,8 +137,8 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
 /**
  * Routes that will not accept a request without an `Idempotency-Key`.
  *
- * Every unsafe route in this service, because every one of them either moves
- * money or creates an irreversible effect in docs/06 § 6.8's sense —
+ * These unsafe routes either move
+ * money or create an irreversible effect in docs/06 § 6.8's sense —
  * authorising settlement is what lets money move afterwards, and a dispute
  * halts it indefinitely.
  *
@@ -148,7 +148,7 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
  * of it. A service that accepted a key on some of these and refused it on
  * others would make the gateway's rule wrong rather than coarse.
  */
-const IDEMPOTENT_ROUTES = new Set([
+const REQUIRED_KEY_ROUTES = new Set([
   'POST /v1/wallets/{id}/top-up',
   'POST /v1/transactions',
   'POST /v1/transactions/{id}/authorise-settlement',
@@ -171,6 +171,12 @@ const IDEMPOTENT_ROUTES = new Set([
   // A retried monetised rule was a second rule paying for the same fact
   // (economic audit F1). Required by the service, as the two above.
   'POST /v1/rewards/rules',
+]);
+
+const IDEMPOTENT_ROUTES = new Set([
+  ...REQUIRED_KEY_ROUTES,
+  'POST /v1/commissions/rules',
+  'PATCH /v1/commissions/rules/{id}',
 ]);
 
 /**
@@ -430,11 +436,14 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
           {
             name: 'Idempotency-Key',
             in: 'header',
-            required: true,
+            required: REQUIRED_KEY_ROUTES.has(key),
             schema: { type: 'string', minLength: 8, maxLength: 128 },
             description:
-              'Required. A retry with the same key returns the first response without ' +
-              'executing again; the same key with a different body is refused with 409 ' +
+              (REQUIRED_KEY_ROUTES.has(key)
+                ? 'Required. '
+                : 'Optional. Omission executes a new command. ') +
+              'A retry by the same actor with the same key returns the first response without ' +
+              'executing again; the same key with a different body or target is refused with 409 ' +
               'IDEMPOTENCY_KEY_REUSED, and while the first request is still in flight with ' +
               'CONFLICT and a Retry-After header, in seconds. Keys are honoured for 24 hours.',
           },
