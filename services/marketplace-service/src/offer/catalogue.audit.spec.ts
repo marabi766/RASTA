@@ -20,6 +20,7 @@ import { createOfferSchema, createProductSchema, updateOfferSchema } from './dto
  */
 
 const SUPPLIER = 'ORG-SUPPLIER';
+const sharedProduct = { id: 'PRD_1', status: 'ACTIVE', organizationId: 'ORG-CATALOGUE' };
 const T0 = new Date('2026-09-25T10:00:00.000Z');
 
 function asSupplier<T>(fn: () => Promise<T>, userId = 'USR_SUP', role = 'SUPPLIER'): Promise<T> {
@@ -74,7 +75,11 @@ function harness(existingOffer = offerRow()) {
     payload: unknown;
   }> = [];
   const tx = {
-    $queryRaw: jest.fn().mockResolvedValue([offerLock(existingOffer)]),
+    $queryRaw: jest
+      .fn()
+      .mockImplementation(async ({ sql }: { sql: string }) =>
+        sql.includes('FROM "product"') ? [sharedProduct] : [offerLock(existingOffer)],
+      ),
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     product: {
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
@@ -114,7 +119,7 @@ function harness(existingOffer = offerRow()) {
     },
   };
   const prisma = {
-    client: tx,
+    client: { ...tx, $queryRaw: jest.fn() },
     transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
       staged = undefined;
       const result = await fn(tx);
@@ -241,13 +246,26 @@ describe('offer write integrity', () => {
     },
   );
 
-  it('refuses a substituted product before writing', async () => {
-    const h = harness();
-    h.tx.product.findUnique.mockResolvedValueOnce({ id: 'PRD_OTHER', status: 'ACTIVE' });
-    await expect(asSupplier(() => h.service.createOffer(create))).rejects.toMatchObject({
-      code: 'INTERNAL_ERROR',
+  it.each([
+    ['missing', [], 'NOT_FOUND'],
+    ['archived', [{ ...sharedProduct, status: 'ARCHIVED' }], 'NOT_FOUND'],
+    ['substituted', [{ ...sharedProduct, id: 'PRD_OTHER' }], 'INTERNAL_ERROR'],
+    ['duplicate', [sharedProduct, sharedProduct], 'INTERNAL_ERROR'],
+    ['malformed', null, 'INTERNAL_ERROR'],
+  ] as const)('rejects the %s product lock before creating an offer', async (_, rows, code) => {
+    const h = replayHarness();
+    h.tx.$queryRaw.mockResolvedValueOnce(rows);
+    await expect(asSupplier(() => h.controller.create(create, key))).rejects.toMatchObject({
+      code,
     });
+    expect(h.tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(h.tx.product.findUnique).not.toHaveBeenCalled();
     expect(h.tx.offer.create).not.toHaveBeenCalled();
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(h.idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+    expect(h.committed).toHaveLength(0);
+    expect(h.enqueued).toHaveLength(0);
   });
 
   it.each([{ version: 2 }, { updatedAt: T0 }, { unitPriceMinor: 250001n }])(
@@ -709,30 +727,48 @@ describe('createOffer — audit', () => {
     expect(h.enqueued).toHaveLength(2);
   });
 
-  it('records a draft as exactly one OFFER_DRAFTED', async () => {
-    const h = harness();
+  it.each([
+    [false, 'DRAFT', MARKETPLACE_EVENTS.OFFER_DRAFTED],
+    [true, 'PUBLISHED', MARKETPLACE_EVENTS.OFFER_PUBLISHED],
+  ] as const)(
+    'locks a shared product before creating a supplier offer (publish=%s)',
+    async (publish, status, eventName) => {
+      const h = harness();
+      const offer = await asSupplier(() =>
+        h.service.createOffer(createOfferSchema.parse({ ...dto, publish })),
+      );
 
-    const offer = await asSupplier(() =>
-      h.service.createOffer({ ...dto, publish: false } as never),
-    );
-
-    expect(h.enqueued.map((event) => event.eventName)).toEqual([MARKETPLACE_EVENTS.OFFER_DRAFTED]);
-    expect(h.enqueued[0]).toMatchObject({
-      tx: h.tx,
-      organizationId: SUPPLIER,
-      payload: { offerId: offer.id, supplierOrganizationId: SUPPLIER, version: 1 },
-    });
-  });
-
-  it('records a published offer as OFFER_PUBLISHED alone, as before', async () => {
-    const h = harness();
-
-    await asSupplier(() => h.service.createOffer({ ...dto, publish: true } as never));
-
-    expect(h.enqueued.map((event) => event.eventName)).toEqual([
-      MARKETPLACE_EVENTS.OFFER_PUBLISHED,
-    ]);
-  });
+      expect(h.tx.product.findUnique).not.toHaveBeenCalled();
+      expect(h.tx.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(h.tx.$queryRaw).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sql: expect.stringMatching(
+            /^\s*SELECT id, status::text AS status FROM "product"\s+WHERE id = \? AND status = 'ACTIVE' FOR SHARE\s*$/u,
+          ),
+          values: [sharedProduct.id],
+        }),
+      );
+      expect(h.tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        h.tx.offer.create.mock.invocationCallOrder[0]!,
+      );
+      expect(h.committed).toMatchObject([
+        { id: offer.id, productId: sharedProduct.id, organizationId: SUPPLIER, status },
+      ]);
+      expect(h.enqueued).toMatchObject([
+        {
+          tx: h.tx,
+          eventName,
+          organizationId: SUPPLIER,
+          payload: {
+            offerId: offer.id,
+            productId: sharedProduct.id,
+            supplierOrganizationId: SUPPLIER,
+            version: 1,
+          },
+        },
+      ]);
+    },
+  );
 });
 
 describe('committed seller revision', () => {
