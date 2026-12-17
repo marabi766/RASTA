@@ -340,27 +340,30 @@ export class CatalogueService {
     const organizationId = getOrganizationId();
     const actor = getContext().userId ?? SERVICE_NAME;
 
-    // The product may belong to another organization — a supplier offers
-    // against a catalogue entry somebody else defined — so this read crosses
-    // the guard and checks only that the product exists and is active.
-    const product = await runUnscoped('a supplier offers against a shared catalogue entry', () =>
-      this.prisma.client.product.findUnique({ where: { id: dto.productId } }),
-    );
-    if (!product || product.status !== 'ACTIVE') {
-      // The id is the client's text and may name nothing: not logged (S-09).
-      throw RastaError.notFound('Product');
-    }
-
-    if (product.id !== dto.productId) throw RastaError.internal('Invalid offer product');
-
-    const offerId = newId(ID_PREFIX.offer);
-    const publishedAt = dto.publish ? new Date() : null;
+    const { productId } = dto;
 
     return this.prisma.transaction(async (tx) => {
+      // Other suppliers may share this lock, but archival must wait until commit.
+      const products = await runUnscoped('a supplier offers against a shared catalogue entry', () =>
+        tx.$queryRaw<Pick<ProductRow, 'id' | 'status'>[]>(Prisma.sql`
+          SELECT id, status::text AS status FROM "product"
+          WHERE id = ${productId} AND status = 'ACTIVE' FOR SHARE
+        `),
+      );
+      if (!Array.isArray(products) || products.length > 1) {
+        throw RastaError.internal('Invalid product lock result');
+      }
+      const [product] = products;
+      // The id is the client's text and may name nothing: not logged (S-09).
+      if (product?.status !== 'ACTIVE') throw RastaError.notFound('Product');
+      if (product.id !== productId) throw RastaError.internal('Invalid offer product');
+
+      const offerId = newId(ID_PREFIX.offer);
+      const publishedAt = dto.publish ? new Date() : null;
       const data = {
         id: offerId,
         organizationId,
-        productId: dto.productId,
+        productId,
         unitPriceMinor: BigInt(dto.unitPriceMinor),
         currency: dto.currency,
         availableQuantity: dto.availableQuantity,
@@ -395,7 +398,7 @@ export class CatalogueService {
           organizationId,
           payload: {
             offerId,
-            productId: dto.productId,
+            productId,
             supplierOrganizationId: organizationId,
             unitPriceMinor: dto.unitPriceMinor,
             currency: dto.currency,
@@ -416,7 +419,7 @@ export class CatalogueService {
           organizationId,
           payload: {
             offerId,
-            productId: dto.productId,
+            productId,
             supplierOrganizationId: organizationId,
             unitPriceMinor: dto.unitPriceMinor,
             currency: dto.currency,
