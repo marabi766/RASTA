@@ -1,5 +1,7 @@
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { InsuranceService } from './insurance.service';
+import { AssetController } from '../asset/asset.controller';
+import { IdempotencyStore } from '../asset/idempotency';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { INSURANCE_EVENTS } from '../asset/events';
@@ -45,6 +47,7 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
   const appended: Harness['appended'] = [];
 
   const tx = {
+    $queryRaw: jest.fn(async () => [{ held: 1 }]),
     insurancePolicy: {
       create: jest.fn((args: { data: Record<string, unknown> }) => ({
         ...args.data,
@@ -120,7 +123,11 @@ describe('InsuranceService', () => {
     }
 
     it.each<[string, (h: Harness, f: never) => Promise<unknown>]>([
-      ['a policy', (h: Harness, f: never) => h.service.recordPolicy(ASSET_ID, POLICY, f)],
+      [
+        'a policy',
+        (h: Harness, f: never) =>
+          h.service.recordPolicy(ASSET_ID, POLICY, { fence: f, key: 'policy-key' }),
+      ],
       [
         'an inspection',
         (h: Harness, f: never) => h.service.recordInspection(ASSET_ID, INSPECTION, f),
@@ -158,10 +165,61 @@ describe('InsuranceService', () => {
   });
 
   describe('recording a policy', () => {
+    it('stores the proof once and rechecks visibility and scope on every replay', async () => {
+      const h = harness();
+      const key = 'policy-submission-1';
+      const store = new IdempotencyStore({} as never, {
+        ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+        ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+      });
+      const claim = jest
+        .spyOn(store, 'claim')
+        .mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
+      const save = jest.spyOn(store, 'storeResponse').mockResolvedValue(undefined);
+      const assertVisible = jest.fn(async (_id: string) => undefined);
+      const controller = new AssetController(
+        { assertVisible } as unknown as AssetService,
+        h.service,
+        {} as never,
+        store,
+      );
+      const send = (asset = ASSET_ID, submission = key, organizationId = DEH1) =>
+        runWithContext(context({ organizationId }), () =>
+          controller.recordPolicy(asset, POLICY, submission),
+        );
+
+      const first = await send();
+      const stored = save.mock.calls[0]![5];
+      expect(stored).toEqual(first);
+      const { receiptProof, ...legacy } = first;
+      expect(receiptProof).toMatch(/^[a-f0-9]{64}$/);
+      expect(JSON.stringify(first)).not.toMatch(/ORG-DEH|AST_|policy-submission/);
+      expect(JSON.stringify([h.enqueued, h.appended])).not.toMatch(
+        /receiptProof|policy-submission/,
+      );
+
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: stored });
+      await expect(send()).resolves.toEqual(first);
+      expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
+      await expect(send('AST_OTHER')).rejects.toThrow(RastaError);
+      await expect(send(ASSET_ID, 'policy-submission-2')).rejects.toThrow(RastaError);
+      await expect(send(ASSET_ID, key, 'ORG_OTHER')).rejects.toThrow(RastaError);
+
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: legacy });
+      await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
+      const hidden = RastaError.notFound('Asset', ASSET_ID);
+      assertVisible.mockRejectedValueOnce(hidden);
+      await expect(send()).rejects.toBe(hidden);
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.appended).toHaveLength(1);
+    });
+
     it('publishes INSURANCE_RECORDED and adds a dossier line', async () => {
       const h = harness();
       const policy = await run(() => h.service.recordPolicy(ASSET_ID, POLICY));
 
+      expect(policy).not.toHaveProperty('receiptProof');
       expect(policy.status).toBe('ACTIVE');
       expect(h.enqueued.map((e) => e.eventName)).toEqual([INSURANCE_EVENTS.INSURANCE_RECORDED]);
       expect(h.appended[0]).toMatchObject({ category: 'INSURANCE' });

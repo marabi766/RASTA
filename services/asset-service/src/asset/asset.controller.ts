@@ -1,5 +1,15 @@
 import { Controller, Get, Header, Headers, HttpCode, Param, Patch, Post } from '@nestjs/common';
-import { ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiCreatedResponse,
+  ApiHeader,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+import {
+  insurancePolicyReceiptSchema,
+  type InsurancePolicyReceipt,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import {
@@ -39,7 +49,6 @@ import {
   type AssetView,
   type AttachedDocumentView,
   type InspectionView,
-  type InsurancePolicyView,
   type CreateAssetDto,
   type CreateInspectionDto,
   type CreatePolicyDto,
@@ -351,23 +360,31 @@ export class AssetController {
     summary: 'Record an insurance policy',
     description: IDEMPOTENT_RECORD_DESCRIPTION,
   })
+  @ApiCreatedResponse({
+    description:
+      'The original receipt binds the policy to the tenant, asset and Idempotency-Key on both creation and replay.',
+    schema: toJsonSchema(insurancePolicyReceiptSchema) as SchemaObject,
+  })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   async recordPolicy(
     @Param('id') id: string,
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<InsurancePolicyView> {
+  ): Promise<InsurancePolicyReceipt> {
     const key = requiredIdempotencyKey(idempotencyKey);
-    const { result } = await this.idempotency.execute<InsurancePolicyView>(
+    const { result } = await this.idempotency.execute<InsurancePolicyReceipt>(
       RECORD_POLICY_ENDPOINT,
       key,
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's policy.
       { assetId: id, ...dto },
       201,
-      (fence) => this.insurance.recordPolicy(id, dto, fence),
+      (fence) => this.insurance.recordPolicy(id, dto, { fence, key }),
       // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      async (stored) => {
+        await this.assets.assertVisible(id);
+        this.insurance.verifyPolicyReceipt(id, key, stored);
+      },
     );
     return result;
   }

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { legacyParse } from '@rasta/contracts';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import {
   insuranceComparisonSchema,
@@ -574,24 +575,22 @@ function policyReceiptSchema(
   session: WebSession,
   assetId: string,
   body: RecordPolicyBody,
+  submissionId: string,
 ): z.ZodType<WrittenRecord> {
   // Compare the stored values without changing the original, replayable request.
   // Unlike the read view, a receipt must explicitly account for both amounts.
-  return z
-    .object({
-      id: z.string().regex(/^\S+$/u),
-      status: z.literal('ACTIVE'),
-      policyNumber: z.literal(canonicalPolicyText(body.policyNumber)),
-      insurerName: z.literal(canonicalPolicyText(body.insurerName)),
-      coverage: z.literal(body.coverage),
-      validFrom: z.literal(body.validFrom),
-      validTo: z.literal(body.validTo),
-      premiumMinor: z.literal(body.premiumMinor ?? null),
-      insuredValueMinor: z.literal(body.insuredValueMinor ?? null),
-      // InsurancePolicyView omits scope. Reject a contradictory echo if present.
-      assetId: z.literal(assetId).optional(),
-      organizationId: z.literal(session.organizationId).optional(),
-    })
+  if (session.organizationId === null) return z.never();
+  return scopedPolicyReceiptSchema(session.organizationId, assetId, submissionId)
+    .refine(
+      (receipt) =>
+        receipt.policyNumber === canonicalPolicyText(body.policyNumber) &&
+        receipt.insurerName === canonicalPolicyText(body.insurerName) &&
+        receipt.coverage === body.coverage &&
+        receipt.validFrom === body.validFrom &&
+        receipt.validTo === body.validTo &&
+        receipt.premiumMinor === (body.premiumMinor ?? null) &&
+        receipt.insuredValueMinor === (body.insuredValueMinor ?? null),
+    )
     .transform(({ id }) => ({ id }));
 }
 
@@ -632,7 +631,7 @@ export const recordInsurancePolicy = (
     body,
     submissionId,
     RECORD_POLICY_FIELD_MAPPING,
-    policyReceiptSchema(session, assetId, body),
+    policyReceiptSchema(session, assetId, body, submissionId),
     fetchImpl,
   );
 

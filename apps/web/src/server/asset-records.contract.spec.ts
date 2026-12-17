@@ -389,9 +389,15 @@ describe('what the service says, pinned to where it says it', () => {
       const start = insuranceSource.indexOf(`async ${method}(`);
       expect(start).toBeGreaterThan(-1);
       const body = insuranceSource.slice(start, insuranceSource.indexOf('\n  }\n', start));
-      expect(body).toContain('if (fence) await fence.hold(tx)');
-      expect(body).toContain('return fence ? fence.complete(tx, view) : view');
+      if (method === 'recordPolicy') {
+        expect(body).toContain('if (claim) await claim.fence.hold(tx)');
+        expect(body).toContain('return claim.fence.complete(tx, receipt)');
+      } else {
+        expect(body).toContain('if (fence) await fence.hold(tx)');
+        expect(body).toContain('return fence ? fence.complete(tx, view) : view');
+      }
       expect(body.indexOf('fence.hold')).toBeLessThan(body.indexOf('enqueueEvent'));
+      expect(body.indexOf('fence.complete')).toBeGreaterThan(body.indexOf('appendTimeline'));
     }
   });
 });

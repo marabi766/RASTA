@@ -2,7 +2,18 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
 import { INSURANCE_QUOTE_ROLES, type FixtureInsuranceComparison } from './insurance-quotes';
-import { RastaError, assertRolesAdmitted, getContext, runUnscoped } from '@rasta/nest-common';
+import {
+  insurancePolicyReceiptProof,
+  scopedPolicyReceiptSchema,
+  type InsurancePolicyReceipt,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import {
+  RastaError,
+  assertRolesAdmitted,
+  getContext,
+  getOrganizationId,
+  runUnscoped,
+} from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
 import type { ClaimFence } from '../asset/idempotency';
@@ -38,6 +49,11 @@ import type {
 const EXPIRY_BATCH_SIZE = 200;
 /** How many held policies the sweep's error names; the gauge has the full count. */
 const HELD_POLICIES_LOGGED = 20;
+
+interface PolicyClaim {
+  key: string;
+  fence: ClaimFence<InsurancePolicyReceipt>;
+}
 
 @Injectable()
 export class InsuranceService {
@@ -81,18 +97,32 @@ export class InsuranceService {
     return rows.map(toPolicyView);
   }
 
+  /** Never issue a new proof for a cached response, including legacy read views. */
+  verifyPolicyReceipt(assetId: string, key: string, stored: unknown): InsurancePolicyReceipt {
+    const receipt = scopedPolicyReceiptSchema(getOrganizationId(), assetId, key).safeParse(stored);
+    if (!receipt.success)
+      throw RastaError.internal('Insurance policy receipt could not be verified');
+    return receipt.data;
+  }
+
   /**
-   * Records a policy. Under an Idempotency-Key, `fence` is the caller's claim on
+   * Records a policy. Under an Idempotency-Key, `claim.fence` is the caller's claim on
    * it (#169, as for `POST /v1/assets`): locked as the transaction's first
-   * statement, completed with this policy's view as its last — so the claim, the
+   * statement, completed with this policy's receipt as its last — so the claim, the
    * policy, its outbox row, its timeline entry and the response to replay commit
    * together, or none of them does. `POST …/insurance-policies` always passes
    * one; the parameter is optional only for in-process callers.
    */
+  recordPolicy(
+    assetId: string,
+    dto: CreatePolicyDto,
+    claim: PolicyClaim,
+  ): Promise<InsurancePolicyReceipt>;
+  recordPolicy(assetId: string, dto: CreatePolicyDto): Promise<InsurancePolicyView>;
   async recordPolicy(
     assetId: string,
     dto: CreatePolicyDto,
-    fence?: ClaimFence<InsurancePolicyView>,
+    claim?: PolicyClaim,
   ): Promise<InsurancePolicyView> {
     const asset = await this.assertAssetExists(assetId);
 
@@ -114,7 +144,7 @@ export class InsuranceService {
     return this.repository.transaction(async (tx) => {
       // The claim is locked by its token before anything else, so a recording
       // whose claim lapsed and was re-taken by a retry commits nothing.
-      if (fence) await fence.hold(tx);
+      if (claim) await claim.fence.hold(tx);
       const { ownershipGeneration } = await this.lockOwned(tx, assetId, asset.organizationId);
 
       let row;
@@ -179,7 +209,17 @@ export class InsuranceService {
       });
 
       const view = toPolicyView(row);
-      return fence ? fence.complete(tx, view) : view;
+      if (!claim) return view;
+      const receipt = this.verifyPolicyReceipt(assetId, claim.key, {
+        ...view,
+        receiptProof: insurancePolicyReceiptProof(
+          row.organizationId,
+          row.assetId,
+          claim.key,
+          row.id,
+        ),
+      });
+      return claim.fence.complete(tx, receipt);
     });
   }
 

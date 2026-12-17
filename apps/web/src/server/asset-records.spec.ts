@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { insurancePolicyReceiptProof } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import {
   END_NOT_AFTER_START_MESSAGE,
   POLICY_ALREADY_RECORDED_MESSAGE,
@@ -37,7 +38,7 @@ const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
  * enforcement (`asset-records.contract.spec.ts` pins the two together).
  */
 
-const SESSION: WebSession = {
+const SESSION = {
   subject: 'USR_1',
   username: 'manager',
   organizationId: 'ORG_1',
@@ -46,7 +47,7 @@ const SESSION: WebSession = {
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf',
   issuedAt: 1_900_000_000,
-};
+} satisfies WebSession;
 
 beforeEach(() => {
   Object.assign(process.env, {
@@ -333,7 +334,7 @@ describe('sending', () => {
     validTo: '2027-09-19T20:30:00.000Z',
     result: 'PASSED' as const,
   };
-  const POLICY_RECEIPT = {
+  const POLICY_VIEW = {
     ...POLICY_BODY,
     id: 'INS_01J',
     status: 'ACTIVE',
@@ -341,20 +342,29 @@ describe('sending', () => {
     insuredValueMinor: null,
     daysUntilExpiry: 362,
   };
+  const POLICY_RECEIPT = {
+    ...POLICY_VIEW,
+    receiptProof: insurancePolicyReceiptProof(
+      SESSION.organizationId,
+      ASSET,
+      'sub_abcd',
+      POLICY_VIEW.id,
+    ),
+  };
   const INSPECTION_RECEIPT = { id: 'INSP_01J' };
 
   it.each([
     [
       'a policy',
       'insurance-policies',
-      (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl),
+      (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
       POLICY_BODY,
       POLICY_RECEIPT,
     ],
     [
       'an inspection',
       'inspections',
-      (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abc', impl),
+      (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abcd', impl),
       INSPECTION_BODY,
       INSPECTION_RECEIPT,
     ],
@@ -375,12 +385,37 @@ describe('sending', () => {
         method: 'POST',
         body,
       });
-      expect(calls[0]!.headers['idempotency-key']).toBe('sub_abc');
+      expect(calls[0]!.headers['idempotency-key']).toBe('sub_abcd');
       expect(calls[0]!.headers.authorization).toBe(`Bearer ${ACCESS_TOKEN_VALUE}`);
     },
   );
 
   it.each([
+    [
+      'tenant',
+      { ...SESSION, organizationId: 'ORG_OTHER', accessToken: actingAccessToken('ORG_OTHER') },
+      ASSET,
+      'sub_abcd',
+    ],
+    ['asset', SESSION, 'AST_OTHER', 'sub_abcd'],
+    ['submission', SESSION, ASSET, 'sub_xyzz'],
+  ] as const)(
+    'rejects the original receipt for identical terms under a different %s',
+    async (_what, session, asset, key) => {
+      const { impl } = recording(201, POLICY_RECEIPT);
+      expect(await recordInsurancePolicy(session, asset, POLICY_BODY, key, impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it.each([
+    ['read view without proof', POLICY_VIEW],
+    ['raw scope alone', { ...POLICY_VIEW, assetId: ASSET, organizationId: SESSION.organizationId }],
+    ['raw key', { ...POLICY_RECEIPT, submissionId: 'sub_abcd' }],
+    ['wrong proof', { ...POLICY_RECEIPT, receiptProof: '0'.repeat(64) }],
+    ['swapped policy id', { ...POLICY_RECEIPT, id: 'INS_OTHER' }],
     ['id only', { id: POLICY_RECEIPT.id }],
     ['inspection', INSPECTION_RECEIPT],
     ['blank id', { ...POLICY_RECEIPT, id: ' ' }],
@@ -398,7 +433,7 @@ describe('sending', () => {
     ['another tenant', { ...POLICY_RECEIPT, organizationId: 'ORG_OTHER' }],
   ])('leaves a 201 with %s unresolved without exposing the receipt', async (_what, receipt) => {
     const { impl } = recording(201, receipt);
-    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl)).toEqual({
+    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl)).toEqual({
       kind: 'UNKNOWN_OUTCOME',
       correlationId: expect.any(String),
     });
@@ -409,7 +444,7 @@ describe('sending', () => {
     async (premiumMinor) => {
       const body = { ...POLICY_BODY, premiumMinor: '0' };
       const { impl } = recording(201, { ...POLICY_RECEIPT, premiumMinor });
-      expect(await recordInsurancePolicy(SESSION, ASSET, body, 'sub_abc', impl)).toEqual({
+      expect(await recordInsurancePolicy(SESSION, ASSET, body, 'sub_abcd', impl)).toEqual({
         kind: 'UNKNOWN_OUTCOME',
         correlationId: expect.any(String),
       });
@@ -429,6 +464,12 @@ describe('sending', () => {
       ...body,
       policyNumber: 'P-کی 12',
       insurerName: 'بیمه 3',
+      receiptProof: insurancePolicyReceiptProof(
+        SESSION.organizationId,
+        ASSET,
+        'sub_same',
+        POLICY_VIEW.id,
+      ),
     };
     const first = recording(201, { ...receipt, insuredValueMinor: '9007199254740992' });
     const retry = recording(201, receipt);
