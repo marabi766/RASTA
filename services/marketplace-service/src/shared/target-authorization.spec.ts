@@ -19,7 +19,7 @@ import { commandKeyHash, ReturnService } from '../returns/return.service';
 import { versionAfter } from '../returns/state-machine';
 import { toReturnView } from '../returns/views';
 import { returnBinding, receiptProof } from '../../test/fixtures/return-write';
-import { IdempotencyStore } from './idempotency';
+import { hashRequestBody, IdempotencyStore } from './idempotency';
 
 const subject = 'test-subject';
 const bearer = 'test-session';
@@ -306,6 +306,7 @@ function setup(
     return args.include ? completed : { id: orderId, ...parties };
   });
   const offer = jest.fn().mockResolvedValue(missing ? null : offerRow);
+  const prices = jest.fn().mockResolvedValue([offerRow]);
   const request = jest
     .fn()
     .mockResolvedValue(missing ? null : { id: returnId, ...parties, orderId });
@@ -319,7 +320,7 @@ function setup(
       $transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
       order: { findUnique: order },
       offer: { findUnique: offer },
-      offerPriceHistory: { findMany: jest.fn().mockResolvedValue([offerRow]) },
+      offerPriceHistory: { findMany: prices },
       returnRequest: {
         findUnique: (args: Prisma.ReturnRequestFindUniqueArgs) =>
           args.include ? recorded(args) : request(args),
@@ -390,6 +391,7 @@ function setup(
     signal,
     order,
     offer,
+    prices,
     request,
     recorded,
     target,
@@ -397,6 +399,72 @@ function setup(
     key,
   };
 }
+
+it.each(['v1', 'v2'])(
+  'replays a retained %s seller edit only while authorized, without rewriting the receipt',
+  async (version) => {
+    const h = setup('fresh', 'update');
+    const edited = { ...offerRow, version: 2, updatedAt: new Date('2026-01-02T00:00:00Z') };
+    const receipt = { ...toOfferView(edited), revision: edited.updatedAt.toISOString() };
+    const current = {
+      ...edited,
+      version: 3,
+      updatedAt: new Date('2026-01-03T00:00:00Z'),
+      unitPriceMinor: 9007199254740993n,
+    };
+    h.offer.mockResolvedValue(current);
+    h.prices.mockResolvedValue([
+      { ...offerRow, unitPriceMinor: 99n },
+      { ...edited, changedBy: userId },
+    ]);
+
+    // Keep a single persisted row independent of the current writer and retry inputs.
+    const caller = { authType: 'USER', userId, service: null };
+    const requestHash = hashRequestBody({ caller, body: { id: offerId, body: edit } });
+    const resultId = hashRequestBody({ caller, body: { dto: edit, receipt } });
+    const scope = {
+      organizationId: seller,
+      endpoint: 'PATCH /v1/offers/:id',
+      key: h.key,
+      resultId,
+    };
+    const digest = hashRequestBody(
+      version === 'v1' ? scope : { ...scope, requestHash, status: 200 },
+    );
+    const retained = Object.freeze({
+      state: 'COMPLETED',
+      expiresAt: new Date('2100-01-01T00:00:00Z'),
+      requestHash,
+      claimToken: ['result', version, resultId, digest].join(':'),
+      responseStatus: 200,
+      responseBody: Object.freeze({ ...receipt, privateNote: 'SENTINEL', resultId: 'untrusted' }),
+    });
+    h.idempotencyKey.create.mockRejectedValue(
+      Object.assign(new Error('duplicate key'), { code: 'P2002' }),
+    );
+    h.idempotencyKey.findUnique.mockResolvedValue(retained);
+
+    await expect(h.submit(seller)).resolves.toStrictEqual(receipt);
+    await expect(h.submit(seller)).resolves.toStrictEqual(receipt);
+    expect(h.prices).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: seller, offerId, version: { in: [1, 2] } },
+      }),
+    );
+
+    h.idempotencyKey.findUnique.mockResolvedValueOnce({
+      ...retained,
+      responseBody: { ...receipt, unitPriceMinor: current.unitPriceMinor.toString() },
+    });
+    await expect(h.submit(seller)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    // Access can be revoked between the preflight and the replay projection.
+    h.offer.mockResolvedValueOnce(current).mockResolvedValueOnce(null);
+    await expect(h.submit(seller)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.prices).toHaveBeenCalledTimes(2);
+    expect(h.transaction).not.toHaveBeenCalled();
+    expect(h.signal).not.toHaveBeenCalled();
+  },
+);
 
 it('refuses review issuance without a bearer before looking up an existing key', async () => {
   const h = setup('retained', 'review', 'visible', {});
