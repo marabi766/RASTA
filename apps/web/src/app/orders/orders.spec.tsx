@@ -1,12 +1,16 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import type { ReactNode } from 'react';
 
 import type { DemoMode } from '@/lib/demo-mode';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatMoney } from '@/lib/format';
 import { EMPTY_ORDER_COMMAND_FORM } from '@/lib/order-fields';
+import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
+import type { Offer } from '@/server/marketplace';
+import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -15,15 +19,19 @@ import { actingAccessToken } from '@/test/session-token';
 import {
   ORDER_COMMAND_FIELD_MAPPING,
   RECEIPT_NOTE_REFUSAL,
+  issueOrderCommand,
   type Order,
   type OrderPage,
   type ReadResult,
 } from '@/server/orders';
 
+import ProductOffersPage from '../marketplace/[productId]/page';
+import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { OrdersScreen, formatOrderAmount } from './OrdersScreen';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
+import { submitOrderCommand } from './[id]/actions';
 import OrderDetailPage from './[id]/page';
-import type { OrderCommandFormState } from './[id]/form-state';
+import { IDLE_ORDER_COMMAND_FORM, type OrderCommandFormState } from './[id]/form-state';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
 
@@ -44,6 +52,13 @@ import { withContext } from '@/lib/page-context';
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/orders', () => ({
+  ...jest.requireActual<typeof import('@/server/orders')>('@/server/orders'),
+  issueOrderCommand: jest.fn(),
+}));
+jest.mock('../marketplace/[productId]/place-order-actions', () => ({
+  submitPlaceOrder: jest.fn(),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -239,30 +254,36 @@ describe('buyer follow-up', () => {
     ).toBeNull();
     expect(next().queryByRole('link')).toBeNull();
     expect(screen.queryAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(
-      status === 'COMPLETED' ? 1 : 0,
+      status === 'COMPLETED' || status === 'CANCELLED' ? 1 : 0,
     );
     expect(formsOffered()).toEqual([]);
     expect(minted).toBe(0);
   });
 
-  it('only links safe product paths for the buyer, leaving the historical rows intact', async () => {
-    const line = ORDER.lines[0];
-    const order = {
-      ...ORDER,
-      status: 'COMPLETED',
-      lines: [line, { ...line, offerId: 'OFR_2', id: 'OLN_2', productId: '../offers?quantity=2' }],
-      totalAmountMinor: '180000000',
-    };
-    const { container, rerender } = renderDetail(order);
-    expect(screen.queryByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toBeNull();
-    rerender(detail(order, true));
-    expect(screen.getAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(1);
-    const malformed = screen.getByRole('row', { name: /OFR_2/ });
-    expect(within(malformed).queryByRole('link')).toBeNull();
-    expect(malformed).toHaveTextContent('۹۰٬۰۰۰٬۰۰۰ ریال');
-    expect(screen.getByText(/قیمت و موجودی ممکن است تغییر کرده باشد/)).toBeVisible();
-    expect(await axe(container)).toHaveNoViolations();
-  });
+  it.each(['COMPLETED', 'CANCELLED'])(
+    'only links safe %s product paths for the buyer, leaving the historical rows intact',
+    async (status) => {
+      const line = ORDER.lines[0];
+      const order = {
+        ...ORDER,
+        status,
+        lines: [
+          line,
+          { ...line, offerId: 'OFR_2', id: 'OLN_2', productId: '../offers?quantity=2' },
+        ],
+        totalAmountMinor: '180000000',
+      };
+      const { container, rerender } = renderDetail(order);
+      expect(screen.queryByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toBeNull();
+      rerender(detail(order, true));
+      expect(screen.getAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(1);
+      const malformed = screen.getByRole('row', { name: /OFR_2/ });
+      expect(within(malformed).queryByRole('link')).toBeNull();
+      expect(malformed).toHaveTextContent('۹۰٬۰۰۰٬۰۰۰ ریال');
+      expect(screen.getByText(/قیمت و موجودی ممکن است تغییر کرده باشد/)).toBeVisible();
+      expect(await axe(container)).toHaveNoViolations();
+    },
+  );
 
   it('links only to the actual forms and leaves the financial acknowledgement in place', async () => {
     const { container } = renderDetail(
@@ -729,6 +750,12 @@ describe('the list', () => {
       });
       const [[request]] = gateway.mock.calls;
       expect(request.path).toBe(`/v1/orders/${id}`);
+      expectTenantReads(session);
+      const { children } = detailPage.props as { children: ReactNode };
+      return children;
+    }
+
+    function expectTenantReads(session: WebSession): void {
       for (const [read] of gateway.mock.calls) {
         expect(read.method ?? 'GET').toBe('GET');
         expect(credentialHeaders(read.credential)).toEqual({
@@ -736,9 +763,186 @@ describe('the list', () => {
           'x-organization-id': session.organizationId,
         });
       }
-      const { children } = detailPage.props as { children: ReactNode };
-      return children;
     }
+
+    it('waits for cancellation, then compares each line at current prices without replaying checkout', async () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productId: 'PRD_2',
+        productName: 'تسمه دینام',
+        offerId: 'OFR_2',
+        quantity: 3,
+        lineTotalMinor: '135000000',
+      };
+      const held: Order = {
+        ...ORDER,
+        id,
+        supplierOrganizationId: 'ORG-SELLER',
+        status: 'FUNDS_HELD',
+        confirmedAt: null,
+        fulfilledAt: null,
+        lines: [first, second],
+        totalAmountMinor: '225000000',
+        availableActions: ['CANCEL'],
+      };
+      async function view(order: Order): Promise<void> {
+        cleanup();
+        gateway
+          .mockClear()
+          .mockResolvedValueOnce({ data: order, correlationId: 'order-test' })
+          .mockResolvedValueOnce({
+            data: { items: [], nextCursor: null },
+            correlationId: 'returns-test',
+          })
+          .mockResolvedValueOnce(disclosure);
+        await followLookup(buyer, 'BUYER');
+      }
+
+      await view(held);
+      const cancel = screen.getByRole<HTMLFormElement>('form', { name: 'لغو سفارش' });
+      const reason = 'تعداد مورد نیاز تغییر کرده است';
+      fireEvent.change(within(cancel).getByRole('textbox'), { target: { value: reason } });
+      const acknowledgement = within(cancel).getByRole('checkbox');
+      expect(acknowledgement).toBeRequired();
+      expect(acknowledgement).not.toBeChecked();
+      fireEvent.click(acknowledgement);
+      const cancellation = new FormData(cancel);
+      jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+      gateway.mockResolvedValueOnce(disclosure);
+      jest.mocked(issueOrderCommand).mockResolvedValueOnce({
+        kind: 'CREATED',
+        data: { id },
+        correlationId: 'cancel-test',
+      });
+      await expect(submitOrderCommand(id, IDLE_ORDER_COMMAND_FORM, cancellation)).rejects.toThrow(
+        'NEXT_REDIRECT',
+      );
+      expect(issueOrderCommand).toHaveBeenCalledWith(
+        buyer,
+        id,
+        { command: 'CANCEL', body: { reason } },
+        cancellation.get(SUBMISSION_FIELD),
+      );
+
+      const pending: Order = {
+        ...held,
+        status: 'CANCELLING',
+        cancellationReason: reason,
+        availableActions: [],
+      };
+      await view(pending);
+      const compare = { name: /مقایسهٔ پیشنهادهای فعلی/ };
+      expect(screen.queryByRole('link', compare)).toBeNull();
+      await view({ ...pending, status: 'CANCELLED', cancelledAt: '2026-09-20T08:00:00.000Z' });
+      expect(formsOffered()).toEqual([]);
+      expect(screen.getByText(/برای خرید دوباره/)).toBeVisible();
+      const links = screen.getAllByRole<HTMLAnchorElement>('link', compare);
+      expect(links).toHaveLength(held.lines.length);
+      held.lines.forEach((line, index) => {
+        expect(links[index]).toHaveAccessibleName(expect.stringContaining(line.productId));
+        expect(links[index]).toHaveAttribute('referrerpolicy', 'no-referrer');
+        expect(links[index]).toHaveAttribute(
+          'href',
+          pageHref(buyer, `/marketplace/${line.productId}`, {
+            sort: 'PRICE_ASC',
+            quantity: String(line.quantity),
+          }),
+        );
+        expect(links[index].closest('tr')).toHaveTextContent(formatMoney(line.lineTotalMinor));
+      });
+
+      const target = new URL(links[1].href);
+      async function followComparison(session: WebSession): Promise<void> {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        const offers = await ProductOffersPage({
+          params: Promise.resolve({ productId: target.pathname.slice('/marketplace/'.length) }),
+          searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+        });
+        cleanup();
+        render(<>{(offers.props as { children: ReactNode }).children}</>);
+      }
+      gateway.mockClear();
+      await followComparison(supplier);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+      expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+
+      const repriced: Offer = {
+        id: second.offerId,
+        productId: second.productId,
+        supplierOrganizationId: held.supplierOrganizationId,
+        unitPriceMinor: '73000',
+        currency: 'IRR',
+        availableQuantity: 6,
+        leadTimeDays: 5,
+        minimumQuantity: 1,
+        version: 7,
+        supplierQualification: 'QUALIFIED',
+      };
+      const product = {
+        id: second.productId,
+        sku: 'SKU-2',
+        name: second.productName,
+        category: 'PARTS',
+        kind: 'GOOD',
+        unit: 'عدد',
+      };
+      const seller = {
+        id: 'SUP_1',
+        organizationId: held.supplierOrganizationId,
+        displayName: 'بازرگانی البرز',
+        status: 'ACTIVE',
+        capabilities: ['GOODS_SUPPLY'],
+        qualifiedFor: ['GOODS_SUPPLY'],
+        registeredAt: '2026-08-01T08:00:00.000Z',
+      };
+      gateway
+        .mockResolvedValueOnce({ data: product, correlationId: 'product' })
+        .mockResolvedValueOnce({ data: { items: [repriced] }, correlationId: 'offers' })
+        .mockResolvedValueOnce(disclosure)
+        .mockResolvedValueOnce({
+          data: { items: [seller], nextCursor: null, hasMore: false },
+          correlationId: 'directory',
+        });
+      await followComparison(buyer);
+      const path = `/v1/products/${second.productId}`;
+      expect(gateway.mock.calls.slice(0, 2).map(([read]) => read.path)).toEqual([
+        path,
+        `${path}/offers?sort=PRICE_ASC`,
+      ]);
+      const form = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت سفارش' });
+      expect(screen.getByText(/پولی جابه‌جا نمی‌شود/)).toBeVisible();
+      const onSubmit = jest.fn();
+      form.addEventListener('submit', onSubmit);
+      const submit = within(form).getByRole('button', { name: 'ثبت سفارش' });
+      expect(within(form).getByRole('textbox')).toHaveValue('3');
+      expect(within(form).getByRole('combobox')).toHaveValue('');
+      expect(submit).toBeDisabled();
+      fireEvent.click(within(screen.getByRole('table')).getByRole('button'));
+      expect(within(form).getByRole('combobox')).toHaveValue(second.offerId);
+      expect(form).toHaveTextContent(formatMoney(219000n));
+      expect(form).not.toHaveTextContent(formatMoney(second.unitPriceMinor));
+      const fields = new FormData(form);
+      expect(fields.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+      expect(fields.get(SUBMISSION_FIELD)).not.toBe(cancellation.get(SUBMISSION_FIELD));
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), supplier)).toBe(false);
+      const stamp = drawnOffer(buyer, fields.get(offerStampField(second.offerId)), second.offerId);
+      expect(matchesPlacementTerms(buyer, stamp!, repriced)).toBe(true);
+      expect(
+        matchesPlacementTerms(buyer, stamp!, {
+          ...repriced,
+          unitPriceMinor: second.unitPriceMinor,
+        }),
+      ).toBe(false);
+      expect(submit).toBeEnabled();
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(issueOrderCommand).toHaveBeenCalledTimes(1);
+      expectTenantReads(buyer);
+    });
 
     it('checks a multi-line delivery before explicit receipt or dispute on the same queue page', async () => {
       const first = ORDER.lines[0];
