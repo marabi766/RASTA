@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { z } from 'zod';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { isUniqueViolation } from '../shared/prisma-errors';
 import { idempotentReplaysTotal } from '../observability/metrics';
@@ -27,6 +28,9 @@ const LOCK_NOT_AVAILABLE = '55P03';
 
 /** An attempt that reserved nothing and must be made again. */
 const RETRY_CLAIM = Symbol('retry-claim');
+
+/** Bare randomUUID() fence, or null on rows predating claim fencing. */
+const reservationToken = z.uuidv4().nullish();
 
 /**
  * Nothing of the key in the context the exception filter logs (S-09): the
@@ -314,6 +318,11 @@ export class IdempotencyStore {
     }
 
     const { responseStatus: status, responseBody: completion } = existing;
+    // A structured token carries its own evidence. Never silently discard it
+    // in favour of a view or even an independently valid response binding.
+    if (!reservationToken.safeParse(existing.claimToken).success) {
+      throw RastaError.internal('Invalid completion claim token');
+    }
     // A view's own resultId or response field is never replay evidence.
     if (
       completion &&

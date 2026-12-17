@@ -587,6 +587,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
         Promise.resolve({
           requestHash: sameRequest({}),
           state: 'COMPLETED',
+          claimToken: null,
           responseStatus,
           responseBody,
           expiresAt: new Date(Date.now() + 60 * 60 * 1000),
@@ -665,7 +666,7 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
         return { count: 1 };
       }),
     };
-    const store = new IdempotencyStore(withTransaction(idempotencyKey), ENV);
+    const prisma = withTransaction(idempotencyKey);
     const signal = jest.fn();
     const work = jest.fn(async (record: RecordResponse<typeof view>) => {
       await record({ idempotencyKey } as never, view, original);
@@ -692,6 +693,8 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
           userId,
         }),
         async () => {
+          // A retry can land on another process with only the persisted row.
+          const store = new IdempotencyStore(prisma, ENV);
           const outcome = await store.execute(route, key, targeted(order), 200, work, guard);
           if (outcome.executed) signal();
           return outcome;
@@ -709,8 +712,18 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
   }
 
   it('reauthorizes the original dispute after reopening, strips private fields and signals once', async () => {
-    const { invoke, completion, guard, signal, work, idempotencyKey } = dispute();
+    const { invoke, stored, completion, guard, signal, work, idempotencyKey } = dispute();
     await expect(invoke()).resolves.toStrictEqual({ result: view, executed: true });
+    // Recorded by cf0453a with this synthetic request. A writer and reader
+    // changing their hash inputs together must still break this test.
+    expect(stored()).toMatchObject({
+      requestHash: '90bc1c6256a1b2bc38a84cd2a1352db9116292ecd621322cd46e286a9e78247b',
+      responseBody: {
+        recordedResponse: view,
+        resultId: original,
+        resultBinding: '29e3d1fc1348452bb291fabefcee0b0ef91475123d74ad6507b61f0c55e5fe24',
+      },
+    });
     const reopened = {
       ...view,
       currentDisputeId: 'DSP_LATER',
@@ -729,6 +742,32 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
     expect(work).toHaveBeenCalledTimes(1);
     expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['plain view', 'bound response'])(
+    'rejects damaged claim metadata on a %s before replay, even on repeated retries',
+    async (format) => {
+      const { invoke, stored, guard, signal, work, idempotencyKey } = dispute();
+      await invoke();
+      const row = stored();
+      const nonce = row.claimToken;
+      if (format === 'plain view') {
+        row.responseBody = { ...view, resultId: original, unitPriceMinor: '900' };
+      }
+      for (const token of [`${String(nonce)}:SENTINEL-damaged`, '', 'SENTINEL-truncated']) {
+        row.claimToken = token;
+        const retry = invoke();
+        await expect(retry).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Invalid completion claim token',
+        });
+        expect(await retry.catch((error: unknown) => dump(error))).not.toContain('SENTINEL');
+      }
+      expect(guard).not.toHaveBeenCalled();
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(signal).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([{ organizationId: 'ORG_B' }, { route: endpoint + '/resolve' }, { key: 'K2' }])(
     'rejects a completion copied across %j before authorization',
