@@ -25,6 +25,7 @@ import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import type { ReadResult } from '@/server/assets';
 import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import {
@@ -57,6 +58,7 @@ import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
 import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
+const COMPARE_PRICES = 'compare';
 export default async function RfqPage(props: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
@@ -162,14 +164,18 @@ export default async function RfqPage(props: {
                 description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
               >
                 {query.side === 'BUYER' &&
-                query.evaluation === '1' &&
+                (query.evaluation === '1' ||
+                  (query.evaluation === COMPARE_PRICES &&
+                    query.ranked === undefined &&
+                    result.data.status === 'EVALUATED')) &&
                 query.review === undefined &&
                 query.assess === undefined ? (
-                  <Evaluation
-                    session={session}
-                    rfq={result.data}
-                    view={await fetchEvaluationView(session, result.data, query.ranked)}
-                  />
+                  await evaluationView({
+                    session,
+                    rfq: result.data,
+                    view: await fetchEvaluationView(session, result.data, query.ranked),
+                    compare: query.evaluation === COMPARE_PRICES,
+                  })
                 ) : (
                   <ButtonLink
                     href={
@@ -209,15 +215,43 @@ function justificationGuidance({ rank, tied }: BuyerEvaluation['rows'][number]):
     : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.';
 }
 
-function Evaluation({
+async function rankedDifferences(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+): Promise<ReadResult<ReadonlyMap<string, bigint>>> {
+  const review = await fetchBuyerQuotations(session, rfq);
+  if (review.kind !== 'OK') return review;
+  if (!review.data.opened) return { kind: 'NOT_FOUND' };
+
+  // Both reads validate unique IDs. Unranked bids cannot set the baseline.
+  const ranked = new Set(rows.map(({ quotationId }) => quotationId));
+  const quantity = BigInt(rfq.totalQuantity);
+  const totals = review.data.items
+    .filter(({ quotationId }) => ranked.has(quotationId))
+    .map(({ quotationId, content }) => ({
+      quotationId,
+      total: BigInt(content.unitPriceMinor) * quantity,
+    }));
+  if (!totals.length || totals.length !== rows.length) return { kind: 'NOT_FOUND' };
+  const lowest = totals.map(({ total }) => total).reduce((a, b) => (a < b ? a : b));
+  return {
+    kind: 'OK',
+    data: new Map(totals.map(({ quotationId, total }) => [quotationId, total - lowest])),
+  };
+}
+
+async function evaluationView({
   session,
   rfq,
   view: { evaluation: result, quotation },
+  compare,
 }: {
   session: WebSession;
   rfq: RfqDetail;
   view: Awaited<ReturnType<typeof fetchEvaluationView>>;
-}): React.JSX.Element {
+  compare: boolean;
+}): Promise<React.JSX.Element> {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
       <ProcurementReadError
@@ -229,6 +263,9 @@ function Evaluation({
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
+  const comparable = frozen && rows.length > 1 && !quotation;
+  const comparison =
+    comparable && compare ? await rankedDifferences(session, rfq, rows) : undefined;
   const bid = frozen && quotation?.kind === 'OK' ? quotation.data : undefined;
   function evaluationHref(quotationId?: string): string {
     return (
@@ -255,6 +292,39 @@ function Evaluation({
         <>
           <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
           {frozen && <p>مشاهدهٔ تأمین‌کننده، قیمت واحد و مبلغ کل هر پیشنهاد جداگانه ثبت می‌شود.</p>}
+          {comparable && !comparison && (
+            <ButtonLink
+              tone="quiet"
+              href={
+                pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
+                  side: 'BUYER',
+                  evaluation: COMPARE_PRICES,
+                }) + '#rfq-evaluation'
+              }
+            >
+              مقایسه مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
+            </ButtonLink>
+          )}
+          {comparison && (
+            <>
+              {comparison.kind === 'OK' ? (
+                <p>
+                  اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار
+                  محاسبه شده‌اند. رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
+                </p>
+              ) : comparison.kind === 'MALFORMED' || comparison.kind === 'UNAVAILABLE' ? (
+                <ProcurementReadError
+                  description="خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد."
+                  correlationId={comparison.correlationId}
+                />
+              ) : (
+                <Alert tone="warning">مقایسه مبلغ پیشنهادها در دسترس نیست.</Alert>
+              )}
+              <ButtonLink tone="quiet" href={evaluationHref()}>
+                بازگشت به رتبه‌بندی
+              </ButtonLink>
+            </>
+          )}
           {quotation && quotation.kind !== 'OK' && (
             <div id="rfq-ranked-quotation">
               {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
@@ -273,8 +343,16 @@ function Evaluation({
           <ul className="flex flex-col gap-3">
             {rows.map((row) => {
               const selected = bid?.quotationId === row.quotationId;
+              const difference =
+                comparison?.kind === 'OK' ? comparison.data.get(row.quotationId) : undefined;
               const facts = (
-                <dl className="grid gap-3 sm:grid-cols-3">
+                <dl
+                  className={
+                    difference === undefined
+                      ? 'grid gap-3 sm:grid-cols-3'
+                      : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-4'
+                  }
+                >
                   <Fact label="شناسه پیشنهاد">
                     <Identifier>{row.quotationId}</Identifier>
                   </Fact>
@@ -287,6 +365,11 @@ function Evaluation({
                     {formatCount(row.rank)}
                     {row.tied && ' (مشترک)'}
                   </Fact>
+                  {difference !== undefined && (
+                    <Fact label="اختلاف با کمترین مبلغ کل">
+                      <bdi>{formatMoney(difference)}</bdi>
+                    </Fact>
+                  )}
                 </dl>
               );
               return (
