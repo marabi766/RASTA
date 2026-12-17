@@ -600,17 +600,20 @@ function withoutComments(sql) {
   return sql.replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\n]*/g, '');
 }
 
+// PostgreSQL resolves the unquoted lowercase column to the same identifier.
+const LEDGER_PREDICATE = /(?:"migration_name"|\bmigration_name)\s*=\s*'([^']+)'/g;
+const LEDGER_DELETE = new RegExp(
+  String.raw`^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+${LEDGER_PREDICATE.source}\s*;`,
+  'gim',
+);
+
 /**
  * The names a script deletes from the ledger — only real `DELETE FROM
  * "_prisma_migrations" WHERE "migration_name" = '…'` statements, one or two
  * lines, outside comments.
  */
 function ledgerDeletes(sql) {
-  return [
-    ...withoutComments(sql).matchAll(
-      /^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+"migration_name"\s*=\s*'([^']+)'\s*;/gim,
-    ),
-  ].map((m) => m[1]);
+  return [...withoutComments(sql).matchAll(LEDGER_DELETE)].map((m) => m[1]);
 }
 
 test('every down.sql of every service deletes exactly its own ledger row', () => {
@@ -628,7 +631,7 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
         'utf8',
       );
       assert.deepEqual(ledgerDeletes(down), [name], `${service}/${name}/down.sql`);
-      const named = [...withoutComments(down).matchAll(/"migration_name"\s*=\s*'([^']+)'/g)];
+      const named = [...withoutComments(down).matchAll(LEDGER_PREDICATE)];
       assert.equal(
         named.length,
         1,
@@ -641,6 +644,16 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
 test('the ledger-delete matcher accepts only a real DELETE of the row', () => {
   const row = `"_prisma_migrations" WHERE "migration_name" = '20260101000000_a';`;
   assert.deepEqual(ledgerDeletes(`DELETE FROM ${row}`), ['20260101000000_a']);
+  const unquoted = row.replace('"migration_name"', 'migration_name');
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted}`), ['20260101000000_a']);
+  assert.equal(
+    [...`DELETE FROM ${row}\nSELECT 1 FROM ${unquoted}`.matchAll(LEDGER_PREDICATE)].length,
+    2,
+  );
+  for (const column of ['other_migration_name', 'migration_name"', '"migration_name']) {
+    assert.deepEqual(ledgerDeletes(`DELETE FROM ${row.replace('"migration_name"', column)}`), []);
+  }
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted.replace(';', ' OR true;')}`), []);
   assert.deepEqual(
     ledgerDeletes(
       `DELETE FROM "_prisma_migrations"\n WHERE "migration_name" = '20260101000000_a';`,
