@@ -499,6 +499,33 @@ describe('immediate predecessor of a quotation receipt', () => {
     await expect(repository.historicalReceipt(tx, where)).resolves.toBeNull();
   });
 
+  describe.each([
+    { organizationId: 'ORG_OTHER' },
+    { rfqId: 'RFQ_OTHER' },
+    { seq: link.seq },
+    { receipt: '0'.repeat(64) },
+  ])('when the returned predecessor differs in %o', (difference) => {
+    function transaction(): ExtendedPrismaClient {
+      // Return the inconsistent row even though the query requested an exact match.
+      const findFirst = jest
+        .fn()
+        .mockResolvedValueOnce(link)
+        .mockResolvedValueOnce({
+          ...other,
+          ...difference,
+        });
+      return { quotationReceipt: { findFirst } } as unknown as ExtendedPrismaClient;
+    }
+
+    it('rejects confirmation', async () => {
+      await expect(repository.receiptOf(transaction(), first)).resolves.toBeNull();
+    });
+
+    it('rejects historical lookup', async () => {
+      await expect(repository.historicalReceipt(transaction(), where)).resolves.toBeNull();
+    });
+  });
+
   it('accepts a first revision following another supplier without reading their content', async () => {
     const quotationReceipt = receiptStore(other, link);
     const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
@@ -513,7 +540,7 @@ describe('immediate predecessor of a quotation receipt', () => {
         seq: 1,
         receipt: other.receipt,
       },
-      select: { seq: true },
+      select: { organizationId: true, rfqId: true, seq: true, receipt: true },
     });
   });
 });
