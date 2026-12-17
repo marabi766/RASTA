@@ -20,6 +20,7 @@ import type {
   ProductView,
   SearchProductsQuery,
   SellerOfferView,
+  SellerProduct,
   UpdateOfferPriceDto,
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
@@ -793,14 +794,18 @@ export class CatalogueService {
       where: {
         organizationId,
         ...(status && { status }),
-        ...(match && { product: { OR: [{ name: match }, { sku: match }] } }),
+        ...(match && { product: { status: 'ACTIVE', OR: [{ name: match }, { sku: match }] } }),
         ...(cursor && { id: { lte: cursor } }),
       },
+      include: { product: { select: { id: true, status: true, name: true, sku: true } } },
       orderBy: { id: 'desc' },
       take,
     });
     const matches = (row: (typeof rows)[number]): boolean =>
-      row.organizationId === organizationId && (status === undefined || row.status === status);
+      row.organizationId === organizationId &&
+      (status === undefined || row.status === status) &&
+      row.product.id === row.productId &&
+      (!match || row.product.status === 'ACTIVE');
     if (cursor && (rows[0]?.id !== cursor || !matches(rows[0]))) {
       throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
     }
@@ -814,8 +819,19 @@ export class CatalogueService {
     ) {
       throw RastaError.internal('Invalid seller offer page');
     }
-    const items = rows.slice(start, end).map(toSellerOfferView);
-    return { items, nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null };
+    const visible = rows.slice(start, end);
+    const items = visible.map(toSellerOfferView);
+    // Keep live catalogue data separate from versioned offers and immutable receipts.
+    const products = new Map<string, SellerProduct>();
+    for (const { product } of visible) {
+      const { id, status, name, sku } = product;
+      if (status === 'ACTIVE') products.set(id, { id, status, name, sku });
+    }
+    return {
+      items,
+      ...(products.size > 0 && { products: [...products.values()] }),
+      nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null,
+    };
   }
 }
 
