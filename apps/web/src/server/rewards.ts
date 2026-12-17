@@ -30,11 +30,12 @@ export function rewardsEnabled(): boolean {
 const maxGrantPoints = 1_000_000;
 const maxTotalPoints = 2_147_483_647;
 const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
-const triggerEvent = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
+const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
+const grantTrigger = z.enum([...participationTrigger.options, 'ORDER_COMPLETED']);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
   grantedAt: utcInstant,
-  triggerEvent,
+  triggerEvent: grantTrigger,
 });
 
 interface MyRewards {
@@ -138,7 +139,7 @@ const maxWindowDays = 366;
 const maxWeight = 1000;
 const maxPerWindow = 100_000;
 const term = z.object({
-  triggerEvent,
+  triggerEvent: participationTrigger,
   weight: z.number().int().positive().max(maxWeight),
   maxPerWindow: z.number().int().positive().max(maxPerWindow).nullable(),
 });
@@ -153,7 +154,7 @@ const participationVersion = z.object({
   contributions: z
     .array(term.extend(platformOnly))
     .min(1)
-    .max(triggerEvent.options.length)
+    .max(participationTrigger.options.length)
     .refine((items) => new Set(items.map((item) => item.triggerEvent)).size === items.length),
 });
 
@@ -171,7 +172,7 @@ const line = term.extend({ facts: z.int32().nonnegative(), counted: count, contr
 // GET /me/participation defaults to the latest 25 facts, independently of grant history.
 const recentFactLimit = 25;
 const recentFact = z.object({
-  triggerEvent,
+  triggerEvent: participationTrigger,
   sourceReference: z.string().min(1),
   occurredAt: utcInstant,
   counted: z.boolean(),
@@ -221,9 +222,9 @@ const scored = z
     window: z.object({ from: utcInstant, to: utcInstant }),
     rule: z.object({
       windowDays: z.number().int().positive().max(maxWindowDays),
-      contributions: z.array(term).min(1).max(triggerEvent.options.length),
+      contributions: z.array(term).min(1).max(participationTrigger.options.length),
     }),
-    breakdown: z.array(line).min(1).max(triggerEvent.options.length),
+    breakdown: z.array(line).min(1).max(participationTrigger.options.length),
     recentFacts: z.array(recentFact).max(recentFactLimit),
   })
   .refine(({ rule, window, asOf, score, breakdown, recentFacts }) => {

@@ -22,6 +22,7 @@ const activity = {
   USAGE_RECORDED: 'ثبت کارکرد',
   MAINTENANCE_COMPLETED: 'تکمیل تعمیر و نگهداری',
 };
+const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
 
 function points(value: number): string {
@@ -280,7 +281,7 @@ export default async function RewardsPage({
                       className="flex flex-wrap items-center justify-between gap-3 py-3"
                     >
                       <div>
-                        <p className="font-medium">{activity[triggerEvent]}</p>
+                        <p className="font-medium">{grantLabel[triggerEvent]}</p>
                         <time className="text-sm text-content-muted" dateTime={grantedAt}>
                           {formatJalaliDateTime(grantedAt)}
                         </time>
