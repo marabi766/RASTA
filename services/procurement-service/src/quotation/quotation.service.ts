@@ -47,6 +47,7 @@ const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
 const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
 const replayReceiptSchema = quotationReceiptViewSchema.strip();
 const INCONSISTENT_RECEIPT = 'Quotation receipt is inconsistent';
+const INCONSISTENT_RFQ_IDENTITY = 'RFQ identity is inconsistent';
 type ReplayCommand =
   | { command: 'PUT'; expectedRevision: number | undefined }
   | { command: 'WITHDRAW'; expectedRevision: number };
@@ -283,12 +284,11 @@ export class QuotationService {
     issued: Pick<LockedRfqForQuotation, 'organizationId' | 'criteriaDigest'>,
   ): Promise<QuotationReceiptView> {
     const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
-    const seal = {
+    const expected = {
       organizationId: issued.organizationId,
-      criteriaDigest: issued.criteriaDigest,
-      content: dto.content,
+      seal: { criteriaDigest: issued.criteriaDigest, content: dto.content },
     };
-    return this.inWindow(rfqId, supplier, fence, seal, async (tx, rfq, at, own) => {
+    return this.inWindow(rfqId, supplier, fence, expected, async (tx, rfq, at, own) => {
       assertFreshStanding(eligibleAsOf, at, this.env);
       let quotationId: string;
       let revision: number;
@@ -297,7 +297,7 @@ export class QuotationService {
         quotationId = newId(ID_PREFIX.quotation);
         revision = 1;
       } else {
-        const current = this.assertCurrent(own, rfq, dto.expectedRevision, at);
+        const current = this.assertCurrent(own, rfq, supplier, dto.expectedRevision, at);
         quotationId = current.id;
         revision = current.revision + 1;
         if (revision > this.env.PROCUREMENT_QUOTATION_MAX_REVISIONS) {
@@ -369,10 +369,11 @@ export class QuotationService {
   ): Promise<QuotationReceiptView> {
     const supplier = this.access.assertQuotationSupplier();
     const actor = currentActor({ requirePlatformUserId: true }).userId;
-    await this.findInvited(supplier, rfqId);
+    const seen = await this.findInvited(supplier, rfqId);
+    const expected = { organizationId: seen.rfq.organizationId, seal: null };
 
-    const view = await this.inWindow(rfqId, supplier, fence, null, async (tx, rfq, at, own) => {
-      const current = this.assertCurrent(own, rfq, dto.expectedRevision, at);
+    const view = await this.inWindow(rfqId, supplier, fence, expected, async (tx, rfq, at, own) => {
+      const current = this.assertCurrent(own, rfq, supplier, dto.expectedRevision, at);
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
       }
@@ -463,6 +464,7 @@ export class QuotationService {
   private async findInvited(supplier: Acting, rfqId: string): Promise<RfqRecord> {
     const record = await this.rfqs.invitedRecord(supplier.organizationId, rfqId);
     if (!record) throw RastaError.notFound('Rfq', rfqId);
+    if (record.rfq.id !== rfqId) throw RastaError.internal(INCONSISTENT_RFQ_IDENTITY);
     return record;
   }
 
@@ -476,7 +478,10 @@ export class QuotationService {
     rfqId: string,
     supplier: Acting,
     fence: ClaimFence<QuotationReceiptView>,
-    seal: { organizationId: string; criteriaDigest: string; content: QuotationContent } | null,
+    expected: {
+      organizationId: string;
+      seal: { criteriaDigest: string; content: QuotationContent } | null;
+    },
     work: (
       tx: ExtendedPrismaClient,
       rfq: LockedRfqForQuotation,
@@ -489,14 +494,14 @@ export class QuotationService {
         await fence.hold(tx);
         const rfq = await this.repository.lockInvitedRfq(tx, supplier.organizationId, rfqId);
         if (!rfq) throw RastaError.notFound('Rfq', rfqId);
+        if (rfq.id !== rfqId || rfq.organizationId !== expected.organizationId) {
+          throw RastaError.internal(INCONSISTENT_RFQ_IDENTITY);
+        }
         if (rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
         const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
+        const { seal } = expected;
         if (seal) {
-          if (
-            rfq.id !== rfqId ||
-            rfq.organizationId !== seal.organizationId ||
-            rfq.criteriaDigest !== seal.criteriaDigest
-          ) {
+          if (rfq.criteriaDigest !== seal.criteriaDigest) {
             throw RastaError.internal('RFQ criteria are inconsistent');
           }
           const criteria = await this.repository.lockCriteria(tx, rfq);
@@ -523,6 +528,7 @@ export class QuotationService {
   private assertCurrent(
     own: Quotation | null,
     rfq: LockedRfqForQuotation,
+    supplier: Acting,
     expectedRevision: number,
     at: Date,
   ): Quotation {
@@ -530,6 +536,13 @@ export class QuotationService {
     if (!own) throw RastaError.notFound('Quotation', rfqId);
     if (own.revision !== expectedRevision)
       throw RastaError.optimisticLockFailed('Quotation', own.id);
+    if (
+      own.rfqId !== rfqId ||
+      own.organizationId !== rfq.organizationId ||
+      own.supplierOrganizationId !== supplier.organizationId
+    ) {
+      throw RastaError.internal('Quotation identity is inconsistent');
+    }
     if (own.status !== 'SUBMITTED') throw refused(rfqId, 'QUOTATION_NOT_SUBMITTED');
     if (
       !(
