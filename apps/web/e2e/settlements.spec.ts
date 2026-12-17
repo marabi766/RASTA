@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test, type APIRequestContext, type Page } from './expect';
 import { expect } from './expect';
 
+import { fundPortalWallet, seedPortalHistory } from './economic-fixture';
 import { installLiveSession } from './live-session';
 import { withContext } from '../src/lib/page-context';
 
@@ -12,11 +13,9 @@ import { withContext } from '../src/lib/page-context';
  *
  * ## The data
  *
- * A settlement is made by `POST /v1/settlements`, which the organization's own
- * administrator may call. The portal only reads them, so the scenario makes its
- * two settlements through the gateway the way the economic suite does (top-up
- * → obligation with a hold → authorise → settle) and then looks at them in the
- * browser:
+ * The payer tops up through the gateway. The economic test harness reconstructs
+ * two historical grouped purchases with funds held. The payer authorises and
+ * settles each one through the gateway before the browser reads the results.
  *
  * - **own** — ORG-DEH-0001 pays ORG-DEH-0002. Both are parties.
  * - **third** — ORG-DEH-0001 pays `ORG-E2E-THIRD`. ORG-DEH-0002 is **not** a
@@ -37,7 +36,6 @@ import { withContext } from '../src/lib/page-context';
  * words on the screen.
  */
 
-const GROSS_MINOR = '7654321';
 const GROSS_SHOWN = '۷٬۶۵۴٬۳۲۱';
 const THIRD_ORGANIZATION = 'ORG-E2E-THIRD';
 const OWN_PAYEE = 'ORG-DEH-0002';
@@ -66,42 +64,21 @@ async function call<T>(
   return { status: response.status(), body: (await response.json()) as T };
 }
 
-/** The whole path to one settlement, as the paying organization's administrator. */
 async function settle(
   request: APIRequestContext,
   token: string,
-  counterpartyOrganizationId: string,
+  transactionId: string,
 ): Promise<string> {
-  const wallet = await call<{ id: string }>(request, token, 'get', '/v1/wallets/me');
-  expect(wallet.status).toBe(200);
-
-  const topUp = await call(request, token, 'post', `/v1/wallets/${wallet.body.id}/top-up`, {
-    amountMinor: '40000000',
-  });
-  expect(topUp.status).toBe(201);
-
-  const reference = `e2e-settlements-${randomUUID()}`;
-  const created = await call<{ id: string }>(request, token, 'post', '/v1/transactions', {
-    transactionType: 'MAINTENANCE_SERVICE',
-    counterpartyOrganizationId,
-    grossAmountMinor: GROSS_MINOR,
-    currency: 'IRR',
-    sourceType: 'E2E',
-    sourceReference: reference,
-    holdFunds: true,
-  });
-  expect(created.status).toBe(201);
-
   const authorised = await call(
     request,
     token,
     'post',
-    `/v1/transactions/${created.body.id}/authorise-settlement`,
+    `/v1/transactions/${transactionId}/authorise-settlement`,
   );
   expect(authorised.status).toBe(200);
 
   const settled = await call<{ settlementId: string }>(request, token, 'post', '/v1/settlements', {
-    transactionId: created.body.id,
+    transactionId,
   });
   expect(settled.status).toBe(201);
   return settled.body.settlementId;
@@ -128,8 +105,10 @@ test.describe('settlements through the live stack', () => {
 
     const request = await newApiContext();
     try {
-      ownId = await settle(request, session.accessToken, OWN_PAYEE);
-      thirdId = await settle(request, session.accessToken, THIRD_ORGANIZATION);
+      await fundPortalWallet(request, session.accessToken);
+      const [own, third] = seedPortalHistory('settlements');
+      ownId = await settle(request, session.accessToken, own);
+      thirdId = await settle(request, session.accessToken, third);
     } finally {
       await request.dispose();
     }
