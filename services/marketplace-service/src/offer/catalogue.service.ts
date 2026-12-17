@@ -500,11 +500,12 @@ export class CatalogueService {
 
       // Compare under the same row lock as reservations and restorations, before
       // even a no-op. A previously observed quantity can recur after cancellation.
-      // Publication advances the revision without changing the quote version.
-      // An edit reviewed on a draft must never apply to a newly live offer.
+      // Publication and return to draft advance only the revision. A stale
+      // request must never hide an offer that has since been republished.
       const publishing = dto.status === 'PUBLISHED';
       const checkRevision =
         publishing ||
+        dto.status === 'DRAFT' ||
         editsTerms ||
         dto.availableQuantity !== undefined ||
         dto.expectedRevision !== undefined;
