@@ -231,16 +231,16 @@ async function fixture(
       });
       await prior;
       inTx = true;
-      // Roll back the qualification head update and inserts as one transaction.
+      // Both qualification and scoring replace head fields before inserting the entry.
       const before = evidence.map((row) => ({ ...row }));
       const recordCount = records.length;
-      const headCount = heads.length;
+      const priorHeads = heads.map((row) => ({ ...row }));
       try {
         return await work(tx);
       } catch (error) {
         evidence.splice(0, evidence.length, ...before);
         records.splice(recordCount);
-        heads.splice(headCount);
+        heads.splice(0, heads.length, ...priorHeads);
         throw error;
       } finally {
         inTx = false;
@@ -1382,6 +1382,103 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   });
 
   const correction: Scoring = { ...score, expectedRevision: 1, scoreScaled: 900 };
+  it.each([
+    'missing result',
+    'missing sequence',
+    'missing tenant',
+    'missing evaluator',
+    'missing score',
+    'missing digest',
+    'sequence',
+    'tenant',
+    'endpoint',
+    'claim',
+    'digest',
+    'state',
+    'status',
+    'evaluator',
+    'issuer',
+    'subject',
+    'quotation',
+    'criterion',
+    'revision',
+    'score',
+    'recusal reason',
+    'decision time',
+    'expiry',
+  ])(
+    'rolls back a damaged scoring entry before publication or claim completion: %s',
+    async (field) => {
+      const f = await fixture();
+      await f.call();
+      await f.call(score, {}, 'original');
+      const prior = { ...f.heads[0]! };
+      const records = [...f.records];
+      const command = field === 'recusal reason' ? { ...recusal } : { ...correction };
+      const key = 'revision-key';
+      f.enqueue.mockClear();
+      f.complete.mockClear();
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        expect(f.heads[0]!.responseBody).toMatchObject({ count: 2 });
+        f.records.push(data);
+        if (field === 'missing result') return null;
+        // Return the same mutated input to catch shared command and Date references.
+        const body = data.responseBody as {
+          actorId: string;
+          issuer: string;
+          subject: string;
+          command: Scoring;
+        };
+        if (field === 'missing sequence') Reflect.deleteProperty(data, 'key');
+        if (field === 'missing tenant') Reflect.deleteProperty(data, 'organizationId');
+        if (field === 'missing evaluator') Reflect.deleteProperty(body, 'actorId');
+        if (field === 'missing score') Reflect.deleteProperty(body.command, 'scoreScaled');
+        if (field === 'missing digest') Reflect.deleteProperty(data, 'requestHash');
+        if (field === 'sequence') data.key = records[1]!.key;
+        if (field === 'tenant') data.organizationId = supplier;
+        if (field === 'endpoint') data.endpoint = EVALUATE_ENDPOINT;
+        if (field === 'claim') data.claimToken = randomUUID();
+        if (field === 'digest') data.requestHash += '1';
+        if (field === 'state') data.state = 'IN_PROGRESS';
+        if (field === 'status') data.responseStatus = 200;
+        if (field === 'evaluator') body.actorId = other.userId;
+        if (field === 'issuer') body.issuer = '0'.repeat(64);
+        if (field === 'subject') body.subject = '0'.repeat(64);
+        if (field === 'quotation') body.command.quotationId = absentId;
+        if (body.command.kind === 'SCORE') {
+          if (field === 'criterion') body.command.criterionCode = 'pass';
+          if (field === 'revision') body.command.expectedRevision = 0;
+          if (field === 'score') body.command.scoreScaled = 0;
+        } else if (field === 'recusal reason') body.command.reasonCode = 'OTHER';
+        if (field === 'decision time') data.createdAt.setTime(at.getTime() + 1);
+        if (field === 'expiry') data.expiresAt.setTime(at.getTime());
+        return data;
+      });
+
+      await expect(f.call(command, {}, key)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted RFQ scoring entry is inconsistent',
+      });
+      expect(f.heads).toEqual([prior]);
+      expect(f.records).toEqual(records);
+      expect(f.enqueue).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved.has(key)).toBe(false);
+
+      const receipt = await f.call(command, {}, key);
+      expect(receipt).toMatchObject(
+        command.kind === 'SCORE'
+          ? { decision: 'SCORED', scoreRevision: 2 }
+          : { decision: 'RECUSED' },
+      );
+      await expect(f.call(command, {}, key)).resolves.toEqual(receipt);
+      expect(f.records).toHaveLength(records.length + 1);
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.complete).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each([recusal, correction])(
     'rejects replay of a surviving score and reuse of sequence two after losing the last $kind',
     async (last) => {

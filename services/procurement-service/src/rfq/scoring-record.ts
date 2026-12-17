@@ -316,23 +316,34 @@ export async function recordScoring(
   const requestHash = scoringHasher(keys, rfq.organizationId, body.actorId).hash(
     binding(rfq, bid, address, body, at),
   );
+  const expected = {
+    ...address,
+    requestHash,
+    responseBody: body,
+    state: 'COMPLETED',
+    responseStatus: 201,
+    claimToken: randomUUID(),
+    createdAt: at,
+    expiresAt: permanent,
+  } satisfies IdempotencyKey;
+  // Keep the signed command and timestamps independent of mutable Prisma input.
+  const copy = recordSchema.safeParse(body);
+  if (!copy.success) throw RastaError.internal('Invalid scoring entry');
   const updated = await tx.idempotencyKey.updateMany({
     where: { ...headScope(rfq, bid), requestHash: headHash, state: 'COMPLETED' },
     data: signedHead(keys, rfq, bid, qualification, advance(head, requestHash)),
   });
   if (updated.count !== 1) throw RastaError.internal('Invalid scoring history');
-  await tx.idempotencyKey.create({
+  const inserted = await tx.idempotencyKey.create({
     data: {
-      ...address,
-      requestHash,
-      responseBody: body,
-      state: 'COMPLETED',
-      responseStatus: 201,
-      claimToken: randomUUID(),
-      createdAt: at,
-      expiresAt: permanent,
+      ...expected,
+      responseBody: copy.data,
+      createdAt: new Date(at),
+      expiresAt: new Date(permanent),
     },
   });
+  if (!isDeepStrictEqual(inserted, expected))
+    throw RastaError.internal('Persisted RFQ scoring entry is inconsistent');
   return receipt(rfq, bid, command, at);
 }
 
