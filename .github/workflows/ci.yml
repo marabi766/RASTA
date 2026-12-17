@@ -1243,6 +1243,7 @@ jobs:
             eval "${kafka_credentials}" && \
             cd services/procurement-service && \
             PORT=3107 SERVICE_NAME=procurement-service \
+            PROCUREMENT_AGGREGATION_MIN_QUANTITY=5 \
             PROCUREMENT_RFQ_KEKS="e2e-run:$(openssl rand -base64 32)" PROCUREMENT_RFQ_KEK_CURRENT=e2e-run \
             DATABASE_URL=postgresql://rasta_procurement:rasta_procurement_dev_password@localhost:5432/rasta_procurement?schema=public \
             node dist/main.js > /tmp/rasta-web-e2e-logs/procurement.log 2>&1 & )
