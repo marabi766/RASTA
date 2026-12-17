@@ -944,6 +944,70 @@ describe('the list', () => {
       expectTenantReads(buyer);
     });
 
+    it('pairs each supplier confirmation with its own recorded same-name parts and amounts', () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productId: 'PRD_2',
+        offerId: 'OFR_7',
+        quantity: 3,
+        lineTotalMinor: '135000000',
+      };
+      const third = {
+        ...first,
+        id: 'OLN_3',
+        offerId: 'OFR_8',
+        quantity: 12,
+        unitPriceMinor: '40000000',
+        lineTotalMinor: '480000000',
+      };
+      const held: Order = {
+        ...ORDER,
+        status: 'FUNDS_HELD',
+        confirmedAt: null,
+        fulfilledAt: null,
+        availableActions: ['CONFIRM'],
+      };
+      const filters = { role: 'SUPPLIER', status: held.status, cursor: 'ORD_PREV' } as const;
+      render(
+        <OrdersScreen
+          demoMode="UNKNOWN"
+          result={page([
+            { ...held, lines: [first, second], totalAmountMinor: '225000000' },
+            { ...held, id, lines: [third], totalAmountMinor: third.lineTotalMinor },
+          ])}
+          query={{ ...filters, context: pageContext(supplier) }}
+        />,
+      );
+
+      function review(orderId: string): HTMLElement[] {
+        const title = screen.getByRole('link', { name: `سفارش ${orderId}` });
+        const row = within(title.closest('li')!);
+        const summary = row.getByText('بررسی اقلام پیش از پذیرش سفارش', { selector: 'summary' });
+        expect(summary).toHaveAccessibleDescription(`سفارش ${orderId}`);
+        const confirm = row.getByRole('link', { name: 'پذیرش سفارش' });
+        expect(confirm).toHaveAccessibleDescription(`سفارش ${orderId}`);
+        expect(confirm).toHaveAttribute(
+          'href',
+          `${pageHref(supplier, `/orders/${orderId}`, filters)}#command-CONFIRM`,
+        );
+        return within(summary.closest('details')!).getAllByRole('listitem');
+      }
+
+      const one = review(held.id);
+      const two = review(id);
+      expect(one).toHaveLength(2);
+      expect(two).toHaveLength(1);
+      expectLine(one[0]!, first, '۲', '۹۰٬۰۰۰٬۰۰۰ ریال');
+      expectLine(one[1]!, second, '۳', '۱۳۵٬۰۰۰٬۰۰۰ ریال');
+      expectLine(two[0]!, third, '۱۲', '۴۸۰٬۰۰۰٬۰۰۰ ریال');
+      expect(screen.getByText(/نمایش مبلغ به معنی تأیید پرداخت نیست/)).toBeVisible();
+      expect(screen.queryByText('فهرست اقلام برای ارسال')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'ثبت تحویل' })).toBeNull();
+      expect(document.querySelector('form')).toBeNull();
+    });
+
     it('checks a multi-line delivery before explicit receipt or dispute on the same queue page', async () => {
       const first = ORDER.lines[0];
       const second = {
@@ -1137,14 +1201,41 @@ describe('the list', () => {
     });
   });
 
-  function expectLine(item: HTMLElement, line: Order['lines'][number], quantity: string): void {
+  function expectLine(
+    item: HTMLElement,
+    line: Order['lines'][number],
+    quantity: string,
+    amount?: string,
+  ): void {
     const part = within(item);
     expect(part.getByText(line.productName, { selector: 'bdi' })).toBeVisible();
     expect(part.getByText('شناسهٔ محصول')).toHaveTextContent(`شناسهٔ محصول ${line.productId}`);
     expect(part.getByText('شناسهٔ پیشنهاد')).toHaveTextContent(`شناسهٔ پیشنهاد ${line.offerId}`);
     expect(part.getByText(`تعداد: ${quantity}`)).toBeVisible();
-    expect(item).not.toHaveTextContent(/ریال/);
+    if (amount) {
+      expect(part.getByText(amount, { selector: 'bdi' })).toBeVisible();
+    } else {
+      expect(item).not.toHaveTextContent(/ریال/);
+    }
   }
+
+  it.each([
+    ['BUYER', 'FUNDS_HELD', ['CONFIRM']],
+    ['SUPPLIER', 'FUNDS_HELD', []],
+    ['SUPPLIER', 'CONFIRMED', ['CONFIRM']],
+  ] as const)('hides confirmation and its review for %s in %s with %j', (role, status, actions) => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, status, availableActions: [...actions] }])}
+        query={{ context: TEST_CONTEXT, role }}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'پذیرش سفارش' })).toBeNull();
+    expect(screen.queryByText('بررسی اقلام پیش از پذیرش سفارش')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productId)).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].offerId)).toBeNull();
+  });
 
   it('keeps each supplier picking list and delivery shortcut with its own order', () => {
     const first = ORDER.lines[0];
@@ -1207,7 +1298,6 @@ describe('the list', () => {
   it.each([
     ['BUYER', 'CONFIRMED', ['FULFILL']],
     ['SUPPLIER', 'CONFIRMED', []],
-    ['SUPPLIER', 'FUNDS_HELD', ['CONFIRM']],
     ['SUPPLIER', 'AWAITING_RECEIPT_CONFIRMATION', ['CONFIRM_RECEIPT']],
   ] as const)('omits dispatch details for %s in %s with %j', (role, status, actions) => {
     render(
