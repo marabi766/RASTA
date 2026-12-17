@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
@@ -22,6 +23,7 @@ import {
   type Evaluation,
   type EvaluationMatrix,
   type EvaluationResult,
+  type StoredEvaluationResult,
 } from './qualification.dto';
 import {
   evaluationMatrix,
@@ -138,7 +140,7 @@ export class RfqQualificationService {
       // Reject conflicts before even an idempotency collision can be observed.
       const grant = await this.authorize(rfq, actorId);
       const bid = await this.bid(this.prisma.client, rfq, quotationId, grant);
-      const { result } = await this.store.execute<EvaluationResult>(
+      const { result } = await this.store.execute<StoredEvaluationResult>(
         QUALIFY_ENDPOINT,
         request,
         { id, actorId, command },
@@ -238,7 +240,23 @@ export class RfqQualificationService {
           ? undefined
           : scoringHasher(this.keys, organizationId, actorId),
       );
-      return result;
+      if (result.decision !== 'SCORED') return result;
+      if (command.kind !== 'SCORE') throw RastaError.internal('Invalid scoring receipt');
+      // Only bind a committed or verified replay. Keep the durable receipt and audit data unchanged.
+      const scoreCommandTag = createHmac('sha256', request.key)
+        .update(
+          JSON.stringify([
+            'rfq-score:v1',
+            organizationId,
+            id,
+            quotationId,
+            command.criterionCode,
+            command.scoreScaled,
+            command.expectedRevision ?? null,
+          ]),
+        )
+        .digest('hex');
+      return { ...result, scoreCommandTag };
     } catch (error) {
       if (error instanceof RastaError && [403, 409, 422, 503, 504].includes(error.status)) {
         await this.prisma.transaction(async (tx) => {

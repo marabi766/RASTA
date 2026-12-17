@@ -59,14 +59,25 @@ export type Scoring = z.infer<typeof scoringSchema>;
 export const evaluationSchema = z.union([...qualificationSchema.options, ...scoringSchema.options]);
 export type Evaluation = z.infer<typeof evaluationSchema>;
 
+const storedScoreSchema = qualificationResultSchema.extend({
+  decision: z.literal('SCORED'),
+  scoreRevision: z.number().int().positive(),
+});
+const recusalResultSchema = qualificationResultSchema.extend({ decision: z.literal('RECUSED') });
+export type ScoringResult = z.infer<typeof storedScoreSchema> | z.infer<typeof recusalResultSchema>;
+export type StoredEvaluationResult = QualificationResult | ScoringResult;
+
 export const scoringResultSchema = z.discriminatedUnion('decision', [
-  qualificationResultSchema.extend({
-    decision: z.literal('SCORED'),
-    scoreRevision: z.number().int().positive(),
+  storedScoreSchema.extend({
+    scoreCommandTag: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .describe(
+        'Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON ["rfq-score:v1",organizationId,rfqId,quotationId,criterionCode,scoreScaled,expectedRevision or null].',
+      ),
   }),
-  qualificationResultSchema.extend({ decision: z.literal('RECUSED') }),
+  recusalResultSchema,
 ]);
-export type ScoringResult = z.infer<typeof scoringResultSchema>;
 export const evaluationResultSchema = z.union([
   qualificationResultSchema,
   ...scoringResultSchema.options,

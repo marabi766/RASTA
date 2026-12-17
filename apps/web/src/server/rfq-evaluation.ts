@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { ID_PREFIXES, isoDateTime, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -163,6 +163,27 @@ function command(input: Input, rfq: RfqDetail, revisions: readonly number[]): Co
   }
 }
 
+// The signed form's random submission ID is sent as Idempotency-Key. A receipt alone
+// must not allow enumeration of low-entropy scores or link repeated scores across forms.
+function scoreCommandTag(
+  stamp: z.infer<typeof baselineSchema>,
+  operation: Extract<Command, { kind: 'SCORE' }>,
+): string {
+  return createHmac('sha256', stamp.submissionId)
+    .update(
+      JSON.stringify([
+        'rfq-score:v1',
+        stamp.organizationId,
+        stamp.id,
+        stamp.quotationId,
+        operation.criterionCode,
+        operation.scoreScaled,
+        operation.expectedRevision,
+      ]),
+    )
+    .digest('hex');
+}
+
 export type EvaluationResult =
   | typeof RELOAD
   | { kind: 'UNCONFIRMED'; correlationId: string }
@@ -219,7 +240,12 @@ export async function evaluateQuotation(
     replayDeadline,
     schema:
       operation.kind === 'SCORE'
-        ? receipt.extend({ scoreRevision: z.literal(operation.expectedRevision + 1) })
+        ? receipt.extend({
+            scoreRevision: z.literal(operation.expectedRevision + 1),
+            scoreCommandTag: z
+              .string()
+              .refine((value) => value === scoreCommandTag(stamp, operation)),
+          })
         : receipt,
     mapping: { paths: {}, fallback: 'وضعیت ارزیابی را دوباره بررسی کنید.' },
   });

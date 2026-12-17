@@ -3448,6 +3448,11 @@
                         "scoreRevision": {
                           "type": "integer",
                           "minimum": 0
+                        },
+                        "scoreCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-score:v1\",organizationId,rfqId,quotationId,criterionCode,scoreScaled,expectedRevision or null]."
                         }
                       },
                       "required": [
@@ -3456,7 +3461,8 @@
                         "revision",
                         "decision",
                         "decidedAt",
-                        "scoreRevision"
+                        "scoreRevision",
+                        "scoreCommandTag"
                       ],
                       "additionalProperties": false
                     },

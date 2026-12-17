@@ -480,6 +480,7 @@ it('requires authentication, a key and a strict qualification decision', async (
       { ...score, scoreScaled: 0.5 },
       { ...score, scoreScaled: 100_000_001 },
       { ...score, expectedRevision: -1 },
+      { ...score, scoreCommandTag: 'a'.repeat(64) },
       { ...recusal, reasonCode: 'arbitrary' },
       { ...recusal, scoreScaled: 0 },
     ])
@@ -489,7 +490,7 @@ it('requires authentication, a key and a strict qualification decision', async (
     await api(app, buyer).post(path).send(body).expect(201, result);
     expect(qualify).toHaveBeenCalledWith(rfqId, body, expect.objectContaining({ key: 'test-key' }));
     for (const [command, receipt] of [
-      [score, { ...result, decision: 'SCORED', scoreRevision: 1 }],
+      [score, { ...result, decision: 'SCORED', scoreRevision: 1, scoreCommandTag: 'a'.repeat(64) }],
       [recusal, { ...result, decision: 'RECUSED' }],
     ] as const) {
       qualify.mockResolvedValueOnce(receipt);

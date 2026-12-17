@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { MAX_INVITEES_LIMIT, type ProcurementEnv } from '../config/env';
@@ -16,11 +16,13 @@ import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import {
   evaluationMatrixSchema,
+  evaluationResultSchema,
   qualificationSchema,
   type Qualification,
   type Evaluation,
   type Scoring,
   type EvaluationResult,
+  type StoredEvaluationResult,
 } from './qualification.dto';
 import { RfqQualificationService } from './qualification.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
@@ -281,15 +283,15 @@ async function fixture(
     },
   );
   const digests = new Map<string, string>();
-  const saved = new Map<string, EvaluationResult>();
+  const saved = new Map<string, StoredEvaluationResult>();
   const execute = jest.fn(
     async (
       _endpoint: string,
       { key }: IdempotentRequest,
       body: unknown,
       _status: number,
-      work: (fence: ClaimFence<EvaluationResult>) => Promise<EvaluationResult>,
-      guard: { project: (stored: unknown, target?: string) => Promise<EvaluationResult> },
+      work: (fence: ClaimFence<StoredEvaluationResult>) => Promise<StoredEvaluationResult>,
+      guard: { project: (stored: unknown, target?: string) => Promise<StoredEvaluationResult> },
       hasher?: RequestHasher,
     ) => {
       if (hasher && saved.has(key) && !hasher.matches(digests.get(key)!, body))
@@ -1303,6 +1305,43 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
     },
   );
 
+  it('binds same-revision receipts to the criterion, scaled score and submission without storing the tag', async () => {
+    const tags = new Set<string>();
+    for (const [criterionCode, scoreScaled, key] of [
+      ['fit', 929, 'score-key'],
+      ['fit', 100, 'score-key'],
+      ['pass', 100, 'score-key'],
+      ['fit', 929, 'other-key'],
+    ] as const) {
+      const f = await fixture();
+      await f.call();
+      const command = { ...score, criterionCode, scoreScaled, expectedRevision: 0 };
+      const result = evaluationResultSchema.parse(await f.call(command, {}, key));
+      if (result.decision !== 'SCORED') throw new Error('Expected score receipt');
+      expect(result.scoreRevision).toBe(1);
+      expect(result.scoreCommandTag).toBe(
+        createHmac('sha256', key)
+          .update(
+            JSON.stringify([
+              'rfq-score:v1',
+              organizationId,
+              id,
+              quotationId,
+              criterionCode,
+              scoreScaled,
+              0,
+            ]),
+          )
+          .digest('hex'),
+      );
+      expect(tags.has(result.scoreCommandTag)).toBe(false);
+      tags.add(result.scoreCommandTag);
+      expect(f.saved.get(key)).not.toHaveProperty('scoreCommandTag');
+      await expect(f.call(command, {}, key)).resolves.toEqual(result);
+      expect(f.records).toHaveLength(2);
+    }
+  });
+
   it('serializes competing corrections, preserves the first score and replays its exact receipt', async () => {
     const f = await fixture();
     await f.call();
@@ -1313,6 +1352,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
       decision: 'SCORED',
       revision: 2,
       scoreRevision: 1,
+      scoreCommandTag: '98480b1b94aaede533581592d82e787713f34daec9674aaedad0249e8d3a291b',
       decidedAt: asOf,
     });
     const results = await Promise.allSettled(
@@ -1320,7 +1360,14 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
         f.call({ ...score, scoreScaled, expectedRevision: 1 }, {}, 'correction-' + index),
       ),
     );
-    expect(results).toContainEqual({ status: 'fulfilled', value: { ...first, scoreRevision: 2 } });
+    expect(results).toContainEqual({
+      status: 'fulfilled',
+      value: {
+        ...first,
+        scoreRevision: 2,
+        scoreCommandTag: expect.stringMatching(/^[a-f0-9]{64}$/),
+      },
+    });
     expect(results).toContainEqual({
       status: 'rejected',
       reason: expect.objectContaining({ status: 409, code: 'OPTIMISTIC_LOCK_FAILED' }),

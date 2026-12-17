@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { createHmac } from 'node:crypto';
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { fetchAggregationSettings } from '@/server/aggregation-settings';
 import SettingsPage from '../aggregation-settings/page';
@@ -1716,6 +1717,41 @@ describe('buyer quotation review', () => {
       decidedAt: receivedAt,
       decision: 'QUALIFIED',
     };
+    function scoreReceipt(
+      key: string,
+      criterion: string,
+      scaled: number,
+      previous: number,
+      organizationId = rfq.organizationId,
+    ) {
+      return {
+        ...receipt,
+        decision: 'SCORED',
+        scoreRevision: previous + 1,
+        scoreCommandTag: createHmac('sha256', key)
+          .update(
+            JSON.stringify([
+              'rfq-score:v1',
+              organizationId,
+              rfq.id,
+              bid.quotationId,
+              criterion,
+              scaled,
+              previous,
+            ]),
+          )
+          .digest('hex'),
+      };
+    }
+
+    function answerScore(scaled: number, previous: number, criterion = 'QUALITY'): void {
+      gateway.mockImplementationOnce(async (_url: unknown, init: RequestInit) => {
+        const key = new Headers(init.headers).get('idempotency-key');
+        if (!key) throw new Error('Missing scoring key');
+        return Response.json(scoreReceipt(key, criterion, scaled, previous), { status: 201 });
+      });
+    }
+
     const assess = (): Query => ({ ...query(), assess: '1' });
     const binary = {
       ...openedRfq,
@@ -2034,13 +2070,30 @@ describe('buyer quotation review', () => {
       lastKey({ ...command, expectedRevision: 1 });
       const fresh = await scoreForm(2);
       answer(openedRfq);
-      answer({ ...receipt, decision: 'SCORED', scoreRevision: 3 }, 201);
+      answerScore(900, 2);
       expect(await submitEvaluation(null, fresh)).toMatchObject({
         kind: 'RECORDED',
         scoreRevision: 3,
       });
       lastKey({ ...command, expectedRevision: 2 });
     });
+
+    it.each(['DELIVERY', 'QUALITY'])(
+      'leaves a crossed %s=100 receipt unconfirmed on first send',
+      async (criterion) => {
+        const form = await formFor('SCORED', openedRfq, 2);
+        form.set('criterionCode', 'QUALITY');
+        form.set('score', '9.29');
+        form.set('expectedRevision', '2');
+        answer(openedRfq);
+        answerScore(100, 2, criterion);
+        expect(await submitEvaluation(null, form)).toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: expect.any(String),
+          submissionId: expect.any(String),
+        });
+      },
+    );
 
     it('holds a lost score response to the same exact command until a matching receipt', async () => {
       const form = await formFor('SCORED', openedRfq, 2);
@@ -2064,8 +2117,15 @@ describe('buyer quotation review', () => {
       expect(await submitEvaluation(unknown, form)).toEqual(unknown);
       expect(gateway).not.toHaveBeenCalled();
       form.set('score', '۹٫۲۹');
-      const scored = { ...receipt, decision: 'SCORED', scoreRevision: 3 };
+      const scored = scoreReceipt(key, 'QUALITY', 929, 2);
       for (const mismatch of [
+        { scoreCommandTag: undefined },
+        scoreReceipt(key, 'DELIVERY', 100, 2),
+        scoreReceipt(key, 'DELIVERY', 929, 2),
+        scoreReceipt(key, 'QUALITY', 100, 2),
+        scoreReceipt('another-key', 'QUALITY', 929, 2),
+        scoreReceipt(key, 'QUALITY', 929, 2, 'ORG-B'),
+        { ...scoreReceipt(key, 'QUALITY', 929, 1), scoreRevision: 3 },
         { quotationId: 'QOT-2' },
         { rfqId: 'RFQ-2' },
         { decision: 'RECUSED' },
@@ -2079,10 +2139,11 @@ describe('buyer quotation review', () => {
       }
       answer(openedRfq);
       answer(scored, 201);
-      expect(await submitEvaluation(unknown, form)).toMatchObject({
+      expect(await submitEvaluation(unknown, form)).toEqual({
         kind: 'RECORDED',
         decision: 'SCORED',
         scoreRevision: 3,
+        submissionId: 'submissionId' in unknown ? unknown.submissionId : undefined,
       });
       expect(lastKey(body)).toBe(key);
     });
@@ -2111,7 +2172,7 @@ describe('buyer quotation review', () => {
         form.set('score', source === binary ? '۱' : '۱۰٫۰۰');
         form.set('expectedRevision', '0');
         answer(source);
-        answer({ ...receipt, decision: 'SCORED', scoreRevision: 1 }, 201);
+        answerScore(source === binary ? 100 : 1000, 0);
         expect(await submitEvaluation(null, form)).toMatchObject({
           kind: 'RECORDED',
           scoreRevision: 1,
