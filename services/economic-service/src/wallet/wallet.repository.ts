@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { HistoryDimensions } from '../config/province-profile';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type WalletHold } from '../generated/prisma';
 import { transactionHistorySql } from '../shared/history';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
@@ -295,7 +295,16 @@ export class WalletRepository {
    */
   async resolveHold(
     tx: ExtendedPrismaClient,
-    holdId: string,
+    hold: Pick<
+      WalletHold,
+      | 'id'
+      | 'walletId'
+      | 'organizationId'
+      | 'reference'
+      | 'referenceType'
+      | 'amountMinor'
+      | 'currency'
+    >,
     data: {
       status: 'RELEASED' | 'REFUNDED';
       resolvedJournalId: string;
@@ -308,7 +317,16 @@ export class WalletRepository {
       'a hold is resolved during a settlement that spans two organizations',
       () =>
         tx.walletHold.updateMany({
-          where: { id: holdId, status: 'ACTIVE' },
+          where: {
+            id: hold.id,
+            organizationId: hold.organizationId,
+            walletId: hold.walletId,
+            reference: hold.reference,
+            referenceType: hold.referenceType,
+            amountMinor: hold.amountMinor,
+            currency: hold.currency,
+            status: 'ACTIVE',
+          },
           data,
         }),
     );
@@ -347,9 +365,13 @@ export class WalletRepository {
     );
   }
 
-  findHoldById(tx: ExtendedPrismaClient, id: string) {
+  findHoldById(
+    tx: ExtendedPrismaClient,
+    id: string,
+    organizationId: string,
+  ): Promise<WalletHold | null> {
     return runUnscoped('a hold lookup happens inside a cross-tenant settlement', () =>
-      tx.walletHold.findUnique({ where: { id } }),
+      tx.walletHold.findUnique({ where: { id, organizationId } }),
     );
   }
 

@@ -5,7 +5,12 @@ import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
-import { HOLD_NOT_FUNDED, WalletService } from '../wallet/wallet.service';
+import {
+  HOLD_NOT_FUNDED,
+  matchesPaymentRefundHold,
+  REFUND_HOLD_REFERENCE_TYPE,
+  WalletService,
+} from '../wallet/wallet.service';
 import {
   WALLET_BALANCE_LIMIT,
   WalletRepository,
@@ -13,7 +18,7 @@ import {
   walletBalanceLimit,
   type LockedWallet,
 } from '../wallet/wallet.repository';
-import { assertSufficient } from '../wallet/balances';
+import { assertSufficient, type Balances } from '../wallet/balances';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor, parseMinor } from '../shared/money';
 import { after, resolveCursor } from '../shared/cursor';
@@ -1147,15 +1152,16 @@ export class PaymentService {
       });
       // Before the provider is asked for this currency: step 3 could not record a
       // refund this hold does not secure, and by then the provider has acted.
-      const hold = await this.walletRepository.findHoldById(tx, holdId);
+      const hold = await this.walletRepository.findHoldById(tx, holdId, row.organizationId);
       if (
-        hold?.currency !== row.currency ||
+        !hold ||
+        !matchesPaymentRefundHold(hold, row, wallet, holdId) ||
         !(await this.walletRepository.isHoldFunded(tx, holdId))
       ) {
         throw RastaError.businessRule(HOLD_NOT_FUNDED, { holdId });
       }
       await tx.paymentIntent.update({
-        where: { id: intentId },
+        where: { id: intentId, organizationId },
         data: { failureReason: REFUND_REQUESTED },
       });
       // Its task, with the hold: whatever happens after this COMMIT, something
@@ -1168,7 +1174,7 @@ export class PaymentService {
         outcome: REFUND_REQUESTED,
         due: 'GRACE',
       });
-      return { row, next: 'ASK' as const, journalId };
+      return { row, next: 'ASK' as const, journalId, holdId };
     });
 
     if (requested.next === 'RELEASED') throw requested.refusal;
@@ -1218,6 +1224,7 @@ export class PaymentService {
         let released = true;
         await this.releaseDeclinedRefund(
           requested.row,
+          requested.holdId,
           actor,
           answer && ((tx) => answer.refuse(tx, refusal)),
         ).catch(async (error: unknown) => {
@@ -1257,6 +1264,7 @@ export class PaymentService {
           actor,
           reason,
           requested.next === 'ASK' ? requested.journalId : undefined,
+          requested.holdId,
         );
         await this.reconciliation.close(tx, {
           organizationId,
@@ -1330,21 +1338,20 @@ export class PaymentService {
     actor: string,
     reason: string,
     expectedJournalId?: string,
+    expectedHoldId?: string,
   ): Promise<RefundResultView> {
     if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(row.id, wallet);
     const journalId = await this.refundableJournalId(tx, row, wallet, expectedJournalId);
-    const hold = await this.refundHoldOf(tx, wallet, row.id);
-    const returned = await this.wallets.refundHold(tx, {
+    const released = await this.returnRefundHold(
+      tx,
+      row,
       wallet,
-      holdId: hold.id,
-      referenceType: REFUND_HOLD_REFERENCE_TYPE,
-      transactionId: topUpTransactionOf(row),
-      note: `Returned for the refund of payment ${row.id}`,
-      resolvedBy: actor,
-    });
-    if (!returned) throw RastaError.internal(`The refund hold of ${row.id} is not active`);
+      actor,
+      `Returned for the refund of payment ${row.id}`,
+      expectedHoldId,
+    );
     // A defence, not the guard: the hold already reserved this amount.
-    assertSufficient(wallet.id, returned.balances, row.amountMinor);
+    assertSufficient(wallet.id, released, row.amountMinor);
 
     const reversal = await this.ledger.reverse(tx, journalId, refundReason(row.id, reason), actor);
 
@@ -1422,17 +1429,36 @@ export class PaymentService {
   }
 
   /** The active hold a refund of this intent placed. */
-  private async refundHoldOf(tx: ExtendedPrismaClient, wallet: LockedWallet, intentId: string) {
+  private async returnRefundHold(
+    tx: ExtendedPrismaClient,
+    intent: PaymentIntent,
+    wallet: LockedWallet,
+    actor: string,
+    note: string,
+    expectedHoldId?: string,
+  ): Promise<Balances> {
     const hold = await this.walletRepository.findActiveHold(tx, {
       walletId: wallet.id,
       organizationId: wallet.organizationId,
-      reference: intentId,
+      reference: intent.id,
       referenceType: REFUND_HOLD_REFERENCE_TYPE,
     });
-    if (!hold) {
-      throw RastaError.internal(`The refund hold of payment intent ${intentId} is missing`);
+    if (!hold || !matchesPaymentRefundHold(hold, intent, wallet, expectedHoldId)) {
+      throw RastaError.internal('Missing or inconsistent payment refund hold');
     }
-    return hold;
+    const returned = await this.wallets.refundHold(tx, {
+      wallet,
+      intent,
+      holdId: hold.id,
+      referenceType: REFUND_HOLD_REFERENCE_TYPE,
+      transactionId: topUpTransactionOf(intent),
+      note,
+      resolvedBy: actor,
+    });
+    if (!returned || returned.amountMinor !== intent.amountMinor) {
+      throw RastaError.internal('Payment refund hold was not returned in full');
+    }
+    return returned.balances;
   }
 
   /**
@@ -1446,13 +1472,14 @@ export class PaymentService {
    */
   private async releaseDeclinedRefund(
     intent: PaymentIntent,
+    holdId: string,
     actor: string,
     refuse?: (tx: ExtendedPrismaClient) => Promise<void>,
   ): Promise<void> {
     await this.prisma.transaction(async (tx) => {
       const { intent: row, wallet } = await this.lockForRefund(tx, intent);
       if (row.failureReason === REFUND_REQUESTED) {
-        await this.returnDeclinedHold(tx, row, wallet, actor);
+        await this.returnDeclinedHold(tx, row, wallet, actor, 'DECLINED', holdId);
         await this.closeDeclined(tx, row, actor);
       }
       await refuse?.(tx);
@@ -1474,10 +1501,8 @@ export class PaymentService {
    * marker. The caller holds the intent's and the wallet's locks, and closes
    * the task (the request path by intent, the reconciler fenced on its lease).
    *
-   * Idempotent: a hold already returned is not returned again (`refundHold`
-   * answers `null` for a hold that is no longer ACTIVE, and refuses a
-   * concurrent second resolution), so a retry after an ambiguous failure
-   * moves nothing twice.
+   * While the marker remains, absence of an active hold cannot prove a
+   * previous return. A committed return clears the marker atomically.
    */
   async returnDeclinedHold(
     tx: ExtendedPrismaClient,
@@ -1485,44 +1510,24 @@ export class PaymentService {
     wallet: LockedWallet,
     actor: string,
     because: 'DECLINED' | 'NOT_REACHED' = 'DECLINED',
+    expectedHoldId?: string,
   ): Promise<void> {
-    const hold = await this.walletRepository.findActiveHold(tx, {
-      walletId: wallet.id,
-      organizationId: wallet.organizationId,
-      reference: intent.id,
-      referenceType: REFUND_HOLD_REFERENCE_TYPE,
-    });
-    let returned = false;
-    if (hold) {
-      returned =
-        (await this.wallets.refundHold(tx, {
-          wallet,
-          holdId: hold.id,
-          referenceType: REFUND_HOLD_REFERENCE_TYPE,
-          transactionId: topUpTransactionOf(intent),
-          note:
-            because === 'DECLINED'
-              ? `Returned: the provider declined the refund of payment ${intent.id}`
-              : `Returned: the refund of payment ${intent.id} never reached the provider`,
-          resolvedBy: actor,
-        })) !== null;
-    }
+    const note =
+      because === 'DECLINED'
+        ? `Returned: the provider declined the refund of payment ${intent.id}`
+        : `Returned: the refund of payment ${intent.id} never reached the provider`;
+    await this.returnRefundHold(tx, intent, wallet, actor, note, expectedHoldId);
     await tx.paymentIntent.update({
-      where: { id: intent.id },
+      where: { id: intent.id, organizationId: intent.organizationId },
       data: { failureReason: null },
     });
     // A decline is announced in the transaction that returns its hold (ADR-064
-    // § 9), and only by the one that did: a retry finds the hold already
-    // returned and announces nothing twice. A refund that never reached the
+    // § 9). A retry sees the cleared marker. A refund that never reached the
     // provider is not a decline. And once per provider attempt (Codex on
     // #210): the same request replayed after its key was released places a new
     // hold, which this returns — but the provider answered the same refund key
     // with the decline already announced, so the claim below finds its row.
-    if (
-      because === 'DECLINED' &&
-      returned &&
-      (await this.claimDeclineAnnouncement(tx, intent, actor))
-    ) {
+    if (because === 'DECLINED' && (await this.claimDeclineAnnouncement(tx, intent, actor))) {
       await this.ledger.enqueue(tx, {
         eventName: ECONOMIC_EVENTS.PAYMENT_REFUND_FAILED,
         aggregateId: intent.id,
@@ -1820,7 +1825,7 @@ export const REFUND_REFUSALS = {
 } as const satisfies TerminalRefusals;
 
 /** `wallet_hold.reference_type` of the hold an operator refund places. */
-export const REFUND_HOLD_REFERENCE_TYPE = 'PAYMENT_REFUND';
+export { REFUND_HOLD_REFERENCE_TYPE };
 
 /** A refund that has not finished, refused rather than repeated. */
 function refundUnresolved(intentId: string, marker: string): RastaError {

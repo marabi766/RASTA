@@ -650,6 +650,58 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       await cleanup(prisma, [organizationId]);
     });
 
+    it('rolls back a lost release race and refuses a different funded hold on retry', async () => {
+      const organizationId = `${org.b}-R2-CROSSED`;
+      const { walletId, result: b } = await topUp(organizationId, 800n, `B-${ulid()}`);
+      const { result: a } = await topUp(organizationId, 200n, `A-${ulid()}`);
+      const refund = loseRefundResponse();
+      await expect(refundBy(organizationId, b.paymentIntentId)).rejects.toThrow(
+        'provider response lost',
+      );
+      const [other] = await holdsOf(walletId);
+      expect(other).toMatchObject({
+        reference: b.paymentIntentId,
+        amountMinor: 800n,
+        status: 'ACTIVE',
+      });
+
+      // Force the conditional update to fail after the returning journal was posted.
+      refund.mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
+      jest.spyOn(wiring.walletRepository, 'resolveHold').mockResolvedValueOnce(0);
+      await expect(refundBy(organizationId, a.paymentIntentId)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        internalContext: { code: 'NOT_PERMITTED' },
+      });
+      jest.spyOn(wiring.walletRepository, 'findActiveHold').mockResolvedValueOnce(other!);
+      await expect(refundBy(organizationId, a.paymentIntentId)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      const returns = (): Promise<number> =>
+        runUnscoped('the suite counts refund journals', () =>
+          prisma.client.journal.count({ where: { organizationId, journalType: 'FUNDS_REFUNDED' } }),
+        );
+      expect(await returns()).toBe(0);
+      expect(await eventsOf(organizationId, ECONOMIC_EVENTS.FUNDS_RELEASED)).toHaveLength(0);
+      expect(await readBalances(prisma, walletId)).toMatchObject({ ledger: 1000n, pending: 1000n });
+      expect((await holdsOf(walletId)).map((hold) => hold.status)).toEqual(['ACTIVE', 'ACTIVE']);
+      expect(await intentsOf(organizationId)).toContainEqual(
+        expect.objectContaining({
+          id: a.paymentIntentId,
+          failureReason: 'REFUND_DECLINED_RELEASE_PENDING',
+        }),
+      );
+
+      await expect(refundBy(organizationId, a.paymentIntentId)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        internalContext: { outcome: 'REFUND_DECLINED' },
+      });
+      expect(refund).toHaveBeenCalledTimes(2);
+      expect(await returns()).toBe(1);
+      expect(await holdsOf(walletId)).toContainEqual(other);
+      expect(await readBalances(prisma, walletId)).toMatchObject({ ledger: 1000n, pending: 800n });
+      await cleanup(prisma, [organizationId]);
+    });
+
     it('refuses to reverse when its hold is not active, and marks it once', async () => {
       const organizationId = `${org.b}-R2-NOHOLD`;
       const { result } = await topUp(organizationId, 320n, `R2NOH-${ulid()}`);

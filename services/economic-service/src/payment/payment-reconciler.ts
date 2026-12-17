@@ -1,7 +1,13 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { assertWorkerActive, getOrganizationId, workerOperation } from '@rasta/nest-common';
+import {
+  RastaError,
+  assertWorkerActive,
+  getOrganizationId,
+  workerOperation,
+} from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
+import { matchesPaymentRefundHold } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
@@ -347,9 +353,25 @@ export class PaymentReconciler {
       answer,
     });
 
+    const refundHoldId = (): string => {
+      if (!hold || !matchesPaymentRefundHold(hold, row, wallet)) {
+        throw RastaError.internal(
+          'Missing or inconsistent payment refund hold during reconciliation',
+        );
+      }
+      return hold.id;
+    };
     switch (verdict.action) {
       case 'RECORD_REFUNDED':
-        await this.payments.recordRefund(tx, row, wallet, resolver.actor, resolver.because);
+        await this.payments.recordRefund(
+          tx,
+          row,
+          wallet,
+          resolver.actor,
+          resolver.because,
+          undefined,
+          refundHoldId(),
+        );
         break;
       case 'RETURN_HOLD':
         await this.payments.returnDeclinedHold(
@@ -358,6 +380,7 @@ export class PaymentReconciler {
           wallet,
           resolver.actor,
           verdict.resolution === 'REFUND_DECLINED' ? 'DECLINED' : 'NOT_REACHED',
+          refundHoldId(),
         );
         break;
       case 'FAIL_UNCREDITED':

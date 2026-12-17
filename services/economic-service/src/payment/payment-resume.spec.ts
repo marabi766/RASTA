@@ -102,7 +102,11 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
     idempotencyKey,
     $queryRaw: jest.fn(async () => [{ status: intent.status }]),
     wallet: { findUnique: jest.fn().mockResolvedValue(wallet) },
-    walletHold: { findUnique: jest.fn(), findFirst: jest.fn() },
+    walletHold: {
+      findUnique: jest.fn(),
+      findFirst: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
     paymentRefundDecline: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
     paymentIntent: {
       aggregate: jest.fn().mockResolvedValue({ _sum: { amountMinor: null } }),
@@ -137,7 +141,13 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
     OIDC_ISSUER_URL: creator.issuer,
   } as EconomicEnv;
   const repository = new WalletRepository(prisma);
-  const ledger = { enqueue: jest.fn(), reverse: jest.fn(), ownerOf: jest.fn() };
+  const ledger = {
+    resolveAccount: jest.fn().mockResolvedValue({ id: 'sample-account', organizationId }),
+    post: jest.fn().mockResolvedValue({ id: 'sample-post' }),
+    enqueue: jest.fn(),
+    reverse: jest.fn(),
+    ownerOf: jest.fn(),
+  };
   ledger.ownerOf.mockReturnValue(platformId);
   const evidence = paymentJournals(
     intent,
@@ -768,7 +778,15 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED', terms = defaultTerms) {
   const before = { ...balances, ledgerBalanceMinor: balance, availableBalanceMinor: balance };
   const after = { ...balances, ledgerBalanceMinor: 10n, availableBalanceMinor: 10n };
   Object.assign(f.wallet, before);
-  const hold = { id: 'sample-hold', currency: f.wallet.currency };
+  const hold = {
+    id: 'sample-hold',
+    organizationId,
+    walletId,
+    ...terms,
+    reference: f.intent.id,
+    referenceType: 'PAYMENT_REFUND',
+    status: 'ACTIVE',
+  };
   f.tx.walletHold.findUnique.mockResolvedValue(hold);
   f.tx.walletHold.findFirst.mockResolvedValue(hold);
   jest.spyOn(f.repository, 'isHoldFunded').mockResolvedValue(true);
@@ -797,7 +815,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED', terms = defaultTerms) {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { ...f, request, once, keys, row, place, release };
+  return { ...f, request, once, keys, row, place, release, hold, before };
 }
 
 // Bind only the placeholder to the generated intent. Preserve malformed and
@@ -1878,6 +1896,156 @@ describe('refund journal evidence', () => {
     expect(f.ledger.reverse).not.toHaveBeenCalled();
     expect(f.intent.failureReason).toBe('REFUNDED_NOT_REVERSED');
   });
+});
+
+describe('payment refund hold binding', () => {
+  const terms = { ...defaultTerms, amountMinor: 200n };
+  const crossed = { id: 'other-hold', reference: 'other-intent', amountMinor: 800n };
+
+  function untouched(f: ReturnType<typeof refundRetry>, marker: string): void {
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: marker });
+    expect(f.ledger.post).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.walletHold.updateMany).not.toHaveBeenCalled();
+    expect(f.tx.paymentRefundDecline.createMany).not.toHaveBeenCalled();
+    expect(f.reconciliation.close).not.toHaveBeenCalled();
+  }
+
+  it('rejects crossed funding before asking the provider', async () => {
+    const f = refundRetry('REFUNDED', terms);
+    f.tx.walletHold.findUnique.mockResolvedValueOnce({ ...f.hold, ...crossed });
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.reconciliation.open).not.toHaveBeenCalled();
+  });
+
+  describe.each(['FAILED', 'REFUNDED'] as const)('%s', (outcome) => {
+    const declined = outcome === 'FAILED';
+    const marker = declined ? 'REFUND_DECLINED_RELEASE_PENDING' : 'REFUNDED_NOT_REVERSED';
+
+    it.each(['active', 'by ID'] as const)(
+      'rejects crossed %s lookup and retries only the local effect',
+      async (lookup) => {
+        const f = refundRetry(outcome, terms);
+        f.release.mockRestore();
+        const other = { ...f.hold, ...crossed };
+        if (lookup === 'active') f.tx.walletHold.findFirst.mockResolvedValueOnce(other);
+        else f.tx.walletHold.findUnique.mockResolvedValueOnce(f.hold).mockResolvedValueOnce(other);
+        await expect(f.request()).rejects.toMatchObject({
+          code: declined ? 'BUSINESS_RULE_VIOLATION' : 'INTERNAL_ERROR',
+        });
+        untouched(f, marker);
+        expect(f.keys.deleteMany).toHaveBeenCalledTimes(1);
+
+        // The failed request released its claim. The retry can insert it again.
+        f.keys.create.mockImplementationOnce(({ data }: { data: object }) =>
+          Object.assign(f.row, data),
+        );
+        jest.spyOn(f.repository, 'recomputeFromLedger').mockResolvedValueOnce(f.before);
+        const expectTerminal = async (): Promise<void> => {
+          if (declined)
+            await expect(f.request()).rejects.toMatchObject({ refusal: 'REFUND_DECLINED_EARLIER' });
+          else
+            await expect(f.request()).resolves.toMatchObject({
+              reversalJournalId: f.reversal.id,
+              amountMinor: terms.amountMinor.toString(),
+            });
+        };
+        await expectTerminal();
+        await expectTerminal();
+        expect(f.intent.status).toBe(declined ? 'CAPTURED' : 'REFUNDED');
+        expect(f.intent.failureReason).toBeNull();
+        expect(f.provider.refund).toHaveBeenCalledTimes(1);
+        expect(f.place).toHaveBeenCalledTimes(1);
+        expect(f.ledger.post).toHaveBeenCalledTimes(1);
+        expect(f.ledger.post).toHaveBeenCalledWith(
+          f.tx,
+          expect.objectContaining({
+            transactionId: f.intent.transactionId,
+            entries: ['DEBIT', 'CREDIT'].map((direction) =>
+              expect.objectContaining({ direction, ...terms }),
+            ),
+          }),
+          expect.any(String),
+        );
+        expect(f.tx.walletHold.updateMany).toHaveBeenCalledTimes(1);
+        expect(f.tx.walletHold.updateMany).toHaveBeenCalledWith({
+          where: f.hold,
+          data: expect.objectContaining({ status: 'REFUNDED' }),
+        });
+        expect(f.ledger.reverse).toHaveBeenCalledTimes(declined ? 0 : 1);
+        expect(f.reconciliation.close).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  it('aborts the recording transaction if the hold changes after posting', async () => {
+    const f = refundRetry('REFUNDED', terms);
+    f.release.mockRestore();
+    f.tx.walletHold.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(f.request()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(f.ledger.post).toHaveBeenCalledTimes(1);
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: 'REFUNDED_NOT_REVERSED' });
+    expect(f.reconciliation.close).not.toHaveBeenCalled();
+    expect(f.keys.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    null,
+    { id: 'other-hold' },
+    { reference: 'other-intent' },
+    { amountMinor: 800n },
+    { organizationId: 'other-tenant' },
+    { walletId: 'other-wallet' },
+    { currency: 'USD' },
+    { referenceType: 'TRANSACTION' },
+    { status: 'REFUNDED' },
+  ])('refuses a changed field on either read %#', async (change) => {
+    for (const byId of [false, true]) {
+      const f = refundRetry('FAILED', terms);
+      f.release.mockRestore();
+      const bad = change && { ...f.hold, ...change };
+      if (byId) f.tx.walletHold.findUnique.mockResolvedValueOnce(f.hold).mockResolvedValueOnce(bad);
+      else f.tx.walletHold.findFirst.mockResolvedValueOnce(bad);
+      await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      untouched(f, 'REFUND_DECLINED_RELEASE_PENDING');
+    }
+  });
+
+  it.each([
+    ['REFUNDED', 'resolved_refunded'],
+    ['DECLINED', 'resolved_declined'],
+    ['NOT_FOUND', 'resolved_not_reached'],
+  ] as const)(
+    'keeps reconciliation pending until both reads match for %s',
+    async (refund, resolution) => {
+      const f = recovery('REFUND', terms);
+      f.release.mockRestore();
+      f.getRefundStatus.mockResolvedValue({ ...f.confirmed, refund });
+      const other = { ...f.hold, ...crossed };
+      const { findFirst, findUnique } = f.tx.walletHold;
+      findFirst
+        .mockResolvedValueOnce(other)
+        .mockResolvedValueOnce(f.hold)
+        .mockResolvedValueOnce({ ...f.hold, id: other.id });
+      findUnique.mockResolvedValueOnce(other);
+      for (const attempt of [1, 2, 3]) {
+        await expect(f.run()).resolves.toBe('retried');
+        expect(f.tasks.retryLater).toHaveBeenCalledTimes(attempt);
+        untouched(f, REFUND_UNKNOWN);
+        expect(f.ownership.finish).not.toHaveBeenCalled();
+        expect(f.tasks.recordOutcome).not.toHaveBeenCalled();
+      }
+      jest.spyOn(f.repository, 'recomputeFromLedger').mockResolvedValueOnce(f.before);
+      await expect(f.run()).resolves.toBe(resolution);
+      expect(f.ledger.post).toHaveBeenCalledTimes(1);
+      expect(f.ledger.reverse).toHaveBeenCalledTimes(refund === 'REFUNDED' ? 1 : 0);
+      expect(f.ownership.finish).toHaveBeenCalledTimes(1);
+      expect(f.provider.refund).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('refund identity', () => {
