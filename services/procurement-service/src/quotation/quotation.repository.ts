@@ -482,7 +482,7 @@ const receiptEvidence = {
 type ReceiptKey = Pick<QuotationReceipt, 'organizationId' | 'rfqId' | 'quotationId' | 'revision'>;
 
 /** The digest binds the previous receipt but omits seq. As in receiptSnapshot, check adjacency
- * across all suppliers of this buyer's RFQ. Only the existence of the preceding link is needed. */
+ * across all suppliers of this buyer's RFQ without reading the preceding quotation's content. */
 async function linkedReceipt(
   tx: ExtendedPrismaClient,
   where: ReceiptKey &
@@ -499,9 +499,18 @@ async function linkedReceipt(
       seq: link.seq - 1,
       receipt: link.previousReceipt,
     },
-    select: { seq: true },
+    select: { organizationId: true, rfqId: true, seq: true, receipt: true },
   });
-  return predecessor ? link : null;
+  if (
+    !predecessor ||
+    predecessor.organizationId !== where.organizationId ||
+    predecessor.rfqId !== where.rfqId ||
+    predecessor.seq !== link.seq - 1 ||
+    predecessor.receipt !== link.previousReceipt
+  ) {
+    return null;
+  }
+  return link;
 }
 
 const OWN_QUOTATION =
