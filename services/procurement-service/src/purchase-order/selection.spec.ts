@@ -11,6 +11,7 @@ import { freezeEvaluation } from '../rfq/evaluation-record';
 import { EnvKekProvider } from '../rfq/key-provider';
 import { type openingBids, writeOpeningProof } from '../rfq/opening-proof';
 import { bindSelection, type SelectionBinding, type SelectionEvidence } from './selection';
+import { withBuyerSelection } from './selection-command';
 
 const organizationId = 'ORG_' + '1'.repeat(26);
 const rfqId = 'RFQ_' + '2'.repeat(26);
@@ -306,6 +307,10 @@ async function fixture(tied = false) {
   }
   return {
     select,
+    writer,
+    keys,
+    access,
+    clock,
     env,
     matrixDigest,
     findMany,
@@ -532,5 +537,174 @@ describe('ADR-070 selection', () => {
       });
     receipt.requestHash = 'tampered';
     await expect(select(choice)).rejects.toThrow('Invalid frozen evaluation');
+  });
+});
+
+async function commandFixture() {
+  const { writer, keys, env, access, clock, findMany, matrixDigest } = await fixture();
+  const read = jest.fn(async (_userId: string): Promise<SelectionEvidence['live']> => live);
+  const findRfq = jest.fn(async (_id: string): Promise<Rfq | null> => rfq);
+  const lockRfq = jest.fn(
+    async (tx: ExtendedPrismaClient, org: string, id: string): Promise<Rfq | null> => {
+      expect(tx).toBe(writer);
+      expect([org, id]).toEqual([organizationId, rfqId]);
+      return rfq;
+    },
+  );
+  let active = false;
+  const prisma = {
+    async transaction<T>(work: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+      active = true;
+      try {
+        return await work(writer);
+      } finally {
+        active = false;
+      }
+    },
+  };
+  const consume = jest.fn(async (tx: ExtendedPrismaClient, binding: SelectionBinding) => {
+    expect(active).toBe(true);
+    expect(tx).toBe(writer);
+    return binding;
+  });
+  const deps = {
+    prisma,
+    keys,
+    env,
+    access,
+    clock,
+    memberships: { read },
+    repository: { findRfq, lockRfq },
+  };
+  function execute(
+    command: unknown = choice,
+    context: Partial<typeof buyer> = {},
+    id = rfqId,
+  ): Promise<SelectionBinding> {
+    return runWithContext({ ...buyer, ...context }, () =>
+      withBuyerSelection(deps, id, command, consume),
+    );
+  }
+  return { execute, consume, read, findRfq, lockRfq, findMany, env, matrixDigest, clock };
+}
+
+describe('buyer selection command', () => {
+  const reader = ['PROCUREMENT_USER'];
+  const otherOrg = 'ORG_' + '7'.repeat(26);
+  const forbidden = { status: 403 };
+
+  it('uses the signed actor, passes only the locked binding and rechecks revocation on retry', async () => {
+    const f = await commandFixture();
+    const selected = await f.execute();
+    expect(selected).toMatchObject({
+      organizationId,
+      rfqId,
+      quotationId: first.id,
+      matrixDigest: f.matrixDigest,
+      rank: 1,
+    });
+    expect(selected).not.toHaveProperty('unitPriceMinor');
+    expect(selected).not.toHaveProperty('amountMinor');
+    expect(f.read).toHaveBeenCalledWith(buyer.userId);
+    f.read.mockResolvedValueOnce({
+      ...live,
+      memberships: [
+        { organizationId: otherOrg, roles: buyer.roles },
+        { organizationId, roles: reader },
+      ],
+    });
+    await expect(f.execute()).rejects.toMatchObject(forbidden);
+    expect(f.read).toHaveBeenCalledTimes(2);
+    expect(f.lockRfq).toHaveBeenCalledTimes(1);
+    expect(f.consume).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies a reader, mixed supplier and unverified user before resolving memberships', async () => {
+    const f = await commandFixture();
+    for (const context of [
+      { roles: reader },
+      { roles: [...buyer.roles, 'SUPPLIER'] },
+      { platformUserId: false },
+    ])
+      await expect(f.execute(choice, context)).rejects.toMatchObject(forbidden);
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.lockRfq).not.toHaveBeenCalled();
+  });
+
+  it('hides foreign RFQs before checking roles and rechecks ownership under lock', async () => {
+    const f = await commandFixture();
+    await expect(
+      f.execute(choice, { organizationId: otherOrg, organizationIds: [otherOrg], roles: reader }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(f.read).not.toHaveBeenCalled();
+    f.lockRfq.mockResolvedValueOnce({ ...rfq, organizationId: otherOrg });
+    await expect(f.execute()).rejects.toMatchObject({ status: 404 });
+    expect(f.findMany).not.toHaveBeenCalled();
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on absent, mixed, unavailable or expired live authority', async () => {
+    const f = await commandFixture();
+    for (const memberships of [
+      [],
+      [{ organizationId: otherOrg, roles: buyer.roles }],
+      [{ organizationId, roles: [...buyer.roles, 'SUPPLIER'] }],
+    ]) {
+      f.read.mockResolvedValueOnce({ ...live, memberships });
+      await expect(f.execute()).rejects.toMatchObject(forbidden);
+    }
+    f.read.mockRejectedValueOnce(new Error('offline'));
+    await expect(f.execute()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.lockRfq).not.toHaveBeenCalled();
+    jest
+      .spyOn(f.clock, 'now')
+      .mockResolvedValueOnce(rfq.updatedAt)
+      .mockResolvedValueOnce(
+        new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
+      );
+    await expect(f.execute()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.findMany).toHaveBeenCalled();
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('rejects forged evidence, evaluator identities, and supplier memberships', async () => {
+    const f = await commandFixture();
+    await expect(f.execute({ ...choice, live, userId: buyer.userId })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    });
+    await expect(f.execute(choice, scorer)).rejects.toMatchObject(conflict);
+    f.read.mockResolvedValueOnce({
+      ...live,
+      memberships: [
+        membership,
+        { organizationId: withdrawn.supplierOrganizationId, roles: reader },
+      ],
+    });
+    await expect(f.execute()).rejects.toMatchObject(conflict);
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('requires justification for the non-leading choice and preserves that choice', async () => {
+    const f = await commandFixture();
+    const lower = { ...choice, quotationId: second.id };
+    await expect(f.execute(lower)).rejects.toMatchObject(reasonRequired);
+    expect(f.consume).not.toHaveBeenCalled();
+    const justification = 'زمان تحویل کوتاه‌تر';
+    await expect(f.execute({ ...lower, justification })).resolves.toMatchObject({
+      quotationId: second.id,
+      rank: 2,
+      justification,
+    });
+  });
+
+  it('blocks invalid ids and a disabled RFQ profile before any lookup', async () => {
+    const f = await commandFixture();
+    await expect(f.execute(choice, {}, 'invalid')).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    });
+    f.env.RASTA_PROVINCE_PROFILE = { provinceId: 'test', modules: ['procurement'] };
+    await expect(f.execute()).rejects.toMatchObject(forbidden);
+    expect(f.findRfq).not.toHaveBeenCalled();
+    expect(f.read).not.toHaveBeenCalled();
   });
 });
