@@ -35,7 +35,7 @@ import {
   canRequestEvaluation,
   canReadEvaluation,
   canRequestReview,
-  fetchEvaluationView,
+  fetchBuyerEvaluation,
   fetchBuyerQuotations,
   fetchRfq,
   rankedQuotationTag,
@@ -203,7 +203,7 @@ export default async function RfqPage(props: {
                     buyerPanelHref,
                     session,
                     rfq: result.data,
-                    view: await fetchEvaluationView(session, result.data, query.ranked),
+                    selection: query.ranked,
                     compare: query.evaluation === '1' ? undefined : query.evaluation,
                   })
                 ) : (
@@ -272,28 +272,69 @@ function comparisonColumn(
   };
 }
 
-async function compareRankedPrices(
+type RankedBid = { item: OpenedItems[number]; rank: number; tied: boolean };
+
+async function fetchRankedBids(
   session: WebSession,
   rfq: RfqDetail,
   rows: BuyerEvaluation['rows'],
-): Promise<ReadResult<ReadonlyMap<string, RankedPrice>>> {
+): Promise<ReadResult<RankedBid[]>> {
   const review = await fetchBuyerQuotations(session, rfq);
   if (review.kind !== 'OK') return review;
   if (!review.data.opened) return { kind: 'NOT_FOUND' };
 
   // Both reads validate unique IDs. Only frozen rows set column order and the baseline.
   const byId = new Map(review.data.items.map((item) => [item.quotationId, item]));
-  const quantity = BigInt(rfq.totalQuantity);
-  const totals = [];
+  const bids: RankedBid[] = [];
   for (const { quotationId, rank, tied } of rows) {
     const item = byId.get(quotationId);
     if (!item) return { kind: 'NOT_FOUND' };
-    totals.push({
-      ...comparisonColumn(item, quantity),
-      rank: formatCount(rank) + (tied ? ' (مشترک)' : ''),
-    });
+    bids.push({ item, rank, tied });
   }
-  if (!totals.length) return { kind: 'NOT_FOUND' };
+  return bids.length ? { kind: 'OK', data: bids } : { kind: 'NOT_FOUND' };
+}
+
+type SelectedQuotation = ComparisonColumn & {
+  supplierOrganizationId: string;
+  unitPriceMinor: string;
+};
+
+async function selectedQuotation(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+  selection: unknown,
+): Promise<ReadResult<SelectedQuotation>> {
+  const selected =
+    typeof selection === 'string' &&
+    rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection);
+  if (!selected) return { kind: 'NOT_FOUND' };
+  const bids = await fetchRankedBids(session, rfq, rows);
+  if (bids.kind !== 'OK') return bids;
+  const bid = bids.data.find(({ item }) => item.quotationId === selected.quotationId)?.item;
+  if (!bid) return { kind: 'NOT_FOUND' };
+  return {
+    kind: 'OK',
+    data: {
+      ...comparisonColumn(bid, BigInt(rfq.totalQuantity)),
+      supplierOrganizationId: bid.supplierOrganizationId,
+      unitPriceMinor: bid.content.unitPriceMinor,
+    },
+  };
+}
+
+async function compareRankedPrices(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+): Promise<ReadResult<ReadonlyMap<string, RankedPrice>>> {
+  const bids = await fetchRankedBids(session, rfq, rows);
+  if (bids.kind !== 'OK') return bids;
+  const quantity = BigInt(rfq.totalQuantity);
+  const totals = bids.data.map(({ item, rank, tied }) => ({
+    ...comparisonColumn(item, quantity),
+    rank: formatCount(rank) + (tied ? ' (مشترک)' : ''),
+  }));
   const lowest = totals.map(({ total }) => total).reduce((a, b) => (a < b ? a : b));
   return {
     kind: 'OK',
@@ -306,19 +347,45 @@ async function compareRankedPrices(
   };
 }
 
+function SelectedAnswers({
+  criteria,
+  answers,
+}: {
+  criteria: RfqDetail['criteria'];
+  answers: ComparisonColumn['answers'];
+}): React.JSX.Element {
+  return (
+    <Section headingId="rfq-ranked-answers" title="پاسخ‌های پیشنهاد به معیارها">
+      <dl className="flex flex-col gap-3 wrap-anywhere">
+        {criteria.map(({ code, label }) => (
+          <div key={code} className="flex flex-col gap-1">
+            <dt className="text-sm text-content-muted">
+              <IsolatedText>{label}</IsolatedText> · <Identifier>{code}</Identifier>
+            </dt>
+            <dd className="whitespace-pre-wrap">
+              <IsolatedText>{answers.get(code)}</IsolatedText>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </Section>
+  );
+}
+
 async function evaluationView({
   buyerPanelHref,
   session,
   rfq,
-  view: { evaluation: result, quotation },
+  selection,
   compare,
 }: {
   buyerPanelHref: BuyerPanelHref;
   session: WebSession;
   rfq: RfqDetail;
-  view: Awaited<ReturnType<typeof fetchEvaluationView>>;
+  selection: unknown;
   compare: ComparisonMode | undefined;
 }): Promise<React.JSX.Element> {
+  const result = await fetchBuyerEvaluation(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
       <ProcurementReadError
@@ -330,10 +397,18 @@ async function evaluationView({
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
+  const quotation =
+    frozen && selection !== undefined
+      ? await selectedQuotation(session, rfq, rows, selection)
+      : undefined;
   const comparable = frozen && rows.length > 1 && !quotation;
   const comparison =
     comparable && compare ? await compareRankedPrices(session, rfq, rows) : undefined;
-  const bid = frozen && quotation?.kind === 'OK' ? quotation.data : undefined;
+  const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
+  const canDraft = frozen && canIssueRfq(session);
+  const details = canDraft
+    ? 'تأمین‌کننده، قیمت واحد، مبلغ کل و پاسخ‌ها'
+    : 'تأمین‌کننده، قیمت واحد و مبلغ کل';
   function evaluationHref(quotationId?: string): string {
     return (
       buyerPanelHref({
@@ -357,7 +432,7 @@ async function evaluationView({
       {rows.length ? (
         <>
           <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
-          {frozen && <p>مشاهدهٔ تأمین‌کننده، قیمت واحد و مبلغ کل هر پیشنهاد جداگانه ثبت می‌شود.</p>}
+          {frozen && <p>مشاهدهٔ {details} برای هر پیشنهاد جداگانه ثبت می‌شود.</p>}
           {comparable && !comparison && (
             <div className="flex flex-wrap gap-2">
               <ButtonLink
@@ -461,9 +536,7 @@ async function evaluationView({
                           <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
                         </Fact>
                         <Fact label="مبلغ کل برای مقدار درخواستی">
-                          <bdi>
-                            {formatMoney(BigInt(bid.unitPriceMinor) * BigInt(rfq.totalQuantity))}
-                          </bdi>
+                          <bdi>{formatMoney(bid.total)}</bdi>
                         </Fact>
                       </dl>
                       <p className="text-sm font-semibold">{rule.guidance}</p>
@@ -471,13 +544,16 @@ async function evaluationView({
                   ) : (
                     facts
                   )}
-                  {selected && canIssueRfq(session) && (
-                    <RfqSelectionDraft
-                      context={pageContext(session)}
-                      quotationTag={rankedQuotationTag(rfq, row.quotationId)}
-                      version={rfq.version}
-                      required={rule.required}
-                    />
+                  {selected && canDraft && (
+                    <div className="my-3 grid gap-4 lg:grid-cols-2" dir="rtl">
+                      <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
+                      <RfqSelectionDraft
+                        context={pageContext(session)}
+                        quotationTag={rankedQuotationTag(rfq, row.quotationId)}
+                        version={rfq.version}
+                        required={rule.required}
+                      />
+                    </div>
                   )}
                   {price && (
                     <dl className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -494,7 +570,7 @@ async function evaluationView({
                       tone="quiet"
                       href={evaluationHref(selected ? undefined : row.quotationId)}
                     >
-                      {selected ? 'پنهان کردن جزئیات' : 'مشاهده تأمین‌کننده، قیمت واحد و مبلغ کل'}
+                      {selected ? 'پنهان کردن جزئیات' : `مشاهده ${details}`}
                       <span className="sr-only"> پیشنهاد {row.quotationId}</span>
                     </ButtonLink>
                   )}
