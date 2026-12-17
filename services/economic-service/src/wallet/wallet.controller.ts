@@ -167,6 +167,9 @@ export class WalletController {
       'response says so on every call. Requires an `Idempotency-Key`: a retry returns the ' +
       'first response and does not charge again. The wallet is credited only on capture, ' +
       'never on authorisation, so a failed capture leaves no balance to claw back. ' +
+      'HTTP 422 BUSINESS_RULE_VIOLATION with `details[].code = TOP_UP_UNRESOLVED` means ' +
+      'the outcome is still pending, including after the replay window expires. Keep the ' +
+      'same key and request for retries. Never start another charge to resolve it. ' +
       'A replayed response is the **historical** one: a top-up captured and since refunded, ' +
       'or whose refund is unfinished, still replays `CAPTURED`. A historical balance without ' +
       'a verifiable receipt returns 500 INTERNAL_ERROR. The current state is ' +

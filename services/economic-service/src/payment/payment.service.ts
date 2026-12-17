@@ -355,8 +355,7 @@ export class PaymentService {
    * write happened and its result is rebuilt; still not captured, with no
    * top-up transaction for it, is the only state that may be compensated.
    * When even the re-read fails, the outcome is unknown and nothing is
-   * compensated: the original error propagates, the intent stays AUTHORIZED,
-   * and a same-key retry resumes it.
+   * compensated. The caller retains the key until the outcome is known.
    *
    * The metrics count a capture after this decision, outside it, so a failing
    * counter can never be mistaken for a failed write.
@@ -380,9 +379,11 @@ export class PaymentService {
         this.logger.error(
           `Payment intent ${intent.intentId}: the capture write failed and its outcome could ` +
             'not be read back; not compensating',
-          readError,
         );
-        throw error;
+        // Preserve integrity and access checks on the locked read. A lost
+        // read is no evidence that the original ledger refusal was final.
+        if (readError instanceof RastaError) throw readError;
+        throw topUpUnresolved(intent.intentId);
       });
       if (captured) {
         this.logger.warn(
@@ -562,10 +563,7 @@ export class PaymentService {
     target: CaptureTarget,
   ): Promise<TopUpResult> {
     if (intent.failureReason && UNFINISHED_REFUND.has(intent.failureReason)) {
-      throw RastaError.businessRule(
-        'A refund of this top-up has not finished; its outcome is being reconciled',
-        { paymentIntentId: intent.id, status: intent.status, outcome: intent.failureReason },
-      );
+      throw topUpUnresolved(intent.id, intent.status, intent.failureReason);
     }
     const wallet = await this.lockCaptureWallet(tx, target);
     const { transactionId, journalId } = await captureEvidence(tx, wallet, intent, this.ledger);
@@ -594,10 +592,9 @@ export class PaymentService {
    * claim. A finished intent answers as it finished. One the provider captured
    * and the ledger did not credit (`CAPTURED_NOT_CREDITED`) is credited now,
    * when the wallet has the headroom — the provider declined the refund, so
-   * it certainly still holds the money and is not asked again — or refused
-   * exactly as before. Anything else is mid-flight with an outcome only a
-   * reconciliation can establish (ADR-064), and is refused without touching
-   * it. That includes `CAPTURED_REFUND_UNKNOWN`: a refund that failed without
+   * it certainly still holds the money and is not asked again. A failed
+   * credit remains unresolved. Other in-flight outcomes require reconciliation
+   * (ADR-064). That includes `CAPTURED_REFUND_UNKNOWN`: a refund that failed without
    * an answer may have returned the money, and crediting it here gave it
    * twice (U6).
    */
@@ -634,20 +631,18 @@ export class PaymentService {
       throw RastaError.invalidStateTransition('PaymentIntent', 'REFUNDED', 'CAPTURED');
     }
     // Only a provider that answered "declined" makes a capture creditable
-    // here; `CAPTURED_REFUND_UNKNOWN` falls through to the refusal (U6).
+    // here; `CAPTURED_REFUND_UNKNOWN` remains unresolved (U6).
     if (intent.status !== 'AUTHORIZED' || intent.failureReason !== CAPTURED_NOT_CREDITED) {
-      throw RastaError.businessRule(
-        'A top-up with this idempotency key has not finished; its outcome is being reconciled',
-        { paymentIntentId: intent.id, status: intent.status },
-      );
+      throw topUpUnresolved(intent.id, intent.status);
     }
 
     if (intent.transactionId !== null) throw RastaError.internal('Inconsistent payment recovery');
     const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
     if (recorded.captured) return recorded.captured;
-    // Still uncreditable: the same refusal the first attempt gave, and the
-    // intent stays marked. Its unreconciled event was published then.
-    throw recorded.cause;
+    // Preserve locked integrity and access checks. Credit failures are
+    // classified at the wallet boundary, before the commit read-back.
+    if (recorded.cause instanceof RastaError) throw recorded.cause;
+    throw topUpUnresolved(intent.id, intent.status, CAPTURED_NOT_CREDITED);
   }
 
   private async requestRefund(request: RefundRequest): Promise<ConfirmedRefund> {
@@ -675,7 +670,7 @@ export class PaymentService {
    * When the refund does not succeed, the intent stays AUTHORIZED (the
    * lifecycle constraint forbids calling it FAILED while money may be held),
    * holds its reserved headroom, `PAYMENT_CAPTURE_UNRECONCILED` announces it in
-   * the same transaction, and the error propagates. Which marker it keeps
+   * the same transaction, and the caller keeps the original key. Which marker it keeps
    * depends on whether the provider *answered* (ADR-064, U6):
    *
    *   - it declined the refund: the capture is certainly still held, so
@@ -699,7 +694,6 @@ export class PaymentService {
     this.logger.error(
       `Payment intent ${intentId} was captured but could not be credited (${reason}); ` +
         'refunding it at the provider',
-      cause instanceof Error ? cause.stack : String(cause),
     );
 
     // Three outcomes, not two (ADR-064, U6): a call that failed without an
@@ -733,7 +727,7 @@ export class PaymentService {
           });
         }
         await tx.paymentIntent.update({
-          where: { id: intentId },
+          where: { id: intentId, organizationId },
           data: { failureReason: marker },
         });
         // Only the unanswered refund needs the provider asked again (ADR-064
@@ -780,7 +774,7 @@ export class PaymentService {
               'provider refund failed without an answer: the provider may have refunded. ' +
               'Nothing credits it until the provider state is established; it needs a person',
       );
-      throw cause;
+      throw topUpUnresolved(intentId, 'AUTHORIZED', marker);
     }
 
     return this.fail(intentId, organizationId, amountMinor, currency, reason, answer);
@@ -846,15 +840,23 @@ export class PaymentService {
           }),
         );
 
-        const credited = await this.wallets.credit(tx, {
-          wallet: locked,
-          amountMinor,
-          counterpartPurpose: 'PAYMENT_CLEARING',
-          journalType: 'WALLET_TOP_UP',
-          description: `Top-up ${intentId}`,
-          transactionId,
-          postedBy: actor,
-        });
+        const credited = await this.wallets
+          .credit(tx, {
+            wallet: locked,
+            amountMinor,
+            counterpartPurpose: 'PAYMENT_CLEARING',
+            journalType: 'WALLET_TOP_UP',
+            description: `Top-up ${intentId}`,
+            transactionId,
+            postedBy: actor,
+          })
+          .catch((cause: unknown) => {
+            // On first capture the cause informs compensation. On recovery
+            // the provider already declined to refund and still holds funds.
+            if (target.recovering)
+              throw topUpUnresolved(intentId, 'AUTHORIZED', CAPTURED_NOT_CREDITED);
+            throw cause;
+          });
 
         const updated = await tx.paymentIntent.update({
           where: { id: intentId, organizationId },
@@ -1734,6 +1736,20 @@ export const REFUND_UNKNOWN = 'REFUND_UNKNOWN';
  * returns the hold — the provider is never asked again for this attempt.
  */
 export const REFUND_DECLINED_RELEASE_PENDING = 'REFUND_DECLINED_RELEASE_PENDING';
+
+const TOP_UP_UNRESOLVED_MESSAGE =
+  'The top-up outcome is unresolved. Retry only with the same idempotency key and request.';
+
+function topUpUnresolved(
+  paymentIntentId: string,
+  status?: PaymentIntent['status'],
+  outcome?: string,
+): RastaError {
+  return new RastaError(ERROR_CODES.BUSINESS_RULE_VIOLATION, TOP_UP_UNRESOLVED_MESSAGE, {
+    details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED', message: TOP_UP_UNRESOLVED_MESSAGE }],
+    internalContext: { paymentIntentId, status, outcome },
+  });
+}
 
 /** The markers under which a CAPTURED intent's refund has not finished. */
 const UNFINISHED_REFUND: ReadonlySet<string> = new Set([

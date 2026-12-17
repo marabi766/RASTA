@@ -18,6 +18,11 @@ import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import { PaymentIntentStatus } from '../src/generated/prisma';
 
+const unresolvedTopUp = {
+  code: 'BUSINESS_RULE_VIOLATION',
+  details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED' }],
+};
+
 /**
  * A payment's state and the event announcing it commit together (ADR-021;
  * economic batch 2, item c).
@@ -195,9 +200,7 @@ describe('payment authorisation atomicity (real database)', () => {
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
     jest.spyOn(provider, 'refund').mockRejectedValueOnce(new Error('provider unreachable'));
 
-    await expect(topUpBy(organizationId, 900n)).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    await expect(topUpBy(organizationId, 900n)).rejects.toMatchObject(unresolvedTopUp);
     const [intent] = await intentsOf(organizationId);
     expect(intent).toMatchObject({
       status: 'AUTHORIZED',
@@ -223,7 +226,7 @@ describe('payment authorisation atomicity (real database)', () => {
       simulated: true,
     });
 
-    await expect(topUpBy(organizationId, 800n)).rejects.toThrow('connection reset');
+    await expect(topUpBy(organizationId, 800n)).rejects.toMatchObject(unresolvedTopUp);
     const [intent] = await intentsOf(organizationId);
     // AUTHORIZED, because money is held at the provider; marked for a person.
     expect(intent).toMatchObject({ status: 'AUTHORIZED', failureReason: 'CAPTURED_NOT_CREDITED' });
@@ -293,8 +296,8 @@ describe('payment authorisation atomicity (real database)', () => {
       .mockRejectedValueOnce(new Error('database unreachable'));
     const refund = jest.spyOn(provider, 'refund');
 
-    await expect(topUpWith(organizationId, 650n, `UNKNOWN-${ulid()}`)).rejects.toThrow(
-      'connection reset',
+    await expect(topUpWith(organizationId, 650n, `UNKNOWN-${ulid()}`)).rejects.toMatchObject(
+      unresolvedTopUp,
     );
     expect(refund).not.toHaveBeenCalled();
     const [intent] = await intentsOf(organizationId);
@@ -304,9 +307,7 @@ describe('payment authorisation atomicity (real database)', () => {
     // provider did, so it is refused and nothing is touched (round 3, M3).
     await expect(
       topUpWith(organizationId, 650n, intent?.idempotencyKey ?? ''),
-    ).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    ).rejects.toMatchObject(unresolvedTopUp);
     expect(refund).not.toHaveBeenCalled();
 
     await cleanup(prisma, [organizationId]);
@@ -326,15 +327,11 @@ describe('payment authorisation atomicity (real database)', () => {
       failureCode: 'PROVIDER_UNAVAILABLE',
       simulated: true,
     });
-    await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject(unresolvedTopUp);
 
-    // Still uncreditable on the first retry: the same refusal, still marked.
+    // Still uncreditable on the first retry: still unresolved and marked.
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
-    await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject(unresolvedTopUp);
     expect((await intentsOf(organizationId))[0]).toMatchObject({
       status: 'AUTHORIZED',
       failureReason: 'CAPTURED_NOT_CREDITED',
@@ -429,9 +426,7 @@ describe('payment authorisation atomicity (real database)', () => {
     await expect(topUpWith(organizationId, 200n, key)).rejects.toThrow('outbox down');
 
     const authorize = jest.spyOn(provider, 'authorize');
-    await expect(topUpWith(organizationId, 200n, key)).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    await expect(topUpWith(organizationId, 200n, key)).rejects.toMatchObject(unresolvedTopUp);
     expect(authorize).not.toHaveBeenCalled();
     expect((await intentsOf(organizationId))[0]).toMatchObject({ status: 'CREATED' });
 
@@ -526,9 +521,9 @@ describe('payment authorisation atomicity (real database)', () => {
       failureCode: 'PROVIDER_UNAVAILABLE',
       simulated: true,
     });
-    await expect(topUpWith(organizationId, 820n, key, 'tok_first')).rejects.toMatchObject({
-      code: 'BUSINESS_RULE_VIOLATION',
-    });
+    await expect(topUpWith(organizationId, 820n, key, 'tok_first')).rejects.toMatchObject(
+      unresolvedTopUp,
+    );
 
     // The same spy as above: forget the first attempt's call.
     const credit = jest.spyOn(wiring.wallets, 'credit');

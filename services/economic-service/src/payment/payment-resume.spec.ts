@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import { paymentJournals, platformId } from '../../test/payment-journals';
 import type { EconomicEnv } from '../config/env';
@@ -6,7 +7,7 @@ import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
-import { WalletRepository } from '../wallet/wallet.repository';
+import { walletBalanceLimit, WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
 import { MockPaymentProvider } from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
@@ -23,6 +24,11 @@ import {
   REFUND_UNKNOWN,
 } from './payment.service';
 import type { PaymentProvider } from './provider';
+
+const unresolvedTopUp = {
+  code: 'BUSINESS_RULE_VIOLATION',
+  details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED' }],
+};
 
 const organizationId = 'sample-org';
 const walletId = 'sample-wallet';
@@ -216,6 +222,26 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
 }
 
 describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
+  it.each([
+    ['CAPTURED', 'REFUND_REQUESTED'],
+    ['CAPTURED', 'REFUND_UNKNOWN'],
+    ['CAPTURED', 'REFUNDED_NOT_REVERSED'],
+    ['CAPTURED', 'REFUND_DECLINED_RELEASE_PENDING'],
+    ['AUTHORIZED', CAPTURED_REFUND_UNKNOWN],
+  ] as const)('keeps %s / %s unresolved without moving money', async (status, marker) => {
+    const f = retry(claim, status);
+    f.intent.failureReason = marker;
+    await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.provider.capture).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
   async function rejected(f: ReturnType<typeof retry>, amount = '2500'): Promise<void> {
     await expect(f.request(creator, amount)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -386,6 +412,18 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       expect(f.credit).not.toHaveBeenCalled();
     },
   );
+
+  it('keeps a failed ledger credit unresolved after the refund was declined', async () => {
+    const f = retry(claim, 'AUTHORIZED');
+    f.credit.mockRejectedValueOnce(RastaError.internal('private ledger failure'));
+    await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.provider.capture).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
 
   it('lets only the creator finish a stranded capture once across further purges', async () => {
     const f = retry(claim, 'AUTHORIZED');
@@ -673,7 +711,7 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
       code: 'INTERNAL_ERROR',
       message: authorized ? 'Inconsistent capture response' : 'Inconsistent authorization response',
     });
-    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
     expectPendingTopUp(f, authorized);
   });
 
@@ -760,10 +798,11 @@ it.each([
 
 function uncreditedCapture(reply: unknown) {
   const f = freshTopUp();
-  const cause = RastaError.internal('sample capture write failure');
-  f.tx.transaction.create.mockRejectedValueOnce(cause);
+  f.tx.transaction.create.mockRejectedValueOnce(
+    RastaError.internal('sample capture write failure'),
+  );
   f.provider.refund.mockResolvedValue(reply);
-  return { ...f, cause };
+  return f;
 }
 
 function expectUnresolved(
@@ -826,8 +865,8 @@ describe.each([
 
   it('blocks a same-key credit after an unanswered compensation', async () => {
     const f = uncreditedCapture(reply);
-    await expect(f.request()).rejects.toBe(f.cause);
-    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+    await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
     expect(f.intent).toMatchObject({
       status: 'AUTHORIZED',
       failureReason: CAPTURED_REFUND_UNKNOWN,
@@ -848,9 +887,59 @@ describe.each([
   });
 });
 
-it('allows a retry to credit only after an explicit simulated compensation decline', async () => {
-  const f = uncreditedCapture({ ...simulated, outcome: 'FAILED' });
-  await expect(f.request()).rejects.toBe(f.cause);
+it('refuses a full wallet before authorization without marking it unresolved', async () => {
+  const f = freshTopUp();
+  f.wallet.ledgerBalanceMinor = MAX_AMOUNT_MINOR;
+  await expect(f.request()).rejects.toMatchObject({
+    code: 'BUSINESS_RULE_VIOLATION',
+    internalContext: { reason: 'WALLET_BALANCE_LIMIT' },
+    message: walletBalanceLimit(walletId).message,
+  });
+  expect(f.provider.authorize).not.toHaveBeenCalled();
+  expect(f.tx.paymentIntent.create).not.toHaveBeenCalled();
+});
+
+it('does not compensate or repeat a capture when commit evidence is unreadable', async () => {
+  const f = freshTopUp();
+  f.credit.mockRejectedValueOnce(walletBalanceLimit(walletId));
+  f.tx.transaction.findFirst.mockRejectedValueOnce(new Error('private read failure'));
+  await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+  await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+  expect(f.provider.refund).not.toHaveBeenCalled();
+  expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+  expect(f.provider.capture).toHaveBeenCalledTimes(1);
+  expect(f.credit).toHaveBeenCalledTimes(1);
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+});
+
+it('keeps a balance race unresolved when the refund times out, even on retry', async () => {
+  const f = freshTopUp();
+  f.credit.mockRejectedValueOnce(walletBalanceLimit(walletId));
+  f.provider.refund.mockRejectedValueOnce(new Error('private provider response'));
+  for (const attempt of [1, 2]) {
+    await expect(f.request()).rejects.toMatchObject({
+      ...unresolvedTopUp,
+      message:
+        'The top-up outcome is unresolved. Retry only with the same idempotency key and request.',
+    });
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(attempt);
+  }
+  expectUnresolved(f, 'UNCREDITED_REFUND');
+  expect(f.intent).toMatchObject({ failureReason: CAPTURED_REFUND_UNKNOWN, transactionId: null });
+  expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+  expect(f.provider.capture).toHaveBeenCalledTimes(1);
+  expect(f.credit).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a balance race unresolved until a declined refund permits one successful credit', async () => {
+  const f = freshTopUp();
+  f.credit
+    .mockRejectedValueOnce(walletBalanceLimit(walletId))
+    .mockRejectedValueOnce(walletBalanceLimit(walletId));
+  f.provider.refund.mockResolvedValue({ ...simulated, outcome: 'FAILED' });
+  await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+  await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
   expect(f.reconciliation.recordOutcome).toHaveBeenCalledWith(
     f.tx,
     expect.objectContaining({
@@ -863,8 +952,12 @@ it('allows a retry to credit only after an explicit simulated compensation decli
     }),
   );
   expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);
-  await expect(f.request()).resolves.toMatchObject({ status: 'CAPTURED' });
-  expect(f.credit).toHaveBeenCalledTimes(1);
+  const receipt = await f.request();
+  expect(receipt).toMatchObject({ status: 'CAPTURED' });
+  await expect(f.request()).resolves.toEqual(receipt);
+  expect(f.credit).toHaveBeenCalledTimes(3);
+  expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+  expect(f.provider.capture).toHaveBeenCalledTimes(1);
   expect(f.provider.refund).toHaveBeenCalledTimes(1);
 });
 
