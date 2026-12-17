@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   RastaError,
@@ -158,12 +159,35 @@ export class ReservationExpiry {
     const size = this.env.INVENTORY_RESERVATION_EXPIRY_BATCH_SIZE;
     // Candidates were locked before at; no reservation lock may wait after the clock sample.
     const due = candidates.filter((reservation) => isDue(reservation, at));
+    // Verify the whole bounded batch before the first balance change or outbox write.
+    const verified: ReservationRow[] = [];
+    for (const reservation of due.slice(0, size)) {
+      const { id, organizationId, version } = reservation;
+      const ended = await this.reservations.end(
+        tx,
+        { id, organizationId, version },
+        'EXPIRED',
+        EXPIRY_ACTOR,
+        new Date(at),
+      );
+      if (ended === null) continue;
+      const expected: ReservationRow = {
+        ...reservation,
+        status: 'EXPIRED',
+        version: version + 1,
+        endedBy: EXPIRY_ACTOR,
+        endedAt: at,
+        updatedAt: at,
+      };
+      if (!isDeepStrictEqual(ended, expected)) {
+        throw RastaError.internal('Reservation transition could not be verified');
+      }
+      verified.push(expected);
+    }
+
     const context = expiryContext(item.organizationId, correlationId);
     let current = item;
-    let expired = 0;
-    for (const reservation of due.slice(0, size)) {
-      const ended = await this.reservations.end(tx, reservation, 'EXPIRED', EXPIRY_ACTOR, at);
-      if (!ended) continue;
+    for (const ended of verified) {
       current = await this.stock.move(
         tx,
         current,
@@ -194,7 +218,6 @@ export class ReservationExpiry {
           payload: { ...facts, reason: 'EXPIRED', releasedBy: null, releasedAt: at.toISOString() },
         }),
       );
-      expired += 1;
       inventoryReservationsExpiredTotal.inc({ service: SERVICE_NAME, path });
     }
     const backlog = due.length > size;
@@ -202,7 +225,7 @@ export class ReservationExpiry {
     const backlogQuantity = backlog
       ? await this.reservations.dueQuantity(tx, item.organizationId, item.id, at)
       : 0;
-    return { item: current, expired, backlog, backlogQuantity };
+    return { item: current, expired: verified.length, backlog, backlogQuantity };
   }
 
   /**
