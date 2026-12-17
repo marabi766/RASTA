@@ -815,6 +815,67 @@ describe('fixture comparison', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
+    const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+    const action = jest.mocked(submitInsuranceReview);
+    const reviewedA = {
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: bothAvailable.window,
+      offer: bothAvailable.offers.sampleA,
+    } as const;
+    action
+      .mockClear()
+      .mockResolvedValueOnce(reviewedA)
+      .mockResolvedValueOnce(reviewedA)
+      .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
+    };
+    render(<AssetRecords {...renewalProps} quotes={{ ...ok(bothAvailable), review }} />);
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const submitA = () => section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    const reviewed = 'شرایط آزمایشی بیمه‌گر نمونهٔ الف';
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toHaveFocus();
+    fireEvent.click(submitA());
+    expect(await section.findByText(reviewed)).toBeInTheDocument();
+
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' })).toHaveFocus();
+    expect(section.queryByText(reviewed)).toBeNull();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toHaveFocus();
+    expect(section.queryByText(reviewed)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(submitA());
+    expect(await section.findByText(reviewed)).toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(action.mock.calls[1]![2]).toEqual({ kind: 'IDLE' });
+
+    fireEvent.click(submitA());
+    expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(3);
+    for (const [assetId, policyId, , form] of action.mock.calls) {
+      expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleA],
+      ]);
+    }
+    expect(section.queryByText(reviewed)).toBeNull();
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('radio')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+  });
+
   it('compares contiguous offers without inventing missing terms and drops an unavailable review', async () => {
     const action = jest.mocked(submitInsuranceReview);
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
