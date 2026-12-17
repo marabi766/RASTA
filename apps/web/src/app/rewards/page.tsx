@@ -67,14 +67,14 @@ function PurchaseHistory({
     <>
       <p className="mb-3 text-sm text-content-muted">
         {detail
-          ? 'همهٔ پاداش‌های این خرید از تمام صفحه‌های سابقه در این جمع آمده‌اند. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
-          : 'پاداش‌های هر خرید در این صفحه با هم جمع شده‌اند. ممکن است بخشی از پاداش‌های همان خرید در صفحهٔ دیگری باشد.'}
+          ? 'این جمع شامل همهٔ پاداش‌های این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
+          : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
       <ol className="space-y-3">
         {groups.map(({ subtotal, grants, detailToken }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
-              <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع این خرید در این صفحه'}</span>
+              <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
             <ul className="mt-3 divide-y divide-border border-t border-border">
@@ -275,8 +275,16 @@ export default async function RewardsPage({
   if (!session) redirect('/login?returnTo=/rewards');
   if (!sessionOrganization(session)) notFound();
   const params = await pageParams(session, searchParams);
-  const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
   const purchases = params.history === PURCHASE_HISTORY;
+  const pageLimit =
+    typeof params.limit === 'string' &&
+    (params.limit === String(EXPANDED_GRANT_LIMIT) ||
+      (purchases &&
+        /^[1-9]\d*$/.test(params.limit) &&
+        Number(params.limit) <= EXPANDED_GRANT_LIMIT))
+      ? Number(params.limit)
+      : undefined;
+  const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   // Empty native date controls represent open ends. Keep repeated parameters
@@ -293,7 +301,7 @@ export default async function RewardsPage({
   const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: purchases ? PURCHASE_HISTORY : undefined,
-      limit: expand ? String(EXPANDED_GRANT_LIMIT) : undefined,
+      limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
       grantedFrom,
       grantedThrough,
       cursor,
@@ -303,7 +311,7 @@ export default async function RewardsPage({
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, expanded, params.cursor, params.history, params.detail, range),
+    fetchMyRewards(session, pageLimit, params.cursor, params.history, params.detail, range),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -376,7 +384,11 @@ export default async function RewardsPage({
                       </ButtonLink>
                       {expanded ? (
                         <ButtonLink href={historyHref(false)} tone="quiet">
-                          نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                          {purchases ? (
+                            'بازگشت به خریدهای اخیر'
+                          ) : (
+                            <>نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر</>
+                          )}
                         </ButtonLink>
                       ) : result.data.nextCursor ? (
                         <ButtonLink href={historyHref(true)} tone="quiet">
@@ -392,7 +404,7 @@ export default async function RewardsPage({
                 <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
                   <input type="hidden" name={CONTEXT_PARAM} value={pageContext(session)} />
                   <input type="hidden" name="history" value={PURCHASE_HISTORY} />
-                  {expanded && <input type="hidden" name="limit" value={EXPANDED_GRANT_LIMIT} />}
+                  {expanded && <input type="hidden" name="limit" value={pageLimit} />}
                   <fieldset className="space-y-2">
                     <legend className="font-medium">تاریخ دریافت امتیاز خرید</legend>
                     <p className="text-sm text-content-muted">
@@ -436,7 +448,9 @@ export default async function RewardsPage({
                 <form action={findPurchasePoints} className="mb-4 space-y-2">
                   <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
                   <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
-                  <Label htmlFor="orderId">شناسهٔ سفارش</Label>
+                  <Label id="order-label" htmlFor="orderId">
+                    شناسهٔ سفارش
+                  </Label>
                   <p id="order-hint" className="text-sm text-content-muted">
                     شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر
                     می‌گیرد.
@@ -449,6 +463,7 @@ export default async function RewardsPage({
                       required
                       autoComplete="off"
                       spellCheck={false}
+                      aria-labelledby="order-label"
                       aria-describedby="order-hint"
                       className={controlClassName}
                     />

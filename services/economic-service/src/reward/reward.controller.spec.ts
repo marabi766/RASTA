@@ -862,7 +862,7 @@ describe('reward module selection', () => {
       }
     });
 
-    it('filters purchases before take, continues tied purchases and clears back to all grants', async () => {
+    it('keeps tied interleaved grants together, pages by order and clears back to all grants', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;
       const triggerEvent = 'ORDER_COMPLETED';
@@ -870,10 +870,11 @@ describe('reward module selection', () => {
         ...grant,
         id: rewardId(103 - i),
       }));
-      const purchases = [2, 1].map((index) => ({
+      const purchases = [3, 2, 1].map((index) => ({
         ...grant,
         triggerEvent,
         id: rewardId(index),
+        sourceReference: index === 2 ? 'ORD_other' : 'ORD_shared',
         ruleId: `RWR_${index}`,
         grantedAt: new Date(at.getTime() - 1),
       }));
@@ -881,25 +882,34 @@ describe('reward module selection', () => {
       const purchaseSummary = {
         ...owner,
         triggerEvent,
-        grossPoints: 6,
-        orderCount: 1,
+        grossPoints: 9,
+        orderCount: 2,
         byRule: [
-          { grossPoints: 3, grantCount: 1 },
+          { grossPoints: 6, grantCount: 2 },
           { grossPoints: 3, grantCount: 1 },
         ],
       };
-      tx.$queryRaw.mockResolvedValue(purchaseTotals);
+      const totals = [
+        { ...purchaseTotals[0], grossPoints: 9n, count: 2n },
+        { ...purchaseTotals[1], grossPoints: 6n, count: 2n },
+        purchaseTotals[2],
+      ];
+      const heads = purchases.slice(0, 2);
+      tx.$queryRaw
+        .mockResolvedValueOnce(heads)
+        .mockResolvedValueOnce(totals)
+        .mockResolvedValueOnce(heads)
+        .mockResolvedValueOnce(totals);
       const totalPoints = rows.length * grant.points;
       tx.rewardBalance.findUnique.mockResolvedValue({
         ...storedBalance,
         levelId: null,
         totalPoints,
       });
-      tx.reward.findMany.mockImplementation(({ where, take }) =>
-        rows
-          .filter((row) => !where.triggerEvent || row.triggerEvent === where.triggerEvent)
-          .slice(0, take),
-      );
+      tx.reward.findMany
+        .mockResolvedValueOnce([purchases[0], purchases[2]])
+        .mockResolvedValueOnce([purchases[1]])
+        .mockResolvedValueOnce(rows.slice(0, 101));
       const read = () => api('driver').get(root + '/me');
       const first = await read().query({ triggerEvent, limit: 1 }).expect(200);
       expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([
@@ -908,34 +918,42 @@ describe('reward module selection', () => {
         triggerEvent,
       ]);
       expect(tx.reward.findMany).toHaveBeenLastCalledWith({
-        where: { ...owner, triggerEvent },
+        where: { ...owner, triggerEvent, sourceReference: { in: ['ORD_shared'] } },
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-        take: 2,
       });
       expect(first.body).toMatchObject({
         balance: { ...owner, totalPoints },
         purchaseSummary,
-        rewards: [{ id: rewardId(2), triggerEvent }],
-        nextCursor: rewardId(2),
+        rewards: [
+          { id: rewardId(3), triggerEvent },
+          { id: rewardId(1), triggerEvent },
+        ],
+        nextCursor: rewardId(3),
       });
       const cursor = first.body.nextCursor;
       tx.reward.findFirst.mockResolvedValueOnce(purchases[0]);
-      tx.reward.findMany.mockResolvedValueOnce(purchases.slice(1));
+
       const tail = await read().query({ triggerEvent, limit: 1, cursor }).expect(200);
       expect(tx.reward.findFirst).toHaveBeenCalledWith(
         expect.objectContaining({ where: { ...owner, triggerEvent, id: cursor } }),
       );
-      const grantedAt = purchases[0]?.grantedAt;
+      const sql = tx.$queryRaw.mock.calls[2]?.[0];
+      expect(sql.values).toEqual([
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+        purchases[0]?.grantedAt,
+        cursor,
+        3,
+      ]);
+      expect(sql.sql).toMatch(
+        /DISTINCT ON \(source_reference\)[\s\S]*WHERE \("grantedAt", id\) <=/,
+      );
       expect(tx.reward.findMany).toHaveBeenLastCalledWith({
-        where: {
-          ...owner,
-          triggerEvent,
-          OR: [{ grantedAt: { lt: grantedAt } }, { grantedAt, id: { lt: cursor } }],
-        },
+        where: { ...owner, triggerEvent, sourceReference: { in: ['ORD_other'] } },
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-        take: 2,
       });
-      expect(tail.body).toMatchObject({ balance: { totalPoints }, rewards: [{ id: rewardId(1) }] });
+      expect(tail.body).toMatchObject({ balance: { totalPoints }, rewards: [{ id: rewardId(2) }] });
       expect(tail.body.purchaseSummary).toEqual(purchaseSummary);
       expect(tail.body).not.toHaveProperty('nextCursor');
       const all = await read().query({ limit: 100 }).expect(200);
@@ -943,7 +961,17 @@ describe('reward module selection', () => {
       expect(all.body.nextCursor).toBe(rewardId(4));
       expect(all.body.balance.totalPoints).toBe(totalPoints);
       expect(all.body).not.toHaveProperty('purchaseSummary');
-      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(4);
+      tx.reward.findFirst.mockResolvedValueOnce(purchases[2]);
+      tx.$queryRaw.mockResolvedValueOnce([]);
+      await read()
+        .query({ triggerEvent, limit: 1, cursor: rewardId(1) })
+        .expect(400);
+      for (const other of [{ organizationId: tenantB }, { userId: 'USR_admin' }]) {
+        tx.$queryRaw.mockResolvedValueOnce([purchases[0], { ...purchases[1], ...other }]);
+        await read().query({ triggerEvent, limit: 1 }).expect(403);
+      }
+      expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
     });
 
     it('returns zero for no purchases and rejects mismatched aggregate groups before disclosure', async () => {
@@ -956,7 +984,7 @@ describe('reward module selection', () => {
           .query({ triggerEvent });
       tx.rewardBalance.findUnique.mockResolvedValue(null);
       tx.reward.findMany.mockResolvedValue([]);
-      tx.$queryRaw.mockResolvedValueOnce([]);
+      tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
       const empty = await read().expect(200);
       expect(empty.body.purchaseSummary).toEqual({
         ...owner,
@@ -985,7 +1013,7 @@ describe('reward module selection', () => {
           { ...rule, grossPoints: unsafe },
         ],
       ]) {
-        tx.$queryRaw.mockResolvedValueOnce(groups);
+        tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce(groups);
         const response = await read().expect(403);
         expectNotDisclosed(response.body, [tenantB, 'USR_admin', '87123', grant.triggerEvent]);
       }
@@ -1023,8 +1051,8 @@ describe('reward module selection', () => {
         levelId: null,
         totalPoints: 99,
       });
-      tx.$queryRaw.mockResolvedValue(purchaseTotals);
-      const first = { ...anchor, id: rewardId(1), grantedAt: gte };
+      const first = { ...anchor, id: rewardId(1), sourceReference: 'ORD_other', grantedAt: gte };
+      tx.$queryRaw.mockResolvedValueOnce([anchor, first]).mockResolvedValueOnce(purchaseTotals);
       tx.reward.findMany.mockResolvedValueOnce([first]);
       const result = await read().expect(200);
       expect(result.body).toMatchObject({
@@ -1037,13 +1065,13 @@ describe('reward module selection', () => {
       );
       expect(tx.reward.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: expect.objectContaining({ ...history, OR: expect.any(Array) }),
-          take: 2,
+          where: { ...history, sourceReference: { in: [first.sourceReference] } },
         }),
       );
       const sql = tx.$queryRaw.mock.calls.at(-1)?.[0];
       expect(sql.values).toEqual([owner.organizationId, owner.userId, triggerEvent, gte, lt]);
       expect(sql.sql).toMatch(/AND granted_at >= \?\s+AND granted_at < \?/);
+      tx.$queryRaw.mockResolvedValueOnce([anchor, first]);
       tx.reward.findMany.mockResolvedValueOnce([first, { ...anchor, grantedAt: lt }]);
       await read().expect(403);
     });
@@ -1065,7 +1093,12 @@ describe('reward module selection', () => {
           .expect(200);
         expect(tx.reward.findMany).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            where: { ...owner, triggerEvent, grantedAt: { [key]: new Date(instant) } },
+            where: {
+              ...owner,
+              triggerEvent,
+              sourceReference: { in: [] },
+              grantedAt: { [key]: new Date(instant) },
+            },
           }),
         );
         expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([

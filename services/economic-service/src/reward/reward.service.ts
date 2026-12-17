@@ -23,7 +23,7 @@ import {
   type RewardRuleView,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
-import { after, resolveCursor } from '../shared/cursor';
+import { after, invalidCursor, resolveCursor, type KeysetBoundary } from '../shared/cursor';
 import { formatMinor, isStorableMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import type { IdempotentAnswer } from '../shared/idempotency';
@@ -42,6 +42,7 @@ interface RewardStanding {
   purchaseSummary?: PurchaseSummary;
   rewards: Reward[];
   hasMore: boolean;
+  nextCursor?: string;
 }
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
@@ -104,6 +105,51 @@ function inGrantRange(at: Date, bounds: GrantBounds): boolean {
   return (!bounds.gte || at >= bounds.gte) && (!bounds.lt || at < bounds.lt);
 }
 
+function purchaseScope(owner: RewardOwner, bounds: GrantBounds): Prisma.Sql {
+  return Prisma.sql`WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
+       AND trigger_event = ${PURCHASE_TRIGGER}
+       ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
+       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}`;
+}
+
+type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt'>;
+
+// Pick each order's newest matching grant BEFORE applying the keyset. Otherwise
+// an older sibling could become the head again on every subsequent page.
+async function purchaseHeads(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+  bounds: GrantBounds,
+  boundary: KeysetBoundary | undefined,
+  limit: number,
+): Promise<PurchaseHead[]> {
+  const rows = await tx.$queryRaw<PurchaseHead[]>(Prisma.sql`
+    SELECT * FROM (
+      SELECT DISTINCT ON (source_reference) id, organization_id AS "organizationId",
+             user_id AS "userId", trigger_event AS "triggerEvent",
+             source_reference AS "sourceReference", granted_at AS "grantedAt"
+        FROM reward
+        ${purchaseScope(owner, bounds)}
+       ORDER BY source_reference, granted_at DESC, id DESC
+    ) AS heads
+    ${boundary ? Prisma.sql`WHERE ("grantedAt", id) <= (${boundary.at}, ${boundary.id})` : Prisma.empty}
+    ORDER BY "grantedAt" DESC, id DESC
+    LIMIT ${limit + 1 + (boundary ? 1 : 0)}
+  `);
+  assertOwnRewardRows(rows);
+  if (
+    rows.some(
+      (row) => row.triggerEvent !== PURCHASE_TRIGGER || !inGrantRange(row.grantedAt, bounds),
+    )
+  ) {
+    throw RastaError.forbidden();
+  }
+  // Include the anchor to reject a sibling or a cursor superseded by a new grant.
+  if (!boundary) return rows;
+  if (rows[0]?.id !== boundary.id) throw invalidCursor();
+  return rows.slice(1);
+}
+
 // Each matching rule can grant points for the same order. Only the order count
 // is distinct. The cursor and balance adjustments never narrow this aggregate.
 async function purchaseTotals(
@@ -119,10 +165,7 @@ async function purchaseTotals(
            CASE WHEN GROUPING(rule_id) = 1 THEN COUNT(DISTINCT source_reference)
                 ELSE COUNT(*) END AS "count"
       FROM reward
-     WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
-       AND trigger_event = ${PURCHASE_TRIGGER}
-       ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
-       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}
+     ${purchaseScope(owner, bounds)}
      GROUP BY organization_id, user_id, trigger_event, GROUPING SETS ((), (rule_id))
      ORDER BY "isTotal" DESC, "grossPoints" DESC, rule_id
   `);
@@ -1183,23 +1226,48 @@ export class RewardService {
               select: { id: true, organizationId: true, name: true, rank: true, minPoints: true },
             })
           : null;
+        const heads =
+          triggerEvent === PURCHASE_TRIGGER
+            ? await purchaseHeads(tx, scope, bounds, boundary, limit)
+            : undefined;
+        const page = heads?.slice(0, limit);
         const rewards = await tx.reward.findMany({
-          where: boundary ? { ...history, ...after('grantedAt', boundary) } : history,
+          where: page
+            ? { ...history, sourceReference: { in: page.map((row) => row.sourceReference) } }
+            : { ...history, ...(boundary ? after('grantedAt', boundary) : {}) },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          take: limit + 1,
+          ...(page ? {} : { take: limit + 1 }),
         });
         if (rewards.some((row) => !inGrantRange(row.grantedAt, bounds)))
           throw RastaError.forbidden();
+        if (page) {
+          const first = new Map<string, string>();
+          for (const row of rewards) {
+            if (!first.has(row.sourceReference)) first.set(row.sourceReference, row.id);
+          }
+          if (
+            first.size !== page.length ||
+            page.some((row) => first.get(row.sourceReference) !== row.id)
+          ) {
+            throw RastaError.forbidden();
+          }
+        }
+        const units = heads ?? rewards;
+        const hasMore = units.length > limit;
         const standing = {
           balance: balance === null ? null : { ...balance, level },
           ...(triggerEvent === PURCHASE_TRIGGER
             ? { purchaseSummary: await purchaseTotals(tx, scope, bounds) }
             : {}),
           rewards,
-          hasMore: rewards.length > limit,
+          hasMore,
         };
         assertOwnRewardStanding(standing, triggerEvent);
-        return { ...standing, rewards: rewards.slice(0, limit) };
+        return {
+          ...standing,
+          rewards: page ? rewards : rewards.slice(0, limit),
+          ...(hasMore ? { nextCursor: units[limit - 1]?.id } : {}),
+        };
       },
       { isolationLevel: 'RepeatableRead' },
     );

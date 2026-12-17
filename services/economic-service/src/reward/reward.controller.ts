@@ -134,7 +134,9 @@ export class RewardController {
     description:
       'Grants are newest first, ordered by grantedAt then id descending. Pass the optional ' +
       'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
-      'grants only. Optional Tehran grant dates also limit purchaseSummary.grossPoints and ' +
+      'grants only. In this view limit counts distinct orders by newest matching grant. All ' +
+      'matching grants for those orders are returned, and the cursor identifies the newest ' +
+      'matching grant of the last order. Optional Tehran grant dates also limit purchaseSummary.grossPoints and ' +
       'purchaseSummary.orderCount (distinct rewarded orders) across every page, including ' +
       'zero totals for empty histories. purchaseSummary.byRule lists grossPoints and grantCount ' +
       'per earning rule across the same range, highest points first. Positions are local to ' +
@@ -164,7 +166,7 @@ export class RewardController {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       ...(result.purchaseSummary ? { purchaseSummary: result.purchaseSummary } : {}),
       rewards: result.rewards.map(toRewardView),
-      ...(result.hasMore ? { nextCursor: result.rewards.at(-1)?.id } : {}),
+      ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     };
   }
 
