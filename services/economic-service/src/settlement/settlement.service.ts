@@ -387,6 +387,8 @@ export class SettlementService {
     await tx.$executeRaw`SAVEPOINT settlement_priced`;
     const transaction = await this.transactions.lockForUpdate(tx, transactionId);
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
+    if (transaction.id !== transactionId)
+      throw RastaError.internal('Inconsistent settlement evidence');
 
     // Whose books the journal goes on, when that is not the organization the
     // request acts for: a system administrator acting for another one, or a
@@ -550,7 +552,7 @@ export class SettlementService {
     });
 
     const settlementId = `STL_${ulid()}`;
-    await runUnscoped('a settlement names both counterparties by design', () =>
+    const created = await runUnscoped('a settlement names both counterparties by design', () =>
       tx.settlement.create({
         data: {
           id: settlementId,
@@ -563,7 +565,7 @@ export class SettlementService {
           commissionAmountMinor: decision.amountMinor,
           netAmountMinor,
           currency: transaction.currency,
-          settledAt,
+          settledAt: new Date(settledAt),
           settledBy,
           // Who acted is `settledBy`; this is whom for. The payer itself, or
           // the organization a platform administrator acted for (D-054, Q-136).
@@ -571,6 +573,28 @@ export class SettlementService {
         },
       }),
     );
+
+    // Compare the returned row with the locked terms and reconfirmed authority
+    // before advancing the state machine. A mismatch aborts the whole transaction.
+    if (
+      !created ||
+      created.id !== settlementId ||
+      created.transactionId !== transactionId ||
+      created.journalId !== journal.id ||
+      created.organizationId !== transaction.organizationId ||
+      created.payerOrganizationId !== transaction.organizationId ||
+      created.payeeOrganizationId !== payeeOrganizationId ||
+      created.actingOrganizationId !== authority.actingOrganizationId ||
+      created.settledBy !== settledBy ||
+      created.currency !== transaction.currency ||
+      created.grossAmountMinor !== transaction.grossAmountMinor ||
+      created.commissionAmountMinor !== decision.amountMinor ||
+      created.netAmountMinor !== netAmountMinor ||
+      !(created.settledAt instanceof Date) ||
+      created.settledAt.getTime() !== settledAt.getTime()
+    ) {
+      throw RastaError.internal('Inconsistent settlement evidence');
+    }
 
     const moved = await this.transactions.transition(
       tx,
