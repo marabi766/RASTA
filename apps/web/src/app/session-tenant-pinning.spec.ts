@@ -138,7 +138,7 @@ let sent: Sent[] = [];
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
 let credits: Map<string, Map<string, bigint>>;
-let failedReceipt: { key: string; body: Record<string, unknown> } | undefined;
+let failedReceipt: { key: string; status?: number; body: Record<string, unknown> } | undefined;
 let responseFault: 'FOREIGN_WALLET' | 'MISSING_JOURNAL' | undefined;
 const originalFetch = globalThis.fetch;
 
@@ -219,7 +219,7 @@ beforeEach(() => {
       const key = headers.get('idempotency-key');
       if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
         return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
-      if (key === failedReceipt?.key) return json(201, failedReceipt.body);
+      if (key === failedReceipt?.key) return json(failedReceipt.status ?? 201, failedReceipt.body);
       const entries = credits.get(walletId) ?? new Map<string, bigint>();
       if (!entries.has(key)) entries.set(key, BigInt(TOP_UP_MINOR));
       credits.set(walletId, entries);
@@ -463,14 +463,24 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     },
     { organizationId: B },
     { walletId: WALLET_B },
-  ])('holds ambiguous %j across reload and blocks retries from either tab', async (changes) => {
+  ])('holds ambiguous %j across reload and blocks retries from either tab', (changes) =>
+    expectHeldAcrossTabs(201, { ...legacyDecline, ...changes }),
+  );
+
+  it('holds an unresolved active replay after an internal error across reload and both tabs', () =>
+    expectHeldAcrossTabs(500, { code: 'INTERNAL_ERROR', message: 'Internal error' }));
+
+  async function expectHeldAcrossTabs(
+    status: number,
+    body: Record<string, unknown>,
+  ): Promise<void> {
     await refreshWith(signedInForA(), switched);
     type Screen = { submissionId: string; csrfToken: string };
     const { submissionId, csrfToken } = propsOf(await wallet(), WalletScreen) as Screen;
     const other = propsOf(await wallet(), WalletScreen) as Screen;
     expect(other.submissionId).not.toBe(submissionId);
     const form = topUpForm(csrfToken, submissionId);
-    failedReceipt = { key: submissionId, body: { ...legacyDecline, ...changes } };
+    failedReceipt = { key: submissionId, status, body };
     const values = { amountMinor: TOP_UP_MINOR };
     expect(await submit(WALLET_A, form)).toEqual({
       kind: 'UNCONFIRMED',
@@ -488,7 +498,8 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     );
     expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
     expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
-  });
+    expect(credits.size).toBe(0);
+  }
 
   it('holds a credited request with no journal on reload and blocks another dispatch', async () => {
     await refreshWith(signedInForA(), switched);
