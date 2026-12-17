@@ -10,6 +10,7 @@ import { pageOf, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
 import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
 import {
+  SHIPMENT_STATES,
   shipmentViewSchema,
   type CreateShipmentDto,
   type ListShipmentsQuery,
@@ -17,7 +18,12 @@ import {
   type ShipmentView,
   type TrackingView,
 } from './dto';
-import { ShipmentRepository, type ShipmentLegRow, type ShipmentRow } from './shipment.repository';
+import {
+  ShipmentRepository,
+  type ShipmentLegRow,
+  type ShipmentRow,
+  type TrackingEventRow,
+} from './shipment.repository';
 import { SHIPMENT_VERSION_OF, canMove } from './shipment.state-machine';
 import { toShipmentView, toTrackingView } from './views';
 
@@ -418,15 +424,20 @@ export class ShipmentService {
     return toShipmentView(row, legs.get(row.id) ?? []);
   }
 
-  /**
-   * `TrackShipment`: the shipment's status and its tracking history, in lifecycle order, read
-   * together in one statement — so the status and the history always agree.
-   */
+  /** TrackShipment reads one snapshot and verifies the entire history before rendering it. */
   async tracking(id: string): Promise<TrackingView> {
     const reader = this.access.assertShipmentReader();
     const tracked = await this.shipments.findTracked(reader, id);
-    if (!tracked) throw RastaError.notFound('Shipment', id);
-    return toTrackingView(tracked.shipment, tracked.events);
+    if (!tracked || tracked.shipment.id !== id) throw RastaError.notFound('Shipment', id);
+    const { shipment, events } = tracked;
+    const origin = reader.asOrigin && shipment.organizationId === reader.organizationId;
+    const consignee =
+      reader.asConsignee && shipment.consigneeOrganizationId === reader.organizationId;
+    if (!origin && !consignee) throw RastaError.notFound('Shipment', id);
+    if (!hasCompleteHistory(shipment, events)) {
+      throw RastaError.internal('Shipment tracking history could not be verified');
+    }
+    return toTrackingView(shipment, events);
   }
 
   async list(query: ListShipmentsQuery): Promise<CursorPage<ShipmentView>> {
@@ -474,6 +485,29 @@ export class ShipmentService {
     if (!row) throw RastaError.notFound('Shipment', id);
     return row;
   }
+}
+
+function hasCompleteHistory(shipment: ShipmentRow, events: readonly TrackingEventRow[]): boolean {
+  const version = SHIPMENT_VERSION_OF[shipment.status];
+  if (shipment.version !== version || !Array.isArray(events) || events.length !== version) {
+    return false;
+  }
+
+  // ADR-056: versions determine lifecycle order, even when two transitions share a timestamp.
+  const seen = new Set<string>();
+  for (const [index, event] of events.entries()) {
+    if (
+      !event?.id ||
+      seen.has(event.id) ||
+      event.shipmentId !== shipment.id ||
+      event.type !== SHIPMENT_STATES[index] ||
+      event.shipmentVersion !== index + 1
+    ) {
+      return false;
+    }
+    seen.add(event.id);
+  }
+  return true;
 }
 
 function requireEvidence(valid: unknown): asserts valid {
