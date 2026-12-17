@@ -36,6 +36,13 @@ const testConfig: Partial<InventoryEnv> = {
   INVENTORY_RETURN_DISPOSITIONS_ALLOWED: ['REPAIR'],
 };
 const env = testConfig as InventoryEnv;
+const received = {
+  id: 'item',
+  orderLineId: 'line',
+  productId: 'part',
+  expectedQuantity: 1,
+  receivedQuantity: 1,
+};
 const moves = [
   {
     action: 'receive',
@@ -65,8 +72,17 @@ const moves = [
 
 function fixture(
   { action, from, to, by, at }: (typeof moves)[number],
-  inspection?: { note: string; reportDocumentId: string },
+  {
+    inspection,
+    lineCount = 1,
+    allowNothingReceived = false,
+  }: {
+    inspection?: { note: string; reportDocumentId: string };
+    lineCount?: number;
+    allowNothingReceived?: boolean;
+  } = {},
 ) {
+  const config = { ...env, INVENTORY_RETURN_RESOLVE_NOTHING_RECEIVED: allowNothingReceived };
   const earlier = new Date('2026-01-02T00:00:00Z');
   const now = new Date('2026-01-03T00:00:00Z');
   const expectedVersion = RETURN_SHIPMENT_VERSION_OF[from];
@@ -79,7 +95,7 @@ function fixture(
     orderId: 'order',
     carrierName: null,
     carrierReference: null,
-    lineCount: 1,
+    lineCount,
     status: from,
     version: expectedVersion,
     createdAt: earlier,
@@ -101,26 +117,21 @@ function fixture(
     inspectionReportDocumentId: inspection?.reportDocumentId ?? null,
   };
   const persisted = { ...moved, [by]: context.userId };
-  const orderLineId = 'line';
-  const line = {
-    id: 'item',
-    orderLineId,
-    productId: 'part',
-    expectedQuantity: 1,
-    receivedQuantity: 1,
-  };
+  const { orderLineId } = received;
   const disposition = { orderLineId, disposition: 'REPAIR' as const, quantity: 1 };
   const repo = {
     lock: jest.fn().mockResolvedValue(locked),
     findVisible: jest.fn().mockResolvedValue(null),
     linesOf: jest.fn(
       async ([shipment]: [ReturnShipmentRow]) =>
-        new Map([[shipment.id, [{ ...line, receivedQuantity: action === 'receive' ? null : 1 }]]]),
+        new Map([
+          [shipment.id, [{ ...received, receivedQuantity: action === 'receive' ? null : 1 }]],
+        ]),
     ),
     markReceived: jest.fn().mockResolvedValue(moved),
     markInspected: jest.fn().mockResolvedValue(moved),
     markResolved: jest.fn().mockResolvedValue(moved),
-    receiveLine: jest.fn().mockResolvedValue(line),
+    receiveLine: jest.fn().mockResolvedValue(received),
     insertDisposition: jest.fn().mockResolvedValue(disposition),
     insertTrackingEvent: jest.fn().mockResolvedValue({ id: 'tracking' }),
   };
@@ -136,10 +147,10 @@ function fixture(
   const service = new ReturnShipmentService(
     repo as unknown as ReturnShipmentRepository,
     {} as never,
-    new InventoryAccess(env),
+    new InventoryAccess(config),
     { enqueue } as unknown as EventPublisher,
-    new CommandRunner(prisma, {} as never, env),
-    env,
+    new CommandRunner(prisma, {} as never, config),
+    config,
     {} as never,
   );
   const fence = {
@@ -147,7 +158,7 @@ function fixture(
     complete: jest.fn(async (_tx: unknown, result: ReturnShipmentView) => result),
   };
   const command = { fence, keyHash: 'test-hash' };
-  const invoke = () =>
+  const invoke = (dispositions = [disposition]) =>
     runWithContext(context, () => {
       switch (action) {
         case 'receive':
@@ -159,7 +170,7 @@ function fixture(
         case 'inspect':
           return service.inspect(id, { expectedVersion, ...inspection }, command);
         case 'resolve':
-          return service.resolve(id, { expectedVersion, dispositions: [disposition] }, command);
+          return service.resolve(id, { expectedVersion, dispositions }, command);
       }
     });
   const expectNoDependentWrites = (): void => {
@@ -339,12 +350,105 @@ describe.each(moves)('return shipment $action lock', (move) => {
   });
 });
 
+describe('return shipment resolution under lock', () => {
+  const zero = { ...received, id: 'second', orderLineId: 'second', receivedQuantity: 0 };
+
+  it.each([
+    { reason: 'missing all lines', lineCount: 1, lines: [] },
+    { reason: 'empty shipment', lineCount: 0, lines: [] },
+    { reason: 'missing one line', lineCount: 2, lines: [received] },
+    { reason: 'extra line', lineCount: 1, lines: [received, zero] },
+    {
+      reason: 'duplicate order line',
+      lineCount: 2,
+      lines: [received, { ...received, id: 'second' }],
+    },
+    { reason: 'duplicate row', lineCount: 2, lines: [received, { ...zero, id: received.id }] },
+    { reason: 'missing receipt', lineCount: 1, lines: [{ ...zero, receivedQuantity: null }] },
+    {
+      reason: 'partial receipt data',
+      lineCount: 2,
+      lines: [received, { ...zero, receivedQuantity: null }],
+    },
+    { reason: 'negative receipt', lineCount: 1, lines: [{ ...received, receivedQuantity: -1 }] },
+    { reason: 'fractional receipt', lineCount: 1, lines: [{ ...received, receivedQuantity: 0.5 }] },
+    { reason: 'excess receipt', lineCount: 1, lines: [{ ...received, receivedQuantity: 2 }] },
+    {
+      reason: 'invalid expected quantity',
+      lineCount: 1,
+      lines: [{ ...zero, expectedQuantity: 0 }],
+    },
+  ])('refuses $reason even when zero receipts are allowed', async ({ lineCount, lines }) => {
+    const p = fixture(moves[2], { lineCount, allowNothingReceived: true });
+    p.repo.linesOf.mockResolvedValue(new Map([[id, lines]]));
+    const result = lines.some((line) => line.orderLineId === received.orderLineId)
+      ? p.invoke()
+      : p.invoke([]);
+    await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(p.repo.linesOf).toHaveBeenCalledWith([p.locked], p.tx);
+    expect(p.repo.markResolved).not.toHaveBeenCalled();
+    p.expectNoDependentWrites();
+  });
+
+  it('refuses a recorded zero when the deployment disallows it', async () => {
+    const p = fixture(moves[2]);
+    p.repo.linesOf.mockResolvedValue(new Map([[id, [zero]]]));
+    await expect(p.invoke([])).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+      details: [expect.objectContaining({ code: 'NOTHING_RECEIVED_TO_RESOLVE' })],
+    });
+    expect(p.repo.markResolved).not.toHaveBeenCalled();
+    p.expectNoDependentWrites();
+  });
+
+  it('resolves a recorded zero without dispositions only when enabled', async () => {
+    const p = fixture(moves[2], { allowNothingReceived: true });
+    p.repo.linesOf.mockResolvedValue(new Map([[id, [zero]]]));
+    await expect(p.invoke([])).resolves.toMatchObject({
+      status: 'RESOLVED',
+      lines: [{ receivedQuantity: 0 }],
+      dispositions: [],
+    });
+    expect(p.repo.markResolved).toHaveBeenCalledTimes(1);
+    expect(p.repo.insertDisposition).not.toHaveBeenCalled();
+    expect(p.repo.insertTrackingEvent).toHaveBeenCalledTimes(1);
+    expect(p.enqueue).toHaveBeenCalledTimes(1);
+    expect(p.fence.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('balances a partial delivery with an explicit zero on another line', async () => {
+    const p = fixture(moves[2], { lineCount: 2 });
+    p.repo.linesOf.mockResolvedValue(new Map([[id, [{ ...received, expectedQuantity: 2 }, zero]]]));
+    await expect(p.invoke()).resolves.toMatchObject({ status: 'RESOLVED' });
+  });
+
+  it.each([
+    { reason: 'unallocated units', dispositions: [] },
+    {
+      reason: 'an unknown line alongside a balanced line',
+      dispositions: [received.orderLineId, 'unknown'].map((orderLineId) => ({
+        orderLineId,
+        disposition: 'REPAIR' as const,
+        quantity: 1,
+      })),
+    },
+  ])('keeps the balance refusal for $reason', async ({ dispositions }) => {
+    const p = fixture(moves[2]);
+    await expect(p.invoke(dispositions)).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+      details: [expect.objectContaining({ code: 'DISPOSITIONS_DO_NOT_BALANCE' })],
+    });
+    expect(p.repo.markResolved).not.toHaveBeenCalled();
+    p.expectNoDependentWrites();
+  });
+});
+
 it('keeps the inspection note private while publishing the report reference', async () => {
   const inspection = {
     note: 'Private inspection finding',
     reportDocumentId: 'DOC_00000000000000000000000001',
   };
-  const p = fixture(moves[1], inspection);
+  const p = fixture(moves[1], { inspection });
   await expect(p.invoke()).resolves.toMatchObject({
     inspectionNote: inspection.note,
     inspectionReportDocumentId: inspection.reportDocumentId,
