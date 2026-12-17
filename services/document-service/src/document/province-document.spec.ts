@@ -134,6 +134,82 @@ describe('provincial document selection', () => {
       });
     }));
 
+  describe.each([
+    { position: 'page', limit: 2, role: 'ORGANIZATION_ADMIN' },
+    { position: 'lookahead', limit: 1, role: 'SYSTEM_ADMIN' },
+  ])('out-of-scope $position row', ({ limit, role }) => {
+    it.each([
+      { reason: 'another tenant', filter: {}, mismatch: { organizationId: 'org-b' } },
+      { reason: 'disabled class', filter: {}, mismatch: { documentClass: policy.documentClass } },
+      {
+        reason: 'another enabled class',
+        filter: { documentClass: contract.documentClass },
+        mismatch: { documentClass: 'STATEMENT' },
+      },
+      {
+        reason: 'another owner type',
+        filter: { ownerResourceType: asset.ownerResourceType },
+        mismatch: { ownerResourceType: 'ORDER' },
+      },
+      {
+        reason: 'missing owner id',
+        filter: { ownerResourceId: asset.ownerResourceId },
+        mismatch: { ownerResourceId: null },
+      },
+      { reason: 'tombstone', filter: { includeDeleted: false }, mismatch: { status: 'DELETED' } },
+    ])('rejects the whole page before projection for $reason', ({ filter, mismatch }) =>
+      asUser(async () => {
+        const { service, document, expectNoEffects } = setup();
+        const first = { ...contract, ...asset, createdAt: new Date(0) };
+        const projectDate = jest.spyOn(first.createdAt, 'toISOString');
+        document.findMany.mockResolvedValue([
+          first,
+          { ...contract, ...asset, id: 'DOC_0', ...mismatch },
+        ]);
+
+        const result = service.list({ ...page, limit, ...filter });
+        await expect(result).rejects.toMatchObject({
+          status: 404,
+          message: 'Document not found',
+          details: undefined,
+          internalContext: { resourceType: 'Document' },
+        });
+        await expect(result).rejects.not.toHaveProperty('items');
+        await expect(result).rejects.not.toHaveProperty('nextCursor');
+        expect(projectDate).not.toHaveBeenCalled();
+        expectNoEffects();
+      }, role),
+    );
+  });
+
+  it('paginates matching owners and classes with explicitly included tombstones', () =>
+    asUser(async () => {
+      const { service, document } = setup(insurance);
+      const query = { ...page, ...asset, documentClass: policy.documentClass };
+      const first = { ...policy, ...asset };
+      const last = { ...first, id: 'DOC_1', status: 'DELETED', deletedAt: new Date(0) };
+      document.findMany.mockResolvedValueOnce([first, last]).mockResolvedValueOnce([last]);
+
+      const { items, nextCursor } = await service.list(query);
+      expect(items).toMatchObject([{ id: first.id, ...asset }]);
+      expect(items[0]).not.toHaveProperty('objectKey');
+      expect(nextCursor).toBe(first.id);
+      await expect(service.list({ ...query, cursor: first.id })).resolves.toMatchObject({
+        items: [{ id: last.id, status: last.status, ...asset }],
+        nextCursor: null,
+      });
+      expect(document.findMany).toHaveBeenLastCalledWith({
+        where: {
+          organizationId: first.organizationId,
+          ...asset,
+          documentClass: { in: [first.documentClass] },
+          id: { lt: first.id },
+        },
+        orderBy: { id: 'desc' },
+        take: 2,
+      });
+    }));
+
   it.each<[DocumentClass, DocumentClass[]]>([
     ['INSURANCE_POLICY', []],
     ['CONTRACT', ['CONTRACT']],
