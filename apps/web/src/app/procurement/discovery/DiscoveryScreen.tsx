@@ -24,6 +24,7 @@ import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import type { RfqDiscovery, RfqDiscoveryPage } from '@/server/rfqs';
 
 type RfqStatus = RfqDiscovery['status'];
+type DiscoveryStatus = RfqStatus | 'OPEN';
 const discoveryPath = '/procurement/discovery';
 
 const viewLabels: Record<View, string> = {
@@ -41,7 +42,7 @@ export function discoveryHref(
   context: string,
   view: View,
   cursor?: string,
-  status?: RfqStatus,
+  status?: DiscoveryStatus,
 ): string {
   return contextHref(context, discoveryPath, { view, status, cursor });
 }
@@ -105,7 +106,7 @@ export function DiscoveryScreen({
   view: View;
   context: string;
   cursor?: string;
-  status?: RfqStatus;
+  status?: DiscoveryStatus;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
 }): React.JSX.Element {
   if (
@@ -131,18 +132,18 @@ export function DiscoveryScreen({
           </Link>
         ))}
       </nav>
-      {view !== 'aggregations' && canNavigate ? (
+      {canNavigate ? (
         <form
           key={discoveryHref(context, view, cursor, status)}
           method="get"
           action={discoveryPath}
-          aria-label="پالایش استعلام‌ها"
+          aria-label={view === 'aggregations' ? 'پالایش خریدهای تجمیعی' : 'پالایش استعلام‌ها'}
           className="flex flex-wrap items-end gap-3"
         >
           <ContextField context={context} />
           <input type="hidden" name="view" value={view} />
           <label htmlFor="rfq-status" className="flex flex-col gap-1.5 text-sm font-medium">
-            وضعیت استعلام
+            {view === 'aggregations' ? 'وضعیت پنجره تجمیع' : 'وضعیت استعلام'}
             <select
               id="rfq-status"
               name="status"
@@ -150,11 +151,15 @@ export function DiscoveryScreen({
               className="rounded-md border border-border-strong bg-surface-base px-3 py-2 text-content"
             >
               <option value="">همه وضعیت‌ها</option>
-              {RFQ_STATES.map((state) => (
-                <option key={state} value={state}>
-                  {rfqLabel(state)}
-                </option>
-              ))}
+              {view === 'aggregations' ? (
+                <option value="OPEN">فقط پنجره‌های باز</option>
+              ) : (
+                RFQ_STATES.map((state) => (
+                  <option key={state} value={state}>
+                    {rfqLabel(state)}
+                  </option>
+                ))
+              )}
             </select>
           </label>
           <Button type="submit">اعمال</Button>
@@ -192,9 +197,11 @@ export function DiscoveryScreen({
                   ? 'ممکن است در صفحه بعد مواردی وجود داشته باشد.'
                   : cursor
                     ? 'فهرست ممکن است تغییر کرده باشد؛ از ابتدا آن را ببینید.'
-                    : status
-                      ? 'استعلامی با این وضعیت یافت نشد.'
-                      : emptyDescriptions[view]
+                    : status === 'OPEN'
+                      ? 'پنجره تجمیع باز برای این سازمان یافت نشد.'
+                      : status
+                        ? 'استعلامی با این وضعیت یافت نشد.'
+                        : emptyDescriptions[view]
               }
             />
           ) : (
@@ -241,7 +248,7 @@ export function DiscoveryScreen({
                       <Link
                         className="font-medium underline"
                         href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER', {
-                          status,
+                          status: status === 'OPEN' ? undefined : status,
                           cursor,
                         })}
                       >

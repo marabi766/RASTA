@@ -489,6 +489,95 @@ const issued = {
   closedAt: rfq.issuedAt,
   rfqId: rfq.id,
 };
+
+it('pages the signed OPEN queue through the gateway before applying the page limit', async () => {
+  const query = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
+  const open = Array.from({ length: 21 }, (_, index) => ({
+    ...windowRecord,
+    id: 'AGG-' + (30 - index),
+  }));
+  const rows = [
+    { ...issued, id: 'AGG-31' },
+    ...open.slice(0, 20),
+    { ...issued, id: 'AGG-10Z' },
+    ...open.slice(20),
+  ];
+  gateway.mockImplementation(async (input: URL) => {
+    const url = new URL(input);
+    const limit = Number(url.searchParams.get('limit'));
+    const status = url.searchParams.get('status');
+    const cursor = url.searchParams.get('cursor');
+    const matches = rows.filter(
+      (row) => (!status || row.status === status) && (!cursor || row.id < cursor),
+    );
+    const items = matches.slice(0, limit);
+    return Response.json({ items, nextCursor: matches.length > limit ? items.at(-1)?.id : null });
+  });
+  const ids = (html: string): string[] =>
+    [...html.matchAll(/href="\/procurement\/discovery\/aggregations\/(AGG-[A-Z0-9]+)"/g)].map(
+      (match) => match[1]!,
+    );
+  const first = await list(query);
+  expect(ids(first)).toEqual(open.slice(0, 20).map((row) => row.id));
+  const href = first.match(/href="([^"]*\bcursor=[^"]*)"/)?.[1];
+  expect(href).toBeDefined();
+  const next = new URL(href!.replaceAll('&amp;', '&'), 'http://web.test');
+  expect(next.pathname).toBe('/procurement/discovery');
+  const params = Object.fromEntries(next.searchParams);
+  expect(params).toEqual({ ...query, cursor: 'AGG-11' });
+  const last = await list(params);
+  expect(ids(last)).toEqual(['AGG-10']);
+  expect(last).not.toContain('صفحه بعد');
+  expect(linkQuery(last, next.pathname)).toEqual(query);
+  expect(first + last).not.toContain(issued.rfqId);
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    'http://gateway.test:3000/v1/aggregations?limit=20&status=OPEN',
+    'http://gateway.test:3000/v1/aggregations?limit=20&status=OPEN&cursor=AGG-11',
+  ]);
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+    expect(headers.has('authorization')).toBe(true);
+  }
+});
+
+it.each([
+  { reason: 'wrong status', row: issued },
+  {
+    reason: 'wrong organization',
+    row: { ...windowRecord, organizationId: supplier.organizationId },
+  },
+])('withholds the OPEN list and cursor for a row with $reason', async ({ row }) => {
+  answer({ items: [{ ...windowRecord, id: 'AGG-2' }, row], nextCursor: 'private-cursor' });
+  const html = await list({ view: 'aggregations', ctx: pageContext(buyer), status: 'OPEN' });
+  expect(html).toContain('فهرست خوانده نشد');
+  expect(html).not.toMatch(/product-marker|AGG-1|AGG-2|RFQ-1|private-cursor/);
+});
+
+it.each([
+  { view: 'aggregations', status: 'PUBLISHED' },
+  { view: 'aggregations', status: ['OPEN', 'OPEN'] },
+  { view: 'buyer', status: 'OPEN' },
+])('rejects invalid $view filters ($status) before a read', async (filter) => {
+  await expect(list({ ...filter, ctx: pageContext(buyer) })).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('preserves the tagged OPEN page at the discovery login redirect', async () => {
+  session.mockResolvedValueOnce(null);
+  const ctx = pageContext(buyer);
+  await expect(
+    list({ view: 'aggregations', status: 'OPEN', cursor: 'AGG-11', ctx }),
+  ).rejects.toThrow(
+    '/login?returnTo=' +
+      encodeURIComponent(
+        '/procurement/discovery?view=aggregations&status=OPEN&cursor=AGG-11&ctx=' + ctx,
+      ),
+  );
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 const demand = {
   id: 'DMR-1',
   organizationId: buyer.organizationId,
@@ -760,11 +849,12 @@ describe('aggregation-only profile', () => {
     expect(gateway).toHaveBeenCalledTimes(4);
   });
 
-  it('drops another tenant’s cursor and rejects its window', async () => {
+  it('drops another tenant’s filter and cursor and rejects its window', async () => {
     answer({ items: [{ ...issued, organizationId: supplier.organizationId }], nextCursor: null });
     const html = await list({
       view: 'aggregations',
       ctx: pageContext(supplier),
+      status: 'OPEN',
       cursor: 'foreign',
     });
     expect(String(gateway.mock.calls[0]?.[0])).toMatch(/\/v1\/aggregations\?limit=20$/);
