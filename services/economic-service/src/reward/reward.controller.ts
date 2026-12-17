@@ -112,12 +112,24 @@ export class RewardController {
 
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
+  @ApiQuery({
+    name: 'grantedFrom',
+    required: false,
+    schema: { type: 'string', format: 'date' },
+    description: 'First grant day in Tehran, inclusive. Purchases only.',
+  })
+  @ApiQuery({
+    name: 'grantedThrough',
+    required: false,
+    schema: { type: 'string', format: 'date' },
+    description: 'Last grant day in Tehran, inclusive. Purchases only.',
+  })
   @ApiOperation({
     summary: 'The calling user points, level and reward history',
     description:
       'Grants are newest first, ordered by grantedAt then id descending. Pass the optional ' +
       'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
-      'grants only. This filter includes purchaseSummary.grossPoints (all grants) and ' +
+      'grants only. Optional Tehran grant dates also limit purchaseSummary.grossPoints and ' +
       'purchaseSummary.orderCount (distinct rewarded orders) across every page, including ' +
       'zero totals for empty histories. Reset the cursor when changing filters. The balance ' +
       'remains independent of the filter. ' +
@@ -138,7 +150,8 @@ export class RewardController {
     nextCursor?: string;
   }> {
     this.assertAccess();
-    const result = await this.rewards.myRewards(query.limit, query.cursor, query.triggerEvent);
+    const { limit, cursor, triggerEvent, ...range } = query;
+    const result = await this.rewards.myRewards(limit, cursor, triggerEvent, range);
     assertOwnRewardStanding(result, query.triggerEvent);
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,

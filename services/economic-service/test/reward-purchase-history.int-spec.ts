@@ -15,7 +15,9 @@ it('counts every purchase grant but each member order once across cursor pages',
     points: number,
     sourceReference = order(),
     trigger = triggerEvent,
-  ): Promise<void> {
+    grantedAt = at,
+  ): Promise<string> {
+    const id = `RWD_${ulid()}`;
     await asActor(owner, async () => {
       const ruleId = `RWR_${ulid()}`;
       await prisma.client.rewardRule.create({
@@ -32,31 +34,36 @@ it('counts every purchase grant but each member order once across cursor pages',
       await prisma.client.reward.create({
         data: {
           ...owner,
-          id: `RWD_${ulid()}`,
+          id,
           ruleId,
           triggerEvent: trigger,
           points,
           sourceReference,
           periodKey: '2026-01',
           occurredAt: at,
-          grantedAt: at,
+          grantedAt,
         },
       });
     });
+    return id;
   }
 
   try {
     const { rewards } = wire(prisma);
-    await seed(member, 7, sharedOrder);
-    await seed(member, 11, sharedOrder);
+    const start = new Date('2026-01-15T20:30:00Z');
+    const end = new Date('2026-01-16T20:30:00Z');
+    const before = await seed(member, 5, order(), triggerEvent, new Date(start.getTime() - 1));
+    await seed(member, 7, sharedOrder, triggerEvent, start);
+    await seed(member, 11, sharedOrder, triggerEvent, new Date(end.getTime() - 1));
+    const after = await seed(member, 19, order(), triggerEvent, end);
     await seed(member, 13);
-    await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED');
+    await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED', start);
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
     const foreign = { ...member, organizationId: org.b };
-    await seed(peer, 101, sharedOrder);
-    await seed(foreign, 103, sharedOrder);
+    const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start);
+    const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start);
     await asActor(member, () =>
-      prisma.client.rewardBalance.create({ data: { ...member, totalPoints: 48 } }),
+      prisma.client.rewardBalance.create({ data: { ...member, totalPoints: 72 } }),
     );
 
     const read = (cursor?: string) =>
@@ -64,19 +71,43 @@ it('counts every purchase grant but each member order once across cursor pages',
     const first = await read();
     const second = await read(first.rewards[0]?.id);
     const last = await read(second.rewards[0]?.id);
-    const pages = [first, second, last];
-    expect(pages.map((page) => page.hasMore)).toEqual([true, true, false]);
+    const fourth = await read(last.rewards[0]?.id);
+    const fifth = await read(fourth.rewards[0]?.id);
+    const pages = [first, second, last, fourth, fifth];
+    expect(pages.map((page) => page.hasMore)).toEqual([true, true, true, true, false]);
     expect(
       pages.flatMap((page) => page.rewards.map((row) => row.points)).sort((a, b) => a - b),
-    ).toEqual([7, 11, 13]);
+    ).toEqual([5, 7, 11, 13, 19]);
     for (const page of pages) {
-      expect(page.balance?.totalPoints).toBe(48);
+      expect(page.balance?.totalPoints).toBe(72);
       expect(page.purchaseSummary).toEqual({
         ...member,
         triggerEvent,
-        grossPoints: 31,
-        orderCount: 2,
+        grossPoints: 55,
+        orderCount: 4,
       });
+    }
+    const range = { grantedFrom: '2026-01-16', grantedThrough: '2026-01-16' };
+    const filtered = (cursor?: string) =>
+      asActor(member, () => rewards.myRewards(1, cursor, triggerEvent, range));
+    const newer = await filtered();
+    const older = await filtered(newer.rewards[0]?.id);
+    expect([newer, older].map((page) => page.rewards.map((row) => row.points))).toEqual([
+      [11],
+      [7],
+    ]);
+    expect([newer.hasMore, older.hasMore]).toEqual([true, false]);
+    for (const page of [newer, older]) {
+      expect(page.balance?.totalPoints).toBe(72);
+      expect(page.purchaseSummary).toEqual({
+        ...member,
+        triggerEvent,
+        grossPoints: 18,
+        orderCount: 1,
+      });
+    }
+    for (const id of [before, after, peerId, foreignId]) {
+      await expect(filtered(id)).rejects.toThrow();
     }
     const siblings = pages
       .flatMap((page) => page.rewards)
@@ -86,7 +117,7 @@ it('counts every purchase grant but each member order once across cursor pages',
       const detail = await asActor(member, () => rewards.myPurchase(id));
       expect(detail.grants.map((row) => row.id)).toEqual(siblings.map((row) => row.id));
       expect(detail.grossPoints).toBe(18);
-      expect(detail.totalPoints).toBe(48);
+      expect(detail.totalPoints).toBe(72);
       expect(JSON.stringify(detail)).not.toContain(sharedOrder);
       for (const actor of [peer, foreign]) {
         await expect(asActor(actor, () => rewards.myPurchase(id))).rejects.toThrow(
@@ -94,7 +125,7 @@ it('counts every purchase grant but each member order once across cursor pages',
         );
       }
     }
-    expect((await read()).balance?.totalPoints).toBe(48);
+    expect((await read()).balance?.totalPoints).toBe(72);
   } finally {
     await cleanup(prisma, [org.a, org.b]);
     await prisma.stop();
