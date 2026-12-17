@@ -86,7 +86,9 @@ export class AuditQueryService {
 
     // Both link directions, under the scope the page itself was read with.
     const corrections = await this.repository.findCorrectionIds(scope, page.rows);
-    const items = page.rows.map((row) => toAuditEventView(row, corrections.get(row.id)));
+    const items = page.rows.map((row) =>
+      toAuditEventView(row, corrections.get(row.id, row.organizationId)),
+    );
     const last = page.rows.at(-1);
 
     this.record(QUERY_ENDPOINTS.SEARCH, authority, QUERY_OUTCOMES.OK, {
@@ -140,7 +142,7 @@ export class AuditQueryService {
     });
 
     const corrections = await this.repository.findCorrectionIds(scope, [row]);
-    return toAuditEventView(row, corrections.get(row.id));
+    return toAuditEventView(row, corrections.get(row.id, row.organizationId));
   }
 
   /**

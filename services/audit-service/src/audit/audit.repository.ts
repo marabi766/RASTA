@@ -261,6 +261,11 @@ function isInReadScope(scope: AuditReadScope, organizationId: string | null): bo
   return typeof scope.organizationId === 'string' && organizationId === scope.organizationId;
 }
 
+export interface AuditCorrectionLinks {
+  /** Omission is safe only for a read already bound to a single organization. */
+  get(id: string, organizationId?: string | null): readonly string[] | undefined;
+}
+
 /** The filters a search may narrow an already-scoped range with. */
 export interface AuditSearchFilters {
   readonly from: Date;
@@ -856,13 +861,9 @@ export class AuditRepository {
    * The corrections of a set of already-read records, under the **same** scope
    * those records were read with (AUD-003 correction, ADR-053 § 7).
    *
-   * One query for a whole page, never one per row. The scope predicate is the
-   * one `search` and `findById` use — `organization_id = $1` when the read was
-   * tenant-bound, nothing when a `SYSTEM_ADMIN` read every tenant — so a link can
-   * only ever name a record the caller could have read directly. A correction
-   * carries its target's organization (the producer copies it from a trusted
-   * lookup), so it lives in the same scope as the record it corrects, and no
-   * `OR organization_id IS NULL` is ever needed.
+   * Event ids can repeat across partitions. A correction carries the target's
+   * organization, including null for platform evidence. Keep that pair intact
+   * in the one batched query and in the result, even for a SYSTEM_ADMIN.
    *
    * Bounded below by the earliest target's `occurredAt`: a correction is minted
    * after the record it corrects, so every partition older than that is pruned.
@@ -872,36 +873,49 @@ export class AuditRepository {
    */
   async findCorrectionIds(
     scope: AuditReadScope,
-    targets: readonly { id: string; occurredAt: Date }[],
-  ): Promise<Map<string, string[]>> {
-    const links = new Map<string, string[]>();
+    targets: readonly Pick<AuditEventRow, 'organizationId' | 'id' | 'occurredAt'>[],
+  ): Promise<AuditCorrectionLinks> {
+    const byOrganization = new Map<string | null, Map<string, string[]>>();
+    const links: AuditCorrectionLinks = {
+      get(id, organizationId = scope.organizationId): readonly string[] | undefined {
+        return organizationId === undefined
+          ? undefined
+          : byOrganization.get(organizationId)?.get(id);
+      },
+    };
     const first = targets[0];
     if (first === undefined) return links;
 
     let earliest = first.occurredAt;
     for (const target of targets) {
+      if (target.organizationId === undefined || !isInReadScope(scope, target.organizationId)) {
+        throw RastaError.internal('Audit correction target outside the authorized scope');
+      }
+      const ids = byOrganization.get(target.organizationId) ?? new Map<string, string[]>();
+      ids.set(target.id, []);
+      byOrganization.set(target.organizationId, ids);
       if (target.occurredAt < earliest) earliest = target.occurredAt;
     }
 
+    const groups = Array.from(byOrganization, ([organizationId, ids]) => ({
+      organizationId,
+      correctionOf: { in: [...ids.keys()] },
+    }));
     const where: Prisma.AuditEventWhereInput = {
-      correctionOf: { in: [...new Set(targets.map((target) => target.id))] },
+      ...(groups.length === 1 ? groups[0] : { OR: groups }),
       occurredAt: { gte: earliest },
     };
-    if (scope.kind === 'ORGANIZATION' || scope.organizationId !== undefined) {
-      where.organizationId = scope.organizationId;
-    }
 
     const rows = await this.prisma.client.auditEvent.findMany({
       where,
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, correctionOf: true },
+      select: { id: true, organizationId: true, correctionOf: true },
     });
 
+    // Only the requested pairs have buckets. Never create one from a result row.
     for (const row of rows) {
       if (row.correctionOf === null) continue;
-      const list = links.get(row.correctionOf) ?? [];
-      list.push(row.id);
-      links.set(row.correctionOf, list);
+      byOrganization.get(row.organizationId)?.get(row.correctionOf)?.push(row.id);
     }
     return links;
   }
