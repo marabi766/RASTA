@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import {
   Prisma,
   type StockMovement,
@@ -31,6 +32,12 @@ const COLUMNS = Prisma.sql`
   "order_reference" AS "orderReference", "quantity", "status", "expires_at" AS "expiresAt",
   "created_at" AS "createdAt", "created_by" AS "createdBy", "ended_at" AS "endedAt",
   "ended_by" AS "endedBy", "updated_at" AS "updatedAt", "version"`;
+
+function matchesInstant(value: Date | null, expected: Date | null): boolean {
+  return expected === null
+    ? value === null
+    : value instanceof Date && value.getTime() === expected.getTime();
+}
 
 /** One (owner, stock item) with reservations past their `expiresAt`, for the sweeper. */
 export interface DueItem {
@@ -65,7 +72,7 @@ export class ReservationRepository {
       at: Date;
     },
   ): Promise<ReservationRow> {
-    const rows = await tx.$queryRaw<ReservationRow[]>`
+    const rows = await tx.$queryRaw<StockReservation[]>`
       INSERT INTO "stock_reservation" ("id", "organization_id", "warehouse_id", "stock_item_id",
                                        "holder_organization_id", "order_reference", "quantity",
                                        "status", "expires_at", "command_key_hash",
@@ -75,8 +82,34 @@ export class ReservationRepository {
               ${input.holderOrganizationId}, ${input.orderReference}, ${input.quantity}::integer,
               'ACTIVE', ${input.expiresAt}, ${input.commandKeyHash},
               ${input.at}, ${input.actor}, ${input.correlationId}, ${input.at}, 1)
-      RETURNING ${COLUMNS}`;
-    return rows[0] as ReservationRow;
+      RETURNING ${COLUMNS}, "command_key_hash" AS "commandKeyHash",
+                "created_correlation_id" AS "createdCorrelationId"`;
+    const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
+    if (
+      !row ||
+      row.id !== input.id ||
+      row.organizationId !== input.organizationId ||
+      row.warehouseId !== input.warehouseId ||
+      row.stockItemId !== input.stockItemId ||
+      row.holderOrganizationId !== input.holderOrganizationId ||
+      row.orderReference !== input.orderReference ||
+      row.quantity !== input.quantity ||
+      row.status !== 'ACTIVE' ||
+      row.version !== 1 ||
+      row.endedAt !== null ||
+      row.endedBy !== null ||
+      !matchesInstant(row.expiresAt, input.expiresAt) ||
+      row.commandKeyHash !== input.commandKeyHash ||
+      row.createdBy !== input.actor ||
+      row.createdCorrelationId !== input.correlationId ||
+      !matchesInstant(row.createdAt, input.at) ||
+      !matchesInstant(row.updatedAt, input.at)
+    ) {
+      throw RastaError.internal('Reservation insert could not be verified');
+    }
+    // Keep command and correlation metadata private to the insert check.
+    const { commandKeyHash: _hash, createdCorrelationId: _correlation, ...reservation } = row;
+    return reservation;
   }
 
   /** Locks one reservation — only ever after its stock item. */
