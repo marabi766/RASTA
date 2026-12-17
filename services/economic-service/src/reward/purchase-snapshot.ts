@@ -6,11 +6,19 @@ import { isoWeekWindow, periodKeyFor, type RewardRuleView } from './rule-engine'
 type SnapshotRow = {
   cutoverAt: Date;
   evaluated: boolean;
-} & ({ id: null } | (RewardRuleView & { historyId: bigint; effectiveAt: Date; used: bigint }));
+} & (
+  | { id: null }
+  | (RewardRuleView & {
+      historyId: bigint;
+      effectiveAt: Date;
+      used: bigint;
+      reservations: bigint;
+    })
+);
 
 /**
- * One PostgreSQL statement gives the entire preview one MVCC snapshot, even at
- * READ COMMITTED. No claim or balance lock here. Issuance must recheck both.
+ * Read grants and outstanding evaluations in one MVCC snapshot so a concurrent
+ * grant cannot be missed or counted twice. Only the reservation caller locks.
  */
 export function purchaseSnapshotReader(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
@@ -66,7 +74,27 @@ export function purchaseSnapshotReader(
                         WHEN 'DAY' THEN ${periodKeyFor('DAY', at)}
                         WHEN 'MONTH' THEN ${periodKeyFor('MONTH', at)}
                       END
-                 ) END AS used
+                 ) END AS used,
+                 CASE WHEN r.period_cap IS NULL THEN 0 ELSE (
+                   SELECT count(*)
+                     FROM reward_source_evaluation e
+                    WHERE e.organization_id = ${organizationId} AND e.subject_user_id = ${userId}
+                      AND e.trigger_event = r.trigger_event AND e.outcome = 'EVALUATED'
+                      AND r.id = ANY(e.rule_ids)
+                      AND e.occurred_at >= date_trunc(lower(r.period_type::text), ${at}::timestamp)
+                      AND e.occurred_at < date_trunc(lower(r.period_type::text), ${at}::timestamp)
+                        + CASE r.period_type
+                            WHEN 'DAY' THEN interval '1 day'
+                            WHEN 'WEEK' THEN interval '1 week'
+                            WHEN 'MONTH' THEN interval '1 month'
+                          END
+                      AND NOT EXISTS (
+                        SELECT 1 FROM reward g
+                         WHERE g.organization_id = ${organizationId} AND g.user_id = ${userId}
+                           AND g.rule_id = r.id AND g.trigger_event = e.trigger_event
+                           AND g.source_reference = e.source_reference
+                      )
+                 ) END AS reservations
             FROM reward_rule r
             CROSS JOIN LATERAL (
               SELECT id, status, effective_at FROM reward_rule_status_history
@@ -93,12 +121,17 @@ export function purchaseSnapshotReader(
         historyId,
         effectiveAt,
         used,
+        reservations,
         cutoverAt: _cutover,
         evaluated: _evaluated,
         ...rule
       } = row;
-      const points = Number(used);
-      if (!Number.isSafeInteger(points) || points < 0) return null;
+      if (!Number.isSafeInteger(Number(used)) || used < 0n || reservations < 0n) return null;
+      // Only the last fixed-points reservation can be clipped. Saturate at
+      // the cap before converting to number, even for very large counts.
+      const total = used + reservations * BigInt(rule.points);
+      const points =
+        rule.periodCap !== null && total >= BigInt(rule.periodCap) ? rule.periodCap : Number(total);
       rules.push({ ...rule, statusHistory: [{ id: historyId, effectiveAt, status: 'ACTIVE' }] });
       totals.set(rule.id, { key: periodKeyFor(rule.periodType, at), points });
     }
