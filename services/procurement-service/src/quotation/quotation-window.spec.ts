@@ -17,6 +17,7 @@ const supplier = 'ORG_SUPPLIER';
 const rfqId = 'RFQ_1';
 const issuedAt = new Date('2031-02-01T10:00:00Z');
 const at = (ms: number): Date => new Date(issuedAt.getTime() + ms);
+const quotationClosingAt = at(10);
 const env = {
   RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
   PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
@@ -39,7 +40,7 @@ function fixture(command: Command, offset: number, revision = 2) {
     status: 'PUBLISHED',
     totalQuantity: 1,
     issuedAt,
-    quotationClosingAt: at(10),
+    quotationClosingAt,
     keyId: 'RFK_1',
     publicKeyPem,
   };
@@ -321,17 +322,25 @@ describe('receipt evidence under the RFQ append lock', () => {
     jest.restoreAllMocks();
   });
 
-  function otherLink(quotationId: string, predecessor?: { seq: number; receipt: string }) {
+  function otherLink(
+    quotationId: string,
+    predecessor?: { seq: number; receipt: string },
+    receivedAt = at(2),
+  ) {
     return {
       quotationId,
       revision: 1,
-      receivedAt: at(2),
-      ...receiptLink(rfqId, quotationId, 1, at(2), predecessor),
+      receivedAt,
+      ...receiptLink(rfqId, quotationId, 1, receivedAt, predecessor),
     };
   }
 
-  const first = otherLink('QOT_A');
-  const second = otherLink('QOT_B', first);
+  function tailAt(predecessorAt: Date, lastAt: Date) {
+    const predecessor = otherLink('QOT_A', undefined, predecessorAt);
+    return [otherLink('QOT_B', predecessor, lastAt), predecessor] as const;
+  }
+
+  const [second, first] = tailAt(at(2), at(2));
   it.each([
     ['corrupt ciphertext hash', [{ ...first, ciphertextSha256: 'c'.repeat(64) }]],
     ['foreign genesis', [otherLink('QOT_A', { seq: 0, receipt: '0'.repeat(64) })]],
@@ -339,6 +348,10 @@ describe('receipt evidence under the RFQ append lock', () => {
     ['sequence gap', [{ ...second, seq: 3 }, first]],
     ['unrelated predecessor', [second, otherLink('QOT_C')]],
     ['corrupt predecessor', [second, { ...first, contentCommitment: 'c'.repeat(64) }]],
+    ['newest link before issuance', tailAt(at(2), at(-1))],
+    ['newest link at closing', tailAt(at(2), quotationClosingAt)],
+    ['predecessor before issuance', tailAt(at(-1), at(2))],
+    ['predecessor at closing', tailAt(quotationClosingAt, at(2))],
   ] as const)('rejects a first submission after another supplier’s %s', async (_, tail) => {
     const f = fixture('submit', 4, 1);
     f.tx.quotationReceipt.findMany.mockResolvedValue(tail);
@@ -352,6 +365,22 @@ describe('receipt evidence under the RFQ append lock', () => {
     expect(f.repository.insertReceipt).not.toHaveBeenCalled();
     expect(f.publisher.enqueue).not.toHaveBeenCalled();
     expect(f.fence.complete).not.toHaveBeenCalled();
+    expect(f.onCommit).not.toHaveBeenCalled();
+  });
+
+  it('appends after two other suppliers’ links received exactly at issuance', async () => {
+    const f = fixture('submit', 4, 1);
+    const tail = tailAt(issuedAt, issuedAt);
+    f.tx.quotationReceipt.findMany.mockResolvedValue(tail);
+
+    const view = await f.run();
+    expect(f.repository.insertReceipt).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({ seq: 3, previousReceipt: tail[0].receipt, receipt: view.receipt }),
+    );
+    expect(f.publisher.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.fence.complete).toHaveBeenCalledWith(f.tx, view);
+    expect(f.onCommit).toHaveBeenCalledTimes(1);
   });
 
   function sealedFixture(command: Command = 'revise') {

@@ -393,7 +393,12 @@ export class QuotationRepository {
       : last.seq === 1;
     if (
       !adjacent ||
-      !tail.every((link) => matchesReceipt(rfq.id, link.quotationId, link.revision, link))
+      !tail.every(
+        (link) =>
+          matchesReceipt(rfq.id, link.quotationId, link.revision, link) &&
+          rfq.issuedAt <= link.receivedAt &&
+          link.receivedAt < rfq.quotationClosingAt,
+      )
     ) {
       throw RastaError.internal('Quotation receipt chain is inconsistent');
     }
