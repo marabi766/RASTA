@@ -13,6 +13,7 @@ import { sessionAuthority, tenantCredential } from './session-organization';
 
 // Mirror the catalogue's read/write permission and auditor veto. The service authorizes every read.
 const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
+const INITIAL_OFFER_VERSION = 1;
 const MAX_DECLARED_QUANTITY = 10_000_000;
 const MAX_LEAD_DAYS = 365;
 const MAX_ID_LENGTH = 64;
@@ -227,7 +228,7 @@ export async function saveSellerOffer(
             saved.productId === offer.productId &&
             saved.version === offer.version + (body.unitPriceMinor === undefined ? 0 : 1) &&
             saved.revision > offer.revision
-          : saved.status === 'PUBLISHED') &&
+          : saved.status === 'PUBLISHED' && saved.version === INITIAL_OFFER_VERSION) &&
         Object.entries(expected).every(
           ([key, value]) =>
             key === 'publish' ||

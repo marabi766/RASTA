@@ -333,6 +333,44 @@ describe('seller writes', () => {
     });
   });
 
+  it.each([undefined, 0, '1', 2, 99])(
+    'keeps a fresh creation unconfirmed for receipt version %p',
+    async (version) => {
+      const form = formFor();
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(response({ ...saved, version }, 201));
+      const held = await submitSellerOffer(idle, form);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(held).toMatchObject({
+        kind: 'UNCONFIRMED',
+        submissionId: form.get('submission'),
+        values: calls.mock.calls[0]![1]?.body,
+      });
+    },
+  );
+
+  it('holds a lost creation through a version-2 replay until version 1 confirms it', async () => {
+    const form = formFor();
+    const calls = jest
+      .mocked(fetch)
+      .mockRejectedValueOnce(new Error('response lost'))
+      .mockResolvedValueOnce(response({ ...saved, version: 2 }, 201))
+      .mockResolvedValueOnce(response(saved, 201));
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get('submission'),
+      values: calls.mock.calls[0]![1]?.body,
+    });
+    const replay = await submitSellerOffer(held, form);
+    expect(replay).toEqual(held);
+    await expect(submitSellerOffer(replay, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(3);
+    for (const [, init] of calls.mock.calls) {
+      expect(init).toMatchObject({ method: 'POST', body: calls.mock.calls[0]![1]?.body });
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+    }
+  });
+
   it('binds duplicate publish submissions to one key and fresh forms to a new key', async () => {
     const calls = jest.mocked(fetch).mockImplementation(async () => response(saved, 201));
     const form = formFor();
@@ -389,7 +427,9 @@ describe('seller writes', () => {
     'sends only the requested %s change to the signed offer',
     async (name, value, patch) => {
       const offer =
-        name === 'publish' ? draft : { ...published, availableQuantity: draft.availableQuantity };
+        name === 'publish'
+          ? draft
+          : { ...published, version: 2, availableQuantity: draft.availableQuantity };
       const form = formFor(offer);
       form.set(name, value);
       const calls = jest.mocked(fetch).mockResolvedValueOnce(
