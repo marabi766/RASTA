@@ -88,6 +88,16 @@ describe('window end digest pagination', () => {
     jest.restoreAllMocks();
   });
 
+  it.each([1, 3])('rejects a final count of two when the window holds %i', async (count) => {
+    const h = digestWindow(count, ['D_1']);
+    h.next.mockResolvedValueOnce(['D_2']);
+    await expect(h.transition.carryOn(tx, h.window, now)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(h.written).not.toHaveBeenCalled();
+    expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
   it.each([
     { fault: 'duplicate', prefix: [], page: ['D_2', 'D_2'], count: 3 },
     { fault: 'backward ID', prefix: [], page: ['D_3', 'D_2'], count: 2 },
@@ -149,10 +159,14 @@ describe('window end digest pagination', () => {
 });
 
 // Exercise the real sweep step and repositories. Each transaction sees its own staged write.
-function sweepWithFaultOnce(fault: Partial<DemandAggregation>) {
-  let committed: DemandAggregation = structuredClone(locked);
+function sweepWithFaultOnce(
+  fault: Partial<DemandAggregation> | null,
+  initial: DemandAggregation = locked,
+  finalIds: string[] = ['D_2'],
+) {
+  let committed = structuredClone(initial);
   let staged: DemandAggregation;
-  const findFirst = jest.fn(async () => structuredClone(staged));
+  const findFirst = jest.fn(async (): Promise<DemandAggregation | null> => structuredClone(staged));
   const updateMany = jest.fn(async ({ data }: { data: Partial<DemandAggregation> }) => {
     staged = { ...staged, ...data, ...fault };
     fault = {};
@@ -162,10 +176,38 @@ function sweepWithFaultOnce(fault: Partial<DemandAggregation>) {
     staged = { ...staged, sweepFence: null, sweepLeaseUntil: null };
     return 1;
   });
+  const finalize = jest.fn(async (digest: string, counted: number) => {
+    staged = {
+      ...staged,
+      demandIdsSha256: digest,
+      endDigestCounted: counted,
+      endDigestState: null,
+      endDigestCursor: null,
+      ...fault,
+    };
+    if (fault === null) findFirst.mockResolvedValueOnce(null);
+    fault = {};
+    return 1;
+  });
   const tx = {
     demandAggregation: { findFirst, updateMany },
-    $queryRaw: jest.fn(),
-    $executeRaw: release,
+    $queryRaw: jest
+      .fn()
+      .mockResolvedValue([{ organizationId: initial.organizationId, id: initial.id }]),
+    $executeRaw(sql: TemplateStringsArray, ...values: unknown[]): Promise<number> {
+      if (sql[0]?.includes('SET sweep_lease_until = NULL')) return release();
+      const [digest, counted, org, id, status, previous] = values;
+      expect(sql[0]).toContain('SET demand_ids_sha256');
+      expect([org, id, status, previous]).toEqual([
+        staged.organizationId,
+        staged.id,
+        staged.status,
+        staged.endDigestCounted,
+      ]);
+      if (typeof digest !== 'string' || typeof counted !== 'number')
+        throw new Error('Invalid digest write');
+      return finalize(digest, counted);
+    },
   };
   const prisma = {
     async transaction<T>(work: (client: typeof tx) => Promise<T>): Promise<T> {
@@ -176,16 +218,112 @@ function sweepWithFaultOnce(fault: Partial<DemandAggregation>) {
     },
   } as unknown as PrismaService;
   const enqueue = jest.fn();
+  const repository = new DemandRepository(prisma);
+  jest.spyOn(repository, 'nextDemandIds').mockResolvedValue(finalIds);
   const transition = new WindowEnd(
-    new DemandRepository(prisma),
+    repository,
     { enqueue } as unknown as EventPublisher,
     { PROCUREMENT_WINDOW_FOLLOW_BATCH_SIZE: 50 } as ProcurementEnv,
   );
   const service = new WindowSweepService(prisma, new WindowSweepRepository(prisma), transition, {
     now: async () => new Date(locked.closesAt),
   } as DatabaseClock);
-  return { service, enqueue, release, findFirst, updateMany, tx, row: () => committed };
+  return { service, enqueue, release, finalize, findFirst, updateMany, tx, row: () => committed };
 }
+
+describe('sweeping the last digest batch', () => {
+  const pending = {
+    ...locked,
+    status: 'READY',
+    minQuantity: 1,
+    closedAt: locked.closesAt,
+    endDigestState: ResumableSha256.fresh().update('D_1').save(),
+    endDigestCursor: 'D_1',
+    endDigestCounted: 1,
+  } satisfies DemandAggregation;
+  const digest = demandIdsDigest(['D_1', 'D_2']);
+
+  it.each([
+    null,
+    { organizationId: 'ORG-B' },
+    { id: 'AGG_2' },
+    { status: 'LAPSED' },
+    { demandIdsSha256: null },
+    { demandIdsSha256: demandIdsDigest(['D_1']) },
+    { demandCount: 3 },
+    { endDigestCounted: 1 },
+    { endDigestState: pending.endDigestState },
+    { endDigestCursor: pending.endDigestCursor },
+    { totalQuantity: 12n },
+    { closedAt: null },
+  ] satisfies (Partial<DemandAggregation> | null)[])(
+    'rolls back a missing or inconsistent final row %p before enqueue',
+    async (fault) => {
+      const h = sweepWithFaultOnce(fault, pending);
+      await expect(h.service.step(target, leaseSeconds)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(h.finalize).toHaveBeenCalledWith(digest, pending.demandCount);
+      expect(h.findFirst).toHaveBeenNthCalledWith(2, {
+        where: { organizationId: pending.organizationId, id: pending.id },
+      });
+      expect(h.row()).toEqual(structuredClone(pending));
+      expect(h.enqueue).not.toHaveBeenCalled();
+      expect(h.release).not.toHaveBeenCalled();
+    },
+  );
+
+  it('verifies an empty digest in the transaction that lapses the window', async () => {
+    const h = sweepWithFaultOnce({}, { ...locked, demandCount: 0, totalQuantity: 0n }, []);
+    await expect(h.service.step(target, leaseSeconds)).resolves.toMatchObject({
+      result: 'ENDED',
+      pending: false,
+    });
+    expect(h.finalize).toHaveBeenCalledWith(demandIdsDigest([]), 0);
+    expect(h.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.enqueue).toHaveBeenCalledWith(
+      h.tx,
+      expect.objectContaining({
+        eventName: 'AGGREGATION_LAPSED',
+        payload: expect.objectContaining({
+          demandCount: 0,
+          demandIdsSha256: demandIdsDigest([]),
+          reasonCode: 'NO_LIVE_DEMAND',
+        }),
+      }),
+    );
+  });
+
+  it('retries from the committed cursor and enqueues once across a fenced replay', async () => {
+    const h = sweepWithFaultOnce({ endDigestCursor: pending.endDigestCursor }, pending);
+    const step = () => h.service.step(target, leaseSeconds);
+    await expect(step()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(step()).resolves.toEqual({ result: 'FOLLOWED', pending: false });
+    await expect(step()).resolves.toEqual({ result: 'NOT_OWNER', pending: false });
+    expect(h.row()).toEqual({
+      ...pending,
+      demandIdsSha256: digest,
+      endDigestCounted: pending.demandCount,
+      endDigestState: null,
+      endDigestCursor: null,
+      sweepFence: null,
+      sweepLeaseUntil: null,
+    });
+    expect(h.finalize).toHaveBeenCalledTimes(2);
+    expect(h.release).toHaveBeenCalledTimes(1);
+    expect(h.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.enqueue).toHaveBeenCalledWith(h.tx, {
+      aggregateId: pending.id,
+      organizationId: pending.organizationId,
+      occurredAt: pending.closedAt,
+      eventName: 'DEMAND_AGGREGATED',
+      payload: expect.objectContaining({
+        demandCount: pending.demandCount,
+        demandIdsSha256: digest,
+      }),
+    });
+  });
+});
 
 describe('sweeping an EXTEND window', () => {
   it.each([

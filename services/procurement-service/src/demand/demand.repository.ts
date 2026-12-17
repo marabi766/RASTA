@@ -287,6 +287,15 @@ export class DemandRepository {
     window: DemandAggregation,
     written: { digest: string; counted: number },
   ): Promise<void> {
+    // Only the digest bookkeeping may change. The event also relies on the locked window's
+    // tenant, outcome, totals and closing instant, so verify them in the same transaction.
+    const expected = structuredClone({
+      ...window,
+      demandIdsSha256: written.digest,
+      endDigestCounted: window.demandCount,
+      endDigestState: null,
+      endDigestCursor: null,
+    } satisfies DemandAggregation);
     const changed = await tx.$executeRaw`
       UPDATE demand_aggregation
          SET demand_ids_sha256 = ${written.digest}, end_digest_state = NULL,
@@ -295,6 +304,12 @@ export class DemandRepository {
          AND status = ${window.status} AND end_digest_state IS NOT NULL
          AND end_digest_counted = ${window.endDigestCounted}`;
     if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
+    const saved = await tx.demandAggregation.findFirst({
+      where: { organizationId: expected.organizationId, id: expected.id },
+    });
+    if (!isDeepStrictEqual(structuredClone(saved), expected)) {
+      throw RastaError.internal('Inconsistent aggregation after digest finalization');
+    }
   }
 
   /**

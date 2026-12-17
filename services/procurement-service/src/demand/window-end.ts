@@ -202,18 +202,13 @@ export class WindowEnd {
     }
     // The window's count is its live demands' (the deferred totals check), and the set is frozen:
     // reading fewer, or more, is a defect, never something to end the window on.
-    if (
-      counted > window.demandCount ||
-      (counted < window.demandCount && ids.length < this.batchSize)
-    ) {
-      throw new Error(
-        `window ${window.id} states ${window.demandCount} demands and holds ${counted} or more`,
-      );
-    }
     const last = ids[ids.length - 1];
-    if (counted < window.demandCount && last !== undefined) {
+    if (counted < window.demandCount && ids.length === this.batchSize && last !== undefined) {
       await this.repository.digestTaken(tx, window, { state: hash.save(), cursor: last, counted });
       return false;
+    }
+    if (counted !== window.demandCount) {
+      throw RastaError.internal('Inconsistent demand count at digest finalization');
     }
 
     const digest = hash.hex();
