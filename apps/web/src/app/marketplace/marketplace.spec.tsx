@@ -1,12 +1,28 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { globalFetchStub } from '@rasta/testing';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactElement } from 'react';
 
 import { MarketplaceScreen } from './MarketplaceScreen';
+import MarketplacePage from './page';
 import { formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
 import type { Offer, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
-import { TEST_CONTEXT } from '@/test/page-context';
+import { credentialHeaders } from '@/server/session-organization';
+import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
+import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => 'UNKNOWN' }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+  }),
+}));
 
 /**
  * The marketplace search screen, in every state the service can put it in.
@@ -40,6 +56,121 @@ const PRODUCT = {
 const page = (overrides: Partial<ProductPage> = {}): ReadResult<ProductPage> => ({
   kind: 'OK',
   data: { items: [PRODUCT], ...overrides },
+});
+
+describe('ranked marketplace results', () => {
+  const buyer = {
+    subject: 'USR_1',
+    username: 'buyer',
+    organizationId: 'ORG_BUYER',
+    accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const filters = { q: 'شیلنگ', category: 'PARTS', sort: 'LEAD_TIME_ASC' };
+  function rankedProduct(rank: number): ProductPage['items'][number] {
+    const id = `PRD_${rank}`;
+    return {
+      ...PRODUCT,
+      id,
+      name: `شیلنگ مدل ${rank}`,
+      sku: `SKU-${rank}`,
+      offers: [{ ...OFFER, productId: id, id: `OFR_${rank}`, leadTimeDays: rank }],
+    };
+  }
+  const matches = Array.from({ length: 26 }, (_, index) => rankedProduct(index + 1));
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    jest.mocked(callGateway).mockImplementation(async ({ path }) => {
+      const { searchParams } = new URL(path, 'http://gateway.test');
+      const limit = Number(searchParams.get('limit') ?? 25);
+      return { data: { items: matches.slice(0, limit) }, correlationId: 'test-search' };
+    });
+  });
+
+  async function results(params: ReturnType<typeof boundQuery>): Promise<ReactElement> {
+    const shell = await MarketplacePage({ searchParams: Promise.resolve(params) });
+    return (shell.props as { children: ReactElement }).children;
+  }
+
+  it.each(['50', '100'])('expands 25 to %s through the bound search form', async (limit) => {
+    const initial = boundQuery(buyer, filters);
+    const view = render(await results(initial));
+    const select = screen.getByRole('combobox', { name: 'تعداد نتایج' });
+    expect(select).toHaveValue('25');
+    expect(screen.getAllByRole('link')).toHaveLength(25);
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    expect(screen.getByText(/حداکثر ۱۰۰ نتیجه/)).toBeVisible();
+    expect(screen.getByText(/تعداد نتایج را افزایش دهید/)).toBeVisible();
+    fireEvent.change(select, { target: { value: limit } });
+    const form = screen.getByRole<HTMLFormElement>('form');
+    const submitted = Object.fromEntries(
+      Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
+    );
+    expect(submitted).toEqual({ ...initial, limit });
+    view.rerender(await results(submitted));
+
+    const [{ path, credential }] = jest.mocked(callGateway).mock.calls[1];
+    expect(path).toBe(`/v1/products?${new URLSearchParams({ ...filters, limit })}`);
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(buyer.organizationId);
+    expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(limit);
+    const links = screen.getAllByRole('link');
+    expect(links).toHaveLength(26);
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+    expect(links[25]).toHaveTextContent('شیلنگ مدل 26');
+    expect(links[25]).toHaveAttribute(
+      'href',
+      `/marketplace/PRD_26?sort=LEAD_TIME_ASC&ctx=${initial.ctx}`,
+    );
+  });
+
+  it('suggests narrowing the search when the ranked results reach the cap', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: Array.from({ length: 100 }, (_, index) => rankedProduct(index + 1)) },
+      correlationId: 'test-cap',
+    });
+    render(await results(boundQuery(buyer, { ...filters, limit: '100' })));
+    expect(screen.getByText('شیلنگ مدل 100')).toBeVisible();
+    expect(screen.getByText(/واژهٔ جست‌وجو یا دسته را دقیق‌تر کنید/)).toBeVisible();
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+  });
+
+  it.each(['0', '26', '101', '050', '50.0', '100x', ['50', '100']].map((limit) => ({ limit })))(
+    'uses the API default for invalid limit $limit',
+    async ({ limit }) => {
+      render(await results(boundQuery(buyer, { limit })));
+      expect(jest.mocked(callGateway).mock.calls[0][0].path).toBe('/v1/products');
+      expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
+      expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    },
+  );
+
+  it('discards the expanded search after switching organizations', async () => {
+    const other = {
+      ...buyer,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER'),
+    };
+    jest.mocked(currentSession).mockResolvedValue(other);
+    render(await results(boundQuery(buyer, { ...filters, limit: '100' })));
+    const [{ path, credential }] = jest.mocked(callGateway).mock.calls[0];
+    expect(path).toBe('/v1/products');
+    expect(credentialHeaders(credential)['x-organization-id']).toBe('ORG_OTHER');
+    expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
+  });
+
+  it('withholds a response exceeding the requested window', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: matches },
+      correlationId: 'test-oversize',
+    });
+    render(await results(boundQuery(buyer, { limit: '25' })));
+    expect(screen.getByText(/test-oversize/)).toBeVisible();
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+  });
 });
 
 describe('the marketplace search', () => {

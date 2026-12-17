@@ -12,7 +12,13 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import { formatMoney, toPersianDigits } from '@/lib/format';
-import type { Product, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
+import {
+  PRODUCT_SEARCH_LIMITS,
+  type Product,
+  type ProductPage,
+  type ProductSearchQuery,
+  type ReadResult,
+} from '@/server/marketplace';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
@@ -87,6 +93,22 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
           <option value="PRICE_ASC">ارزان‌ترین ابتدا</option>
           <option value="PRICE_DESC">گران‌ترین ابتدا</option>
           <option value="LEAD_TIME_ASC">کوتاه‌ترین زمان تحویل</option>
+        </select>
+      </label>
+
+      <label htmlFor="filter-limit" className="flex flex-col gap-1 text-sm text-content-muted">
+        تعداد نتایج
+        <select
+          id="filter-limit"
+          name="limit"
+          defaultValue={query.limit ?? PRODUCT_SEARCH_LIMITS[0]}
+          className={CONTROL}
+        >
+          {PRODUCT_SEARCH_LIMITS.map((limit) => (
+            <option key={limit} value={limit}>
+              {toPersianDigits(String(limit))}
+            </option>
+          ))}
         </select>
       </label>
 
@@ -213,6 +235,8 @@ export function MarketplaceScreen({
   buyerOrganizationId,
 }: MarketplaceScreenProps) {
   const filtered = Boolean(query.q || query.category);
+  const limit = query.limit ?? PRODUCT_SEARCH_LIMITS[0];
+  const maximum = PRODUCT_SEARCH_LIMITS.at(-1);
 
   return (
     <>
@@ -225,6 +249,10 @@ export function MarketplaceScreen({
 
       <Section headingId="filters" title="جست‌وجو">
         <Filters query={query} />
+        <p className="mt-2 text-sm text-content-muted">
+          در هر جست‌وجو حداکثر {toPersianDigits(String(maximum))} نتیجه به ترتیب انتخابی نمایش داده
+          می‌شود.
+        </p>
       </Section>
 
       <Section headingId="products" title="فهرست">
@@ -265,7 +293,20 @@ export function MarketplaceScreen({
         ) : null}
 
         {result.kind === 'OK' && result.data.items.length > 0 ? (
-          <ProductRows page={result.data} query={query} buyerOrganizationId={buyerOrganizationId} />
+          <>
+            {result.data.items.length === limit ? (
+              <p className="mb-2 text-sm text-content-muted">
+                {limit === maximum
+                  ? 'برای یافتن نتایج دیگر، واژهٔ جست‌وجو یا دسته را دقیق‌تر کنید.'
+                  : 'برای دیدن نتایج بیشتر، تعداد نتایج را افزایش دهید و دوباره جست‌وجو کنید.'}
+              </p>
+            ) : null}
+            <ProductRows
+              page={result.data}
+              query={query}
+              buyerOrganizationId={buyerOrganizationId}
+            />
+          </>
         ) : null}
       </Section>
     </>
