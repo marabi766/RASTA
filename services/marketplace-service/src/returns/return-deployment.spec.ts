@@ -1,12 +1,13 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
+import type { ReturnDispatchRelease } from '../generated/prisma';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import { ReturnController } from './return.controller';
 import { ReturnRepository, type ReturnRequestRow } from './return.repository';
-import { ReturnService } from './return.service';
+import { commandKeyHash, ReturnService } from './return.service';
 
 const id = 'return';
 const key = 'key-abcdefgh';
@@ -89,16 +90,28 @@ function fixture(
   };
   let pendingReservation: ReturnRequestRow | undefined;
   const commit = jest.fn();
+  const reread = jest.fn((after: ReturnRequestRow): ReturnRequestRow | null => after);
+  const findWithLines = jest.fn().mockResolvedValue(row);
+  const createRelease = jest.fn(
+    async ({ data }: { data: ReturnDispatchRelease }): Promise<unknown> => ({ ...data }),
+  );
+  const clearReservation = jest.fn(async ({ data }: { data: Partial<ReturnRequestRow> }) => {
+    pendingReservation = { ...row, ...data };
+    findWithLines.mockResolvedValueOnce(reread(pendingReservation));
+    return { count: 1 };
+  });
   const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => {
     pendingReservation = undefined;
-    const result = await work({});
+    const result = await work({
+      returnDispatchRelease: { create: createRelease },
+      returnRequest: { updateMany: clearReservation },
+    });
     if (pendingReservation) Object.assign(row, pendingReservation);
     commit();
     return result;
   });
-  const reread = jest.fn((after: ReturnRequestRow): ReturnRequestRow | null => after);
-  const findWithLines = jest.fn().mockResolvedValue(row);
   const prisma = { transaction } as unknown as PrismaService;
+  const real = new ReturnRepository(prisma);
   const repo = {
     findWithLines,
     snapshotForDecision: jest.fn().mockResolvedValue(row),
@@ -122,19 +135,7 @@ function fixture(
         return true;
       },
     ),
-    releaseDispatch: jest.fn(async (_tx: unknown, _locked: unknown, { at }: { at: Date }) => {
-      findWithLines.mockResolvedValueOnce(
-        reread({
-          ...row,
-          dispatchReservationId: null,
-          dispatchReservedAt: null,
-          dispatchReservedBy: null,
-          dispatchReservedCorrelationId: null,
-          updatedAt: at,
-        }),
-      );
-      return true;
-    }),
+    releaseDispatch: jest.fn(real.releaseDispatch.bind(real)),
     advance: jest.fn(async (_tx: unknown, _locked: unknown, data: Partial<ReturnRequestRow>) => {
       findWithLines.mockResolvedValue(reread({ ...row, ...data }));
       return true;
@@ -156,7 +157,19 @@ function fixture(
     goods,
   );
   const source = new ReturnDispatchSourceService(prisma, repository, env);
-  return { returns, source, repo, row, goods, transaction, enqueue, commit, reread };
+  return {
+    returns,
+    source,
+    repo,
+    row,
+    goods,
+    transaction,
+    enqueue,
+    commit,
+    reread,
+    createRelease,
+    clearReservation,
+  };
 }
 
 describe('return decision verification', () => {
@@ -544,6 +557,92 @@ describe('return dispatch deployment selection', () => {
     expect(repo.advance).toHaveBeenCalledTimes(1);
   });
 
+  const releaseFields = [
+    'id',
+    'organizationId',
+    'returnRequestId',
+    'reservationId',
+    'reservedAt',
+    'reservedBy',
+    'reservedCorrelationId',
+    'withdrawnAt',
+    'releasedAt',
+    'releasedBy',
+    'releasedCorrelationId',
+    'commandKeyHash',
+  ] as const satisfies readonly (keyof ReturnDispatchRelease)[];
+
+  it.each([
+    { fault: 'missing', field: null },
+    ...releaseFields.flatMap((field) => [
+      { fault: 'missing', field },
+      { fault: 'altered', field },
+    ]),
+  ])(
+    'refuses $fault release evidence ($field) before clearing, then retries once',
+    async ({ fault, field }) => {
+      const { returns, goods, row, createRelease, clearReservation, enqueue, commit } = fixture(
+        selected,
+        'AUTHORIZED',
+        true,
+      );
+      const reservedAt = new Date(now.getTime() + 1);
+      const withdrawnAt = new Date(now.getTime() + 2);
+      row.dispatchReservedAt = reservedAt;
+      row.dispatchReservedCorrelationId = 'reservation-correlation';
+      const reservationId = row.dispatchReservationId;
+      goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt });
+      const record = jest.fn();
+      const attempt = () =>
+        as({ organizationId: supplier }, () => returns.reconcileDispatch(id, key, record));
+      createRelease.mockImplementationOnce(async ({ data }) => {
+        if (!field) return null;
+        if (fault === 'missing') return { ...data, [field]: undefined };
+        // Mutate even a shared Date in place to catch comparisons against aliased input.
+        const value = data[field];
+        if (value instanceof Date) value.setTime(value.getTime() + 1);
+        else Object.assign(data, { [field]: 'other' });
+        return data;
+      });
+
+      await expect(attempt()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Return dispatch release could not be verified',
+      });
+      expect(createRelease).toHaveBeenCalledTimes(1);
+      expect(clearReservation).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      expect(row.dispatchReservationId).toBe(reservationId);
+
+      const view = await attempt();
+      expect(createRelease).toHaveBeenCalledTimes(2);
+      expect(clearReservation).toHaveBeenCalledTimes(1);
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(row.dispatchReservationId).toBeNull();
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledWith(expect.anything(), view);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      const event = enqueue.mock.calls[0]![1];
+      expect(event).toMatchObject({ organizationId: buyer, eventName: 'RETURN_DISPATCH_RELEASED' });
+      expect(createRelease.mock.calls[1]![0].data).toEqual({
+        id: event.payload.releaseId,
+        organizationId: buyer,
+        returnRequestId: id,
+        reservationId,
+        reservedAt: new Date(now.getTime() + 1),
+        reservedBy: DISPATCH_SOURCE_CALLER,
+        reservedCorrelationId: 'reservation-correlation',
+        withdrawnAt: new Date(now.getTime() + 2),
+        releasedAt: new Date(event.payload.releasedAt),
+        releasedBy: 'actor',
+        releasedCorrelationId: 'correlation',
+        commandKeyHash: commandKeyHash('POST /v1/returns/:id/dispatch-reconciliation', id, key),
+      });
+    },
+  );
+
   it('aborts a crossed release after withdrawal and frees the same key for retry', async () => {
     const { returns, repo, goods, row, reread, enqueue, commit } = fixture(
       selected,
@@ -590,10 +689,11 @@ describe('return dispatch deployment selection', () => {
     });
     expect(release).toHaveBeenCalledWith(endpoint, key, first.claimToken);
 
+    const reservationId = row.dispatchReservationId;
     const view = await attempt();
     expect(goods.withdraw.mock.calls).toEqual([
-      [supplier, id, row.dispatchReservationId],
-      [supplier, id, row.dispatchReservationId],
+      [supplier, id, reservationId],
+      [supplier, id, reservationId],
     ]);
     expect(view).toMatchObject({
       buyerOrganizationId: buyer,
@@ -630,7 +730,7 @@ describe('return dispatch deployment selection', () => {
       eventName: 'RETURN_DISPATCH_RELEASED',
       payload: {
         returnRequestId: id,
-        reservationId: row.dispatchReservationId,
+        reservationId,
         withdrawnAt: now.toISOString(),
       },
     });
@@ -701,6 +801,7 @@ describe('return dispatch deployment selection', () => {
 
   it('releases only after withdrawal and rechecks access on reconciliation replay', async () => {
     const { returns, repo, goods, row, enqueue } = fixture(selected, 'AUTHORIZED', true);
+    const reservationId = row.dispatchReservationId;
     goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
     await as({}, async () => {
       await expect(returns.reconcileDispatch(id, key)).resolves.toMatchObject({
@@ -711,7 +812,7 @@ describe('return dispatch deployment selection', () => {
     await expect(
       as({ organizationId: 'other' }, () => returns.assertReplayVisible(id, 'reconcile')),
     ).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    expect(goods.withdraw).toHaveBeenCalledWith(supplier, id, row.dispatchReservationId);
+    expect(goods.withdraw).toHaveBeenCalledWith(supplier, id, reservationId);
     expect(goods.withdraw).toHaveBeenCalledTimes(1);
     expect(repo.releaseDispatch).toHaveBeenCalledTimes(1);
     expect(enqueue).toHaveBeenCalledTimes(1);
