@@ -4,7 +4,7 @@ import type { InventoryEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
-import type { ReturnShipmentView } from './dto';
+import type { ReceiveReturnShipmentDto, ReturnShipmentView } from './dto';
 import type { ReturnShipmentRepository, ReturnShipmentRow } from './return-shipment.repository';
 import { ReturnShipmentService } from './return-shipment.service';
 import { RETURN_SHIPMENT_VERSION_OF } from './return-shipment.state-machine';
@@ -74,10 +74,12 @@ function fixture(
   { action, from, to, by, at }: (typeof moves)[number],
   {
     inspection,
-    lineCount = 1,
+    receiptLines = [{ orderLineId: received.orderLineId, receivedQuantity: 1 }],
+    lineCount = receiptLines.length,
     allowNothingReceived = false,
   }: {
     inspection?: { note: string; reportDocumentId: string };
+    receiptLines?: ReceiveReturnShipmentDto['lines'];
     lineCount?: number;
     allowNothingReceived?: boolean;
   } = {},
@@ -162,11 +164,7 @@ function fixture(
     runWithContext(context, () => {
       switch (action) {
         case 'receive':
-          return service.receive(
-            id,
-            { expectedVersion, lines: [{ orderLineId, receivedQuantity: 1 }] },
-            command,
-          );
+          return service.receive(id, { expectedVersion, lines: receiptLines }, command);
         case 'inspect':
           return service.inspect(id, { expectedVersion, ...inspection }, command);
         case 'resolve':
@@ -347,6 +345,95 @@ describe.each(moves)('return shipment $action lock', (move) => {
       }),
     );
     expect(p.fence.complete).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('return shipment receipt under lock', () => {
+  const missing = { ...received, receivedQuantity: 0 };
+  const partial = {
+    id: 'second-item',
+    orderLineId: 'second-line',
+    productId: 'second-part',
+    expectedQuantity: 4,
+    receivedQuantity: 2,
+  };
+  const lines = [missing, partial];
+
+  function receipt() {
+    // The operator may report quantities in a different order than the dispatch.
+    const receiptLines = [partial, missing].map(({ orderLineId, receivedQuantity }) => ({
+      orderLineId,
+      receivedQuantity,
+    }));
+    const p = fixture(moves[0], { receiptLines });
+    const dispatched = lines.map((line) => ({ ...line, receivedQuantity: null }));
+    p.repo.linesOf.mockResolvedValue(new Map([[id, dispatched]]));
+    p.repo.receiveLine.mockResolvedValueOnce(missing);
+    return p;
+  }
+
+  it.each([
+    ['id', missing.id],
+    ['orderLineId', missing.orderLineId],
+    ['productId', missing.productId],
+    ['expectedQuantity', partial.expectedQuantity + 1],
+    ['receivedQuantity', null],
+    ['receivedQuantity', 1],
+    ['receivedQuantity', partial.expectedQuantity],
+  ] as const)('rejects a changed %s on the second line (%#)', async (field, value) => {
+    const p = receipt();
+    p.repo.receiveLine.mockResolvedValueOnce({ ...partial, [field]: value });
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(p.repo.receiveLine).toHaveBeenCalledTimes(2);
+    expect(p.repo.insertTrackingEvent).not.toHaveBeenCalled();
+    expect(p.enqueue).not.toHaveBeenCalled();
+    expect(p.fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('preserves a lost line update as a conflict', async () => {
+    const p = receipt();
+    p.repo.receiveLine.mockResolvedValueOnce(null);
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(p.repo.insertTrackingEvent).not.toHaveBeenCalled();
+    expect(p.enqueue).not.toHaveBeenCalled();
+    expect(p.fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('publishes the partial receipt and explicit zero once in dispatch order', async () => {
+    const p = receipt();
+    p.repo.receiveLine.mockResolvedValueOnce(partial);
+    const reported = lines.map(
+      ({ orderLineId, productId, expectedQuantity, receivedQuantity }) => ({
+        orderLineId,
+        productId,
+        expectedQuantity,
+        receivedQuantity,
+      }),
+    );
+    const result = await p.invoke();
+    expect(result.lines).toEqual(reported);
+    expect(p.repo.receiveLine).toHaveBeenCalledTimes(2);
+    for (const { orderLineId, receivedQuantity } of lines) {
+      expect(p.repo.receiveLine).toHaveBeenCalledWith(p.tx, {
+        organizationId,
+        returnShipmentId: id,
+        orderLineId,
+        received: receivedQuantity,
+      });
+    }
+    expect(p.repo.insertTrackingEvent).toHaveBeenCalledTimes(1);
+    expect(p.enqueue).toHaveBeenCalledTimes(1);
+    expect(p.enqueue).toHaveBeenCalledWith(
+      p.tx,
+      expect.objectContaining({
+        organizationId,
+        aggregateId: id,
+        eventName: 'RETURN_SHIPMENT_RECEIVED',
+        payload: expect.objectContaining({ lines: reported }),
+      }),
+    );
+    expect(p.fence.complete).toHaveBeenCalledTimes(1);
+    expect(p.fence.complete).toHaveBeenCalledWith(p.tx, result);
   });
 });
 

@@ -455,13 +455,23 @@ export class ReturnShipmentService {
 
       const lines: ReturnShipmentLineRow[] = [];
       for (const line of dispatched) {
+        const received = arrived.get(line.orderLineId) as number;
         const updated = await this.shipments.receiveLine(tx, {
           organizationId: moved.organizationId,
           returnShipmentId: moved.id,
           orderLineId: line.orderLineId,
-          received: arrived.get(line.orderLineId) as number,
+          received,
         });
         if (!updated) throw RastaError.optimisticLockFailed('ReturnShipment', id);
+        if (
+          updated.id !== line.id ||
+          updated.orderLineId !== line.orderLineId ||
+          updated.productId !== line.productId ||
+          updated.expectedQuantity !== line.expectedQuantity ||
+          updated.receivedQuantity !== received
+        ) {
+          throw RastaError.internal('Return shipment receipt line could not be verified');
+        }
         lines.push(updated);
       }
       const tracked = await this.shipments.insertTrackingEvent(tx, {
