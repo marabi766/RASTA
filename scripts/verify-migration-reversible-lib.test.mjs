@@ -194,6 +194,31 @@ test('assertionScript stays silent about object kinds a service does not list', 
   assert.match(script, /tablename = 't_one'/);
 });
 
+test('purchase reservation tables are checked in both directions, with data only on up', () => {
+  const up = assertionScript(EXPECTED.economic, true, SCHEMA);
+  const down = assertionScript(EXPECTED.economic, false, SCHEMA);
+  for (const table of ['reward_source_evaluation', 'reward_purchase_reservation_detail']) {
+    assert.ok(up.includes(`table % is missing', '${table}'`));
+    assert.ok(down.includes(`table % is still present', '${table}'`));
+  }
+  assert.doesNotMatch(down, /INSERT INTO|UPDATE |DELETE FROM|\$probe\$/);
+  assert.doesNotMatch(assertionScript(SAMPLE, true, SCHEMA), /\$probe\$/);
+  assert.match(up, /BEGIN;\s+SET LOCAL search_path TO pg_catalog, "migration_check", pg_temp;/);
+  assert.match(up, /\$probe\$;\s+ROLLBACK;$/);
+  assert.doesNotMatch(up, /CREATE TABLE|COMMIT;|DISABLE TRIGGER/);
+  assert.match(up, /ON CONFLICT \(organization_id, trigger_event, source_reference, rule_id\)/);
+  assert.match(up, /IS DISTINCT FROM ARRAY\[15, 5\]/);
+  assert.match(up, /WHEN foreign_key_violation/);
+  assert.match(up, /UPDATE reward_purchase_reservation_detail/);
+  assert.match(up, /DELETE FROM reward_purchase_reservation_detail/);
+});
+
+test('purchase reservation probe requires an isolated schema identifier', () => {
+  for (const schema of ['public', 'scratch", public, "other']) {
+    assert.throws(() => assertionScript(EXPECTED.economic, true, schema), /scratch schema/);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The AUD-003 entry
 // ---------------------------------------------------------------------------
