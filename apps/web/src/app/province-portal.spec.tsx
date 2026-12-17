@@ -35,6 +35,10 @@ jest.mock('@/server/organizations', () => ({
 jest.mock('@/server/assets', () => ({ fetchAssets: async () => ({ kind: 'FORBIDDEN' }) }));
 jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
 jest.mock('@/server/inventory', () => ({ fetchWarehouses: mockReadWarehouses }));
+jest.mock('@/server/marketplace', () => ({
+  ...jest.requireActual('@/server/marketplace'),
+  searchProducts: async () => ({ kind: 'OK', data: { items: [] } }),
+}));
 
 beforeEach(() => {
   jest.resetModules();
