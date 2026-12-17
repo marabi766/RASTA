@@ -24,7 +24,13 @@ import { formatMoney, toPersianDigits } from '@/lib/format';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
 
-import { ChooseOffer, OfferSelection, PlaceOrderForm } from './PlaceOrderForm';
+import {
+  ChooseOffer,
+  ComparisonQuantity,
+  OfferEstimate,
+  OfferSelection,
+  PlaceOrderForm,
+} from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
@@ -192,7 +198,12 @@ function OfferRows({
                     <OrganizationReference id={offer.supplierOrganizationId} />
                   </div>
                 </td>
-                <td className="p-3">{formatMoney(offer.unitPriceMinor)}</td>
+                <td className="p-3">
+                  {formatMoney(offer.unitPriceMinor)}
+                  {orderable.has(offer) && (
+                    <OfferEstimate offerId={offer.id} version={offer.version} />
+                  )}
+                </td>
                 <td className="p-3 text-content-muted">
                   {toPersianDigits(String(offer.availableQuantity))}
                   {!hasPermittedQuantity(offer) && (
@@ -379,6 +390,7 @@ export function OffersScreen({
       {product.kind === 'OK' ? (
         <Section headingId="offers" title="پیشنهادهای تأمین‌کنندگان">
           <SortControl productId={productId} sort={sort} context={context} />
+          {orderable.length > 0 && <ComparisonQuantity />}
 
           {offers.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
           {offers.kind === 'UNAVAILABLE' ? (
