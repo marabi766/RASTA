@@ -23,6 +23,7 @@ import {
   mintSellerForm,
   OFFER_SAVED,
   sellerOfferFilter,
+  parseSellerOfferQuery,
   type SellerOffer,
 } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
@@ -74,6 +75,7 @@ async function newOffer(
   session: WebSession,
   raw: string | string[] | undefined,
   status?: string,
+  offerQ?: string,
 ): Promise<ReactElement> {
   const query = catalogueQuery.safeParse(raw);
   const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
@@ -91,6 +93,7 @@ async function newOffer(
       >
         <ContextField context={pageContext(session)} />
         {status && <input type="hidden" name="status" value={status} />}
+        {offerQ && <input type="hidden" name="offerQ" value={offerQ} />}
         <Field label="نام یا کد کالا یا خدمت" required>
           {(control) => (
             <input
@@ -203,11 +206,15 @@ export default async function SellerOffersPage({
 
   const params = await pageParams(session, searchParams);
   const { cursor } = params;
-  const result = await listSellerOffers(session, cursor, params.status);
+  const result = await listSellerOffers(session, cursor, params.status, params.offerQ);
+  const offerQ = parseSellerOfferQuery(params.offerQ).data;
   const status = sellerOfferFilter.options.find((value) => value === params.status);
   const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
   const showFirst =
-    cursor !== undefined && result.kind !== 'FORBIDDEN' && result.kind !== 'INVALID_STATUS';
+    cursor !== undefined &&
+    result.kind !== 'FORBIDDEN' &&
+    result.kind !== 'INVALID_STATUS' &&
+    result.kind !== 'INVALID_SEARCH';
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
 
   return (
@@ -246,11 +253,49 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {await newOffer(session, params.q, status)}
+          {await newOffer(session, params.q, status, offerQ)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
         {result.kind === 'FORBIDDEN' && <NoAccessState />}
+        {result.kind !== 'FORBIDDEN' && (
+          <form
+            method="get"
+            action="/marketplace/offers"
+            aria-label="جست‌وجوی پیشنهادهای فروش"
+            className="my-3 flex flex-wrap items-end gap-3"
+          >
+            <ContextField context={pageContext(session)} />
+            {status && <input type="hidden" name="status" value={status} />}
+            <div className="min-w-0 grow">
+              <Field label="نام یا کد کالا یا خدمت در پیشنهادها">
+                {(control) => (
+                  <input
+                    {...control}
+                    key={offerQ ?? ''}
+                    type="search"
+                    dir="auto"
+                    name="offerQ"
+                    maxLength={MAX_CATALOGUE_QUERY}
+                    defaultValue={offerQ ?? ''}
+                    className={controlClassName}
+                  />
+                )}
+              </Field>
+            </div>
+            <Button type="submit">جست‌وجو در پیشنهادها</Button>
+            {offerQ && (
+              <ButtonLink href={pageHref(session, '/marketplace/offers', { status })} tone="quiet">
+                پاک کردن جست‌وجو
+              </ButtonLink>
+            )}
+          </form>
+        )}
+        {result.kind === 'INVALID_SEARCH' && (
+          <Alert tone="warning" title="عبارت جست‌وجوی پیشنهادها معتبر نیست">
+            نام یا کد را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
+          </Alert>
+        )}
         {result.kind !== 'FORBIDDEN' && (
           <nav aria-label="فیلتر وضعیت پیشنهادها" className="mb-4 flex flex-wrap gap-2">
             {[undefined, ...sellerOfferFilter.options].map((value) => {
@@ -258,7 +303,7 @@ export default async function SellerOffersPage({
               return (
                 <ButtonLink
                   key={value ?? 'all'}
-                  href={pageHref(session, '/marketplace/offers', { status: value })}
+                  href={pageHref(session, '/marketplace/offers', { status: value, offerQ })}
                   aria-current={active ? 'page' : undefined}
                   tone={active ? 'primary' : 'secondary'}
                 >
@@ -291,16 +336,20 @@ export default async function SellerOffersPage({
               title={
                 showFirst
                   ? 'به پایان فهرست رسیدید'
-                  : status
-                    ? 'پیشنهادی با این وضعیت پیدا نشد'
-                    : 'هنوز پیشنهادی ثبت نشده است'
+                  : offerQ
+                    ? 'پیشنهادی با این عبارت پیدا نشد'
+                    : status
+                      ? 'پیشنهادی با این وضعیت پیدا نشد'
+                      : 'هنوز پیشنهادی ثبت نشده است'
               }
               description={
                 showFirst
                   ? 'پیشنهاد دیگری برای نمایش وجود ندارد.'
-                  : status
-                    ? 'برای دیدن همهٔ پیشنهادهای سازمان، «همهٔ وضعیت‌ها» را انتخاب کنید.'
-                    : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'
+                  : offerQ
+                    ? 'نام یا کد دیگری وارد کنید یا جست‌وجو را پاک کنید.'
+                    : status
+                      ? 'برای دیدن همهٔ پیشنهادهای سازمان، «همهٔ وضعیت‌ها» را انتخاب کنید.'
+                      : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'
               }
             />
           ) : (
@@ -315,13 +364,20 @@ export default async function SellerOffersPage({
         {(showFirst || nextCursor) && (
           <nav aria-label="صفحه‌بندی پیشنهادها" className="mt-4 flex flex-wrap gap-3">
             {showFirst && (
-              <ButtonLink href={pageHref(session, '/marketplace/offers', { status })} tone="quiet">
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers', { status, offerQ })}
+                tone="quiet"
+              >
                 صفحهٔ نخست
               </ButtonLink>
             )}
             {nextCursor && (
               <ButtonLink
-                href={pageHref(session, '/marketplace/offers', { status, cursor: nextCursor })}
+                href={pageHref(session, '/marketplace/offers', {
+                  status,
+                  offerQ,
+                  cursor: nextCursor,
+                })}
                 tone="secondary"
                 rel="next"
               >
