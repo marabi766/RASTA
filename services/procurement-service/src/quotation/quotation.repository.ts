@@ -203,7 +203,7 @@ export class QuotationRepository {
     );
   }
 
-  /** Recheck the proposed timestamp against persisted facts under the transaction's RFQ lock. */
+  /** Recheck the window and the exact invitation under the transaction's RFQ lock. */
   private async guardWrite(
     tx: ExtendedPrismaClient,
     organizationId: string,
@@ -212,8 +212,10 @@ export class QuotationRepository {
     at: Date,
     quotationId: string | null,
   ): Promise<void> {
-    const rows = await tx.$queryRaw<{ id: string }[]>`
-      SELECT r.id FROM rfq r
+    const rows = await tx.$queryRaw<Omit<QuotationIdentity, 'id'>[]>`
+      SELECT r.organization_id AS "organizationId", r.id AS "rfqId",
+             i.supplier_organization_id AS "supplierOrganizationId"
+        FROM rfq r
         JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
        WHERE r.organization_id = ${organizationId} AND r.id = ${rfqId}
          AND i.supplier_organization_id = ${supplierOrganizationId}
@@ -228,7 +230,17 @@ export class QuotationRepository {
               AND q.received_at = q.updated_at AND q.received_at <= ${at}
          ))
          FOR SHARE OF r`;
-    if (!rows.length) throw new QuotationWindowClosed();
+    if (rows.length === 0) throw new QuotationWindowClosed();
+    const [invitation] = rows;
+    if (
+      rows.length !== 1 ||
+      !invitation ||
+      invitation.organizationId !== organizationId ||
+      invitation.rfqId !== rfqId ||
+      invitation.supplierOrganizationId !== supplierOrganizationId
+    ) {
+      throw RastaError.internal(INCONSISTENT_IDENTITY);
+    }
   }
 
   async insert(

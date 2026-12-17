@@ -9,7 +9,7 @@ import type { Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { MAX_CRITERIA } from '../rfq/dto';
 import type { QuotationReceiptView } from './dto';
-import { QuotationRepository } from './quotation.repository';
+import { QuotationRepository, QuotationWindowClosed } from './quotation.repository';
 import { QuotationService } from './quotation.service';
 import { QUOTATION_SEALING } from './sealing';
 
@@ -50,6 +50,7 @@ const scope = {
   supplierOrganizationId: first.supplierOrganizationId,
 };
 const lockedIdentity = { id: first.id, ...scope };
+const inconsistent = { code: 'INTERNAL_ERROR', message: 'Quotation identity is inconsistent' };
 
 function linkFor(quotation: Quotation, predecessor?: { seq: number; receipt: string }) {
   return {
@@ -104,7 +105,6 @@ const mismatches = [
 
 describe('QuotationRepository.lockOwnQuotation', () => {
   const rfq = { id: scope.rfqId, organizationId: scope.organizationId };
-  const inconsistent = { code: 'INTERNAL_ERROR', message: 'Quotation identity is inconsistent' };
 
   function lock(rows: readonly unknown[], reread: Quotation | null = revised) {
     const query = jest.fn().mockResolvedValue(rows);
@@ -163,6 +163,102 @@ describe('QuotationRepository.lockOwnQuotation', () => {
   });
 });
 
+describe.each(['insert', 'reseal', 'withdraw'] as const)('QuotationRepository.%s', (method) => {
+  function write(rows: readonly unknown[]) {
+    const query = jest.fn().mockResolvedValue(rows);
+    const create = jest.fn();
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = {
+      $queryRaw: query,
+      quotation: { create, updateMany },
+    } as unknown as ExtendedPrismaClient;
+    const repository = new QuotationRepository();
+    const input = {
+      actor: first.submittedBy,
+      at: receivedAt,
+      sealed: {
+        ...envelope,
+        version: first.sealVersion,
+        contentCommitment: first.contentCommitment,
+        ciphertextSha256: first.ciphertextSha256,
+      },
+    };
+    const commands = {
+      insert: () =>
+        repository.insert(tx, {
+          ...input,
+          id: first.id,
+          supplierOrganizationId: scope.supplierOrganizationId,
+          rfq: {
+            ...issuedCriteria,
+            id: scope.rfqId,
+            organizationId: scope.organizationId,
+            status: 'PUBLISHED',
+            issuedAt: submittedAt,
+            quotationClosingAt: withdrawnAt,
+            totalQuantity: 1,
+            keyId: first.keyId,
+            publicKeyPem: 'sample',
+          },
+        }),
+      reseal: () => repository.reseal(tx, first, input),
+      withdraw: () => repository.withdraw(tx, first, input),
+    };
+    return { result: commands[method](), query, create, updateMany };
+  }
+
+  it.each([
+    ['buyer', [{ ...scope, organizationId: 'ORG_OTHER' }]],
+    ['RFQ', [{ ...scope, rfqId: 'RFQ_OTHER' }]],
+    ['supplier', [{ ...scope, supplierOrganizationId: 'ORG_OTHER' }]],
+    ['incomplete', [{ id: scope.rfqId }]],
+    ['duplicate', [scope, scope]],
+  ] as const)('rejects inconsistent guard evidence (%s) before writing', async (_label, rows) => {
+    const { result, create, updateMany } = write(rows);
+    await expect(result).rejects.toMatchObject(inconsistent);
+    expect(create).not.toHaveBeenCalled();
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it('preserves the closed-window error on an empty guard result', async () => {
+    const { result, create, updateMany } = write([]);
+    await expect(result).rejects.toBeInstanceOf(QuotationWindowClosed);
+    expect(create).not.toHaveBeenCalled();
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it('writes once for the exact invitation inside the window', async () => {
+    const { result, query, create, updateMany } = write([scope]);
+    const inserting = method === 'insert';
+    await expect(result).resolves.toBe(inserting ? undefined : 1);
+    expect(create).toHaveBeenCalledTimes(inserting ? 1 : 0);
+    expect(updateMany).toHaveBeenCalledTimes(inserting ? 0 : 1);
+    const [parts, ...params] = query.mock.calls[0];
+    const sql = (parts as TemplateStringsArray).join('?').replace(/\s+/g, ' ').trim();
+    expect(sql).toContain(
+      'SELECT r.organization_id AS "organizationId", r.id AS "rfqId", ' +
+        'i.supplier_organization_id AS "supplierOrganizationId" FROM rfq r ' +
+        'JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id ' +
+        'WHERE r.organization_id = ? AND r.id = ? AND i.supplier_organization_id = ?',
+    );
+    expect(sql).toContain(
+      "r.status = 'PUBLISHED' AND r.issued_at <= ? AND ? < r.quotation_closing_at",
+    );
+    expect(sql).toContain('FOR SHARE OF r');
+    const quotationId = inserting ? null : first.id;
+    expect(params).toEqual([
+      scope.organizationId,
+      scope.rfqId,
+      scope.supplierOrganizationId,
+      receivedAt,
+      receivedAt,
+      quotationId,
+      quotationId,
+      receivedAt,
+    ]);
+  });
+});
+
 describe('QuotationRepository.insertReceipt', () => {
   const supplier = first.supplierOrganizationId;
   const eligibleAsOf = new Date(receivedAt.getTime() - 1);
@@ -213,7 +309,7 @@ describe('QuotationRepository.insertReceipt', () => {
         .mockResolvedValueOnce([rfq])
         .mockResolvedValueOnce(revising ? [lockedIdentity] : [])
         .mockResolvedValueOnce(criteria)
-        .mockResolvedValueOnce([{ id: rfq.id }]),
+        .mockResolvedValueOnce([scope]),
       $executeRaw: jest.fn(),
       quotation: {
         findFirst: revising
@@ -541,7 +637,7 @@ describe('QuotationRepository.receiptOf', () => {
         .fn()
         .mockResolvedValueOnce([rfq])
         .mockResolvedValueOnce([lockedIdentity])
-        .mockResolvedValueOnce([{ id: rfq.id }]),
+        .mockResolvedValueOnce([scope]),
       quotation: {
         findFirst: jest.fn().mockResolvedValueOnce(revised).mockResolvedValueOnce(withdrawn),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
