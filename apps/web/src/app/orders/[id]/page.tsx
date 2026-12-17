@@ -1,4 +1,3 @@
-import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
@@ -10,7 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { fetchOrder } from '@/server/orders';
-import { handOver, pageHref, pageParamsWithContext, type PageParams } from '@/server/page-context';
+import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
   RETURNABLE_ORDER_STATUS,
@@ -22,38 +21,13 @@ import {
 } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
+import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { orderQueueParams } from '../OrdersScreen';
 import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScreen';
-
-// The command redirect carries only the signed confirmation and organization.
-// Recover navigation hints from the submitting detail page only. The referrer
-// is optional, untrusted, and never used as a destination or proof of a write.
-async function submittingQueue(session: WebSession, id: string): Promise<PageParams> {
-  const referrer = (await headers()).get('referer');
-  if (!referrer) return {};
-  let source: URL;
-  try {
-    source = new URL(referrer);
-  } catch {
-    return {};
-  }
-  if (
-    source.origin !== new URL(webServerEnv().WEB_PUBLIC_ORIGIN).origin ||
-    source.username ||
-    source.password ||
-    source.pathname !== `/orders/${encodeURIComponent(id)}`
-  )
-    return {};
-
-  const fields = [...new URLSearchParams(source.search)];
-  const params = Object.fromEntries(fields);
-  if (Object.keys(params).length !== fields.length) return {};
-  return handOver(session, params);
-}
 
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
@@ -94,18 +68,24 @@ export default async function OrderPage({
   let returns: OrderDetailScreenProps['returns'] = null;
   let isBuyer = false;
   let queueHref = '/orders';
+  let queueToken: string | undefined;
   if (result.kind === 'OK') {
     const order = result.data;
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
     isBuyer = side === 'BUYER';
     if (side !== null) {
-      const source =
-        done && query.role === undefined && query.status === undefined && query.cursor === undefined
-          ? await submittingQueue(session, id)
-          : query;
-      const queue = orderQueueParams(source, side);
-      if (queue) queueHref = pageHref(session, '/orders', { ...queue });
+      const queue = orderQueueParams(query, side);
+      if (queue) {
+        queueHref = pageHref(session, '/orders', { ...queue });
+        // Carry only this party's validated list filters through the command POST.
+        queueToken = signPayload(
+          session,
+          'order-queue',
+          { orderId: order.id, ...queue },
+          webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+        );
+      }
 
       const requests = await fetchReturnsOfOrder(session, order.id, side);
       const mayRequest = side === 'BUYER' && canRequestReturn(caller, order);
@@ -157,6 +137,7 @@ export default async function OrderPage({
       result={result}
       isBuyer={isBuyer}
       csrfToken={session.csrfToken}
+      queueToken={queueToken}
       mintSubmissionId={() => mintSubmissionId(session)}
       done={done}
       placed={placed}
