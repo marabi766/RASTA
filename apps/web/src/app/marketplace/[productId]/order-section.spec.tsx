@@ -13,7 +13,7 @@ import type { DemoMode } from '@/lib/demo-mode';
 import { saveUnresolvedOrder } from '@/lib/unresolved-order';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 
-import { OffersScreen } from './OffersScreen';
+import { OffersScreen, type OffersScreenProps } from './OffersScreen';
 import { submitPlaceOrder } from './place-order-actions';
 import { bindingOf } from '@/test/unresolved-binding';
 import { actingAccessToken } from '@/test/session-token';
@@ -73,7 +73,7 @@ function qualified(organizationId: string): SupplierSummary {
 
 function screen(
   offers: ReadResult<OffersPage>,
-  ordering: typeof ORDERING | null = ORDERING,
+  ordering: OffersScreenProps['ordering'] | null = ORDERING,
   product: ReadResult<Product> = { kind: 'OK', data: PRODUCT },
   demoMode: DemoMode = 'SIMULATED',
   suppliers = new Map(
@@ -505,7 +505,9 @@ describe('the order section', () => {
         },
         ORDERING.binding,
       );
-      const { getByRole, queryByRole } = screen(page(first));
+      const { getByRole, queryByRole } = screen(page(first), { ...ORDERING, initialQuantity: '5' });
+      const retry = getByRole('form', { name: 'ثبت سفارش' });
+      expect(retry.querySelector('[name="quantity"]')).toHaveValue('3');
       expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
       expect(queryByRole('textbox', { name: /تعداد برای مقایسه/ })).toBeNull();
       expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
