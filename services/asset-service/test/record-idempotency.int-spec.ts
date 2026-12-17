@@ -261,7 +261,10 @@ describe('recording an insurance policy, an inspection or a document reference u
   }
 
   const post = (path: string, body: object, key: string | undefined, caller: Caller = {}) => {
-    let req = request(http.getHttpServer()).post(path).send(body);
+    let req = request(http.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer synthetic-record-test')
+      .send(body);
     if (key !== undefined) req = req.set('Idempotency-Key', key);
     if (caller.org) req = req.set('x-test-org', caller.org);
     if (caller.user) req = req.set('x-test-user', caller.user);
@@ -570,10 +573,12 @@ describe('recording an insurance policy, an inspection or a document reference u
     const k = key();
     const submit = () => post(route.path(assetId), body, k);
     const first = await submit().expect(201);
+    const { receiptProof, ...snapshot } = first.body;
+    expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const before = await footprint(route);
     for (const data of [
-      { responseBody: { ...first.body, daysUntilExpiry: 999999 } },
-      { responseBody: first.body, claimToken: 'legacy-claim-token' },
+      { responseBody: { ...snapshot, daysUntilExpiry: 999999 } },
+      { responseBody: snapshot, claimToken: 'legacy-claim-token' },
     ]) {
       const changed = await asActor(manager, () =>
         prisma.client.idempotencyKey.updateMany({

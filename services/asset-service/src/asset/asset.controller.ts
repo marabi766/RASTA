@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Controller,
   Get,
@@ -9,7 +10,8 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles } from '@rasta/nest-common';
+import { insurancePolicyReceiptMessage } from '@rasta/contracts';
+import { getOrganizationId, RastaError, Roles } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { ProvinceAssetInterceptor } from './province-asset.interceptor';
@@ -350,16 +352,23 @@ export class AssetController {
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Record an insurance policy',
-    description: IDEMPOTENT_RECORD_DESCRIPTION,
+    description:
+      IDEMPOTENT_RECORD_DESCRIPTION +
+      ' Each 201 includes a receiptProof bound to the current bearer, organization, asset, ' +
+      'Idempotency-Key and original policy response. A verified replay gets a fresh proof.',
   })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   async recordPolicy(
     @Param('id') id: string,
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<InsurancePolicyView> {
+    @Headers('authorization') authorization?: string,
+  ): Promise<InsurancePolicyView & { receiptProof: string }> {
     await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated();
+    const organizationId = getOrganizationId();
     const { result } = await this.idempotency.execute<InsurancePolicyView>(
       RECORD_POLICY_ENDPOINT,
       key,
@@ -370,7 +379,11 @@ export class AssetController {
       (fence) => this.insurance.recordPolicy(id, dto, fence),
       (stored, binding) => this.insurance.replayPolicy(id, dto, stored, key, binding),
     );
-    return result;
+    // Keep the credential-dependent proof out of the stored completion.
+    const receiptProof = createHmac('sha256', token)
+      .update(insurancePolicyReceiptMessage(organizationId, id, key, result))
+      .digest('base64url');
+    return { ...result, receiptProof };
   }
 
   @Post(':id/inspections')

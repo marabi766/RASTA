@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import {
   END_NOT_AFTER_START_MESSAGE,
   POLICY_ALREADY_RECORDED_MESSAGE,
@@ -342,6 +343,33 @@ describe('sending', () => {
     status: 'ACTIVE',
     daysUntilExpiry: 32,
   };
+  // Pin the wire format independently of the shared encoder. Even a correctly
+  // signed response must still match the exact terms submitted by this caller.
+  function signedPolicy(
+    change: object = {},
+    { organization = 'ORG_1', asset = ASSET, key = 'sub_a', token = ACCESS_TOKEN_VALUE } = {},
+  ) {
+    const receipt = { ...CREATED, ...change };
+    const message = JSON.stringify([
+      'rasta:insurance-policy:v1',
+      organization,
+      asset,
+      key,
+      receipt.id,
+      receipt.policyNumber,
+      receipt.insurerName,
+      receipt.coverage,
+      receipt.premiumMinor,
+      receipt.insuredValueMinor,
+      receipt.validFrom,
+      receipt.validTo,
+      receipt.status,
+      receipt.daysUntilExpiry,
+    ]);
+    const receiptProof = createHmac('sha256', token).update(message).digest('base64url');
+    return { ...receipt, receiptProof };
+  }
+
   const INSPECTION_CREATED = {
     ...INSPECTION_BODY,
     id: 'INSP_01J',
@@ -356,7 +384,7 @@ describe('sending', () => {
       'insurance-policies',
       (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl),
       POLICY_BODY,
-      CREATED,
+      signedPolicy({}, { key: 'sub_abc' }),
     ],
     [
       'an inspection',
@@ -400,11 +428,31 @@ describe('sending', () => {
     { daysUntilExpiry: 1.5 },
     { organizationId: 'ORG_OTHER' },
   ])('does not confirm a policy with %j', async (change) => {
-    const { impl, calls } = recording(201, { ...CREATED, ...change });
+    const { impl, calls } = recording(201, signedPolicy(change));
     expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_a', impl)).toEqual({
       kind: 'UNKNOWN_OUTCOME',
       correlationId: calls[0]!.headers['x-correlation-id'],
     });
+  });
+
+  it.each([
+    ['missing proof', CREATED],
+    ['short proof', { ...CREATED, receiptProof: 'x' }],
+    ['non-ASCII proof', { ...CREATED, receiptProof: 'ش'.repeat(43) }],
+    ['another organization', signedPolicy({}, { organization: 'ORG_2' })],
+    ['another asset', signedPolicy({}, { asset: 'AST_OTHER' })],
+    ['another submission', signedPolicy({}, { key: 'sub_b' })],
+    ['a previous bearer', signedPolicy({}, { token: 'previous-test-token' })],
+    ['substituted ID', { ...signedPolicy(), id: 'INS_OTHER' }],
+    ['changed countdown', { ...signedPolicy(), daysUntilExpiry: 31 }],
+  ] as const)('never confirms identical terms with %s, including on retry', async (_, reply) => {
+    const { impl, calls } = recording(201, reply);
+    for (const attempt of [0, 1]) {
+      expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_a', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: calls[attempt]!.headers['x-correlation-id'],
+      });
+    }
   });
 
   it('compares exact rial strings including zero and values beyond safe integer precision', async () => {
@@ -415,7 +463,7 @@ describe('sending', () => {
         ASSET,
         { ...POLICY_BODY, ...amounts },
         'sub_a',
-        recording(201, { ...CREATED, ...amounts, ...change }).impl,
+        recording(201, signedPolicy({ ...amounts, ...change })).impl,
       );
     expect((await send({})).kind).toBe('CREATED');
     expect((await send({ premiumMinor: null })).kind).toBe('UNKNOWN_OUTCOME');
@@ -457,9 +505,10 @@ describe('sending', () => {
   });
 
   it('sends the same key and body for the same submission every time, which is what makes a replay a replay', async () => {
-    const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
+    const { impl, calls } = recording(201, signedPolicy({}, { key: 'sub_same' }));
+    const send = () => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
+    expect((await send()).kind).toBe('CREATED');
+    expect((await send()).kind).toBe('CREATED');
     expect(calls[1]!.headers['idempotency-key']).toBe(calls[0]!.headers['idempotency-key']);
     expect(calls[1]!.body).toEqual(calls[0]!.body);
   });
@@ -472,8 +521,10 @@ describe('sending', () => {
   });
 
   it('encodes a slash in the asset id when sending a policy', async () => {
-    const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, 'A/B', POLICY_BODY, 's', impl);
+    const { impl, calls } = recording(201, signedPolicy({}, { asset: 'A/B', key: 's' }));
+    expect((await recordInsurancePolicy(SESSION, 'A/B', POLICY_BODY, 's', impl)).kind).toBe(
+      'CREATED',
+    );
     expect(calls.map(({ url }) => url)).toEqual([
       'http://gateway.test:3000/v1/assets/A%2FB/insurance-policies',
     ]);

@@ -23,6 +23,7 @@ export {
 } from './common/identifiers';
 export type { IdPrefix, OrganizationId, UserId, AssetId } from './common/identifiers';
 export { topUpReceiptMessage } from './common/top-up-receipt';
+export { insurancePolicyReceiptMessage } from './common/insurance-policy-receipt';
 
 export {
   DISPLAY_TEXT_PATTERN,

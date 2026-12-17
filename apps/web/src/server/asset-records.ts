@@ -1,5 +1,6 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import { insurancePolicyReceiptMessage, legacyParse } from '@rasta/contracts';
 
 import {
   POLICY_COVERAGES,
@@ -35,6 +36,7 @@ import { renderableDate } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -545,7 +547,13 @@ const recordFields = {
 
 // The forms already produce UTC instants and exact decimal rial strings. Require
 // explicit nulls for omitted inputs, even where the list reader tolerates omissions.
-function policyConfirmation(body: RecordPolicyBody): z.ZodType<WrittenRecord> {
+function policyConfirmation(
+  session: WebSession,
+  assetId: string,
+  submissionId: string,
+  body: RecordPolicyBody,
+): z.ZodType<WrittenRecord> {
+  const organizationId = actingOrganizationId(session);
   return z
     .strictObject({
       ...recordFields,
@@ -557,6 +565,15 @@ function policyConfirmation(body: RecordPolicyBody): z.ZodType<WrittenRecord> {
       validFrom: z.literal(body.validFrom),
       validTo: z.literal(body.validTo),
       status: z.literal('ACTIVE'),
+      receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    })
+    .refine((receipt) => {
+      if (organizationId === null) return false;
+      const expected = createHmac('sha256', session.accessToken)
+        .update(insurancePolicyReceiptMessage(organizationId, assetId, submissionId, receipt))
+        .digest('base64url');
+      const actual = Buffer.from(receipt.receiptProof);
+      return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
     })
     .transform(({ id }) => ({ id }));
 }
@@ -612,7 +629,7 @@ export const recordInsurancePolicy = (
     'insurance-policies',
     body,
     submissionId,
-    policyConfirmation(body),
+    policyConfirmation(session, assetId, submissionId, body),
     RECORD_POLICY_FIELD_MAPPING,
     fetchImpl,
   );

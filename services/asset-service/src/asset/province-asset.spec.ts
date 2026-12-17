@@ -1,13 +1,10 @@
+import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import {
-  AllExceptionsFilter,
-  RolesGuard,
-  createTenantGuardExtension,
-  runWithContext,
-} from '@rasta/nest-common';
-import type { NextFunction, Request, Response } from 'express';
+import { insurancePolicyReceiptMessage } from '@rasta/contracts';
+import { AllExceptionsFilter, RolesGuard, createTenantGuardExtension } from '@rasta/nest-common';
+import { recordTestContext } from '../../test/record-context';
 import request from 'supertest';
 import { Prisma } from '../generated/prisma';
 import { ClaimService } from '../insurance/claim.service';
@@ -86,22 +83,7 @@ async function start(
       } as never),
     );
     app.useGlobalGuards(new RolesGuard(new Reflector()));
-    app.use((req: Request, _res: Response, next: NextFunction) => {
-      const organizationId = req.get('test-org') ?? 'org-a';
-      runWithContext(
-        {
-          requestId: 'req-sample',
-          correlationId: 'corr-sample',
-          userId: req.get('test-user') ?? 'user-sample',
-          organizationId,
-          organizationIds: [organizationId],
-          roles: [req.get('test-role') ?? 'FLEET_MANAGER'],
-          authType: 'USER',
-          startedAt: 0,
-        },
-        next,
-      );
-    });
+    app.use(recordTestContext);
     await app.init();
     return app;
   } finally {
@@ -503,9 +485,19 @@ describe.each([
   });
   const readClaim = store.claim.bind(store);
   const claim = jest.spyOn(store, 'claim');
+  const bearer = 'synthetic-current';
+  function expectedReceipt(record: typeof view, token = bearer): object {
+    if (!('policyNumber' in record)) return record;
+    const receiptProof = createHmac('sha256', token)
+      .update(insurancePolicyReceiptMessage(asset.organizationId, asset.id, KEY, record))
+      .digest('base64url');
+    return { ...record, receiptProof };
+  }
+
   const retry = (body: object = dto) =>
     request(app.getHttpServer())
       .post(ASSET + '/' + path)
+      .set('Authorization', 'Bearer ' + bearer)
       .set('Idempotency-Key', KEY)
       .send(body);
 
@@ -520,6 +512,15 @@ describe.each([
     claim.mockReset().mockResolvedValue(completion);
   });
   afterAll(async () => app.close());
+
+  if (endpoint === RECORD_POLICY_ENDPOINT) {
+    it('requires a single bearer before claiming or replaying a policy', async () => {
+      await retry().unset('Authorization').expect(401);
+      await retry().set('Authorization', 'Bearer one, Bearer two').expect(401);
+      expect(claim).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+    });
+  }
 
   it('rejects unauthorized roles and invisible assets before consulting the key', async () => {
     await retry().set('test-role', 'DRIVER').expect(403);
@@ -585,7 +586,7 @@ describe.each([
       ...completion,
       body: { ...view, ...scope, private: 'hidden' },
     });
-    await retry().expect(201, view);
+    await retry().expect(201, expectedReceipt(view));
     expect(findFirst).toHaveBeenCalledWith({
       where: expect.objectContaining({
         ...scope,
@@ -607,6 +608,8 @@ describe.each([
         const first = await retry(body).expect(201);
         expect(first.body.daysUntilExpiry).toBe(1);
         const [{ where, data }] = updateMany.mock.calls[0];
+        expect(data.responseBody).not.toHaveProperty('receiptProof');
+        expect(first.body).toEqual(expectedReceipt(data.responseBody));
         expect(where).toMatchObject({
           organizationId: scope.organizationId,
           endpoint,
@@ -618,7 +621,7 @@ describe.each([
           state: 'COMPLETED',
           claimToken: expect.stringMatching(new RegExp(`^${version}:[0-9a-f]{64}$`)),
           responseStatus: 201,
-          responseBody: first.body,
+          responseBody: expect.objectContaining({ id: first.body.id, daysUntilExpiry: 1 }),
         });
         clock.mockReturnValue(expiry + halfHour);
         const completed = {
@@ -630,14 +633,17 @@ describe.each([
         };
         readCompletion.mockResolvedValueOnce(completed);
         claim.mockImplementationOnce(readClaim);
-        await retry(body).expect(201, first.body);
+        const refreshed = 'synthetic-refreshed';
+        await retry(body)
+          .set('Authorization', 'Bearer ' + refreshed)
+          .expect(201, expectedReceipt(data.responseBody, refreshed));
         expect(readCompletion).toHaveBeenCalledWith({
           where: { organizationId: scope.organizationId, endpoint, key: KEY },
         });
         // Even a countdown that matches the retry clock was never issued.
         readCompletion.mockResolvedValueOnce({
           ...completed,
-          responseBody: { ...first.body, daysUntilExpiry: 0 },
+          responseBody: { ...data.responseBody, daysUntilExpiry: 0 },
         });
         claim.mockImplementationOnce(readClaim);
         await retry(body).expect(503);

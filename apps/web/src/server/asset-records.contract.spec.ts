@@ -73,6 +73,7 @@ const squash = (text: string | undefined) => text?.replace(/\s+/g, '');
 
 const dto = parse(read(...ASSET, 'dto.ts'));
 const controller = parse(read(...ASSET, 'asset.controller.ts'));
+const idempotency = parse(read(...ASSET, 'idempotency.ts'));
 const insuranceSource = read(
   'services',
   'asset-service',
@@ -165,7 +166,8 @@ describe('the replay key', () => {
       expect(text).toContain('this.idempotency.execute');
       // The asset is part of what the key is bound to.
       expect(text).toContain('{assetId:id,...dto}');
-      expect(text).toContain(',201,');
+      expect(text).toContain(',CREATED_STATUS,');
+      expect(topLevelConst(idempotency, 'CREATED_STATUS').getText()).toBe('201');
     },
   );
 
