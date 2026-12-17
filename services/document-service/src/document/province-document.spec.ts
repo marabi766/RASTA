@@ -5,6 +5,7 @@ import { DOCUMENT_CLASSES, type DocumentClass } from '../content/policy';
 import { DOCUMENT_EVENTS } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
 import type { Document } from '../generated/prisma';
+import { downloadUrlsIssuedTotal } from '../observability/metrics';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
   buildObjectKey,
@@ -793,6 +794,59 @@ describe('provincial document selection', () => {
       await expect(service.remove(contract.id, deletion)).rejects.toMatchObject({ status: 404 });
       expectNoEffects();
     }, 'SYSTEM_ADMIN'));
+
+  describe('download issuance after signing', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it.each([
+      { change: 'deletion', row: { ...contract, status: 'DELETED' }, status: 404 },
+      { change: 'disappearance', row: null, status: 404 },
+      { change: 'different document', row: { ...contract, id: 'DOC_OTHER' }, status: 404 },
+      { change: 'tenant change', row: { ...contract, organizationId: 'org-b' }, status: 404 },
+      { change: 'disabled class', row: { ...policy, id: contract.id }, status: 404 },
+      {
+        change: 'another valid sealed key',
+        row: {
+          ...contract,
+          objectKey: buildSealedObjectKey(contract.organizationId, contract.documentClass),
+        },
+        status: 404,
+      },
+      { change: 'scan downgrade', row: { ...contract, scanState: 'INFECTED' }, status: 422 },
+    ])('withholds the URL and issuance count on $change', ({ row, status }) =>
+      asUser(async () => {
+        const { service, document, storage } = setup();
+        const issued = jest.spyOn(downloadUrlsIssuedTotal, 'inc');
+        document.findUnique.mockResolvedValue(contract);
+        storage.createDownloadUrl.mockImplementationOnce(async () => {
+          document.findUnique.mockResolvedValue(row);
+          return 'signed-get';
+        });
+
+        const result = service.createDownloadUrl(contract.id);
+        await expect(result).rejects.toMatchObject({ status });
+        await expect(result).rejects.not.toHaveProperty('downloadUrl');
+        expect(storage.createDownloadUrl).toHaveBeenCalledTimes(1);
+        expect(issued).not.toHaveBeenCalled();
+      }),
+    );
+
+    it('issues once after rechecking an unchanged document', () =>
+      asUser(async () => {
+        const { service, document, storage } = setup();
+        const issued = jest.spyOn(downloadUrlsIssuedTotal, 'inc');
+        document.findUnique.mockResolvedValue(contract);
+
+        await expect(service.createDownloadUrl(contract.id)).resolves.toMatchObject({
+          downloadUrl: 'signed-get',
+        });
+        expect(document.findUnique).toHaveBeenCalledTimes(2);
+        expect(storage.createDownloadUrl).toHaveBeenCalledTimes(1);
+        expect(issued).toHaveBeenCalledTimes(1);
+      }));
+  });
 
   it('refuses a different document returned for the requested ID before deletion', () =>
     asUser(async () => {
