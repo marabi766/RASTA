@@ -229,6 +229,25 @@ describe('InsuranceService', () => {
       const quotePath = '/v1/assets/' + ASSET_ID + '/insurance-quotes';
       const path = '/v1/assets/' + ASSET_ID + '/insurance-policies';
       const dto = { ...POLICY, premiumMinor: '9007199254740993' };
+      const asset = {
+        id: ASSET_ID,
+        organizationId: DEH1,
+        ownershipGeneration: 2,
+        deletedAt: null as Date | null,
+      };
+      const policy = {
+        ...dto,
+        id: 'POL_1',
+        assetId: ASSET_ID,
+        organizationId: DEH1,
+        ownershipGeneration: asset.ownershipGeneration,
+        deletedAt: null as Date | null,
+        status: 'ACTIVE',
+        premiumMinor: BigInt(dto.premiumMinor),
+        insuredValueMinor: null,
+        validFrom: new Date(dto.validFrom),
+        validTo: new Date(dto.validTo),
+      };
       let app: INestApplication;
 
       async function start(
@@ -237,17 +256,8 @@ describe('InsuranceService', () => {
         roles = ['FLEET_MANAGER'],
       ) {
         const findFirst = jest.fn(async () => ({ organizationId, status: 'ACTIVE' }));
-        const findById = jest.fn(async () => ({ id: ASSET_ID, organizationId }));
-        const findMany = jest.fn(async () => [
-          {
-            ...dto,
-            id: 'POL_1',
-            status: 'ACTIVE',
-            premiumMinor: BigInt(dto.premiumMinor),
-            validFrom: new Date(dto.validFrom),
-            validTo: new Date(dto.validTo),
-          },
-        ]);
+        const findById = jest.fn(async () => ({ ...asset, organizationId }));
+        const findMany = jest.fn(async () => [policy]);
         const h = harness(
           { findById, client: { asset: { findFirst }, insurancePolicy: { findMany } } },
           { profile },
@@ -343,6 +353,48 @@ describe('InsuranceService', () => {
         const { http, findMany } = await start(enabled, 'ORG_OTHER');
         await http.get(path).expect(404);
         expect(findMany).not.toHaveBeenCalled();
+      });
+
+      it.each([{ id: 'AST_OTHER' }, { deletedAt: new Date() }])(
+        'refuses a substituted or deleted asset before listing policies %#',
+        async (override) => {
+          const { http, findById, findMany } = await start(enabled);
+          findById.mockResolvedValueOnce({ ...asset, ...override });
+          await http.get(path).expect(404);
+          expect(findMany).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([
+        { organizationId: 'ORG_OTHER' },
+        { assetId: 'AST_OTHER' },
+        { deletedAt: new Date() },
+      ])('rejects the entire policy list before projecting a mixed result %#', async (override) => {
+        const { http, findMany } = await start(enabled);
+        const first = { ...policy, validFrom: new Date(policy.validFrom) };
+        const projectDate = jest.spyOn(first.validFrom, 'toISOString');
+        const other = {
+          ...policy,
+          ...override,
+          id: 'POL_OTHER',
+          policyNumber: 'SAMPLE-PRIVATE',
+          premiumMinor: 12345678901234567n,
+        };
+        findMany.mockResolvedValueOnce([first, other]);
+        const response = await http.get(path).expect(404);
+        expect(projectDate).not.toHaveBeenCalled();
+        expect(response.text).not.toContain(other.policyNumber);
+        expect(response.text).not.toContain(other.premiumMinor.toString());
+        expect(response.text).not.toContain(dto.premiumMinor);
+      });
+
+      it('shows a transferred policy recorded under an earlier ownership generation', async () => {
+        const { http, findMany } = await start(enabled);
+        findMany.mockResolvedValueOnce([{ ...policy, ownershipGeneration: 1 }]);
+        const response = await http.get(path).expect(200);
+        expect(response.body).toMatchObject([
+          { policyNumber: policy.policyNumber, premiumMinor: dto.premiumMinor },
+        ]);
       });
     });
 

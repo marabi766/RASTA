@@ -118,13 +118,31 @@ export class InsuranceService {
     this.assertInsuranceEnabled();
     const organizationId = getOrganizationId();
     const asset = await this.assertAssetExists(assetId);
-    if (asset.organizationId !== organizationId) throw RastaError.notFound('Asset', assetId);
+    if (
+      asset.id !== assetId ||
+      asset.organizationId !== organizationId ||
+      asset.deletedAt !== null
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
 
     const rows = await this.repository.client.insurancePolicy.findMany({
       where: { assetId, organizationId, deletedAt: null },
       orderBy: { validTo: 'desc' },
     });
 
+    // Validate the whole dossier before projecting premiums. A transfer updates
+    // the tenant but preserves the generation in which a policy was recorded (Q-66).
+    for (const row of rows) {
+      if (
+        !row ||
+        row.assetId !== assetId ||
+        row.organizationId !== organizationId ||
+        row.deletedAt !== null
+      ) {
+        throw RastaError.notFound('Asset', assetId);
+      }
+    }
     return rows.map(toPolicyView);
   }
 
