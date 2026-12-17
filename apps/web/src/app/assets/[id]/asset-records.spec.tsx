@@ -423,7 +423,7 @@ describe('fixture comparison', () => {
     quotes: ok(comparison),
   };
 
-  describe('renewal-ready policy view', () => {
+  describe('policy views', () => {
     // The server-rendered filter works without hydration. Exercise its actual CSS in jsdom.
     const styles = document.createElement('style');
     beforeAll(async () => {
@@ -457,6 +457,93 @@ describe('fixture comparison', () => {
       renewal,
       another(7, { status: 'CANCELLED' }),
     ];
+
+    const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
+    const matched = another(1, { verification: { ...fixture, result: 'MATCH' } });
+
+    it('separates fixture issues while preserving explanations, history and renewal eligibility', () => {
+      const mismatch = another(2, {
+        verification: {
+          ...fixture,
+          result: 'MISMATCH',
+          mismatchedFields: ['insurerName', 'coverage'],
+        },
+      });
+      const unavailable = another(3, {
+        renewalEligible: false,
+        verification: { ...fixture, result: 'UNAVAILABLE' },
+      });
+      const olderMismatch = another(4, {
+        renewalEligible: false,
+        verification: { ...fixture, result: 'MISMATCH' },
+      });
+      const history = [matched, mismatch, unavailable, renewal, olderMismatch];
+      render(<AssetRecords {...renewalProps} policies={ok(history)} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۵)' });
+      const ready = section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۳)' });
+      const visibleNumbers = (): (string | null)[] =>
+        section.getAllByRole('listitem').map((row) => row.getAttribute('data-policy-number'));
+      const originalNumbers = history.map(({ policyNumber }) => policyNumber);
+      expect(all).toBeChecked();
+      expect(visibleNumbers()).toEqual(originalNumbers);
+
+      fireEvent.click(section.getByRole('radio', { name: 'مغایرت با نمونه (۲)' }));
+      expect(visibleNumbers()).toEqual([mismatch.policyNumber, olderMismatch.policyNumber]);
+      expect(section.getByText('مغایرت با نمونه در بیمه‌گر و نوع پوشش')).toBeVisible();
+      expect(section.getByText('اطلاعات ثبت‌شده با نمونه مغایرت دارد.')).toBeVisible();
+      expect(section.getByRole('link')).toHaveAttribute(
+        'href',
+        `/assets/AST-TEST?renewalPolicyId=${mismatch.id}&ctx=pinned#insurance-quotes`,
+      );
+      for (const row of section.getAllByRole('listitem')) {
+        expect(within(row).getByText('استعلام زنده از بیمه‌گر')).toBeVisible();
+        expect(within(row).getByText('تأیید نشده است')).toBeVisible();
+      }
+
+      fireEvent.click(section.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }));
+      expect(visibleNumbers()).toEqual([unavailable.policyNumber]);
+      const row = within(section.getByRole('listitem'));
+      expect(row.getByText('اطلاعات نمونه در دسترس نیست.')).toBeVisible();
+      expect(row.getByText('تأیید نشده است')).toBeVisible();
+      expect(section.queryByRole('link')).toBeNull();
+
+      fireEvent.click(ready);
+      expect(visibleNumbers()).toEqual([
+        matched.policyNumber,
+        mismatch.policyNumber,
+        renewal.policyNumber,
+      ]);
+      fireEvent.click(all);
+      expect(visibleNumbers()).toEqual(originalNumbers);
+      expect(section.getAllByRole('link')).toHaveLength(3);
+    });
+
+    it('explains each empty fixture view without exposing renewal controls to a reader', () => {
+      render(<AssetRecords policies={ok([matched])} inspections={ok([])} now={NOW} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۱)' });
+      const noMismatch = section.getByText('مغایرتی با نمونه گزارش نشده است');
+      const noUnavailable = section.getByText('موردی از نبود اطلاعات نمونه گزارش نشده است');
+      expect(section.getAllByRole('radio')).toHaveLength(3);
+      expect(section.queryByRole('link')).toBeNull();
+      expect(section.getByRole('listitem')).not.toHaveAttribute('data-renewal-ready');
+      expect(noMismatch).not.toBeVisible();
+      expect(noUnavailable).not.toBeVisible();
+
+      fireEvent.click(section.getByRole('radio', { name: 'مغایرت با نمونه (۰)' }));
+      expect(noMismatch).toBeVisible();
+      expect(noUnavailable).not.toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      fireEvent.click(section.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۰)' }));
+      expect(noMismatch).not.toBeVisible();
+      expect(noUnavailable).toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      fireEvent.click(all);
+      expect(noUnavailable).not.toBeVisible();
+      expect(section.getByRole('listitem')).toHaveTextContent(matched.policyNumber);
+      expect(section.getByText('تأیید نشده است')).toBeVisible();
+    });
 
     it('filters by the server snapshot and restores the ordered history with pinned links', () => {
       render(<AssetRecords {...renewalProps} policies={ok(mixed)} />);
