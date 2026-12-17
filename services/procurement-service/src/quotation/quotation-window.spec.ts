@@ -6,7 +6,7 @@ import { criteriaDigest } from '../rfq/dto';
 import { toCriterionView } from '../rfq/views';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
-import type { Quotation, QuotationReceipt } from '../generated/prisma';
+import type { IdempotencyKey, Quotation, QuotationReceipt } from '../generated/prisma';
 import type { QuotationReceiptView } from './dto';
 import { QuotationRepository } from './quotation.repository';
 import { QuotationService } from './quotation.service';
@@ -66,13 +66,26 @@ function fixture(command: Command, offset: number, revision = 2) {
   const tx = {
     $executeRaw: jest.fn(),
     $queryRaw: jest.fn().mockResolvedValue([{ id: rfq.id }]),
-    idempotencyKey: { create: jest.fn() },
+    idempotencyKey: {
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => ({
+          ...data,
+          createdAt: new Date(data.createdAt),
+          expiresAt: new Date(data.expiresAt),
+        }),
+      ),
+    },
     quotation: { create: jest.fn(), updateMany: jest.fn() },
     quotationReceipt: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
   };
+  const onCommit = jest.fn();
   const prisma = {
     client: {},
-    transaction: (work: (db: typeof tx) => Promise<unknown>) => work(tx),
+    transaction: async (work: (db: typeof tx) => Promise<unknown>) => {
+      const result = await work(tx);
+      onCommit();
+      return result;
+    },
   };
   const repository = Object.assign(new QuotationRepository(), {
     lockCriteria: jest.fn(async () => locked),
@@ -180,6 +193,7 @@ function fixture(command: Command, offset: number, revision = 2) {
     expectRefusal,
     expectNoEffects,
     tx,
+    onCommit,
     publisher,
     fence,
     own,
@@ -734,6 +748,53 @@ describe('withdrawal evidence', () => {
     await expectRejectedConfirmation(f, `quotation ${f.own.id} has no receipt for its revision`);
     expect(f.repository.findOwn).not.toHaveBeenCalled();
   });
+
+  async function expectRejectedProof(f: ReturnType<typeof fixture>): Promise<void> {
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Persisted quotation withdrawal proof is inconsistent',
+    });
+    expect(f.fence.hold).toHaveBeenCalledWith(f.tx);
+    expect(f.tx.quotation.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.publisher.enqueue).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({ eventName: 'QUOTATION_WITHDRAWN' }),
+    );
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+    expect(f.fence.complete).not.toHaveBeenCalled();
+    expect(f.onCommit).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ['missing result', null],
+    ['buyer', { organizationId: supplier }],
+    ['RFQ', { endpoint: 'internal:quotation-withdrawal:v1:RFQ_OTHER' }],
+    ['quotation', { key: 'QOT_OTHER' }],
+    ['claim token', { claimToken: 'other-claim' }],
+    ['digest', { requestHash: 'other-digest' }],
+    ['state', { state: 'IN_PROGRESS' }],
+    ['status', { responseStatus: null }],
+    ['acknowledgement', { responseBody: false }],
+  ] as const)('aborts the transaction on an invalid withdrawal proof (%s)', async (_, change) => {
+    const f = fixture('withdraw', 3);
+    f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) =>
+      change === null ? null : Object.assign(data, change),
+    );
+    await expectRejectedProof(f);
+  });
+
+  it.each(['createdAt', 'expiresAt'] as const)(
+    'aborts the transaction on an in-place change to withdrawal proof %s',
+    async (field) => {
+      const f = fixture('withdraw', 3);
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        data[field].setTime(data[field].getTime() - 1);
+        return data;
+      });
+      await expectRejectedProof(f);
+    },
+  );
 });
 
 it('withdraws the invited supplier’s locked quotation and completes its claim once', async () => {
@@ -770,8 +831,23 @@ it('withdraws the invited supplier’s locked quotation and completes its claim 
     }),
   );
   expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+  expect(f.tx.idempotencyKey.create).toHaveBeenCalledWith({
+    data: {
+      organizationId: scope.organizationId,
+      endpoint: `internal:quotation-withdrawal:v1:${rfqId}`,
+      key: f.own.id,
+      claimToken: expect.any(String),
+      requestHash: 'digest',
+      state: 'COMPLETED',
+      responseStatus: 200,
+      responseBody: true,
+      createdAt: at(3),
+      expiresAt: new Date('9999-12-31T23:59:59.999Z'),
+    },
+  });
   expect(f.fence.complete).toHaveBeenCalledTimes(1);
   expect(f.fence.complete).toHaveBeenCalledWith(f.tx, receipt);
+  expect(f.onCommit).toHaveBeenCalledTimes(1);
 });
 
 it('aborts withdrawal before completing the client claim when proof insertion fails', async () => {
