@@ -231,7 +231,7 @@ describe('refusals and defaults', () => {
       .post(`/v1/wallets/${wallet.body.id}/top-up`)
       .set('authorization', asOrg())
       .set('idempotency-key', id('ref-refund-declined'))
-      .send({ amountMinor: '8000', instrument: 'fail-refund:PROVIDER_UNAVAILABLE' })
+      .send({ amountMinor: '8000', instrument: 'fail-refund:NOT_PERMITTED' })
       .expect(201);
     expect(topUp.body.status).toBe('CAPTURED');
 
@@ -246,7 +246,7 @@ describe('refusals and defaults', () => {
       }),
     );
     expect(intentRow.providerReference).toBe(
-      mockReferenceWithDirective(topUp.body.paymentIntentId, 'fail-refund:PROVIDER_UNAVAILABLE'),
+      mockReferenceWithDirective(topUp.body.paymentIntentId, 'fail-refund:NOT_PERMITTED'),
     );
 
     const before = await request(http).get('/v1/wallets/me').set('authorization', asOrg());

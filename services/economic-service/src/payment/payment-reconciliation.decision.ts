@@ -1,3 +1,4 @@
+import { refundStatusSchema } from './refund-evidence';
 import type { RefundStatusResult } from './provider';
 import type { PaymentReconciliationKind } from './payment-reconciliation.repository';
 
@@ -78,11 +79,11 @@ function retryFor(answer: ProviderRefundAnswer): Verdict {
 export function established(
   answer: ProviderRefundAnswer,
 ): 'REFUNDED' | 'DECLINED' | 'NOT_REACHED' | null {
-  if (answer === null || answer === 'UNREACHABLE') return null;
-  if (answer.refund === 'REFUNDED') return 'REFUNDED';
-  if (answer.refund === 'DECLINED') return 'DECLINED';
-  if (answer.refund === 'NOT_FOUND' && answer.authoritative) return 'NOT_REACHED';
-  return null;
+  const parsed = refundStatusSchema.safeParse(answer);
+  if (!parsed.success || !parsed.data.authoritative) return null;
+  const { refund } = parsed.data;
+  if (refund === 'NOT_FOUND') return 'NOT_REACHED';
+  return refund === 'UNKNOWN' ? null : refund;
 }
 
 export function decideReconciliation(input: DecisionInput): Verdict {

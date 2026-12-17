@@ -590,12 +590,12 @@ describe('the payment reconciler (real database)', () => {
     it('returns a declined refund’s hold the request path could not return', async () => {
       const organizationId = `${org.b}-RELEASE`;
       const made = await topUp(organizationId, 650n);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
+      jest.spyOn(provider, 'refund').mockImplementationOnce(async ({ providerReference }) => ({
+        outcome: 'FAILED' as const,
+        providerReference,
         failureCode: 'NOT_PERMITTED',
         simulated: true,
-      });
+      }));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
       await expect(refundBy(organizationId, made.intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',

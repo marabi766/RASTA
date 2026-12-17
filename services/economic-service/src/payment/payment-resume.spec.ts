@@ -54,6 +54,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     amountMinor: 2500n,
     currency: 'IRR',
     provider: 'mock',
+    providerReference: 'sample-reference',
     simulated: true,
     requestHash: topUpRequestHash(walletId, 2500n, 'IRR'),
     status,
@@ -139,17 +140,14 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     capture: jest.fn(),
     refund: jest.fn(),
   };
+  const reconciliation = { open: jest.fn(), recordOutcome: jest.fn(), close: jest.fn() };
   const payments = new PaymentService(
     prisma,
     ledger as unknown as LedgerService,
     wallets,
     repository,
     provider as unknown as PaymentProvider,
-    {
-      open: jest.fn(),
-      recordOutcome: jest.fn(),
-      close: jest.fn(),
-    } as unknown as PaymentReconciliationRepository,
+    reconciliation as unknown as PaymentReconciliationRepository,
     env,
   );
   const store = new IdempotencyStore(prisma, env);
@@ -200,6 +198,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     wallets,
     repository,
     payments,
+    reconciliation,
     store,
   };
 }
@@ -590,7 +589,11 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     amountMinor: f.intent.amountMinor,
     balances: before,
   });
-  f.provider.refund.mockResolvedValue({ outcome, providerReference: 'sample-reference' });
+  f.provider.refund.mockResolvedValue({
+    outcome,
+    providerReference: f.intent.providerReference,
+    simulated: true,
+  });
   const reversal = refundJournal(
     source,
     'sample-reversal',
@@ -615,6 +618,115 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   };
   return { ...f, request, once, keys, row, place, release };
 }
+
+function strandedCapture(reply: unknown) {
+  const f = retry('purged', 'AUTHORIZED');
+  f.intent.failureReason = null;
+  f.provider.refund.mockResolvedValue(reply);
+  jest.spyOn(f.payments['logger'], 'error').mockImplementation(() => undefined);
+  const cause = new Error('credit unavailable');
+  const compensate = () =>
+    f.payments['returnUncreditedCapture'](
+      {
+        ...f.intent,
+        intentId: f.intent.id,
+        recovering: false,
+        ledgerAccountId: f.wallet.ledgerAccountId,
+      },
+      f.intent.providerReference,
+      key,
+      cause,
+      undefined,
+    );
+  return { ...f, compensate, cause };
+}
+
+describe('immediate refund evidence', () => {
+  const declined = {
+    outcome: 'FAILED',
+    providerReference: 'sample-reference',
+    failureCode: 'NOT_PERMITTED',
+    simulated: true,
+  };
+  const refunded = { outcome: 'REFUNDED', providerReference: 'sample-reference', simulated: true };
+  it.each([
+    null,
+    { ...declined, failureCode: 'ALREADY_REFUNDED' },
+    { ...declined, failureCode: 'PROVIDER_UNAVAILABLE' },
+    { ...declined, failureCode: 'ISSUER_TIMEOUT' },
+    { ...declined, failureCode: 'private text' },
+    { ...declined, failureCode: 1 },
+    { ...declined, outcome: 'UNKNOWN' },
+    { ...declined, authoritative: false },
+    { ...declined, providerReference: 'another-reference' },
+    { ...declined, simulated: false },
+    { ...refunded, simulated: 'true' },
+    { ...refunded, failureCode: 'NOT_PERMITTED' },
+    { ...refunded, providerReference: '' },
+    { ...refunded, providerReference: 'another-reference' },
+    { ...refunded, simulated: false },
+  ])('keeps the hold and blocks uncredited recovery for an invalid reply %#', async (reply) => {
+    const f = refundRetry('FAILED');
+    f.provider.refund.mockResolvedValueOnce(reply);
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
+    expect(f.place).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.keys.updateMany).not.toHaveBeenCalled();
+    expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
+    expect(f.reconciliation.open).toHaveBeenLastCalledWith(
+      f.tx,
+      expect.objectContaining({
+        kind: 'REFUND',
+        outcome: 'PROVIDER_OUTCOME_UNKNOWN',
+      }),
+    );
+
+    const g = strandedCapture(reply);
+    await expect(g.compensate()).rejects.toBe(g.cause);
+    expect(g.intent.failureReason).toBe('CAPTURED_REFUND_UNKNOWN');
+    expect(g.reconciliation.recordOutcome).not.toHaveBeenCalled();
+    expect(g.reconciliation.open).toHaveBeenCalledWith(
+      g.tx,
+      expect.objectContaining({
+        kind: 'UNCREDITED_REFUND',
+        outcome: 'PROVIDER_OUTCOME_UNKNOWN',
+      }),
+    );
+    await expect(g.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(g.credit).not.toHaveBeenCalled();
+    expect(g.provider.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not send a refund without a capture reference', async () => {
+    const f = refundRetry('REFUNDED');
+    f.intent.providerReference = '';
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+  });
+
+  it('credits once on same-key recovery after a confirmed refusal', async () => {
+    const f = strandedCapture(declined);
+    await expect(f.compensate()).rejects.toBe(f.cause);
+    expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);
+    expect(f.reconciliation.recordOutcome).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({
+        outcome: 'DECLINED',
+        attemptKey: key + ':uncredited',
+        providerReference: f.intent.providerReference,
+      }),
+    );
+    await expect(f.request()).resolves.toMatchObject({ status: 'CAPTURED' });
+    await expect(f.request()).resolves.toMatchObject({ status: 'CAPTURED' });
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  });
+});
 
 const [credit, debit] = source.entries;
 const corruptSources = [

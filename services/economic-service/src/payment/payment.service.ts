@@ -23,7 +23,8 @@ import {
 } from '../observability/metrics';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import type { PaymentProvider, RefundResult } from './provider';
+import type { PaymentProvider, RefundRequest, RefundResult } from './provider';
+import { hasRefundReference, refundResultSchema } from './refund-evidence';
 import {
   assertTopUpCreator,
   captureEvidence,
@@ -600,6 +601,27 @@ export class PaymentService {
     throw recorded.cause;
   }
 
+  /** Both refund paths require an answer for this capture in the same money mode. */
+  private async requestRefund(
+    request: Omit<RefundRequest, 'providerReference'> & { providerReference: string | null },
+  ): Promise<RefundResult> {
+    const { providerReference, paymentIntentId } = request;
+    if (!hasRefundReference(providerReference)) {
+      throw refundUnresolved(paymentIntentId, REFUND_UNKNOWN);
+    }
+    const result = refundResultSchema.safeParse(
+      await this.provider.refund({ ...request, providerReference }),
+    );
+    if (
+      !result.success ||
+      result.data.providerReference !== providerReference ||
+      result.data.simulated !== this.provider.simulated
+    ) {
+      throw refundUnresolved(paymentIntentId, REFUND_UNKNOWN);
+    }
+    return result.data;
+  }
+
   /**
    * The provider captured the money and the ledger could not record it.
    *
@@ -649,23 +671,17 @@ export class PaymentService {
     // Three outcomes, not two (ADR-064, U6): a call that failed without an
     // answer is not a refusal. It was treated as one, and a same-key retry
     // then credited a capture the provider may already have returned.
-    let refundReference: string | null = null;
-    const refund: 'REFUNDED' | 'DECLINED' | 'UNKNOWN' = await this.provider
-      .refund({
-        paymentIntentId: intentId,
-        providerReference,
-        amountMinor,
-        currency,
-        idempotencyKey: `${idempotencyKey}:uncredited`,
-        reason: 'the capture could not be credited to the wallet',
-      })
-      .then(
-        (result) => {
-          refundReference = result.providerReference;
-          return result.outcome === 'REFUNDED' ? 'REFUNDED' : 'DECLINED';
-        },
-        () => 'UNKNOWN',
-      );
+    const refund: 'REFUNDED' | 'DECLINED' | 'UNKNOWN' = await this.requestRefund({
+      paymentIntentId: intentId,
+      providerReference,
+      amountMinor,
+      currency,
+      idempotencyKey: `${idempotencyKey}:uncredited`,
+      reason: 'the capture could not be credited to the wallet',
+    }).then(
+      (result) => (result.outcome === 'REFUNDED' ? 'REFUNDED' : 'DECLINED'),
+      () => 'UNKNOWN',
+    );
 
     if (refund !== 'REFUNDED') {
       const marker = refund === 'DECLINED' ? CAPTURED_NOT_CREDITED : CAPTURED_REFUND_UNKNOWN;
@@ -681,7 +697,7 @@ export class PaymentService {
             kind: 'UNCREDITED_REFUND',
             attemptKey: `${idempotencyKey}:uncredited`,
             outcome: 'DECLINED',
-            providerReference: refundReference,
+            providerReference,
           });
         }
         await tx.paymentIntent.update({
@@ -1106,9 +1122,9 @@ export class PaymentService {
     if (requested.next === 'ASK') {
       let providerResult: RefundResult;
       try {
-        providerResult = await this.provider.refund({
+        providerResult = await this.requestRefund({
           paymentIntentId: intentId,
-          providerReference: requested.row.providerReference ?? intentId,
+          providerReference: requested.row.providerReference,
           amountMinor: requested.row.amountMinor,
           currency: requested.row.currency,
           idempotencyKey: refundAttemptKey(requested.row),

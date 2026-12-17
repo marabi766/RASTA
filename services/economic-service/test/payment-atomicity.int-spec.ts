@@ -216,12 +216,12 @@ describe('payment authorisation atomicity (real database)', () => {
   it('marks, and does not hide, a capture it could neither credit nor refund', async () => {
     const organizationId = `${org.b}-STUCK`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(new Error('connection reset'));
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
+    jest.spyOn(provider, 'refund').mockImplementationOnce(async ({ providerReference }) => ({
+      outcome: 'FAILED' as const,
+      providerReference,
+      failureCode: 'NOT_PERMITTED',
       simulated: true,
-    });
+    }));
 
     await expect(topUpBy(organizationId, 800n)).rejects.toThrow('connection reset');
     const [intent] = await intentsOf(organizationId);
@@ -320,12 +320,12 @@ describe('payment authorisation atomicity (real database)', () => {
     const organizationId = `${org.c}-RESUME`;
     const key = `RESUME-${ulid()}`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
+    jest.spyOn(provider, 'refund').mockImplementationOnce(async ({ providerReference }) => ({
+      outcome: 'FAILED' as const,
+      providerReference,
+      failureCode: 'NOT_PERMITTED',
       simulated: true,
-    });
+    }));
     await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject({
       code: 'BUSINESS_RULE_VIOLATION',
     });
@@ -520,12 +520,12 @@ describe('payment authorisation atomicity (real database)', () => {
     const key = `INSTRUMENT-${ulid()}`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
     // Declined, so the intent is creditable and only the hash stops the retry.
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
+    jest.spyOn(provider, 'refund').mockImplementationOnce(async ({ providerReference }) => ({
+      outcome: 'FAILED' as const,
+      providerReference,
+      failureCode: 'NOT_PERMITTED',
       simulated: true,
-    });
+    }));
     await expect(topUpWith(organizationId, 820n, key, 'tok_first')).rejects.toMatchObject({
       code: 'BUSINESS_RULE_VIOLATION',
     });

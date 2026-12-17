@@ -14,6 +14,8 @@ import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
 import type { PaymentProvider } from './provider';
+import { matchesPaymentProvider } from './payment-replay';
+import { hasRefundReference, refundStatusSchema } from './refund-evidence';
 import {
   CAPTURED_NOT_CREDITED,
   PaymentService,
@@ -208,20 +210,35 @@ export class PaymentReconciler {
   /** The provider's record or `UNREACHABLE`; abandonment bypasses ordinary recovery. */
   private async ask(task: ClaimedTask, intent: PaymentIntent): Promise<ProviderRefundAnswer> {
     try {
+      const { providerReference } = intent;
+      if (
+        !hasRefundReference(providerReference) ||
+        !matchesPaymentProvider(intent, this.provider)
+      ) {
+        return null;
+      }
       const said = await workerOperation(() =>
         this.provider.getRefundStatus({
           paymentIntentId: intent.id,
-          providerReference: intent.providerReference ?? intent.id,
+          providerReference,
           idempotencyKey: attemptKeyOf(intent, task.kind),
         }),
       );
       // "Never received" is evidence only from a provider that declares it
       // can vouch for an absence (Codex on #164, HIGH 2). The mock cannot:
       // its memory is one process's. Its NOT_FOUND is taken as unknown.
+      const parsed = refundStatusSchema.safeParse(said);
       const answer =
-        said.refund === 'NOT_FOUND' && !this.provider.authoritativeAbsence
-          ? { ...said, authoritative: false }
-          : said;
+        parsed.success && parsed.data.simulated === this.provider.simulated
+          ? parsed.data
+          : {
+              refund: 'UNKNOWN' as const,
+              authoritative: false,
+              simulated: this.provider.simulated,
+            };
+      if (answer.refund === 'NOT_FOUND' && this.provider.authoritativeAbsence !== true) {
+        answer.authoritative = false;
+      }
       assertWorkerActive();
       paymentProviderRefundStatusTotal.inc({
         service: SERVICE_NAME,

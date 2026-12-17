@@ -1,3 +1,4 @@
+import { MockPaymentProvider } from './mock.provider';
 import {
   backoffSeconds,
   decideReconciliation,
@@ -35,6 +36,50 @@ describe('decideReconciliation', () => {
   });
   const said = (refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN', authoritative = true) =>
     ({ refund, authoritative, simulated: true }) as const;
+
+  it.each([
+    said('REFUNDED', false),
+    said('DECLINED', false),
+    { ...said('DECLINED'), authoritative: 'true' },
+    { ...said('NOT_FOUND'), authoritative: 1 },
+    { ...said('REFUNDED'), simulated: null },
+    { ...said('REFUNDED'), failureCode: 'NOT_PERMITTED' },
+    { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
+    { ...said('DECLINED'), failureCode: 'ISSUER_TIMEOUT' },
+    { ...said('DECLINED'), failureCode: 'PROVIDER_UNAVAILABLE' },
+    { ...said('DECLINED'), failureCode: 'UNRECOGNIZED' },
+    { ...said('DECLINED'), failureCode: { code: 'NOT_PERMITTED' } },
+  ])('retries both kinds on inconclusive status %#', (reply) => {
+    const answer = reply as DecisionInput['answer'];
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('distinguishes the mock’s duplicate refusal from the original confirmed refund', async () => {
+    const provider = new MockPaymentProvider();
+    const original = {
+      paymentIntentId: 'sample-intent',
+      providerReference: 'sample-reference',
+      amountMinor: 2500n,
+      currency: 'IRR',
+      reason: 'sample refund',
+      idempotencyKey: 'first',
+    };
+    const duplicate = { ...original, idempotencyKey: 'second' };
+    await provider.refund(original);
+    await provider.refund(duplicate);
+    const answer = await provider.getRefundStatus(duplicate);
+    expect(answer).toMatchObject({
+      refund: 'DECLINED',
+      failureCode: 'ALREADY_REFUNDED',
+      authoritative: true,
+    });
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+    const confirmed = await provider.getRefundStatus(original);
+    expect(decideReconciliation(refund({ answer: confirmed })).action).toBe('RECORD_REFUNDED');
+    expect(decideReconciliation(uncredited({ answer: confirmed })).action).toBe('FAIL_UNCREDITED');
+  });
 
   describe('a known outcome needs no question', () => {
     it('records a refund the provider made and the ledger did not', () => {
