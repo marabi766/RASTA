@@ -63,7 +63,7 @@ function setup() {
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.status(input));
-  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance, store };
+  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance, store, provider };
 }
 
 async function timedOutSale() {
@@ -381,6 +381,57 @@ describe('isolated new-sale simulation', () => {
     expect(record).not.toHaveBeenCalled();
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('recovers a recorded dispatch after disconnect only by authorized matching lookup', async () => {
+    const { issue, simulate, lookup, acknowledge, insurance, provider, store } = setup();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async (binding) => {
+      reference = (await acknowledge(binding)).reference;
+      throw new Error('confidential');
+    });
+    const uncertain = { status: 'UNVERIFIED' };
+    await expect(issue()).resolves.toEqual(uncertain);
+    const cold = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const check = () => cold.status(command);
+    await expect(runWithContext(actor, () => cold.issue(command))).resolves.toEqual(uncertain);
+    await expect(runWithContext({ ...actor, roles: ['DRIVER'] }, check)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(
+      runWithContext({ ...actor, organizationId: 'ORG-B' }, check),
+    ).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(lookup).not.toHaveBeenCalled();
+
+    lookup.mockRejectedValueOnce(new Error('confidential'));
+    lookup.mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'));
+    await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
+    await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
+    await expect(issue()).resolves.toEqual(uncertain);
+    const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+    await expect(runWithContext(actor, check)).resolves.toEqual(receipt);
+    await expect(issue()).resolves.toEqual(receipt);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
+    expect(record).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps unreadable dispatch evidence terminal even if the fixture recorded the request', async () => {
+    const { issue, status, simulate, lookup, acknowledge } = setup();
+    simulate.mockImplementationOnce(async (binding) => ({
+      ...(await acknowledge(binding)),
+      get reference(): string {
+        throw new Error('confidential');
+      },
+    }));
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
   });
 
   it('withholds references for misbound replies and suppresses provider errors', async () => {
