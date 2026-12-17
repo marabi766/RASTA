@@ -221,7 +221,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/commissions/rules': COMMON,
   'POST /v1/commissions/rules': WRITE,
   'PATCH /v1/commissions/rules/{id}': WRITE,
-  'GET /v1/rewards/me': COMMON,
+  'GET /v1/rewards/me': LIST,
   'GET /v1/rewards/rules': COMMON,
   'POST /v1/rewards/rules': WRITE,
   'PATCH /v1/rewards/rules/{id}': WRITE,
@@ -261,6 +261,9 @@ const STATUS_TEXT: Record<number, string> = {
  * own that a client branches on.
  */
 const ROUTE_STATUS_TEXT: Record<string, Partial<Record<number, string>>> = {
+  'GET /v1/rewards/me': {
+    400: 'Invalid filter, limit or cursor outside this reward history (VALIDATION_FAILED)',
+  },
   'POST /v1/transactions': {
     422:
       'A business rule refuses the obligation, and nothing was recorded: INSUFFICIENT_BALANCE ' +
@@ -484,21 +487,25 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
  * Read from the route, never guessed from the request. Guessing that a POST
  * with a body creates something documented the dispute, resolution, refund
  * and cancel views under a 201 those routes never send, and left their real
- * 200 with no schema (Codex on #322). A route with no success status, or
- * more than one, is refused: there is nothing to attach the body to that
- * would not be a guess.
+ * 200 with no schema (Codex on #322). Require exactly one success status
+ * after accounting for the explicit reward history contract below.
  */
 function successStatus(key: string, operation: MutableOperation): string {
   const declared = Object.keys(operation.responses ?? {}).filter((status) =>
     /^2\d\d$/.test(status),
   );
-  if (declared.length !== 1) {
-    throw new Error(
-      `OpenAPI: ${key} declares ${declared.length} success statuses (${declared.join(', ')}); ` +
-        'exactly one is needed to document its body',
-    );
+  const [success] = declared;
+  if (success && declared.length === 1) return success;
+
+  // @ApiBadRequestResponse on RewardController.me suppresses Swagger's default
+  // 200 for this GET. Restore it only when that error replaced the success.
+  if (key === 'GET /v1/rewards/me' && declared.length === 0 && operation.responses?.['400']) {
+    return '200';
   }
-  return declared[0]!;
+  throw new Error(
+    `OpenAPI: ${key} declares ${declared.length} success statuses (${declared.join(', ')}); ` +
+      'exactly one is needed to document its body',
+  );
 }
 
 /**
