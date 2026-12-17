@@ -57,11 +57,19 @@ export async function prepareEvaluations(
   const matrix = await fetchBuyerEvaluation(session, rfq);
   if (matrix.kind !== 'OK') return null;
   const ids = new Set(review.items.map((item) => item.quotationId));
-  if (matrix.data.rows.some((row) => !ids.has(row.quotationId))) return null;
+  const unranked = new Set(ids);
+  for (const row of matrix.data.rows) if (!unranked.delete(row.quotationId)) return null;
   const own = new Map(
     matrix.data.ownScoring.map(({ quotationId, revisions }) => [quotationId, revisions]),
   );
   for (const id of own.keys()) if (!ids.has(id)) return null;
+  // Only qualified bids can have scoring history, including a recusal.
+  if (
+    matrix.data.readinessBlockedBy === 'PENDING_QUALIFICATION' &&
+    !Array.from(unranked).some((id) => !own.has(id))
+  )
+    return null;
+  if (matrix.data.readinessBlockedBy === 'INCOMPLETE_SCORING' && !unranked.size) return null;
   const forms = new Map<string, EvaluationFields | null>();
   for (const id of ids) {
     const cells = own.get(id);

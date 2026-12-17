@@ -1574,6 +1574,48 @@ describe('provisional buyer evaluation', () => {
     },
   );
 
+  const manual = (weightBp: number, maxScore = 1) => ({
+    ...rfq.criteria[0]!,
+    weightBp,
+    maxScore,
+  });
+  const pass = (weightBp: number) => ({
+    ...manual(weightBp),
+    code: 'SPEC',
+    scoringMethod: 'PASS_FAIL',
+  });
+  it.each([
+    { criteria: [pass(10000)], valid: '1000000', invalid: '500000' },
+    { criteria: [manual(10000)], valid: '500000', invalid: '500001' },
+    { criteria: [pass(7000), { ...pass(3000), code: 'FIT' }], valid: '300000', invalid: '400000' },
+    { criteria: [manual(2000), pass(8000)], valid: '802000', invalid: '500000' },
+    {
+      criteria: [manual(6000), { ...manual(4000), code: 'FIT' }],
+      valid: '994000',
+      invalid: '998000',
+    },
+    { criteria: [manual(9999, 1000000), pass(1)], valid: '999899990101', invalid: '999899990100' },
+  ])(
+    'checks attainable increments across frozen criteria %#',
+    async ({ criteria, valid, invalid }) => {
+      const renderScore = async (totalScaled: string): Promise<string> => {
+        answer({ ...opened, criteria });
+        answer({
+          ...matrix,
+          rows: [
+            { ...first, tied: false, totalScaled },
+            { ...third, rank: 2 },
+          ],
+        });
+        return detail(query());
+      };
+      expect(await renderScore(valid)).toContain('ارزیابی برای بررسی نهایی آماده است');
+      const rejected = await renderScore(invalid);
+      expect(rejected).toContain('مشاهده ارزیابی ممکن نشد');
+      expect(rejected).not.toContain('QOT-');
+    },
+  );
+
   it('rejects oversized totals before bigint conversion', async () => {
     const totalScaled = '9'.repeat(4096);
     answer(opened);
@@ -1619,6 +1661,14 @@ describe('provisional buyer evaluation', () => {
     { ready: false },
     { readinessBlockedBy: 'PENDING_QUALIFICATION' },
     { ready: false, readinessBlockedBy: 'NO_QUALIFIED_QUOTATIONS' },
+    { ownScoring: [{ quotationId: 'QOT-4', revisions: null }] },
+    {
+      ready: false,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+      ownScoring: [
+        { quotationId: 'QOT-4', revisions: [{ criterionCode: 'QUALITY', revision: 1 }] },
+      ],
+    },
     { rows: [] },
     { rows: [first, first] },
     { rows: [first, { ...second, tied: false }] },
@@ -1775,6 +1825,7 @@ describe('buyer quotation review', () => {
 
     const cell = { criterionCode: 'QUALITY', revision: 2 };
     const own = { quotationId: bid.quotationId, revisions: [cell] };
+    const ranked = { quotationId: bid.quotationId, totalScaled: '1000000', rank: 1, tied: false };
     async function formFor(
       decision = 'QUALIFIED',
       source = openedRfq,
@@ -1784,7 +1835,12 @@ describe('buyer quotation review', () => {
       answer(review);
       answer({
         ...matrix,
-        ownScoring: revision ? [{ ...own, revisions: [{ ...cell, revision }] }] : [],
+        ...(revision && {
+          ready: true,
+          readinessBlockedBy: null,
+          rows: [ranked],
+          ownScoring: [{ ...own, revisions: [{ ...cell, revision }] }],
+        }),
       });
       const forms = evaluationForms(await detail(assess()), decision);
       expect(forms).toHaveLength(1);
@@ -1827,7 +1883,7 @@ describe('buyer quotation review', () => {
     });
 
     it.each([
-      { quotationId: 'QOT-2', totalScaled: '100' },
+      { quotationId: 'QOT-2', totalScaled: '10000' },
       { quotationId: bid.quotationId, totalScaled: '10000001' },
     ])('withholds every form for an unknown quotation or excessive total %#', async (row) => {
       answer(openedRfq);
@@ -1839,6 +1895,55 @@ describe('buyer quotation review', () => {
         rows: [{ ...row, rank: 1, tied: false }],
       });
       expect(await detail(assess())).not.toContain('ثبت تصمیم ارزیابی');
+    });
+
+    it('withholds evaluation forms for a fractional pass', async () => {
+      answer(binary);
+      answer(review);
+      answer({
+        ...matrix,
+        ready: true,
+        readinessBlockedBy: null,
+        rows: [{ ...ranked, totalScaled: '500000' }],
+      });
+      expect(evaluationForms(await detail(assess()), 'SCORED')).toHaveLength(0);
+    });
+
+    it.each(['PENDING_QUALIFICATION', 'INCOMPLETE_SCORING'])(
+      'requires an unranked opened bid for %s before issuing any forms',
+      async (readinessBlockedBy) => {
+        const partial = { ...matrix, readinessBlockedBy, rows: [ranked] };
+        answer(openedRfq);
+        answer(review);
+        answer(partial);
+        const denied = await detail(assess());
+        expect(denied).toContain('دسترسی به ثبت ارزیابی تأیید نشد');
+        expect(evaluationForms(denied, 'SCORED')).toHaveLength(0);
+
+        answer(openedRfq);
+        answer({
+          ...review,
+          count: 2,
+          items: [bid, { ...bid, quotationId: 'QOT-2', supplierOrganizationId: 'ORG-C' }],
+        });
+        answer(partial);
+        expect(evaluationForms(await detail(assess()), 'SCORED')).toHaveLength(2);
+      },
+    );
+
+    it('cannot count an already qualified recusal as pending qualification', async () => {
+      answer(openedRfq);
+      answer({
+        ...review,
+        count: 2,
+        items: [bid, { ...bid, quotationId: 'QOT-2', supplierOrganizationId: 'ORG-C' }],
+      });
+      answer({
+        ...matrix,
+        rows: [ranked],
+        ownScoring: [{ quotationId: 'QOT-2', revisions: null }],
+      });
+      expect(evaluationForms(await detail(assess()), 'SCORED')).toHaveLength(0);
     });
 
     it('uses a distinct signed request per reviewed quotation and never sends its contents', async () => {
@@ -2025,7 +2130,7 @@ describe('buyer quotation review', () => {
           },
         ],
       });
-      answer({ ...matrix, ownScoring: [own] });
+      answer({ ...matrix, readinessBlockedBy: 'INCOMPLETE_SCORING', ownScoring: [own] });
       const [form] = evaluationForms(await detail(assess()), 'SCORED');
       if (!form) throw new Error('Missing evaluation form');
       form.set('expectedRevision', '2');

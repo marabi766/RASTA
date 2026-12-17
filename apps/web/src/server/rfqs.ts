@@ -16,6 +16,7 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
+import { attainableScore } from './rfq-score-totals';
 import type { WebSession } from './session';
 import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
 
@@ -337,26 +338,27 @@ function consistentEvaluation(
   if (readinessBlockedBy === 'NO_QUALIFIED_QUOTATIONS' && (rows.length || ownScoring.length))
     return false;
   if (new Set(ownScoring.map((item) => item.quotationId)).size !== ownScoring.length) return false;
+  const ranked = new Set(rows.map((row) => row.quotationId));
+  if (ranked.size !== rows.length) return false;
   const codes = new Set(criteria.map((c) => c.code));
-  for (const { revisions } of ownScoring) {
+  for (const { quotationId, revisions } of ownScoring) {
+    if (ready && !ranked.has(quotationId)) return false;
     if (revisions === null) continue;
     if (
+      (revisions.length === criteria.length) !== ranked.has(quotationId) ||
       new Set(revisions.map((cell) => cell.criterionCode)).size !== revisions.length ||
       revisions.some((cell) => !codes.has(cell.criterionCode))
     )
       return false;
   }
-  if (new Set(rows.map((row) => row.quotationId)).size !== rows.length) return false;
-  // The first row is bounded by the frozen criteria, each later row by its predecessor.
-  let ceiling = criteria.reduce(
-    (sum, { weightBp, maxScore }) =>
-      sum + BigInt(weightBp) * BigInt(maxScore) * BigInt(RFQ_SCORE_SCALE),
-    0n,
-  );
+  if (!rows.length) return true;
+  const attainable = attainableScore(criteria);
+  let ceiling: bigint | undefined;
   // Validate the service's competition ranks (1, 1, 3) without sorting or breaking ties.
   return rows.every(({ totalScaled, rank, tied }, index) => {
     const total = BigInt(totalScaled);
-    if (total > ceiling) return false;
+    if (ceiling !== undefined && total > ceiling) return false;
+    if (total !== ceiling && !attainable(total)) return false;
     ceiling = total;
     const previous = rows[index - 1];
     const sameAsPrevious = previous?.totalScaled === totalScaled;
