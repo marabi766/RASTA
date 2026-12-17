@@ -391,6 +391,24 @@ it.each(['issuedAt', 'quotationClosingAt'] as const)(
   },
 );
 
+it.each(['nonce', 'ciphertext', 'tag'] as const)(
+  'rejects an in-place mutation of the wrapped key %s during RFQ insertion',
+  async (field) => {
+    const f = issueFixture();
+    const insert = f.rfqs.insertRfq.getMockImplementation()!;
+    f.rfqs.insertRfq.mockImplementationOnce((tx: unknown, input: NewRfq) => {
+      const bytes = input.key[field];
+      bytes[0] = bytes[0]! ^ 1;
+      return insert(tx, input);
+    });
+
+    await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.rfqs.buyerRecord).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
+  },
+);
+
 it.each([
   ['generated ID', { id: 'RFQ_OTHER' }],
   ['buyer', { organizationId: 'ORG-FOREIGN' }],
