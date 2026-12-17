@@ -468,7 +468,27 @@ export class DocumentService {
   ): Promise<{ items: DocumentView[]; nextCursor: string | null }> {
     assertCanHandleDocuments();
 
-    const rows = await this.repository.list(getOrganizationId(), query, this.visibleClasses);
+    const organizationId = getOrganizationId();
+    const rows = await this.repository.list(organizationId, query, this.visibleClasses);
+
+    // Even the lookahead discloses existence through nextCursor. Check the
+    // whole result against the active tenant, including for platform roles.
+    for (const row of rows) {
+      const statusAllowed =
+        row.status === 'REGISTERED' || (query.includeDeleted && row.status === 'DELETED');
+      if (
+        row.organizationId !== organizationId ||
+        !this.visibleClasses.includes(row.documentClass) ||
+        (query.documentClass !== undefined && row.documentClass !== query.documentClass) ||
+        (query.ownerResourceType !== undefined &&
+          row.ownerResourceType !== query.ownerResourceType) ||
+        (query.ownerResourceId !== undefined && row.ownerResourceId !== query.ownerResourceId) ||
+        !statusAllowed
+      ) {
+        throw RastaError.notFound('Document');
+      }
+    }
+
     const items = rows.slice(0, query.limit).map((row) => toView(row));
     const nextCursor = rows.length > query.limit ? (rows[query.limit - 1]?.id ?? null) : null;
 
