@@ -22,7 +22,11 @@ import { negativeAmountRefusal } from './negative-amount';
  */
 describe('a negative insurance amount (HTTP)', () => {
   const QUIET_LOGGER = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
-  const insurance = { recordPolicy: jest.fn(), recordInspection: jest.fn() };
+  const insurance = {
+    assertInsuranceEnabled: jest.fn(),
+    recordPolicy: jest.fn(),
+    recordInspection: jest.fn(),
+  };
   const claims = { submitClaim: jest.fn(), decide: jest.fn() };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;

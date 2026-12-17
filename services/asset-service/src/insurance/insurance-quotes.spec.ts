@@ -18,7 +18,7 @@ import { AssetService } from '../asset/asset.service';
 import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
-import { InsuranceService } from './insurance.service';
+import { createInsuranceService, InsuranceService } from './insurance.service';
 import { FixtureInsuranceComparison } from './insurance-quotes';
 
 const now = new Date('2028-02-28T23:59:59.999Z');
@@ -103,11 +103,10 @@ const enabled = '{"provinceId":"sample","modules":["insurance"]}';
 const findFirst = jest.fn();
 function service(profile: string | undefined): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
-  return new InsuranceService(
+  return createInsuranceService(
     { client: { asset: { findFirst } } } as unknown as AssetRepository,
     {} as AssetService,
-    30,
-    FixtureInsuranceComparison.forProfile(selection),
+    { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: selection },
   );
 }
 

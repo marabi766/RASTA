@@ -76,7 +76,10 @@ describe('document references on an ownership transfer (Q-99)', () => {
     await prisma.onModuleInit();
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners(), documents);
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     for (const organizationId of orgs) {
       await repository.upsertOrganizationRef({
         id: organizationId,

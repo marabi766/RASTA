@@ -172,7 +172,10 @@ export class AssetController {
   }
 
   @Get(':id/insurance-policies')
-  @ApiOperation({ summary: 'Insurance policies on this asset' })
+  @ApiOperation({
+    summary: 'Insurance policies on this asset',
+    description: 'Returns 403 unless insurance is enabled in the province profile.',
+  })
   policies(@Param('id') id: string) {
     return this.insurance.listPolicies(id);
   }
@@ -358,7 +361,7 @@ export class AssetController {
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Record an insurance policy',
-    description: `${IDEMPOTENT_RECORD_DESCRIPTION} If supplied, documentId must reference a registered INSURANCE_POLICY document. A missing or different class returns NOT_FOUND.`,
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} Creation and replay return 403 unless insurance is enabled in the province profile. If supplied, documentId must reference a registered INSURANCE_POLICY document. A missing or different class returns NOT_FOUND.`,
   })
   @ApiCreatedResponse({
     description:
@@ -371,6 +374,8 @@ export class AssetController {
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<InsurancePolicyReceipt> {
+    // A replay can return a stored receipt without calling recordPolicy.
+    this.insurance.assertInsuranceEnabled();
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<InsurancePolicyReceipt>(
       RECORD_POLICY_ENDPOINT,

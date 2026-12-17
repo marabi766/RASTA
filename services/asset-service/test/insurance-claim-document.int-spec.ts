@@ -95,7 +95,10 @@ describe('documents on an insurance claim (Q-128)', () => {
     await prisma.onModuleInit();
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners(), documents);
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     claims = new ClaimService(repository, assets, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,

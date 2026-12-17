@@ -162,7 +162,10 @@ describe('recording an insurance policy, an inspection or a document reference u
         sourceEvent: 'itest',
       });
     }
-    const insurance = new InsuranceService(repository, assets, 30);
+    const insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     const store = new IdempotencyStore(prisma, {
       ASSET_IDEMPOTENCY_TTL_HOURS: 24,
       ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,

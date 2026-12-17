@@ -157,7 +157,10 @@ describe('a negative insurance amount stored before the constraints', () => {
 
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners());
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     claims = new ClaimService(repository, assets, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,

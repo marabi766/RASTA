@@ -108,7 +108,10 @@ describe('insurance policy standing (internal)', () => {
     owner = new PrismaService(ownerDatabaseUrl());
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners());
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     standing = new InsurancePolicyStandingService(repository, everything);
     narrowed = new InsurancePolicyStandingService(repository, onlyThirdParty);
 

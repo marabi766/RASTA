@@ -1,5 +1,17 @@
-import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
-import { InsuranceService } from './insurance.service';
+import { VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { assetEnvSchema } from '../config/env';
+import { ClaimService } from './claim.service';
+import {
+  AllExceptionsFilter,
+  RolesGuard,
+  RastaError,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
+import { createInsuranceService, InsuranceService } from './insurance.service';
 import { AssetController, RECORD_POLICY_ENDPOINT } from '../asset/asset.controller';
 import { IdempotencyStore } from '../asset/idempotency';
 import type { AssetRepository } from '../asset/asset.repository';
@@ -20,7 +32,7 @@ import { createPolicySchema, type CreateInspectionDto, type CreatePolicyDto } fr
  */
 
 const DEH1 = 'ORG-DEH-0001';
-const ASSET_ID = 'AST_01JASSET0000000000000001';
+const ASSET_ID = 'AST_01J00000000000000000000000';
 const day = 86_400_000;
 
 function context(overrides: Partial<RequestContext> = {}): RequestContext {
@@ -48,7 +60,11 @@ interface Harness {
   appended: Array<Record<string, unknown>>;
 }
 
-function harness(overrides: Record<string, unknown> = {}): Harness {
+const enabled = '{"provinceId":"sample","modules":["insurance"]}';
+function harness(
+  overrides: Record<string, unknown> = {},
+  { profile }: { profile: string | undefined } = { profile: enabled },
+): Harness {
   const enqueued: Harness['enqueued'] = [];
   const appended: Harness['appended'] = [];
 
@@ -95,7 +111,10 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
   });
 
   return {
-    service: new InsuranceService(repository, assets, 30),
+    service: createInsuranceService(repository, assets, {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile),
+    }),
     findDocument,
     holdClaim: tx.$queryRaw,
     lockAsset: jest.mocked(repository.lockAsset),
@@ -181,8 +200,7 @@ describe('InsuranceService', () => {
   });
 
   describe('recording a policy', () => {
-    function policyReplay(dto: CreatePolicyDto) {
-      const h = harness();
+    function policyReplay(dto: CreatePolicyDto, h = harness()) {
       const key = 'policy-submission-1';
       const store = new IdempotencyStore({} as never, {
         ASSET_IDEMPOTENCY_TTL_HOURS: 24,
@@ -204,8 +222,129 @@ describe('InsuranceService', () => {
         runWithContext(context({ organizationId }), () =>
           controller.recordPolicy(asset, dto, submission),
         );
-      return { h, key, claim, save, release, assertVisible, send };
+      return { h, key, claim, save, release, assertVisible, send, store };
     }
+
+    describe('province policy routes', () => {
+      const quotePath = '/v1/assets/' + ASSET_ID + '/insurance-quotes';
+      const path = '/v1/assets/' + ASSET_ID + '/insurance-policies';
+      const dto = { ...POLICY, premiumMinor: '9007199254740993' };
+      let app: INestApplication;
+
+      async function start(
+        profile: string | undefined,
+        organizationId = DEH1,
+        roles = ['FLEET_MANAGER'],
+      ) {
+        const findFirst = jest.fn(async () => ({ organizationId, status: 'ACTIVE' }));
+        const findById = jest.fn(async () => ({ id: ASSET_ID, organizationId }));
+        const findMany = jest.fn(async () => [
+          {
+            ...dto,
+            id: 'POL_1',
+            status: 'ACTIVE',
+            premiumMinor: BigInt(dto.premiumMinor),
+            validFrom: new Date(dto.validFrom),
+            validTo: new Date(dto.validTo),
+          },
+        ]);
+        const h = harness(
+          { findById, client: { asset: { findFirst }, insurancePolicy: { findMany } } },
+          { profile },
+        );
+        const replay = policyReplay(dto, h);
+        const moduleRef = await Test.createTestingModule({
+          controllers: [AssetController],
+          providers: [
+            { provide: AssetService, useValue: { assertVisible: replay.assertVisible } },
+            { provide: InsuranceService, useValue: h.service },
+            { provide: ClaimService, useValue: {} },
+            { provide: IdempotencyStore, useValue: replay.store },
+          ],
+        }).compile();
+        app = moduleRef.createNestApplication();
+        app.enableVersioning({ type: VersioningType.URI });
+        app.use((_req: unknown, _res: unknown, next: () => void) =>
+          runWithContext(context({ roles }), next),
+        );
+        app.useGlobalGuards(new RolesGuard(new Reflector()));
+        app.useGlobalFilters(
+          new AllExceptionsFilter({
+            error: jest.fn(),
+            warn: jest.fn(),
+            info: jest.fn(),
+            debug: jest.fn(),
+          } as never),
+        );
+        await app.init();
+        const http = request(app.getHttpServer());
+        const post = () => http.post(path).set('Idempotency-Key', replay.key).send(dto);
+        return { ...replay, findFirst, findById, findMany, http, post };
+      }
+
+      afterEach(async () => {
+        await app.close();
+      });
+
+      it.each([undefined, '', 'invalid', '{"provinceId":"sample","modules":["parts"]}'])(
+        'blocks reads, writes and replay before asset or claim lookup for profile %#',
+        async (profile) => {
+          const { http, post, h, key, claim, assertVisible, findFirst, findById, findMany } =
+            await start(profile);
+          claim.mockReset().mockResolvedValue({ kind: 'REPLAY', status: 201, body: dto });
+          for (const response of [
+            await http.get(quotePath).expect(403),
+            await http.get(path).expect(403),
+            await post().expect(403),
+          ]) {
+            expect(response.text).not.toContain(dto.premiumMinor);
+          }
+          await http.post(path).send(dto).expect(403);
+          await expect(run(() => h.service.recordPolicy(ASSET_ID, dto))).rejects.toMatchObject({
+            code: 'FORBIDDEN',
+          });
+          expect(() => h.service.verifyPolicyReceipt(ASSET_ID, key, dto, dto)).toThrow(
+            RastaError.forbidden('Insurance unavailable'),
+          );
+          for (const lookup of [findFirst, findById, findMany, claim, assertVisible, h.transaction])
+            expect(lookup).not.toHaveBeenCalled();
+          expect(h.enqueued).toHaveLength(0);
+          expect(h.appended).toHaveLength(0);
+        },
+      );
+
+      it('lists scoped premiums and records only once across a replay when enabled', async () => {
+        const { http, post, h, claim, save, assertVisible, findMany } = await start(enabled);
+        await http.get(quotePath).expect(200);
+        const list = await http.get(path).expect(200);
+        expect(list.body).toMatchObject([{ premiumMinor: dto.premiumMinor }]);
+        expect(findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
+          }),
+        );
+        const first = await post().expect(201);
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: save.mock.calls[0]![5] });
+        expect((await post().expect(201)).body).toEqual(first.body);
+        expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
+        expect(h.createPolicy).toHaveBeenCalledTimes(1);
+        expect(h.enqueued).toHaveLength(1);
+        expect(h.appended).toHaveLength(1);
+      });
+
+      it('rejects unauthorized writes before claiming a key even when enabled', async () => {
+        const { post, claim, findById } = await start(enabled, DEH1, ['DRIVER']);
+        await post().expect(403);
+        expect(claim).not.toHaveBeenCalled();
+        expect(findById).not.toHaveBeenCalled();
+      });
+
+      it('does not disclose another tenant’s premiums when enabled', async () => {
+        const { http, findMany } = await start(enabled, 'ORG_OTHER');
+        await http.get(path).expect(404);
+        expect(findMany).not.toHaveBeenCalled();
+      });
+    });
 
     const unclassified: ResolvedDocument = {
       id: 'DOC_POLICY',

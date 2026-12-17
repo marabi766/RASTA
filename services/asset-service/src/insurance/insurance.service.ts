@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
-import { INSURANCE_QUOTE_ROLES, type FixtureInsuranceComparison } from './insurance-quotes';
+import { INSURANCE_QUOTE_ROLES, FixtureInsuranceComparison } from './insurance-quotes';
 import {
   insurancePolicyReceiptProof,
   scopedPolicyReceiptSchema,
@@ -19,7 +19,7 @@ import { AssetService } from '../asset/asset.service';
 import type { ClaimFence } from '../asset/idempotency';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
-import { INSURANCE_TOPIC, SERVICE_NAME } from '../config/env';
+import { INSURANCE_TOPIC, SERVICE_NAME, type AssetEnv } from '../config/env';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type {
@@ -84,6 +84,7 @@ export class InsuranceService {
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     private readonly expiryWarningDays: number,
+    private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
     private readonly quotes?: FixtureInsuranceComparison,
   ) {}
 
@@ -91,7 +92,13 @@ export class InsuranceService {
   // Policies
   // =========================================================================
 
+  assertInsuranceEnabled(): void {
+    if (!this.profile?.modules.includes('insurance'))
+      throw RastaError.forbidden('Insurance unavailable');
+  }
+
   async compareQuotes(assetId: string): Promise<InsuranceComparison> {
+    this.assertInsuranceEnabled();
     const { authType, userId, organizationId, roles } = getContext();
     if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
       throw RastaError.forbidden('Insurance comparison unavailable');
@@ -108,10 +115,13 @@ export class InsuranceService {
   }
 
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
-    await this.assertAssetExists(assetId);
+    this.assertInsuranceEnabled();
+    const organizationId = getOrganizationId();
+    const asset = await this.assertAssetExists(assetId);
+    if (asset.organizationId !== organizationId) throw RastaError.notFound('Asset', assetId);
 
     const rows = await this.repository.client.insurancePolicy.findMany({
-      where: { assetId, deletedAt: null },
+      where: { assetId, organizationId, deletedAt: null },
       orderBy: { validTo: 'desc' },
     });
 
@@ -125,6 +135,7 @@ export class InsuranceService {
     dto: CreatePolicyDto,
     stored: unknown,
   ): InsurancePolicyReceipt {
+    this.assertInsuranceEnabled();
     const receipt = scopedPolicyReceiptSchema(getOrganizationId(), assetId, key).safeParse(stored);
     if (!receipt.success || !matchesPolicyTerms(receipt.data, dto))
       throw RastaError.internal('Insurance policy receipt could not be verified');
@@ -150,6 +161,7 @@ export class InsuranceService {
     dto: CreatePolicyDto,
     claim?: PolicyClaim,
   ): Promise<InsurancePolicyView> {
+    this.assertInsuranceEnabled();
     const asset = await this.assertAssetExists(assetId);
     if (asset.organizationId !== getOrganizationId()) throw RastaError.notFound('Asset', assetId);
 
@@ -559,6 +571,21 @@ export class InsuranceService {
     if (!asset) throw RastaError.notFound('Asset', assetId);
     return asset;
   }
+}
+
+export function createInsuranceService(
+  repository: AssetRepository,
+  assets: AssetService,
+  env: Pick<AssetEnv, 'EXPIRY_WARNING_DAYS' | 'RASTA_PROVINCE_PROFILE'>,
+): InsuranceService {
+  const profile = env.RASTA_PROVINCE_PROFILE;
+  return new InsuranceService(
+    repository,
+    assets,
+    env.EXPIRY_WARNING_DAYS,
+    profile,
+    FixtureInsuranceComparison.forProfile(profile),
+  );
 }
 
 interface PolicyRow {
