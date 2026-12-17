@@ -27,7 +27,7 @@ import type { RfqKeyProvider, WrappedKey } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { closeProof, projectRfqReplay, type BuyerCommand } from './replay';
 import { RfqClose } from './rfq-close';
-import { RfqRepository, type NewRfq } from './rfq.repository';
+import { RfqRepository, type NewRfq, type RfqPageFilter } from './rfq.repository';
 import {
   CLOSED_RFQ_STATES,
   INITIAL_RFQ_STATE,
@@ -477,8 +477,8 @@ export class RfqService {
     return this.withBuyerAccess('list', undefined, async (acting, userId) => {
       this.access.assertProcurementEnabled();
       const rows = await this.repository.listRfqs(filter);
+      assertBuyerPage(rows, acting, filter);
       const shown = rows.slice(0, query.limit);
-      shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
       const recheck = await this.verifyUnlockedAccess('list', acting, userId, {
         organizationId: acting.organizationId,
         ids: shown.map((row) => row.id),
@@ -868,6 +868,23 @@ export function isLostIssueRace(error: unknown): boolean {
     isGuardRefusal(error, 'ck_rfq_from_ready_aggregation') ||
     isGuardRefusal(error, 'ck_demand_aggregation_transition')
   );
+}
+
+/** The lookahead controls nextCursor, so it must satisfy the same query as every visible RFQ. */
+function assertBuyerPage(rows: readonly Rfq[], acting: RfqCaller, filter: RfqPageFilter): void {
+  if (rows.length > filter.limit + 1) throw RastaError.internal('RFQ page is inconsistent');
+  let upperBound = filter.cursor;
+  for (const row of rows) {
+    assertOwnedBy(row, acting, 'Rfq');
+    if (
+      !row.id?.trim() ||
+      (upperBound !== undefined && row.id >= upperBound) ||
+      (filter.status !== undefined && row.status !== filter.status)
+    ) {
+      throw RastaError.internal('RFQ page is inconsistent');
+    }
+    upperBound = row.id;
+  }
 }
 
 function page<T, V>(rows: readonly (T & { id: string })[], limit: number, view: (row: T) => V) {
