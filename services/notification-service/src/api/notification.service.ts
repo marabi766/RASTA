@@ -128,10 +128,11 @@ export class NotificationApiService {
       return toNotificationView(before);
     }
 
-    const row = await this.repository.markRead(actor, id, new Date());
+    const result = await this.repository.markRead(actor, id, new Date());
+    const row = result?.row ?? null;
     requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.readAt === null) throw RastaError.notFound('Notification', id);
-    this.recordTransition(actor, IN_APP_TRANSITIONS.READ, row.id);
+    if (result?.updated) this.recordTransition(actor, IN_APP_TRANSITIONS.READ, row.id);
     return toNotificationView(row);
   }
 
@@ -143,10 +144,11 @@ export class NotificationApiService {
       return toNotificationView(before);
     }
 
-    const row = await this.repository.dismiss(actor, id, new Date());
+    const result = await this.repository.dismiss(actor, id, new Date());
+    const row = result?.row ?? null;
     requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.dismissedAt === null) throw RastaError.notFound('Notification', id);
-    this.recordTransition(actor, IN_APP_TRANSITIONS.DISMISSED, row.id);
+    if (result?.updated) this.recordTransition(actor, IN_APP_TRANSITIONS.DISMISSED, row.id);
     return toNotificationView(row);
   }
 

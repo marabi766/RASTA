@@ -1,13 +1,17 @@
 import { parseProvinceProfile } from '@rasta/config';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { rulesForProfile } from '../rules/rules';
-import type { InboxRow, InAppRepository } from './in-app.repository';
+import type { EventPublisher } from '../events/publisher';
+import { notificationInAppTransitionsTotal } from '../observability/metrics';
+import type { PrismaService } from '../prisma/prisma.service';
+import { InAppRepository, type InboxRow } from './in-app.repository';
 import { NotificationApiService } from './notification.service';
+import { notificationViewSchema } from './notification.view';
 import { decodeCursor, encodeCursor } from './notification.cursor';
 import type { ScrubbedLogger } from '../logging/scrub';
 
 /**
- * The service with the repository faked. What is proven here is the shape of
+ * The service with synthetic data. What is proven here is the shape of
  * each answer and the idempotency/404 decisions; the ownership predicate
  * itself is proven against PostgreSQL in `test/api.int-spec.ts`.
  */
@@ -77,17 +81,21 @@ function fake(rows: InboxRow[]) {
     markRead: jest.fn(async (_actor: unknown, id: string, now: Date) => {
       record('markRead', [id]);
       const found = rows.find((r) => r.id === id);
-      if (found && found.readAt === null) found.readAt = now;
-      return found ?? null;
+      if (!found) return null;
+      const updated = found.readAt === null;
+      if (updated) found.readAt = now;
+      return { row: found, updated };
     }),
     dismiss: jest.fn(async (_actor: unknown, id: string, now: Date) => {
       record('dismiss', [id]);
       const found = rows.find((r) => r.id === id);
-      if (found && found.dismissedAt === null) {
+      if (!found) return null;
+      const updated = found.dismissedAt === null;
+      if (updated) {
         found.dismissedAt = now;
         found.readAt ??= now;
       }
-      return found ?? null;
+      return { row: found, updated };
     }),
     markAllRead: jest.fn(async (_actor: unknown, now: Date) => {
       let n = 0;
@@ -116,6 +124,7 @@ describe('NotificationApiService', () => {
     jest.useFakeTimers({ now });
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -211,7 +220,7 @@ describe('NotificationApiService', () => {
       const { repository } = fake([row()]);
       const log = logger();
       const service = new NotificationApiService(repository, log, parts);
-      jest.mocked(repository[operation]).mockResolvedValue(row());
+      jest.mocked(repository[operation]).mockResolvedValue({ row: row(), updated: false });
       await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
       expect(log.lines).toEqual([]);
     },
@@ -239,13 +248,18 @@ describe('NotificationApiService', () => {
           const { repository } = fake([row()]);
           const log = logger();
           const service = new NotificationApiService(repository, log, parts);
-          jest
-            .mocked(repository[operation])
-            .mockResolvedValue(
-              row({ readAt: now, dismissedAt: operation === 'dismiss' ? now : null, ...fields }),
-            );
-          await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
-          expect(repository[operation]).toHaveBeenCalledTimes(1);
+          for (const updated of [true, false]) {
+            jest.mocked(repository[operation]).mockResolvedValue({
+              row: row({
+                readAt: now,
+                dismissedAt: operation === 'dismiss' ? now : null,
+                ...fields,
+              }),
+              updated,
+            });
+            await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
+          }
+          expect(repository[operation]).toHaveBeenCalledTimes(2);
           expect(log.lines).toEqual([]);
         },
       );
@@ -376,6 +390,73 @@ describe('NotificationApiService', () => {
     expect(calls.markRead).toHaveLength(1);
     expect(log.lines.filter((l) => l.includes('READ by'))).toHaveLength(1);
   });
+
+  it.each([
+    ['markRead', 'READ', null],
+    ['dismiss', 'DISMISSED', null],
+    ['dismiss', 'DISMISSED', new Date(now.getTime() - 1)],
+  ] as const)(
+    'records only the winning %s when both requests see the same stale row (%s, readAt=%s)',
+    async (operation, transition, readAt) => {
+      // Both pre-reads take independent snapshots before either conditional update.
+      // Keep the clock fixed so timestamps cannot distinguish the two requests.
+      const stored = row({ readAt });
+      const findFirst = jest.fn(async () => ({ ...stored }));
+      type Timestamps = Partial<Pick<InboxRow, 'readAt' | 'dismissedAt'>>;
+      const updateMany = jest.fn(
+        async ({ where, data }: { where: Timestamps; data: Timestamps }) => {
+          if (
+            (where.readAt === null && stored.readAt !== null) ||
+            (where.dismissedAt === null && stored.dismissedAt !== null)
+          ) {
+            return { count: 0 };
+          }
+          Object.assign(stored, data);
+          return { count: 1 };
+        },
+      );
+      const client = { inAppNotification: { findFirst, updateMany } };
+      const prisma = {
+        client,
+        transaction: jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client)),
+      };
+      const enqueue = jest.fn();
+      const repository = new InAppRepository(
+        prisma as unknown as PrismaService,
+        { enqueue } as unknown as EventPublisher,
+        parts,
+      );
+      const increment = jest
+        .spyOn(notificationInAppTransitionsTotal, 'inc')
+        .mockImplementation(() => {});
+      const winner = logger();
+      const loser = logger();
+      const request = (log: ScrubbedLogger) =>
+        asUser(() => new NotificationApiService(repository, log, parts)[operation](stored.id));
+
+      const [first, second] = await Promise.all([request(winner), request(loser)]);
+      expect(prisma.transaction).toHaveBeenCalledTimes(2);
+      expect(second).toEqual(first);
+      expect(notificationViewSchema.parse(first)).toMatchObject({
+        state: transition,
+        readAt: (readAt ?? now).toISOString(),
+        dismissedAt: operation === 'dismiss' ? now.toISOString() : null,
+      });
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        client,
+        expect.objectContaining({
+          eventName: `NOTIFICATION_${transition}`,
+          aggregateId: stored.id,
+        }),
+      );
+      expect(increment.mock.calls).toEqual([[{ transition }]]);
+      expect(winner.lines).toEqual([
+        `In-app notification ${stored.id} ${transition} by USR_A in ORG_A`,
+      ]);
+      expect(loser.lines).toEqual([]);
+    },
+  );
 
   it('dismisses once, setting readAt too, and keeps the original readAt of an already-read row', async () => {
     const readAt = new Date('2026-09-17T07:00:00.000Z');

@@ -276,10 +276,13 @@ describe('in-app transactional readback', () => {
         readAt: retry,
         dismissedAt: operation === 'dismiss' ? retry : null,
       };
-      await expect(repository[operation](actor, id, retry)).resolves.toEqual(expected);
+      await expect(repository[operation](actor, id, retry)).resolves.toEqual({
+        row: expected,
+        updated: true,
+      });
       await expect(
         repository[operation](actor, id, new Date(retry.getTime() + 1)),
-      ).resolves.toEqual(expected);
+      ).resolves.toEqual({ row: expected, updated: false });
       expect(stored()).toEqual(expected);
       expect(outbox).toHaveLength(1);
       expect(outbox[0]).toMatchObject({
@@ -329,9 +332,13 @@ describe('in-app transactional readback', () => {
     await expect(repository.dismiss(actor, id, now)).rejects.toMatchObject(missing);
     expect(stored()).toEqual({ ...original, readAt: earlier });
     const dismissed = { ...original, readAt: earlier, dismissedAt: now };
-    await expect(repository.dismiss(actor, id, now)).resolves.toEqual(dismissed);
-    await expect(repository.dismiss(actor, id, retry)).resolves.toEqual(dismissed);
-    await expect(repository.markRead(actor, id, retry)).resolves.toEqual(dismissed);
+    await expect(repository.dismiss(actor, id, now)).resolves.toEqual({
+      row: dismissed,
+      updated: true,
+    });
+    const unchanged = { row: dismissed, updated: false };
+    await expect(repository.dismiss(actor, id, retry)).resolves.toEqual(unchanged);
+    await expect(repository.markRead(actor, id, retry)).resolves.toEqual(unchanged);
     expect(outbox).toHaveLength(1);
     expect(outbox[0]).toMatchObject({ payload: { markedReadByDismissal: false } });
   });
