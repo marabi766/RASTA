@@ -99,6 +99,27 @@ function daysWording(days: number): string {
   return `${fa(Math.abs(days))} روز از انقضا گذشته`;
 }
 
+const MS_PER_MINUTE = 60_000;
+const MINUTES_PER_HOUR = 60;
+const HOURS_PER_DAY = 24;
+
+/** Eligible policies are still in force. Never round their remaining cover up. */
+function remainingCoverage(validTo: string, now: Date): string {
+  const totalMinutes = Math.floor((Date.parse(validTo) - now.getTime()) / MS_PER_MINUTE);
+  if (totalMinutes < 1) return 'کمتر از یک دقیقه';
+  const totalHours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
+  const days = Math.floor(totalHours / HOURS_PER_DAY);
+  const hours = totalHours % HOURS_PER_DAY;
+  const minutes = totalMinutes % MINUTES_PER_HOUR;
+  return [
+    days && `${fa(days)} روز`,
+    hours && `${fa(hours)} ساعت`,
+    minutes && `${fa(minutes)} دقیقه`,
+  ]
+    .filter(Boolean)
+    .join(' و ');
+}
+
 function Pair({ term, children }: { term: string; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-0.5">
@@ -253,29 +274,21 @@ function PolicyList({
     unavailable: policy.verification?.result === 'UNAVAILABLE',
     link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now),
   }));
-  const readyCount = rows.filter(({ link }) => link !== null).length;
+  // Keep history intact. DOM order in the ready view also sets keyboard and reading order.
+  const ready = rows
+    .filter(({ link }) => link !== null)
+    .sort(({ policy: a }, { policy: b }) => {
+      const byExpiry = Date.parse(a.validTo) - Date.parse(b.validTo);
+      if (byExpiry !== 0) return byExpiry;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
   // A missing legacy result says nothing about fixture availability.
   const hasVerification = policies.some((policy) => policy.verification !== undefined);
   const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
   const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
-  const list = (
-    <ul
-      className={`flex flex-col gap-4 ${
-        readyCount === 0
-          ? 'peer-has-[.ready:checked]:hidden'
-          : 'peer-has-[.ready:checked]:[&>li[data-renewal-ready=false]]:hidden'
-      } ${
-        mismatchCount === 0
-          ? 'peer-has-[.mismatch:checked]:hidden'
-          : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
-      } ${
-        unavailableCount === 0
-          ? 'peer-has-[.unavailable:checked]:hidden'
-          : 'peer-has-[.unavailable:checked]:[&>li[data-unavailable=false]]:hidden'
-      }`}
-      data-testid="policy-list"
-    >
-      {rows.map(({ policy, link, mismatch, unavailable }) => {
+  const policyItems = (items: typeof rows, view: 'history' | 'ready'): ReactNode => (
+    <>
+      {items.map(({ policy, link, mismatch, unavailable }) => {
         const window =
           policy.status === 'ACTIVE'
             ? validityWindowOf(policy.validFrom, policy.validTo, now)
@@ -315,14 +328,25 @@ function PolicyList({
             </div>
             <dl className="grid gap-3 sm:grid-cols-2">
               <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
-              <Pair term="دورهٔ بیمه‌نامه">
-                {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
-                {window === 'CURRENT' ? (
-                  <span className="block text-content-muted">
-                    {daysWording(policy.daysUntilExpiry)}
-                  </span>
-                ) : null}
-              </Pair>
+              {view === 'ready' ? (
+                <>
+                  <Pair term="زمان باقی‌مانده از پوشش">
+                    <strong>{remainingCoverage(policy.validTo, now)}</strong>
+                  </Pair>
+                  <Pair term="دورهٔ بیمه‌نامه">
+                    <PolicyPeriod policy={policy} />
+                  </Pair>
+                </>
+              ) : (
+                <Pair term="دورهٔ بیمه‌نامه">
+                  {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
+                  {window === 'CURRENT' ? (
+                    <span className="block text-content-muted">
+                      {daysWording(policy.daysUntilExpiry)}
+                    </span>
+                  ) : null}
+                </Pair>
+              )}
               <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
               {policy.verification ? (
                 <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
@@ -378,6 +402,22 @@ function PolicyList({
           </li>
         );
       })}
+    </>
+  );
+  const list = (
+    <ul
+      className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden ${
+        mismatchCount === 0
+          ? 'peer-has-[.mismatch:checked]:hidden'
+          : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
+      } ${
+        unavailableCount === 0
+          ? 'peer-has-[.unavailable:checked]:hidden'
+          : 'peer-has-[.unavailable:checked]:[&>li[data-unavailable=false]]:hidden'
+      }`}
+      data-testid="policy-list"
+    >
+      {policyItems(rows, 'history')}
     </ul>
   );
   if (!quoteLinks && !hasVerification) return list;
@@ -388,7 +428,7 @@ function PolicyList({
         <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
         <PolicyView value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
         {quoteLinks ? (
-          <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={readyCount} />
+          <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={ready.length} />
         ) : null}
         {hasVerification ? (
           <>
@@ -401,7 +441,16 @@ function PolicyList({
           </>
         ) : null}
       </fieldset>
-      {quoteLinks && readyCount === 0 ? (
+      {ready.length > 0 ? (
+        <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
+          <h3 className="mb-3 font-medium text-content" id="renewal-order">
+            تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا
+          </h3>
+          <ol aria-labelledby="renewal-order" className="flex flex-col gap-4">
+            {policyItems(ready, 'ready')}
+          </ol>
+        </div>
+      ) : quoteLinks ? (
         <div className="hidden peer-has-[.ready:checked]:block">
           <EmptyState
             title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"
