@@ -27,8 +27,8 @@ import {
   type SubmitReviewDto,
 } from './dto';
 import { OrderService, toView } from './order.service';
-import { orderFulfilledPayload } from '../events/events';
-import type { Fulfillment } from '../generated/prisma';
+import { MARKETPLACE_EVENTS, orderDisputedPayload, orderFulfilledPayload } from '../events/events';
+import type { Fulfillment, Prisma } from '../generated/prisma';
 import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import type { OrderSagaClient } from '../temporal/saga.client';
@@ -628,7 +628,11 @@ describe('POST /orders — supplier standing at placement', () => {
           ...data,
         })),
       },
-      orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+      orderDispute: {
+        create: jest.fn<unknown, [{ data: Prisma.OrderDisputeUncheckedCreateInput }]>(),
+        findFirst: jest.fn(),
+        update: jest.fn(),
+      },
     };
     // A fresh placement must read back the generated identities, including
     // the parent and buyer on each line. Other commands use the fixture above.
@@ -2108,26 +2112,44 @@ describe('POST /orders — supplier standing at placement', () => {
     );
   });
 
+  it.each([
+    ['missing row', null],
+    ['id', { id: 'DSP_OTHER' }],
+    ['orderId', { orderId: 'ORD_OTHER' }],
+    ['organizationId', { organizationId: VICTIM_ORG }],
+    ['origin', { raisedFromStatus: 'FUNDS_HELD' }],
+    ['missing origin', { raisedFromStatus: null }],
+    ['status', { status: 'RESOLVED_REFUND' }],
+    ['reason', { reason: 'Different private reason' }],
+    ['actor', { raisedBy: 'USR_OTHER' }],
+  ] as const)('rejects a bad dispute insert (%s) before moving the order', async (_, mismatch) => {
+    const { h, raise } = disputeCommands('CONFIRMED');
+    // Mutate Prisma's input too, so comparing against the same object cannot pass.
+    h.tx.orderDispute.create.mockImplementationOnce(
+      ({ data }) => mismatch && Object.assign(data, { raisedFromStatus: 'CONFIRMED' }, mismatch),
+    );
+    const complete = jest.spyOn(h.store, 'complete');
+    await expect(raise(KEY)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.order.update).not.toHaveBeenCalled();
+    expect(h.repository.recordHistory).not.toHaveBeenCalled();
+    expect(h.events.enqueue).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    expect(h.receipt()).toBeUndefined();
+    expect(h.saga.signal).not.toHaveBeenCalled();
+  });
+
   it('refuses to complete a claim when the loaded order names a different dispute', async () => {
-    const h = placement();
-    Object.assign(h.row, { status: 'CONFIRMED' });
-    h.tx.orderDispute.create.mockResolvedValueOnce({ id: 'DSP_CREATED' });
+    const { h, raise } = disputeCommands('CONFIRMED');
     h.tx.order.findUnique.mockResolvedValueOnce({
       ...h.row,
       status: 'DISPUTED',
       disputes: [{ id: 'DSP_OTHER' }],
     });
     const complete = jest.spyOn(h.store, 'complete');
-    await expect(
-      as(BUYER_ORG, () =>
-        h.controller.dispute(
-          OWN_ORDER,
-          { reason: 'The delivered parts do not match the order.' },
-          KEY,
-        ),
-      ),
-    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(raise(KEY)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.order.findUnique).toHaveBeenCalledTimes(1);
     expect(complete).not.toHaveBeenCalled();
     expect(h.receipt()).toBeUndefined();
     expect(h.saga.signal).not.toHaveBeenCalled();
@@ -2136,8 +2158,8 @@ describe('POST /orders — supplier standing at placement', () => {
   function disputeCommands(status: WaitingStage) {
     const h = waitingOrder(status);
     const history = new Map<string, { id: string; raisedFromStatus: string; status: string }>();
-    h.tx.orderDispute.create.mockImplementation(({ data }: { data: { id: string } }) => {
-      const dispute = { id: data.id, raisedFromStatus: h.row.status, status: 'OPEN' };
+    h.tx.orderDispute.create.mockImplementation(({ data }) => {
+      const dispute = { status: 'OPEN', ...data, raisedFromStatus: h.row.status };
       history.set(data.id, dispute);
       Object.assign(h.row, { disputes: [dispute] });
       return dispute;
@@ -2170,6 +2192,32 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     return { h, raise, resolve, reason };
   }
+
+  it('publishes the persisted buyer dispute once across a retry', async () => {
+    const { h, raise, reason } = disputeCommands('CONFIRMED');
+    const filed = await raise(KEY);
+    await expect(raise(KEY)).resolves.toStrictEqual(filed);
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    const { id } = h.tx.orderDispute.create.mock.calls[0]![0].data;
+    expect(id).toMatch(/^DSP_/);
+    expect(filed.openDisputeId).toBe(id);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+    const [tx, event] = h.events.enqueue.mock.calls[0]!;
+    expect(tx).toBe(h.tx);
+    expect(event).toMatchObject({
+      eventName: MARKETPLACE_EVENTS.ORDER_DISPUTED,
+      aggregateId: OWN_ORDER,
+      organizationId: BUYER_ORG,
+    });
+    expect(orderDisputedPayload.parse(event.payload)).toMatchObject({
+      orderId: OWN_ORDER,
+      buyerOrganizationId: BUYER_ORG,
+      supplierOrganizationId: seller,
+      disputeId: id,
+      reason,
+      raisedBy: `USR-${BUYER_ORG}`,
+    });
+  });
 
   it.each([
     ['FUNDS_HELD', 'SETTLE'],
