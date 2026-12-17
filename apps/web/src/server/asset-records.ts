@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   amountMinorSchema,
@@ -385,6 +385,7 @@ const simulationReceipt = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
     reference: z.templateLiteral(['SIM-', z.uuidv4()]),
+    receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
@@ -524,18 +525,20 @@ type ReviewFailure =
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
 
+type ReviewedTerms = {
+  sample: Sample;
+  window: InsuranceComparison['window'];
+  offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
+};
+
 export type InsuranceSimulationResult =
-  ReviewFailure | { kind: 'SIMULATED' | 'UNVERIFIED' } | { kind: 'RETRY'; confirmation: string };
+  | ReviewFailure
+  | ({ kind: 'SIMULATED' } & ReviewedTerms)
+  | { kind: 'UNVERIFIED' }
+  | { kind: 'RETRY'; confirmation: string };
 
 export type InsuranceReviewResult =
-  | ReviewFailure
-  | {
-      kind: 'REVIEWED';
-      confirmation?: string;
-      sample: Sample;
-      window: InsuranceComparison['window'];
-      offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
-    };
+  ReviewFailure | ({ kind: 'REVIEWED'; confirmation?: string } & ReviewedTerms);
 
 export async function reviewInsuranceQuote(
   session: WebSession,
@@ -598,7 +601,8 @@ export async function confirmInsuranceSimulation(
   if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
     return undefined;
   const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
-  if (!selection || selection.assetId !== assetId) return undefined;
+  const organizationId = actingOrganizationId(session);
+  if (!selection || selection.assetId !== assetId || organizationId === null) return undefined;
 
   // Rebuild the command from a scoped read. The signed digest also covers overlap.
   const quotes = await readInsuranceQuotes(session, assetId);
@@ -610,16 +614,42 @@ export async function confirmInsuranceSimulation(
   if (offer.status !== 'AVAILABLE' || termsDigest(quotes.data, sample) !== terms)
     return { kind: 'CHANGED' };
 
+  const reviewed = { sample, window: quotes.data.window, offer };
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
-    body: { selection: { kind: 'REVIEWED', sample, window: quotes.data.window, offer } },
+    body: { selection: { kind: 'REVIEWED', ...reviewed }, receipt: 'BOUND_V1' },
     submissionId,
     schema: simulationReceipt,
     mapping: { paths: {} },
   });
   switch (result.kind) {
-    case 'CREATED':
-      return { kind: result.data.status };
+    case 'CREATED': {
+      if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+      // Match the asset API's BOUND_V1 tuple. Only the rechecked terms cross
+      // the server action boundary, never the proof or provider reference.
+      const { window } = reviewed;
+      const expected = createHmac('sha256', session.accessToken)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            organizationId,
+            assetId,
+            submissionId,
+            result.data.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
+        return retry;
+      return { kind: 'SIMULATED', ...reviewed };
+    }
     case 'FORBIDDEN':
     case 'NOT_FOUND':
       return undefined;

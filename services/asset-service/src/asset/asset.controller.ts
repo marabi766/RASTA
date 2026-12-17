@@ -45,12 +45,13 @@ import {
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
-import { simulationSchema, type Simulation } from '../insurance/new-sale-attempt-store';
 import { insuranceSimulationQuerySchema } from '../insurance/new-sale-issuance';
 import {
   InsuranceSimulations,
   simulationRequestSchema,
+  simulationResponseSchema,
   type SimulationRequest,
+  type SimulationResponse,
 } from '../insurance/renewal-issuance';
 import { ClaimService, type ClaimReceipt } from '../insurance/claim.service';
 import {
@@ -229,18 +230,20 @@ export class AssetController {
   @ApiOperation({
     summary: 'Simulate a reviewed offer or check renewal status using fixtures only',
     description:
-      'Submit the exact window and available offer from insurance-quotes. Send selection alone for a new sale. For renewal include renewalPolicyId, ownershipGeneration and operation RENEWAL_SIMULATION. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy or collects payment.',
+      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. For renewal include renewalPolicyId, ownershipGeneration and operation RENEWAL_SIMULATION. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
   })
   @ApiOkResponse({
-    schema: simulationSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
+    schema: simulationResponseSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
   })
   simulateInsurance(
     @Param('id', zodPipe(assetIdSchema)) id: string,
     @Headers('idempotency-key') key: string | undefined,
     @ValidatedBody(simulationRequestSchema) body: SimulationRequest,
     @ValidatedQuery(insuranceSimulationQuerySchema) _query: Record<string, never>,
-  ): Promise<Simulation> {
-    return this.simulations.run(id, requiredIdempotencyKey(key), body);
+    @Headers('authorization') authorization?: string,
+  ): Promise<SimulationResponse> {
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    return this.simulations.run(id, requiredIdempotencyKey(key), body, token);
   }
 
   @Get(':id/insurance-policies')

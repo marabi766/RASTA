@@ -158,8 +158,6 @@ function RenewalComparison({
 
 function reviewMessage(state: InsuranceReviewState): string | null {
   switch (state.kind) {
-    case 'SIMULATED':
-      return 'فقط شبیه‌سازی پیشنهاد انجام شد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
     case 'UNVERIFIED':
       return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
     case 'RETRY':
@@ -221,6 +219,11 @@ function OfferReview({
   const selected = picked ?? (requireSelection ? undefined : choices[0]);
   const chooseOffer = renewal || requireSelection;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
+  const simulated =
+    state.kind === 'SIMULATED' &&
+    !renewal &&
+    choices.includes(state.sample) &&
+    (!chooseOffer || state.sample === selected);
   const confirmation = !renewal && (reviewed || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
   return (
@@ -264,7 +267,7 @@ function OfferReview({
       ) : null}
       <div className="grid gap-3 sm:grid-cols-2">
         {choices.map((id) =>
-          !message && (!chooseOffer || id === selected) ? (
+          !message && !simulated && (!chooseOffer || id === selected) ? (
             <form key={id} action={action}>
               <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
               <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
@@ -290,9 +293,16 @@ function OfferReview({
               </a>
             )}
           </div>
-        ) : reviewed ? (
+        ) : reviewed || simulated ? (
           <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
-            <h4 className="font-bold">شرایط آزمایشی {samples[state.sample]}</h4>
+            <h4 className="font-bold">
+              {simulated ? 'رسید شبیه‌سازی' : 'شرایط آزمایشی'} {samples[state.sample]}
+            </h4>
+            {simulated && (
+              <Alert tone="info">
+                هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
+              </Alert>
+            )}
             <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
             <p>
               از <Identifier>{formatJalaliDateTime(state.window.validFrom)}</Identifier> تا{' '}

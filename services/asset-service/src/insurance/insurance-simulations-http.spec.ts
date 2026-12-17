@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -15,6 +16,7 @@ import { ClaimService } from './claim.service';
 import { FixtureInsuranceComparison } from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
+import { simulationResponseSchema } from './renewal-issuance';
 
 const assetId = 'AST_01J00000000000000000000000';
 const path = `/v1/assets/${assetId}/insurance-simulations`;
@@ -156,6 +158,51 @@ describe('POST insurance-simulations', () => {
     });
   });
 
+  it.each(['sampleA', 'sampleB'] as const)(
+    'binds a confirmed %s receipt to the authenticated request on replay',
+    async (sample) => {
+      const offer = offers[sample];
+      if (offer.status !== 'AVAILABLE') throw new Error('Expected available fixture');
+      const reviewed = { ...selection, sample, offer };
+      const body = { selection: reviewed, receipt: 'BOUND_V1' };
+      const token = 'sample-credential';
+      const submit = () => post().set('Authorization', `Bearer ${token}`).send(body).expect(200);
+      await post().send(body).expect(401);
+      await post()
+        .set('Authorization', `Bearer ${token}`)
+        .set('test-org', 'org-b')
+        .send(body)
+        .expect(404);
+      expect(simulate).not.toHaveBeenCalled();
+      const result = simulationResponseSchema.parse((await submit()).body);
+      if (result.status !== 'SIMULATED') throw new Error('Missing fixture result');
+      const proof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            'org-a',
+            assetId,
+            key,
+            result.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      expect(result).toHaveProperty('receiptProof', proof);
+      expect((await submit()).body).toEqual(result);
+      await post()
+        .send({ selection: reviewed })
+        .expect(200, { status: result.status, reference: result.reference });
+      expect(simulate).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('rejects altered prices and expired windows without consuming the key', async () => {
     const offer = { ...selection.offer, premiumMinor: '9999999999' };
     const stale = quotes.compare(new Date('2028-02-27T15:00:00Z'));
@@ -217,7 +264,10 @@ describe('POST insurance-simulations', () => {
 
   it('keeps an uncertain dispatch unverified and never sends it again', async () => {
     simulate.mockRejectedValueOnce(new Error('private fixture detail'));
-    await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
+    await post()
+      .set('Authorization', 'Bearer sample-credential')
+      .send({ selection, receipt: 'BOUND_V1' })
+      .expect(200, { status: 'UNVERIFIED' });
     await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
     expect(simulate).toHaveBeenCalledTimes(1);
   });

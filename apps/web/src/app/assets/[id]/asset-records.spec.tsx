@@ -12,7 +12,7 @@ import {
 import { AssetRecords } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { formatJalaliDateTime } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
 
@@ -941,40 +941,70 @@ describe('fixture comparison', () => {
   });
 
   it.each([
-    ['SIMULATED', 'فقط شبیه‌سازی پیشنهاد انجام شد.'],
-    ['UNVERIFIED', 'پاسخ شبیه‌ساز تأیید نشد.'],
+    ['SIMULATED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
+    ['SIMULATED', 'sampleB', 'بیمه‌گر نمونهٔ ب'],
+    ['UNVERIFIED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
   ] as const)(
-    'keeps %s distinct from payment or issued coverage after an explicit retry',
-    async (kind, message) => {
+    'shows only verified terms for %s on %s after an explicit retry',
+    async (kind, sample, label) => {
       const confirmation = 'signed-confirmation';
+      const terms = { sample, window: bothAvailable.window, offer: bothAvailable.offers[sample] };
       const action = jest
         .mocked(submitInsuranceReview)
         .mockClear()
         .mockResolvedValueOnce({
           kind: 'REVIEWED',
-          sample: 'sampleA',
-          window: comparison.window,
-          offer: comparison.offers.sampleA,
+          ...terms,
           confirmation,
         })
         .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
-        .mockResolvedValueOnce({ kind });
-      render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
+        .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind });
+      const review = {
+        ...selectable.review,
+        tokens: { sampleA: 'selection', sampleB: 'second-selection' },
+      };
+      render(
+        <AssetRecords
+          {...renewalProps}
+          renewal={undefined}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+          quotes={{ ...ok(bothAvailable), review }}
+        />,
+      );
       const section = within(screen.getByRole('region', { name: title }));
-      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      fireEvent.click(section.getByRole('radio', { name: label }));
+      fireEvent.click(section.getByRole('button', { name: `بررسی پیشنهاد ${label}` }));
       const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' });
       expect(section.getByText(/این تأیید فقط برای شبیه‌سازی است/)).toBeInTheDocument();
       expect(action).toHaveBeenCalledTimes(1);
       fireEvent.click(confirm);
-      fireEvent.click(
-        await section.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' }),
-      );
-      expect(
-        await section.findByText(
-          `${message} هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.`,
-        ),
-      ).toBeInTheDocument();
+      const retry = await section.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' });
+      expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه/)).toBeNull();
+      fireEvent.click(retry);
+      const disclaimer = 'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
+      if (kind === 'SIMULATED') {
+        expect(
+          await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` }),
+        ).toBeVisible();
+        expect(section.getByText(disclaimer)).toBeVisible();
+        expect(section.getByText(/پوشش پیشنهادی .*شخص ثالث/)).toBeVisible();
+        expect(section.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
+        expect(section.getByText(formatJalaliDateTime(terms.window.validTo))).toBeVisible();
+        expect(
+          section.getByText(`حق بیمهٔ نمونه ${formatMoney(terms.offer.premiumMinor)}`),
+        ).toBeVisible();
+        expect(
+          section.getByText(`فرانشیز نمونه ${formatMoney(terms.offer.deductibleMinor)}`),
+        ).toBeVisible();
+      } else {
+        expect(await section.findByText(`پاسخ شبیه‌ساز تأیید نشد. ${disclaimer}`)).toBeVisible();
+        expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      }
       expect(section.queryByRole('button')).toBeNull();
+      if (kind === 'SIMULATED') {
+        fireEvent.click(section.getByRole('radio', { checked: false }));
+        expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      }
       expect(action).toHaveBeenCalledTimes(3);
       for (const [assetId, renewalId, , form] of action.mock.calls.slice(1)) {
         expect(assetId).toBe(quoteLinks.assetId);

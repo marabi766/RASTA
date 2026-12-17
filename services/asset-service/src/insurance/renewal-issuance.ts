@@ -1,12 +1,13 @@
+import { createHmac } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { z } from 'zod';
 import { isoDateTime } from '@rasta/contracts';
-import { getContext, RastaError } from '@rasta/nest-common';
+import { getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { InsuranceService } from './insurance.service';
-import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
+import { NewSaleAttemptStore, simulationSchema, type Simulation } from './new-sale-attempt-store';
 import { insuranceQuoteQuerySchema } from './insurance-quotes';
 import {
   FixtureIssuanceAdapter,
@@ -74,10 +75,15 @@ const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).
 // The original strict new-sale body remains valid. Partial renewal commands
 // must never fall through to a new sale.
 export const simulationRequestSchema = z.union([
-  insuranceSimulationBodySchema.extend({ selection }),
+  insuranceSimulationBodySchema.extend({ selection, receipt: z.literal('BOUND_V1').optional() }),
   renewalBody,
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
+export const simulationResponseSchema = z.union([
+  ...simulationSchema.options,
+  simulationSchema.options[0].extend({ receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
+]);
+export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
 
 // Keep opaque fixture acknowledgements across requests on this replica. A
 // cache miss after eviction or restart leaves a timeout UNVERIFIED. Only the
@@ -120,9 +126,41 @@ export class InsuranceSimulations {
     }
   }
 
-  async run(assetId: string, idempotencyKey: string, body: SimulationRequest): Promise<Simulation> {
+  async run(
+    assetId: string,
+    idempotencyKey: string,
+    body: SimulationRequest,
+    token?: string,
+  ): Promise<SimulationResponse> {
     if (!('operation' in body)) {
-      return this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+      if (!body.receipt)
+        return this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+      if (!token) throw RastaError.unauthenticated('Missing bearer token');
+      const result = await this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+      if (result.status !== 'SIMULATED') return result;
+
+      // Bind only a confirmed outcome. The credential and proof stay out of the
+      // provider command, durable attempt and audit, including on replay.
+      const { sample, window, offer } = body.selection;
+      const receiptProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            getOrganizationId(),
+            assetId,
+            idempotencyKey,
+            result.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      return { ...result, receiptProof };
     }
     const { operation, ...review } = body;
     const command = { assetId, idempotencyKey, ...review };
