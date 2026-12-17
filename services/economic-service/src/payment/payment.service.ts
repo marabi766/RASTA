@@ -29,6 +29,7 @@ import {
   MOCK_PROVIDER_NAME,
   isMockReference,
   mockAuthorizationTerms,
+  mockCaptureFailureCode,
   UNSUPPORTED,
 } from './mock.provider';
 import type { PaymentProvider, RefundRequest } from './provider';
@@ -65,7 +66,7 @@ const topUpEvidence = {
 const simulatedDecline = z.strictObject({
   ...topUpEvidence,
   outcome: z.literal('FAILED'),
-  failureCode: z.enum([...MOCK_DIRECTIVE_CODES, UNSUPPORTED]).optional(),
+  failureCode: z.enum([...MOCK_DIRECTIVE_CODES, UNSUPPORTED]),
 });
 const simulatedAuthorization = z.discriminatedUnion('outcome', [
   z.strictObject({ ...topUpEvidence, outcome: z.literal('AUTHORIZED') }),
@@ -75,6 +76,17 @@ const simulatedCapture = z.discriminatedUnion('outcome', [
   z.strictObject({ ...topUpEvidence, outcome: z.literal('CAPTURED') }),
   simulatedDecline,
 ]);
+
+// A mock decline always names its exact directive code. Only a stage
+// without a failure directive can succeed.
+function matchesMockOutcome(
+  reply: z.infer<typeof simulatedAuthorization> | z.infer<typeof simulatedCapture>,
+  expectedFailure: string | undefined,
+): boolean {
+  return reply.outcome === 'FAILED'
+    ? reply.failureCode === expectedFailure
+    : expectedFailure === undefined;
+}
 
 type ConfirmedRefund = z.infer<typeof simulatedRefund>;
 
@@ -183,9 +195,10 @@ export class PaymentService {
     // The intent identifies the previous attempt. Its terms must still agree
     // with the independent request and the caller's own wallet.
     const intentId = existing?.id ?? `${ID_PREFIXES.payment}_${ulid()}`;
+    const terms = mockAuthorizationTerms(intentId, dto.instrument);
     const target: CaptureTarget = {
       intentId,
-      providerReference: mockAuthorizationTerms(intentId, dto.instrument).providerReference,
+      providerReference: terms.providerReference,
       organizationId,
       walletId,
       ledgerAccountId: wallet.ledgerAccountId,
@@ -247,7 +260,11 @@ export class PaymentService {
 
     this.assertTopUpProvider();
     const authorized = simulatedAuthorization.safeParse(authorizationReply);
-    if (!authorized.success || authorized.data.providerReference !== target.providerReference) {
+    if (
+      !authorized.success ||
+      authorized.data.providerReference !== target.providerReference ||
+      !matchesMockOutcome(authorized.data, terms.failureCode)
+    ) {
       throw RastaError.internal('Inconsistent authorization response');
     }
     const authorization = authorized.data;
@@ -257,7 +274,7 @@ export class PaymentService {
         organizationId,
         amountMinor,
         wallet.currency,
-        failureCodeFrom(authorization.failureCode, 'PROVIDER_DECLINED'),
+        authorization.failureCode,
         answer,
       );
     }
@@ -319,7 +336,11 @@ export class PaymentService {
 
     this.assertTopUpProvider();
     const captured = simulatedCapture.safeParse(captureReply);
-    if (!captured.success || captured.data.providerReference !== authorization.providerReference) {
+    if (
+      !captured.success ||
+      captured.data.providerReference !== target.providerReference ||
+      !matchesMockOutcome(captured.data, mockCaptureFailureCode(target.providerReference))
+    ) {
       throw RastaError.internal('Inconsistent capture response');
     }
     const capture = captured.data;
@@ -329,7 +350,7 @@ export class PaymentService {
         organizationId,
         amountMinor,
         wallet.currency,
-        failureCodeFrom(capture.failureCode, 'CAPTURE_DECLINED'),
+        capture.failureCode,
         answer,
       );
     }

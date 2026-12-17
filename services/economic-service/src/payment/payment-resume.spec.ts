@@ -753,7 +753,7 @@ function freshTopUp(): ReturnType<typeof retry> {
   return f;
 }
 
-function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean): void {
+function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean, suffix = ''): void {
   expect(f.intent).toMatchObject({
     organizationId,
     status: authorized ? 'AUTHORIZED' : 'CREATED',
@@ -761,7 +761,7 @@ function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean): v
     failureReason: null,
   });
   if (authorized) {
-    expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}` });
+    expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}${suffix}` });
   } else {
     expect(f.intent).not.toHaveProperty('providerReference');
     expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
@@ -805,6 +805,8 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
     { label: 'numeric reference', reply: { ...success, providerReference: 42 } },
     { label: 'blank reference', reply: { ...failed, providerReference: ' ' } },
     { label: 'contradictory success', reply: { ...success, failureCode: 'NOT_PERMITTED' } },
+    { label: 'unexpected decline', reply: { ...failed, failureCode: 'NOT_PERMITTED' } },
+    { label: 'unexplained decline', reply: failed },
     { label: 'malformed decline', reply: { ...failed, failureCode: [] } },
     { label: 'internal recovery code', reply: { ...failed, failureCode: CAPTURED_NOT_CREDITED } },
     { label: 'mismatched success', reply: { ...success, ...mismatch } },
@@ -830,15 +832,25 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
     expectPendingTopUp(f, authorized);
   });
 
-  it('keeps the safe fallback for a simulated decline without a code', async () => {
+  const instrument = authorized ? 'fail-capture:ISSUER_TIMEOUT' : 'fail:INSUFFICIENT_FUNDS';
+  const suffix = authorized ? `_${instrument}` : '';
+  it.each([
+    { label: 'false success', reply: success },
+    { label: 'missing failure code', reply: failed },
+    { label: 'wrong failure code', reply: { ...failed, failureCode: 'NOT_PERMITTED' } },
+  ])('leaves a matching reference unconfirmed on $label', async ({ reply }) => {
     const f = freshTopUp();
-    f.provider[stage].mockImplementation(topUpReply(failed));
-    await expect(f.request()).resolves.toMatchObject({
-      status: 'FAILED',
-      simulated: true,
-      failureReason: authorized ? 'CAPTURE_DECLINED' : 'PROVIDER_DECLINED',
+    f.provider[stage].mockImplementationOnce(async () => ({
+      ...reply,
+      providerReference: `mock_${f.intent.id}${suffix}`,
+    }));
+    const request = () => f.request(creator, '2500', instrument);
+    await expect(request()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: authorized ? 'Inconsistent capture response' : 'Inconsistent authorization response',
     });
-    expect(f.credit).not.toHaveBeenCalled();
+    await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+    expectPendingTopUp(f, authorized, suffix);
   });
 });
 

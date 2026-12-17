@@ -219,7 +219,7 @@ export class MockPaymentProvider implements PaymentProvider {
     // the reference the mock issued. Keeping the two calls' behaviour
     // consistent is what lets a test drive a capture failure without having to
     // thread a flag through the domain.
-    const failure = directive(request.providerReference, 'fail-capture');
+    const failure = mockCaptureFailureCode(request.providerReference);
     if (failure) {
       if (!current || current.status === 'AUTHORIZED') {
         this.states.set(request.providerReference, { status: 'FAILED' });
@@ -347,6 +347,11 @@ export class MockPaymentProvider implements PaymentProvider {
  * and a code may itself contain underscores.
  */
 const CARRIED_DIRECTIVES = ['fail-capture', 'fail-refund', 'lose-refund', 'hang-refund'] as const;
+
+/** Capture is determined by the canonical reference issued at authorization. */
+export function mockCaptureFailureCode(providerReference: string): string | undefined {
+  return directive(providerReference, 'fail-capture');
+}
 
 /**
  * Canonical mock reference for both issuance and independent reply checks.
