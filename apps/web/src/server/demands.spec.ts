@@ -22,6 +22,7 @@ import {
   fetchDemandAggregation,
   fetchDemands,
 } from './demands';
+import { provinceProfile } from './province';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
 
@@ -41,6 +42,11 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
+// Validate the deployment before any test changes the live discovery grants.
+beforeAll(() => {
+  expect(provinceProfile().modules).toContain('procurement');
+});
+
 const realFetch = global.fetch;
 afterEach(() => {
   global.fetch = realFetch;
@@ -58,14 +64,17 @@ const session = (organizationId = 'ORG-BUYER'): WebSession => ({
   issuedAt: 1_900_000_000,
 });
 const S = session();
+const DEMAND_ID = 'DMD_01J00000000000000000000001';
+const AGGREGATION_ID = 'AGG_01J00000000000000000000002';
+const OTHER_DEMAND_ID = 'DMD_01J00000000000000000000004';
 
 const demand = (over: Record<string, unknown> = {}) => ({
-  id: 'DMR_1',
+  id: DEMAND_ID,
   organizationId: 'ORG-BUYER',
   productId: 'PRD_01J00000000000000000000000',
   quantity: 12,
   status: 'SUBMITTED',
-  aggregationId: 'AGG_1',
+  aggregationId: AGGREGATION_ID,
   note: null,
   submittedAt: '2026-11-01T08:00:00.000Z',
   withdrawnAt: null,
@@ -75,7 +84,7 @@ const demand = (over: Record<string, unknown> = {}) => ({
 });
 
 const aggregation = (over: Record<string, unknown> = {}) => ({
-  id: 'AGG_1',
+  id: AGGREGATION_ID,
   organizationId: 'ORG-BUYER',
   productId: 'PRD_01J00000000000000000000000',
   status: 'OPEN',
@@ -143,7 +152,7 @@ describe('demand read access', () => {
   ] as const)('blocks both readers before gateway access when %s', async (_, profile, actor) => {
     process.env.RASTA_PROVINCE_PROFILE = profile;
     const { seen } = gateway(ok(demand()));
-    const results = await Promise.all([fetchDemands(actor), fetchDemand(actor, 'DMR_1')]);
+    const results = await Promise.all([fetchDemands(actor), fetchDemand(actor, DEMAND_ID)]);
     expect(seen).toHaveLength(0);
     expect(results).toEqual([{ kind: 'FORBIDDEN' }, { kind: 'FORBIDDEN' }]);
   });
@@ -152,7 +161,7 @@ describe('demand read access', () => {
     const lost = { ...S, organizationId: 'ORG-OTHER' };
     const { seen } = gateway(ok(demand()));
     await expect(fetchDemands(lost)).rejects.toThrow(UnresolvedSessionOrganization);
-    await expect(fetchDemand(lost, 'DMR_1')).rejects.toThrow(UnresolvedSessionOrganization);
+    await expect(fetchDemand(lost, DEMAND_ID)).rejects.toThrow(UnresolvedSessionOrganization);
     expect(seen).toHaveLength(0);
   });
 });
@@ -250,13 +259,13 @@ describe('the list', () => {
   it('a page holding another organization’s demand is refused whole — none of it is returned', async () => {
     gateway(
       ok({
-        items: [demand(), demand({ id: 'DMR_X', organizationId: 'ORG-OTHER' })],
+        items: [demand(), demand({ id: OTHER_DEMAND_ID, organizationId: 'ORG-OTHER' })],
         nextCursor: null,
       }),
     );
     const result = await fetchDemands(S);
     expect(result.kind).toBe('MALFORMED');
-    expect(JSON.stringify(result)).not.toContain('DMR_X');
+    expect(JSON.stringify(result)).not.toContain(OTHER_DEMAND_ID);
   });
 
   it('a refusal stays a refusal (unknown), never an empty list', async () => {
@@ -281,12 +290,16 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
   it('reads the demand and the aggregation it names with procurement alone', async () => {
     process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     const { seen } = gateway(ok(demand()), ok(aggregation()));
-    const read = await fetchDemand(S, 'DMR_1');
+    const read = await fetchDemand(S, DEMAND_ID);
     expect(read).toEqual({ kind: 'OK', data: demand() });
     expect(await fetchDemandAggregation(S, demand())).toEqual({ kind: 'OK', data: aggregation() });
+    expect(seen.map((call) => call.headers.get('x-organization-id'))).toEqual([
+      S.organizationId,
+      S.organizationId,
+    ]);
     expect(seen.map((call) => new URL(call.url).pathname)).toEqual([
-      '/v1/demand-requests/DMR_1',
-      '/v1/aggregations/AGG_1',
+      `/v1/demand-requests/${DEMAND_ID}`,
+      `/v1/aggregations/${AGGREGATION_ID}`,
     ]);
   });
 
@@ -301,22 +314,22 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
 
   it('another organization’s demand is absent — the service’s 404 …', async () => {
     gateway(problem(404, 'NOT_FOUND'));
-    expect(await fetchDemand(S, 'DMR_OTHER')).toEqual({ kind: 'NOT_FOUND' });
+    expect(await fetchDemand(S, OTHER_DEMAND_ID)).toEqual({ kind: 'NOT_FOUND' });
   });
 
   it('… and the same if the gateway ever answered it: nothing of it is returned', async () => {
-    gateway(ok(demand({ id: 'DMR_OTHER', organizationId: 'ORG-OTHER', note: 'secret' })));
-    expect(await fetchDemand(S, 'DMR_OTHER')).toEqual({ kind: 'NOT_FOUND' });
+    gateway(ok(demand({ id: OTHER_DEMAND_ID, organizationId: 'ORG-OTHER', note: 'secret' })));
+    expect(await fetchDemand(S, OTHER_DEMAND_ID)).toEqual({ kind: 'NOT_FOUND' });
   });
 
   it('an answer for another id than asked is absent too', async () => {
-    gateway(ok(demand({ id: 'DMR_2' })));
-    expect(await fetchDemand(S, 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
+    gateway(ok(demand({ id: OTHER_DEMAND_ID })));
+    expect(await fetchDemand(S, DEMAND_ID)).toEqual({ kind: 'NOT_FOUND' });
   });
 
   it.each([
     { organizationId: 'ORG-OTHER' },
-    { id: 'AGG_2' },
+    { id: 'AGG_01J00000000000000000000005' },
     { productId: 'PRD_01J00000000000000000000001' },
   ])('returns no quantities, settings or RFQ for a mismatched aggregation %j', async (fields) => {
     const issued = aggregation({
@@ -332,7 +345,7 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
 
   it('the same demand read by a session of another organization is absent', async () => {
     gateway(ok(demand()));
-    expect(await fetchDemand(session('ORG-OTHER'), 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
+    expect(await fetchDemand(session('ORG-OTHER'), DEMAND_ID)).toEqual({ kind: 'NOT_FOUND' });
   });
 
   it('never sends another organization’s demand link to the gateway', async () => {
@@ -346,23 +359,36 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     const rest: Record<string, unknown> = demand();
     delete rest.withdrawnAt;
     gateway(ok(rest));
-    expect((await fetchDemand(S, 'DMR_1')).kind).toBe('MALFORMED');
+    expect((await fetchDemand(S, DEMAND_ID)).kind).toBe('MALFORMED');
   });
 
-  it('escapes the id in the path', async () => {
+  it.each([
+    '../aggregations/AGG_1',
+    '..\\aggregations\\AGG_1',
+    `${DEMAND_ID}/../other`,
+    `${DEMAND_ID}/./other`,
+  ])('refuses a decoded dot segment in %s before sending credentials', async (id) => {
+    const { seen } = gateway(ok(demand()));
+    expect(await fetchDemand(S, id)).toStrictEqual({ kind: 'FORBIDDEN' });
+    expect(seen).toHaveLength(0);
+  });
+
+  it('keeps separators, query and fragment characters inside the escaped id', async () => {
     const { seen } = gateway(problem(404, 'NOT_FOUND'));
-    await fetchDemand(S, '../aggregations/AGG_1');
-    expect(new URL(seen[0]!.url).pathname).toBe('/v1/demand-requests/..%2Faggregations%2FAGG_1');
+    expect(await fetchDemand(S, `${DEMAND_ID}/other?limit=1#part`)).toStrictEqual({
+      kind: 'NOT_FOUND',
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.url).toBe(
+      `http://gateway.test:3000/v1/demand-requests/${DEMAND_ID}%2Fother%3Flimit%3D1%23part`,
+    );
   });
 });
 
 describe('the submission', () => {
   const BODY = { productId: 'PRD_01J00000000000000000000000', quantity: 12 };
   const DEADLINE = 1_767_225_600_000;
-  const created = demand({
-    id: 'DMD_01J00000000000000000000001',
-    aggregationId: 'AGG_01J00000000000000000000002',
-  });
+  const created = demand();
   const pinned = {
     ...S,
     accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
