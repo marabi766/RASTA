@@ -2013,7 +2013,7 @@ describe('provisional buyer evaluation', () => {
       status: 'SUBMITTED',
       content: {
         unitPriceMinor,
-        answers: [{ criterionCode: 'QUALITY', answer: 'private-answer' }],
+        answers: [{ criterionCode: 'QUALITY', answer: `private-answer-${quotationId}` }],
         note: 'private-note',
       },
     });
@@ -2026,14 +2026,19 @@ describe('provisional buyer evaluation', () => {
     const review = { rfqId: rfq.id, count: items.length, opened: true, items };
     const privateData = /ORG-[BCDE]|private-|ریال|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|۹٬۰۰۷|9007199254740993/;
     const reviewContent =
-      /rfq-bid-review|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات|پیش‌نویس دلیل انتخاب/;
+      /rfq-bid-review|rfq-ranked-answers|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات|پیش‌نویس دلیل انتخاب/;
 
-    function expectDraft(html: string, required: boolean): void {
+    function expectOnlyAnswer(html: string, quotationId: string): void {
+      expect(html.match(/private-[\w-]+/g)).toEqual([`private-answer-${quotationId}`]);
+    }
+
+    function expectDraft(html: string, required: boolean): string {
       const row = html.match(/<li id="rfq-ranked-quotation">([\s\S]*?)<\/li>/)?.[1];
       expect(row).toContain('پیش‌نویس دلیل انتخاب');
       expect(html.match(/<textarea\b/g)).toHaveLength(1);
       expect(row?.match(/<textarea[^>]*>/)?.[0]?.includes('aria-required="true"')).toBe(required);
       expect(row).not.toMatch(/<form|type="submit"/);
+      return row!;
     }
 
     function revealLinks(html: string): Query[] {
@@ -2261,8 +2266,96 @@ describe('provisional buyer evaluation', () => {
       answer(review);
       const html = await detail(selection);
       expect(reviewPanel(html)).toContain('رتبه اول مشترک');
-      expect(html).not.toMatch(/پیش‌نویس دلیل انتخاب|<textarea/);
+      expect(html).not.toMatch(/پیش‌نویس دلیل انتخاب|<textarea|rfq-ranked-answers|private-/);
     });
+
+    it.each([200, 403])(
+      'limits the rank-two draft to its audited answers (HTTP %i)',
+      async (status) => {
+        const quality = { ...rfq.criteria[0]!, weightBp: 5000 };
+        const request = {
+          ...frozen,
+          criteria: [quality, { ...quality, code: 'DELIVERY', label: 'زمان تحویل' }],
+        };
+        const ranking = {
+          ...matrix,
+          rows: [
+            { ...first, totalScaled: '10000000', tied: false },
+            { ...second, rank: 2, tied: false },
+            third,
+          ],
+        };
+        answer(request);
+        answer(ranking);
+        const ranks = await detail(query());
+        expect(ranks).not.toMatch(privateData);
+        const selection = revealLinks(ranks)[1]!;
+        answer(request);
+        answer(ranking);
+        answer(
+          {
+            ...review,
+            items: items.map((item) => ({
+              ...item,
+              content: {
+                ...item.content,
+                answers: [
+                  {
+                    criterionCode: 'DELIVERY',
+                    answer: item.quotationId === second.quotationId ? 'سه روز' : 'private-delivery',
+                  },
+                  {
+                    criterionCode: 'QUALITY',
+                    answer:
+                      item.quotationId === second.quotationId ? '<درجه دو>' : 'private-quality',
+                  },
+                ],
+              },
+            })),
+          },
+          status,
+        );
+        const html = await detail(selection);
+        expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual([
+          'GET',
+          'GET',
+          'GET',
+          'GET',
+          'GET',
+        ]);
+        expect(
+          gateway.mock.calls.filter(([url]) => String(url).endsWith('/quotations')),
+        ).toHaveLength(1);
+        if (status === 403) {
+          expect(html).toContain('جزئیات این پیشنهاد در دسترس نیست');
+          expect(html).not.toMatch(privateData);
+          expect(html).not.toMatch(reviewContent);
+          expect(html).not.toMatch(/سه روز|درجه دو|<textarea/);
+          return;
+        }
+        const panel = reviewPanel(html);
+        expect(panel).toContain('رتبه نهایی</dt><dd>۲</dd>');
+        expect(panel).toContain('ORG-C');
+        expect(panel).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+        expect(panel).toContain('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
+        const draftRow = expectDraft(html, true);
+        const answers = draftRow.match(
+          /<section[^>]*aria-labelledby="rfq-ranked-answers"[^>]*>([\s\S]*?)<\/section>/,
+        )?.[1];
+        expect(answers).toBeDefined();
+        expect(
+          Array.from(
+            answers!.matchAll(/<dt\b[^>]*>(.*?)<\/dt><dd\b[^>]*>(.*?)<\/dd>/gs),
+            ([, label, value]) => [label, value].map((text) => text!.replace(/<[^>]*>/g, '')),
+          ),
+        ).toEqual([
+          ['کیفیت کالا · QUALITY', '&lt;درجه دو&gt;'],
+          ['زمان تحویل · DELIVERY', 'سه روز'],
+        ]);
+        expect(html.replace(answers!, '')).not.toMatch(/سه روز|درجه دو/);
+        expect(html).not.toMatch(/private-|ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴/);
+      },
+    );
 
     it('waives justification only for an outright first and shows the full RFQ quantity', async () => {
       const ranked = {
@@ -2288,7 +2381,8 @@ describe('provisional buyer evaluation', () => {
       expect(panel).toContain('رتبه نهایی</dt><dd>۱</dd>');
       expect(panel).toContain('ثبت دلیل الزامی نیست');
       expectDraft(html, false);
-      expect(html).not.toMatch(/ثبت دلیل الزامی است|ORG-[CDE]|private-|۹٬۰۰۷/);
+      expectOnlyAnswer(html, first.quotationId);
+      expect(html).not.toMatch(/ثبت دلیل الزامی است|ORG-[CDE]|۹٬۰۰۷/);
     });
 
     it('shows the exact full demand total only for the selected tied bid in shuffled results', async () => {
@@ -2332,9 +2426,8 @@ describe('provisional buyer evaluation', () => {
       expect(row).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
       expect(row).toContain('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
       expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
-      expect(html).not.toMatch(
-        /private-|ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/,
-      );
+      expectOnlyAnswer(html, second.quotationId);
+      expect(html).not.toMatch(/ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/);
       const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
       expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
         base,
@@ -2371,7 +2464,8 @@ describe('provisional buyer evaluation', () => {
       expect(panel).toContain('رتبه نهایی</dt><dd>۳</dd>');
       expect(panel).toContain('رتبه پایین‌تر از اول، ثبت دلیل الزامی است');
       expectDraft(html, true);
-      expect(html).not.toMatch(/ORG-[BCE]|private-|۹٬۰۰۷|ثبت دلیل الزامی نیست/);
+      expectOnlyAnswer(html, third.quotationId);
+      expect(html).not.toMatch(/ORG-[BCE]|۹٬۰۰۷|ثبت دلیل الزامی نیست/);
 
       answer(frozen);
       answer(matrix);
