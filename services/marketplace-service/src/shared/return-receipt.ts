@@ -10,9 +10,34 @@ import {
   orderPlacementMessage,
   RETURN_WRITE,
   returnReceiptMessage,
+  returnReceiptSchema,
 } from '@rasta/contracts';
 import { getContext, getOrganizationId, RastaError, type RequestContext } from '@rasta/nest-common';
 import { map, type Observable } from 'rxjs';
+import { z } from 'zod';
+
+// Keep public ReturnRequestView metadata only when the guard permits it. The
+// canonical receipt excludes these fields, so a valid digest alone cannot
+// prevent retired fields or old controller proofs escaping on a retry.
+const nullableText = z.string().nullable().optional();
+const returnReplayView = returnReceiptSchema.omit({ receiptProof: true }).extend({
+  version: z.number().int().positive().optional(),
+  requestedAt: z.string().optional(),
+  requestedBy: z.string().optional(),
+  authorizedAt: nullableText,
+  authorizedBy: nullableText,
+  rejectedAt: nullableText,
+  rejectedBy: nullableText,
+  cancelledAt: nullableText,
+  cancelledBy: nullableText,
+  returnShipmentId: nullableText,
+  inTransitAt: nullableText,
+  receivedAt: nullableText,
+  inspectedAt: nullableText,
+  inspectionReportDocumentId: nullableText,
+  resolvedAt: nullableText,
+  dispatchReservedAt: nullableText,
+});
 
 // An enumerable symbol survives the parts controller's object spread, but never JSON.
 // Only the opaque handle travels with the view. A copy cannot change the confirmed
@@ -105,16 +130,22 @@ export class WriteCompletion {
     return Object.assign(result, { [completionHandle]: handle });
   }
 
-  replay<T>(stored: T, status: number, projection?: T | void): T {
-    if (status !== this.status || !stored || typeof stored !== 'object' || !('binding' in stored)) {
+  async replay<T>(stored: unknown, status: number, authorize: (view: T) => Promise<T>): Promise<T> {
+    if (status !== this.status || !stored || typeof stored !== 'object') {
       throw RastaError.internal('Unverified write completion');
     }
-    if (projection !== undefined) {
-      if (stored.binding !== this.binding(stored))
-        throw RastaError.internal('Invalid write completion');
-      return this.confirm(projection, stored.binding);
+    // Keep evidence outside the guard's input and preserve its access refusal
+    // even for legacy records that predate the digest.
+    const { binding, ...view } = stored as { binding?: unknown };
+    const authorized = await authorize(view as T);
+    if (typeof binding !== 'string') throw RastaError.internal('Unverified write completion');
+    if (binding !== this.binding(stored)) {
+      throw RastaError.internal('Invalid write completion');
     }
-    return this.confirm(stored, stored.binding);
+    if (this.endpoint === ORDER_PLACEMENT) return this.confirm(authorized, binding);
+    const projection = returnReplayView.safeParse(authorized);
+    if (!projection.success) throw RastaError.internal('Invalid write completion');
+    return this.confirm(projection.data as T, binding);
   }
 }
 

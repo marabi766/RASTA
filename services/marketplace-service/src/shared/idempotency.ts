@@ -524,19 +524,19 @@ export class IdempotencyStore {
       if (claim.status !== successStatus) {
         throw RastaError.internal('Unexpected write completion status');
       }
-      const stored = claim.body as T;
-      const projection =
-        claim.resultId === undefined
-          ? await stillVisible(stored)
-          : await stillVisible(stored, claim.resultId);
-      if (claim.resultId !== undefined && projection == null) {
-        throw RastaError.internal('Missing authorized replay projection');
-      }
+      const authorize = async (stored: T): Promise<T> => {
+        const projection =
+          claim.resultId === undefined
+            ? await stillVisible(stored)
+            : await stillVisible(stored, claim.resultId);
+        if (claim.resultId !== undefined && projection == null) {
+          throw RastaError.internal('Missing authorized replay projection');
+        }
+        return projection === undefined ? stored : projection;
+      };
       const result = receipt
-        ? receipt.replay(stored, claim.status, projection)
-        : projection === undefined
-          ? stored
-          : projection;
+        ? await receipt.replay(claim.body, claim.status, authorize)
+        : await authorize(claim.body as T);
       idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
       return { result, executed: false };
     }

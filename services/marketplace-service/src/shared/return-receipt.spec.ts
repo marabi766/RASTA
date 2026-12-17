@@ -168,6 +168,75 @@ it.each(operations)(
   },
 );
 
+it.each(operations)('filters retired fields from a visibility-only %s replay', async (op) => {
+  const { invoke, refreshed, view, stored, work } = harness(op, {
+    version: 1,
+    requestedAt: '2026-01-01T00:00:00.000Z',
+    dispatchReservedAt: null,
+  });
+  await invoke();
+  const recorded = {
+    ...(stored().responseBody as Row),
+    retiredPrivateNote: 'synthetic',
+    returnProof: 'stale',
+    receiptProof: 'stale',
+  };
+  stored().responseBody = { ...recorded };
+  await expect(invoke(refreshed)).resolves.toStrictEqual({
+    ...view,
+    receiptProof: refreshedProofs[op],
+  });
+  expect(stored().responseBody).toStrictEqual(recorded);
+  expect(work).toHaveBeenCalledTimes(1);
+});
+
+it.each(operations)(
+  'signs only the reauthorized %s replay against the stored digest',
+  async (op) => {
+    const { invoke, refreshed, guard, view, stored, work } = harness(op);
+    await invoke();
+    const recorded = {
+      ...(stored().responseBody as Row),
+      requestedBy: 'synthetic-former-user',
+      retiredPrivateNote: 'synthetic',
+    };
+    const changed = {
+      ...view,
+      lines: base.lines.map((line) => ({ ...line, productId: 'different-product' })),
+    };
+    stored().responseBody = view;
+    guard.mockRejectedValueOnce(new Error('access revoked'));
+    await expect(invoke(refreshed, decorate)).rejects.toThrow('access revoked');
+    guard.mockResolvedValueOnce({ ...view });
+    await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    stored().responseBody = recorded;
+    guard.mockResolvedValueOnce(changed);
+    await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    for (const invalid of [
+      { ...recorded, binding: '0'.repeat(64) },
+      { ...recorded, ...changed },
+    ]) {
+      stored().responseBody = invalid;
+      guard.mockResolvedValueOnce({ ...view });
+      await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    }
+    stored().responseBody = recorded;
+    guard.mockResolvedValueOnce({ ...view });
+    await expect(invoke(undefined, decorate)).resolves.toStrictEqual({
+      ...view,
+      returnProof,
+      receiptProof: proofs[op],
+    });
+    guard.mockResolvedValueOnce({ ...view, retiredPrivateNote: 'synthetic' });
+    await expect(invoke(refreshed, decorate)).resolves.toStrictEqual({
+      ...view,
+      returnProof,
+      receiptProof: refreshedProofs[op],
+    });
+    expect(work).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('refuses to sign a changed controller copy', async () => {
   const { invoke } = harness('AUTHORIZE');
   await expect(
