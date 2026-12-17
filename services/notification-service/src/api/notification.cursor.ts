@@ -33,7 +33,10 @@ import { isoDateTime } from '@rasta/contracts';
 const cursorPayload = z
   .object({
     /** `createdAt` of the last row of the previous page, as an ISO instant. */
-    c: z.string().check(isoDateTime({ offset: true })),
+    c: z
+      .string()
+      .check(isoDateTime())
+      .regex(/^(?!0000)\d{4}-.*\.\d{3}(?:\d{3})?Z$/),
     /** `id` of that row — the deterministic tie-breaker. */
     i: z
       .string()
@@ -47,8 +50,18 @@ const cursorPayload = z
   .strict();
 
 export interface NotificationCursor {
-  readonly createdAt: Date;
+  /** Fixed-width UTC with six fractional digits, ordered like timestamptz(6). */
+  readonly createdAtUtc: string;
   readonly id: string;
+}
+
+/** Verify the database projection without rounding the key used for pagination. */
+export function matchesCreatedAt(instant: string, createdAt: Date): boolean {
+  return (
+    typeof instant === 'string' &&
+    /\.\d{6}Z$/.test(instant) &&
+    instant.replace(/(\.\d{3})\d{3}Z$/, '$1Z') === createdAt.toISOString()
+  );
 }
 
 export class InvalidCursorError extends Error {
@@ -59,7 +72,7 @@ export class InvalidCursorError extends Error {
 }
 
 export function encodeCursor(cursor: NotificationCursor): string {
-  const payload = { c: cursor.createdAt.toISOString(), i: cursor.id };
+  const payload = { c: cursor.createdAtUtc, i: cursor.id };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
@@ -75,14 +88,12 @@ export function decodeCursor(raw: string): NotificationCursor {
   const result = cursorPayload.safeParse(parsed);
   if (!result.success) throw new InvalidCursorError();
 
-  const createdAt = new Date(result.data.c);
-  if (Number.isNaN(createdAt.getTime())) throw new InvalidCursorError();
-
-  const cursor = { createdAt, id: result.data.i };
+  const cursor = { createdAtUtc: result.data.c, id: result.data.i };
   // base64url decoding is lenient — a trailing character or a re-ordered
   // field can still decode to a valid position — so the round trip is the
   // check: a value that does not re-encode to itself was not minted here.
   if (encodeCursor(cursor) !== raw) throw new InvalidCursorError();
 
-  return cursor;
+  // Older clients may still hold cursors with only milliseconds.
+  return { ...cursor, createdAtUtc: cursor.createdAtUtc.replace(/(?<=\.\d{3})Z$/, '000Z') };
 }

@@ -4,7 +4,12 @@ import { resolveActor, type NotificationActor } from '../access/access';
 import type { InAppNotification } from '../generated/prisma';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
 import { InAppRepository } from './in-app.repository';
-import { decodeCursor, encodeCursor, InvalidCursorError } from './notification.cursor';
+import {
+  decodeCursor,
+  encodeCursor,
+  InvalidCursorError,
+  matchesCreatedAt,
+} from './notification.cursor';
 import {
   notificationIdSchema,
   UNREAD_COUNT_CAP,
@@ -84,28 +89,28 @@ export class NotificationApiService {
     const { rows, hasMore } = page;
     const now = new Date();
     const seen = new Set(cursor ? [cursor.id] : []);
-    let previous = cursor?.createdAt;
+    let previous = cursor;
     for (const row of rows) {
       this.requireVisible(row, actor, now);
       const state = stateOf(row);
-      // The cursor is millisecond-precise. Two rows within the page can
-      // differ by microseconds in PostgreSQL yet have equal JS timestamps.
       if (
         seen.has(row.id) ||
-        (previous && row.createdAt > previous) ||
-        (cursor && row.createdAt.getTime() === cursor.createdAt.getTime() && row.id > cursor.id) ||
+        !matchesCreatedAt(row.createdAtUtc, row.createdAt) ||
+        (previous &&
+          (row.createdAtUtc > previous.createdAtUtc ||
+            (row.createdAtUtc === previous.createdAtUtc && row.id >= previous.id))) ||
         (query.state ? state !== query.state : state === 'DISMISSED')
       ) {
         throw RastaError.notFound('Notification');
       }
-      previous = row.createdAt;
+      previous = row;
       seen.add(row.id);
     }
 
     const last = rows[rows.length - 1];
     return {
       items: rows.map(toNotificationView),
-      nextCursor: hasMore && last ? encodeCursor({ createdAt: last.createdAt, id: last.id }) : null,
+      nextCursor: hasMore && last ? encodeCursor(last) : null,
       hasMore,
     };
   }

@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import type { InAppNotification, Prisma } from '../generated/prisma';
+import { RastaError } from '@rasta/nest-common';
+import { type InAppNotification, Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { NotificationActor } from '../access/access';
+import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
@@ -14,12 +15,9 @@ import type { NotificationCursor } from './notification.cursor';
  * ## The one predicate every query carries
  *
  * `userId = actor.userId AND organizationId = actor.organizationId`, written
- * explicitly in every `where` even though the tenant guard would inject the
- * organization anyway. Two reasons: a reader of any single method can see the
- * whole ownership rule without knowing the guard exists, and the guard proves
- * the *tenant* half only — the *user* half (S-03, "two users in one
- * organization must not see each other's rows") is this file's job and
- * nobody else's.
+ * explicitly on every read and write. The model guard covers the tenant for
+ * Prisma model operations. Raw SQL must bind both fields from the verified
+ * request context itself.
  *
  * ## Transitions are conditional updates, not read-then-write
  *
@@ -55,10 +53,7 @@ import type { NotificationCursor } from './notification.cursor';
  * count, announces it once or not at all.
  */
 
-const IN_APP_ORDER: Prisma.InAppNotificationOrderByWithRelationInput[] = [
-  { createdAt: 'desc' },
-  { id: 'desc' },
-];
+export type InboxRow = InAppNotification & NotificationCursor;
 
 export interface ListPageInput {
   readonly actor: NotificationActor;
@@ -91,46 +86,54 @@ export class InAppRepository {
     };
   }
 
-  private stateFilter(state: InAppState | undefined): Prisma.InAppNotificationWhereInput {
+  private stateFilter(state: InAppState | undefined): Prisma.Sql {
     switch (state) {
       case 'UNREAD':
-        return { readAt: null, dismissedAt: null };
+        return Prisma.sql`read_at IS NULL AND dismissed_at IS NULL`;
       case 'READ':
-        return { readAt: { not: null }, dismissedAt: null };
+        return Prisma.sql`read_at IS NOT NULL AND dismissed_at IS NULL`;
       case 'DISMISSED':
-        return { dismissedAt: { not: null } };
+        return Prisma.sql`dismissed_at IS NOT NULL`;
       default:
-        return { dismissedAt: null };
+        return Prisma.sql`dismissed_at IS NULL`;
     }
   }
 
-  /** One page, newest first, plus one extra row to learn whether another page exists. */
-  async listPage(input: ListPageInput): Promise<{ rows: InAppNotification[]; hasMore: boolean }> {
-    const where: Prisma.InAppNotificationWhereInput = {
-      ...this.owned(input.actor, input.now),
-      ...this.stateFilter(input.state),
-    };
-
-    if (input.cursor) {
-      // Strictly after the cursor position in `(createdAt DESC, id DESC)`
-      // order. Written as an OR of two ranges rather than a row-value
-      // comparison because Prisma's filter language has no tuple operator.
-      where.AND = [
-        {
-          OR: [
-            { createdAt: { lt: input.cursor.createdAt } },
-            { createdAt: input.cursor.createdAt, id: { lt: input.cursor.id } },
-          ],
-        },
-      ];
+  async listPage(input: ListPageInput): Promise<{ rows: InboxRow[]; hasMore: boolean }> {
+    const actor = resolveActor();
+    if (
+      actor.organizationId !== input.actor.organizationId ||
+      actor.userId !== input.actor.userId
+    ) {
+      throw RastaError.notFound('Notification');
     }
+    if (!this.activeRuleKeys.length) return { rows: [], hasMore: false };
 
-    const rows = await this.prisma.client.inAppNotification.findMany({
-      where,
-      orderBy: IN_APP_ORDER,
-      take: input.limit + 1,
-    });
-
+    // Prisma DateTime loses the last three digits of timestamptz(6). Carry
+    // the exact UTC instant separately and bind it as text on the next read.
+    // C collation matches the service's comparison of ASCII notification IDs.
+    const { cursor } = input;
+    const boundary = cursor
+      ? Prisma.sql`AND (created_at, id COLLATE "C") < (${cursor.createdAtUtc}::timestamptz, ${cursor.id})`
+      : Prisma.empty;
+    const rows = await this.prisma.client.$queryRaw<InboxRow[]>(Prisma.sql`
+      SELECT id, delivery_id AS "deliveryId", intent_id AS "intentId",
+             organization_id AS "organizationId", user_id AS "userId",
+             rule_key AS "ruleKey", severity::text AS severity,
+             classification::text AS classification, subject_type AS "subjectType",
+             subject_id AS "subjectId", title, body, action_path AS "actionPath",
+             occurred_at AS "occurredAt", read_at AS "readAt", dismissed_at AS "dismissedAt",
+             expires_at AS "expiresAt", created_at AS "createdAt",
+             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"
+      FROM in_app_notification
+      WHERE organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
+        AND expires_at > ${input.now.toISOString()}::timestamptz
+        AND rule_key IN (${Prisma.join(this.activeRuleKeys)})
+        AND ${this.stateFilter(input.state)}
+        ${boundary}
+      ORDER BY created_at DESC, id COLLATE "C" DESC
+      LIMIT ${input.limit + 1}
+    `);
     return { rows: rows.slice(0, input.limit), hasMore: rows.length > input.limit };
   }
 
