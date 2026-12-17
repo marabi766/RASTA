@@ -116,10 +116,9 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
         const result = await this.fetchPage(sender, role, cursor, query.correlationId);
 
         for (const user of result.items) {
-          // `status=ACTIVE` is the query; re-checking costs nothing and means
-          // a producer that ignored the filter still cannot make an inactive
-          // account a recipient.
-          if (user.status !== 'ACTIVE') continue;
+          // Verify both filters before a row can claim a user's address or
+          // count toward the limit, even if identity ignored the query.
+          if (user.status !== 'ACTIVE' || !user.roles.includes(role)) continue;
           if (merged.has(user.id)) continue;
           if (merged.size >= query.limit) {
             truncated = true;
