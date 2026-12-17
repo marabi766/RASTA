@@ -25,6 +25,10 @@ const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
 const loginPage = 'app/login/page.js';
 const ordersPage = 'app/orders/page.js';
 const demandsPage = 'app/procurement/demands/page.js';
+const sellerPages = {
+  '/marketplace/offers/page': 'app/marketplace/offers/page.js',
+  '/marketplace/products/new/page': 'app/marketplace/products/new/page.js',
+};
 const rfqRoute = '/procurement/discovery/[id]/page';
 const rfqPage = 'app/procurement/discovery/[id]/page.js';
 const routeCode = 'throw Error("must not load route");';
@@ -42,6 +46,7 @@ function appPathsFor(modules) {
   if (modules.includes('parts')) {
     paths['/marketplace/page'] = 'app/marketplace/page.js';
     paths['/marketplace/[productId]/page'] = 'app/marketplace/[productId]/page.js';
+    Object.assign(paths, sellerPages);
     paths['/orders/page'] = ordersPage;
     paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
   }
@@ -575,6 +580,19 @@ for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq
   }
 }
 
+for (const page of Object.values(sellerPages)) {
+  test(`parts rejects a pinned manifest without the compiled file ${page}`, (t) => {
+    const { pack, output } = fixture(t, ['parts'], (build) => {
+      rmSync(join(build, dirname(appPathsManifest), page));
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
 for (const problem of ['missing', 'swapped']) {
   test(`RFQ rejects a pinned build with a ${problem} compiled discovery detail page`, (t) => {
     const modules = ['procurement', 'rfq'];
@@ -635,6 +653,14 @@ const invalidAppPaths = [
     }),
   ],
   ['demands page aliases orders page', withDemandsTarget(ordersPage)],
+  [
+    'swapped seller pages',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/marketplace/offers/page': sellerPages['/marketplace/products/new/page'],
+      '/marketplace/products/new/page': sellerPages['/marketplace/offers/page'],
+    }),
+  ],
   [
     'session handler aliases logout handler',
     JSON.stringify({

@@ -33,6 +33,8 @@ const REQUIRED_MODULE_PATHS = {
   parts: [
     '/marketplace/page',
     '/marketplace/[productId]/page',
+    '/marketplace/offers/page',
+    '/marketplace/products/new/page',
     '/orders/page',
     '/orders/[id]/page',
   ],
