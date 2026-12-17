@@ -95,10 +95,9 @@ describe('order lifecycle (real database)', () => {
     expect(created?.aggregateType).toBe('Order');
   });
 
-  it('rolls back a mismatched placement and lets the same key buy exactly once', async () => {
-    const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
+  function keyedPlacement(...offerIds: string[]) {
     const placementKey = key('ord');
-    const dto = { lines: [{ offerId, offerVersion: 1, quantity: 2 }] };
+    const dto = { lines: offerIds.map((offerId) => ({ offerId, offerVersion: 1, quantity: 2 })) };
     const place = () =>
       asBuyer(() =>
         wiring.idempotency.execute<OrderView>(
@@ -111,21 +110,29 @@ describe('order lifecycle (real database)', () => {
         ),
       );
     const where = { organizationId: org.buyer, idempotencyKey: placementKey };
-    const stock = () =>
-      asSupplier(
-        async () =>
-          (
-            await prisma.client.offer.findUnique({
-              where: { id: offerId, organizationId: org.supplier },
-            })
-          )?.availableQuantity,
-      );
+    return { place, where };
+  }
+
+  function available(offerId: string, organizationId = org.supplier): Promise<number> {
+    return asSupplier(async () => {
+      const offer = await prisma.client.offer.findUniqueOrThrow({
+        where: { id: offerId, organizationId },
+        select: { availableQuantity: true },
+      });
+      return offer.availableQuantity;
+    }, organizationId);
+  }
+
+  it('rolls back a mismatched placement and lets the same key buy exactly once', async () => {
+    const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
+    const { place, where } = keyedPlacement(offerId);
+    const stock = () => available(offerId);
     const before = await outboxFor(prisma, org.buyer);
     const consume = wiring.repository.consumeAvailability.bind(wiring.repository);
     const fault = jest
       .spyOn(wiring.repository, 'consumeAvailability')
-      .mockImplementationOnce(async (tx, lines) => {
-        await consume(tx, lines);
+      .mockImplementationOnce(async (tx, lines, supplierOrganizationId) => {
+        await consume(tx, lines, supplierOrganizationId);
         // Simulate an unexpected state change between insertion and verification.
         const changed = await tx.order.updateMany({ where, data: { reminderCount: 1 } });
         expect(changed.count).toBe(1);
@@ -146,6 +153,60 @@ describe('order lifecycle (real database)', () => {
     expect(retry.executed).toBe(true);
     await expect(place()).resolves.toEqual({ executed: false, result: retry.result });
     expect(await stock()).toBe(3);
+    const rows = await outboxFor(prisma, org.buyer);
+    expect(
+      rows.filter(
+        (row) => row.eventName === 'ORDER_CREATED' && row.partitionKey === retry.result.id,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    { fault: 'foreign supplier', owner: org.other, quantity: 5 },
+    { fault: 'short stock', owner: org.supplier, quantity: 1 },
+  ])('rolls back both lines on a second debit against $fault', async ({ owner, quantity }) => {
+    const first = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
+    const second = await publishOffer(wiring, org.supplier, { availableQuantity: 2 });
+    const invalid = await publishOffer(wiring, owner, { availableQuantity: quantity });
+    const { place, where } = keyedPlacement(first.offerId, second.offerId);
+    const stock = () =>
+      Promise.all([
+        available(first.offerId),
+        available(second.offerId),
+        available(invalid.offerId, owner),
+      ]);
+    const keyCount = () =>
+      asBuyer(() =>
+        prisma.client.idempotencyKey.count({
+          where: { organizationId: org.buyer, key: where.idempotencyKey, state: 'COMPLETED' },
+        }),
+      );
+    const before = await outboxFor(prisma, org.buyer);
+    const consume = wiring.repository.consumeAvailability.bind(wiring.repository);
+    // Redirect only the second debit after pricing. Both UPDATEs run on PostgreSQL.
+    const fault = jest
+      .spyOn(wiring.repository, 'consumeAvailability')
+      .mockImplementationOnce((tx, lines, supplier) =>
+        consume(tx, [lines[0]!, { ...lines[1]!, offerId: invalid.offerId }], supplier),
+      );
+    try {
+      await expect(place()).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+        message: 'Offer not found',
+      });
+    } finally {
+      fault.mockRestore();
+    }
+    expect(await stock()).toEqual([5, 2, quantity]);
+    expect(await asBuyer(() => prisma.client.order.count({ where }))).toBe(0);
+    expect(await outboxFor(prisma, org.buyer)).toEqual(before);
+    expect(await keyCount()).toBe(0);
+
+    const retry = await place();
+    expect(retry.executed).toBe(true);
+    await expect(place()).resolves.toEqual({ executed: false, result: retry.result });
+    expect(await stock()).toEqual([3, 0, quantity]);
+    expect(await keyCount()).toBe(1);
     const rows = await outboxFor(prisma, org.buyer);
     expect(
       rows.filter(

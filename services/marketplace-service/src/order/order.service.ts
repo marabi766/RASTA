@@ -312,7 +312,7 @@ export class OrderService {
             }),
         );
 
-        await this.repository.consumeAvailability(tx, priced.lines);
+        await this.repository.consumeAvailability(tx, priced.lines, priced.supplierOrganizationId);
 
         // Verify the exact write before either the outbox or the key can attest
         // to it. A mismatch must roll back the stock deduction as well.

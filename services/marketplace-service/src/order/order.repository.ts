@@ -106,21 +106,25 @@ export class OrderRepository {
     );
   }
 
-  /** Reduces availability by the ordered quantity, under the lock above. */
+  /** Debit only the priced supplier's locked stock, or abort the whole placement. */
   async consumeAvailability(
     tx: ExtendedPrismaClient,
     lines: readonly { offerId: string; quantity: number }[],
+    supplierOrganizationId: string,
   ): Promise<void> {
     for (const line of lines) {
-      await runUnscoped(
+      const debited = await runUnscoped(
         'availability belongs to the supplier whose offer the buyer just bought',
         () => tx.$executeRaw`
           UPDATE "offer"
           SET available_quantity = available_quantity - ${line.quantity},
               updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
           WHERE id = ${line.offerId}
+            AND organization_id = ${supplierOrganizationId}
+            AND available_quantity >= ${line.quantity}
         `,
       );
+      if (debited !== 1) throw RastaError.notFound('Offer');
     }
   }
 
