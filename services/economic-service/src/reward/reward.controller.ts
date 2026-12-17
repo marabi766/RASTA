@@ -20,7 +20,7 @@ import { toParticipationRuleApiView, toParticipationView } from './participation
 import { RecognitionService } from './recognition.service';
 import { toRecognitionRuleApiView, toRecognitionView } from './recognition-views';
 import { assertNotAuditor } from '../access/access';
-import { IdempotencyStore } from '../shared/idempotency';
+import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe, canonicalPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import {
@@ -48,6 +48,7 @@ import {
   type ListRewardRulesQuery,
   type MyRewardsQuery,
   type UpdateRewardRuleDto,
+  type RewardRuleApiView,
 } from './dto';
 
 /**
@@ -344,13 +345,23 @@ export class RewardController {
       'rule and creating one with `creditPerPointMinor` from the same instant — still no code ' +
       'change and no deployment. `validTo` only moves forward. Every change publishes ' +
       '`REWARD_RULE_CHANGED` with the actor and the terms before and after. Answers the rule ' +
-      'as POST does.',
+      'as POST does. Retry with the same Idempotency-Key to recover the original update.',
   })
   async updateRule(
     @Param('id') id: string,
-    @Body(zodPipe(updateRewardRuleSchema)) dto: UpdateRewardRuleDto,
-  ) {
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body(canonicalBodyPipe(updateRewardRuleSchema)) dto: UpdateRewardRuleDto,
+  ): Promise<RewardRuleApiView> {
     this.assertAccess();
-    return toRewardRuleView(await this.rewards.updateRule(id, dto));
+    this.rewards.assertAwardsAvailable();
+    const key = requireIdempotencyKey(idempotencyKey);
+    return this.idempotency.run<RewardRuleApiView>(
+      RULE_ENDPOINT.updateReward,
+      key,
+      targeted(id, dto),
+      200,
+      (answer) => this.rewards.updateRule(id, dto, { key, answer: answer.map(toRewardRuleView) }),
+      ruleReplay((stored) => this.replays.updateReward(key, id, dto, stored)),
+    );
   }
 }

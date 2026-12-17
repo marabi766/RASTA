@@ -109,6 +109,7 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
       'RewardController.createParticipationRule',
       'RewardController.createRecognitionRule',
       'RewardController.createRule',
+      'RewardController.updateRule',
       'SettlementController.settle',
       'TransactionController.authorise',
       'TransactionController.cancel',

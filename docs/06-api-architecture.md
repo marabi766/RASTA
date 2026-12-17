@@ -693,6 +693,11 @@ Prisma با `bigint` خام برمی‌گشت؛ قاعده Commit می‌شد و
 رویداد `REWARD_RULE_CHANGED` آن ذخیره می‌شود. قاعده‌های تکراریِ پیشین:
 [`runbooks/reward-rule-duplicates.md`](runbooks/reward-rule-duplicates.md).
 
+در `PATCH /v1/rewards/rules/{id}` نیز `Idempotency-Key` اجباری است. شناسهٔ قاعده همراه بدنه سنجیده می‌شود.
+پس از بررسی دوبارهٔ مجوز و دسترسی به قاعدهٔ همان مستأجر یا قاعدهٔ سراسری، تکرار درخواست پاسخ اولیه را از روی
+رویداد یکتای همان تغییر بازسازی می‌کند، حتی اگر قاعده بعداً تغییر کرده باشد. نبودن یا ناسازگاری شواهد پاسخ
+`409` دارد. با بسته بودن اعطای پاداش در نسخهٔ استانی، تغییر و بازپخش هر دو `403` می‌گیرند.
+
 بدنهٔ `POST /v1/rewards/rules` پیش از اعتبارسنجی، Hash و اجرا به شکل متعارف درمی‌آید (`shared/canonical.ts`؛ چک‌لیست ۱۶،
 بازبینی Codex روی #480، R2): مبلغ بی صفر پیشرو (`"01000"` = `"1000"`)، زمان در یک نمایش UTC (`toISOString`، پس `…:00Z`
 = `…:00.000Z`)، پایان سطرهای `label` به LF، و عملوند رشته‌ای هر مقایسهٔ عددی شرط (`gt`، `gte`، `lt`، `lte`) در هر عمقی زیر
@@ -1170,7 +1175,7 @@ PATCH  /v1/commissions/rules/{id}                  اصلاح نرخ   (SYSTEM_A
 GET    /v1/rewards/me                              امتیاز، سطح و پاداش‌های اخیر
 GET    /v1/rewards/rules                           قواعد قابل اعمال
 POST   /v1/rewards/rules                           تعریف قاعده   [K] (SYSTEM_ADMIN)
-PATCH  /v1/rewards/rules/{id}                      اصلاح قاعده   (SYSTEM_ADMIN)
+PATCH  /v1/rewards/rules/{id}                      اصلاح قاعده   [K] (SYSTEM_ADMIN)
 GET    /v1/rewards/me/participation                امتیاز مشارکت خودِ فراخوان با Breakdown — جدا از امتیاز پاداش، قابل خرج نیست (ADR-047، Q-139)
 GET    /v1/rewards/participation-rules             نسخه‌های قاعدهٔ مشارکت، تازه‌ترین اول   (SYSTEM_ADMIN/UNION_ADMIN/ORGANIZATION_ADMIN)
 POST   /v1/rewards/participation-rules             نسخهٔ بعدی قاعدهٔ مشارکت — هرگز ویرایش نمی‌شود؛ expectedCurrentVersion کهنه = 409 OPTIMISTIC_LOCK_FAILED   [K] (SYSTEM_ADMIN)

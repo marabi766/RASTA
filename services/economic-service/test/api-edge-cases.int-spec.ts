@@ -464,6 +464,7 @@ describe('economic edge cases', () => {
         const refused = await request(http)
           .patch(`/v1/rewards/rules/${ruleId}`)
           .set('authorization', asSystem())
+          .set('idempotency-key', id('reward-patch'))
           .send(terms)
           .expect(400);
         expect(refused.body.code).toBe('VALIDATION_FAILED');
@@ -472,6 +473,7 @@ describe('economic edge cases', () => {
       const closed = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({
           validTo: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
           status: 'INACTIVE',
@@ -484,6 +486,7 @@ describe('economic edge cases', () => {
       const reopened = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ validTo: null })
         .expect(200);
       expect(reopened.body.validTo).toBeNull();
@@ -491,6 +494,7 @@ describe('economic edge cases', () => {
       const backdated = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString() })
         .expect(422);
       expect(backdated.body.code).toBe('BUSINESS_RULE_VIOLATION');
@@ -518,6 +522,7 @@ describe('economic edge cases', () => {
       await request(http)
         .patch('/v1/rewards/rules/RWR_0000000000000000000000000')
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ status: 'INACTIVE' })
         .expect(404);
 

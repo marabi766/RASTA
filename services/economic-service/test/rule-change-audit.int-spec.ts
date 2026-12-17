@@ -41,7 +41,7 @@ describe('rule change audit records', () => {
   async function recordsFor(eventName: string, ruleId: string): Promise<ChangeRecord[]> {
     const rows = await runUnscoped('the suite reads the outbox it asserts on', () =>
       harness.prisma.client.outboxMessage.findMany({
-        where: { eventName, aggregateId: ruleId },
+        where: { organizationId: org, eventName, aggregateId: ruleId },
         orderBy: { createdAt: 'asc' },
       }),
     );
@@ -176,15 +176,20 @@ describe('rule change audit records', () => {
     await request(http)
       .patch(`/v1/rewards/rules/${ruleId}`)
       .set('authorization', asSystem())
+      .set('idempotency-key', id('reward-patch'))
       .send({ creditPerPointMinor: '1000' })
       .expect(400);
     expect(await recordsFor('REWARD_RULE_CHANGED', ruleId)).toHaveLength(1);
 
-    await request(http)
-      .patch(`/v1/rewards/rules/${ruleId}`)
-      .set('authorization', asSystem())
-      .send({ status: 'INACTIVE' })
-      .expect(200);
+    const authorization = asSystem();
+    const patch = (key: string, status: string) =>
+      request(http)
+        .patch(`/v1/rewards/rules/${ruleId}`)
+        .set('authorization', authorization)
+        .set('idempotency-key', key)
+        .send({ status });
+    const firstKey = id('reward-patch');
+    const first = await patch(firstKey, 'INACTIVE').expect(200);
 
     const records = await recordsFor('REWARD_RULE_CHANGED', ruleId);
     expect(records).toHaveLength(2);
@@ -193,5 +198,10 @@ describe('rule change audit records', () => {
       before: { status: 'ACTIVE', points: 7 },
       after: { status: 'INACTIVE', points: 7 },
     });
+    await patch(id('reward-patch'), 'ACTIVE').expect(200);
+    await patch(firstKey, 'INACTIVE').expect(200, first.body);
+    const final = await recordsFor('REWARD_RULE_CHANGED', ruleId);
+    expect(final).toHaveLength(3);
+    expect(final[2]?.after).toMatchObject({ status: 'ACTIVE' });
   });
 });

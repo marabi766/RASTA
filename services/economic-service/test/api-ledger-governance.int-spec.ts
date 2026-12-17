@@ -435,6 +435,7 @@ describe('ledger and governance API', () => {
     const updated = await request(http)
       .patch(`/v1/rewards/rules/${created.body.id}`)
       .set('authorization', asSystem())
+      .set('idempotency-key', id('reward-patch'))
       .send({ label: 'بازبینی‌شده' })
       .expect(200);
     expect(updated.body.label).toBe('بازبینی‌شده');

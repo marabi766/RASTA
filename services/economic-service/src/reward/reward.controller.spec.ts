@@ -55,11 +55,12 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   } catch (error) {
     if (!(error instanceof EnvValidationError)) throw error;
   }
+  const revoked = new Set<string>();
   const tokenVerifier = {
     verifyUserToken: async (sub: string) => {
-      const organizationId = sub === 'other' ? 'ORG_B' : 'ORG_A';
+      const organizationId = sub === 'other' ? 'ORG-B' : 'ORG-A';
       const roles =
-        sub === 'driver'
+        sub === 'driver' || revoked.has(sub)
           ? ['DRIVER']
           : sub === 'auditor'
             ? ['SYSTEM_ADMIN', 'AUDITOR']
@@ -78,6 +79,13 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       };
     },
   };
+  const reservations = new Map<string, IdempotencyKey>();
+  const address = ({
+    organizationId,
+    endpoint,
+    key,
+  }: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'>): string =>
+    JSON.stringify([organizationId, endpoint, key]);
   let reservation: IdempotencyKey | undefined;
   const receipt = (): IdempotencyKey => {
     if (!reservation) throw new Error('Missing test reservation');
@@ -99,36 +107,70 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   }
   const rewardRule = rules();
   const snapshot = {
-    $queryRaw: jest.fn().mockResolvedValue([{ now: new Date() }]),
+    $queryRaw: jest.fn().mockImplementation(async (sql: TemplateStringsArray, id, tenant) => {
+      if (sql.join('').includes('FROM reward_rule')) {
+        const row = await rewardRule.findUnique();
+        return row?.id === id && (row.organizationId === null || row.organizationId === tenant)
+          ? [{ id }]
+          : [];
+      }
+      return [{ now: new Date(), at: new Date() }];
+    }),
     participationRule: rules(),
     recognitionRule: rules(),
-    rewardRule: { ...rewardRule, findFirst: rewardRule.findUnique },
+    rewardRule: {
+      ...rewardRule,
+      findFirst: rewardRule.findUnique,
+      findUniqueOrThrow: rewardRule.findUnique,
+      update: jest.fn().mockImplementation(async ({ data }) => {
+        const row = { ...(await rewardRule.findUnique()), ...data };
+        rewardRule.findUnique.mockResolvedValue(row);
+        return row;
+      }),
+    },
     rewardRuleStatusHistory: { create: jest.fn() },
     outboxMessage: { findMany: jest.fn() },
     idempotencyKey: {
-      findUnique: jest.fn(() => reservation ?? null),
+      findUnique: jest
+        .fn()
+        .mockImplementation(
+          ({ where }) => reservations.get(address(where.organizationId_endpoint_key)) ?? null,
+        ),
       findUniqueOrThrow: jest.fn(receipt),
       create: jest.fn().mockImplementation(({ data }) => {
-        if (reservation)
+        if (reservations.has(address(data)))
           throw new Prisma.PrismaClientKnownRequestError('duplicate', {
             code: 'P2002',
             clientVersion: 'test',
           });
         reservation = { ...data, createdAt: new Date() };
+        reservations.set(address(data), receipt());
         return reservation;
       }),
       updateMany: jest.fn().mockImplementation(({ data }) => {
         Object.assign(receipt(), data);
         return { count: 1 };
       }),
-      deleteMany: jest.fn(),
+      deleteMany: jest.fn().mockImplementation(({ where }) => ({
+        count: Number(reservations.delete(address(where))),
+      })),
     },
   };
-  const enqueue = jest.fn().mockImplementation((_tx, input) => {
-    snapshot.outboxMessage.findMany.mockResolvedValue([
-      { aggregateId: input.aggregateId, payload: { ...input, tenantId: input.organizationId } },
-    ]);
-  });
+  const enqueue = jest.fn();
+  const audits = () =>
+    enqueue.mock.calls.map(([, input]) => ({
+      aggregateId: input.aggregateId,
+      payload: { ...input, tenantId: input.organizationId },
+    }));
+  snapshot.outboxMessage.findMany.mockImplementation(({ where }) =>
+    audits().filter(
+      ({ aggregateId, payload }) =>
+        payload.tenantId === where.organizationId &&
+        payload.eventName === where.eventName &&
+        (!where.aggregateId || aggregateId === where.aggregateId) &&
+        (!where.payload || payload.causationId === where.payload.equals),
+    ),
+  );
   const db = {
     ...snapshot,
     $transaction: (read: (tx: typeof snapshot) => Promise<unknown>) => read(snapshot),
@@ -187,7 +229,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
 
   const api = (actor: string) =>
     request.agent(app.getHttpServer()).set('Authorization', 'Bearer ' + actor);
-  return { app, api, storage, replay, run, db, receipt, enqueue, store };
+  return { app, api, storage, replay, run, db, receipt, enqueue, store, revoked, audits };
 }
 
 describe('reward module selection', () => {
@@ -250,7 +292,7 @@ describe('reward module selection', () => {
       .expect(401);
     await api('admin')
       .get(root + '/me')
-      .set('x-organization-id', 'ORG_B')
+      .set('x-organization-id', 'ORG-B')
       .expect(403);
     await api('auditor')
       .get(root + '/me')
@@ -278,8 +320,8 @@ describe('reward module selection', () => {
     harness = await start(profile('inventory', 'rewards'));
     const { api, db } = harness;
     for (const [actor, organizationId] of [
-      ['driver', 'ORG_A'],
-      ['other', 'ORG_B'],
+      ['driver', 'ORG-A'],
+      ['other', 'ORG-B'],
     ] as const) {
       await api(actor)
         .get(root + '/me')
@@ -310,7 +352,7 @@ describe('reward module selection', () => {
     }
     expect(db.rewardRule.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { OR: [{ organizationId: null }, { organizationId: 'ORG_B' }] },
+        where: { OR: [{ organizationId: null }, { organizationId: 'ORG-B' }] },
       }),
     );
   });
@@ -368,6 +410,126 @@ describe('reward module selection', () => {
     organizationId: 'ORG-TARGET',
     validFrom: '2027-01-01T12:00:00.000Z',
   };
+  async function patchFixture(platform = false) {
+    harness = await start(profile('rewards'), LegacyRewardService);
+    const { api } = harness;
+    const created = await api('admin')
+      .post(root + '/rules')
+      .set('Idempotency-Key', key)
+      .send({ ...paid, organizationId: platform ? undefined : 'ORG-A' })
+      .expect(201);
+    const path = root + '/rules/' + created.body.id;
+    const patch = (actor = 'admin', token = key, target = path) =>
+      api(actor).patch(target).set('Idempotency-Key', token);
+    const a = { status: 'INACTIVE', label: 'الف\r\nدوم', validTo: '2099-01-01T00:00:00Z' };
+    const first = await patch().send(a).expect(200);
+    const [, audit] = harness.audits();
+    if (!audit) throw new Error('Missing PATCH event');
+    return { ...harness, path, patch, a, first, audit, record: harness.receipt() };
+  }
+
+  it('replays PATCH A after B without rewriting the rule, the audit or status history', async () => {
+    const { api, db, enqueue, patch, path, a, first, audit } = await patchFixture();
+    await api('admin').patch(path).send(a).expect(400);
+    expect(first.body).toMatchObject({
+      ...a,
+      validTo: '2099-01-01T00:00:00.000Z',
+      creditPerPointMinor: '10',
+    });
+    expect(audit.payload.causationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(audit)).not.toContain(key);
+    const b = { status: 'ACTIVE', label: 'ب', validTo: null };
+    await patch('admin', 'reward-profile-B').send(b).expect(200);
+    await patch()
+      .send({ ...a, label: 'الف\nدوم', validTo: first.body.validTo })
+      .expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'ORG-A',
+          aggregateId: first.body.id,
+          payload: { path: ['causationId'], equals: audit.payload.causationId },
+        }),
+      }),
+    );
+    expect(await db.rewardRule.findUnique()).toMatchObject(b);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(3);
+    expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(3);
+    expect(enqueue).toHaveBeenCalledTimes(3);
+  });
+
+  it('separates same-key platform updates by acting tenant', async () => {
+    const { patch, a, first, db } = await patchFixture(true);
+    const b = { label: 'ب' };
+    const second = await patch('other').send(b).expect(200);
+    expect(second.body).toMatchObject({ organizationId: null, updatedBy: 'USR_other', ...b });
+    await patch().send(a).expect(200, first.body);
+    await patch('other').send(b).expect(200, second.body);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+  });
+
+  it('binds PATCH to the target, body and current actor and rejects a foreign tenant', async () => {
+    const { patch, a, path, db } = await patchFixture();
+    await patch().send({ label: 'ب' }).expect(409);
+    await patch('admin', key, path + '2')
+      .send(a)
+      .expect(409);
+    await patch('second').send(a).expect(409);
+    await patch('other').send(a).expect(404);
+    db.rewardRule.findFirst.mockResolvedValueOnce({
+      ...(await db.rewardRule.findUnique()),
+      organizationId: 'ORG-B',
+    });
+    await patch().send(a).expect(409);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires unique, matching PATCH evidence and projects only verified fields', async () => {
+    const { patch, a, db, audit, first, record } = await patchFixture();
+    for (const change of [
+      { causationId: 'wrong' },
+      { tenantId: 'ORG-B' },
+      { payload: { ...audit.payload.payload, changedBy: 'USR_other' } },
+      {
+        payload: {
+          ...audit.payload.payload,
+          after: { ...audit.payload.payload.after, points: 999 },
+        },
+      },
+    ]) {
+      db.outboxMessage.findMany.mockResolvedValueOnce([
+        { ...audit, payload: { ...audit.payload, ...change } },
+      ]);
+      await patch().send(a).expect(409);
+    }
+    db.outboxMessage.findMany.mockResolvedValueOnce([audit, audit]);
+    await patch().send(a).expect(409);
+    db.outboxMessage.findMany.mockResolvedValueOnce([]);
+    await patch().send(a).expect(409);
+    record.responseBody = { ...first.body, creditPerPointMinor: '999', private: 'hidden' };
+    const refused = await patch().send(a).expect(409);
+    expect(refused.text).not.toContain('hidden');
+    record.responseBody = { ...first.body, private: 'hidden' };
+    await patch().send(a).expect(200, first.body);
+    record.claimToken = null;
+    await patch().send(a).expect(409);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks revoked access, auditor status and award availability before PATCH replay', async () => {
+    const { patch, a, app, run, revoked, db } = await patchFixture();
+    run.mockClear();
+    revoked.add('admin');
+    await patch().send(a).expect(403);
+    revoked.clear();
+    await patch('auditor').send(a).expect(403);
+    jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(false);
+    await patch().send(a).expect(403);
+    expect(run).not.toHaveBeenCalled();
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
   const condition = { field: 'hours', op: 'gte', value: '7.5' };
   it.each([
     [
@@ -385,7 +547,7 @@ describe('reward module selection', () => {
       false,
     ],
     ['/rules', paid, 'rewardRule', { creditPerPointMinor: '999' }, false],
-    ['/rules', paid, 'rewardRule', { organizationId: 'ORG_B' }, true],
+    ['/rules', paid, 'rewardRule', { organizationId: 'ORG-B' }, true],
     [
       '/rules',
       { ...rule, condition },
@@ -426,7 +588,7 @@ describe('reward module selection', () => {
       expect(db.idempotencyKey.findUnique).toHaveBeenCalledWith({
         where: {
           organizationId_endpoint_key: {
-            organizationId: 'ORG_A',
+            organizationId: 'ORG-A',
             endpoint: 'POST ' + root + path,
             key,
           },
@@ -478,9 +640,9 @@ describe('reward module selection', () => {
       record.responseBody = first.body;
       await post('second').send(body).expect(409);
       await post('driver').send(body).expect(403);
-      record.organizationId = 'ORG_B';
+      record.organizationId = 'ORG-B';
       await post().send(body).expect(409);
-      record.organizationId = 'ORG_A';
+      record.organizationId = 'ORG-A';
       db[table].findUnique.mockResolvedValueOnce({ ...row, createdBy: 'another' });
       await post().send(body).expect(409);
       db[table].findUnique.mockResolvedValueOnce(null);
