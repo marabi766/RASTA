@@ -158,22 +158,31 @@ const SHORTCUT_SIDE: Partial<Record<OrderCommand, OrderListRole>> = {
   CONFIRM_RECEIPT: 'BUYER',
 };
 
+const ITEM_REVIEWS = [
+  { command: 'CONFIRM', title: 'بررسی اقلام پیش از پذیرش سفارش' },
+  { command: 'FULFILL', title: 'فهرست اقلام برای ارسال' },
+  { command: 'CONFIRM_RECEIPT', title: 'مقایسهٔ اقلام دریافتی با سفارش' },
+] as const;
+
 function OrderItems({
   lines,
   titleId,
-  forReceipt,
+  review,
 }: {
   lines: Order['lines'];
   titleId: string;
-  forReceipt: boolean;
+  review: (typeof ITEM_REVIEWS)[number];
 }): React.JSX.Element {
   return (
-    <details open={forReceipt} className="mt-3 rounded-md border border-border px-3 text-sm">
+    <details
+      open={review.command !== 'FULFILL'}
+      className="mt-3 rounded-md border border-border px-3 text-sm"
+    >
       <summary
         className="cursor-pointer py-3 font-medium text-accent-on-surface"
         aria-describedby={titleId}
       >
-        {forReceipt ? 'مقایسهٔ اقلام دریافتی با سفارش' : 'فهرست اقلام برای ارسال'}
+        {review.title}
       </summary>
       <ul>
         {lines.map((line) => (
@@ -183,6 +192,14 @@ function OrderItems({
               <span className="whitespace-nowrap">
                 تعداد: {toPersianDigits(String(line.quantity))}
               </span>
+              {review.command === 'CONFIRM' ? (
+                <span>
+                  مبلغ ردیف:{' '}
+                  <IsolatedText>
+                    {formatOrderAmount(line.lineTotalMinor, line.currency)}
+                  </IsolatedText>
+                </span>
+              ) : null}
             </div>
             <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-content-muted">
               <span>
@@ -219,12 +236,14 @@ function OrderRow({
   const shortcuts = offered.filter(
     (command) =>
       SHORTCUT_SIDE[command] === role &&
+      (command !== 'CONFIRM' || order.status === 'FUNDS_HELD') &&
       (command !== 'CONFIRM_RECEIPT' ||
         (order.status === 'AWAITING_RECEIPT_CONFIRMATION' &&
           order.openDisputeId === null &&
           order.receiptConfirmedAt === null)),
   );
-  const forReceipt = shortcuts.includes('CONFIRM_RECEIPT');
+  const review = ITEM_REVIEWS.find(({ command }) => shortcuts.includes(command));
+  const forReceipt = review?.command === 'CONFIRM_RECEIPT';
   const canDispute = forReceipt && offered.includes('RAISE_DISPUTE');
   if (canDispute) shortcuts.push('RAISE_DISPUTE');
   const others = offered.filter((command) =>
@@ -251,9 +270,7 @@ function OrderRow({
         {toPersianDigits(String(order.lines.length))} قلم · ثبت در{' '}
         {formatJalaliDateLong(order.createdAt)}
       </p>
-      {forReceipt || shortcuts.includes('FULFILL') ? (
-        <OrderItems lines={order.lines} titleId={titleId} forReceipt={forReceipt} />
-      ) : null}
+      {review ? <OrderItems lines={order.lines} titleId={titleId} review={review} /> : null}
       {forReceipt ? (
         <p className="mt-2 text-sm text-content-muted">
           پیش از تأیید دریافت، کالاها و تعداد آن‌ها را با سفارش مقایسه کنید.
