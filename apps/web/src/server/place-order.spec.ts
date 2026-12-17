@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { createHmac } from 'node:crypto';
+import { signedPlacement } from '@/test/order-placement';
 import {
   PLACE_ORDER_FIELD_MAPPING,
   canPlaceOrder,
@@ -167,14 +167,8 @@ const LINE = {
   lineTotalMinor: '9007199254740993',
 };
 const ORDER_ID = 'ORD_00000000000000000000000001';
-function proofFor(submission: string): string {
-  return createHmac('sha256', submission)
-    .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, ORDER_ID]))
-    .digest('hex');
-}
-const RECEIPT = {
+const VIEW = {
   id: ORDER_ID,
-  placementProof: proofFor(SUBMISSION),
   status: 'PENDING',
   buyerOrganizationId: SESSION.organizationId,
   supplierOrganizationId: 'ORG-TEST-SUPPLIER',
@@ -184,6 +178,8 @@ const RECEIPT = {
   placedBy: 'test-buyer',
   createdAt: '2026-01-01T00:00:00.000Z',
 };
+
+const RECEIPT = signedPlacement(SESSION, SUBMISSION, REQUEST, VIEW);
 
 function send(fetchImpl: jest.Mock, session: WebSession = SESSION): ReturnType<typeof placeOrder> {
   const token = stampOffer(SESSION, {
@@ -248,10 +244,13 @@ describe('what reaches the gateway', () => {
         org_roles: ['ORG-DEH-0001:ORGANIZATION_ADMIN', 'ORG-OTHER:ORGANIZATION_ADMIN'],
       }),
     };
+    const refreshedReceipt = signedPlacement(refreshed, SUBMISSION, REQUEST, VIEW);
     const fetchImpl = jest
       .fn<Promise<Response>, [string, RequestInit]>()
-      .mockResolvedValueOnce(jsonResponse(201, { ...RECEIPT, buyerOrganizationId: 'ORG-OTHER' }))
-      .mockResolvedValueOnce(jsonResponse(201, RECEIPT));
+      .mockResolvedValueOnce(
+        jsonResponse(201, { ...refreshedReceipt, buyerOrganizationId: 'ORG-OTHER' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(201, refreshedReceipt));
     const first = await send(fetchImpl, refreshed);
     const firstHeaders = fetchImpl.mock.calls[0]?.[1].headers as Record<string, string>;
     expect(firstHeaders['x-correlation-id']).toEqual(expect.any(String));
@@ -281,7 +280,14 @@ describe('placement receipts', () => {
     ['short proof', { ...RECEIPT, placementProof: RECEIPT.placementProof.slice(2) }],
     ['non-hex proof', { ...RECEIPT, placementProof: 'x'.repeat(64) }],
     ['raw key as proof', { ...RECEIPT, placementProof: SUBMISSION }],
-    ['another key', { ...RECEIPT, placementProof: proofFor('sub_BBBBBBBBBBBBBBBBBBBB') }],
+    [
+      'another key',
+      {
+        ...RECEIPT,
+        placementProof: signedPlacement(SESSION, 'sub_BBBBBBBBBBBBBBBBBBBB', REQUEST, VIEW)
+          .placementProof,
+      },
+    ],
     ['proof copied to another order', { ...RECEIPT, id: 'ORD_00000000000000000000000002' }],
     ['invalid order id', { ...RECEIPT, id: '..' }],
     ['failed order', { ...RECEIPT, status: 'FAILED' }],

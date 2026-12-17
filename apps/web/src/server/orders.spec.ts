@@ -731,16 +731,26 @@ describe('issuing a command', () => {
   ): {
     id: string;
     rating: number;
-    reviewProof: string;
+    receiptProof: string;
   } {
     return {
       id,
       rating: 4,
-      reviewProof: createHmac('sha256', submission)
+      receiptProof: createHmac('sha256', SESSION.accessToken)
         .update(
-          JSON.stringify(['POST /v1/orders/:id/reviews', ORDER.buyerOrganizationId, order, id]),
+          JSON.stringify([
+            'rasta:order-review:v2',
+            SESSION.subject,
+            ORDER.buyerOrganizationId,
+            order,
+            submission,
+            id,
+            4,
+            null,
+            null,
+          ]),
         )
-        .digest('hex'),
+        .digest('base64url'),
     };
   }
   const review = reviewReceipt();
@@ -1104,8 +1114,15 @@ describe('issuing a command', () => {
     ['coerced rating', SESSION, rate, { ...review, rating: '4' }],
     ['different rating', SESSION, rate, { ...review, rating: 5 }],
     ['missing review proof', SESSION, rate, { id: review.id, rating: review.rating }],
-    ['short review proof', SESSION, rate, { ...review, reviewProof: review.reviewProof.slice(2) }],
-    ['non-hex review proof', SESSION, rate, { ...review, reviewProof: 'x'.repeat(64) }],
+    [
+      'short review proof',
+      SESSION,
+      rate,
+      { ...review, receiptProof: review.receiptProof.slice(2) },
+    ],
+    ['invalid review proof encoding', SESSION, rate, { ...review, receiptProof: '!'.repeat(43) }],
+    ['wrong review proof', SESSION, rate, { ...review, receiptProof: 'x'.repeat(43) }],
+    ['unexpected legacy proof', SESSION, rate, { ...review, reviewProof: 'x'.repeat(64) }],
     ['same rating, another submission', SESSION, rate, reviewReceipt('sub_bbbbbbbbbbbbbbbbbbbb')],
     ['same rating, another order', SESSION, rate, reviewReceipt(key, 'ORD_2')],
     ['same rating, another buyer', supplier, rate, review],

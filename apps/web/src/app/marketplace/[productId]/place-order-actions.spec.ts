@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { createHmac } from 'node:crypto';
+import { signedPlacement } from '@/test/order-placement';
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import { signPayload } from '@/server/signed-payload';
@@ -341,13 +341,11 @@ describe('placing an order — what the service answers', () => {
   it('keeps the original key on a crossed receipt for identical terms and redirects only on genuine replay', async () => {
     const submission = mintSubmissionId(SESSION);
     const orderId = 'ORD_00000000000000000000000001';
+    const request = { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] };
     const receipt = (id: string, key: string): Response =>
       Response.json(
-        {
+        signedPlacement(SESSION, key, request, {
           id,
-          placementProof: createHmac('sha256', key)
-            .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, id]))
-            .digest('hex'),
           status: 'PENDING',
           buyerOrganizationId: SESSION.organizationId,
           supplierOrganizationId: TERMS.supplierOrganizationId,
@@ -364,7 +362,7 @@ describe('placing an order — what the service answers', () => {
               lineTotalMinor: '300',
             },
           ],
-        },
+        }),
         { status: 201 },
       );
     const fetchImpl = jest

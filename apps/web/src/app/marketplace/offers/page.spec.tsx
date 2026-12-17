@@ -140,14 +140,24 @@ it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'])(
     jest.mocked(fetch).mockResolvedValueOnce(response({ nextCursor: null, items: [] }));
     const result = await listSellerOffers({
       ...session,
-      accessToken: actingAccessToken('ORG_A', [role]),
+      accessToken:
+        role === 'SYSTEM_ADMIN'
+          ? actingAccessToken('ORG_A', ['OPERATOR'], { realm_access: { roles: [role] } })
+          : actingAccessToken('ORG_A', [role]),
     });
     expect(result.kind).toBe('OK');
+    expect(fetch).toHaveBeenCalledTimes(1);
   },
 );
 
 it.each([
   { organizationId: null, accessToken: actingAccessToken(null) },
+  { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_A', ['OPERATOR']) },
+  { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_A', ['SYSTEM_ADMIN']) },
+  {
+    organizationId: 'ORG_A',
+    accessToken: actingAccessToken('ORG_A', [], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+  },
   { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_B', ['SUPPLIER']) },
   { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']) },
   {

@@ -20,7 +20,7 @@
  * provider being asked at all.
  */
 
-import { createHmac } from 'node:crypto';
+import { signedPlacement } from '@/test/order-placement';
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import { CSRF_FIELD } from '@/server/csrf';
 import { sealRepairOrderBaseline } from '@/server/repair-order-commands';
@@ -389,32 +389,32 @@ function orderReceipt(offer: typeof ORDER_OFFER, submission: string): Answer {
   const { id, version, productId, supplierOrganizationId, unitPriceMinor, currency } = offer;
   const quantity = 3;
   const totalAmountMinor = String(BigInt(unitPriceMinor) * BigInt(quantity));
+  const request = { lines: [{ offerId: id, offerVersion: version, quantity }] };
+  // Only IRR can be signed. Introduce an unsupported currency after signing.
+  const view = signedPlacement(session, submission, request, {
+    id: orderId,
+    status: 'PENDING',
+    buyerOrganizationId: session.organizationId,
+    supplierOrganizationId,
+    currency: ORDER_OFFER.currency,
+    totalAmountMinor,
+    lines: [
+      {
+        id: 'OLN_TEST',
+        offerId: id,
+        offerVersion: version,
+        productId,
+        productName: 'قطعهٔ آزمایشی',
+        quantity,
+        currency: ORDER_OFFER.currency,
+        unitPriceMinor,
+        lineTotalMinor: totalAmountMinor,
+      },
+    ],
+  });
   return {
     status: 201,
-    body: {
-      id: orderId,
-      placementProof: createHmac('sha256', submission)
-        .update(JSON.stringify(['POST /v1/orders', session.organizationId, orderId]))
-        .digest('hex'),
-      status: 'PENDING',
-      buyerOrganizationId: session.organizationId,
-      supplierOrganizationId,
-      currency,
-      totalAmountMinor,
-      lines: [
-        {
-          id: 'OLN_TEST',
-          offerId: id,
-          offerVersion: version,
-          productId,
-          productName: 'قطعهٔ آزمایشی',
-          quantity,
-          currency,
-          unitPriceMinor,
-          lineTotalMinor: totalAmountMinor,
-        },
-      ],
-    },
+    body: { ...view, currency, lines: view.lines.map((line) => ({ ...line, currency })) },
   };
 }
 
