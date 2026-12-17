@@ -5,7 +5,12 @@ import { DOCUMENT_CLASSES, type DocumentClass } from '../content/policy';
 import { DOCUMENT_EVENTS } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
-import { buildObjectKey, buildSealedObjectKey, KEY_ROOT_SEALED } from '../storage/object-key';
+import {
+  buildObjectKey,
+  buildSealedObjectKey,
+  KEY_ROOT,
+  KEY_ROOT_SEALED,
+} from '../storage/object-key';
 import type { ObjectStorage } from '../storage/storage.port';
 import { DocumentRepository } from './document.repository';
 import { DocumentService } from './document.service';
@@ -65,6 +70,7 @@ function asUser(fn: () => Promise<void>, role = 'ORGANIZATION_ADMIN'): Promise<v
 
 function setup(profile = parts) {
   const document = {
+    create: jest.fn(),
     findUnique: jest.fn().mockResolvedValue(policy),
     findMany: jest.fn().mockResolvedValue([]),
     updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -104,6 +110,7 @@ function setup(profile = parts) {
   function expectNoEffects(): void {
     for (const operation of Object.values(storage)) expect(operation).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
+    expect(document.create).not.toHaveBeenCalled();
     expect(document.updateMany).not.toHaveBeenCalled();
     expect(uploadIntent.updateMany).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
@@ -263,6 +270,82 @@ describe('provincial document selection', () => {
       }),
   );
 
+  const active = {
+    ...intent,
+    documentClass: contract.documentClass,
+    declaredContentType: contract.contentType,
+    declaredFilename: contract.filename,
+    objectKey: buildObjectKey(contract.organizationId, contract.documentClass),
+  };
+  const stagingPrefix = `${KEY_ROOT}/${active.organizationId}/${active.documentClass}/`;
+  const sealedPrefix = `${KEY_ROOT_SEALED}/${contract.organizationId}/${contract.documentClass}/`;
+  it.each([
+    ['foreign organization', buildObjectKey('org-ab', active.documentClass)],
+    ['wrong enabled class', buildObjectKey(active.organizationId, 'STATEMENT')],
+    ['sealed object', contract.objectKey],
+    ['empty suffix', stagingPrefix],
+    ['short ULID', `${stagingPrefix}${'0'.repeat(25)}`],
+    ['long ULID', `${stagingPrefix}${'0'.repeat(27)}`],
+    ['overflowing ULID', `${stagingPrefix}8${'0'.repeat(25)}`],
+    ['invalid alphabet', `${stagingPrefix}0${'O'.repeat(25)}`],
+    ['lowercase ULID', `${stagingPrefix}0${'a'.repeat(25)}`],
+    ['extra segment', `${active.objectKey}/extra`],
+  ])('rejects an active intent with a %s before storage or consumption', (_, objectKey) =>
+    asUser(async () => {
+      const { service, uploadIntent, expectNoEffects } = setup();
+      uploadIntent.findUnique.mockResolvedValue({ ...active, objectKey });
+      await expect(service.finalize({ uploadIntentId })).rejects.toMatchObject({
+        status: 403,
+        details: undefined,
+      });
+      expectNoEffects();
+    }),
+  );
+
+  it('seals a valid staging upload and consumes its intent once', () =>
+    asUser(async () => {
+      const { service, uploadIntent, document, storage, enqueue } = setup();
+      uploadIntent.findUnique.mockResolvedValue(active);
+      uploadIntent.updateMany.mockResolvedValue({ count: 1 });
+      storage.head.mockResolvedValue({ sizeBytes: contract.sizeBytes, etag: 'test-etag' });
+      storage.readPrefix.mockResolvedValue(Buffer.from('%PDF-1.7'));
+      document.create.mockImplementation(({ data }: { data: object }) => ({
+        ...data,
+        createdAt: new Date(0),
+        status: 'REGISTERED',
+        scanState: 'PENDING',
+      }));
+
+      const result = await service.finalize({ uploadIntentId, ...asset });
+      expect(result).toMatchObject({
+        ...asset,
+        documentClass: active.documentClass,
+        scanState: 'PENDING',
+      });
+      expect(result).not.toHaveProperty('objectKey');
+      expect(storage.head).toHaveBeenCalledWith(active.objectKey);
+      expect(storage.copyToSealedKey).toHaveBeenCalledWith({
+        sourceKey: active.objectKey,
+        destinationKey: expect.stringMatching(new RegExp(`^${sealedPrefix}`)),
+        ifMatchETag: 'test-etag',
+      });
+      expect(storage.remove).toHaveBeenCalledWith(active.objectKey);
+      expect(uploadIntent.updateMany).toHaveBeenCalledTimes(1);
+      expect(uploadIntent.updateMany).toHaveBeenCalledWith({
+        where: { id: uploadIntentId, state: 'ISSUED' },
+        data: expect.objectContaining({ state: 'CONSUMED', consumedDocumentId: result.id }),
+      });
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ document, uploadIntent }),
+        expect.objectContaining({
+          eventName: DOCUMENT_EVENTS.DOCUMENT_UPLOADED,
+          aggregateId: result.id,
+          organizationId: active.organizationId,
+        }),
+      );
+    }));
+
   const owned = { ...contract, ...asset };
   it.each([
     { mismatch: 'hidden class', row: { ...policy, id: contract.id }, request: {} },
@@ -324,7 +407,6 @@ describe('provincial document selection', () => {
       expectNoEffects();
     }, 'AUDITOR'));
 
-  const sealedPrefix = `${KEY_ROOT_SEALED}/${contract.organizationId}/${contract.documentClass}/`;
   it.each([
     ['foreign organization', buildSealedObjectKey('org-ab', contract.documentClass)],
     ['wrong class', buildSealedObjectKey(contract.organizationId, 'STATEMENT')],
