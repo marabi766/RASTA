@@ -41,20 +41,19 @@ import type { NotificationCursor } from './notification.cursor';
  * `AGENTS.md` S-06 requires an audit record for every state-changing action,
  * and `audit-service` has one input: the event log. `ADR-054 § 3` recorded the
  * absence of these events as a deviation from a binding rule and refused to
- * accept `NTF-002` until it closed. The event is written here rather than in
- * the service layer for a reason that is not stylistic: **only this file knows
- * whether anything actually moved**.
+ * accept `NTF-002` until it closed.
  *
- * The conditional update is what makes these endpoints idempotent, and it is
- * also what makes "did this call change the world" a number rather than a
- * guess. Two concurrent requests can both see an unread row, both call
- * `markRead`, and exactly one `UPDATE` will match. Publishing from the service
- * layer — which sees only the row afterwards — would announce the same read
- * twice. Publishing on `count > 0`, inside the transaction that produced the
- * count, announces it once or not at all.
+ * Two requests can see the same row before and after the write. Only the
+ * conditional update count identifies the winner. It gates the outbox event
+ * here and the service's metric and log after commit.
  */
 
 export type InboxRow = InAppNotification & NotificationCursor;
+
+interface TransitionResult {
+  readonly row: InAppNotification;
+  readonly updated: boolean;
+}
 
 export interface ListPageInput {
   readonly actor: NotificationActor;
@@ -167,23 +166,24 @@ export class InAppRepository {
   /**
    * Sets `readAt` if unset, and announces the read when it moved a row.
    *
-   * Returns the row afterwards, or null when the caller owns no such row — the
-   * two outcomes a 404 must not distinguish.
+   * A missing or invisible row returns null. A retry returns the original
+   * timestamps with updated set to false.
    */
   async markRead(
     actor: NotificationActor,
     id: string,
     now: Date,
-  ): Promise<InAppNotification | null> {
+  ): Promise<TransitionResult | null> {
     return this.prisma.transaction(async (tx) => {
       const moved = await tx.inAppNotification.updateMany({
         where: { ...this.owned(actor, now), id, readAt: null },
         data: { readAt: now },
       });
 
-      const row = await this.readTransition(tx, actor, id, now, moved.count);
-      if (moved.count > 0) {
-        if (row?.readAt?.getTime() !== now.getTime() || row.dismissedAt !== null) {
+      const result = await this.readTransition(tx, actor, id, now, moved.count);
+      if (result?.updated) {
+        const { row } = result;
+        if (row.readAt?.getTime() !== now.getTime() || row.dismissedAt !== null) {
           throw RastaError.notFound('Notification', id);
         }
         await this.events.enqueue(tx, {
@@ -199,7 +199,7 @@ export class InAppRepository {
         });
       }
 
-      return row;
+      return result;
     });
   }
 
@@ -214,11 +214,7 @@ export class InAppRepository {
    * shapes it had. Emitting a separate `NOTIFICATION_READ` alongside it would
    * make one click look like two decisions in the audit trail.
    */
-  async dismiss(
-    actor: NotificationActor,
-    id: string,
-    now: Date,
-  ): Promise<InAppNotification | null> {
+  async dismiss(actor: NotificationActor, id: string, now: Date): Promise<TransitionResult | null> {
     return this.prisma.transaction(async (tx) => {
       const readAndDismissed = await tx.inAppNotification.updateMany({
         where: { ...this.owned(actor, now), id, readAt: null, dismissedAt: null },
@@ -230,11 +226,13 @@ export class InAppRepository {
       });
 
       const moved = readAndDismissed.count + dismissedOnly.count;
-      const row = await this.readTransition(tx, actor, id, now, moved);
-      if (row && row.dismissedAt === null) throw RastaError.notFound('Notification', id);
-      if (moved > 0) {
+      const result = await this.readTransition(tx, actor, id, now, moved);
+      if (result === null) return null;
+      const { row } = result;
+      if (row.dismissedAt === null) throw RastaError.notFound('Notification', id);
+      if (result.updated) {
         if (
-          row?.dismissedAt?.getTime() !== now.getTime() ||
+          row.dismissedAt.getTime() !== now.getTime() ||
           (readAndDismissed.count > 0 && row.readAt?.getTime() !== now.getTime())
         ) {
           throw RastaError.notFound('Notification', id);
@@ -253,7 +251,7 @@ export class InAppRepository {
         });
       }
 
-      return row;
+      return result;
     });
   }
 
@@ -304,13 +302,13 @@ export class InAppRepository {
     id: string,
     now: Date,
     moved: number,
-  ): Promise<InAppNotification | null> {
+  ): Promise<TransitionResult | null> {
     const row = await tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
     if (row === null && moved === 0) return null;
     requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.expiresAt <= now || row.readAt === null || (moved !== 0 && moved !== 1)) {
       throw RastaError.notFound('Notification', id);
     }
-    return row;
+    return { row, updated: moved === 1 };
   }
 }
