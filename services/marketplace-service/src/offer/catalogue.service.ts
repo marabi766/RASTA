@@ -3,7 +3,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { Prisma } from '../generated/prisma';
-import { PrismaService } from '../prisma/prisma.service';
+import { type ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
 import { assertNotAuditor, assertOfferOwner, hasPlatformScope } from '../access/access';
@@ -46,6 +46,32 @@ function assertTargetOffer(
     throw RastaError.internal('Invalid offer identity');
   }
   assertOfferOwner(row);
+}
+
+async function insertPriceHistory(
+  tx: ExtendedPrismaClient,
+  offer: OfferRow,
+  actor: string,
+): Promise<void> {
+  // Keep the verified quote independent of the object passed to the writer.
+  // Only changedAt is assigned by the database.
+  const expected = {
+    id: newId(ID_PREFIX.priceHistory),
+    organizationId: offer.organizationId,
+    offerId: offer.id,
+    version: offer.version,
+    unitPriceMinor: offer.unitPriceMinor,
+    currency: offer.currency,
+    changedBy: actor,
+  };
+  const row = await tx.offerPriceHistory.create({ data: { ...expected } });
+  if (
+    !(row?.changedAt instanceof Date) ||
+    !Number.isFinite(row.changedAt.getTime()) ||
+    !isDeepStrictEqual({ ...row }, { ...expected, changedAt: row.changedAt })
+  ) {
+    throw RastaError.internal('Invalid offer price history');
+  }
 }
 
 /**
@@ -348,17 +374,7 @@ export class CatalogueService {
         throw RastaError.internal('Invalid created offer');
       }
 
-      await tx.offerPriceHistory.create({
-        data: {
-          id: newId(ID_PREFIX.priceHistory),
-          organizationId,
-          offerId,
-          version: 1,
-          unitPriceMinor: BigInt(dto.unitPriceMinor),
-          currency: dto.currency,
-          changedBy: actor,
-        },
-      });
+      await insertPriceHistory(tx, created, actor);
 
       if (!dto.publish) {
         // A draft is a state change too (L7-14); a published offer is
@@ -540,17 +556,7 @@ export class CatalogueService {
         // changed it — the history is the offer's, and an operator correction
         // must not file a row under the operator's organization.
         await runUnscoped('the price history belongs to the offer, not to the editor', () =>
-          tx.offerPriceHistory.create({
-            data: {
-              id: newId(ID_PREFIX.priceHistory),
-              organizationId: existing.organizationId,
-              offerId,
-              version: updated.version,
-              unitPriceMinor: updated.unitPriceMinor,
-              currency: updated.currency,
-              changedBy: actor,
-            },
-          }),
+          insertPriceHistory(tx, updated, actor),
         );
       }
 

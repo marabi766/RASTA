@@ -100,7 +100,16 @@ function harness(existingOffer = offerRow()) {
         }),
       ),
     },
-    offerPriceHistory: { create: jest.fn(), findMany: jest.fn() },
+    offerPriceHistory: {
+      create: jest.fn(
+        async ({
+          data,
+        }: {
+          data: Record<string, unknown>;
+        }): Promise<Record<string, unknown> | null> => ({ ...data, changedAt: T0 }),
+      ),
+      findMany: jest.fn(),
+    },
   };
   const prisma = {
     client: tx,
@@ -278,23 +287,108 @@ describe('offer write integrity', () => {
     },
   );
 
+  it('requires history for a draft and a delivery-only revision even at the same price', async () => {
+    const h = replayHarness(offerRow({ status: 'DRAFT', publishedAt: null }));
+    h.tx.offerPriceHistory.create.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    await expect(
+      asSupplier(() => h.controller.create({ ...create, publish: false }, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    h.idempotencyKey.create.mockResolvedValueOnce({});
+    const delivery = { leadTimeDays: 60, expectedVersion: 1, expectedRevision: T0.toISOString() };
+    await expect(
+      asSupplier(() => h.controller.update('OFR_1', delivery, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(2);
+    expect(h.committed).toHaveLength(0);
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  });
+
   it('pins an operator correction to the verified seller', async () => {
     const owner = 'ORG-OTHER';
-    const h = harness(offerRow({ organizationId: owner }));
-    await asSupplier(() => h.service.updateOffer('OFR_1', patch), 'USR_OPERATOR', 'SYSTEM_ADMIN');
+    const h = replayHarness(offerRow({ organizationId: owner }));
+    const submit = () =>
+      asSupplier(() => h.controller.update('OFR_1', patch, key), 'USR_OPERATOR', 'SYSTEM_ADMIN');
+    h.tx.offerPriceHistory.create.mockImplementationOnce(async ({ data }) => ({
+      ...data,
+      organizationId: SUPPLIER,
+      changedAt: T0,
+    }));
+    await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.committed).toHaveLength(0);
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+
+    h.idempotencyKey.create.mockResolvedValueOnce({});
+    await expect(submit()).resolves.toMatchObject({ supplierOrganizationId: owner });
     expect(h.tx.offer.update).toHaveBeenCalledWith({
       where: { id: 'OFR_1', organizationId: owner },
       data: expect.objectContaining({ updatedBy: 'USR_OPERATOR' }),
     });
-    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ organizationId: owner, offerId: 'OFR_1' }),
+    expect(h.tx.offerPriceHistory.create).toHaveBeenLastCalledWith({
+      data: expect.objectContaining({
+        organizationId: owner,
+        offerId: 'OFR_1',
+        changedBy: 'USR_OPERATOR',
+      }),
     });
+    expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     expect(h.enqueued).toMatchObject([
       { organizationId: owner, payload: { supplierOrganizationId: owner } },
     ]);
   });
 
   describe.each(['create', 'update'])('%s', (action) => {
+    it.each([
+      ['row', null],
+      ['id', 'OPH_OTHER'],
+      ['organizationId', 'ORG-OTHER'],
+      ['offerId', 'OFR_OTHER'],
+      ['version', 8],
+      ['unitPriceMinor', 9007199254740992n],
+      ['currency', 'USD'],
+      ['changedBy', 'USR_OTHER'],
+      ['changedAt', undefined],
+      ['changedAt', T0.toISOString()],
+      ['changedAt', new Date(NaN)],
+    ] as const)(
+      'rejects invalid price history %s (%s) before publication',
+      async (field, value) => {
+        const h = replayHarness();
+        h.tx.offerPriceHistory.create.mockImplementationOnce(async ({ data }) =>
+          field === 'row' ? null : { ...data, changedAt: T0, [field]: value },
+        );
+        const submit = () =>
+          asSupplier(() =>
+            action === 'create'
+              ? h.controller.create(create, key)
+              : h.controller.update('OFR_1', patch, key),
+          );
+        await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        expect(h.committed).toHaveLength(0);
+        expect(h.enqueued).toHaveLength(0);
+        expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(h.idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+
+        h.idempotencyKey.create.mockResolvedValueOnce({});
+        const receipt = await submit();
+        expect(h.tx.offerPriceHistory.create).toHaveBeenLastCalledWith({
+          data: {
+            id: expect.stringMatching(/^OPH_/),
+            organizationId: SUPPLIER,
+            offerId: receipt.id,
+            version: action === 'create' ? 1 : 2,
+            unitPriceMinor: BigInt(unitPriceMinor),
+            currency: 'IRR',
+            changedBy: 'USR_SUP',
+          },
+        });
+        expect(h.committed).toHaveLength(1);
+        expect(h.enqueued).toHaveLength(1);
+        expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it.each([
       ['id', 'OFR_OTHER'],
       ['organizationId', 'ORG-OTHER'],
