@@ -254,7 +254,7 @@ function Evaluation({
       {rows.length ? (
         <>
           <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
-          {frozen && <p>مشاهدهٔ تأمین‌کننده و قیمت واحد هر پیشنهاد جداگانه ثبت می‌شود.</p>}
+          {frozen && <p>مشاهدهٔ تأمین‌کننده، قیمت واحد و مبلغ کل هر پیشنهاد جداگانه ثبت می‌شود.</p>}
           {quotation && quotation.kind !== 'OK' && (
             <div id="rfq-ranked-quotation">
               {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
@@ -287,17 +287,6 @@ function Evaluation({
                     {formatCount(row.rank)}
                     {row.tied && ' (مشترک)'}
                   </Fact>
-                  {selected && (
-                    <>
-                      <Fact label="شناسه تأمین‌کننده">
-                        <Identifier>{bid.supplierOrganizationId}</Identifier>
-                      </Fact>
-                      <Fact label="مقدار درخواستی">{formatCount(rfq.totalQuantity)}</Fact>
-                      <Fact label="قیمت واحد">
-                        <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
-                      </Fact>
-                    </>
-                  )}
                 </dl>
               );
               return (
@@ -310,6 +299,20 @@ function Evaluation({
                       className="gap-3 p-4"
                     >
                       {facts}
+                      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <Fact label="شناسه تأمین‌کننده">
+                          <Identifier>{bid.supplierOrganizationId}</Identifier>
+                        </Fact>
+                        <Fact label="مقدار درخواستی">{formatCount(rfq.totalQuantity)}</Fact>
+                        <Fact label="قیمت واحد">
+                          <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
+                        </Fact>
+                        <Fact label="مبلغ کل برای مقدار درخواستی">
+                          <bdi>
+                            {formatMoney(BigInt(bid.unitPriceMinor) * BigInt(rfq.totalQuantity))}
+                          </bdi>
+                        </Fact>
+                      </dl>
                       <p className="text-sm font-semibold">{justificationGuidance(row)}</p>
                     </Section>
                   ) : (
@@ -320,7 +323,7 @@ function Evaluation({
                       tone="quiet"
                       href={evaluationHref(selected ? undefined : row.quotationId)}
                     >
-                      {selected ? 'پنهان کردن جزئیات' : 'مشاهده تأمین‌کننده و قیمت واحد'}
+                      {selected ? 'پنهان کردن جزئیات' : 'مشاهده تأمین‌کننده، قیمت واحد و مبلغ کل'}
                       <span className="sr-only"> پیشنهاد {row.quotationId}</span>
                     </ButtonLink>
                   )}
