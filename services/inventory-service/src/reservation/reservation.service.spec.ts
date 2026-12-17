@@ -5,9 +5,14 @@ import { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
 import { StockRepository, type StockItemRow } from '../stock/stock.repository';
-import { reserveStockSchema, type ReservationBatchView, type ReservationView } from './dto';
+import {
+  reserveStockSchema,
+  type EndReservationDto,
+  type ReservationBatchView,
+  type ReservationView,
+} from './dto';
 import { ReservationExpiry } from './expiry';
-import { ReservationRepository } from './reservation.repository';
+import { ReservationRepository, type ReservationRow } from './reservation.repository';
 import { ReservationService } from './reservation.service';
 
 const acting = { organizationId: 'ORG-A', userId: 'USR-1' };
@@ -170,6 +175,7 @@ describe('ReservationService.reserve under stock locks', () => {
   });
 });
 
+const reservedAt = new Date('2026-03-01T09:00:00Z');
 const active = {
   id: 'SRV_00000000000000000000000001',
   organizationId: acting.organizationId,
@@ -181,12 +187,12 @@ const active = {
   status: 'ACTIVE' as const,
   expiresAt: null,
   commandKeyHash: 'reserve-hash',
-  createdAt: now,
-  createdBy: acting.userId,
+  createdAt: reservedAt,
+  createdBy: 'USR-2',
   createdCorrelationId: context.correlationId,
   endedAt: null,
   endedBy: null,
-  updatedAt: now,
+  updatedAt: reservedAt,
   version: 1,
 };
 const held = {
@@ -202,41 +208,49 @@ function setupEnd(kind: 'release' | 'issue') {
   const find = jest.spyOn(p.reservations, 'find').mockResolvedValue(active);
   const stockLock = jest.spyOn(p.stock, 'lock').mockResolvedValue(held);
   const reservationLock = jest.spyOn(p.reservations, 'lock').mockResolvedValue(active);
-  const end = jest
-    .spyOn(p.reservations, 'end')
-    .mockImplementation(async (_, row, status, actor, at) => ({
-      ...active,
-      ...row,
-      status,
-      endedAt: at,
-      endedBy: actor,
-      updatedAt: at,
-      version: row.version + 1,
-    }));
+  const transition: ReservationRow = {
+    ...active,
+    status: kind === 'issue' ? 'CONSUMED' : 'RELEASED',
+    endedAt: new Date(now),
+    endedBy: acting.userId,
+    updatedAt: new Date(now),
+    version: active.version + 1,
+  };
+  const end = jest.spyOn(p.reservations, 'end').mockResolvedValue(transition);
   const fence = {
     hold: jest.fn(),
     complete: jest.fn(async (_tx: unknown, result: ReservationView) => result),
   };
-  const invoke = (): Promise<ReservationView> =>
-    runWithContext(context, () =>
-      p.service[kind](
-        active.id,
-        { expectedVersion: active.version },
-        { fence, keyHash: 'end-hash' },
-      ),
-    );
-  const expectRefused = async (): Promise<void> => {
-    await expect(invoke()).rejects.toMatchObject(notFound);
-    expect(p.candidates).not.toHaveBeenCalled();
-    expect(p.expire).not.toHaveBeenCalled();
-    expect(end).not.toHaveBeenCalled();
+  const invoke = (
+    dto: EndReservationDto = { expectedVersion: active.version },
+  ): Promise<ReservationView> =>
+    runWithContext(context, () => p.service[kind](active.id, dto, { fence, keyHash: 'end-hash' }));
+  const expectNoEffects = (): void => {
     expect(p.insert).not.toHaveBeenCalled();
     expect(p.move).not.toHaveBeenCalled();
     expect(p.movement).not.toHaveBeenCalled();
     expect(p.enqueue).not.toHaveBeenCalled();
     expect(fence.complete).not.toHaveBeenCalled();
   };
-  return { ...p, find, stockLock, reservationLock, end, fence, invoke, expectRefused };
+  const expectRefused = async (): Promise<void> => {
+    await expect(invoke()).rejects.toMatchObject(notFound);
+    expect(p.candidates).not.toHaveBeenCalled();
+    expect(p.expire).not.toHaveBeenCalled();
+    expect(end).not.toHaveBeenCalled();
+    expectNoEffects();
+  };
+  return {
+    ...p,
+    find,
+    stockLock,
+    reservationLock,
+    transition,
+    end,
+    fence,
+    invoke,
+    expectRefused,
+    expectNoEffects,
+  };
 }
 
 const wrongIdentity = [
@@ -279,8 +293,48 @@ describe.each(['release', 'issue'] as const)('ReservationService.%s', (kind) => 
     },
   );
 
+  it('refuses a lost compare-and-set without completing the claim', async () => {
+    const p = setupEnd(kind);
+    p.end.mockResolvedValue(null);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 409, code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(p.end).toHaveBeenCalledTimes(1);
+    p.expectNoEffects();
+  });
+
+  it.each<Partial<ReservationRow>>([
+    ...wrongIdentity,
+    { stockItemId: second.id },
+    { warehouseId: otherWarehouse },
+    { orderReference: 'ORD_00000000000000000000000001' },
+    { quantity: active.quantity - 1 },
+    { status: 'ACTIVE' },
+    { status: 'EXPIRED' },
+    { status: kind === 'issue' ? 'RELEASED' : 'CONSUMED' },
+    { version: active.version },
+    { version: active.version + 2 },
+    { endedBy: null },
+    { endedBy: active.createdBy },
+    { endedAt: null },
+    { endedAt: new Date(now.getTime() - 1) },
+    { updatedAt: active.updatedAt },
+    { createdBy: acting.userId },
+    { createdAt: now },
+    { expiresAt: new Date(now.getTime() + 1) },
+  ])('refuses an altered end result even without expectedVersion (%j)', async (patch) => {
+    const p = setupEnd(kind);
+    p.end.mockResolvedValue({ ...p.transition, ...patch });
+    await expect(p.invoke({})).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Reservation transition could not be verified',
+    });
+    expect(p.end).toHaveBeenCalledTimes(1);
+    p.expectNoEffects();
+  });
+
   it('ends the requested reservation and records the matching balance and event once', async () => {
     const p = setupEnd(kind);
+    p.find.mockResolvedValue({ ...active, quantity: active.quantity + 1 });
     const result = await p.invoke();
     const issue = kind === 'issue';
     const status = issue ? 'CONSUMED' : 'RELEASED';
@@ -289,8 +343,29 @@ describe.each(['release', 'issue'] as const)('ReservationService.%s', (kind) => 
     expect(p.reservationLock).toHaveBeenCalledWith(p.tx, acting.organizationId, active.id);
     expect(p.candidates).toHaveBeenCalledWith(p.tx, held);
     expect(p.expire).toHaveBeenCalledWith(p.tx, held, now, context.correlationId, 'command', []);
-    expect(p.end).toHaveBeenCalledWith(p.tx, active, status, acting.userId, now);
-    expect(result).toMatchObject({ id: active.id, status, version: 2 });
+    expect(p.end).toHaveBeenCalledTimes(1);
+    expect(p.end).toHaveBeenCalledWith(
+      p.tx,
+      { id: active.id, organizationId: acting.organizationId, version: active.version },
+      status,
+      acting.userId,
+      now,
+    );
+    expect(result).toMatchObject({
+      id: active.id,
+      status,
+      version: 2,
+      endedBy: acting.userId,
+      endedAt: now.toISOString(),
+    });
+    expect(p.move).toHaveBeenCalledTimes(1);
+    expect(p.move).toHaveBeenCalledWith(
+      p.tx,
+      held,
+      { onHand: onHandDelta, reserved: -active.quantity },
+      acting.userId,
+      now,
+    );
     expect(p.movement).toHaveBeenCalledTimes(1);
     expect(p.movement).toHaveBeenCalledWith(
       p.tx,
@@ -313,6 +388,7 @@ describe.each(['release', 'issue'] as const)('ReservationService.%s', (kind) => 
         organizationId: acting.organizationId,
         payload: expect.objectContaining({
           reservationId: active.id,
+          quantity: active.quantity,
           stockItemId: held.id,
           warehouseId: held.warehouseId,
           onHandAfter: held.onHandQuantity + onHandDelta,
@@ -320,6 +396,7 @@ describe.each(['release', 'issue'] as const)('ReservationService.%s', (kind) => 
         }),
       }),
     );
+    expect(p.fence.complete).toHaveBeenCalledTimes(1);
     expect(p.fence.complete).toHaveBeenCalledWith(p.tx, result);
   });
 });

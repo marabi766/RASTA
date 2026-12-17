@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { legacyDatetimeRegex } from '@rasta/contracts';
 import { RastaError, getContext } from '@rasta/nest-common';
@@ -354,8 +355,27 @@ export class ReservationService {
         if (dto.expectedVersion !== undefined && dto.expectedVersion !== reservation.version) {
           throw RastaError.optimisticLockFailed('StockReservation', id);
         }
-        const ended = await this.reservations.end(tx, reservation, status, acting.userId, at);
+        // Lock and UPDATE RETURNING project the same columns. Only the end fields may change.
+        const { organizationId, version } = reservation;
+        const ended = await this.reservations.end(
+          tx,
+          { id, organizationId, version },
+          status,
+          acting.userId,
+          new Date(at),
+        );
         if (!ended) throw RastaError.optimisticLockFailed('StockReservation', id);
+        const expected: ReservationRow = {
+          ...reservation,
+          status,
+          version: version + 1,
+          endedBy: acting.userId,
+          endedAt: at,
+          updatedAt: at,
+        };
+        if (!isDeepStrictEqual(ended, expected)) {
+          throw RastaError.internal('Reservation transition could not be verified');
+        }
 
         const deltas =
           kind === 'release'
