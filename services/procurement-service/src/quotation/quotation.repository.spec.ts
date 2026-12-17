@@ -44,6 +44,13 @@ const revised: Quotation = {
 const withdrawn = { ...revised, status: 'WITHDRAWN', withdrawnAt, updatedAt: withdrawnAt };
 
 const first = { ...revised, revision: 1, submittedAt: receivedAt };
+const scope = {
+  organizationId: first.organizationId,
+  rfqId: first.rfqId,
+  supplierOrganizationId: first.supplierOrganizationId,
+};
+const lockedIdentity = { id: first.id, ...scope };
+
 function linkFor(quotation: Quotation, predecessor?: { seq: number; receipt: string }) {
   return {
     organizationId: quotation.organizationId,
@@ -95,6 +102,67 @@ const mismatches = [
   { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
 ];
 
+describe('QuotationRepository.lockOwnQuotation', () => {
+  const rfq = { id: scope.rfqId, organizationId: scope.organizationId };
+  const inconsistent = { code: 'INTERNAL_ERROR', message: 'Quotation identity is inconsistent' };
+
+  function lock(rows: readonly unknown[], reread: Quotation | null = revised) {
+    const query = jest.fn().mockResolvedValue(rows);
+    const findFirst = jest.fn().mockResolvedValue(reread);
+    const tx = { $queryRaw: query, quotation: { findFirst } } as unknown as ExtendedPrismaClient;
+    const result = new QuotationRepository().lockOwnQuotation(
+      tx,
+      rfq,
+      scope.supplierOrganizationId,
+    );
+    return { result, query, findFirst };
+  }
+
+  it('does not adopt a concurrent submission after locking no rows', async () => {
+    const { result, findFirst } = lock([]);
+    await expect(result).resolves.toBeNull();
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('locks only the scoped identity and rereads the matching quotation', async () => {
+    const { result, query, findFirst } = lock([lockedIdentity]);
+    await expect(result).resolves.toBe(revised);
+    const [parts, ...params] = query.mock.calls[0];
+    const sql = (parts as TemplateStringsArray).join('?').replace(/\s+/g, ' ').trim();
+    expect(sql).toBe(
+      'SELECT id, organization_id AS "organizationId", rfq_id AS "rfqId", ' +
+        'supplier_organization_id AS "supplierOrganizationId" FROM quotation ' +
+        'WHERE organization_id = ? AND rfq_id = ? AND supplier_organization_id = ? FOR UPDATE',
+    );
+    expect(params).toEqual([scope.organizationId, scope.rfqId, scope.supplierOrganizationId]);
+    expect(findFirst).toHaveBeenCalledWith({ where: scope });
+  });
+
+  it.each([
+    ['duplicate', [lockedIdentity, lockedIdentity]],
+    ['missing ID', [scope]],
+    ['empty ID', [{ ...lockedIdentity, id: '' }]],
+    ['buyer', [{ ...lockedIdentity, organizationId: 'ORG_OTHER' }]],
+    ['RFQ', [{ ...lockedIdentity, rfqId: 'RFQ_OTHER' }]],
+    ['supplier', [{ ...lockedIdentity, supplierOrganizationId: 'ORG_OTHER' }]],
+  ] as const)('rejects a bad lock before rereading (%s)', async (_label, rows) => {
+    const { result, findFirst } = lock(rows);
+    await expect(result).rejects.toMatchObject(inconsistent);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing', null],
+    ['ID', { ...revised, id: 'QOT_OTHER' }],
+    ['buyer', { ...revised, organizationId: 'ORG_OTHER' }],
+    ['RFQ', { ...revised, rfqId: 'RFQ_OTHER' }],
+    ['supplier', { ...revised, supplierOrganizationId: 'ORG_OTHER' }],
+  ] as const)('rejects an inconsistent reread (%s)', async (_label, reread) => {
+    const { result } = lock([lockedIdentity], reread);
+    await expect(result).rejects.toMatchObject(inconsistent);
+  });
+});
+
 describe('QuotationRepository.insertReceipt', () => {
   const supplier = first.supplierOrganizationId;
   const eligibleAsOf = new Date(receivedAt.getTime() - 1);
@@ -110,7 +178,7 @@ describe('QuotationRepository.insertReceipt', () => {
     ({ publicKeyPem } = await generateSealingKeyPair());
   }, 60000);
 
-  function revise(difference: Partial<QuotationReceipt> | null) {
+  function put(difference: Partial<QuotationReceipt> | null, mode: 'submit' | 'revise' = 'revise') {
     const rfq = {
       ...issuedCriteria,
       id: first.rfqId,
@@ -123,12 +191,13 @@ describe('QuotationRepository.insertReceipt', () => {
       publicKeyPem,
     };
     const criteria = criterionRows(rfq);
-    const predecessor = linkFor(first);
+    const revising = mode === 'revise';
+    const tail = revising ? [linkFor(first)] : [];
     const saved = { ...first };
-    const links = receiptStore(predecessor);
+    const links = receiptStore(...tail);
     const create = jest.fn(({ data }: { data: QuotationReceipt }) => {
       // The later read would confirm the intended receipt even if create returned a different row.
-      links.findFirst.mockImplementation(receiptStore(predecessor, data).findFirst);
+      links.findFirst.mockImplementation(receiptStore(...tail, data).findFirst);
       return difference === null
         ? null
         : {
@@ -142,18 +211,23 @@ describe('QuotationRepository.insertReceipt', () => {
       $queryRaw: jest
         .fn()
         .mockResolvedValueOnce([rfq])
-        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce(revising ? [lockedIdentity] : [])
         .mockResolvedValueOnce(criteria)
         .mockResolvedValueOnce([{ id: rfq.id }]),
       $executeRaw: jest.fn(),
       quotation: {
-        findFirst: jest.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(saved),
+        findFirst: revising
+          ? jest.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(saved)
+          : jest.fn().mockResolvedValueOnce(saved),
+        create: jest.fn(({ data }: { data: Partial<Quotation> }) =>
+          Promise.resolve(Object.assign(saved, data)),
+        ),
         updateMany: ({ data }: { data: Partial<Quotation> }) => {
           Object.assign(saved, data);
           return { count: 1 };
         },
       },
-      quotationReceipt: { ...links, findMany: async () => [predecessor], create },
+      quotationReceipt: { ...links, findMany: async () => tail, create },
     };
     const enqueue = jest.fn();
     const fence = {
@@ -197,7 +271,7 @@ describe('QuotationRepository.insertReceipt', () => {
         service.put(
           rfq.id,
           {
-            expectedRevision: first.revision,
+            ...(revising ? { expectedRevision: first.revision } : {}),
             content: {
               unitPriceMinor: '1',
               answers: criteria.map(({ code }) => ({ criterionCode: code, answer: 'yes' })),
@@ -209,6 +283,44 @@ describe('QuotationRepository.insertReceipt', () => {
     return { command, create, enqueue, fence, saved, tx };
   }
 
+  it('inserts a first submission and confirms it with one post-write read', async () => {
+    const { command, tx, enqueue, fence } = put({}, 'submit');
+    await expect(command).resolves.toMatchObject({ revision: 1 });
+    expect(tx.quotation.create).toHaveBeenCalledTimes(1);
+    expect(tx.quotation.findFirst).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({ eventName: 'QUOTATION_SUBMITTED' }),
+    );
+    expect(fence.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps a racing supplier insert to conflict without a receipt or completion', async () => {
+    const { command, tx, create, enqueue, fence } = put({}, 'submit');
+    tx.quotation.create.mockRejectedValueOnce({
+      code: 'P2002',
+      meta: { modelName: 'Quotation', target: 'ux_quotation_rfq_supplier' },
+    });
+    await expect(command).rejects.toMatchObject({ code: 'ALREADY_EXISTS', status: 409 });
+    expect(tx.quotation.create).toHaveBeenCalledTimes(1);
+    expect(tx.quotation.findFirst).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('does not classify a different unique violation as a concurrent submission', async () => {
+    const { command, tx, enqueue, fence } = put({}, 'submit');
+    const error = {
+      code: 'P2002',
+      meta: { modelName: 'Quotation', target: 'ux_quotation_org_id' },
+    };
+    tx.quotation.create.mockRejectedValueOnce(error);
+    await expect(command).rejects.toBe(error);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(fence.complete).not.toHaveBeenCalled();
+  });
+
   it.each([
     null,
     ...mismatches,
@@ -218,7 +330,7 @@ describe('QuotationRepository.insertReceipt', () => {
     { eligibleAsOf: receivedAt },
     { eligibleAsOf: new Date(NaN) },
   ])('aborts before publication and claim completion on %o', async (difference) => {
-    const { command, create, enqueue, fence } = revise(difference);
+    const { command, create, enqueue, fence } = put(difference);
     await expect(command).rejects.toMatchObject({
       code: 'INTERNAL_ERROR',
       message: 'Quotation receipt is inconsistent',
@@ -229,7 +341,7 @@ describe('QuotationRepository.insertReceipt', () => {
   });
 
   it('publishes and completes once for an exact insert with distinct Date instances', async () => {
-    const { command, create, enqueue, fence, saved, tx } = revise({});
+    const { command, create, enqueue, fence, saved, tx } = put({});
     const view = await command;
     const previousReceipt = linkFor(first).receipt;
     const { organizationId, rfqId, id: quotationId, ciphertextSha256, contentCommitment } = saved;
@@ -428,7 +540,7 @@ describe('QuotationRepository.receiptOf', () => {
       $queryRaw: jest
         .fn()
         .mockResolvedValueOnce([rfq])
-        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([lockedIdentity])
         .mockResolvedValueOnce([{ id: rfq.id }]),
       quotation: {
         findFirst: jest.fn().mockResolvedValueOnce(revised).mockResolvedValueOnce(withdrawn),
