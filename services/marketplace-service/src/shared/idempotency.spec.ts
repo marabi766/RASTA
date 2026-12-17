@@ -658,6 +658,9 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
   // Recorded by cf0453a with this synthetic request. A writer and reader
   // changing their hash inputs together must still break this test.
   const checksum = '29e3d1fc1348452bb291fabefcee0b0ef91475123d74ad6507b61f0c55e5fe24';
+  // Persisted by the Parts writer at 366f3eb for the same request.
+  const partsToken =
+    'result:v1:DSP_ORIGINAL:6aa6602d0395c1bbe22271027384c1bbb051a4233c4e769170f20fa10b837587';
 
   function useEnvelope(row: Row): void {
     row.claimToken = '00000000-0000-4000-8000-000000000001';
@@ -685,21 +688,19 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
       await record({ idempotencyKey } as never, view, original);
       return view;
     });
-    const guard = jest.fn(
-      async (stored: unknown, resultId?: string): Promise<typeof view> => {
-        if (resultId !== original) throw RastaError.notFound('Dispute', original);
-        const { id } = await stillVisible(stored);
-        if (
-          !stored ||
-          typeof stored !== 'object' ||
-          !('status' in stored) ||
-          stored.status !== view.status
-        ) {
-          throw RastaError.internal('Invalid dispute receipt');
-        }
-        return { id, status: view.status };
-      },
-    );
+    const guard = jest.fn(async (stored: unknown, resultId?: string): Promise<typeof view> => {
+      if (resultId !== original) throw RastaError.notFound('Dispute', original);
+      const { id } = await stillVisible(stored);
+      if (
+        !stored ||
+        typeof stored !== 'object' ||
+        !('status' in stored) ||
+        stored.status !== view.status
+      ) {
+        throw RastaError.internal('Invalid dispute receipt');
+      }
+      return { id, status: view.status };
+    });
     const invoke = ({
       organizationId = 'ORG_A',
       route = endpoint,
@@ -762,25 +763,46 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
     expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts a legacy result token alone and rejects conflicting or damaged evidence', async () => {
+  it.each(['Parts v1', 'Core envelope'])(
+    'preserves the %s receipt for rollback across repeated authorized retries',
+    async (format) => {
+      const { invoke, stored, guard, work, signal, idempotencyKey } = dispute();
+      await invoke();
+      const row = stored();
+      if (format === 'Parts v1') row.claimToken = partsToken;
+      else useEnvelope(row);
+      const before = JSON.stringify(row);
+      for (let retry = 0; retry < 2; retry++) {
+        await expect(invoke()).resolves.toStrictEqual({ result: view, executed: false });
+        expect(JSON.stringify(stored())).toBe(before);
+      }
+      expect(guard).toHaveBeenCalledTimes(2);
+      expect(guard).toHaveBeenCalledWith(view, original);
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(signal).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects damaged or dual evidence even when both bindings are independently valid', async () => {
     const { invoke, stored, guard, work, signal } = dispute();
     await invoke();
     const row = stored();
+    row.claimToken = partsToken + 'x';
+    await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    useEnvelope(row);
+    row.claimToken = partsToken;
+    await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    const resultId = 'DSP_LATER';
     const digest = hashRequestBody({
       organizationId: 'ORG_A',
       endpoint,
       key: RAW_KEY,
-      resultId: original,
+      resultId,
     });
-    const token = 'result:v1:' + original + ':' + digest;
-    row.claimToken = token;
-    await expect(invoke()).resolves.toStrictEqual({ result: view, executed: false });
-    row.claimToken = token + 'x';
+    row.claimToken = 'result:v1:' + resultId + ':' + digest;
     await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
-    useEnvelope(row);
-    row.claimToken = token;
-    await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
-    expect(guard).toHaveBeenCalledTimes(1);
+    expect(guard).not.toHaveBeenCalled();
     expect(work).toHaveBeenCalledTimes(1);
     expect(signal).toHaveBeenCalledTimes(1);
   });
@@ -817,6 +839,8 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
     async (change) => {
       const { invoke, stored, guard, signal, work, idempotencyKey } = dispute();
       await invoke();
+      await expect(invoke(change)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      stored().claimToken = partsToken;
       await expect(invoke(change)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       useEnvelope(stored());
       await expect(invoke(change)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
