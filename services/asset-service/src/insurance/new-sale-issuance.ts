@@ -26,16 +26,29 @@ const replySchema = z.strictObject({
   binding: z.string(),
   reference: z.uuidv4(),
 });
+type FixtureReply = Readonly<z.infer<typeof replySchema>>;
+type Operation = 'simulate' | 'lookup';
 
 export interface NewSaleProvider {
   simulate(binding: string): Promise<unknown>;
+  lookup(binding: string): Promise<unknown>;
 }
 
 // ADR-046: the double only acknowledges an opaque request. It cannot register
 // a policy, collect a premium or disclose asset or customer details.
 export class FixtureNewSaleProvider implements NewSaleProvider {
-  simulate(binding: string): Promise<unknown> {
-    return Promise.resolve({ source: 'FIXTURE', binding, reference: randomUUID() });
+  private readonly replies = new Map<string, FixtureReply>();
+
+  simulate(binding: string): Promise<FixtureReply> {
+    const reply =
+      this.replies.get(binding) ??
+      Object.freeze({ source: 'FIXTURE', binding, reference: randomUUID() } as const);
+    this.replies.set(binding, reply);
+    return Promise.resolve(reply);
+  }
+
+  lookup(binding: string): Promise<unknown> {
+    return Promise.resolve(this.replies.get(binding));
   }
 }
 
@@ -44,10 +57,13 @@ type Simulation =
 
 const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
 
-interface Attempt {
-  readonly binding: string;
-  result: Promise<Simulation> | Simulation;
-}
+type Attempt = { readonly binding: string } & (
+  | { state: 'PENDING'; result: Promise<Simulation> }
+  | { state: 'TIMED_OUT' }
+  | { state: 'SETTLED'; result: Simulation }
+);
+
+const timeout = Symbol('timeout');
 
 // Isolated fixture lifetime only. No HTTP/module registration: a live command
 // would require a durable request record, reconciliation and audit.
@@ -65,6 +81,14 @@ export class NewSaleIssuanceAdapter {
   }
 
   async issue(input: unknown): Promise<Simulation> {
+    return this.run(input, 'simulate');
+  }
+
+  async status(input: unknown): Promise<Simulation> {
+    return this.run(input, 'lookup');
+  }
+
+  private async run(input: unknown, operation: Operation): Promise<Simulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = newSaleSchema.safeParse(input);
@@ -81,9 +105,23 @@ export class NewSaleIssuanceAdapter {
     if (prior) {
       if (prior.binding !== binding) throw RastaError.idempotencyKeyReused();
       // Replaying history does not accept a new quote, even across UTC midnight.
-      return prior.result;
+      if (prior.state !== 'TIMED_OUT') return prior.result;
+      if (operation === 'simulate') return unverified;
+    } else {
+      if (operation === 'lookup') return unverified;
+      this.assertFresh(comparison, selection);
     }
 
+    // Reserve before dispatch so concurrent checks share one bounded request.
+    const result = Promise.resolve().then(() => this.resolveAttempt(scope, binding, operation));
+    this.attempts.set(scope, { state: 'PENDING', binding, result });
+    return result;
+  }
+
+  private assertFresh(
+    comparison: unknown,
+    selection: z.infer<typeof newSaleSchema>['selection'],
+  ): void {
     const fresh = insuranceComparisonSchema.safeParse(comparison);
     const offer = fresh.data?.offers[selection.sample];
     if (
@@ -93,24 +131,34 @@ export class NewSaleIssuanceAdapter {
     ) {
       throw RastaError.businessRule('Insurance offer changed or unavailable');
     }
-
-    // Reserve synchronously before dispatch. A timeout is sticky: even a late
-    // acknowledgement must not cause another attempt or imply a verified policy.
-    const result = Promise.resolve().then(() => this.simulate(binding));
-    const attempt: Attempt = { binding, result };
-    this.attempts.set(scope, attempt);
-    // Drop the promise and its request context once the attempt settles.
-    attempt.result = await result;
-    return attempt.result;
   }
 
-  private async simulate(binding: string): Promise<Simulation> {
+  private async resolveAttempt(
+    scope: string,
+    binding: string,
+    operation: Operation,
+  ): Promise<Simulation> {
+    const result = await this.request(binding, operation);
+    // Only a timeout admits further lookups. Missing evidence never closes it.
+    if (result === timeout || (operation === 'lookup' && result.status === 'UNVERIFIED')) {
+      this.attempts.set(scope, { state: 'TIMED_OUT', binding });
+      return unverified;
+    }
+    this.attempts.set(scope, { state: 'SETTLED', binding, result });
+    return result;
+  }
+
+  private async request(
+    binding: string,
+    operation: Operation,
+  ): Promise<Simulation | typeof timeout> {
     let timer: NodeJS.Timeout | undefined;
     try {
-      const deadline = new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), this.timeoutMs);
+      const deadline = new Promise<typeof timeout>((resolve) => {
+        timer = setTimeout(() => resolve(timeout), this.timeoutMs);
       });
-      const reply = await Promise.race([this.provider.simulate(binding), deadline]);
+      const reply = await Promise.race([this.provider[operation](binding), deadline]);
+      if (reply === timeout) return timeout;
       const { data } = replySchema.safeParse(reply);
       if (!data || data.binding !== binding) return unverified;
       return Object.freeze({ status: 'SIMULATED', reference: `SIM-${data.reference}` } as const);
