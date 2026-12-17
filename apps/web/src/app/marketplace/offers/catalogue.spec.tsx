@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
@@ -237,6 +238,80 @@ async function compareAsBuyer(offer: SellerOffer | null): Promise<ReturnType<typ
     />,
   );
 }
+
+it('previews the shortfall and checkout range locally until a revision-checked save', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  const original = { ...saved, minimumQuantity: 5, availableQuantity: 3 };
+  const signed = mintSellerForm(seller, original);
+  render(<OfferForm csrfToken={seller.csrfToken} offer={original} {...signed} />);
+  const preview = screen.getByRole('status', { name: 'راهنمای تعداد سفارش' });
+  const stock = screen.getByRole('textbox', { name: /موجودی اعلام‌شده/ });
+  const unitPrice = screen.getByRole('textbox', { name: /قیمت واحد/ });
+  expect(preview).toHaveTextContent('۲ عدد کم دارید');
+  expect(preview).not.toHaveTextContent('تعداد مجاز');
+
+  fireEvent.change(stock, { target: { value: '۸' } });
+  expect(preview).toHaveTextContent('از ۵ تا ۸');
+  expect(preview).not.toHaveTextContent('کم دارید');
+  expect(screen.getByRole('checkbox', { name: /توقف انتشار/ })).toBeDisabled();
+  fireEvent.change(unitPrice, { target: { value: String(MAX_AMOUNT_MINOR / 6n) } });
+  expect(preview).toHaveTextContent('از ۵ تا ۶');
+  const lastPrice = MAX_AMOUNT_MINOR / 5n;
+  fireEvent.change(unitPrice, { target: { value: String(lastPrice) } });
+  expect(preview).toHaveTextContent('فقط ۵');
+  fireEvent.change(unitPrice, { target: { value: String(lastPrice + 1n) } });
+  expect(preview).toHaveTextContent('مبلغ حداقل سفارش از سقف مجاز بیشتر است');
+  expect(preview).not.toHaveTextContent('تعداد مجاز');
+  fireEvent.change(unitPrice, { target: { value: price } });
+  expect(preview).toHaveTextContent('از ۵ تا ۸');
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+  expect(currentSession).not.toHaveBeenCalled();
+
+  jest.mocked(callGatewayWrite).mockRejectedValueOnce(
+    new GatewayRequestError(409, 'test-stale', {
+      code: 'CONFLICT',
+      message: 'Conflict',
+      details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' }],
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'ذخیره تغییرات' }));
+  expect(await screen.findByText(/پیشنهاد تغییر کرده/)).toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+  const [patch] = jest.mocked(callGatewayWrite).mock.calls[0]!;
+  expect(patch).toMatchObject({
+    method: 'PATCH',
+    path: '/v1/offers/OFR_1',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: signed.submissionId,
+  });
+  expect(patch.body).toStrictEqual({ availableQuantity: 8, expectedRevision: original.revision });
+});
+
+it('caps a new offer at checkout limits without changing the draft or publish controls', async () => {
+  await selectSecondPart();
+  const preview = screen.getByRole('status', { name: 'راهنمای تعداد سفارش' });
+  const stock = screen.getByRole('textbox', { name: /موجودی اعلام‌شده/ });
+  const unitPrice = screen.getByRole('textbox', { name: /قیمت واحد/ });
+  const minimum = screen.getByRole('textbox', { name: /حداقل تعداد سفارش/ });
+  fireEvent.change(stock, { target: { value: '١٠٠٠٠٠٠٠' } });
+  fireEvent.change(unitPrice, { target: { value: '۰' } });
+  expect(preview).toHaveTextContent('قیمت واحد باید بیشتر از صفر باشد');
+  fireEvent.change(unitPrice, { target: { value: '1e2' } });
+  expect(preview).toBeEmptyDOMElement();
+  fireEvent.change(unitPrice, { target: { value: '۱' } });
+  expect(preview).toHaveTextContent('از ۱ تا ۱٬۰۰۰٬۰۰۰');
+  fireEvent.change(minimum, { target: { value: '۱۰۰۰۰۰۱' } });
+  expect(preview).toHaveTextContent('حداقل سفارش از سقف');
+  fireEvent.change(minimum, { target: { value: '۵' } });
+  fireEvent.change(stock, { target: { value: '۰' } });
+  expect(preview).toHaveTextContent('۵ عدد کم دارید');
+  expect(screen.getByRole('button', { name: 'ذخیره پیش‌نویس' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'ثبت و انتشار پیشنهاد' })).toBeEnabled();
+  fireEvent.change(stock, { target: { value: '۸.۵' } });
+  expect(preview).toBeEmptyDOMElement();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
 
 it('locks the withdrawal choice and terms for a retry after a lost response', async () => {
   jest.mocked(currentSession).mockResolvedValue(seller);

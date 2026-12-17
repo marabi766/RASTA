@@ -1,13 +1,65 @@
 'use client';
 
+import { digitsToBigInt, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { CatalogueChoice } from '@/server/marketplace';
 import type { SellerOffer } from '@/server/seller-offers';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { submitSellerOffer, type OfferState } from './actions';
+
+// Mirror seller-offers' declaration fields. Restored stock can exceed this limit.
+const MAX_DECLARED_QUANTITY = 10_000_000;
+const MAX_PRICE_DIGITS = 30;
+
+function declaredQuantity(raw: string, saved?: number): number | null {
+  const digits = toLatinDigits(raw.trim());
+  if (saved !== undefined && digits === String(saved)) return saved;
+  if (!/^\d{1,8}$/.test(digits)) return null;
+  const count = Number(digits);
+  return count <= MAX_DECLARED_QUANTITY ? count : null;
+}
+
+function quantityLabel(count: number): string {
+  return toPersianDigits(groupDigits(String(count)));
+}
+
+function orderGuidance(
+  values: { availableQuantity: string; minimumQuantity: string; unitPriceMinor: string },
+  offer: SellerOffer | null,
+): string | null {
+  const minimum = offer?.minimumQuantity ?? declaredQuantity(values.minimumQuantity);
+  if (!minimum) return null;
+  const stock = declaredQuantity(values.availableQuantity, offer?.availableQuantity);
+  const rawPrice = toLatinDigits(values.unitPriceMinor.trim());
+  const price = rawPrice.length <= MAX_PRICE_DIGITS ? digitsToBigInt(rawPrice) : undefined;
+  const limit = PLACE_ORDER_LIMITS.quantity.max;
+  const issues: string[] = [];
+  if (stock !== null && stock < minimum) {
+    issues.push(`برای حداقل سفارش، ${quantityLabel(minimum - stock)} عدد کم دارید.`);
+  }
+  if (minimum > limit) {
+    issues.push(`حداقل سفارش از سقف ${quantityLabel(limit)} عدد در هر سفارش بیشتر است.`);
+  }
+  if (price === 0n) issues.push('قیمت واحد باید بیشتر از صفر باشد.');
+  if (price !== undefined && price * BigInt(minimum) > MAX_AMOUNT_MINOR) {
+    issues.push('مبلغ حداقل سفارش از سقف مجاز بیشتر است. قیمت واحد را کاهش دهید.');
+  }
+  if (issues.length) return issues.join(' ');
+  if (stock === null || !price) return null;
+
+  const available = Math.min(stock, limit);
+  const affordable = MAX_AMOUNT_MINOR / price;
+  const maximum = affordable < BigInt(available) ? Number(affordable) : available;
+  const range =
+    minimum === maximum
+      ? `فقط ${quantityLabel(minimum)}`
+      : `از ${quantityLabel(minimum)} تا ${quantityLabel(maximum)}`;
+  return `با این شرایط، تعداد مجاز در هر سفارش ${range} عدد است.`;
+}
 
 function feedback(state: OfferState): string | null {
   switch (state.kind) {
@@ -155,9 +207,16 @@ export function OfferForm({
       {offer && (
         <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
           <dt>حداقل تعداد سفارش</dt>
-          <dd>{toPersianDigits(groupDigits(String(offer.minimumQuantity)))}</dd>
+          <dd>{quantityLabel(offer.minimumQuantity)}</dd>
         </dl>
       )}
+      <p
+        role="status"
+        aria-label="راهنمای تعداد سفارش"
+        className="text-sm text-content-muted empty:sr-only"
+      >
+        {!withdraw && orderGuidance(values, offer)}
+      </p>
       {(offer?.status === 'DRAFT' || offer?.status === 'PUBLISHED') && (
         <label htmlFor={visibilityId} className="flex items-center gap-2">
           <input
