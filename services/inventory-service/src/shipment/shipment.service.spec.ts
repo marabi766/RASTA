@@ -6,14 +6,15 @@ import type { EventPublisher } from '../events/publisher';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
 import type { WarehouseRepository } from '../warehouse/warehouse.repository';
-import type { CreateShipmentDto, ShipmentView } from './dto';
-import type { ShipmentRepository, ShipmentRow } from './shipment.repository';
+import type { CreateShipmentDto, ShipmentView, TrackingView } from './dto';
+import type { ShipmentRepository, ShipmentRow, TrackingEventRow } from './shipment.repository';
 import { ShipmentService } from './shipment.service';
 
 const ULID = '01JBQ8ZZZZZZZZZZZZZZZZZZZZ';
 const ID = `SHP_${ULID}`;
 const OWNER = 'ORG_1';
 const OPERATOR = 'ORGANIZATION_ADMIN';
+const CONSIGNEE_READER = 'PROCUREMENT_USER';
 const USER = 'USR_1';
 const AT = new Date('2026-10-15T10:00:00Z');
 const CREATED: ShipmentRow = {
@@ -89,7 +90,7 @@ function setupService(repository: Partial<ShipmentRepository>, keyHash: string) 
   const env: Partial<InventoryEnv> = {
     INVENTORY_OPERATOR_ROLES: [OPERATOR],
     INVENTORY_READER_ROLES: [],
-    INVENTORY_CONSIGNEE_READER_ROLES: [],
+    INVENTORY_CONSIGNEE_READER_ROLES: [CONSIGNEE_READER],
     INVENTORY_LOCK_TIMEOUT_MS: 1000,
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts', 'inventory'] }),
   };
@@ -132,6 +133,135 @@ function setupService(repository: Partial<ShipmentRepository>, keyHash: string) 
     tx,
   };
 }
+
+describe('ShipmentService.tracking', () => {
+  const dispatched: ShipmentRow = {
+    ...CREATED,
+    status: 'DISPATCHED',
+    version: 2,
+    dispatchedAt: AT,
+    updatedAt: AT,
+  };
+  const delivered: ShipmentRow = {
+    ...dispatched,
+    status: 'DELIVERED',
+    version: 3,
+    deliveredAt: AT,
+  };
+  const first: TrackingEventRow = {
+    id: 'sample-created',
+    shipmentId: ID,
+    type: 'CREATED',
+    shipmentVersion: 1,
+    occurredAt: CREATED.createdAt,
+    recordedAt: CREATED.createdAt,
+  };
+  const second: TrackingEventRow = {
+    ...first,
+    id: 'sample-dispatched',
+    type: 'DISPATCHED',
+    shipmentVersion: 2,
+    occurredAt: AT,
+    recordedAt: AT,
+  };
+  const third: TrackingEventRow = {
+    ...second,
+    id: 'sample-delivered',
+    type: 'DELIVERED',
+    shipmentVersion: 3,
+  };
+  const history = [first, second, third];
+  const consignee = CREATED.consigneeOrganizationId;
+
+  function tracking(shipment: ShipmentRow | null, events: TrackingEventRow[]) {
+    const findTracked = jest.fn().mockResolvedValue(shipment && { shipment, events });
+    const p = setupService({ findTracked }, 'sample-read');
+    const read = (organizationId = OWNER, role = OPERATOR): Promise<TrackingView> =>
+      runWithContext(
+        { ...p.context, organizationId, organizationIds: [OWNER, consignee], roles: [role] },
+        () => p.service.tracking(ID),
+      );
+    return { read, findTracked, expectNoEffects: p.expectNoEffects };
+  }
+
+  it.each([CREATED, dispatched, delivered])(
+    'returns the complete $status history to the origin and consignee',
+    async (shipment) => {
+      const events = history.slice(0, shipment.version);
+      const p = tracking(shipment, events);
+      const expected = {
+        shipmentId: ID,
+        status: shipment.status,
+        originWarehouseId: CREATED.originWarehouseId,
+        consigneeOrganizationId: consignee,
+        events: events.map(({ id, type, occurredAt, recordedAt }) => ({
+          id,
+          type,
+          occurredAt: occurredAt.toISOString(),
+          recordedAt: recordedAt.toISOString(),
+        })),
+      };
+      await expect(p.read()).resolves.toStrictEqual(expected);
+      await expect(p.read(consignee, CONSIGNEE_READER)).resolves.toStrictEqual(expected);
+      expect(p.findTracked.mock.calls).toEqual([
+        [{ organizationId: OWNER, asOrigin: true, asConsignee: false }, ID],
+        [{ organizationId: consignee, asOrigin: false, asConsignee: true }, ID],
+      ]);
+      p.expectNoEffects();
+    },
+  );
+
+  it.each([
+    ['empty', []],
+    ['missing creation', [second, third]],
+    ['missing dispatch', [first, third]],
+    ['missing delivery', [first, second]],
+    ['extra event', [...history, third]],
+    ['duplicate event', [first, first, third]],
+    ['duplicate ID', [first, second, { ...third, id: first.id }]],
+    ['missing event ID', [first, { ...second, id: '' }, third]],
+    ['foreign event', [first, { ...second, shipmentId: 'sample-other' }, third]],
+    ['reordered events', [second, first, third]],
+    ['wrong type', [first, { ...second, type: 'CREATED' }, third]],
+    ['wrong version', [first, second, { ...third, shipmentVersion: 2 }]],
+  ] as const)('rejects %s without returning partial tracking', async (_label, events) => {
+    const p = tracking(delivered, [...events]);
+    await expect(p.read(consignee, CONSIGNEE_READER)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Shipment tracking history could not be verified',
+    });
+    p.expectNoEffects();
+  });
+
+  it.each([
+    { ...delivered, status: dispatched.status },
+    { ...delivered, version: 2 },
+  ])('rejects inconsistent shipment $status at version $version', async (row) => {
+    await expect(tracking(row, history).read()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it('hides an absent shipment or a different shipment with its own coherent history', async () => {
+    const other = { ...delivered, id: 'sample-other' };
+    const events = history.map((event) => ({ ...event, shipmentId: other.id }));
+    await expect(tracking(null, []).read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(tracking(other, events).read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('keeps each role on its own side even for a user in both organizations', async () => {
+    const p = tracking(delivered, history);
+    await expect(p.read(consignee, OPERATOR)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(p.read(OWNER, CONSIGNEE_READER)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(p.read(OWNER, 'SUPPLIER')).rejects.toMatchObject({
+      code: 'INSUFFICIENT_ROLE',
+    });
+    expect(p.findTracked).toHaveBeenCalledTimes(2);
+  });
+
+  it('hides another organization’s shipment before checking its missing history', async () => {
+    const p = tracking({ ...delivered, organizationId: 'ORG_3' }, []);
+    await expect(p.read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+});
 
 describe('ShipmentService.create', () => {
   const dto: CreateShipmentDto = {
