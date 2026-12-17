@@ -679,7 +679,7 @@ export class OrderService {
     const organizationId = getOrganizationId();
     const side = query.role === 'BUYER' ? 'organizationId' : 'supplierOrganizationId';
     const rows = await this.repository.listForCaller(query);
-    // Verify the whole page before projecting even the first item or deriving a cursor.
+    // The extra row also affects the response, so verify it before slicing the page.
     for (const row of rows) {
       if (
         row[side] !== organizationId ||
@@ -689,9 +689,10 @@ export class OrderService {
         throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order page could not be verified');
       }
     }
+    const visible = rows.slice(0, query.limit);
     return {
-      items: rows.map(projectVerifiedOrder),
-      nextCursor: rows.length === query.limit ? (rows[rows.length - 1]?.id ?? null) : null,
+      items: visible.map(projectVerifiedOrder),
+      nextCursor: rows.length > query.limit ? (visible.at(-1)?.id ?? null) : null,
     };
   }
 
