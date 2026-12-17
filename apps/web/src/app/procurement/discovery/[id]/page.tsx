@@ -31,9 +31,10 @@ import {
   canRequestEvaluation,
   canReadEvaluation,
   canRequestReview,
-  fetchBuyerEvaluation,
+  fetchEvaluationView,
   fetchBuyerQuotations,
   fetchRfq,
+  rankedQuotationTag,
   type BuyerEvaluation,
   type BuyerReview,
   type RfqDetail,
@@ -131,7 +132,9 @@ export default async function RfqPage(props: {
                 title="بررسی پیشنهادهای دریافتی"
                 description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
               >
-                {query.review === '1' && query.evaluation === undefined ? (
+                {query.review === '1' &&
+                query.evaluation === undefined &&
+                query.ranked === undefined ? (
                   await buyerQuotations({
                     session,
                     rfq: result.data,
@@ -160,11 +163,12 @@ export default async function RfqPage(props: {
               >
                 {query.side === 'BUYER' &&
                 query.evaluation === '1' &&
-                query.review === undefined ? (
+                query.review === undefined &&
+                query.assess === undefined ? (
                   <Evaluation
                     session={session}
                     rfq={result.data}
-                    result={await fetchBuyerEvaluation(session, result.data)}
+                    view={await fetchEvaluationView(session, result.data, query.ranked)}
                   />
                 ) : (
                   <ButtonLink
@@ -198,11 +202,11 @@ const evaluationBlockers = {
 function Evaluation({
   session,
   rfq,
-  result,
+  view: { evaluation: result, quotation },
 }: {
   session: WebSession;
   rfq: RfqDetail;
-  result: Awaited<ReturnType<typeof fetchBuyerEvaluation>>;
+  view: Awaited<ReturnType<typeof fetchEvaluationView>>;
 }): React.JSX.Element {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
@@ -215,6 +219,7 @@ function Evaluation({
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
+  const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
   const fields = mintFinalization(session, rfq, result.data);
   return (
     <div className="flex flex-col gap-3">
@@ -230,25 +235,66 @@ function Evaluation({
       {rows.length ? (
         <>
           <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
+          {frozen && <p>مشاهدهٔ تأمین‌کننده و قیمت واحد هر پیشنهاد جداگانه ثبت می‌شود.</p>}
+          {quotation && quotation.kind !== 'OK' && (
+            <div id="rfq-ranked-quotation">
+              {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
+                <ProcurementReadError
+                  description="خواندن جزئیات پیشنهاد ممکن نشد. دوباره تلاش کنید."
+                  correlationId={quotation.correlationId}
+                />
+              ) : (
+                <Alert tone="warning">جزئیات این پیشنهاد در دسترس نیست.</Alert>
+              )}
+            </div>
+          )}
           <ul className="flex flex-col gap-3">
-            {rows.map((row) => (
-              <li key={row.quotationId}>
-                <dl className="grid gap-3 sm:grid-cols-3">
-                  <Fact label="شناسه پیشنهاد">
-                    <Identifier>{row.quotationId}</Identifier>
-                  </Fact>
-                  <Fact label="امتیاز وزنی کل">
-                    <bdi dir="ltr">
-                      {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
-                    </bdi>
-                  </Fact>
-                  <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
-                    {formatCount(row.rank)}
-                    {row.tied && ' (مشترک)'}
-                  </Fact>
-                </dl>
-              </li>
-            ))}
+            {rows.map((row) => {
+              const selected = bid?.quotationId === row.quotationId;
+              return (
+                <li key={row.quotationId} id={selected ? 'rfq-ranked-quotation' : undefined}>
+                  <dl className="grid gap-3 sm:grid-cols-3">
+                    <Fact label="شناسه پیشنهاد">
+                      <Identifier>{row.quotationId}</Identifier>
+                    </Fact>
+                    <Fact label="امتیاز وزنی کل">
+                      <bdi dir="ltr">
+                        {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
+                      </bdi>
+                    </Fact>
+                    <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
+                      {formatCount(row.rank)}
+                      {row.tied && ' (مشترک)'}
+                    </Fact>
+                    {selected && (
+                      <>
+                        <Fact label="شناسه تأمین‌کننده">
+                          <Identifier>{bid.supplierOrganizationId}</Identifier>
+                        </Fact>
+                        <Fact label="قیمت واحد">
+                          <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
+                        </Fact>
+                      </>
+                    )}
+                  </dl>
+                  {frozen && (
+                    <ButtonLink
+                      tone="quiet"
+                      href={
+                        pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
+                          side: 'BUYER',
+                          evaluation: '1',
+                          ranked: selected ? undefined : rankedQuotationTag(rfq, row.quotationId),
+                        }) + (selected ? '#rfq-evaluation' : '#rfq-ranked-quotation')
+                      }
+                    >
+                      {selected ? 'پنهان کردن جزئیات' : 'مشاهده تأمین‌کننده و قیمت واحد'}
+                      <span className="sr-only"> پیشنهاد {row.quotationId}</span>
+                    </ButtonLink>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </>
       ) : (

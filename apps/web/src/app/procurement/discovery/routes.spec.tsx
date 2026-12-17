@@ -1911,6 +1911,156 @@ describe('provisional buyer evaluation', () => {
     expect(await detail(query())).toContain('مشاهده ارزیابی ممکن نشد');
   });
 
+  describe('audited details for a final rank', () => {
+    const bid = (quotationId: string, supplierOrganizationId: string, unitPriceMinor: string) => ({
+      receivedAt: '2026-12-17T08:00:00.000Z',
+      quotationId,
+      supplierOrganizationId,
+      status: 'SUBMITTED',
+      content: {
+        unitPriceMinor,
+        answers: [{ criterionCode: 'QUALITY', answer: 'private-answer' }],
+        note: 'private-note',
+      },
+    });
+    const items = [
+      bid('QOT-3', 'ORG-D', '3333'),
+      bid('QOT-1', 'ORG-B', '1111'),
+      bid('QOT-4', 'ORG-E', '4444'),
+      bid('QOT-2', 'ORG-C', '9007199254740993'),
+    ];
+    const review = { rfqId: rfq.id, count: items.length, opened: true, items };
+    const privateData = /ORG-[BCDE]|private-|۹٬۰۰۷|9007199254740993/;
+
+    async function selectSecond(): Promise<Query> {
+      answer(frozen);
+      answer(matrix);
+      const html = await detail(query());
+      expect(gateway).toHaveBeenCalledTimes(2);
+      expect(html).not.toMatch(privateData);
+      const links = [...html.matchAll(/href="([^"]*ranked=[^"]*)"/g)];
+      expect(links).toHaveLength(3);
+      const href = links[1]![1]!.replaceAll('&amp;', '&');
+      expect(href).not.toMatch(/QOT-|ORG-|9007199254740993/);
+      return Object.fromEntries(new URL(href, 'http://web.test').searchParams);
+    }
+
+    it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      const html = await detail(selection);
+      const row = html.match(/<li id="rfq-ranked-quotation">([\s\S]*?)<\/li>/)?.[1];
+      expect(row).toContain('QOT-2');
+      expect(row).toContain('ORG-C');
+      expect(row).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+      expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
+      expect(html).not.toMatch(
+        /private-|ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/,
+      );
+      const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+        base,
+        base + '/evaluation',
+        base,
+        base + '/evaluation',
+        base + '/quotations',
+      ]);
+      for (const [, init] of gateway.mock.calls) {
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+        expect(init.body).toBeUndefined();
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + evaluator.accessToken);
+        expect(headers.get('x-organization-id')).toBe('ORG-A');
+        expect(headers.has('idempotency-key')).toBe(false);
+      }
+    });
+
+    it.each([
+      ['foreign RFQ', { ...review, rfqId: 'RFQ-2' }, 200],
+      ['missing selection', { ...review, count: 3, items: items.slice(0, 3) }, 200],
+      ['missing peer', { ...review, count: 3, items: items.slice(1) }, 200],
+      [
+        'duplicate ID',
+        { ...review, items: [...items.slice(1), bid('QOT-2', 'ORG-D', '3333')] },
+        200,
+      ],
+      ['sealed', { ...review, opened: false, count: 0, items: [] }, 200],
+      ['denied', review, 403],
+      ['unavailable', review, 503],
+    ] as const)('withholds details on %s', async (_label, payload, status) => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(payload, status);
+      const html = await detail(selection);
+      expect(html).toMatch(/جزئیات این پیشنهاد در دسترس نیست|خواندن جزئیات پیشنهاد ممکن نشد/);
+      expect(html).not.toMatch(privateData);
+      expect(gateway).toHaveBeenCalledTimes(5);
+    });
+
+    it.each([
+      ['foreign matrix', frozen, { ...matrix, rfqId: 'RFQ-2' }, 200],
+      ['denied matrix', frozen, matrix, 403],
+      ['provisional ranks', opened, matrix, 200],
+    ] as const)('skips the quotation read for %s', async (_label, detailRow, data, status) => {
+      const selection = await selectSecond();
+      answer(detailRow);
+      answer(data, status);
+      expect(await detail(selection)).not.toMatch(/ranked=|ORG-C/);
+      expect(gateway).toHaveBeenCalledTimes(4);
+    });
+
+    it('rejects raw IDs and duplicate selectors before reading bids', async () => {
+      const selection = await selectSecond();
+      const tag = String(selection.ranked);
+      for (const ranked of ['QOT-2', [tag, tag]]) {
+        answer(frozen);
+        answer(matrix);
+        expect(await detail({ ...selection, ranked })).toContain(
+          'جزئیات این پیشنهاد در دسترس نیست',
+        );
+      }
+      expect(gateway).toHaveBeenCalledTimes(6);
+    });
+
+    it('rejects a valid selector on another RFQ or after a tied row is replaced', async () => {
+      const selection = await selectSecond();
+      const id = 'RFQ-2';
+      answer({ ...frozen, id });
+      answer({ ...matrix, rfqId: id });
+      const other = await RfqPage({
+        params: Promise.resolve({ id }),
+        searchParams: Promise.resolve(selection),
+      });
+      expect(renderToStaticMarkup(other)).toContain('جزئیات این پیشنهاد در دسترس نیست');
+      answer(frozen);
+      answer({ ...matrix, rows: [first, { ...second, quotationId: 'QOT-4' }, third] });
+      expect(await detail(selection)).toContain('جزئیات این پیشنهاد در دسترس نیست');
+      expect(gateway).toHaveBeenCalledTimes(6);
+    });
+
+    it('never falls back to full review or scoring on mixed requests', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      await detail({ ...selection, evaluation: undefined, review: '1' });
+      answer(frozen);
+      await detail({ ...selection, assess: '1' });
+      expect(gateway).toHaveBeenCalledTimes(4);
+    });
+
+    it('rechecks role and tenant on a previously valid link', async () => {
+      const selection = await selectSecond();
+      session.mockResolvedValueOnce(member('ORG-A', 'ORGANIZATION_ADMIN', 'SUPPLIER'));
+      await expect(detail(selection)).rejects.toThrow('not found');
+      session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+      answer({ ...frozen, organizationId: 'ORG-B' });
+      expect(await detail(selection)).not.toMatch(/QOT-|ORG-C/);
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+  });
+
   it('only confirms a matching finalization and reuses the key after an uncertain reply', async () => {
     const form = await finalizeForm();
     answer({ ...frozen, organizationId: 'ORG-B' });

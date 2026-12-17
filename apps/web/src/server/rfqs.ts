@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   ID_PREFIXES,
   seedIdSchema,
@@ -417,4 +418,57 @@ export async function fetchBuyerEvaluation(
       consistentEvaluation(data, rfq.criteria),
     'MALFORMED',
   );
+}
+
+// Keep quotation identifiers out of URLs. This selects a row, never grants access.
+export function rankedQuotationTag(rfq: RfqDetail, quotationId: string): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(JSON.stringify(['rfq-ranked-quotation/v1', rfq.organizationId, rfq.id, quotationId]))
+    .digest('base64url');
+}
+
+interface RankedQuotation {
+  quotationId: string;
+  supplierOrganizationId: string;
+  unitPriceMinor: string;
+}
+
+export async function fetchEvaluationView(
+  session: WebSession,
+  rfq: RfqDetail,
+  selection: unknown,
+): Promise<{
+  evaluation: ReadResult<BuyerEvaluation>;
+  quotation?: ReadResult<RankedQuotation>;
+}> {
+  const evaluation = await fetchBuyerEvaluation(session, rfq);
+  if (evaluation.kind !== 'OK' || rfq.status !== 'EVALUATED' || selection === undefined)
+    return { evaluation };
+
+  const { rows } = evaluation.data;
+  const selected =
+    typeof selection === 'string' &&
+    rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection);
+  if (!selected) return { evaluation, quotation: { kind: 'NOT_FOUND' } };
+
+  // Both audited reads independently check the RFQ. The opened list can also
+  // include disqualified bids, but must account for every frozen ranking.
+  const review = await fetchBuyerQuotations(session, rfq);
+  if (review.kind !== 'OK') return { evaluation, quotation: review };
+  if (!review.data.opened) return { evaluation, quotation: { kind: 'NOT_FOUND' } };
+  const byId = new Map(review.data.items.map((item) => [item.quotationId, item]));
+  const bid = byId.get(selected.quotationId);
+  if (!bid || rows.some(({ quotationId }) => !byId.has(quotationId)))
+    return { evaluation, quotation: { kind: 'NOT_FOUND' } };
+  return {
+    evaluation,
+    quotation: {
+      kind: 'OK',
+      data: {
+        quotationId: bid.quotationId,
+        supplierOrganizationId: bid.supplierOrganizationId,
+        unitPriceMinor: bid.content.unitPriceMinor,
+      },
+    },
+  };
 }
