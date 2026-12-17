@@ -62,6 +62,23 @@ function submissionWindow(
   return window;
 }
 
+/** Fresh and replayed cancellation receipts require the same recorded decision. */
+function matchesCancellation(
+  row: DemandAggregation,
+  dto: CancelAggregationDto,
+  userId: string,
+): boolean {
+  return (
+    row.status === 'CANCELLED' &&
+    row.closedAt instanceof Date &&
+    row.cancelledAt instanceof Date &&
+    row.rfqId === null &&
+    row.cancelledBy === userId &&
+    row.cancelReason === dto.reason &&
+    row.version === dto.expectedVersion + 1
+  );
+}
+
 function inconsistentReplay(): RastaError {
   return RastaError.internal('Demand response is inconsistent');
 }
@@ -315,7 +332,7 @@ export class DemandService {
       await fence.hold(tx);
 
       const window = await this.repository.lockWindow(tx, acting.organizationId, id);
-      if (!window) throw RastaError.notFound('DemandAggregation', id);
+      if (!window || window.id !== id) throw RastaError.notFound('DemandAggregation', id);
       assertOwnedBy(window, acting, 'DemandAggregation');
 
       // The version the caller read first (plan PR 6): a READY aggregation an RFQ issue moved
@@ -347,6 +364,21 @@ export class DemandService {
         reason: dto.reason,
         at: now,
       });
+      // The event and the receipt must describe the same transition or the transaction aborts.
+      const after = await this.repository.aggregationAfter(tx, window);
+      if (
+        after.id !== id ||
+        after.organizationId !== acting.organizationId ||
+        after.productId !== window.productId ||
+        after.totalQuantity !== window.totalQuantity ||
+        after.demandCount !== window.demandCount ||
+        after.demandIdsSha256 !== digest ||
+        after.cancelledAt?.getTime() !== now.getTime() ||
+        !matchesCancellation(after, dto, actor.userId)
+      ) {
+        throw RastaError.internal('Inconsistent aggregation cancellation');
+      }
+      const result = toAggregationView(after, this.env.RASTA_PROVINCE_PROFILE);
       await this.publisher.enqueue(tx, {
         eventName: 'AGGREGATION_CANCELLED',
         aggregateId: window.id,
@@ -364,13 +396,7 @@ export class DemandService {
         },
       });
 
-      return fence.complete(
-        tx,
-        toAggregationView(
-          await this.repository.aggregationAfter(tx, window),
-          this.env.RASTA_PROVINCE_PROFILE,
-        ),
-      );
+      return fence.complete(tx, result);
     });
     aggregationCancelledTotal.inc({ service: SERVICE_NAME });
     return view;
@@ -450,13 +476,7 @@ export class DemandService {
   ): Promise<AggregationView> {
     const row = await this.issuerAggregation(id);
     if (
-      row.status !== 'CANCELLED' ||
-      !row.closedAt ||
-      !row.cancelledAt ||
-      row.rfqId !== null ||
-      row.cancelledBy !== currentActor({ requirePlatformUserId: true }).userId ||
-      row.cancelReason !== dto.reason ||
-      row.version !== dto.expectedVersion + 1 ||
+      !matchesCancellation(row, dto, currentActor({ requirePlatformUserId: true }).userId) ||
       !aggregationViewSchema.safeParse(stored).success
     )
       throw inconsistentReplay();

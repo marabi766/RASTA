@@ -21,6 +21,7 @@ import { AggregationSettingService } from '../setting/setting.service';
 import { completedTargetToken, hashRequest, IdempotencyStore } from '../shared/idempotency';
 import {
   AggregationController,
+  CANCEL_AGGREGATION_ENDPOINT,
   DemandController,
   SUBMIT_DEMAND_ENDPOINT,
   WITHDRAW_DEMAND_ENDPOINT,
@@ -813,6 +814,152 @@ describe('withdrawal under lock', () => {
         }),
       );
       for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
+        expect(effect).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('cancellation under lock', () => {
+  const url = `${path}/${issued.id}/cancel`;
+  const key = 'test-cancellation-key';
+  const ready = {
+    ...cancelled,
+    status: 'READY',
+    cancelledAt: null,
+    cancelledBy: null,
+    cancelReason: null,
+    demandIdsSha256: 'a'.repeat(64),
+    version: cancel.expectedVersion,
+  };
+  const after = { ...cancelled, demandIdsSha256: ready.demandIdsSha256 };
+  const view = toAggregationView(cancelled, undefined);
+
+  async function setup() {
+    const state = completedStore(cancel, issued.id, 200, view);
+    const app = await startApp(enabled, { ...buyer, path: url }, { grants, store: state.store });
+    const repo = Object.assign(jest.mocked(app.get(DemandRepository)), {
+      lockWindow: jest.fn().mockResolvedValue(ready),
+      cancelWindow: jest.fn(),
+      aggregationAfter: jest.fn().mockResolvedValue(after),
+    });
+    repo.findAggregation.mockResolvedValue(ready);
+    const enqueue = jest.fn();
+    state.client.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    Object.assign(app.get(PrismaService), { transaction: state.transaction });
+    Object.assign(app.get(EventPublisher), { enqueue });
+    Object.assign(app.get(DatabaseClock), {
+      now: jest.fn().mockResolvedValue(cancelled.cancelledAt),
+    });
+    const send = () =>
+      request(app.getHttpServer()).post(url).set('Idempotency-Key', key).send(cancel);
+    return { ...state, app, repo, enqueue, send };
+  }
+
+  it.each([
+    ['another READY window', { id: 'AGG_other' }],
+    ['another stale window', { id: 'AGG_other', version: issued.version }],
+    ['another lifecycle state on a different window', { id: 'AGG_other', status: 'OPEN' }],
+    ['another organization', { organizationId: 'ORG-B' }],
+  ] as const)('rejects %s before mutation or disclosure', async (_label, patch) => {
+    const { app, repo, client, enqueue, send, idempotencyKey } = await setup();
+    try {
+      repo.lockWindow.mockResolvedValue({ ...ready, ...patch });
+      const response = await send().expect(404);
+      expect(response.body).toStrictEqual({
+        code: 'NOT_FOUND',
+        message: 'DemandAggregation not found',
+        path: url,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      expect(repo.lockWindow).toHaveBeenCalledWith(client, buyer.organizationId, issued.id);
+      for (const effect of [
+        repo.cancelWindow,
+        repo.aggregationAfter,
+        enqueue,
+        idempotencyKey.updateMany,
+      ])
+        expect(effect).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: buyer.organizationId,
+          endpoint: CANCEL_AGGREGATION_ENDPOINT,
+          key,
+          state: 'IN_PROGRESS',
+          claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { id: 'AGG_other' },
+    { organizationId: 'ORG-B' },
+    { productId: 'PRD_other' },
+    { status: 'READY' },
+    { version: ready.version },
+    { totalQuantity: 13n },
+    { demandCount: ready.demandCount + 1 },
+    { demandIdsSha256: null },
+    { cancelledBy: 'USR_2' },
+    { cancelledAt: null },
+    { cancelReason: 'other reason' },
+    { closedAt: null },
+    { rfqId: issued.rfqId },
+  ])('aborts on a mismatched cancellation reread %p', async (patch) => {
+    const { app, repo, enqueue, send, idempotencyKey } = await setup();
+    try {
+      repo.aggregationAfter.mockResolvedValue({ ...after, ...patch });
+      const response = await send().expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      for (const value of ['ORG-B', 'AGG_other', 'PRD_other', cancel.reason])
+        expect(response.text).not.toContain(value);
+      expect(repo.cancelWindow).toHaveBeenCalledTimes(1);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cancels the requested window once across a retry', async () => {
+    const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
+    try {
+      await send().expect(200, view);
+      const receipt = idempotencyKey.updateMany.mock.calls[0]![0].data;
+      expect(receipt).toMatchObject({
+        state: 'COMPLETED',
+        responseBody: view,
+        responseStatus: 200,
+      });
+      repo.findAggregation.mockResolvedValue(cancelled);
+      idempotencyKey.create.mockRejectedValue(duplicate);
+      idempotencyKey.findFirst.mockResolvedValue({ ...retained, ...receipt });
+      await send().expect(200, view);
+      expect(repo.cancelWindow).toHaveBeenCalledWith(client, ready, {
+        by: buyer.userId,
+        reason: cancel.reason,
+        at: cancelled.cancelledAt,
+      });
+      expect(enqueue).toHaveBeenCalledWith(
+        client,
+        expect.objectContaining({
+          eventName: 'AGGREGATION_CANCELLED',
+          aggregateId: issued.id,
+          organizationId: buyer.organizationId,
+          payload: expect.objectContaining({
+            aggregationId: issued.id,
+            productId: issued.productId,
+          }),
+        }),
+      );
+      for (const effect of [repo.cancelWindow, enqueue, idempotencyKey.updateMany])
         expect(effect).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     } finally {
