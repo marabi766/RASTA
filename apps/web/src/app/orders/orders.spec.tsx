@@ -679,7 +679,7 @@ describe('the list', () => {
     data: { items, nextCursor: null },
   });
 
-  describe('exact order lookup', () => {
+  describe('navigation from the order queue', () => {
     const id = 'ORD_01K0123456789ABCDEFGHJKMNP';
     const buyer: WebSession = {
       subject: 'USR_TEST',
@@ -715,6 +715,10 @@ describe('the list', () => {
       fireEvent.change(lookup(), { target: { value: ` ${id} ` } });
       const link = screen.getByRole('link', open);
       expect(link).toHaveAttribute('href', pageHref(session, `/orders/${id}`, filters));
+      rerender(await followDetail(session, link));
+    }
+
+    async function followDetail(session: WebSession, link: HTMLElement): Promise<ReactNode> {
       expect(gateway).not.toHaveBeenCalled();
 
       jest.mocked(currentSession).mockResolvedValueOnce(session);
@@ -733,8 +737,88 @@ describe('the list', () => {
         });
       }
       const { children } = detailPage.props as { children: ReactNode };
-      rerender(<>{children}</>);
+      return children;
     }
+
+    it('checks a multi-line delivery before explicit receipt or dispute on the same queue page', async () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productName: 'تسمه دینام',
+        productId: 'PRD_2',
+        offerId: 'OFR_2',
+        quantity: 12,
+        lineTotalMinor: '540000000',
+      };
+      const delivery: Order = {
+        ...ORDER,
+        id,
+        lines: [first, second],
+        totalAmountMinor: '630000000',
+        availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'],
+      };
+      const filters = { role: 'BUYER', status: delivery.status, cursor: 'ORD_PREV' } as const;
+      const { rerender } = render(
+        <OrdersScreen
+          demoMode="SIMULATED"
+          result={page([ORDER, delivery])}
+          query={{ ...filters, context: pageContext(buyer) }}
+        />,
+      );
+      const title = screen.getByRole('link', { name: `سفارش ${id}` });
+      const row = within(title.closest('li')!);
+      const summary = row.getByText('مقایسهٔ اقلام دریافتی با سفارش', { selector: 'summary' });
+      expect(summary).toHaveAccessibleDescription(`سفارش ${id}`);
+      const items = within(summary.closest('details')!).getAllByRole('listitem');
+      expect(items).toHaveLength(2);
+      expectLine(items[0]!, first, '۲');
+      expectLine(items[1]!, second, '۱۲');
+      expect(screen.getAllByText(first.productName)).toHaveLength(1);
+      expect(document.querySelector('form')).toBeNull();
+      const detailHref = pageHref(buyer, `/orders/${id}`, filters);
+      const confirm = row.getByRole('link', { name: 'تأیید دریافت' });
+      const dispute = row.getByRole('link', { name: 'ثبت اختلاف' });
+      expect(confirm).toHaveAttribute('href', `${detailHref}#command-CONFIRM_RECEIPT`);
+      expect(dispute).toHaveAttribute('href', `${detailHref}#command-RAISE_DISPUTE`);
+      expect(row.queryByText(/در جزئیات سفارش: ثبت اختلاف/)).toBeNull();
+
+      gateway
+        .mockResolvedValueOnce({ data: delivery, correlationId: 'order-test' })
+        .mockResolvedValueOnce({
+          data: { items: [], nextCursor: null },
+          correlationId: 'returns-test',
+        })
+        .mockResolvedValueOnce(disclosure);
+      rerender(await followDetail(buyer, confirm));
+      expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+        'href',
+        pageHref(buyer, '/orders', filters),
+      );
+      const receipt = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+      const issue = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت اختلاف' });
+      expect(document.getElementById('command-CONFIRM_RECEIPT')?.closest('form')).toBe(receipt);
+      expect(document.getElementById('command-RAISE_DISPUTE')?.closest('form')).toBe(issue);
+      expect(within(issue).getByRole('textbox', { name: /دلیل اختلاف/ })).toBeRequired();
+      const ack = within(receipt).getByRole('checkbox');
+      expect(ack).toBeRequired();
+      expect(ack).not.toBeChecked();
+      expect(receipt.checkValidity()).toBe(false);
+      fireEvent.click(ack);
+      expect(receipt.checkValidity()).toBe(true);
+      const fields = new FormData(receipt);
+      expect(fields.get('acknowledge')).toBe('yes');
+      expect(fields.get('command')).toBe('CONFIRM_RECEIPT');
+      expect(fields.get(CSRF_FIELD)).toBe(CSRF);
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(fields.get('orderQueue')).toBeTruthy();
+      const disputeFields = new FormData(issue);
+      expect(disputeFields.get('orderQueue')).toBe(fields.get('orderQueue'));
+      expect(disputeFields.get('command')).toBe('RAISE_DISPUTE');
+      expect(disputeFields.get(CSRF_FIELD)).toBe(CSRF);
+      expect(isBoundSubmissionId(disputeFields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(disputeFields.get(SUBMISSION_FIELD)).not.toBe(fields.get(SUBMISSION_FIELD));
+    });
 
     it.each(['BUYER', 'SUPPLIER'] as const)(
       'opens an off-page dispatched order from the %s queue with only authorized controls',
@@ -849,6 +933,15 @@ describe('the list', () => {
     });
   });
 
+  function expectLine(item: HTMLElement, line: Order['lines'][number], quantity: string): void {
+    const part = within(item);
+    expect(part.getByText(line.productName, { selector: 'bdi' })).toBeVisible();
+    expect(part.getByText('شناسهٔ محصول')).toHaveTextContent(`شناسهٔ محصول ${line.productId}`);
+    expect(part.getByText('شناسهٔ پیشنهاد')).toHaveTextContent(`شناسهٔ پیشنهاد ${line.offerId}`);
+    expect(part.getByText(`تعداد: ${quantity}`)).toBeVisible();
+    expect(item).not.toHaveTextContent(/ریال/);
+  }
+
   it('keeps each supplier picking list and delivery shortcut with its own order', () => {
     const first = ORDER.lines[0];
     const dispatch: Order = {
@@ -890,15 +983,6 @@ describe('the list', () => {
       return summary;
     }
 
-    function expectLine(item: HTMLElement, line: Order['lines'][number], quantity: string): void {
-      const part = within(item);
-      expect(part.getByText(line.productName, { selector: 'bdi' })).toBeVisible();
-      expect(part.getByText('شناسهٔ محصول')).toHaveTextContent(`شناسهٔ محصول ${line.productId}`);
-      expect(part.getByText('شناسهٔ پیشنهاد')).toHaveTextContent(`شناسهٔ پیشنهاد ${line.offerId}`);
-      expect(part.getByText(`تعداد: ${quantity}`)).toBeVisible();
-      expect(item).not.toHaveTextContent(/ریال/);
-    }
-
     const one = pickingSummary('ORD_1');
     const two = pickingSummary('ORD_2');
     expect(one.closest('details')).not.toHaveAttribute('open');
@@ -934,6 +1018,43 @@ describe('the list', () => {
     expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
   });
 
+  it('keeps receipt available without suggesting an unauthorized dispute', () => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }])}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+      />,
+    );
+    const row = within(screen.getByRole('link', { name: 'سفارش ORD_1' }).closest('li')!);
+    expect(row.getByText(ORDER.lines[0].productName)).toBeVisible();
+    expect(row.getByRole('link', { name: 'تأیید دریافت' })).toBeVisible();
+    expect(row.queryByText(/اختلاف/)).toBeNull();
+  });
+
+  it.each([
+    { status: 'CONFIRMED' },
+    { status: 'DISPUTED' },
+    { status: 'COMPLETED' },
+    { openDisputeId: 'DSP_TEST' },
+    { receiptConfirmedAt: '2026-09-22T08:00:00.000Z' },
+  ])('does not trust stale receipt actions with %j', (state) => {
+    const order: Order = {
+      ...ORDER,
+      ...state,
+      availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'],
+    };
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([order])}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+      />,
+    );
+    expect(document.querySelector('a[href*="#command-"], details')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
+  });
+
   it('marks the side being shown, and links to the other', () => {
     render(
       <OrdersScreen
@@ -951,7 +1072,8 @@ describe('the list', () => {
 
   it.each([
     ['SIMULATED', 'BUYER', ['CONFIRM', 'FULFILL']],
-    ['SIMULATED', 'SUPPLIER', ['CONFIRM_RECEIPT']],
+    ['SIMULATED', 'SUPPLIER', ['CONFIRM_RECEIPT', 'RAISE_DISPUTE']],
+    ['SIMULATED', 'BUYER', ['RAISE_DISPUTE']],
     ['SIMULATED', 'BUYER', []],
     ['SIMULATED', 'SUPPLIER', []],
     ['REAL', 'BUYER', ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE']],
@@ -965,6 +1087,9 @@ describe('the list', () => {
       />,
     );
     expect(document.querySelector('a[href*="#command-"]')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
+    expect(screen.queryByText('مقایسهٔ اقلام دریافتی با سفارش')).toBeNull();
+    if (role === 'SUPPLIER') expect(screen.queryByText(/ثبت اختلاف/)).toBeNull();
     expect(screen.queryByText(/پذیرش سفارش|ثبت تحویل|تأیید دریافت$|لغو سفارش/)).toBeNull();
     if (demoMode !== 'SIMULATED')
       expect(screen.getByText(/در جزئیات سفارش: ثبت اختلاف/)).toBeVisible();
