@@ -6,6 +6,7 @@ import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { requireVisible } from './notification.visibility';
 import type { InAppState } from './notification.dto';
 import type { NotificationCursor } from './notification.cursor';
 
@@ -180,7 +181,11 @@ export class InAppRepository {
         data: { readAt: now },
       });
 
+      const row = await this.readTransition(tx, actor, id, now, moved.count);
       if (moved.count > 0) {
+        if (row?.readAt?.getTime() !== now.getTime() || row.dismissedAt !== null) {
+          throw RastaError.notFound('Notification', id);
+        }
         await this.events.enqueue(tx, {
           eventName: NOTIFICATION_EVENTS.NOTIFICATION_READ,
           aggregateId: id,
@@ -194,7 +199,7 @@ export class InAppRepository {
         });
       }
 
-      return this.findOwnedIn(tx, actor, id, now);
+      return row;
     });
   }
 
@@ -225,7 +230,15 @@ export class InAppRepository {
       });
 
       const moved = readAndDismissed.count + dismissedOnly.count;
+      const row = await this.readTransition(tx, actor, id, now, moved);
+      if (row && row.dismissedAt === null) throw RastaError.notFound('Notification', id);
       if (moved > 0) {
+        if (
+          row?.dismissedAt?.getTime() !== now.getTime() ||
+          (readAndDismissed.count > 0 && row.readAt?.getTime() !== now.getTime())
+        ) {
+          throw RastaError.notFound('Notification', id);
+        }
         await this.events.enqueue(tx, {
           eventName: NOTIFICATION_EVENTS.NOTIFICATION_DISMISSED,
           aggregateId: id,
@@ -240,7 +253,7 @@ export class InAppRepository {
         });
       }
 
-      return this.findOwnedIn(tx, actor, id, now);
+      return row;
     });
   }
 
@@ -280,13 +293,24 @@ export class InAppRepository {
     });
   }
 
-  /** `findOwned`, bound to a transaction so a caller reads its own writes. */
-  private findOwnedIn(
+  /**
+   * A miss is harmless only when nothing moved. Throw inside the transaction
+   * on any inconsistent result, before allocating an outbox sequence. A
+   * concurrent winner can supply the original read time on a no-op retry.
+   */
+  private async readTransition(
     tx: ExtendedPrismaClient,
     actor: NotificationActor,
     id: string,
     now: Date,
+    moved: number,
   ): Promise<InAppNotification | null> {
-    return tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
+    const row = await tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
+    if (row === null && moved === 0) return null;
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
+    if (row.expiresAt <= now || row.readAt === null || (moved !== 0 && moved !== 1)) {
+      throw RastaError.notFound('Notification', id);
+    }
+    return row;
   }
 }

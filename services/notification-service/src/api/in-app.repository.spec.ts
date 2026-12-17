@@ -178,3 +178,161 @@ describe('in-app deployment scope', () => {
     });
   });
 });
+
+describe('in-app transactional readback', () => {
+  const id = 'NTN_RETAINED';
+  const original = {
+    ...actor,
+    id,
+    ruleKey: 'inspection.expiring',
+    createdAt: now,
+    occurredAt: now,
+    expiresAt: new Date('2026-09-11T00:00:00Z'),
+    readAt: null as Date | null,
+    dismissedAt: null as Date | null,
+  };
+  const earlier = new Date(now.getTime() - 1);
+  const retry = new Date(now.getTime() + 1);
+  const missing = { status: 404, code: 'NOT_FOUND', message: 'Notification not found' };
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  // Stage both writes. Only a fulfilled transaction callback commits either one.
+  function fixture(readAt: Date | null = null) {
+    let stored = { ...original, readAt };
+    const outbox: unknown[] = [];
+    const reread = jest.fn((row: typeof original): typeof original | null => row);
+    const enqueue = jest.fn((tx: { events: unknown[] }, event: unknown) => tx.events.push(event));
+    const prisma = {
+      async transaction(work: (tx: unknown) => Promise<unknown>) {
+        const draft = { ...stored };
+        const events: unknown[] = [];
+        const result = await work({
+          events,
+          inAppNotification: {
+            updateMany({
+              where,
+              data,
+            }: {
+              where: Partial<typeof original>;
+              data: Partial<typeof original>;
+            }) {
+              if (
+                (where.readAt === null && draft.readAt) ||
+                (where.dismissedAt === null && draft.dismissedAt)
+              ) {
+                return { count: 0 };
+              }
+              Object.assign(draft, data);
+              return { count: 1 };
+            },
+            findFirst: () => reread({ ...draft }),
+          },
+        });
+        stored = draft;
+        outbox.push(...events);
+        return result;
+      },
+    };
+    const repository = new InAppRepository(
+      prisma as unknown as PrismaService,
+      { enqueue } as unknown as EventPublisher,
+      parts,
+    );
+    return { repository, reread, enqueue, outbox, stored: () => stored };
+  }
+
+  describe.each(['markRead', 'dismiss'] as const)('%s', (operation) => {
+    it.each([
+      ['missing', null],
+      ['tenant', { organizationId: 'ORG_B' }],
+      ['recipient', { userId: 'USR_B' }],
+      ['id', { id: 'NTN_OTHER' }],
+      ['paused rule', { ruleKey: 'insurance.expiring' }],
+      ['expired', { expiresAt: earlier }],
+      ['expiry boundary', { expiresAt: now }],
+      ['invalid expiry', { expiresAt: new Date(NaN) }],
+      ['invalid creation', { createdAt: new Date(NaN) }],
+      ['invalid occurrence', { occurredAt: new Date(NaN) }],
+      ['unread', { readAt: null }],
+      ['wrong read timestamp', { readAt: earlier }],
+      ['wrong dismissal state', { dismissedAt: operation === 'dismiss' ? null : now }],
+      ['wrong dismissal timestamp', { dismissedAt: earlier }],
+    ] as const)('rolls back before enqueue on %s and permits one clean retry', async (_, patch) => {
+      const { repository, reread, enqueue, stored, outbox } = fixture();
+      reread.mockImplementationOnce((row) => patch && { ...row, ...patch });
+      await expect(repository[operation](actor, id, now)).rejects.toMatchObject(missing);
+      expect(stored()).toEqual(original);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(outbox).toEqual([]);
+
+      const expected = {
+        ...original,
+        readAt: retry,
+        dismissedAt: operation === 'dismiss' ? retry : null,
+      };
+      await expect(repository[operation](actor, id, retry)).resolves.toEqual(expected);
+      await expect(
+        repository[operation](actor, id, new Date(retry.getTime() + 1)),
+      ).resolves.toEqual(expected);
+      expect(stored()).toEqual(expected);
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]).toMatchObject({
+        eventName: operation === 'dismiss' ? 'NOTIFICATION_DISMISSED' : 'NOTIFICATION_READ',
+        aggregateId: id,
+        payload: { ...actor, notificationId: id, occurredAt: retry.toISOString() },
+      });
+    });
+
+    it('rejects a stale unread result even if another request won the update', async () => {
+      const { repository, reread, stored, outbox } = fixture();
+      await repository[operation](actor, id, now);
+      const committed = stored();
+      reread.mockReturnValueOnce(original);
+      await expect(repository[operation](actor, id, retry)).rejects.toMatchObject(missing);
+      expect(stored()).toEqual(committed);
+      expect(outbox).toHaveLength(1);
+    });
+
+    it('rolls back both staged writes if enqueue fails', async () => {
+      const { repository, enqueue, stored, outbox } = fixture();
+      const failure = new Error('outbox unavailable');
+      enqueue.mockImplementationOnce((tx, event) => {
+        tx.events.push(event);
+        throw failure;
+      });
+      await expect(repository[operation](actor, id, now)).rejects.toBe(failure);
+      expect(stored()).toEqual(original);
+      expect(outbox).toEqual([]);
+    });
+
+    it('rechecks retention if the row expires during the update', async () => {
+      const { repository, reread, enqueue, stored } = fixture();
+      reread.mockImplementationOnce((row) => {
+        jest.setSystemTime(row.expiresAt);
+        return row;
+      });
+      await expect(repository[operation](actor, id, now)).rejects.toMatchObject(missing);
+      expect(stored()).toEqual(original);
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+  });
+
+  it('preserves a prior read and never announces it again on dismissal', async () => {
+    const { repository, outbox, reread, stored } = fixture(earlier);
+    reread.mockImplementationOnce((row) => ({ ...row, dismissedAt: earlier }));
+    await expect(repository.dismiss(actor, id, now)).rejects.toMatchObject(missing);
+    expect(stored()).toEqual({ ...original, readAt: earlier });
+    const dismissed = { ...original, readAt: earlier, dismissedAt: now };
+    await expect(repository.dismiss(actor, id, now)).resolves.toEqual(dismissed);
+    await expect(repository.dismiss(actor, id, retry)).resolves.toEqual(dismissed);
+    await expect(repository.markRead(actor, id, retry)).resolves.toEqual(dismissed);
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]).toMatchObject({ payload: { markedReadByDismissal: false } });
+  });
+});

@@ -3,6 +3,7 @@ import { RastaError } from '@rasta/nest-common';
 import { resolveActor, type NotificationActor } from '../access/access';
 import type { InAppNotification } from '../generated/prisma';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { requireVisible } from './notification.visibility';
 import { InAppRepository } from './in-app.repository';
 import {
   decodeCursor,
@@ -10,11 +11,7 @@ import {
   InvalidCursorError,
   matchesCreatedAt,
 } from './notification.cursor';
-import {
-  notificationIdSchema,
-  UNREAD_COUNT_CAP,
-  type ListNotificationsQuery,
-} from './notification.dto';
+import { UNREAD_COUNT_CAP, type ListNotificationsQuery } from './notification.dto';
 import {
   stateOf,
   toNotificationView,
@@ -26,10 +23,6 @@ import {
 import { notificationInAppTransitionsTotal, IN_APP_TRANSITIONS } from '../observability/metrics';
 import { ACTIVE_RULES, SCRUBBED_LOGGER } from '../tokens';
 import type { ScrubbedLogger } from '../logging/scrub';
-
-function validDate(value: unknown): value is Date {
-  return value instanceof Date && Number.isFinite(value.getTime());
-}
 
 /**
  * The read side of the in-app channel (ADR-054 § 4, § 11).
@@ -54,14 +47,14 @@ function validDate(value: unknown): value is Date {
  */
 @Injectable()
 export class NotificationApiService {
-  private readonly activeRuleKeys: ReadonlySet<string>;
+  private readonly activeRuleKeys: readonly string[];
 
   constructor(
     private readonly repository: InAppRepository,
     @Inject(SCRUBBED_LOGGER) private readonly logger: ScrubbedLogger,
     @Inject(ACTIVE_RULES) rules: ActiveRules = rulesForProfile(),
   ) {
-    this.activeRuleKeys = new Set(Array.from(rules.values(), (rule) => rule.ruleKey));
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
   }
 
   async list(query: ListNotificationsQuery): Promise<NotificationPage> {
@@ -91,7 +84,7 @@ export class NotificationApiService {
     const seen = new Set(cursor ? [cursor.id] : []);
     let previous = cursor;
     for (const row of rows) {
-      this.requireVisible(row, actor, now);
+      requireVisible(row, actor, this.activeRuleKeys, now);
       const state = stateOf(row);
       if (
         seen.has(row.id) ||
@@ -136,7 +129,7 @@ export class NotificationApiService {
     }
 
     const row = await this.repository.markRead(actor, id, new Date());
-    this.requireVisible(row, actor, new Date(), id);
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.readAt === null) throw RastaError.notFound('Notification', id);
     this.recordTransition(actor, IN_APP_TRANSITIONS.READ, row.id);
     return toNotificationView(row);
@@ -151,7 +144,7 @@ export class NotificationApiService {
     }
 
     const row = await this.repository.dismiss(actor, id, new Date());
-    this.requireVisible(row, actor, new Date(), id);
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.dismissedAt === null) throw RastaError.notFound('Notification', id);
     this.recordTransition(actor, IN_APP_TRANSITIONS.DISMISSED, row.id);
     return toNotificationView(row);
@@ -185,33 +178,8 @@ export class NotificationApiService {
 
   private async findVisible(actor: NotificationActor, id: string): Promise<InAppNotification> {
     const row = await this.repository.findOwned(actor, id, new Date());
-    this.requireVisible(row, actor, new Date(), id);
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     return row;
-  }
-
-  private requireVisible(
-    row: InAppNotification | null,
-    actor: NotificationActor,
-    now: Date,
-    id?: string,
-  ): asserts row is InAppNotification {
-    if (
-      !row ||
-      row.organizationId !== actor.organizationId ||
-      row.userId !== actor.userId ||
-      (id !== undefined && row.id !== id) ||
-      !this.activeRuleKeys.has(row.ruleKey) ||
-      !validDate(row.expiresAt) ||
-      row.expiresAt <= now ||
-      !notificationIdSchema.safeParse(row.id).success ||
-      !validDate(row.createdAt) ||
-      !validDate(row.occurredAt) ||
-      (row.readAt !== null && !validDate(row.readAt)) ||
-      (row.dismissedAt !== null && (!validDate(row.dismissedAt) || row.readAt === null))
-    ) {
-      // Only a caller-supplied ID may reach the error context.
-      throw RastaError.notFound('Notification', id);
-    }
   }
 
   /**
