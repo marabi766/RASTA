@@ -138,7 +138,13 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
         Object.assign(pending, data);
         return { count: 1 };
       }),
-      deleteMany: jest.fn(),
+      deleteMany: jest.fn().mockImplementation(({ where }) => {
+        const pending = reservations.get(address(where));
+        if (!pending || pending.claimToken !== where.claimToken || pending.state !== where.state)
+          return { count: 0 };
+        reservations.delete(address(where));
+        return { count: 1 };
+      }),
     },
   };
   const enqueue = jest.fn().mockImplementation((_tx, input) => {
@@ -393,9 +399,10 @@ describe('reward module selection', () => {
   async function editable(organizationId: string | null = 'ORG_A') {
     harness = await start(profile('rewards'), LegacyRewardService);
     const { db, api } = harness;
-    db.$queryRaw.mockImplementation(() => [{ at: new Date() }]);
+    db.$queryRaw.mockImplementation(() => [{ at: new Date(), id: 'RWR_1', organizationId }]);
     const row = {
       ...rule,
+      points: 5,
       id: 'RWR_1',
       organizationId,
       rewardType: 'POINTS',
@@ -614,6 +621,141 @@ describe('reward module selection', () => {
     validFrom: '2027-01-01T12:00:00.000Z',
   };
   const condition = { field: 'hours', op: 'gte', value: '7.5' };
+  it.each([
+    ['lock', { id: 'RWR_other' }],
+    ['lock', { organizationId: 'ORG_B' }],
+    ['read', { id: 'RWR_other' }],
+    ['read', { organizationId: null }],
+    ['read', { organizationId: 'ORG_B' }],
+  ] as const)('rejects a mismatched %s (%j) before updating the rule', async (source, change) => {
+    const { row, patch, db, enqueue, receipt } = await editable();
+    if (source === 'lock') {
+      db.$queryRaw.mockImplementation((sql: TemplateStringsArray) =>
+        sql.join('').includes('FROM reward_rule') ? [{ ...row, ...change }] : [{ at: new Date() }],
+      );
+    } else {
+      db.rewardRule.findUniqueOrThrow.mockResolvedValueOnce({ ...row, ...change });
+    }
+    await patch().send(deactivate).expect(500);
+    expect(db.rewardRule.update).not.toHaveBeenCalled();
+    expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(receipt).toThrow('Missing test reservation');
+  });
+
+  describe.each(['create', 'update'] as const)('reward rule %s result', (operation) => {
+    const substitutions: [string, object, boolean?][] = [
+      ['foreign terms', { organizationId: 'ORG-B', points: 500 }],
+      ['id', { id: 'RWR_other' }],
+      ['tenant', { organizationId: 'ORG-B' }],
+      ['widened scope', { organizationId: null }],
+      ['narrowed scope', { organizationId: 'ORG_A' }, true],
+      ['trigger', { triggerEvent: 'OTHER_EVENT' }],
+      ['type', { rewardType: 'CASHBACK' }],
+      ['condition', { condition: { ...condition, value: '8' } }],
+      ['points', { points: 500 }],
+      ['credit', { creditPerPointMinor: 9007199254740992n }],
+      ['cap', { periodCap: 20 }],
+      ['period', { periodType: 'MONTH' }],
+      ['start', { validFrom: new Date(0) }],
+      ['end', { validTo: new Date('2030-01-01') }],
+      ['status', deactivate],
+      ['label', { label: 'جایگزین' }],
+      ['creator', { createdBy: 'USR_other' }],
+      ['editor', { updatedBy: 'USR_other' }],
+    ];
+    if (operation === 'update') {
+      substitutions.push(
+        ['creation time', { createdAt: new Date(0) }],
+        ['edit time', { updatedAt: new Date(0) }],
+      );
+    } else {
+      substitutions.push(
+        ['invalid creation time', { createdAt: null }],
+        ['invalid edit time', { updatedAt: 'invalid' }],
+      );
+    }
+
+    it.each(substitutions)(
+      'rolls back substituted %s before publication and permits retry',
+      async (_, change, platform = false) => {
+        const editing =
+          operation === 'update' ? await editable(platform ? null : 'ORG_A') : undefined;
+        harness = editing ?? (await start(profile('rewards'), LegacyRewardService));
+        const { api, db, tx, enqueue, receipt } = harness;
+        const organizationId = platform ? null : editing ? 'ORG_A' : 'ORG-A';
+        const send = () =>
+          editing
+            ? editing.patch().send({ label: 'تازه' })
+            : api('admin')
+                .post(root + '/rules')
+                .set('Idempotency-Key', key)
+                .send({
+                  ...rule,
+                  points: 5,
+                  condition,
+                  creditPerPointMinor: '9007199254740993',
+                  ...(organizationId ? { organizationId } : {}),
+                });
+        const before = editing?.row ?? null;
+        let committed: unknown = before;
+        let staged: unknown;
+        let rolledBack: unknown;
+        db.rewardRule[operation].mockImplementationOnce(({ data }) => {
+          staged = {
+            ...(before ?? { createdAt: new Date(), updatedAt: new Date() }),
+            ...data,
+            ...change,
+          };
+          return staged;
+        });
+        db.$transaction.mockImplementation(async (work) => {
+          try {
+            const result = await work(tx);
+            if (staged) committed = staged;
+            return result;
+          } catch (error) {
+            if (staged) rolledBack = staged;
+            throw error;
+          } finally {
+            staged = undefined;
+          }
+        });
+
+        const refused = await send().expect(500);
+        expect(refused.body.code).toBe('INTERNAL_ERROR');
+        expect(refused.text).not.toMatch(/ORG-B|creditPerPointMinor|USR_other|جایگزین/);
+        expect(refused.text).not.toContain('"9007199254740992"');
+        expect(rolledBack).toMatchObject(change);
+        expect(committed).toBe(before);
+        expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(db.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(receipt).toThrow('Missing test reservation');
+
+        const status = editing ? 200 : 201;
+        const retry = await send().expect(status);
+        const terms = {
+          organizationId,
+          points: 5,
+          creditPerPointMinor: '9007199254740993',
+          label: editing ? 'تازه' : null,
+        };
+        expect(retry.body).toMatchObject({ ...terms, updatedBy: 'USR_admin' });
+        expect(enqueue.mock.calls[0][1]).toMatchObject({
+          organizationId: organizationId ?? 'ORG_A',
+          aggregateId: retry.body.id,
+          payload: { ruleId: retry.body.id, changedBy: 'USR_admin', after: terms },
+        });
+        await send().expect(status, retry.body);
+        expect(db.rewardRule[operation]).toHaveBeenCalledTimes(2);
+        expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(editing ? 0 : 1);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
   it.each([
     [
       '/recognition-rules',
