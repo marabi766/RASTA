@@ -76,7 +76,7 @@ const { openSession, sealSession } =
   require('@/server/session') as typeof import('@/server/session');
 const { NoActingOrganization, UnresolvedSessionOrganization } =
   require('@/server/session-organization') as typeof import('@/server/session-organization');
-const { fetchWallet, fetchHolds, topUpWallet } =
+const { fetchWallet, fetchHolds, fetchTransactions, fetchPaymentProvider, topUpWallet } =
   require('@/server/wallet') as typeof import('@/server/wallet');
 const { useUnresolvedStore } =
   require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
@@ -735,8 +735,11 @@ describe('a session that acts for no organization (addendum B)', () => {
     'refuses wallet reads and writes before fetch for pin $organizationId without authority',
     async ({ organizationId, error }) => {
       const session = { ...none(), organizationId };
-      await expect(fetchWallet(session)).rejects.toThrow(error);
-      await expect(fetchHolds(session, WALLET_A)).rejects.toThrow(error);
+      // Financial reads withhold all data. The write still reports the specific pin error.
+      await expect(fetchWallet(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchHolds(session, WALLET_A)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchTransactions(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchPaymentProvider(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
       await expect(
         topUpWallet(session, WALLET_A, { amountMinor: TOP_UP_MINOR }, 'sub_invalid'),
       ).rejects.toThrow(error);
