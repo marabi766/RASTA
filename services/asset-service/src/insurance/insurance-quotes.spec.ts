@@ -643,6 +643,75 @@ describe('GET insurance-quotes', () => {
       validFrom: policy.validTo,
       validTo: new Date('2030-01-01T00:00:00Z'),
     };
+    const listPath = `/v1/assets/${assetId}/insurance-policies`;
+    it('identifies only current-generation blockers in the authorized dossier', async () => {
+      insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+      const end = new Date('2029-03-01T00:00:00Z');
+      const last = new Date(end.getTime() - 1);
+      withPolicies(
+        policy,
+        { ...next, policyNumber: 'BLOCK-A' },
+        { ...next, id: 'INS-LAST', policyNumber: 'BLOCK-B', validFrom: last },
+        { ...policy, id: 'INS-BEFORE' },
+        { ...next, id: 'INS-AFTER', validFrom: end },
+        { ...next, id: 'INS-OLD', ownershipGeneration: 1 },
+        { ...next, id: 'INS-CANCELLED', status: 'CANCELLED' },
+        { ...next, id: 'INS-OTHER', coverage: 'COMPREHENSIVE' },
+      );
+      const response = await request(app.getHttpServer()).get(listPath).expect(200);
+      expect(response.body[0]).toMatchObject({
+        renewalEligible: false,
+        renewalUnavailableReason: 'OVERLAP',
+        renewalBlockingPolicyIds: [next.id, 'INS-LAST'],
+      });
+      expect(response.body.slice(1, 3)).toMatchObject([
+        {
+          id: next.id,
+          policyNumber: 'BLOCK-A',
+          validFrom: policy.validTo.toISOString(),
+          validTo: next.validTo.toISOString(),
+        },
+        {
+          id: 'INS-LAST',
+          policyNumber: 'BLOCK-B',
+          validFrom: last.toISOString(),
+          validTo: next.validTo.toISOString(),
+        },
+      ]);
+      const rejected = await request(app.getHttpServer()).get(renewal).expect(422);
+      expect(rejected.text).not.toMatch(/BLOCK-|INS-NEXT|renewalBlockingPolicyIds/);
+      expect(compare).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [1, 2],
+      [2, 1],
+    ])(
+      'keeps transferred coverage blocking without linking generations %i/%i',
+      async (source, blocker) => {
+        insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+        withPolicies(
+          { ...policy, ownershipGeneration: source },
+          { ...next, ownershipGeneration: blocker },
+        );
+        await expectEligibility(false, 'OVERLAP');
+        const response = await request(app.getHttpServer()).get(listPath).expect(200);
+        expect(response.text).not.toContain('renewalBlockingPolicyIds');
+        await request(app.getHttpServer()).get(renewal).expect(422);
+      },
+    );
+
+    it('withholds blocker links from drivers and rejects mixed-tenant history', async () => {
+      withPolicies(policy, next);
+      context = { ...actor, roles: ['DRIVER'] };
+      const history = await request(app.getHttpServer()).get(listPath).expect(200);
+      expect(history.text).not.toMatch(/renewalBlockingPolicyIds|OVERLAP/);
+      context = actor;
+      withPolicies(policy, { ...next, organizationId: 'ORG_B' });
+      const rejected = await request(app.getHttpServer()).get(listPath).expect(404);
+      expect(rejected.text).not.toMatch(/INS-NEXT|renewalBlockingPolicyIds/);
+    });
+
     it.each([policy.validTo, new Date('2029-02-28T23:59:59.999Z')])(
       'refuses duplicate coverage beginning at %s',
       async (validFrom) => {

@@ -100,13 +100,15 @@ const DAY_MS = 86_400_000;
 type RenewalDecision =
   | { eligible: true; opensAt: string; window: InsuranceWindow }
   | { eligible: false; reason: 'INACTIVE' | 'EXPIRED' | 'UNSUPPORTED_COVERAGE'; opensAt?: never }
-  | { eligible: false; reason: 'NOT_STARTED' | 'TOO_EARLY' | 'OVERLAP'; opensAt: string };
+  | { eligible: false; reason: 'NOT_STARTED' | 'TOO_EARLY'; opensAt: string }
+  | { eligible: false; reason: 'OVERLAP'; opensAt: string; blockingPolicyIds: string[] };
 
 type ListedPolicy = InsurancePolicyView & {
   verification?: PolicyVerification;
   renewalEligible: boolean;
   renewalOpensAt?: string;
   renewalUnavailableReason?: Extract<RenewalDecision, { eligible: false }>['reason'];
+  renewalBlockingPolicyIds?: string[];
 };
 
 interface WarningCandidate {
@@ -331,15 +333,19 @@ export class InsuranceService {
 
     const window = fixtureWindow(policy.validTo);
     const overlaps = overlapsActiveCoverage(window);
-    if (
-      policies.some(
-        (row) =>
-          row.id !== policy.id &&
-          overlaps(row) &&
-          this.assets.policyCountsForCurrentOwner(generation, row),
-      )
-    ) {
-      return { eligible: false, reason: 'OVERLAP', opensAt };
+    const blockers = policies.filter(
+      (row) =>
+        row.id !== policy.id &&
+        overlaps(row) &&
+        this.assets.policyCountsForCurrentOwner(generation, row),
+    );
+    if (blockers.length) {
+      // Q-66 may carry coverage across a transfer. Never link records across owners.
+      const blockingPolicyIds =
+        policy.ownershipGeneration === generation
+          ? blockers.filter((row) => row.ownershipGeneration === generation).map((row) => row.id)
+          : [];
+      return { eligible: false, reason: 'OVERLAP', opensAt, blockingPolicyIds };
     }
     return { eligible: true, window, opensAt };
   }
@@ -380,6 +386,9 @@ export class InsuranceService {
         renewalEligible: decision?.eligible === true,
         ...(decision?.opensAt ? { renewalOpensAt: decision.opensAt } : {}),
         ...(decision && !decision.eligible ? { renewalUnavailableReason: decision.reason } : {}),
+        ...(decision && 'blockingPolicyIds' in decision && decision.blockingPolicyIds.length
+          ? { renewalBlockingPolicyIds: decision.blockingPolicyIds }
+          : {}),
       };
     });
   }
