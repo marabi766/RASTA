@@ -184,11 +184,14 @@ async function fixture(
               (where.key === undefined || r.key === where.key),
           ) ?? null,
       ),
-      create: jest.fn(async ({ data }: { data: IdempotencyKey }) => {
-        expect(inTx).toBe(true);
-        if (data.endpoint === 'internal:rfq-scoring-head:v1:' + id) heads.push(data);
-        else records.push(data);
-      }),
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => {
+          expect(inTx).toBe(true);
+          if (data.endpoint === 'internal:rfq-scoring-head:v1:' + id) heads.push(data);
+          else records.push(data);
+          return data;
+        },
+      ),
       updateMany: jest.fn(
         async ({
           where,
@@ -1975,6 +1978,61 @@ describe('freeze evaluation', () => {
     expect(f.saved.has('freeze-key')).toBe(false);
   });
 
+  it.each([
+    'missing result',
+    'tenant',
+    'endpoint',
+    'RFQ',
+    'claim',
+    'signature',
+    'state',
+    'status',
+    'evaluator',
+    'opening time',
+    'matrix digest',
+    'score',
+    'evaluation time',
+    'expiry',
+  ])(
+    'rejects a damaged evaluation receipt before publication or claim completion: %s',
+    async (field) => {
+      const f = await ready();
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        if (field === 'missing result') return null;
+        // Mutate the input itself to expose shared references in the expected receipt.
+        const body = data.responseBody as {
+          actorId: string;
+          openedAt: string;
+          matrixDigest: string;
+          rows: { totalScaled: string }[];
+        };
+        if (field === 'tenant') data.organizationId = supplier;
+        if (field === 'endpoint') data.endpoint = EVALUATE_ENDPOINT;
+        if (field === 'RFQ') data.key = 'RFQ_OTHER';
+        if (field === 'claim') data.claimToken = randomUUID();
+        if (field === 'signature') data.requestHash += '1';
+        if (field === 'state') data.state = 'IN_PROGRESS';
+        if (field === 'status') data.responseStatus = 201;
+        if (field === 'evaluator') body.actorId = 'USR_TWO';
+        if (field === 'opening time') body.openedAt = evaluatedAt.toISOString();
+        if (field === 'matrix digest') body.matrixDigest = '0'.repeat(64);
+        if (field === 'score') body.rows[0]!.totalScaled = '0';
+        if (field === 'evaluation time') data.createdAt.setTime(at.getTime());
+        if (field === 'expiry') data.expiresAt.setTime(evaluatedAt.getTime());
+        return data;
+      });
+      await expect(f.evaluate()).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted RFQ evaluation receipt is inconsistent',
+      });
+      expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved.has('freeze-key')).toBe(false);
+    },
+  );
+
   it('freezes equal ranks once, independent of finalizer, without publishing scores or a winner', async () => {
     const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
     const f = await ready(keys, true);
@@ -1986,18 +2044,24 @@ describe('freeze evaluation', () => {
     await expect(f.evaluate()).resolves.toEqual(view);
     expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
     expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
-    expect(f.tx.idempotencyKey.create.mock.calls[0]![0].data).toMatchObject({
+    const receipt = f.tx.idempotencyKey.create.mock.calls[0]![0].data;
+    expect(receipt).toMatchObject({
       endpoint: 'internal:rfq-evaluation:v1',
       organizationId,
       key: id,
+      claimToken: expect.stringMatching(/.+/),
+      state: 'COMPLETED',
+      responseStatus: 200,
       createdAt: evaluatedAt,
-      responseBody: { openedAt: asOf },
+      expiresAt: new Date('9999-12-31T23:59:59.999Z'),
+      responseBody: { actorId, openedAt: asOf },
     });
     expect(f.complete).toHaveBeenCalledTimes(1);
     expect(f.complete).toHaveBeenCalledWith(id);
     expect(f.enqueue).toHaveBeenCalledTimes(1);
     const event = f.enqueue.mock.calls[0]![1];
     expect(event.eventName).toBe('QUOTATIONS_EVALUATED');
+    expect(receipt.responseBody).toMatchObject({ matrixDigest: event.payload.matrixDigest });
     expect(event.payload).toStrictEqual({
       organizationId,
       actorId,
