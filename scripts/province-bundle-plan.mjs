@@ -4,8 +4,9 @@
 // to provisioning and must never be supplied to the runtime services.
 // For offline recovery preflight, pipe a JSON array of database names
 // (e.g. "rasta_identity" for identity) to this command with --check-restore-targets.
-// To also check the province and modules, use --check-restore-manifest with
-// {"profileDigest":"<source selection.json digest>","targets":["rasta_identity", ...]}.
+// With the source profile, pipe the same array to --create-restore-manifest.
+// Pipe its output to --check-restore-manifest with the destination profile
+// to also check the province and modules.
 // Keep the source manifest trusted independently. A digest is not a signature.
 // Supply exactly the selected names, never URLs. No dump or restore is performed.
 import { databaseServiceStems, registeredDatabaseSettings } from './database-services.mjs';
@@ -13,7 +14,9 @@ import { profileDigest } from './province-start.mjs';
 import { matchRestoreTargets } from './restore-targets.mjs';
 
 const CHECK_RESTORE_TARGETS = '--check-restore-targets';
+const CREATE_RESTORE_MANIFEST = '--create-restore-manifest';
 const CHECK_RESTORE_MANIFEST = '--check-restore-manifest';
+const RESTORE_MODES = [CHECK_RESTORE_TARGETS, CREATE_RESTORE_MANIFEST, CHECK_RESTORE_MANIFEST];
 const MAX_RESTORE_BYTES = 64 * 1024;
 const MANIFEST_FIELDS = ['profileDigest', 'targets'];
 
@@ -23,6 +26,7 @@ const MANIFEST_FIELDS = ['profileDigest', 'targets'];
  *   services: string[],
  *   databaseSettings: {runtime: string[], migrator: string[]}
  * }} BundlePlan
+ * @typedef {{profileDigest: string, targets: string[]}} RestoreManifest
  */
 
 /**
@@ -114,17 +118,13 @@ function manifestTargets(raw, digest) {
 
 /**
  * @param {string[]} args
- * @returns {Promise<BundlePlan | {restoreTargets: ReturnType<typeof matchRestoreTargets>} | {error: string}>}
+ * @returns {Promise<BundlePlan | RestoreManifest | {restoreTargets: ReturnType<typeof matchRestoreTargets>} | {error: string}>}
  */
 async function run(args) {
   const [mode] = args;
-  if (
-    args.length > 1 ||
-    (args.length && mode !== CHECK_RESTORE_TARGETS && mode !== CHECK_RESTORE_MANIFEST)
-  )
+  if (args.length > 1 || (args.length && !RESTORE_MODES.includes(mode)))
     return {
-      error:
-        'Expected RASTA_PROVINCE_PROFILE and no arguments, --check-restore-targets or --check-restore-manifest.',
+      error: `Expected RASTA_PROVINCE_PROFILE and no arguments or one of ${RESTORE_MODES.join(', ')}.`,
     };
 
   const selection = await prepareBundle(process.env);
@@ -135,7 +135,14 @@ async function run(args) {
     const raw = await readRestoreInput();
     const targets =
       mode === CHECK_RESTORE_MANIFEST ? manifestTargets(raw, selection.digest) : JSON.parse(raw);
-    return { restoreTargets: matchRestoreTargets(selection.plan.services, targets) };
+    const restoreTargets = matchRestoreTargets(selection.plan.services, targets);
+    if (mode === CREATE_RESTORE_MANIFEST) {
+      return {
+        profileDigest: selection.digest,
+        targets: restoreTargets.map(({ database }) => database),
+      };
+    }
+    return { restoreTargets };
   } catch {
     // JSON parser diagnostics may include the supplied credentials.
     return {
