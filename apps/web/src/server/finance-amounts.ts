@@ -9,11 +9,12 @@ import {
 // Bound gateway strings before the contracts' BigInt refinement. The signed
 // minimum needs one more character for the minus sign.
 const unsigned = z.string().max(MAX_AMOUNT_MINOR.toString().length, { abort: true });
+export const nonNegativeMinor = unsigned.pipe(amountMinorSchema);
 export const positiveMinor = unsigned.regex(/^[1-9]\d*$/).pipe(amountMinorSchema);
 
 export const financeAmounts = {
   grossAmountMinor: positiveMinor,
-  commissionAmountMinor: unsigned.pipe(amountMinorSchema),
+  commissionAmountMinor: nonNegativeMinor,
   netAmountMinor: z
     .string()
     .max(MIN_SIGNED_AMOUNT_MINOR.toString().length, { abort: true })

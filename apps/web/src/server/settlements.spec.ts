@@ -7,7 +7,7 @@ import {
   fetchSettlements,
   SETTLEMENTS_PER_PAGE,
 } from './settlements';
-import { invalidAmounts, MAX_MINOR, OVERFLOW_MINOR, validAmounts } from '@/test/finance-amounts';
+import { invalidAmounts, MAX_MINOR, OVERFLOW_MINOR } from '@/test/finance-amounts';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -120,7 +120,26 @@ describe.each(['private-test-value', '2026-09-20', '2026-09-20T08:00:00'])(
 );
 
 describe('settlement amounts', () => {
-  it.each(validAmounts)('preserves exact strings in detail and list %#', async (amounts) => {
+  const validSplits = [
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '90' },
+    { grossAmountMinor: MAX_MINOR, commissionAmountMinor: '0', netAmountMinor: MAX_MINOR },
+    { grossAmountMinor: MAX_MINOR, commissionAmountMinor: MAX_MINOR, netAmountMinor: '0' },
+  ];
+  const invalidSplits = [
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '900' },
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '-3' },
+    // Balances algebraically, but commission cannot exceed gross.
+    { grossAmountMinor: '100', commissionAmountMinor: '103', netAmountMinor: '-3' },
+    // A one-rial shortfall that would disappear with Number arithmetic.
+    {
+      grossAmountMinor: MAX_MINOR,
+      commissionAmountMinor: '1',
+      netAmountMinor: '9223372036854775805',
+    },
+  ];
+  const invalidMoney = [...invalidAmounts, ...invalidSplits];
+
+  it.each(validSplits)('preserves exact strings in detail and list %#', async (amounts) => {
     const item = row(1, amounts);
     const detail = await withFetch(answering(item).impl, () => fetchSettlement(SESSION, item.id));
     const page = await withFetch(answering({ items: [item] }).impl, () =>
@@ -130,17 +149,22 @@ describe('settlement amounts', () => {
     expect(page).toMatchObject({ kind: 'OK', data: { items: [amounts], nextCursor: null } });
   });
 
-  it.each(invalidAmounts)('rejects the entire detail for invalid money %#', async (amounts) => {
+  it.each(invalidMoney)('rejects the entire detail for invalid money %#', async (amounts) => {
     const { impl } = answering(row(1, amounts));
     expect(await withFetch(impl, () => fetchSettlement(SESSION, 'SET_1'))).toStrictEqual(malformed);
   });
 
-  it.each(invalidAmounts)('rejects either page for invalid lookahead money %#', async (amounts) => {
-    const items = Array.from({ length: SETTLEMENTS_PER_PAGE }, (_, i) => row(i));
-    items.push(row(SETTLEMENTS_PER_PAGE, amounts));
-    await withFetch(answering({ items }).impl, async () => {
-      expect(await fetchSettlements(refreshed, { view: 'PAID' })).toStrictEqual(malformed);
-      expect(await fetchSettlements(switched, { view: 'RECEIVED' })).toStrictEqual(malformed);
+  describe.each([
+    { position: 'visible', index: 1 },
+    { position: 'lookahead', index: SETTLEMENTS_PER_PAGE },
+  ])('invalid money in a $position row', ({ index }) => {
+    it.each(invalidMoney)('rejects both page directions %#', async (amounts) => {
+      const items = Array.from({ length: index }, (_, i) => row(i));
+      items.push(row(index, amounts));
+      await withFetch(answering({ items }).impl, async () => {
+        expect(await fetchSettlements(refreshed, { view: 'PAID' })).toStrictEqual(malformed);
+        expect(await fetchSettlements(switched, { view: 'RECEIVED' })).toStrictEqual(malformed);
+      });
     });
   });
 });

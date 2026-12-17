@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { financeAmounts, positiveMinor } from './finance-amounts';
+import { nonNegativeMinor, positiveMinor } from './finance-amounts';
 import { utcInstant } from './instant';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
@@ -20,8 +20,8 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay decimal strings end to end (ADR-022). Only net may be signed.
- * BIGINT bounds apply to every row, including the extra row used for paging.
+ * Amounts travel as decimal strings (ADR-022). Every settlement, including
+ * the paging lookahead, splits a positive gross into nonnegative fee and net.
  *
  * ## Paging
  *
@@ -36,16 +36,25 @@ export type { ReadResult };
  * `settledBy` (a user id) is on the detail response and not declared, so Zod
  * drops it: nothing renders it, and a React tree is serialized into the page.
  */
-const settlementSchema = z.object({
+const settlementFields = z.object({
   id: z.string(),
   transactionId: z.string(),
   journalId: z.string(),
   payerOrganizationId: z.string(),
   payeeOrganizationId: z.string(),
-  ...financeAmounts,
+  grossAmountMinor: positiveMinor,
+  commissionAmountMinor: nonNegativeMinor,
+  netAmountMinor: nonNegativeMinor,
   currency: z.string(),
   settledAt: utcInstant,
 });
+
+const settlementSchema = settlementFields.refine(
+  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor }) =>
+    BigInt(grossAmountMinor) === BigInt(commissionAmountMinor) + BigInt(netAmountMinor),
+  // Zod can continue after a failed pattern. Only convert validated strings.
+  { when: ({ issues }) => issues.length === 0 },
+);
 
 export type Settlement = z.infer<typeof settlementSchema>;
 
