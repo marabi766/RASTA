@@ -1500,14 +1500,27 @@ describe('supplier invitation scope', () => {
   });
 
   it.each([
-    { change: 'mixed suppliers', row: { ...invitation, supplierOrganizationId: otherSupplier } },
-    { change: 'duplicate RFQ IDs', row: { ...invitation, rfqId: second.id } },
-  ])('rejects $change in the invitation join before loading RFQs', async ({ row }) => {
+    {
+      change: 'mixed suppliers',
+      rows: [other, { ...invitation, supplierOrganizationId: otherSupplier }],
+    },
+    { change: 'duplicate RFQ IDs', rows: [other, { ...invitation, rfqId: second.id }] },
+    {
+      change: 'more than one lookahead',
+      rows: [{ ...other, rfqId: 'RFQ_01H00000000000000000000002' }, other, invitation],
+    },
+    { change: 'an ID equal to the cursor', rows: [other, invitation], cursor: second.id },
+    { change: 'an ID above the cursor', rows: [other], cursor: first.id },
+    { change: 'ascending lookahead', rows: [invitation, other] },
+  ])('rejects $change in the invitation join before loading RFQs', async ({ rows, cursor }) => {
     const { app, db, client } = await setup();
     try {
-      db.$queryRaw.mockResolvedValue([other, row]);
-      await client.get(list).expect(500);
+      db.$queryRaw.mockResolvedValue(rows);
+      const response = await client.get(list).query({ limit: 1, cursor }).expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      expect(response.body).not.toHaveProperty('items');
       expect(db.rfq.findMany).not.toHaveBeenCalled();
+      expect(db.rfqCriterion.findMany).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }
@@ -1557,6 +1570,13 @@ describe('supplier invitation scope', () => {
       db.rfqCriterion.findMany.mockResolvedValueOnce(criterionRows(second));
       const limited = await client.get(list + '&limit=1').expect(200);
       expect(limited.body).toEqual({ items: [page.body.items[0]], nextCursor: second.id });
+      db.$queryRaw.mockResolvedValueOnce([invitation]);
+      db.rfq.findMany.mockResolvedValueOnce([first]);
+      const next = await client
+        .get(list)
+        .query({ limit: 1, cursor: limited.body.nextCursor })
+        .expect(200);
+      expect(next.body).toEqual({ items: [page.body.items[1]], nextCursor: null });
       const read = await client.get(detail).expect(200);
       expect(read.body).toEqual(page.body.items[1]);
       for (const item of page.body.items) {

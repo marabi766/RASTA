@@ -261,6 +261,7 @@ export class RfqRepository {
     return runUnscoped(
       'an invited supplier lists the RFQs it is invited to (ADR-070 § 10); the predicate is its own invitations, from the organization the token names',
       async () => {
+        const take = filter.limit + 1;
         const invitations = await this.prisma.client.$queryRaw<InvitationScope[]>`
           SELECT i.organization_id AS "organizationId", i.rfq_id AS "rfqId",
                  i.supplier_organization_id AS "supplierOrganizationId"
@@ -270,15 +271,20 @@ export class RfqRepository {
              AND (${filter.status ?? null}::text IS NULL OR r.status = ${filter.status ?? null}::text)
              AND (${filter.cursor ?? null}::text IS NULL OR r.id < ${filter.cursor ?? null}::text)
            ORDER BY r.id DESC
-           LIMIT ${filter.limit + 1}`;
+           LIMIT ${take}`;
         if (invitations.length === 0) return [];
         const inconsistent = (): RastaError =>
           RastaError.internal('RFQ invitations are inconsistent');
-        if (
-          invitations.some((row) => !isInvitationFor(row, supplierOrganizationId)) ||
-          new Set(invitations.map((row) => row.rfqId)).size !== invitations.length
-        ) {
-          throw inconsistent();
+        if (invitations.length > take) throw inconsistent();
+        let upperBound = filter.cursor;
+        for (const row of invitations) {
+          if (
+            !isInvitationFor(row, supplierOrganizationId) ||
+            (upperBound !== undefined && row.rfqId >= upperBound)
+          ) {
+            throw inconsistent();
+          }
+          upperBound = row.rfqId;
         }
         const rows = await this.prisma.client.rfq.findMany({
           where: {
