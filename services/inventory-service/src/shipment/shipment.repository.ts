@@ -135,13 +135,29 @@ export class ShipmentRepository {
       at: Date;
     },
   ): Promise<ShipmentLegRow> {
-    const rows = await tx.$queryRaw<ShipmentLegRow[]>`
+    type InsertedLeg = ShipmentLegRow & { organizationId: string; shipmentId: string };
+    const rows = await tx.$queryRaw<InsertedLeg[]>`
       INSERT INTO "shipment_leg" ("id", "organization_id", "shipment_id", "sequence",
                                   "carrier_name", "carrier_reference", "created_at")
       VALUES (${input.id}, ${input.organizationId}, ${input.shipmentId}, ${input.sequence}::integer,
               ${input.carrierName}, ${input.carrierReference}, ${input.at})
-      RETURNING ${LEG_COLUMNS}`;
-    return rows[0] as ShipmentLegRow;
+      RETURNING ${LEG_COLUMNS}, "organization_id" AS "organizationId", "shipment_id" AS "shipmentId"`;
+
+    const [leg] = rows;
+    if (
+      rows.length !== 1 ||
+      !leg ||
+      leg.id !== input.id ||
+      leg.organizationId !== input.organizationId ||
+      leg.shipmentId !== input.shipmentId ||
+      leg.sequence !== input.sequence ||
+      leg.carrierName !== input.carrierName ||
+      leg.carrierReference !== input.carrierReference
+    ) {
+      throw RastaError.internal('Shipment leg could not be verified');
+    }
+    const { id, sequence, carrierName, carrierReference } = leg;
+    return { id, sequence, carrierName, carrierReference };
   }
 
   /**
