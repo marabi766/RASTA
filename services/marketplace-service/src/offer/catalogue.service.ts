@@ -110,22 +110,33 @@ export class CatalogueService {
       // The product, its audit record and its idempotent response commit
       // together (AGENTS.md S-06, A-08; global audit L7-14; docs/06 § 6.8).
       return await this.prisma.transaction(async (tx) => {
-        const created = await tx.product.create({
-          data: {
-            id: productId,
-            organizationId,
-            sku: dto.sku,
-            name: dto.name,
-            description: dto.description ?? null,
-            category: dto.category,
-            kind: dto.kind,
-            unit: dto.unit,
-            // Written here rather than generated, so one write does it (ADR-042).
-            searchText: searchTextFor(dto),
-            createdBy: actor,
-          },
-        });
+        const data = {
+          id: productId,
+          organizationId,
+          sku: dto.sku,
+          name: dto.name,
+          description: dto.description ?? null,
+          category: dto.category,
+          kind: dto.kind,
+          unit: dto.unit,
+          searchText: searchTextFor(dto),
+          createdBy: actor,
+        } satisfies Prisma.ProductUncheckedCreateInput;
+        // Pin the request and initial defaults independently of the writer.
+        const expected = { ...data, status: 'ACTIVE', updatedBy: null };
+        const created = await tx.product.create({ data });
+        const { createdAt, updatedAt, ...saved } = { ...created };
+        if (
+          !isDeepStrictEqual(saved, expected) ||
+          !(createdAt instanceof Date) ||
+          !Number.isFinite(createdAt.getTime()) ||
+          !(updatedAt instanceof Date) ||
+          !Number.isFinite(updatedAt.getTime())
+        ) {
+          throw RastaError.internal('Invalid created product');
+        }
 
+        const view = toProductView(expected);
         await this.events.enqueue(tx, {
           eventName: MARKETPLACE_EVENTS.PRODUCT_CREATED,
           aggregateId: productId,
@@ -133,16 +144,15 @@ export class CatalogueService {
           payload: {
             productId,
             organizationId,
-            sku: created.sku,
-            category: created.category,
-            kind: created.kind,
-            unit: created.unit,
+            sku: view.sku,
+            category: view.category,
+            kind: view.kind,
+            unit: view.unit,
             createdBy: actor,
-            createdAt: created.createdAt.toISOString(),
+            createdAt: createdAt.toISOString(),
           },
         });
 
-        const view = toProductView(created);
         await record?.(tx, view, hashCallerRequest({ dto, receipt: view }));
         return view;
       });
