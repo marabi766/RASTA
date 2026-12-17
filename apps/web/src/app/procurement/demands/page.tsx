@@ -21,6 +21,7 @@ import { currentSession } from '@/server/current-session';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-replay';
 import { fetchDemands, type DemandListQuery } from '@/server/demands';
 import { catalogueQuery, MAX_CATALOGUE_QUERY, searchCatalogueChoices } from '@/server/marketplace';
+import { moduleEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { aggregationSettingAccess } from '@/server/rfq-discovery-policy';
@@ -59,6 +60,10 @@ async function newDemand(
   list: InContext<DemandListQuery>,
   raw: string | string[] | undefined,
 ): Promise<React.JSX.Element> {
+  if (!moduleEnabled('parts')) {
+    return <DemandForm csrfToken={session.csrfToken} submission={mintDemandSubmission(session)} />;
+  }
+
   const query = catalogueQuery.safeParse(raw);
   const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
   const products =
