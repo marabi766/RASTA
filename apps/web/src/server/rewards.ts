@@ -9,6 +9,7 @@ import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
 import { signPayload, verifyPayload } from './signed-payload';
 import { sessionAuthority } from './session-organization';
+import { writeThroughGateway } from './write';
 
 const readerRoles = new Set([
   'SYSTEM_ADMIN',
@@ -51,6 +52,11 @@ const ruleSubtotal = z
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
 const purchaseLink = z.object({ grantId: grantCursor });
+const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
+
+function purchaseToken(session: WebSession, grantId: string): string {
+  return signPayload(session, purchasePurpose, { grantId }, purchaseLinkSeconds);
+}
 
 export interface PurchaseGroup {
   readonly detailToken?: string;
@@ -83,7 +89,7 @@ function groupPurchases(
       group = {
         subtotal: 0,
         grants: [],
-        detailToken: signPayload(session, purchasePurpose, { grantId: id }, purchaseLinkSeconds),
+        detailToken: purchaseToken(session, id),
       };
       groups.set(sourceReference, group);
     }
@@ -118,6 +124,28 @@ function rewardOwner(session: WebSession): {
     organizationId: z.literal(authority.organizationId),
     userId: z.literal(userId),
   };
+}
+
+export async function lookupPurchase(
+  session: WebSession,
+  orderId: unknown,
+): Promise<{ detail: string } | { lookup: 'invalid' | 'missing' | 'unavailable' }> {
+  const owner = rewardOwner(session);
+  if (!owner) return { lookup: 'unavailable' };
+  const parsed = purchaseOrderId.safeParse(orderId);
+  if (!parsed.success) return { lookup: 'invalid' };
+  // This read uses POST solely to keep the private order ID out of request URLs.
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/lookup',
+    idempotency: 'NONE',
+    body: { orderId: parsed.data },
+    schema: z.object({ ...owner, grantId: grantCursor.nullable() }).strict(),
+    mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
+  });
+  if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
+  if (reply.data.grantId === null) return { lookup: 'missing' };
+  return { detail: purchaseToken(session, reply.data.grantId) };
 }
 
 const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
