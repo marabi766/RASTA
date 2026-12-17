@@ -6,7 +6,7 @@ import {
   assertRfqEvidenceCaller,
 } from './rfq-evidence.service';
 import type { PrismaService } from '../prisma/prisma.service';
-import { MAX_CHAIN_LINKS, RfqEvidenceRepository } from './rfq-evidence.repository';
+import { MAX_CHAIN_LINKS, RfqEvidenceRepository, type ChainLink } from './rfq-evidence.repository';
 import { genesisReceipt } from './rfq-evidence';
 
 /**
@@ -63,18 +63,19 @@ describe('RfqEvidenceService.chainOf', () => {
     return { service, chainOf };
   }
 
-  const link = (seq: number) => ({
+  const where = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_1' };
+  const receipt = (seq: number): string => String(seq).padStart(64, '0');
+  const link = (seq: number, rfqId = where.rfqId) => ({
     seq,
     quotationId: 'QUO_1',
     revision: 1,
     receivedAt: new Date('2026-11-02T10:00:00.000Z'),
     ciphertextSha256: 'a'.repeat(64),
     contentCommitment: 'b'.repeat(64),
-    previousReceipt: 'c'.repeat(64),
-    receipt: String(seq).padStart(64, '0'),
+    previousReceipt: seq === 1 ? genesisReceipt(rfqId) : receipt(seq - 1),
+    receipt: receipt(seq),
   });
 
-  const where = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_1' };
   const row = (seq: number) => ({ ...where, ...link(seq) });
 
   function setupRepository(findFirst: jest.Mock, findMany: jest.Mock) {
@@ -114,6 +115,29 @@ describe('RfqEvidenceService.chainOf', () => {
         select: expect.objectContaining({ organizationId: true, rfqId: true }),
       }),
     );
+  });
+
+  it.each<[string, ChainLink[]]>([
+    ['a sequence starting at two', [{ ...link(1), seq: 2 }]],
+    ['a gap despite matching receipts', [link(1), { ...link(2), seq: 3 }]],
+    ['a duplicate sequence', [link(1), { ...link(2), seq: 1 }]],
+    ['another RFQ’s genesis', [link(1, 'RFQ_2'), link(2)]],
+    ['a broken middle link', [link(1), { ...link(2), previousReceipt: receipt(9) }, link(3)]],
+    ['a skipped predecessor', [link(1), link(2), { ...link(3), previousReceipt: receipt(1) }]],
+    ['a cycle back to genesis', [link(1), { ...link(2), receipt: genesisReceipt(where.rfqId) }]],
+  ])('withholds all evidence for %s', async (_label, links) => {
+    const { service, chainOf } = setup();
+    chainOf.mockResolvedValue(links);
+
+    await expect(
+      runWithContext(context({}), () => service.chainOf(where.rfqId)),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'UPSTREAM_UNAVAILABLE',
+      message: 'A required service is temporarily unavailable',
+      details: undefined,
+      internalContext: { service: 'audit-service' },
+    });
   });
 
   it('keeps the scope fields private and returns every valid receipt in order', async () => {
@@ -210,14 +234,14 @@ describe('RfqEvidenceService.chainOf', () => {
 
   it('answers the newest receipt as the head, in order', async () => {
     const { service, chainOf } = setup(['parts', 'procurement', 'rfq']);
-    chainOf.mockResolvedValue([link(1), link(2)]);
+    chainOf.mockResolvedValue([link(1, 'RFQ_2'), link(2, 'RFQ_2')]);
 
     const view = await runWithContext(context({ organizationId: 'ORG_SECOND' }), () =>
       service.chainOf('RFQ_2'),
     );
 
     expect(chainOf.mock.calls).toEqual([['ORG_SECOND', 'RFQ_2']]);
-    expect(view.head).toBe(link(2).receipt);
+    expect(view.head).toBe(receipt(2));
     expect(view.links.map((l) => l.seq)).toEqual([1, 2]);
     expect(view.links[0]!.receivedAt).toBe('2026-11-02T10:00:00.000Z');
   });
