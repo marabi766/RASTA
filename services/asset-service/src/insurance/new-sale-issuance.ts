@@ -29,6 +29,10 @@ export const fixtureCommandSchema = z.strictObject({
   }),
 });
 
+export const insuranceSimulationBodySchema = fixtureCommandSchema.pick({ selection: true });
+export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
+export const insuranceSimulationQuerySchema = z.strictObject({});
+
 const replySchema = z.strictObject({
   source: z.literal('FIXTURE'),
   binding: z.string(),
@@ -67,7 +71,7 @@ const missingReply = Object.freeze({ status: 'TIMED_OUT' } as const);
 const initialPollMs = 50;
 const maxPollMs = 500;
 
-// Isolated fixture only. No HTTP/module registration, policy or payment.
+// Fixture only. No policy or payment.
 export type PreparedSimulation = {
   request: AttemptKey;
   beforeClaim?: () => void;

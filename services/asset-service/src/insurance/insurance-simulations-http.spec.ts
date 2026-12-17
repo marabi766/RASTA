@@ -1,0 +1,224 @@
+import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
+import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
+import { attemptDelegate } from '../../test/insurance-attempt-store';
+import { recordTestContext } from '../../test/record-context';
+import { AssetController } from '../asset/asset.controller';
+import type { AssetRepository } from '../asset/asset.repository';
+import { AssetService } from '../asset/asset.service';
+import { IdempotencyStore } from '../asset/idempotency';
+import { assetEnvSchema } from '../config/env';
+import { ClaimService } from './claim.service';
+import { FixtureInsuranceComparison } from './insurance-quotes';
+import { createInsuranceService, InsuranceService } from './insurance.service';
+import { FixtureNewSaleProvider } from './new-sale-issuance';
+
+const assetId = 'AST_01J00000000000000000000000';
+const path = `/v1/assets/${assetId}/insurance-simulations`;
+const key = 'sample-simulation-key';
+const now = new Date('2028-02-28T15:00:00Z');
+const quotes = new FixtureInsuranceComparison();
+const { window, offers } = quotes.compare(now);
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const enabled = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
+  '{"provinceId":"sample","modules":["insurance"]}',
+);
+
+describe('POST insurance-simulations', () => {
+  let app: INestApplication;
+  let insurance: InsuranceService;
+  let attempts: ReturnType<typeof attemptDelegate>;
+  const findFirst = jest.fn();
+  const writePolicy = jest.fn();
+  const publish = jest.fn();
+  const transaction = jest.fn();
+  const repository = {
+    get client() {
+      return {
+        asset: { findFirst },
+        idempotencyKey: attempts,
+        insurancePolicy: { create: writePolicy },
+        outboxMessage: { create: publish },
+      };
+    },
+    transaction,
+    enqueueEvent: publish,
+  } as unknown as AssetRepository;
+  const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+  const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+
+  function service(profile: typeof enabled): InsuranceService {
+    return createInsuranceService(repository, {} as AssetService, {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: profile,
+    });
+  }
+
+  function post(): request.Test {
+    return request(app.getHttpServer()).post(path).set('Idempotency-Key', key);
+  }
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AssetController],
+      providers: [
+        { provide: AssetService, useValue: {} },
+        {
+          provide: InsuranceService,
+          useValue: {
+            compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
+              insurance.compareQuotes(...args),
+            simulateNewSale: (...args: Parameters<InsuranceService['simulateNewSale']>) =>
+              insurance.simulateNewSale(...args),
+          },
+        },
+        { provide: ClaimService, useValue: {} },
+        { provide: IdempotencyStore, useValue: {} },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    app.use(recordTestContext);
+    app.useGlobalGuards(new RolesGuard(new Reflector()));
+    const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
+    app.useGlobalFilters(new AllExceptionsFilter(logger as never));
+    await app.init();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers({
+      now,
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'performance',
+        'hrtime',
+        'queueMicrotask',
+      ],
+    });
+    findFirst.mockImplementation(({ where }) =>
+      where.organizationId === 'org-a' && where.id === assetId && where.deletedAt === null
+        ? { organizationId: 'org-a', status: 'ACTIVE' }
+        : null,
+    );
+    attempts = attemptDelegate();
+    jest.spyOn(attempts, 'findFirst');
+    jest.spyOn(attempts, 'createMany');
+    jest.spyOn(attempts, 'updateMany');
+    insurance = service(enabled);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(writePolicy).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  afterAll(async () => {
+    jest.restoreAllMocks();
+    await app.close();
+  });
+
+  it('replays one receipt across concurrent requests and a restart without policy or payment effects', async () => {
+    const response = await request(app.getHttpServer())
+      .get(`/v1/assets/${assetId}/insurance-quotes`)
+      .expect(200);
+    const comparison = insuranceComparisonSchema.parse(response.body);
+    const body = {
+      selection: { ...selection, window: comparison.window, offer: comparison.offers.sampleA },
+    };
+    const submit = () => post().send(body).expect(200).expect('Cache-Control', 'private, no-store');
+    const [first, retry] = await Promise.all([submit(), submit()]);
+    expect(first.body).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(retry.body).toEqual(first.body);
+    insurance = service(enabled);
+    expect((await submit()).body).toEqual(first.body);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith({
+      action: 'insurance.new-sale.simulation',
+      userId: 'user-sample',
+      organizationId: 'org-a',
+      assetId,
+      requestId: 'req-sample',
+      correlationId: 'corr-sample',
+      status: 'SIMULATED',
+    });
+  });
+
+  it('rejects altered prices and expired windows without consuming the key', async () => {
+    const offer = { ...selection.offer, premiumMinor: '9999999999' };
+    const stale = quotes.compare(new Date('2028-02-27T15:00:00Z'));
+    const changed = await post()
+      .send({ selection: { ...selection, offer } })
+      .expect(422);
+    expect(changed.text).not.toContain(offer.premiumMinor);
+    await post()
+      .send({ selection: { ...selection, window: stale.window } })
+      .expect(422);
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    await post().send({ selection }).expect(200);
+  });
+
+  it('requires a valid key and only the reviewed new-sale terms', async () => {
+    await request(app.getHttpServer()).post(path).send({ selection }).expect(400);
+    await post().set('Idempotency-Key', 'short').send({ selection }).expect(400);
+    await post().set('Idempotency-Key', 'x'.repeat(256)).send({ selection }).expect(400);
+    await post()
+      .send({ selection: { ...selection, kind: 'AUTO' } })
+      .expect(400);
+    await post().send({ selection, organizationId: 'org-b' }).expect(400);
+    await post().query({ renewalPolicyId: 'other' }).send({ selection }).expect(400);
+    const offer = { ...selection.offer, premiumMinor: 123 };
+    await post()
+      .send({ selection: { ...selection, offer } })
+      .expect(400);
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('checks role, module and current organization before any receipt lookup', async () => {
+    await post().set('test-role', 'DRIVER').send({ selection }).expect(403);
+    insurance = service(undefined);
+    await post().send({ selection }).expect(403);
+    expect(findFirst).not.toHaveBeenCalled();
+    insurance = service(enabled);
+    await post().set('test-org', 'org-b').send({ selection }).expect(404);
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    await post().send({ selection }).expect(200);
+    jest.mocked(attempts.findFirst).mockClear();
+    findFirst.mockResolvedValue(null);
+    await post().send({ selection }).expect(404);
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds a key to the actor and exact offer', async () => {
+    await post().send({ selection }).expect(200);
+    await post().set('test-user', 'another').send({ selection }).expect(409);
+    await post()
+      .send({ selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } })
+      .expect(409);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an uncertain dispatch unverified and never sends it again', async () => {
+    simulate.mockRejectedValueOnce(new Error('private fixture detail'));
+    await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
+    await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+});
