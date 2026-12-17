@@ -113,6 +113,52 @@ describe('a status named like an Object.prototype member (Codex PR-439 r1 F2)', 
 });
 
 describe('one order, two viewers', () => {
+  it('pairs same-name parts with their recorded identifiers and quantities from dispatch to receipt', () => {
+    const first = ORDER.lines[0];
+    const second = {
+      ...first,
+      id: 'OLN_2',
+      productId: 'PRD_2',
+      offerId: 'OFR_7',
+      quantity: 3,
+      lineTotalMinor: '135000000',
+    };
+    const order = { ...ORDER, lines: [first, second], totalAmountMinor: '225000000' };
+    const { rerender } = renderDetail({
+      ...order,
+      status: 'CONFIRMED',
+      fulfilledAt: null,
+      availableActions: ['FULFILL'],
+    });
+
+    function expectParts(): void {
+      const table = within(screen.getByRole('table', { name: 'اقلام سفارش' }));
+      expect(table.getAllByText('فیلتر روغن')).toHaveLength(2);
+      for (const [product, offer, quantity, total] of [
+        ['PRD_1', 'OFR_1', '۲', '۹۰٬۰۰۰٬۰۰۰ ریال'],
+        ['PRD_2', 'OFR_7', '۳', '۱۳۵٬۰۰۰٬۰۰۰ ریال'],
+      ]) {
+        const row = within(table.getByRole('row', { name: (name) => name.includes(product) }));
+        expect(row.getByRole('rowheader')).toHaveAccessibleName(
+          `فیلتر روغن شناسهٔ محصول ${product} شناسهٔ پیشنهاد ${offer}`,
+        );
+        for (const id of [product, offer]) {
+          expect(row.getByText(id, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+        }
+        expect(row.getByRole('cell', { name: quantity })).toBeVisible();
+        expect(row.getByRole('cell', { name: total })).toBeVisible();
+      }
+    }
+
+    expectParts();
+    expect(formsOffered()).toEqual(['command-FULFILL']);
+    rerender(
+      detail({ ...order, lines: [second, first], availableActions: ['CONFIRM_RECEIPT'] }, true),
+    );
+    expectParts();
+    expect(formsOffered()).toEqual(['command-CONFIRM_RECEIPT']);
+  });
+
   it('shows the buyer the command that releases money, once the goods are delivered', () => {
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] });
 
@@ -508,7 +554,9 @@ describe('the stepper and the amounts', () => {
     expect(lines).toHaveAttribute('tabindex', '0');
     lines.focus();
     expect(lines).toHaveFocus();
-    expect(within(lines).getByRole('rowheader', { name: product })).toHaveClass('wrap-anywhere');
+    expect(
+      within(lines).getByRole('rowheader', { name: (name) => name.startsWith(product) }),
+    ).toHaveClass('wrap-anywhere');
     expect(within(lines).getByText(product, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
     expect(screen.getByText('کد SKU-9', { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
     const cells = within(lines).getAllByRole('cell');
@@ -544,6 +592,23 @@ describe('the stepper and the amounts', () => {
 });
 
 describe('an order this viewer may not see', () => {
+  it.each(['NOT_FOUND', 'FORBIDDEN'] as const)('clears the previous order on %s', (kind) => {
+    const { rerender } = renderDetail(ORDER, true);
+    expect(screen.getByText('PRD_1')).toBeVisible();
+    rerender(
+      <OrderDetailScreen
+        demoMode="SIMULATED"
+        result={{ kind }}
+        isBuyer={false}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+      />,
+    );
+    expect(screen.queryByText(/PRD_1|OFR_1|فیلتر روغن|ریال/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
+  });
+
   it('says the same thing whether it is absent or not theirs', () => {
     render(
       <OrderDetailScreen

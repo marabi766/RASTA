@@ -122,6 +122,12 @@ function Lines({ order }: { order: Order }) {
             <tr key={line.offerId} className="border-t border-border">
               <th scope="row" className="min-w-32 wrap-anywhere py-2 text-start font-normal">
                 <IsolatedText>{line.productName}</IsolatedText>
+                <span className="block text-xs text-content-muted">
+                  شناسهٔ محصول <Identifier>{line.productId}</Identifier>
+                </span>
+                <span className="block text-xs text-content-muted">
+                  شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
+                </span>
               </th>
               <td>{toPersianDigits(String(line.quantity))}</td>
               <td>
