@@ -71,12 +71,14 @@ const catalogueChoice = z.object({
   unit: plainText().min(1).max(32),
 });
 export type CatalogueChoice = z.infer<typeof catalogueChoice>;
-const catalogueChoices = z.object({
-  items: z
-    .array(catalogueChoice)
-    .max(DEFAULT_SEARCH_LIMIT)
-    .refine((items) => new Set(items.map(({ id }) => id)).size === items.length),
-});
+function catalogueChoices(limit: number) {
+  return z.object({
+    items: z
+      .array(catalogueChoice)
+      .max(limit)
+      .refine((items) => new Set(items.map(({ id }) => id)).size === items.length),
+  });
+}
 
 const offersPageSchema = z.object({
   items: z.array(offerSchema),
@@ -145,8 +147,13 @@ export function searchProducts(
 export async function searchCatalogueChoices(
   session: WebSession,
   q: string,
-): Promise<ReadResult<z.infer<typeof catalogueChoices>>> {
-  const result = await read(session, productSearchPath({ q }), catalogueChoices);
+  limit?: ProductSearchQuery['limit'],
+): Promise<ReadResult<{ items: CatalogueChoice[] }>> {
+  const result = await read(
+    session,
+    productSearchPath({ q, limit }),
+    catalogueChoices(limit ?? DEFAULT_SEARCH_LIMIT),
+  );
   // A published SKU may match the ID of a product awaiting its first offer.
   if (
     result.kind !== 'OK' ||

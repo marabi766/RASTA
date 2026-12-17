@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { fetchOffers, fetchProduct, searchProducts } from './marketplace';
+import { fetchOffers, fetchProduct, searchCatalogueChoices, searchProducts } from './marketplace';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -79,6 +79,54 @@ const PRODUCT = {
   unit: 'عدد',
   offers: [OFFER],
 };
+
+describe('seller catalogue choices', () => {
+  const seller = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['SUPPLIER']) };
+  const products = Array.from({ length: 101 }, (_, index) => ({
+    ...PRODUCT,
+    id: 'PRD_' + (index + 1),
+    sku: 'SKU-' + (index + 1),
+  }));
+
+  it.each([undefined, 25, 50, 100] as const)(
+    'rejects the whole response above the requested limit %s before an exact lookup',
+    async (limit) => {
+      const { impl, urls } = answering({ items: products.slice(0, (limit ?? 25) + 1) });
+      const result = await withFetch(impl, () =>
+        searchCatalogueChoices(seller, 'PRD-BRAKE', limit),
+      );
+      expect(result.kind).toBe('MALFORMED');
+      expect(urls).toHaveLength(1);
+    },
+  );
+
+  it('accepts 100 distinct choices without exposing offer terms or repeating the exact lookup', async () => {
+    const items = products.slice(0, 100);
+    const id = 'PRD-BRAKE';
+    items[99] = { ...PRODUCT, id, sku: 'SKU-100' };
+    const { impl, urls } = answering({ items });
+    const result = await withFetch(impl, () => searchCatalogueChoices(seller, id, 100));
+    expect(urls).toEqual(['http://gateway.test:3000/v1/products?q=PRD-BRAKE&limit=100']);
+    expect(result).toEqual({
+      kind: 'OK',
+      data: {
+        items: items.map(({ id, sku, name, category, unit }) => ({
+          id,
+          sku,
+          name,
+          category,
+          unit,
+        })),
+      },
+    });
+  });
+
+  it('rejects a duplicate beyond the first 25 choices', async () => {
+    const { impl } = answering({ items: [...products.slice(0, 25), products[0]] });
+    const result = await withFetch(impl, () => searchCatalogueChoices(seller, 'شیلنگ', 50));
+    expect(result.kind).toBe('MALFORMED');
+  });
+});
 
 describe('searching the catalogue', () => {
   it('sends only the filters the caller set', async () => {

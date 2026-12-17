@@ -10,10 +10,11 @@ import { fetchDemoMode } from '@/server/demo-mode';
 import {
   catalogueQuery,
   MAX_CATALOGUE_QUERY,
+  PRODUCT_SEARCH_LIMITS,
   searchCatalogueChoices,
   type CatalogueChoice,
 } from '@/server/marketplace';
-import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParams, type PageParams } from '@/server/page-context';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
@@ -79,12 +80,18 @@ function sellerForm(
 
 async function newOffer(
   session: WebSession,
-  raw: string | string[] | undefined,
+  { q, limit: rawLimit }: PageParams,
   status?: string,
   offerQ?: string,
 ): Promise<ReactElement> {
-  const query = catalogueQuery.safeParse(raw);
-  const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
+  const query = catalogueQuery.safeParse(q);
+  const limit = PRODUCT_SEARCH_LIMITS.find((value) => String(value) === rawLimit);
+  const invalidLimit = rawLimit !== undefined && limit === undefined;
+  const selectedLimit = limit ?? PRODUCT_SEARCH_LIMITS[0];
+  const result =
+    query.success && !invalidLimit
+      ? await searchCatalogueChoices(session, query.data, limit)
+      : null;
   return (
     <>
       <p className="mt-2 text-sm text-content-muted">
@@ -95,7 +102,7 @@ async function newOffer(
         method="get"
         action="/marketplace/offers"
         aria-label="جست‌وجوی کالا و خدمت"
-        className="my-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
+        className="my-3 grid gap-3 sm:grid-cols-[1fr_auto_auto] sm:items-end"
       >
         <ContextField context={pageContext(session)} />
         {status && <input type="hidden" name="status" value={status} />}
@@ -115,9 +122,31 @@ async function newOffer(
             />
           )}
         </Field>
+        <Field label="تعداد نتایج">
+          {(control) => (
+            <select
+              {...control}
+              key={selectedLimit}
+              name="limit"
+              defaultValue={selectedLimit}
+              className={controlClassName}
+            >
+              {PRODUCT_SEARCH_LIMITS.map((value) => (
+                <option key={value} value={value}>
+                  {toPersianDigits(String(value))}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
         <Button type="submit">جست‌وجو در فهرست</Button>
       </form>
-      {raw !== undefined && !query.success && (
+      {invalidLimit && (
+        <Alert tone="warning" title="تعداد نتایج معتبر نیست">
+          تعداد نتایج را از فهرست انتخاب کنید و دوباره جست‌وجو کنید.
+        </Alert>
+      )}
+      {q !== undefined && !query.success && (
         <Alert tone="warning" title="جست‌وجوی نامعتبر">
           یک عبارت جست‌وجو تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
         </Alert>
@@ -127,6 +156,13 @@ async function newOffer(
         <Alert tone="warning" title="دریافت فهرست کالا و خدمت ممکن نشد">
           کمی بعد دوباره جست‌وجو کنید.
         </Alert>
+      )}
+      {result?.kind === 'OK' && result.data.items.length >= selectedLimit && (
+        <p className="text-sm text-content-muted">
+          {selectedLimit === PRODUCT_SEARCH_LIMITS.at(-1)
+            ? 'اگر کالای موردنظر را نمی‌بینید، نام دقیق‌تر یا کد آن را جست‌وجو کنید.'
+            : 'برای دیدن موارد بیشتر، تعداد نتایج را افزایش دهید و دوباره جست‌وجو کنید.'}
+        </p>
       )}
       {result?.kind === 'OK' &&
         (result.data.items.length ? (
@@ -298,7 +334,7 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {await newOffer(session, params.q, status, offerQ)}
+          {await newOffer(session, params, status, offerQ)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
