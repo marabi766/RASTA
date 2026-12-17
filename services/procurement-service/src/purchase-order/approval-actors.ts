@@ -39,7 +39,10 @@ function stale(): never {
   });
 }
 
-function applicableSteps({ policy, terms }: PendingRound): readonly PolicyStep[] {
+export function applicableApprovalSteps({
+  policy,
+  terms,
+}: Pick<PendingRound, 'policy' | 'terms'>): readonly PolicyStep[] {
   const { organizationId, steps } = policy;
   if (organizationId !== terms.organizationId || policy.workflowKey !== WORKFLOW)
     throw RastaError.notFound(RESOURCE);
@@ -96,7 +99,7 @@ export async function prepareApprovalActor(
       throw RastaError.notFound(RESOURCE);
 
     assertFreshMemberships(live.asOf, now, env);
-    const steps = applicableSteps(round);
+    const steps = applicableApprovalSteps(round);
     if (
       steps[previous.length] !== step ||
       !bidderOrganizationIds.includes(round.terms.supplierOrganizationId)
