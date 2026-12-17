@@ -230,6 +230,8 @@ export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 
 export const myRewardsQuerySchema = z
   .object({
+    // Purchase grants are readable here but are not configurable reward rule triggers.
+    triggerEvent: z.literal('ORDER_COMPLETED').optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
     cursor: prefixedIdSchema(ID_PREFIXES.reward)
       .optional()

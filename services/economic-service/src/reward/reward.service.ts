@@ -34,7 +34,7 @@ import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../ge
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
-import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
+import type { CreateRewardRuleDto, MyRewardsQuery, UpdateRewardRuleDto } from './dto';
 
 type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank' | 'minPoints'>;
 interface RewardStanding {
@@ -64,8 +64,14 @@ export function assertOwnRewardRows(rows: readonly RewardOwner[]): void {
 }
 
 /** Check the entire snapshot before releasing any points, journal references or level details. */
-export function assertOwnRewardStanding({ balance, rewards }: RewardStanding): void {
+export function assertOwnRewardStanding(
+  { balance, rewards }: RewardStanding,
+  triggerEvent?: MyRewardsQuery['triggerEvent'],
+): void {
   assertOwnRewardRows(rewards);
+  if (triggerEvent !== undefined && rewards.some((row) => row.triggerEvent !== triggerEvent)) {
+    throw RastaError.forbidden();
+  }
   if (balance === null) return;
   assertOwnRewardRows([balance]);
 
@@ -928,21 +934,33 @@ export class RewardService {
    * data about a person, and nothing in the product document asks for it to be
    * visible to anyone else.
    */
-  async myRewards(limit: number, cursor?: string): Promise<RewardStanding> {
+  async myRewards(
+    limit: number,
+    cursor?: string,
+    triggerEvent?: MyRewardsQuery['triggerEvent'],
+  ): Promise<RewardStanding> {
     const scope = this.standingReader();
+    const history = triggerEvent === undefined ? scope : { ...scope, triggerEvent };
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {
         const boundary = await resolveCursor(cursor, async (id) => {
           const row = await tx.reward.findFirst({
-            where: { ...scope, id },
-            select: { id: true, organizationId: true, userId: true, grantedAt: true },
+            where: { ...history, id },
+            select: {
+              id: true,
+              organizationId: true,
+              userId: true,
+              grantedAt: true,
+              triggerEvent: true,
+            },
           });
           if (
             !row ||
             row.id !== id ||
             row.organizationId !== scope.organizationId ||
-            row.userId !== scope.userId
+            row.userId !== scope.userId ||
+            (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
           ) {
             return null;
           }
@@ -962,7 +980,7 @@ export class RewardService {
             })
           : null;
         const rewards = await tx.reward.findMany({
-          where: boundary ? { ...scope, ...after('grantedAt', boundary) } : scope,
+          where: boundary ? { ...history, ...after('grantedAt', boundary) } : history,
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
           take: limit + 1,
         });
@@ -971,7 +989,7 @@ export class RewardService {
           rewards,
           hasMore: rewards.length > limit,
         };
-        assertOwnRewardStanding(standing);
+        assertOwnRewardStanding(standing, triggerEvent);
         return { ...standing, rewards: rewards.slice(0, limit) };
       },
       { isolationLevel: 'RepeatableRead' },

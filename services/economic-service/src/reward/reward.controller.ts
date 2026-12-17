@@ -111,7 +111,8 @@ export class RewardController {
     summary: 'The calling user points, level and reward history',
     description:
       'Grants are newest first, ordered by grantedAt then id descending. Pass the optional ' +
-      'nextCursor as cursor for the next page. The balance remains cumulative. ' +
+      'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
+      'grants only. Reset the cursor when changing filters. The balance remains cumulative. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +
       'in the product document asks for it to be visible to anyone else. ' +
@@ -121,15 +122,15 @@ export class RewardController {
       'read on the basis their version names (COM-012, docs/24 Q-140). Neither grants a ' +
       'benefit (docs/24 Q-13).',
   })
-  @ApiBadRequestResponse({ description: 'Invalid limit or cursor outside this reward history.' })
+  @ApiBadRequestResponse({ description: 'Invalid filter, limit or cursor outside this history.' })
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery): Promise<{
     balance: RewardBalanceView | null;
     rewards: RewardView[];
     nextCursor?: string;
   }> {
     this.assertAccess();
-    const result = await this.rewards.myRewards(query.limit, query.cursor);
-    assertOwnRewardStanding(result);
+    const result = await this.rewards.myRewards(query.limit, query.cursor, query.triggerEvent);
+    assertOwnRewardStanding(result, query.triggerEvent);
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       rewards: result.rewards.map(toRewardView),
