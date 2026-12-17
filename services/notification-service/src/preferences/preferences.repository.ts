@@ -6,7 +6,7 @@ import type { NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import { newId } from '../intake/intake';
-import type { PreferenceInput } from './preferences.dto';
+import { preferenceInputSchema, type PreferenceInput } from './preferences.dto';
 import type { PreferenceRow } from './precedence';
 
 // Use the same selection for GET, replay comparison and DELETE. Rows for
@@ -23,6 +23,37 @@ function editablePreferences(
       { scope: 'RULE', scopeKey: { in: [...activeRuleKeys] } },
     ],
   };
+}
+
+const preferenceSelect = {
+  organizationId: true,
+  userId: true,
+  scope: true,
+  scopeKey: true,
+  channel: true,
+  enabled: true,
+} as const;
+
+// Reject the whole result before disclosure or replay comparison. Filtering out
+// unexpected rows would let a replacement proceed on an incomplete snapshot.
+function checkedPreferences(
+  rows: readonly (NotificationActor & PreferenceRow)[],
+  actor: NotificationActor,
+  activeRuleKeys: readonly string[],
+): PreferenceRow[] {
+  return rows.map(({ organizationId, userId, scope, scopeKey, channel, enabled }) => {
+    const preference = { scope, scopeKey, channel, enabled };
+    if (
+      organizationId !== actor.organizationId ||
+      userId !== actor.userId ||
+      scopeKey === undefined ||
+      !preferenceInputSchema.safeParse(preference).success ||
+      (scope === 'RULE' && (scopeKey === null || !activeRuleKeys.includes(scopeKey)))
+    ) {
+      throw RastaError.internal('Unexpected preference row');
+    }
+    return preference;
+  });
 }
 
 /** The stored shape of a quiet window: minutes from local midnight, and a zone. */
@@ -86,9 +117,9 @@ export class PreferencesRepository {
     const rows = await this.prisma.client.notificationPreference.findMany({
       where: editablePreferences(actor, activeRuleKeys),
       orderBy: [{ scope: 'asc' }, { scopeKey: 'asc' }, { channel: 'asc' }],
-      select: { scope: true, scopeKey: true, channel: true, enabled: true },
+      select: preferenceSelect,
     });
-    return rows;
+    return checkedPreferences(rows, actor, activeRuleKeys);
   }
 
   /**
@@ -211,12 +242,8 @@ export class PreferencesRepository {
     await this.prisma.transaction(async (tx) => {
       await this.lockSettings(tx, actor);
 
-      const before = normalise(
-        await tx.notificationPreference.findMany({
-          where,
-          select: { scope: true, scopeKey: true, channel: true, enabled: true },
-        }),
-      );
+      const rows = await tx.notificationPreference.findMany({ where, select: preferenceSelect });
+      const before = normalise(checkedPreferences(rows, actor, activeRuleKeys));
 
       if (JSON.stringify(before) === JSON.stringify(next)) return;
 
