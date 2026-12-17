@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { Prisma, type NotificationIntent } from '../generated/prisma';
+import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import type { IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -537,6 +537,135 @@ describe('notification dispatch transaction', () => {
       emailSuppressed: 3,
       emailDeferred: 0,
     });
+  });
+});
+
+describe('settleAttempt', () => {
+  const delivery = {
+    id: 'delivery-a',
+    organizationId: 'org-a',
+    claimToken: 'sample-claim',
+    attemptCount: 1,
+    maxAttempts: 3,
+  };
+  const startedAt = new Date('2026-01-01T00:00:00.123Z');
+  const finishedAt = new Date('2026-01-01T00:00:00.456Z');
+  const success = {
+    delivery,
+    startedAt,
+    finishedAt,
+    outcome: 'SUCCESS',
+    errorClass: null,
+    nextAttemptAt: null,
+  } as const;
+  const retry = {
+    ...success,
+    outcome: 'TRANSIENT_FAILURE',
+    errorClass: 'TIMEOUT',
+    nextAttemptAt: new Date('2026-01-01T00:00:05.456Z'),
+  } as const;
+
+  function fixture(replacement: Record<string, unknown> | null = {}, fencedCount = 1) {
+    const updateMany = jest.fn().mockResolvedValue({ count: fencedCount });
+    const create = jest.fn(async ({ data }: { data: Omit<DeliveryAttempt, 'createdAt'> }) =>
+      replacement === null
+        ? null
+        : {
+            ...data,
+            startedAt: new Date(data.startedAt),
+            finishedAt: new Date(data.finishedAt),
+            ...replacement,
+          },
+    );
+    const tx = { notificationDelivery: { updateMany }, deliveryAttempt: { create } };
+    const commit = jest.fn();
+    const transaction = async (work: (client: typeof tx) => Promise<unknown>) => {
+      const result = await work(tx);
+      commit(result);
+      return result;
+    };
+    const repository = new NotificationRepository({ transaction } as unknown as PrismaService);
+    const publish = jest.fn().mockResolvedValue(undefined);
+    return { repository, tx, create, updateMany, publish, commit };
+  }
+
+  it.each([
+    ['missing row', null],
+    ['attempt id', { id: 'other-attempt' }],
+    ['tenant', { organizationId: 'org-b' }],
+    ['delivery', { deliveryId: 'delivery-b' }],
+    ['sequence', { attemptNo: 1 }],
+    ['outcome', { outcome: 'PERMANENT_FAILURE' }],
+    ['unexpected error', { errorClass: 'TIMEOUT' }],
+    ['missing error field', { errorClass: undefined }],
+    ['start time', { startedAt: new Date(startedAt.getTime() + 1) }],
+    ['finish time', { finishedAt: new Date(finishedAt.getTime() - 1) }],
+    ['missing start time', { startedAt: null }],
+    ['malformed finish time', { finishedAt: finishedAt.toISOString() }],
+    ['invalid date', { finishedAt: new Date(NaN) }],
+  ] as const)('rejects a mismatched %s before publication or commit', async (_field, change) => {
+    const { repository, publish, commit } = fixture(change);
+    await expect(repository.settleAttempt({ ...success, publish })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Unexpected notification attempt creation result',
+    });
+    expect(publish).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('rejects a retry with a different error class even without a publisher', async () => {
+    const { repository, commit } = fixture({ errorClass: 'OTHER' });
+    await expect(repository.settleAttempt(retry)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('stops at a lost lease before writing or publishing', async () => {
+    const { repository, create, publish, commit } = fixture({}, 0);
+    await expect(repository.settleAttempt({ ...success, publish })).rejects.toBeInstanceOf(
+      LeaseLostError,
+    );
+    expect(create).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('publishes a confirmed success once in the settlement transaction', async () => {
+    const { repository, create, publish, tx, commit } = fixture();
+    await expect(repository.settleAttempt({ ...success, publish })).resolves.toBe('SENT');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]?.[0].data).toEqual({
+      id: expect.any(String),
+      organizationId: delivery.organizationId,
+      deliveryId: delivery.id,
+      attemptNo: 2,
+      outcome: success.outcome,
+      errorClass: null,
+      startedAt,
+      finishedAt,
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith(tx);
+    expect(commit).toHaveBeenCalledWith('SENT');
+  });
+
+  it('commits a confirmed transient failure with its retry time', async () => {
+    const { repository, updateMany, commit } = fixture();
+    await expect(repository.settleAttempt(retry)).resolves.toBe('RETRY');
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        id: delivery.id,
+        organizationId: delivery.organizationId,
+        claimToken: delivery.claimToken,
+        status: 'SENDING',
+      },
+      data: expect.objectContaining({
+        status: 'QUEUED',
+        attemptCount: 2,
+        lastErrorClass: retry.errorClass,
+        nextAttemptAt: retry.nextAttemptAt,
+      }),
+    });
+    expect(commit).toHaveBeenCalledWith('RETRY');
   });
 });
 
