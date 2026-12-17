@@ -10,6 +10,7 @@ const script = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.u
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const provinceId = 'آزمایش';
 const preflight = '--check-restore-targets';
+const createManifest = '--create-restore-manifest';
 const checkManifest = '--check-restore-manifest';
 
 /** @param {...string} modules */
@@ -86,41 +87,74 @@ for (const { modules, dependencies } of [
   });
 }
 
-test('preflight rejects incomplete, duplicate, foreign or malformed targets without disclosure', () => {
-  const targets = [...shared, 'procurement', 'supplier'].map((name) => `rasta_${name}`);
-  const missingSupplier = targets.slice(0, -1);
-  for (const input of [
-    JSON.stringify(missingSupplier),
-    JSON.stringify([...missingSupplier, 'rasta_procurement']),
-    JSON.stringify([...targets, 'rasta_supplier']),
-    JSON.stringify([...missingSupplier, 'rasta_economic']),
-    JSON.stringify([...targets, 'rasta_marketplace']),
-    JSON.stringify([...targets, 'temporal']),
-    JSON.stringify([...missingSupplier, { database: 'rasta_supplier', url: 'synthetic-private' }]),
-    JSON.stringify([...missingSupplier, 'synthetic-private-url']),
-    '["synthetic-private-input"',
-    ' '.repeat(64 * 1024) + JSON.stringify(targets),
-    '',
-  ]) {
-    const result = run(profile('procurement'), [preflight], input);
+for (const mode of [preflight, createManifest]) {
+  test(`${mode} rejects incomplete, duplicate, foreign or malformed targets without disclosure`, () => {
+    const targets = [...shared, 'procurement', 'supplier'].map((name) => `rasta_${name}`);
+    const missingSupplier = targets.slice(0, -1);
+    for (const input of [
+      JSON.stringify(missingSupplier),
+      JSON.stringify([...missingSupplier, 'rasta_procurement']),
+      JSON.stringify([...targets, 'rasta_supplier']),
+      JSON.stringify([...missingSupplier, 'rasta_economic']),
+      JSON.stringify([...targets, 'rasta_marketplace']),
+      JSON.stringify([...targets, 'temporal']),
+      JSON.stringify([
+        ...missingSupplier,
+        { database: 'rasta_supplier', url: 'synthetic-private' },
+      ]),
+      JSON.stringify([...missingSupplier, 'synthetic-private-url']),
+      '["synthetic-private-input"',
+      ' '.repeat(64 * 1024) + JSON.stringify(targets),
+      '',
+    ]) {
+      const result = run(profile('procurement'), [mode], input);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Invalid or mismatched restore targets.\n');
+    }
+  });
+
+  test(`${mode} requires a validated profile even with an explicit target list`, () => {
+    const result = run(profile('rfq'), [mode], '["rasta_procurement"]');
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Invalid or mismatched restore targets.\n');
-  }
-});
-
-test('preflight requires a validated profile even with an explicit target list', () => {
-  const result = run(profile('rfq'), [preflight], '["rasta_procurement"]');
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'Invalid or missing RASTA_PROVINCE_PROFILE.\n');
-});
+    assert.equal(result.stderr, 'Invalid or missing RASTA_PROVINCE_PROFILE.\n');
+  });
+}
 
 const modules = ['parts', 'procurement', 'rfq'];
 const services = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'].sort();
 const targets = services.map((name) => 'rasta_' + name);
 const digest = profileDigest({ provinceId, modules });
 const manifest = { profileDigest: digest, targets };
+
+test('creation produces a deterministic manifest that round-trips only for its source profile', () => {
+  const source = profile(...modules);
+  const created = run(source, [createManifest], JSON.stringify(targets));
+  const reordered = run(
+    profile(...modules.toReversed()),
+    [createManifest],
+    JSON.stringify(targets.toReversed(), null, 2),
+  );
+  for (const result of [created, reordered]) {
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, JSON.stringify(manifest, null, 2) + '\n');
+  }
+
+  const checked = run(source, [checkManifest], created.stdout);
+  assert.equal(checked.status, 0);
+  assert.equal(checked.stderr, '');
+  assert.deepEqual(JSON.parse(checked.stdout), {
+    restoreTargets: services.map((service) => ({ service, database: 'rasta_' + service })),
+  });
+
+  const other = JSON.stringify({ provinceId: 'آزمایش-دوم', modules });
+  const rejected = run(other, [checkManifest], created.stdout);
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, '');
+  assert.equal(rejected.stderr, 'Invalid or mismatched restore manifest.\n');
+});
 
 /** @param {string} input */
 function assertManifestRejected(input) {
@@ -235,13 +269,14 @@ test('unexpected arguments cannot silently select a different profile', () => {
     ['synthetic-private-argument'],
     [preflight, 'synthetic-private-argument'],
     [checkManifest, preflight],
+    [createManifest, checkManifest],
   ]) {
     const result = run(profile('parts'), args);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
     assert.equal(
       result.stderr,
-      'Expected RASTA_PROVINCE_PROFILE and no arguments, --check-restore-targets or --check-restore-manifest.\n',
+      'Expected RASTA_PROVINCE_PROFILE and no arguments or one of --check-restore-targets, --create-restore-manifest, --check-restore-manifest.\n',
     );
   }
 });
