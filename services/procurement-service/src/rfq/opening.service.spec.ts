@@ -227,12 +227,16 @@ function fixture(forge = false) {
           .slice(0, take),
       ),
     },
-    $queryRaw: jest.fn(),
+    $queryRaw: jest.fn(async (sql: TemplateStringsArray) =>
+      /\bFROM rfq\b/.test(sql[0] ?? '') ? [{ organizationId, id }] : [],
+    ),
+    rfq: {
+      findFirst: jest.fn((): typeof rfq => ({ ...rfq, wrapTag: Buffer.from(rfq.wrapTag) })),
+    },
     rfqCriterion: { findMany: jest.fn().mockResolvedValue(criteria) },
     quotation: { findMany: jest.fn().mockResolvedValue([row]) },
     quotationReceipt: { findMany: jest.fn().mockResolvedValue(local) },
   };
-  const lockRfq = jest.fn((): typeof rfq => ({ ...rfq, wrapTag: Buffer.from(rfq.wrapTag) }));
   const moveRfq = jest
     .fn()
     .mockImplementation((_tx, _rfq, _status, { updatedAt }: { updatedAt: Date }) =>
@@ -248,8 +252,9 @@ function fixture(forge = false) {
   };
   const repository = Object.assign(
     new RfqRepository(prisma as unknown as ConstructorParameters<typeof RfqRepository>[0]),
-    { findRfq: jest.fn().mockResolvedValue(rfq), lockRfq, moveRfq },
+    { findRfq: jest.fn().mockResolvedValue(rfq), moveRfq },
   );
+  const lockRfq = jest.spyOn(repository, 'lockRfq');
   const targets = new Map<string, string>();
   const saved = new Map<string, OpeningResult>();
   const complete = jest.fn(async (key: string, value: OpeningResult, target?: string) => {
@@ -437,6 +442,45 @@ async function expectRefusal(
 }
 
 describe('RFQ opening', () => {
+  describe.each([false, true])('RFQ lock on confirm=%s', (confirm) => {
+    const scope = { organizationId, id };
+    it.each([
+      ['absent', [], 404],
+      ['duplicate', [scope, scope], 500],
+      ['foreign buyer', [{ ...scope, organizationId: supplier }], 500],
+      ['different RFQ', [{ ...scope, id: 'RFQ_OTHER' }], 500],
+    ] as const)('stops before opening on a %s lock result', async (_, rows, status) => {
+      const f = fixture();
+      const proposal = confirm ? await f.propose() : undefined;
+      const saved = new Map(f.saved);
+      f.tx.$queryRaw.mockClear().mockResolvedValueOnce([...rows]);
+      f.tx.rfq.findFirst.mockClear();
+      f.sign.mockClear();
+      f.enqueue.mockClear();
+      f.complete.mockClear();
+
+      await expect(f.call(confirm ? second : first, proposal)).rejects.toMatchObject({ status });
+      expect(f.tx.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(f.tx.rfq.findFirst).not.toHaveBeenCalled();
+      expect(f.sign).not.toHaveBeenCalled();
+      expect(f.unwrap).not.toHaveBeenCalled();
+      expect(f.moveRfq).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved).toEqual(saved);
+      expect(f.rfq.status).toBe('CLOSED');
+      if (status === 404) {
+        expect(f.enqueue).toHaveBeenCalledTimes(1);
+        expect(f.enqueue).toHaveBeenCalledWith(
+          f.tx,
+          expect.objectContaining({
+            eventName: 'RFQ_OPENING',
+            payload: expect.objectContaining({ outcome: 'DENIED' }),
+          }),
+        );
+      } else expect(f.enqueue).not.toHaveBeenCalled();
+    });
+  });
+
   describe.each(['missing', 'altered'])('%s criteria', (change) => {
     function corrupt(f: ReturnType<typeof fixture>): void {
       if (change === 'missing') f.criteria.length = 0;
@@ -454,7 +498,7 @@ describe('RFQ opening', () => {
     it.each([false, true])('rechecks the locked rows on confirm=%s', async (confirm) => {
       const f = fixture();
       const proposal = confirm ? await f.propose() : undefined;
-      f.lockRfq.mockImplementationOnce(() => {
+      f.tx.rfq.findFirst.mockImplementationOnce(() => {
         corrupt(f);
         return f.rfq;
       });
@@ -596,7 +640,7 @@ describe('RFQ opening', () => {
     async (conflict) => {
       const f = fixture();
       const proposal = await f.propose();
-      f.lockRfq.mockImplementation(() => {
+      f.tx.rfq.findFirst.mockImplementation(() => {
         const event = f.events[0]!;
         if (conflict === 'missing') f.events.shift();
         if (conflict === 'actor') event.payload.actor.id = second;
@@ -1463,7 +1507,7 @@ describe('RFQ opening', () => {
     await f.withdraw();
     const proposal = confirm ? await f.propose() : undefined;
     f.sign.mockClear();
-    f.lockRfq.mockImplementation(() => {
+    f.tx.rfq.findFirst.mockImplementation(() => {
       f.proofs.shift();
       return f.rfq;
     });
@@ -1653,7 +1697,7 @@ describe('RFQ opening', () => {
   ])('rejects concurrent %s change under lock', async (field) => {
     const f = fixture();
     const proposal = await f.propose();
-    f.lockRfq.mockImplementation(() => {
+    f.tx.rfq.findFirst.mockImplementation(() => {
       switch (field) {
         case 'version':
           f.rfq.version++;

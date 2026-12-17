@@ -148,8 +148,14 @@ export class RfqRepository {
 
   /** One RFQ, locked for the rest of the transaction, or null when it is not the caller's. */
   async lockRfq(tx: ExtendedPrismaClient, organizationId: string, id: string): Promise<Rfq | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM rfq WHERE organization_id = ${organizationId} AND id = ${id} FOR UPDATE`;
+    const rows = await tx.$queryRaw<Pick<Rfq, 'id' | 'organizationId'>[]>`
+      SELECT id, organization_id AS "organizationId" FROM rfq
+       WHERE organization_id = ${organizationId} AND id = ${id} FOR UPDATE`;
+    // A later read could see a newly inserted row that this transaction never locked.
+    if (rows.length === 0) return null;
+    const [locked] = rows;
+    if (rows.length !== 1 || locked?.organizationId !== organizationId || locked.id !== id)
+      throw RastaError.internal('RFQ lock result is inconsistent');
     return tx.rfq.findFirst({ where: { organizationId, id } });
   }
 
