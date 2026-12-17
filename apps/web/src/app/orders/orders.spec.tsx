@@ -1327,6 +1327,63 @@ describe('the list', () => {
     expect(screen.queryByText(ORDER.lines[0].offerId)).toBeNull();
   });
 
+  const pickingTitle = 'جمع اقلام برای ارسال در این صفحه';
+
+  it('totals the current supplier page by product and offer and links each share to its order', () => {
+    const first = ORDER.lines[0];
+    const otherOffer = { ...first, id: 'OLN_2', offerId: 'OFR_2' };
+    const more = { ...first, id: 'OLN_3', quantity: 12, lineTotalMinor: '540000000' };
+    const dispatch: Order = {
+      ...ORDER,
+      status: 'CONFIRMED',
+      fulfilledAt: null,
+      availableActions: ['FULFILL'],
+    };
+    const queue = (items: Order[], cursor?: string) => (
+      <OrdersScreen
+        demoMode="UNKNOWN"
+        result={page(items)}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER', cursor }}
+      />
+    );
+    const { rerender } = render(
+      queue([
+        { ...dispatch, lines: [first, otherOffer], totalAmountMinor: '180000000' },
+        { ...dispatch, id: 'ORD_2', lines: [more], totalAmountMinor: more.lineTotalMinor },
+        { ...dispatch, id: 'ORD_NO_ACTION', availableActions: [] },
+        { ...ORDER, id: 'ORD_SENT', availableActions: ['FULFILL'] },
+      ]),
+    );
+    const toggle = screen.getByText(pickingTitle, { selector: 'summary' });
+    fireEvent.click(toggle);
+    const summary = toggle.closest('details')!;
+    const groups = within(summary).getAllByRole('listitem');
+    expect(groups).toHaveLength(2);
+    expect(within(summary).getAllByText(first.productName, { selector: 'bdi' })).toHaveLength(2);
+    expect(groups[0]).toHaveTextContent('تعداد کل: ۱۴');
+    expect(groups[0]).toHaveTextContent('شناسهٔ محصول PRD_1');
+    expect(groups[0]).toHaveTextContent('شناسهٔ پیشنهاد OFR_1');
+    expect(groups[1]).toHaveTextContent('تعداد کل: ۲');
+    expect(groups[1]).toHaveTextContent('شناسهٔ پیشنهاد OFR_2');
+    expect(within(groups[1]!).getByRole('link')).toHaveTextContent('سفارش ORD_1، تعداد: ۲');
+    const shares = within(groups[0]!).getAllByRole('link');
+    expect(shares).toHaveLength(2);
+    expect(shares[0]).toHaveTextContent('سفارش ORD_1، تعداد: ۲');
+    expect(shares[1]).toHaveTextContent('سفارش ORD_2، تعداد: ۱۲');
+    for (const [index, id] of ['ORD_1', 'ORD_2'].entries()) {
+      const title = screen.getByRole('link', { name: `سفارش ${id}` });
+      expect(shares[index]).toHaveAttribute('href', `#${title.id}`);
+    }
+    expect(summary).not.toHaveTextContent(/ORD_NO_ACTION|ORD_SENT|ریال|ORG_BUYER/);
+    expect(document.querySelector('form')).toBeNull();
+
+    rerender(queue([{ ...dispatch, id: 'ORD_NEXT' }], 'ORD_SENT'));
+    const next = screen.getByText(pickingTitle).closest('details')!;
+    expect(next).toHaveTextContent('تعداد کل: ۲');
+    expect(next).toHaveTextContent('ORD_NEXT');
+    expect(next).not.toHaveTextContent(/ORD_1|ORD_2|OFR_2/);
+  });
+
   it('keeps each supplier picking list and delivery shortcut with its own order', () => {
     const first = ORDER.lines[0];
     const dispatch: Order = {
@@ -1388,6 +1445,7 @@ describe('the list', () => {
   it.each([
     ['BUYER', 'CONFIRMED', ['FULFILL']],
     ['SUPPLIER', 'CONFIRMED', []],
+    ['SUPPLIER', 'AWAITING_RECEIPT_CONFIRMATION', ['FULFILL']],
     ['SUPPLIER', 'AWAITING_RECEIPT_CONFIRMATION', ['CONFIRM_RECEIPT']],
   ] as const)('omits dispatch details for %s in %s with %j', (role, status, actions) => {
     render(
@@ -1398,6 +1456,7 @@ describe('the list', () => {
       />,
     );
     expect(screen.queryByRole('link', { name: 'ثبت تحویل' })).toBeNull();
+    expect(screen.queryByText(pickingTitle)).toBeNull();
     expect(screen.queryByText('فهرست اقلام برای ارسال')).toBeNull();
     expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
   });

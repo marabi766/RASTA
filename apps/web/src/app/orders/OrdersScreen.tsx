@@ -164,6 +164,73 @@ const ITEM_REVIEWS = [
   { command: 'CONFIRM_RECEIPT', title: 'مقایسهٔ اقلام دریافتی با سفارش' },
 ] as const;
 
+type ItemIdentity = Pick<Order['lines'][number], 'productId' | 'offerId' | 'productName'>;
+
+function ItemIds({ item }: { item: ItemIdentity }): React.JSX.Element {
+  return (
+    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-content-muted">
+      <span>
+        شناسهٔ محصول <Identifier>{item.productId}</Identifier>
+      </span>
+      <span>
+        شناسهٔ پیشنهاد <Identifier>{item.offerId}</Identifier>
+      </span>
+    </div>
+  );
+}
+
+interface PickingGroup extends ItemIdentity {
+  total: number;
+  orders: Map<string, number>;
+}
+
+function orderTitleId(id: string): string {
+  return `order-${encodeURIComponent(id)}`;
+}
+
+function PickingSummary({ orders }: { orders: Order[] }): React.JSX.Element | null {
+  const groups = new Map<string, PickingGroup>();
+  for (const order of orders) {
+    for (const { productId, offerId, productName, quantity } of order.lines) {
+      const key = JSON.stringify([productId, offerId]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { productId, offerId, productName, total: 0, orders: new Map() };
+        groups.set(key, group);
+      }
+      group.total += quantity;
+      group.orders.set(order.id, (group.orders.get(order.id) ?? 0) + quantity);
+    }
+  }
+  if (!groups.size) return null;
+
+  return (
+    <details className="mb-3 rounded-lg border border-border bg-surface-raised px-4">
+      <summary className="cursor-pointer py-3 font-medium text-accent-on-surface">
+        جمع اقلام برای ارسال در این صفحه
+      </summary>
+      <ul className="text-sm">
+        {Array.from(groups, ([key, group]) => (
+          <li key={key} className="border-t border-border py-3 wrap-anywhere">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 font-medium">
+              <IsolatedText>{group.productName}</IsolatedText>
+              <span>تعداد کل: {toPersianDigits(String(group.total))}</span>
+            </div>
+            <ItemIds item={group} />
+            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+              {Array.from(group.orders, ([id, quantity]) => (
+                <a key={id} href={`#${orderTitleId(id)}`} className="underline">
+                  سفارش <Identifier>{id}</Identifier>، تعداد: {toPersianDigits(String(quantity))}
+                </a>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 function OrderItems({
   lines,
   titleId,
@@ -201,14 +268,7 @@ function OrderItems({
                 </span>
               ) : null}
             </div>
-            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-content-muted">
-              <span>
-                شناسهٔ محصول <Identifier>{line.productId}</Identifier>
-              </span>
-              <span>
-                شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
-              </span>
-            </div>
+            <ItemIds item={line} />
           </li>
         ))}
       </ul>
@@ -216,20 +276,11 @@ function OrderItems({
   );
 }
 
-function OrderRow({
-  order,
-  query,
-  demoMode,
-}: {
-  order: Order;
-  query: InContext<OrderListQuery>;
-  demoMode: DemoMode;
-}): React.JSX.Element {
-  const encodedId = encodeURIComponent(order.id);
-  const { context, ...queue } = query;
-  const { role } = queue;
-  const detailHref = contextHref(context, `/orders/${encodedId}`, queue);
-  const titleId = `order-${encodedId}`;
+function queueActions(
+  order: Order,
+  role: OrderListRole,
+  demoMode: DemoMode,
+): { offered: OrderCommand[]; shortcuts: OrderCommand[] } {
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
   );
@@ -237,15 +288,33 @@ function OrderRow({
     (command) =>
       SHORTCUT_SIDE[command] === role &&
       (command !== 'CONFIRM' || order.status === 'FUNDS_HELD') &&
+      (command !== 'FULFILL' || order.status === 'CONFIRMED') &&
       (command !== 'CONFIRM_RECEIPT' ||
         (order.status === 'AWAITING_RECEIPT_CONFIRMATION' &&
           order.openDisputeId === null &&
           order.receiptConfirmedAt === null)),
   );
+  return { offered, shortcuts };
+}
+
+function OrderRow({
+  order,
+  query,
+  actions,
+}: {
+  order: Order;
+  query: InContext<OrderListQuery>;
+  actions: ReturnType<typeof queueActions>;
+}): React.JSX.Element {
+  const { context, ...queue } = query;
+  const { role } = queue;
+  const detailHref = contextHref(context, `/orders/${encodeURIComponent(order.id)}`, queue);
+  const titleId = orderTitleId(order.id);
+  const { offered, shortcuts } = actions;
   const review = ITEM_REVIEWS.find(({ command }) => shortcuts.includes(command));
   const forReceipt = review?.command === 'CONFIRM_RECEIPT';
   const canDispute = forReceipt && offered.includes('RAISE_DISPUTE');
-  if (canDispute) shortcuts.push('RAISE_DISPUTE');
+  const links: OrderCommand[] = canDispute ? [...shortcuts, 'RAISE_DISPUTE'] : shortcuts;
   const others = offered.filter((command) =>
     command === 'RAISE_DISPUTE'
       ? role === 'BUYER' && !canDispute
@@ -277,10 +346,10 @@ function OrderRow({
           {canDispute ? ' اگر سفارش نرسیده یا مغایرتی دارد، اختلاف ثبت کنید.' : null}
         </p>
       ) : null}
-      {shortcuts.length > 0 ? (
+      {links.length > 0 ? (
         // Full navigation lets the detail route recheck actions and disclosure before rendering a form.
         <div className="mt-3 flex flex-wrap gap-2">
-          {shortcuts.map((command) => (
+          {links.map((command) => (
             <ButtonLink
               key={command}
               tone="secondary"
@@ -369,6 +438,13 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
   }
 
   const page = result.data;
+  const rows = page.items.map((order) => ({
+    order,
+    actions: queueActions(order, query.role, demoMode),
+  }));
+  const pickingOrders = rows
+    .filter(({ actions }) => actions.shortcuts.includes('FULFILL'))
+    .map(({ order }) => order);
   const detailQuery = {
     ...(orderQueueParams(query, query.role) ?? { role: query.role }),
     context: query.context,
@@ -379,12 +455,13 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
       <StatusFilters query={query} />
       <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
+      <PickingSummary orders={pickingOrders} />
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (
         <ul className="flex flex-col gap-3">
-          {page.items.map((order) => (
-            <OrderRow key={order.id} order={order} query={detailQuery} demoMode={demoMode} />
+          {rows.map(({ order, actions }) => (
+            <OrderRow key={order.id} order={order} query={detailQuery} actions={actions} />
           ))}
         </ul>
       )}
