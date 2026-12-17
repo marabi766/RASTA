@@ -4383,6 +4383,29 @@ export const EXPECTED = {
     // D-045: the runtime role owns nothing and lost CREATEDB, so the scratch schema is
     // created — and migrated — as the migrator, which owns rasta_procurement.
     connectAs: 'migrator',
+    dataRollback: {
+      migration: '20261217090000_approval_policy',
+      label: 'a draft approval policy and its audit history',
+      steps: [
+        {
+          label: 'refuse to discard approval policy history',
+          runDownScript: true,
+          mustFail: 'refusing to reverse 20261217090000_approval_policy: policy history exists',
+          // Insert inside the refused transaction so the empty reversal needs no guard bypass.
+          refusalFixture: `
+            INSERT INTO approval_policy
+              (organization_id, workflow_key, id, policy_version, author_organization_id,
+               author_role, author, steps, created_at, status, version, hierarchy_version)
+            VALUES ('ORG-MIGCHECK', 'WF-MIGCHECK', 'POLICY-MIGCHECK', 1, 'ORG-MIGCHECK',
+                    'TEST-AUTHOR', '{}', '[{}]', '2026-03-01T00:00:00Z', 'DRAFT', 1, 1);
+            INSERT INTO approval_policy_audit
+              (organization_id, workflow_key, policy_id, version, status, hierarchy_version,
+               action, actor_id, actor_organization_id, correlation_id, occurred_at)
+            VALUES ('ORG-MIGCHECK', 'WF-MIGCHECK', 'POLICY-MIGCHECK', 1, 'DRAFT', 1,
+                    'CREATED', 'ACTOR-MIGCHECK', 'ORG-MIGCHECK', 'CORR-MIGCHECK', '2026-03-01T00:00:00Z');`,
+        },
+      ],
+    },
     tables: [
       'demand_aggregation',
       'demand_request',
@@ -4396,6 +4419,8 @@ export const EXPECTED = {
       // COM-007 PR 8: a supplier's sealed quotation and the RFQ's receipt chain.
       'quotation',
       'quotation_receipt',
+      'approval_policy',
+      'approval_policy_audit',
     ],
     types: [],
     triggers: [
@@ -4424,6 +4449,9 @@ export const EXPECTED = {
       'tg_quotation_receipt_check',
       'tg_quotation_receipt_guard',
       'tg_quotation_receipt_no_truncate',
+      'tg_approval_policy_guard',
+      'tg_approval_policy_preserve',
+      'tg_approval_policy_audit_guard',
     ],
     functions: [
       'demand_aggregation_guard',
@@ -4436,6 +4464,8 @@ export const EXPECTED = {
       'quotation_guard',
       'quotation_receipt_guard',
       'quotation_receipt_check',
+      'approval_policy_guard',
+      'approval_policy_preserve_history',
     ],
     indexes: [
       'ux_demand_aggregation_org_id',
@@ -4458,6 +4488,9 @@ export const EXPECTED = {
       'ux_quotation_receipt_receipt',
       'ux_quotation_receipt_previous',
       'ux_quotation_receipt_revision',
+      'ux_po_policy_sequence',
+      'ux_po_policy_active',
+      'ix_po_policy_hierarchy',
     ],
     constraints: [
       'fk_demand_request_aggregation',
@@ -4477,6 +4510,12 @@ export const EXPECTED = {
       'ck_quotation_seal',
       'ck_quotation_withdrawn',
       'ck_quotation_receipt_shape',
+      'ck_po_policy_versions',
+      'ck_po_policy_status',
+      'ck_po_policy_active',
+      'ck_po_policy_evidence',
+      'ck_po_policy_audit_versions',
+      'fk_po_policy_audit_policy',
       // COM-007 PR 2: demands still to follow an ended window, the sweeper's claim, a cancellation.
       'ck_demand_aggregation_follow',
       'ck_demand_aggregation_sweep_claim',
