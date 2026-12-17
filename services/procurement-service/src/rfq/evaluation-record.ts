@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isoDateTime } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
-import type { Rfq } from '../generated/prisma';
+import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from './key-provider';
 import { evaluationMatrixSchema, type EvaluationMatrix } from './qualification.dto';
@@ -60,18 +61,29 @@ export async function freezeEvaluation(
       { organizationId: rfq.organizationId, userId: rfq.id },
       binding(rfq, body),
     );
-    await tx.idempotencyKey.create({
+    const expected = {
+      ...scope(rfq),
+      claimToken: randomUUID(),
+      requestHash,
+      state: 'COMPLETED',
+      responseStatus: 200,
+      responseBody: body,
+      createdAt: rfq.updatedAt,
+      expiresAt: permanent,
+    } satisfies IdempotencyKey;
+    // Keep the signed rows and timestamps independent of the mutable Prisma input.
+    const copy = snapshot.safeParse(body);
+    if (!copy.success) throw RastaError.internal('Invalid evaluation snapshot');
+    const inserted = await tx.idempotencyKey.create({
       data: {
-        ...scope(rfq),
-        claimToken: randomUUID(),
-        requestHash,
-        state: 'COMPLETED',
-        responseStatus: 200,
-        responseBody: body,
-        createdAt: rfq.updatedAt,
-        expiresAt: permanent,
+        ...expected,
+        responseBody: copy.data,
+        createdAt: new Date(rfq.updatedAt),
+        expiresAt: new Date(permanent),
       },
     });
+    if (!isDeepStrictEqual(inserted, expected))
+      throw RastaError.internal('Persisted RFQ evaluation receipt is inconsistent');
     return matrixDigest;
   } catch (error) {
     if (error instanceof SealingError && error.code === 'KEY_UNAVAILABLE')
