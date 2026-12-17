@@ -13,7 +13,7 @@ import { DEFAULT_MAX_LIVE_DEMANDS, loadProcurementEnv } from '../config/env';
 import type { AggregationSetting, DemandAggregation, DemandRequest } from '../generated/prisma';
 import { demandIdsDigest } from '../events/events';
 import { EventPublisher } from '../events/publisher';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { DatabaseClock } from '../shared/clock';
 import { ResumableSha256 } from '../shared/resumable-sha256';
 import { ENV } from '../tokens';
@@ -1295,6 +1295,76 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
   },
 );
 
+describe('DemandRepository.lockWindow', () => {
+  const window = { organizationId: issued.organizationId, id: issued.id };
+
+  function setup(rows: Pick<DemandAggregation, 'organizationId' | 'id'>[]) {
+    const repository = new DemandRepository({} as PrismaService);
+    const queryRaw = jest
+      .fn<Promise<typeof rows>, [TemplateStringsArray, ...unknown[]]>()
+      .mockResolvedValue(rows);
+    const findFirst = jest.fn().mockResolvedValue(issued);
+    const tx = {
+      $queryRaw: queryRaw,
+      demandAggregation: { findFirst },
+    } as unknown as ExtendedPrismaClient;
+    return {
+      lock: () => repository.lockWindow(tx, window.organizationId, window.id),
+      queryRaw,
+      findFirst,
+    };
+  }
+
+  it('returns null without rereading when no row was locked', async () => {
+    const { lock, findFirst } = setup([]);
+    await expect(lock()).resolves.toBeNull();
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'duplicate rows', rows: [window, window] },
+    { reason: 'another tenant', rows: [{ ...window, organizationId: 'ORG-B' }] },
+    { reason: 'another window', rows: [{ ...window, id: 'AGG_other' }] },
+  ])('rejects $reason without rereading', async ({ rows }) => {
+    const { lock, findFirst } = setup(rows);
+    await expect(lock()).rejects.toMatchObject({
+      code: 'OPTIMISTIC_LOCK_FAILED',
+      internalContext: { aggregate: 'DemandAggregation', id: window.id },
+    });
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('locks and rereads only the requested window in its organization', async () => {
+    const { lock, queryRaw, findFirst } = setup([window]);
+    await expect(lock()).resolves.toBe(issued);
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+    const [sql, ...values] = queryRaw.mock.calls[0]!;
+    expect(sql.join('?').replace(/\s+/g, ' ').trim()).toBe(
+      'SELECT organization_id AS "organizationId", id FROM demand_aggregation WHERE organization_id = ? AND id = ? FOR UPDATE',
+    );
+    expect(values).toEqual([window.organizationId, window.id]);
+    expect(findFirst).toHaveBeenCalledTimes(1);
+    expect(findFirst).toHaveBeenCalledWith({ where: window });
+    expect(queryRaw.mock.invocationCallOrder[0]!).toBeLessThan(
+      findFirst.mock.invocationCallOrder[0]!,
+    );
+  });
+});
+
+function useWindowLock(
+  app: INestApplication,
+  client: ReturnType<typeof completedStore>['client'],
+  { organizationId, id }: Pick<DemandAggregation, 'organizationId' | 'id'>,
+): void {
+  const writes = new DemandRepository(app.get(PrismaService));
+  jest
+    .mocked(app.get(DemandRepository).lockWindow)
+    .mockImplementation(writes.lockWindow.bind(writes));
+  client.$queryRaw.mockImplementation(async (sql: TemplateStringsArray) =>
+    sql.join('?').includes('FROM demand_aggregation') ? [{ organizationId, id }] : [{ held: 1 }],
+  );
+}
+
 describe('withdrawal under lock', () => {
   const url = `${requests}/${demand.id}/withdraw`;
   const key = 'withdraw-key';
@@ -1576,8 +1646,11 @@ describe('withdrawal under lock', () => {
   });
 
   it('withdraws once and replays the completed receipt', async () => {
-    const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
+    const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained, findFirst } =
+      await setup();
     try {
+      useWindowLock(app, client, open);
+      findFirst.mockResolvedValueOnce(open);
       const view = toDemandView(withdrawn);
       const first = await send().expect(200);
       expect(first.body).toStrictEqual({ ...view, receiptTag });
@@ -1620,6 +1693,7 @@ describe('withdrawal under lock', () => {
       });
       for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
         expect(effect).toHaveBeenCalledTimes(1);
+      expect(repo.lockWindow).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     } finally {
       await app.close();
@@ -1856,6 +1930,10 @@ describe('cancellation under lock', () => {
   it('cancels the requested window once across a retry', async () => {
     const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
     try {
+      useWindowLock(app, client, ready);
+      Object.assign(client, {
+        demandAggregation: { findFirst: jest.fn().mockResolvedValue(ready) },
+      });
       const first = await send().expect(200);
       expect(first.body).toStrictEqual({ ...view, receiptTag });
       const receipt = idempotencyKey.updateMany.mock.calls[0]![0].data;
@@ -1891,6 +1969,7 @@ describe('cancellation under lock', () => {
       );
       for (const effect of [repo.cancelWindow, enqueue, idempotencyKey.updateMany])
         expect(effect).toHaveBeenCalledTimes(1);
+      expect(repo.lockWindow).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     } finally {
       await app.close();

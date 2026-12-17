@@ -47,15 +47,21 @@ export class DemandRepository {
     return tx.demandAggregation.findFirst({ where: { organizationId, id } });
   }
 
-  /** One aggregation, locked (the first lock of a withdrawal), or null when it is not the caller's. */
+  /** Reread only the caller's locked window. A later read could see a row the lock missed. */
   async lockWindow(
     tx: ExtendedPrismaClient,
     organizationId: string,
     id: string,
   ): Promise<DemandAggregation | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM demand_aggregation WHERE organization_id = ${organizationId} AND id = ${id}
+    const locked = await tx.$queryRaw<Pick<DemandAggregation, 'organizationId' | 'id'>[]>`
+      SELECT organization_id AS "organizationId", id FROM demand_aggregation
+      WHERE organization_id = ${organizationId} AND id = ${id}
       FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (locked.length !== 1 || row?.organizationId !== organizationId || row.id !== id) {
+      throw RastaError.optimisticLockFailed('DemandAggregation', id);
+    }
     return tx.demandAggregation.findFirst({ where: { organizationId, id } });
   }
 
