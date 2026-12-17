@@ -306,24 +306,46 @@ export class CommissionService {
   ): Promise<{ id: string }> {
     const id = `${ID_PREFIXES.commission}_${ulid()}`;
 
-    await runUnscoped('commission is charged to the payee organization, not to the caller', () =>
-      tx.commission.create({
-        data: {
-          id,
-          organizationId: input.organizationId,
-          transactionId: input.transactionId,
-          ruleId: input.decision.ruleId,
-          businessLine: input.businessLine,
-          outcome: input.decision.outcome,
-          rateBasisPoints: input.decision.rateBasisPoints,
-          grossAmountMinor: input.grossAmountMinor,
-          amountMinor: input.decision.amountMinor,
-          currency: input.currency,
-          journalId: input.journalId,
-          appliedAt: input.appliedAt,
-        },
-      }),
+    const row = await runUnscoped(
+      'commission is charged to the payee organization, not to the caller',
+      () =>
+        tx.commission.create({
+          data: {
+            id,
+            organizationId: input.organizationId,
+            transactionId: input.transactionId,
+            ruleId: input.decision.ruleId,
+            businessLine: input.businessLine,
+            outcome: input.decision.outcome,
+            rateBasisPoints: input.decision.rateBasisPoints,
+            grossAmountMinor: input.grossAmountMinor,
+            amountMinor: input.decision.amountMinor,
+            currency: input.currency,
+            journalId: input.journalId,
+            appliedAt: new Date(input.appliedAt),
+          },
+        }),
     );
+
+    // Fail the settlement before counting or announcing a charge the insert did not confirm.
+    if (
+      !row ||
+      row.id !== id ||
+      row.organizationId !== input.organizationId ||
+      row.transactionId !== input.transactionId ||
+      row.journalId !== input.journalId ||
+      row.ruleId !== input.decision.ruleId ||
+      row.businessLine !== input.businessLine ||
+      row.outcome !== input.decision.outcome ||
+      row.rateBasisPoints !== input.decision.rateBasisPoints ||
+      row.grossAmountMinor !== input.grossAmountMinor ||
+      row.amountMinor !== input.decision.amountMinor ||
+      row.currency !== input.currency ||
+      !(row.appliedAt instanceof Date) ||
+      row.appliedAt.getTime() !== input.appliedAt.getTime()
+    ) {
+      throw RastaError.internal('Inconsistent commission insert');
+    }
 
     commissionApplicationsTotal.inc({
       service: SERVICE_NAME,
