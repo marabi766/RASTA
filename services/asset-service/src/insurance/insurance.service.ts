@@ -95,9 +95,12 @@ export class InsuranceService {
   // Policies
   // =========================================================================
 
+  private get insuranceEnabled(): boolean {
+    return this.profile?.modules.includes('insurance') === true;
+  }
+
   assertInsuranceEnabled(): void {
-    if (!this.profile?.modules.includes('insurance'))
-      throw RastaError.forbidden('Insurance unavailable');
+    if (!this.insuranceEnabled) throw RastaError.forbidden('Insurance unavailable');
   }
 
   async compareQuotes(assetId: string): Promise<InsuranceComparison> {
@@ -475,10 +478,14 @@ export class InsuranceService {
   async runExpirySweep(
     options: { shouldStop?: () => boolean } = {},
   ): Promise<{ warned: number; expired: number; held: number }> {
+    // Technical inspections run independently of the validated insurance opt-in.
+    const insuranceEnabled = this.insuranceEnabled;
     const [expiringPolicies, expiringInspections] = await Promise.all([
-      runUnscoped('scheduled platform-wide expiry sweep', () =>
-        this.repository.findPoliciesExpiringWithin(this.expiryWarningDays),
-      ),
+      insuranceEnabled
+        ? runUnscoped('scheduled platform-wide expiry sweep', () =>
+            this.repository.findPoliciesExpiringWithin(this.expiryWarningDays),
+          )
+        : [],
       runUnscoped('scheduled platform-wide expiry sweep', () =>
         this.repository.findInspectionsExpiringWithin(this.expiryWarningDays),
       ),
@@ -499,6 +506,11 @@ export class InsuranceService {
         }
         return count;
       });
+    }
+
+    if (!insuranceEnabled) {
+      if (warned > 0) this.logger.log(`Expiry sweep: ${warned} inspection warnings`);
+      return { warned, expired: 0, held: 0 };
     }
 
     // Batches, each its own transaction, so a large backlog does not become

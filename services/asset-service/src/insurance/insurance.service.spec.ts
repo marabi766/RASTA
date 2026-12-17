@@ -1003,6 +1003,47 @@ describe('InsuranceService', () => {
       validTo: new Date(Date.now() - day),
     });
 
+    it.each([
+      ['absent', undefined],
+      ['malformed', 'invalid'],
+      ['invalid', '{"provinceId":"sample","modules":["insurance","insurance"]}'],
+      ['disabled', '{"provinceId":"sample","modules":["parts"]}'],
+    ])('only sweeps technical inspections when the profile is %s', async (_label, profile) => {
+      const findPoliciesExpiringWithin = jest.fn(async () => [{ ...candidate, ...active() }]);
+      const claimLapsedPolicies = jest.fn(async () => [lapsedPolicy('INS_2')]);
+      const findLapsedPoliciesWithInvalidAmount = jest.fn(async () => ({ total: 0, sample: [] }));
+      const inspection = { ...candidate, id: 'INP_1', validTo: active().validTo };
+      const h = harness(
+        {
+          findPoliciesExpiringWithin,
+          claimLapsedPolicies,
+          findLapsedPoliciesWithInvalidAmount,
+          findInspectionsExpiringWithin: async () => [inspection],
+        },
+        { profile },
+      );
+      h.queryRaw.mockResolvedValue([{ result: 'PASSED', validTo: inspection.validTo }]);
+      const setHeld = jest.spyOn(policiesExpiryHeldGauge, 'set');
+      try {
+        const result = await h.service.runExpirySweep();
+        expect(findPoliciesExpiringWithin).not.toHaveBeenCalled();
+        expect(claimLapsedPolicies).not.toHaveBeenCalled();
+        expect(findLapsedPoliciesWithInvalidAmount).not.toHaveBeenCalled();
+        expect(setHeld).not.toHaveBeenCalled();
+        expect(h.transaction).toHaveBeenCalledTimes(1);
+        expect(result).toEqual({ warned: 1, expired: 0, held: 0 });
+        expect(h.enqueued).toMatchObject([
+          {
+            organizationId: DEH1,
+            eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
+            payload: { organizationId: DEH1, inspectionId: inspection.id },
+          },
+        ]);
+      } finally {
+        setHeld.mockRestore();
+      }
+    });
+
     it('marks lapsed policies expired and announces it', async () => {
       const h = harness({
         claimLapsedPolicies: jest.fn(async () => [lapsedPolicy('INS_2')]),
