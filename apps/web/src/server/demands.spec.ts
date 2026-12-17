@@ -363,11 +363,20 @@ describe('the submission', () => {
     accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
       org_ids: ['ORG-BUYER', 'ORG-OTHER'],
       org_roles: ['ORG-BUYER:PROCUREMENT_USER', 'ORG-OTHER:PROCUREMENT_USER'],
+      sub: S.subject,
+      rasta_uid: 'USR_1',
     }),
   };
 
+  // Known answers shared with procurement's receipt-tag.spec.ts.
+  const receipt = {
+    ...created,
+    receiptTag: '1ea4b62fd2e283b2e8692172dc8e3efc3a16ad4cbd3ad9451d4abc0f2e25a5ec',
+  };
+  const refreshed = { ...pinned, accessToken: pinned.accessToken + '2' };
+
   it('posts the body with the submission id as the Idempotency-Key', async () => {
-    const { impl, seen } = gateway({ status: 201, body: created });
+    const { impl, seen } = gateway({ status: 201, body: receipt });
     expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
       kind: 'CREATED',
       data: { id: created.id },
@@ -383,6 +392,69 @@ describe('the submission', () => {
   });
 
   it.each([
+    ['key', pinned, 'sub-key-0002'],
+    ['subject', { ...pinned, subject: 'user-2' }, 'sub-key-0001'],
+    ['credential', refreshed, 'sub-key-0001'],
+    [
+      'buyer',
+      {
+        ...pinned,
+        subject: 'user-2',
+        accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+          sub: 'user-2',
+          rasta_uid: 'USR_2',
+        }),
+      },
+      'sub-key-0001',
+    ],
+  ] as const)('rejects a valid receipt crossed to another %s', async (_label, caller, key) => {
+    const { impl } = gateway({ status: 201, body: receipt });
+    expect(await submitDemand(caller, BODY, key, DEADLINE, impl)).toStrictEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('accepts the same creation reauthenticated after a token refresh', async () => {
+    const { impl } = gateway({
+      status: 201,
+      body: {
+        ...created,
+        receiptTag: 'c15571db57afc41bcb3ae4249fef3f6ca9082c1e4f226093832a998cf7c77785',
+      },
+    });
+    expect(await submitDemand(refreshed, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+      kind: 'CREATED',
+      data: { id: created.id },
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('rejects a relabelled receipt even when tenant and terms match the new request', async () => {
+    const other = { ...pinned, organizationId: 'ORG-OTHER' };
+    const changed = { ...BODY, note: 'نیاز فوری' };
+    for (const [caller, body] of [
+      [other, BODY],
+      [pinned, changed],
+    ] as const) {
+      const { impl } = gateway({
+        status: 201,
+        body: { ...receipt, ...body, organizationId: caller.organizationId },
+      });
+      expect(await submitDemand(caller, body, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    }
+  });
+
+  it.each([
+    { receiptTag: undefined },
+    { receiptTag: 'bad' },
+    { receiptTag: '0'.repeat(64) },
+    { id: 'DMD_01J00000000000000000000004' },
+    { aggregationId: 'AGG_01J00000000000000000000005' },
+    { submittedAt: '2026-11-01T08:01:00.000Z' },
     { organizationId: 'ORG-OTHER' },
     { productId: 'PRD_01J00000000000000000000003' },
     { quantity: BODY.quantity + 1 },
@@ -401,7 +473,7 @@ describe('the submission', () => {
     { aggregationId: 'AGG_1' },
     { aggregationId: created.id },
   ])('keeps a mismatched creation response private and unconfirmed (%p)', async (change) => {
-    const { impl } = gateway({ status: 201, body: { ...created, ...change } });
+    const { impl } = gateway({ status: 201, body: { ...receipt, ...change } });
     expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
       kind: 'UNKNOWN_OUTCOME',
       correlationId: expect.any(String),

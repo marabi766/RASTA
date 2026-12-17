@@ -1,0 +1,43 @@
+import { createHmac } from 'node:crypto';
+import { currentActor, RastaError } from '@rasta/nest-common';
+import type { AuthenticatedDemandReceipt, DemandView } from './dto';
+
+// Capture the verified caller before claiming the key. Only the response gets a
+// tag, so a replay after token refresh can authenticate the original snapshot.
+export function demandReceiptSigner(
+  authorization: string | string[] | undefined,
+  organizationId: string,
+  submissionId: string,
+): (view: DemandView) => AuthenticatedDemandReceipt {
+  const { userId, subject } = currentActor({ requirePlatformUserId: true });
+  const token = typeof authorization === 'string' && /^Bearer +([^ ]+)$/i.exec(authorization)?.[1];
+  if (!token || !subject) throw RastaError.forbidden('A buyer credential is required');
+  const key = createHmac('sha256', token).update('demand-submission-receipt:v1').digest();
+
+  return (view) => {
+    if (view.organizationId !== organizationId) {
+      throw RastaError.forbidden('Demand receipt outside buyer organization');
+    }
+    // Fixed positions mirrored in the portal's demand-commands.ts.
+    const tuple = [
+      userId,
+      subject,
+      organizationId,
+      submissionId,
+      view.id,
+      view.productId,
+      view.quantity,
+      view.note,
+      view.aggregationId,
+      view.status,
+      view.submittedAt,
+      view.withdrawnAt,
+      view.withdrawReason,
+      view.version,
+    ];
+    return {
+      ...view,
+      receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
+    };
+  };
+}

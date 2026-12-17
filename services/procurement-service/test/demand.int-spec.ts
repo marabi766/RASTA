@@ -251,7 +251,15 @@ describe('demand requests', () => {
     const first = await client(api, token).submit({ productId, quantity: 2 }, k);
     const replay = await client(api, token).submit({ productId, quantity: 2 }, k);
     expect([first.status, replay.status]).toEqual([201, 201]);
+    expect(first.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
     expect(replay.body).toEqual(first.body);
+    const read = await client(api, token).demand(first.body.id);
+    expect(read.status).toBe(200);
+    expect(read.body).not.toHaveProperty('receiptTag');
+    const crossed = await client(api, buyer(a)).submit({ productId, quantity: 2 }, k);
+    expect(crossed.status).toBe(409);
+    expect(crossed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(crossed.body).not.toHaveProperty('receiptTag');
 
     const reused = await client(api, token).submit({ productId, quantity: 3 }, k);
     expect(reused.status).toBe(409);
@@ -272,6 +280,10 @@ describe('demand requests', () => {
     );
     expect([withdrawn.status, withdrawnAgain.status]).toEqual([200, 200]);
     expect(withdrawnAgain.body).toEqual(withdrawn.body);
+    expect(withdrawn.body).not.toHaveProperty('receiptTag');
+    const afterWithdrawal = await client(api, token).submit({ productId, quantity: 2 }, k);
+    expect(afterWithdrawal.status).toBe(201);
+    expect(afterWithdrawal.body).toEqual(first.body);
 
     expect((await eventsOf(a)).map((e) => e.name)).toEqual([
       'DEMAND_SUBMITTED',

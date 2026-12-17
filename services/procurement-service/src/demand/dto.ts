@@ -133,6 +133,16 @@ export const demandViewSchema = z
   .strict();
 export type DemandView = z.infer<typeof demandViewSchema>;
 
+export const authenticatedDemandReceiptSchema = demandViewSchema.extend({
+  receiptTag: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .describe(
+      'HMAC-SHA256 (demand-submission-receipt:v1) binding the buyer, organization, Idempotency-Key and creation snapshot. Regenerated with the request credential on replay.',
+    ),
+});
+export type AuthenticatedDemandReceipt = z.infer<typeof authenticatedDemandReceiptSchema>;
+
 /** The settings a window opened with — never the configuration of today (docs/08 § 8.9). */
 export const settingSnapshotSchema = z
   .object({

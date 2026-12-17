@@ -25,6 +25,7 @@ import {
   submitDemandSchema,
   withdrawDemandSchema,
   type AggregationView,
+  type AuthenticatedDemandReceipt,
   type CancelAggregationDto,
   type CursorPage,
   type DemandView,
@@ -34,6 +35,7 @@ import {
   type WithdrawDemandDto,
 } from './dto';
 import { DemandService } from './demand.service';
+import { demandReceiptSigner } from './receipt-tag';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
 export const SUBMIT_DEMAND_ENDPOINT = 'POST /v1/demand-requests';
@@ -99,10 +101,11 @@ export class DemandController {
   async submit(
     @Body(zodPipe(submitDemandSchema)) dto: SubmitDemandDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<DemandView> {
+  ): Promise<AuthenticatedDemandReceipt> {
     // A conflicting key can return 409 before either the work or replay check runs.
-    this.access.assertBuyer();
+    const { organizationId } = this.access.assertBuyer();
     const key = idempotentRequest(headers);
+    const sign = demandReceiptSigner(headers['authorization'], organizationId, key.key);
     const { result } = await this.idempotency.execute<DemandView>(
       SUBMIT_DEMAND_ENDPOINT,
       key,
@@ -111,7 +114,7 @@ export class DemandController {
       (fence) => this.demands.submit(dto, fence),
       { project: (stored, targetId) => this.demands.replaySubmission(dto, stored, targetId) },
     );
-    return result;
+    return sign(result);
   }
 
   @Get()

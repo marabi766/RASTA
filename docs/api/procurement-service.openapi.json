@@ -79,6 +79,11 @@
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (demand-submission-receipt:v1) binding the buyer, organization, Idempotency-Key and creation snapshot. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -92,7 +97,8 @@
                     "submittedAt",
                     "withdrawnAt",
                     "withdrawReason",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }

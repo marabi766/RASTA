@@ -1,10 +1,13 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { feedbackFor } from '@/test/release-query';
 import { RELEASE_FIELD } from '@/lib/release-messages';
 import { CSRF_FIELD } from '@/server/csrf';
+import type * as DemandCommands from '@/server/demand-commands';
+import type * as DemandActions from './demand-actions';
 import {
   DEMAND_SUBMIT_UNRESOLVED,
   demandReplayWindowSeconds,
@@ -45,9 +48,9 @@ import {
 const currentSession = jest.fn();
 const submitDemand = jest.fn();
 // The real sender, for the cases that must go through the shared writer's classification.
-const { submitDemand: realSubmitDemand } = jest.requireActual(
+const { submitDemand: realSubmitDemand } = jest.requireActual<typeof DemandCommands>(
   '@/server/demand-commands',
-) as typeof import('@/server/demand-commands');
+);
 /** The real writer answering `status` with `body` (none: an empty response). */
 const answeredWith =
   (status: number, body?: unknown) =>
@@ -84,13 +87,16 @@ Object.assign(process.env, {
 
 const { releaseUnresolvedDemand, submitDemandRequest } =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./demand-actions') as typeof import('./demand-actions');
+  require('./demand-actions') as typeof DemandActions;
 
 const SESSION = {
   subject: 'user-1',
   username: 'buyer',
   organizationId: 'ORG-BUYER',
-  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER']),
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+    sub: 'user-1',
+    rasta_uid: 'USR_1',
+  }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
@@ -294,13 +300,45 @@ describe('what is sent', () => {
       version: 1,
     };
     const form = formData({ ...VALID, note: created.note });
-    const key = form.get(SUBMISSION_FIELD);
-    submitDemand
-      .mockImplementationOnce(answeredWith(201, { ...created, organizationId: 'ORG-OTHER' }))
-      .mockImplementationOnce(answeredWith(201, { ...created, note: null }))
-      .mockImplementationOnce(answeredWith(201, created));
+    const key = String(form.get(SUBMISSION_FIELD));
+    const signingKey = createHmac('sha256', SESSION.accessToken)
+      .update('demand-submission-receipt:v1')
+      .digest();
+    const receipt = (buyer: string, submissionId: string) => ({
+      ...created,
+      receiptTag: createHmac('sha256', signingKey)
+        .update(
+          JSON.stringify([
+            buyer,
+            SESSION.subject,
+            created.organizationId,
+            submissionId,
+            created.id,
+            created.productId,
+            created.quantity,
+            created.note,
+            created.aggregationId,
+            created.status,
+            created.submittedAt,
+            created.withdrawnAt,
+            created.withdrawReason,
+            created.version,
+          ]),
+        )
+        .digest('hex'),
+    });
+    const correct = receipt('USR_1', key);
+    const wrong = [
+      receipt('USR_1', mintSubmissionId(SESSION)),
+      receipt('USR_2', key),
+      created,
+      { ...correct, organizationId: 'ORG-OTHER' },
+      { ...correct, note: null },
+    ];
+    for (const response of wrong) submitDemand.mockImplementationOnce(answeredWith(201, response));
+    submitDemand.mockImplementationOnce(answeredWith(201, correct));
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < wrong.length; attempt++) {
       expect(await submit(form)).toEqual({
         kind: 'UNCONFIRMED',
         correlationId: expect.any(String),
@@ -310,11 +348,9 @@ describe('what is sent', () => {
     }
     await expect(submit(form)).rejects.toThrow(`NEXT_REDIRECT:/procurement/demands/${created.id}`);
     const deadline = submitDemand.mock.calls[0]![3];
-    expect(submitDemand.mock.calls.map((call) => call.slice(2))).toEqual([
-      [key, deadline],
-      [key, deadline],
-      [key, deadline],
-    ]);
+    expect(submitDemand.mock.calls.map((call) => call.slice(2))).toEqual(
+      Array.from({ length: wrong.length + 1 }, () => [key, deadline]),
+    );
     expect(await held()).toEqual({ kind: 'NONE' });
   });
 

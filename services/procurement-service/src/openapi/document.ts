@@ -21,6 +21,7 @@ import { aggregationSettingViewSchema, recordAggregationSettingSchema } from '..
 import {
   aggregationViewSchema,
   cancelAggregationSchema,
+  authenticatedDemandReceiptSchema,
   demandViewSchema,
   listAggregationsQuerySchema,
   listDemandsQuerySchema,
@@ -108,7 +109,7 @@ const REVIEW_ERRORS: Record<string, string> = {
 };
 
 export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
-  'POST /v1/demand-requests': { status: '201', schema: demandViewSchema },
+  'POST /v1/demand-requests': { status: '201', schema: authenticatedDemandReceiptSchema },
   'GET /v1/demand-requests': { status: '200', schema: cursorPageOf(demandViewSchema) },
   'GET /v1/demand-requests/{id}': { status: '200', schema: demandViewSchema },
   'POST /v1/demand-requests/{id}/withdraw': { status: '200', schema: demandViewSchema },

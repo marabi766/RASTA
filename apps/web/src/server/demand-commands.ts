@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ID_PREFIXES, ULID_REGEX, plainText, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -13,6 +14,7 @@ import {
 
 import type { WebServerEnv } from './env';
 import { utcInstant } from './instant';
+import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -110,7 +112,42 @@ const creationSchema = z.strictObject({
   withdrawnAt: z.null(),
   withdrawReason: z.null(),
   version: z.literal(1),
+  receiptTag: z.string().regex(/^[0-9a-f]{64}$/),
 });
+
+// Mirror procurement's demand/receipt-tag.ts. A replay uses the current bearer
+// and the original submission key, even when the buyer has refreshed the token.
+function matchesReceipt(
+  session: WebSession,
+  submissionId: string,
+  view: z.infer<typeof creationSchema>,
+): boolean {
+  const actor = tokenPerson(session.accessToken);
+  if (!actor?.platformUser || !actor.actorId || !session.subject) return false;
+  const key = createHmac('sha256', session.accessToken)
+    .update('demand-submission-receipt:v1')
+    .digest();
+  const tuple = [
+    actor.actorId,
+    session.subject,
+    view.organizationId,
+    submissionId,
+    view.id,
+    view.productId,
+    view.quantity,
+    view.note,
+    view.aggregationId,
+    view.status,
+    view.submittedAt,
+    view.withdrawnAt,
+    view.withdrawReason,
+    view.version,
+  ];
+  const expected = createHmac('sha256', key).update(JSON.stringify(tuple)).digest();
+  const received = Buffer.from(view.receiptTag, 'hex');
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
 export type WrittenDemand = Pick<z.infer<typeof creationSchema>, 'id'>;
 
 export const submitDemand = (
@@ -131,7 +168,8 @@ export const submitDemand = (
           view.organizationId === actingOrganizationId(session) &&
           view.productId === body.productId &&
           view.quantity === body.quantity &&
-          view.note === (body.note ?? null),
+          view.note === (body.note ?? null) &&
+          matchesReceipt(session, submissionId, view),
       )
       .transform(({ id }) => ({ id })),
     mapping: DEMAND_FIELD_MAPPING,
