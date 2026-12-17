@@ -1,6 +1,7 @@
 import {
   backoffSeconds,
   decideReconciliation,
+  established,
   needsProviderAnswer,
   shouldEscalate,
   type DecisionInput,
@@ -35,6 +36,25 @@ describe('decideReconciliation', () => {
   });
   const said = (refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN', authoritative = true) =>
     ({ refund, authoritative, simulated: true }) as const;
+
+  it.each([
+    { ...said('DECLINED'), failureCode: 'ALREADY_REFUNDED' },
+    { ...said('REFUNDED'), failureCode: 'NOT_PERMITTED' },
+    { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
+    said('REFUNDED', false),
+    said('DECLINED', false),
+  ])('moves nothing on inconclusive evidence (%j)', (answer) => {
+    expect(established(answer)).toBeNull();
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('accepts a confirmed provider decline with its reason', () => {
+    const answer = { ...said('DECLINED'), failureCode: 'NOT_PERMITTED' };
+    expect(established(answer)).toBe('DECLINED');
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETURN_HOLD');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('MARK_CREDITABLE');
+  });
 
   describe('a known outcome needs no question', () => {
     it('records a refund the provider made and the ledger did not', () => {

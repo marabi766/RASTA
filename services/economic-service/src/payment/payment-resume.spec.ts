@@ -10,7 +10,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { walletBalanceLimit, WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import { MockPaymentProvider } from './mock.provider';
+import { ALREADY_REFUNDED, MockPaymentProvider } from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
 import type {
   ClaimedTask,
@@ -948,6 +948,18 @@ describe.each([
     reply: { ...simulated, outcome: 'FAILED', providerReference: 'other-payment' },
   },
   { label: 'malformed failure code', reply: { ...simulated, outcome: 'FAILED', failureCode: [] } },
+  {
+    label: 'already refunded under another key',
+    reply: { ...simulated, outcome: 'FAILED', failureCode: ALREADY_REFUNDED },
+  },
+  {
+    label: 'contradictory success',
+    reply: { ...simulated, outcome: 'REFUNDED', failureCode: 'NOT_PERMITTED' },
+  },
+  {
+    label: 'unrecognized decline',
+    reply: { ...simulated, outcome: 'FAILED', failureCode: 'REFUND_PENDING' },
+  },
 ])('invalid refund reply: $label', ({ reply }) => {
   it('preserves the operator hold through a same-key retry', async () => {
     const f = refundRetry('REFUNDED');
@@ -1046,7 +1058,9 @@ it('keeps a balance race unresolved until a declined refund permits one successf
   f.credit
     .mockRejectedValueOnce(walletBalanceLimit(walletId))
     .mockRejectedValueOnce(walletBalanceLimit(walletId));
-  f.provider.refund.mockImplementation(topUpReply({ ...simulated, outcome: 'FAILED' }));
+  f.provider.refund.mockImplementation(
+    topUpReply({ ...simulated, outcome: 'FAILED', failureCode: 'NOT_PERMITTED' }),
+  );
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
   expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -1143,6 +1157,41 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
 
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (kind) => {
   const otherKey = kind === 'REFUND' ? `${key}:uncredited` : `${key}:refund`;
+  it('keeps a second attempt on an already refunded reference unresolved', async () => {
+    const f = recovery(kind);
+    const mock = new MockPaymentProvider();
+    const request = {
+      ...f.query,
+      amountMinor: f.intent.amountMinor,
+      currency: f.intent.currency,
+      reason: 'sample refund',
+    };
+    const first = { ...request, idempotencyKey: otherKey };
+    await expect(mock.refund(first)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+    const second = await mock.refund(request);
+    expect(second).toMatchObject({
+      outcome: 'FAILED',
+      providerReference: request.providerReference,
+      failureCode: ALREADY_REFUNDED,
+    });
+    await expect(mock.refund(request)).resolves.toEqual(second);
+    f.getRefundStatus.mockImplementation(mock.getRefundStatus.bind(mock));
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
+    await expect(mock.refund(first)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+  });
+
+  it.each([
+    { refund: 'REFUNDED', failureCode: 'NOT_PERMITTED' },
+    { refund: 'NOT_FOUND', failureCode: ALREADY_REFUNDED },
+    { refund: 'DECLINED', failureCode: 'REFUND_PENDING' },
+    { refund: 'DECLINED', failureCode: [] },
+  ])('rejects conflicting status evidence (%j)', async (change) => {
+    const f = recovery(kind);
+    f.getRefundStatus.mockResolvedValue({ ...f.confirmed, ...change });
+    await f.escalated('PROVIDER_MISMATCH');
+  });
+
   it.each([
     { refund: 'REFUNDED', idempotencyKey: otherKey },
     { refund: 'DECLINED', idempotencyKey: otherKey },
@@ -1186,42 +1235,47 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
   });
 
   it.each([
-    ['REFUNDED', 'REFUNDED', 'resolved_refunded'],
-    ['DECLINED', 'DECLINED', 'resolved_declined'],
-    ['NOT_FOUND', 'NOT_REACHED', 'resolved_not_reached'],
-  ])('records a matching %s under the exact attempt', async (refund, outcome, resolution) => {
-    const f = recovery(kind);
-    f.getRefundStatus.mockResolvedValue({ ...f.confirmed, refund });
-    await expect(f.run()).resolves.toBe(kind === 'REFUND' ? resolution : 'resolved_uncredited');
-    expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
-    expect(f.tasks.recordOutcome).toHaveBeenCalledTimes(1);
-    expect(f.tasks.recordOutcome).toHaveBeenCalledWith(f.tx, {
-      organizationId,
-      paymentIntentId: f.intent.id,
-      kind,
-      attemptKey: f.query.idempotencyKey,
-      outcome,
-      providerReference: null,
-    });
-    expect(f.ownership.finish).toHaveBeenCalledTimes(1);
-    expect(f.release).toHaveBeenCalledTimes(kind === 'REFUND' ? 1 : 0);
-    expect(f.ledger.reverse).toHaveBeenCalledTimes(
-      kind === 'REFUND' && refund === 'REFUNDED' ? 1 : 0,
-    );
-    if (kind === 'UNCREDITED_REFUND') {
-      if (refund !== 'REFUNDED') {
-        expect(f.tx.paymentIntent.update).toHaveBeenCalledWith({
-          where: { id: f.intent.id, organizationId },
-          data: { failureReason: CAPTURED_NOT_CREDITED },
-        });
-      }
-      expect(f.intent).toMatchObject(
-        refund === 'REFUNDED'
-          ? { status: 'FAILED', failureReason: 'CAPTURE_NOT_CREDITED' }
-          : { status: 'AUTHORIZED', failureReason: CAPTURED_NOT_CREDITED },
+    [{ refund: 'REFUNDED' }, 'REFUNDED', 'resolved_refunded'],
+    [{ refund: 'DECLINED' }, 'DECLINED', 'resolved_declined'],
+    [{ refund: 'DECLINED', failureCode: 'NOT_PERMITTED' }, 'DECLINED', 'resolved_declined'],
+    [{ refund: 'NOT_FOUND' }, 'NOT_REACHED', 'resolved_not_reached'],
+  ] as const)(
+    'records a matching %j under the exact attempt',
+    async (status, outcome, resolution) => {
+      const { refund } = status;
+      const f = recovery(kind);
+      f.getRefundStatus.mockResolvedValue({ ...f.confirmed, ...status });
+      await expect(f.run()).resolves.toBe(kind === 'REFUND' ? resolution : 'resolved_uncredited');
+      expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
+      expect(f.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+      expect(f.tasks.recordOutcome).toHaveBeenCalledWith(f.tx, {
+        organizationId,
+        paymentIntentId: f.intent.id,
+        kind,
+        attemptKey: f.query.idempotencyKey,
+        outcome,
+        providerReference: null,
+      });
+      expect(f.ownership.finish).toHaveBeenCalledTimes(1);
+      expect(f.release).toHaveBeenCalledTimes(kind === 'REFUND' ? 1 : 0);
+      expect(f.ledger.reverse).toHaveBeenCalledTimes(
+        kind === 'REFUND' && refund === 'REFUNDED' ? 1 : 0,
       );
-    }
-  });
+      if (kind === 'UNCREDITED_REFUND') {
+        if (refund !== 'REFUNDED') {
+          expect(f.tx.paymentIntent.update).toHaveBeenCalledWith({
+            where: { id: f.intent.id, organizationId },
+            data: { failureReason: CAPTURED_NOT_CREDITED },
+          });
+        }
+        expect(f.intent).toMatchObject(
+          refund === 'REFUNDED'
+            ? { status: 'FAILED', failureReason: 'CAPTURE_NOT_CREDITED' }
+            : { status: 'AUTHORIZED', failureReason: CAPTURED_NOT_CREDITED },
+        );
+      }
+    },
+  );
 });
 
 describe('refund journal evidence', () => {

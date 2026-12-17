@@ -31,6 +31,7 @@ import {
   UNSUPPORTED,
 } from './mock.provider';
 import type { PaymentProvider, RefundRequest } from './provider';
+import { simulatedRefund } from './refund-evidence';
 import {
   assertTopUpCreator,
   captureEvidence,
@@ -74,16 +75,6 @@ const simulatedCapture = z.discriminatedUnion('outcome', [
   simulatedDecline,
 ]);
 
-// Only an explicit simulated FAILED is evidence of a decline (ADR-064).
-// Use the same validated outcome for the evidence and the wallet decision.
-const simulatedRefund = z.object({
-  simulated: z.literal(true),
-  outcome: z
-    .enum(['REFUNDED', 'FAILED'])
-    .transform((value) => (value === 'FAILED' ? ('DECLINED' as const) : value)),
-  providerReference: z.string().regex(/\S/),
-  failureCode: z.string().optional(),
-});
 type ConfirmedRefund = z.infer<typeof simulatedRefund>;
 
 /**

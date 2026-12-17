@@ -15,6 +15,7 @@ import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
 import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
+import { simulatedRefundStatus } from './refund-evidence';
 import {
   CAPTURED_NOT_CREDITED,
   PaymentService,
@@ -244,19 +245,19 @@ export class PaymentReconciler {
         this.provider.getRefundStatus({ paymentIntentId, providerReference, idempotencyKey }),
       );
       assertWorkerActive();
+      const reply = simulatedRefundStatus.safeParse(said);
       if (
-        !said ||
-        said.simulated !== true ||
-        said.paymentIntentId !== paymentIntentId ||
-        said.providerReference !== providerReference ||
-        said.idempotencyKey !== idempotencyKey
+        !reply.success ||
+        reply.data.paymentIntentId !== paymentIntentId ||
+        reply.data.providerReference !== providerReference ||
+        reply.data.idempotencyKey !== idempotencyKey
       ) {
         return 'PROVIDER_MISMATCH';
       }
       // "Never received" is evidence only from a provider that declares it
       // can vouch for an absence (Codex on #164, HIGH 2). The mock cannot:
       // its memory is one process's. Its NOT_FOUND is taken as unknown.
-      const { refund, authoritative } = said;
+      const { refund, authoritative } = reply.data;
       const answer = {
         refund,
         authoritative:
