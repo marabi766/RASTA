@@ -272,7 +272,7 @@ export class ReservationService {
 
   private async owned(organizationId: string, id: string): Promise<ReservationRow> {
     const row = await this.reservations.find(organizationId, id);
-    if (!row) throw RastaError.notFound('StockReservation', id);
+    assertOwnedReservation(row, organizationId, id);
     return row;
   }
 
@@ -311,9 +311,23 @@ export class ReservationService {
       stockOverdrawn,
       async (tx) => {
         const locked = await this.stock.lock(tx, acting.organizationId, found.stockItemId);
-        if (!locked) throw RastaError.notFound('StockReservation', id);
+        if (
+          !locked ||
+          locked.organizationId !== acting.organizationId ||
+          locked.id !== found.stockItemId ||
+          locked.warehouseId !== found.warehouseId
+        ) {
+          throw RastaError.notFound('StockReservation', id);
+        }
         const reservation = await this.reservations.lock(tx, acting.organizationId, id);
-        if (!reservation) throw RastaError.notFound('StockReservation', id);
+        assertOwnedReservation(reservation, acting.organizationId, id);
+        // Expiry can move stock. Bind both locks before touching any expiry candidates.
+        if (
+          reservation.stockItemId !== locked.id ||
+          reservation.warehouseId !== locked.warehouseId
+        ) {
+          throw RastaError.notFound('StockReservation', id);
+        }
         const candidates = await this.expiry.lockCandidates(tx, locked);
         return { locked, reservation, candidates };
       },
@@ -430,6 +444,22 @@ export class ReservationService {
       row.stockItemId,
     ]);
     verifyEndReplay({ acting, keyHash, movements, stored }, kind, id, dto, row);
+  }
+}
+
+/** The holder is the warehouse owner in this version (Q-104), including on replay. */
+function assertOwnedReservation(
+  row: ReservationRow | null,
+  organizationId: string,
+  id: string,
+): asserts row is ReservationRow {
+  if (
+    !row ||
+    row.id !== id ||
+    row.organizationId !== organizationId ||
+    row.holderOrganizationId !== organizationId
+  ) {
+    throw RastaError.notFound('StockReservation', id);
   }
 }
 
