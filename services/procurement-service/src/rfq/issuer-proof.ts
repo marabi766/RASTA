@@ -48,20 +48,23 @@ export async function recordIssuer(
       ),
       state: 'COMPLETED',
       responseStatus: 201,
-      responseBody: body,
+      responseBody: { ...body },
       createdAt: rfq.issuedAt,
       expiresAt: permanent,
     },
   });
+
+  // A shared user ID can establish a conflict, but cannot prove both issuing credentials.
+  const stored = await authenticatedIssuer(tx, keys, rfq);
+  if (!stored || stored.issuer !== body.issuer || stored.subject !== body.subject)
+    throw RastaError.internal('RFQ issuer proof is inconsistent');
 }
 
-export async function compareRfqIssuer(
+async function authenticatedIssuer(
   db: ExtendedPrismaClient,
   keys: RfqKeyProvider,
   rfq: Issuance,
-): Promise<ActorComparison> {
-  const { userId, issuer, subject } = currentActor({ requirePlatformUserId: true });
-  if (!userId.trim() || !issuer || !subject || !rfq.issuedBy.trim()) return 'UNKNOWN';
+): Promise<z.infer<typeof proof> | null> {
   const where = scope(rfq);
   const row = await db.idempotencyKey.findFirst({ where });
   if (
@@ -74,7 +77,7 @@ export async function compareRfqIssuer(
     row.createdAt.getTime() !== rfq.issuedAt.getTime() ||
     row.expiresAt.getTime() !== permanent.getTime()
   )
-    return 'UNKNOWN';
+    return null;
   const body = proof.safeParse(row.responseBody);
   if (
     !body.success ||
@@ -84,9 +87,21 @@ export async function compareRfqIssuer(
       binding(rfq, body.data),
     )
   )
-    return 'UNKNOWN';
+    return null;
+  return body.data;
+}
+
+export async function compareRfqIssuer(
+  db: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Issuance,
+): Promise<ActorComparison> {
+  const { userId, issuer, subject } = currentActor({ requirePlatformUserId: true });
+  if (!userId.trim() || !issuer || !subject || !rfq.issuedBy.trim()) return 'UNKNOWN';
+  const stored = await authenticatedIssuer(db, keys, rfq);
+  if (!stored) return 'UNKNOWN';
   return compareActors(
-    { userId: keys.actorFingerprint(rfq, rfq.issuedBy), ...body.data },
+    { userId: keys.actorFingerprint(rfq, rfq.issuedBy), ...stored },
     {
       userId: keys.actorFingerprint(rfq, userId),
       issuer: keys.actorFingerprint(rfq, issuer),
