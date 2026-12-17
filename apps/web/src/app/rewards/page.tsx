@@ -3,13 +3,16 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { pageHref, pageParams } from '@/server/page-context';
 import {
+  EXPANDED_GRANT_LIMIT,
+  RECENT_GRANT_LIMIT,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
   rewardsEnabled,
 } from '@/server/rewards';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, sessionOrganization } from '@/server/session-organization';
 import { AppShell, ButtonLink, EmptyState, ErrorState, PageHeader, Section, TopBar } from '@/ui';
 
 export const dynamic = 'force-dynamic';
@@ -151,12 +154,20 @@ function RecognitionDetails({
   );
 }
 
-export default async function RewardsPage(): Promise<React.JSX.Element> {
+export default async function RewardsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards');
+  if (!sessionOrganization(session)) notFound();
+  const params = await pageParams(session, searchParams);
+  const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
+  const expandedHref = pageHref(session, '/rewards', { limit: String(EXPANDED_GRANT_LIMIT) });
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session),
+    fetchMyRewards(session, expanded),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -198,7 +209,21 @@ export default async function RewardsPage(): Promise<React.JSX.Element> {
             <Section headingId="recognition" title="سطح و نشان‌های من">
               <RecognitionDetails result={recognition} />
             </Section>
-            <Section headingId="recent-grants" title="امتیازهای اخیر">
+            <Section
+              headingId="recent-grants"
+              title="امتیازهای اخیر"
+              actions={
+                expanded ? (
+                  <ButtonLink href="/rewards#recent-grants" tone="quiet">
+                    نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                  </ButtonLink>
+                ) : result.data.rewards.length === RECENT_GRANT_LIMIT ? (
+                  <ButtonLink href={`${expandedHref}#recent-grants`} tone="quiet">
+                    نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
+                  </ButtonLink>
+                ) : null
+              }
+            >
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
               ) : (
@@ -224,7 +249,7 @@ export default async function RewardsPage(): Promise<React.JSX.Element> {
         ) : (
           <div className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
-            <ButtonLink href="/rewards" tone="quiet">
+            <ButtonLink href={expanded ? expandedHref : '/rewards'} tone="quiet">
               تلاش دوباره
             </ButtonLink>
           </div>

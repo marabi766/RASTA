@@ -41,7 +41,8 @@ interface MyRewards {
 }
 
 // GET /me defaults to the latest 25 grants. Never derive the total from this window.
-const recentGrantLimit = 25;
+export const RECENT_GRANT_LIMIT = 25;
+export const EXPANDED_GRANT_LIMIT = 100;
 
 function rewardOwner(session: WebSession): {
   organizationId: z.ZodLiteral<string>;
@@ -66,17 +67,19 @@ function rewardOwner(session: WebSession): {
   };
 }
 
-export async function fetchMyRewards(session: WebSession): Promise<ReadResult<MyRewards>> {
+export async function fetchMyRewards(
+  session: WebSession,
+  expanded = false,
+): Promise<ReadResult<MyRewards>> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
   const schema = z
     .object({
       balance: z
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
         .nullable(),
-      rewards: z
-        .array(grant.extend({ ...owner, id: z.string().regex(/^\S+$/u) }))
-        .max(recentGrantLimit),
+      rewards: z.array(grant.extend({ ...owner, id: z.string().regex(/^\S+$/u) })).max(limit),
     })
     .refine(({ balance, rewards }) => {
       if (!balance) return rewards.length === 0;
@@ -85,7 +88,8 @@ export async function fetchMyRewards(session: WebSession): Promise<ReadResult<My
       return ids.size === rewards.length && recentPoints <= balance.totalPoints;
     });
 
-  const result = await readFromGateway(session, '/v1/rewards/me', schema);
+  const path = expanded ? `/v1/rewards/me?limit=${limit}` : '/v1/rewards/me';
+  const result = await readFromGateway(session, path, schema);
   if (result.kind !== 'OK') return result;
   const { balance, rewards } = result.data;
   return {
