@@ -73,11 +73,9 @@ function harness(existingOffer = offerRow()) {
     $executeRaw: jest.fn(async () => 1),
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     product: {
-      create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
-        ...data,
-        status: 'ACTIVE',
-        createdAt: T0,
-      })),
+      create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
+        write({ ...data, status: 'ACTIVE', createdAt: T0, updatedAt: T0, updatedBy: null }),
+      ),
       findUnique: jest.fn(async () => ({ id: 'PRD_1', status: 'ACTIVE' })),
     },
     offer: {
@@ -451,19 +449,85 @@ describe('offer write integrity', () => {
 });
 
 describe('createProduct — audit', () => {
+  const key = 'test-product-create';
+  const dto = createProductSchema.parse({
+    sku: 'TEST-1',
+    name: 'فیلتر',
+    category: 'قطعه',
+    unit: 'عدد',
+  });
+
+  it.each([
+    ['id', 'PRD_OTHER'],
+    ['organizationId', 'ORG-OTHER'],
+    ['createdBy', 'USR_OTHER'],
+    ['sku', 'TEST-2'],
+    ['name', 'واشر'],
+    ['description', 'شرح دیگر'],
+    ['category', 'لوازم'],
+    ['kind', 'SERVICE'],
+    ['unit', 'جعبه'],
+    ['searchText', 'فیلتر قطعه TEST-1 '],
+    ['status', 'ARCHIVED'],
+    ['updatedBy', 'USR_OTHER'],
+    ['createdAt', new Date(NaN)],
+    ['updatedAt', new Date(NaN)],
+    ['createdAt', T0.toISOString()],
+    ['updatedAt', null],
+    ['unexpected', 'extra'],
+  ] as const)('rejects a mismatched product %s before audit or receipt', async (field, value) => {
+    const h = replayHarness();
+    const controller = new ProductController(h.service, h.store, h.env);
+    const submit = () => asSupplier(() => controller.create(dto, key));
+    h.returning.mockImplementationOnce((row) => ({ ...row, [field]: value }));
+
+    await expect(submit()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Invalid created product',
+    });
+    expect(h.returning).toHaveBeenCalledTimes(1);
+    expect(h.committed).toHaveLength(0);
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(h.idempotencyKey.deleteMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: SUPPLIER,
+        endpoint: 'POST /v1/products',
+        key,
+        claimToken: h.idempotencyKey.create.mock.calls[0][0].data.claimToken,
+        state: 'IN_PROGRESS',
+      },
+    });
+
+    h.idempotencyKey.create.mockResolvedValueOnce({});
+    const receipt = await submit();
+    expect(h.committed).toMatchObject([{ id: receipt.id, organizationId: SUPPLIER }]);
+    expect(h.enqueued).toMatchObject([{ aggregateId: receipt.id, organizationId: SUPPLIER }]);
+    expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps duplicate SKU refusals private and records no success', async () => {
+    const h = replayHarness();
+    const controller = new ProductController(h.service, h.store, h.env);
+    h.tx.product.create.mockRejectedValueOnce({ code: 'P2002', message: dto.sku });
+
+    await expect(asSupplier(() => controller.create(dto, key))).rejects.toMatchObject({
+      code: 'ALREADY_EXISTS',
+      message: 'A product with this sku already exists',
+    });
+    expect(h.committed).toHaveLength(0);
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  });
+
   it('pins the created product and terms to one key and replays without a second event', async () => {
     const h = replayHarness();
     const controller = new ProductController(h.service, h.store, h.env);
-    const dto = createProductSchema.parse({
-      sku: 'TEST-1',
-      name: 'فیلتر',
-      category: 'قطعه',
-      unit: 'عدد',
-    });
-    const key = 'test-product-create';
     const submit = (body = dto, requestKey = key) =>
       asSupplier(() => controller.create(body, requestKey));
     const first = await submit();
+    expect(first).toEqual({ ...dto, id: expect.any(String), description: null, status: 'ACTIVE' });
+    expect(h.committed).toMatchObject([{ id: first.id, searchText: 'فیلتر قطعه TEST-1' }]);
     const committed = h.completed();
     const row = { ...first, organizationId: SUPPLIER, createdBy: 'USR_SUP' };
     h.tx.product.findUnique.mockResolvedValue(row);
@@ -505,15 +569,19 @@ describe('createProduct — audit', () => {
     const h = harness();
 
     const product = await asSupplier(() =>
-      h.service.createProduct({
-        sku: 'SKU-1',
-        name: 'فیلتر روغن',
-        category: 'PARTS',
-        kind: 'GOODS',
-        unit: 'EA',
-      } as never),
+      h.service.createProduct(
+        createProductSchema.parse({
+          sku: 'SKU-1',
+          name: 'فیلتر روغن',
+          description: 'موتور',
+          category: 'PARTS',
+          kind: 'GOOD',
+          unit: 'EA',
+        }),
+      ),
     );
 
+    expect(h.committed).toMatchObject([{ searchText: 'فیلتر روغن PARTS SKU-1 موتور' }]);
     expect(h.enqueued).toEqual([
       {
         tx: h.tx,
@@ -525,7 +593,7 @@ describe('createProduct — audit', () => {
           organizationId: SUPPLIER,
           sku: 'SKU-1',
           category: 'PARTS',
-          kind: 'GOODS',
+          kind: 'GOOD',
           unit: 'EA',
           createdBy: 'USR_SUP',
           createdAt: T0.toISOString(),
