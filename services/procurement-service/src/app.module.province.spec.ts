@@ -12,7 +12,7 @@ import {
   type INestApplication,
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import type { ProvinceModule } from '@rasta/config';
+import { PROVINCE_MODULE_REGISTRY, type ProvinceModule } from '@rasta/config';
 import {
   AUTH_OPTIONS,
   AllowService,
@@ -49,6 +49,10 @@ import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from './rfq/dto';
 import { EnvKekProvider } from './rfq/key-provider';
+import { OpeningMemberships } from './rfq/opening-memberships.client';
+import { RfqOpeningService } from './rfq/opening.service';
+import { RfqQualificationService } from './rfq/qualification.service';
+import { RfqEvidenceClient } from './rfq/rfq-evidence.client';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository, type RfqPageFilter } from './rfq/rfq.repository';
 import { RfqService } from './rfq/rfq.service';
@@ -86,7 +90,9 @@ const criterion: Criterion = {
   weightBp: TOTAL_WEIGHT_BP,
 };
 const mixed = ['inventory', 'procurement', 'rfq'] as const;
+const fullProfile = Object.keys(PROVINCE_MODULE_REGISTRY) as ProvinceModule[];
 const deployments = [
+  { modules: fullProfile, demands: true, rfqs: true },
   { modules: ['parts'], demands: false, rfqs: false },
   { modules: ['inventory'], demands: false, rfqs: false },
   { modules: ['procurement'], demands: true, rfqs: false },
@@ -95,9 +101,11 @@ const deployments = [
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const;
 
-type BidderScope = { organizationId: string; ids: readonly string[] };
+type BidderScope = { organizationId: string } & ({ ids: readonly string[] } | { id: string });
 
-async function bidderIds({ organizationId, ids }: BidderScope): Promise<Set<string>> {
+async function bidderIds(scope: BidderScope): Promise<Set<string>> {
+  const { organizationId } = scope;
+  const ids = 'ids' in scope ? scope.ids : [scope.id];
   if (organizationId !== buyerId || getOrganizationId() !== organizationId) {
     throw new Error('Unexpected bidder tenant');
   }
@@ -109,6 +117,10 @@ it('scopes the bidder fixture to the request tenant and selected RFQs', async ()
   const scope = { organizationId: buyerId, ids: [rfqId] };
   await runWithContext(context, async () => {
     await expect(bidderIds(scope)).resolves.toEqual(new Set([bidderId]));
+    await expect(bidderIds({ organizationId: buyerId, id: rfqId })).resolves.toEqual(
+      new Set([bidderId]),
+    );
+    await expect(bidderIds({ organizationId: buyerId, id: 'R2' })).resolves.toEqual(new Set());
     await expect(bidderIds({ ...scope, ids: [] })).resolves.toEqual(new Set());
     await expect(bidderIds({ ...scope, ids: ['R2'] })).resolves.toEqual(new Set());
     await expect(bidderIds({ ...scope, organizationId: bidderId })).rejects.toThrow(
@@ -145,7 +157,7 @@ function liveMemberships(): { organizations: Set<string>; readonly reads: number
         organizationId,
         roles: ['ORGANIZATION_ADMIN'],
       })),
-      asOf: new Date().toISOString(),
+      asOf: now.toISOString(),
     });
   });
   return {
@@ -271,6 +283,7 @@ async function bootProfile(
     organizationId: 'ORG-B',
     productId: 'P2',
     status: 'OPEN',
+    version: 1,
     sweepFence: 'F2',
     closesAt: new Date('2026-11-30T21:30:00Z'),
     windowHours: 1,
@@ -281,9 +294,20 @@ async function bootProfile(
     minQuantity: 2,
   };
   const writeTenants: string[] = [];
-  const extendWindow = jest.fn(async () => {
-    writeTenants.push(getOrganizationId());
-  });
+  let savedWindow: typeof overdue & { updatedAt: Date };
+  const extendWindow = jest.fn(
+    async (_tx: unknown, row: typeof overdue, closesAt: Date, windows: number, updatedAt: Date) => {
+      writeTenants.push(getOrganizationId());
+      savedWindow = {
+        ...row,
+        closesAt,
+        updatedAt,
+        extensionCount: row.extensionCount + windows,
+        version: row.version + 1,
+      };
+    },
+  );
+  const aggregationAfter = jest.fn(async () => savedWindow);
   const windows = {
     claimDue: jest
       .fn()
@@ -332,7 +356,7 @@ async function bootProfile(
     .overrideProvider(IdempotencyStore)
     .useValue({ purgeExpired })
     .overrideProvider(DemandRepository)
-    .useValue({ extendWindow, listDemands, listAggregations })
+    .useValue({ extendWindow, aggregationAfter, listDemands, listAggregations })
     .overrideProvider(WindowSweepRepository)
     .useValue({ ...windows, backlog })
     .overrideProvider(RfqRepository)
@@ -358,6 +382,7 @@ async function bootProfile(
     enqueue,
     windows,
     extendWindow,
+    aggregationAfter,
     listDemands,
     listAggregations,
     readTenants,
@@ -390,13 +415,14 @@ it('keeps API fixture overrides local even when profile validation fails', () =>
   });
   const selected = JSON.stringify({ provinceId: 'آزمایش', modules: ['procurement', 'rfq'] });
   const enabled = apiEnvironment({ RASTA_PROVINCE_PROFILE: selected });
-  const disabled = apiEnvironment({});
+  const disabled = apiEnvironment({ RASTA_PROVINCE_PROFILE: profile });
   expect(Reflect.set(enabled, 'profile', disabled.profile)).toBe(false);
   expect(Reflect.set(disabled, 'profile', enabled.profile)).toBe(false);
   expect(enabled.profile.modules).toEqual(['procurement', 'rfq']);
   expect(disabled.profile.modules).toEqual(['parts']);
   expect(() => apiEnvironment({ RASTA_PROVINCE_PROFILE: '{}' })).toThrow();
-  expect(apiEnvironment({}).profile.modules).toEqual(['parts']);
+  expect(apiEnvironment({ RASTA_PROVINCE_PROFILE: profile }).profile.modules).toEqual(['parts']);
+  expect(apiEnvironment({}).profile.modules).toEqual(['procurement']);
   expect(process.env).toEqual({
     NODE_ENV: 'test',
     DATABASE_URL_PROCUREMENT: database,
@@ -415,7 +441,7 @@ it('boots without the RFQ service or opening dependencies when only procurement 
   const rfqs = app.get(RfqService);
   expect(rfqs).not.toBeInstanceOf(RfqService);
   await expect(async () => rfqs.getRfq(rfqId)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-  expect(() => app.get(QuotationService).requestHasher()).toThrow(
+  expect(() => app.get(QuotationService).requestHasher(rfqId)).toThrow(
     expect.objectContaining({ code: 'FORBIDDEN' }),
   );
   const response = await client({ app }, firstBuyer)
@@ -436,12 +462,6 @@ const qualify = jest.fn();
 const dispatch = jest.fn();
 const evidenceToken = Symbol('test-rfq-evidence');
 
-class OpeningMembershipsProbe {
-  readonly check = check;
-  constructor() {
-    memberships();
-  }
-}
 class EvidenceProbe {
   constructor(readonly tokens: InternalTokenService) {
     evidence();
@@ -503,9 +523,11 @@ class EvaluationControllerProbe {
 class OpeningProbe {
   constructor(
     private readonly access: ProcurementAccess,
-    private readonly memberships: OpeningMembershipsProbe,
+    identity: OpeningMemberships,
     @Inject(RFQ_KEY_PROVIDER) private readonly keys: EnvKekProvider,
-  ) {}
+  ) {
+    memberships(identity);
+  }
 
   read(id: string): never {
     const caller = this.access.assertRfqCaller();
@@ -517,7 +539,7 @@ class OpeningProbe {
   check(id: string): void {
     const caller = this.access.assertRfqCaller();
     this.access.assertRfqBuyerRole(caller, 'command');
-    this.memberships.check(caller.organizationId, id, getContext().userId);
+    check(caller.organizationId, id, getContext().userId);
     if (!this.keys.configured) throw RastaError.upstreamUnavailable('rfq-key-provider');
   }
 }
@@ -543,7 +565,7 @@ const probeRegistration: provincialRfq.RfqRegistration = {
   openingController: OpeningControllerProbe,
   evaluationController: EvaluationControllerProbe,
   buyerService: RfqService,
-  memberships: OpeningMembershipsProbe,
+  memberships: OpeningMemberships,
   evidenceToken,
   evidence: {
     provide: evidenceToken,
@@ -567,7 +589,7 @@ it.each([
   });
   jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(undefined);
   const start = jest.spyOn(supplierStub, 'startSupplierStub');
-  const supplier = await supplierStub.startSupplierStub();
+  const supplier = await supplierStub.startSupplierStub({ now: async () => new Date() });
   const close = jest.spyOn(supplier, 'close');
   try {
     start.mockResolvedValueOnce(supplier);
@@ -840,6 +862,7 @@ it.each([
     expect(evidence).toHaveBeenCalledTimes(Number(enabled));
     expect(evaluation).toHaveBeenCalledTimes(Number(enabled));
     if (enabled) {
+      expect(memberships).toHaveBeenCalledWith(app.get(OpeningMemberships));
       const client = app.get<EvidenceProbe>(evidenceToken);
       expect(client.tokens).toBe(app.get(InternalTokenService));
     } else {
@@ -890,6 +913,10 @@ it.each(deployments)('starts workers for $modules', async ({ modules, demands, r
   if (demands) {
     expect(windows.lockForSweep).toHaveBeenCalledWith({}, 'ORG-B', 'A2');
     expect(active.writeTenants).toEqual(['ORG-B']);
+    expect(active.aggregationAfter).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ id: 'A2', organizationId: 'ORG-B' }),
+    );
     expect(active.extendWindow).toHaveBeenCalledWith(
       {},
       expect.objectContaining({ id: 'A2', organizationId: 'ORG-B' }),
@@ -1032,7 +1059,15 @@ it.each(deployments)(
       expect(app.get(SUPPLIER_STANDING)).toBe(app.get(SupplierStandingClient));
       expect(app.get(QuotationRepository)).toBeInstanceOf(QuotationRepository);
     } else {
-      for (const token of [SupplierStandingClient, SUPPLIER_STANDING, QuotationRepository]) {
+      for (const token of [
+        SupplierStandingClient,
+        SUPPLIER_STANDING,
+        QuotationRepository,
+        OpeningMemberships,
+        RfqEvidenceClient,
+        RfqOpeningService,
+        RfqQualificationService,
+      ]) {
         expect(() => app.get(token)).toThrow(/could not find/i);
       }
       for (const response of [
@@ -1108,6 +1143,8 @@ it.each(deployments)(
     if (rfqs) {
       expect(repository.criteriaOf).toHaveBeenCalledWith([], false);
       expect(repository.invitationsOf).toHaveBeenCalledWith([]);
+      expect(identity.reads).toBe(1);
+      expect(repository.bidderIds).toHaveBeenCalledTimes(3);
       for (const [scope] of repository.bidderIds.mock.calls) {
         expect(scope).toMatchObject({ organizationId: buyerId, ids: [] });
       }
@@ -1119,14 +1156,18 @@ it.each(deployments)(
 );
 
 // These HTTP contracts require the real implementation. Never substitute the routing probe.
-const reviewedProfiles =
-  process.env.REQUIRE_REVIEWED_RFQ === '1' || provincialRfq.reviewedRfqRegistration()
-    ? describe
-    : describe.skip;
-reviewedProfiles.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }) => {
+describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }) => {
   it('boots with the reviewed controllers and protects opening, evaluation and freeze', async () => {
     const { app, repository, enqueue } = await bootProfile(modules);
     running = app;
+    for (const token of [
+      OpeningMemberships,
+      RfqEvidenceClient,
+      RfqOpeningService,
+      RfqQualificationService,
+    ]) {
+      expect(app.get(token)).toBeInstanceOf(token);
+    }
     await assertProtectedRoutes(app, 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA');
     expect(repository.lockRfq).not.toHaveBeenCalled();
     expect(repository.moveRfq).not.toHaveBeenCalled();
@@ -1134,14 +1175,20 @@ reviewedProfiles.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ m
   });
 });
 
-reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules }) => {
-  it.each(['bidder conflict', 'buyer revocation'])(
-    'refuses a new %s with the same token',
-    async (change) => {
+const accessChanges = [
+  { change: 'bidder conflict', refusalCode: 'FORBIDDEN' },
+  { change: 'buyer revocation', refusalCode: 'INSUFFICIENT_ROLE' },
+] as const;
+
+describe.each(enabledProfiles)('buyer list with $modules', ({ modules }) => {
+  it.each(accessChanges)(
+    'refuses a new $change with the same token',
+    async ({ change, refusalCode }) => {
       const identity = liveMemberships();
-      const { app, repository } = await bootProfile(modules);
+      const { app, repository, enqueue } = await bootProfile(modules);
       running = app;
       const api = request(app.getHttpServer());
+      const clock = jest.spyOn(app.get(DatabaseClock), 'now');
       const list = () => api.get(buyerList).set('Authorization', `Bearer ${firstBuyer}`);
       const allowed = await list().expect(200);
       expect(allowed.body).toEqual({ items: [expect.any(Object)], nextCursor: null });
@@ -1155,6 +1202,7 @@ reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules })
       const before = {
         bidders: repository.bidderIds.mock.calls.length,
         memberships: identity.reads,
+        freshnessChecks: clock.mock.calls.length,
       };
       if (change === 'bidder conflict') identity.organizations.add(bidderId);
       else identity.organizations.delete(buyerId);
@@ -1166,7 +1214,7 @@ reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules })
         disclosedInvitation: denied.text.includes(bidderId),
         disclosedCriterion: denied.text.includes(criterion.label),
       }).toEqual({
-        before: { bidders: 3, memberships: 3 },
+        before: { bidders: 3, memberships: 1, freshnessChecks: 3 },
         recheckedMembership: true,
         status: 403,
         disclosedInvitation: false,
@@ -1174,20 +1222,34 @@ reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules })
       });
       const selected = { organizationId: buyerId, ids: [rfqId] };
       const checks = repository.bidderIds.mock.calls;
-      expect(checks.slice(0, before.bidders)).toContainEqual([selected]);
+      expect(checks.slice(0, before.bidders)).toEqual([[selected], [selected], [selected]]);
+      expect(identity.reads).toBe(2);
       if (change === 'bidder conflict') {
         expect(checks.slice(before.bidders)).toContainEqual([selected]);
       }
-      expect(denied.body).toMatchObject({ code: 'FORBIDDEN' });
+      expect(denied.body).toMatchObject({ code: refusalCode });
       expect(denied.body).not.toHaveProperty('items');
+      expect(repository.criteriaOf).toHaveBeenCalledTimes(1);
+      expect(repository.invitationsOf).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        {},
+        {
+          eventName: 'RFQ_BUYER_LIST_DENIED',
+          aggregateId: buyerId,
+          organizationId: buyerId,
+          occurredAt: now,
+          payload: { organizationId: buyerId, actorId: 'U1', refusalCode },
+        },
+      );
     },
   );
 });
 
-reviewedProfiles.each(enabledProfiles)('confidential RFQ with $modules', ({ modules }) => {
-  it.each(['bidder conflict', 'buyer revocation'])('refuses detail after %s', async (change) => {
+describe.each(enabledProfiles)('confidential RFQ with $modules', ({ modules }) => {
+  it.each(accessChanges)('refuses detail after $change', async ({ change, refusalCode }) => {
     const identity = liveMemberships();
-    const { app } = await bootProfile(modules);
+    const { app, repository, enqueue } = await bootProfile(modules);
     running = app;
     const api = client({ app }, firstBuyer);
     const allowed = await api.rfq(rfqId).expect(200);
@@ -1197,6 +1259,8 @@ reviewedProfiles.each(enabledProfiles)('confidential RFQ with $modules', ({ modu
       invitedSupplierOrganizationIds: [bidderId],
     });
     const before = identity.reads;
+    expect(before).toBe(1);
+    expect(repository.bidderIds).toHaveBeenCalledTimes(3);
     if (change === 'bidder conflict') identity.organizations.add(bidderId);
     else identity.organizations.delete(buyerId);
     const denied = await api.rfq(rfqId);
@@ -1211,6 +1275,79 @@ reviewedProfiles.each(enabledProfiles)('confidential RFQ with $modules', ({ modu
       disclosedInvitation: false,
       disclosedCriterion: false,
     });
-    expect(denied.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(denied.body).toMatchObject({ code: refusalCode });
+    expect(identity.reads).toBe(2);
+    expect(repository.buyerRecord).toHaveBeenCalledTimes(1);
+    expect(repository.bidderIds).toHaveBeenCalledTimes(4);
+    for (const [scope] of repository.bidderIds.mock.calls) {
+      expect(scope).toMatchObject({ organizationId: buyerId, id: rfqId });
+    }
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      {},
+      {
+        eventName: 'RFQ_BUYER_ACCESS_DENIED',
+        aggregateId: rfqId,
+        organizationId: buyerId,
+        occurredAt: now,
+        payload: {
+          organizationId: buyerId,
+          actorId: 'U1',
+          refusalCode,
+          rfqId,
+          rfqVersion: 1,
+          action: 'read',
+        },
+      },
+    );
   });
 });
+
+it.each(['new bid', 'expired membership'])(
+  'withholds the buyer page after a %s during the private read',
+  async (change) => {
+    const identity = liveMemberships();
+    const { app, env, repository, enqueue } = await bootProfile(fullProfile);
+    running = app;
+    const conflict = change === 'new bid';
+    if (conflict) {
+      identity.organizations.add(bidderId);
+      repository.bidderIds
+        .mockResolvedValueOnce(new Set<string>())
+        .mockResolvedValueOnce(new Set<string>());
+    } else {
+      const expired = new Date(now.getTime() + env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1);
+      jest
+        .spyOn(app.get(DatabaseClock), 'now')
+        .mockResolvedValueOnce(now)
+        .mockResolvedValueOnce(now)
+        .mockResolvedValue(expired);
+    }
+    const denied = await request(app.getHttpServer())
+      .get(buyerList)
+      .set('Authorization', 'Bearer ' + firstBuyer)
+      .expect(conflict ? 403 : 503);
+    expect(identity.reads).toBe(1);
+    expect(repository.bidderIds).toHaveBeenCalledTimes(3);
+    const lastCheck = repository.bidderIds.mock.invocationCallOrder[2];
+    for (const read of [repository.criteriaOf, repository.invitationsOf]) {
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(lastCheck).toBeGreaterThan(read.mock.invocationCallOrder[0]!);
+    }
+    const refusalCode = conflict ? 'FORBIDDEN' : 'UPSTREAM_UNAVAILABLE';
+    expect(denied.body).toMatchObject({ code: refusalCode });
+    expect(denied.body).not.toHaveProperty('items');
+    expect(denied.text).not.toContain(bidderId);
+    expect(denied.text).not.toContain(criterion.label);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({
+        eventName: 'RFQ_BUYER_LIST_DENIED',
+        aggregateId: buyerId,
+        organizationId: buyerId,
+        payload: { organizationId: buyerId, actorId: 'U1', refusalCode },
+      }),
+    );
+  },
+);

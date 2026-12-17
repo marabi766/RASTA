@@ -1,10 +1,11 @@
 import 'reflect-metadata';
 import { randomBytes } from 'node:crypto';
 import { Test } from '@nestjs/testing';
+import { EnvValidationError, PROVINCE_MODULE_REGISTRY } from '@rasta/config';
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
 import { AppModule } from './app.module';
-import { loadProcurementEnv } from './config/env';
+import { loadProcurementRuntimeEnv } from './config/env';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
@@ -65,6 +66,7 @@ function overdueWindow() {
     organizationId: 'ORG_OTHER',
     productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3',
     status: 'OPEN',
+    version: 1,
     sweepFence: 'window-fence',
     closesAt: new Date(deadline),
     totalQuantity: 10n,
@@ -76,6 +78,8 @@ function overdueWindow() {
     demandsToFollow: 0,
     endDigestCounted: 0,
     endDigestState: null,
+    endDigestCursor: null,
+    demandIdsSha256: null,
     closedAt: null,
   };
   const backlog = jest.fn().mockResolvedValue({
@@ -101,9 +105,16 @@ function overdueWindow() {
         _window: unknown,
         status: string,
         now: Date,
-        input: { digestState: unknown },
+        input: { digestState: unknown; demandsToFollow: number },
       ) => {
-        Object.assign(row, { status, closedAt: now, endDigestState: input.digestState });
+        Object.assign(row, {
+          status,
+          closedAt: now,
+          updatedAt: now,
+          version: row.version + 1,
+          demandsToFollow: input.demandsToFollow,
+          endDigestState: input.digestState,
+        });
       },
     ),
     aggregationAfter: jest.fn(async () => ({ ...row })),
@@ -119,8 +130,11 @@ async function runProfile(
   raw: string | undefined,
   rfq: ReturnType<typeof publishedRfq>,
   window = overdueWindow(),
+  policyPage = jest.fn().mockResolvedValue(null),
 ) {
-  const env = loadProcurementEnv({
+  const env = loadProcurementRuntimeEnv({
+    NODE_ENV: 'test',
+    KAFKA_ALLOW_PLAINTEXT: 'true',
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
     OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/certs',
@@ -132,10 +146,7 @@ async function runProfile(
     PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: String(gaugeIntervalMs),
   });
   const purgeExpired = jest.fn();
-  const policyPage = jest.fn().mockResolvedValue(null);
-  const ref = await Test.createTestingModule({ imports: [AppModule] })
-    .overrideProvider(ENV)
-    .useValue(env)
+  const ref = await Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
     .overrideProvider(PrismaService)
     .useValue({
       assertRuntimeRole: jest.fn(),
@@ -166,6 +177,7 @@ async function runProfile(
     .overrideProvider(RfqRepository)
     .useValue(rfq.repository)
     .compile();
+  expect(ref.get(ENV)).toBe(env);
   const app = ref.get(AppModule);
   const windowStart = jest.spyOn(ref.get(AggregationWindowSweeper), 'start');
   const start = jest.spyOn(ref.get(RfqCloseSweeper), 'start');
@@ -189,19 +201,33 @@ describe('AppModule RFQ deadline processing', () => {
   });
 
   it.each([
-    ...profiles.duplicateKeys,
-    undefined,
-    '{',
-    profile('rfq'),
-    profile('parts'),
-    profile('rewards'),
-    profile(),
-    profile('procurement', 'rfq', 'rewards', 'extra'),
-    profile('procurement', 'rfq', 'rfq'),
-  ])('leaves windows and published RFQs untouched for profile %#', async (raw) => {
+    ...[
+      ...profiles.duplicateKeys,
+      undefined,
+      '{',
+      profile('rfq'),
+      profile(),
+      profile('procurement', 'rfq', 'rewards', 'extra'),
+      profile('procurement', 'rfq', 'rfq'),
+    ].map((raw) => ({ raw, valid: false })),
+    { raw: profile('parts'), valid: true },
+    { raw: profile('rewards'), valid: true },
+  ])('leaves windows and published RFQs untouched for profile %#', async ({ raw, valid }) => {
     const rfq = publishedRfq();
     const window = overdueWindow();
-    const { start, windowStart, policyPage } = await runProfile(raw, rfq, window);
+    const windowStart = jest.spyOn(AggregationWindowSweeper.prototype, 'start');
+    const start = jest.spyOn(RfqCloseSweeper.prototype, 'start');
+    const policyPage = jest.fn().mockResolvedValue(null);
+    const root = jest.spyOn(AppModule, 'forRoot');
+    if (valid) {
+      await runProfile(raw, rfq, window, policyPage);
+      expect(root).toHaveBeenCalledTimes(1);
+    } else {
+      await expect(runProfile(raw, rfq, window, policyPage)).rejects.toBeInstanceOf(
+        EnvValidationError,
+      );
+      expect(root).not.toHaveBeenCalled();
+    }
     expect(windowStart).not.toHaveBeenCalled();
     for (const operation of [
       ...Object.values(window.sweeps),
@@ -245,6 +271,7 @@ describe('AppModule RFQ deadline processing', () => {
       expect(sweeps.lockForSweep).toHaveBeenCalledWith(rfq.tx, 'ORG_OTHER', aggregationId);
       expect(sweeps.recordFailure).not.toHaveBeenCalled();
       expect(repository.endWindow).toHaveBeenCalledTimes(1);
+      expect(repository.aggregationAfter).toHaveBeenCalledTimes(1);
       expect(row.status).toBe('READY');
       expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
       expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
@@ -257,47 +284,53 @@ describe('AppModule RFQ deadline processing', () => {
     },
   );
 
-  it.each([profile('rfq', 'procurement'), profile('rfq', 'rewards', 'procurement')])(
-    'resumes overdue RFQs with %s and enqueues one close even on replay',
-    async (raw) => {
-      const rfq = publishedRfq();
-      await runProfile(profile('procurement'), rfq);
-      expect(rfq.row.status).toBe('PUBLISHED');
-      const { start, windowStart, policyPage } = await runProfile(raw, rfq);
-      expect(windowStart).toHaveBeenCalledTimes(1);
-      expect(start).toHaveBeenCalledTimes(1);
-      expect(policyPage).toHaveBeenCalledTimes(1);
-      expect(policyPage).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: expect.objectContaining({ organizationId: 'ORG-POLICY' }),
+  it.each([
+    profile('rfq', 'procurement'),
+    profile('rfq', 'rewards', 'procurement'),
+    profile(...Object.keys(PROVINCE_MODULE_REGISTRY)),
+  ])('resumes overdue RFQs with %s and enqueues one close even on replay', async (raw) => {
+    const rfq = publishedRfq();
+    await runProfile(profile('procurement'), rfq);
+    expect(rfq.row.status).toBe('PUBLISHED');
+    const { start, windowStart, policyPage } = await runProfile(raw, rfq);
+    expect(windowStart).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(policyPage).toHaveBeenCalledTimes(1);
+    expect(policyPage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'ORG-POLICY',
+          workflowKey: 'procurement.purchase_order',
+          authorRole: 'UNION_ADMIN',
+          status: { in: ['PENDING_PLATFORM_APPROVAL', 'ACTIVE'] },
         }),
-      );
-      expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
-      expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
-      expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);
-      expect(rfq.repository.moveRfq).toHaveBeenCalledTimes(1);
-      expect(rfq.row.status).toBe('CLOSED');
-      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
-      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          organizationId: 'ORG_BUYER',
-          aggregateId: rfqId,
-          eventName: 'RFQ_CLOSED',
-          payload: expect.objectContaining({
-            payload: {
-              rfqId,
-              organizationId: 'ORG_BUYER',
-              aggregationId,
-              rfqVersion: 2,
-              quotationClosingAt: deadline,
-              trigger: 'SWEEPER',
-              closedBy: null,
-              closedAt,
-              quotationCount: 1,
-            },
-          }),
+      }),
+    );
+    expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
+    expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
+    expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);
+    expect(rfq.repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(rfq.row.status).toBe('CLOSED');
+    expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+    expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organizationId: 'ORG_BUYER',
+        aggregateId: rfqId,
+        eventName: 'RFQ_CLOSED',
+        payload: expect.objectContaining({
+          payload: {
+            rfqId,
+            organizationId: 'ORG_BUYER',
+            aggregationId,
+            rfqVersion: 2,
+            quotationClosingAt: deadline,
+            trigger: 'SWEEPER',
+            closedBy: null,
+            closedAt,
+            quotationCount: 1,
+          },
         }),
-      });
-    },
-  );
+      }),
+    });
+  });
 });

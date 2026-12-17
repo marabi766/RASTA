@@ -13,7 +13,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { OfferController, ProductController } from './catalogue.controller';
 import { OrderSupplierStanding } from '../order/order-supplier-standing';
@@ -39,12 +39,53 @@ const priceEdit = {
 
 // Direct service requests with the real guards, DTOs, catalogue and idempotency store.
 describe('catalogue deployment access', () => {
-  const env = { RASTA_PROVINCE_PROFILE: disabled };
+  const env = { RASTA_PROVINCE_PROFILE: disabled, MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60 };
+  // Exercise the real reservation and result verification on a duplicate insert.
+  const idempotencyKey = {
+    create: jest.fn().mockRejectedValue(Object.assign(new Error('duplicate'), { code: 'P2002' })),
+    findUnique: jest.fn(),
+  };
+  const tx = { idempotencyKey, $queryRaw: jest.fn().mockResolvedValue([]) };
+  const productKey = 'test-product-retry';
+  const offerKey = 'test-catalogue-retry';
+
+  function completed(
+    endpoint: string,
+    key: string,
+    status: number,
+    dto: object,
+    receipt: object,
+    boundReceipt = receipt,
+  ): void {
+    const caller = { authType: 'USER', userId: 'USR_TEST', service: null };
+    const body = endpoint === 'PATCH /v1/offers/:id' ? { id: 'OFR_TEST', body: dto } : dto;
+    const requestHash = hashRequestBody({ caller, body });
+    const resultId = hashRequestBody({ caller, body: { dto, receipt: boundReceipt } });
+    const binding = hashRequestBody({
+      organizationId: 'ORG_TEST',
+      endpoint,
+      key,
+      requestHash,
+      status,
+      resultId,
+    });
+    idempotencyKey.findUnique.mockResolvedValue({
+      state: 'COMPLETED',
+      expiresAt: new Date('2100-01-01T00:00:00Z'),
+      requestHash,
+      claimToken: `result:v2:${resultId}:${binding}`,
+      responseStatus: status,
+      responseBody: { ...receipt, privateNote: 'SENTINEL' },
+    });
+  }
+
   const findMany = jest.fn().mockResolvedValue([]);
   const findUnique = jest.fn();
   const prices = jest.fn();
   const findProduct = jest.fn();
   const readClient = jest.fn(() => ({
+    idempotencyKey,
+    $transaction: (work: (client: typeof tx) => Promise<unknown>) => work(tx),
     product: { findUnique: findProduct },
     offer: { findMany, findUnique },
     offerPriceHistory: { findMany: prices },
@@ -82,7 +123,10 @@ describe('catalogue deployment access', () => {
                 rastaUserId: 'USR_TEST',
                 organizationId: 'ORG_TEST',
                 organizationIds: ['ORG_TEST'],
-                organizationRoles: [`ORG_TEST:${role}`],
+                // SYSTEM_ADMIN is a realm grant. Membership needs a separate tenant role.
+                organizationRoles: [
+                  role === 'SYSTEM_ADMIN' ? 'ORG_TEST:DRIVER' : `ORG_TEST:${role}`,
+                ],
                 roles: [role],
                 expiresAt: Date.now() + 60_000,
               }),
@@ -110,6 +154,7 @@ describe('catalogue deployment access', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    idempotencyKey.findUnique.mockReset();
     env.RASTA_PROVINCE_PROFILE = disabled;
   });
 
@@ -271,35 +316,47 @@ describe('catalogue deployment access', () => {
 
     beforeEach(() => {
       env.RASTA_PROVINCE_PROFILE = enabled;
-      jest.spyOn(store, 'claim');
       findProduct.mockResolvedValue(row);
     });
 
     afterEach(() => {
-      jest.restoreAllMocks();
       expect(transaction).not.toHaveBeenCalled();
       expect(enqueue).not.toHaveBeenCalled();
     });
 
-    function retry(receipt: object = created, role = seller): request.Test {
+    function retry(receipt: object = created, role = seller, boundReceipt = receipt): request.Test {
       // A matching digest must still pass independent checks of the request and live row.
-      jest.mocked(store.claim).mockImplementation(async () => ({
-        kind: 'REPLAY',
-        status: 201,
-        resultId: store.hash({ dto, receipt }),
-        body: { ...receipt, privateNote: 'SENTINEL' },
-      }));
+      completed('POST /v1/products', productKey, 201, dto, receipt, boundReceipt);
       return request(app.getHttpServer())
         .post('/v1/products')
         .set('Authorization', 'Bearer ' + role)
-        .set('Idempotency-Key', 'test-product-retry')
+        .set('Idempotency-Key', productKey)
         .send(dto);
     }
 
     it('requires current permission and projects only the original catalogue fields', async () => {
       await retry(created, buyer).expect(403);
-      expect(store.claim).not.toHaveBeenCalled();
+      expect(idempotencyKey.create).not.toHaveBeenCalled();
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
       await retry().expect(201, created);
+      expect(idempotencyKey.findUnique).toHaveBeenCalledWith({
+        where: {
+          organizationId_endpoint_key: {
+            organizationId: row.organizationId,
+            endpoint: 'POST /v1/products',
+            key: productKey,
+          },
+        },
+      });
+    });
+
+    it('refuses a substituted product before using its ID for a live lookup', async () => {
+      const response = await retry({ ...created, id: 'PRD_OTHER' }, seller, created).expect(500);
+      expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(response.text).not.toContain('PRD_OTHER');
+      expect(response.text).not.toContain('SENTINEL');
+      expect(idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
+      expect(findProduct).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -380,11 +437,9 @@ describe('catalogue deployment access', () => {
       env.RASTA_PROVINCE_PROFILE = enabled;
       findUnique.mockResolvedValue(later);
       prices.mockResolvedValue([first, second]);
-      jest.spyOn(store, 'claim');
     });
 
     afterEach(() => {
-      jest.restoreAllMocks();
       expect(transaction).not.toHaveBeenCalled();
       expect(enqueue).not.toHaveBeenCalled();
     });
@@ -399,16 +454,12 @@ describe('catalogue deployment access', () => {
       // Supply a matching binding so these cases still exercise authorization
       // and the independent checks against the offer and its price history.
       const schema = method === 'post' ? createOfferSchema : updateOfferSchema;
-      jest.mocked(store.claim).mockImplementation(async () => ({
-        kind: 'REPLAY',
-        status,
-        resultId: store.hash({ dto: schema.parse(dto), receipt }),
-        body: { ...receipt, privateNote: 'SENTINEL' },
-      }));
+      const endpoint = method === 'post' ? 'POST /v1/offers' : 'PATCH /v1/offers/:id';
+      completed(endpoint, offerKey, status, schema.parse(dto), receipt);
       return request(app.getHttpServer())
         [method](method === 'post' ? '/v1/offers' : '/v1/offers/OFR_TEST')
         .set('Authorization', 'Bearer ' + role)
-        .set('Idempotency-Key', 'test-catalogue-retry')
+        .set('Idempotency-Key', offerKey)
         .send(dto);
     }
 
@@ -422,7 +473,8 @@ describe('catalogue deployment access', () => {
     it('rejects a substituted authorization row before claiming or disclosing a receipt', async () => {
       findUnique.mockResolvedValueOnce({ ...later, id: 'OFR_SENTINEL' });
       await rejected(retry('patch', priceEdit, edited));
-      expect(store.claim).not.toHaveBeenCalled();
+      expect(idempotencyKey.create).not.toHaveBeenCalled();
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
     });
 
     it('projects the original creation and repricing after further edits without rounding money', async () => {

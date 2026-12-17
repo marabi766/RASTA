@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -24,6 +25,12 @@ import { OrderService } from './order.service';
 const buyer = 'PROCUREMENT_USER';
 const supplier = 'SUPPLIER';
 const placement = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
+const decision = {
+  disputeId: 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA',
+  outcome: 'REFUND',
+  resolution: 'The supplier agreed to take the parts back.',
+  responsibility: 'SUPPLIER',
+};
 const reason = 'The delivered parts do not match the order.';
 const disabled = JSON.stringify({ provinceId: 'test', modules: ['insurance'] });
 const enabled = JSON.stringify({ provinceId: 'region:01', modules: ['parts'] });
@@ -32,7 +39,12 @@ const enabled = JSON.stringify({ provinceId: 'region:01', modules: ['parts'] });
 // calls are doubles. Nest still applies request context, authentication, roles and DTOs.
 describe('direct order HTTP access', () => {
   const env = { RASTA_PROVINCE_PROFILE: disabled };
-  const orders = { list: jest.fn(), get: jest.fn(), place: jest.fn() };
+  const orders = {
+    list: jest.fn(),
+    get: jest.fn(),
+    place: jest.fn(),
+    assertReplayVisible: jest.fn(),
+  };
   const returns = { request: jest.fn() };
   const store = { run: jest.fn(), execute: jest.fn() };
   const saga = { start: jest.fn(), signal: jest.fn() };
@@ -57,7 +69,10 @@ describe('direct order HTTP access', () => {
                 rastaUserId: 'USR_TEST',
                 organizationId: 'ORG_TEST',
                 organizationIds: ['ORG_TEST'],
-                organizationRoles: [`ORG_TEST:${role}`],
+                // SYSTEM_ADMIN is a realm grant. Membership needs a separate tenant role.
+                organizationRoles: [
+                  role === 'SYSTEM_ADMIN' ? 'ORG_TEST:DRIVER' : `ORG_TEST:${role}`,
+                ],
                 roles: [role],
                 expiresAt: Date.now() + 60_000,
               }),
@@ -285,12 +300,7 @@ describe('direct order HTTP access', () => {
     {
       path: '/ORD_1/disputes/resolve',
       role: 'SYSTEM_ADMIN',
-      body: {
-        disputeId: 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA',
-        outcome: 'REFUND',
-        resolution: 'The supplier agreed to take the parts back.',
-        responsibility: 'SUPPLIER',
-      },
+      body: decision,
     },
     { path: '/ORD_1/cancel', role: buyer, body: { reason } },
     { path: '/ORD_1/reviews', role: buyer, body: { rating: 5 } },
@@ -317,6 +327,61 @@ describe('direct order HTTP access', () => {
     for (const effect of Object.values({ ...orders, ...returns, ...store, ...saga })) {
       expect(effect).not.toHaveBeenCalled();
     }
+  });
+
+  it('requires the realm grant to replay a decision and binds its proof without signalling again', async () => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    const key = 'test-decision-replay';
+    const result = {
+      id: 'ORD_1',
+      buyerOrganizationId: 'ORG_BUYER',
+      supplierOrganizationId: 'ORG_SUPPLIER',
+      status: 'CANCELLING',
+    };
+    const resolve = (role: string): request.Test =>
+      request(app.getHttpServer())
+        .post('/v1/orders/ORD_1/disputes/resolve')
+        .set('Authorization', 'Bearer ' + role)
+        .set('Idempotency-Key', key)
+        .send(decision);
+
+    await resolve('DRIVER').expect(403);
+    expect(orders.assertReplayVisible).not.toHaveBeenCalled();
+    expect(store.execute).not.toHaveBeenCalled();
+
+    orders.assertReplayVisible.mockResolvedValueOnce(result.buyerOrganizationId);
+    store.execute.mockResolvedValueOnce({ result, executed: false });
+    const endpoint = 'POST /v1/orders/:id/disputes/resolve';
+    const disputeProof = createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          endpoint,
+          'ORG_TEST',
+          'USER',
+          'USR_TEST',
+          null,
+          result.id,
+          result.buyerOrganizationId,
+          result.supplierOrganizationId,
+          result.status,
+          decision.disputeId,
+          decision.outcome,
+          decision.resolution,
+          decision.responsibility,
+        ]),
+      )
+      .digest('hex');
+    await resolve('SYSTEM_ADMIN').expect(200, { ...result, disputeProof });
+    expect(orders.assertReplayVisible).toHaveBeenCalledWith(result.id, 'resolveDispute');
+    expect(store.execute).toHaveBeenCalledWith(
+      endpoint,
+      key,
+      { id: result.id, body: decision },
+      200,
+      expect.any(Function),
+      expect.any(Function),
+    );
+    expect(saga.signal).not.toHaveBeenCalled();
   });
 
   it('rejects a foreign organization before lookup or replay when parts is selected', async () => {
