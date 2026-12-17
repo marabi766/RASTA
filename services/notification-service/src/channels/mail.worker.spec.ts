@@ -416,6 +416,81 @@ describe('what is refused before a socket is opened', () => {
 });
 
 describe('quiet hours are re-checked at the moment of sending', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each(['released', 'lease lost', 'unconfirmed'])(
+    'defers on an unreadable quiet window and processes the next claim (%s)',
+    async (result) => {
+      jest.useFakeTimers();
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const logger = { ...silent(), warn: jest.fn(), error: jest.fn(), info: jest.fn() };
+      const read = jest.fn(async () => TEMPLATE);
+      const blocked = delivery({ attemptCount: 2, maxAttempts: 3 });
+      const next = delivery({
+        id: 'NTD_2',
+        intentId: 'NTI_2',
+        organizationId: 'ORG_B',
+        userId: 'USR_2',
+        claimToken: 'token-2',
+        email: 'next@example.invalid',
+      });
+      jest
+        .mocked(repo.repository.claimSendable)
+        .mockResolvedValueOnce([blocked])
+        .mockResolvedValueOnce([next]);
+      const lookup = jest.mocked(repo.repository.quietWindowFor);
+      lookup.mockRejectedValueOnce(new Error('private read detail'));
+      const release = jest.mocked(repo.repository.releaseUntil);
+      if (result === 'lease lost') release.mockResolvedValueOnce(false);
+      if (result === 'unconfirmed')
+        release.mockRejectedValueOnce(new Error('private write detail'));
+      const current = new MailWorker(
+        repo.repository,
+        mail.channel,
+        repo.publisher,
+        read,
+        options,
+        logger,
+      );
+
+      await expect(current.tick()).resolves.toBe(2);
+
+      expect(lookup.mock.calls).toEqual([
+        [blocked.organizationId, blocked.userId],
+        [next.organizationId, next.userId],
+      ]);
+      expect(release).toHaveBeenCalledTimes(1);
+      const retryAt = release.mock.calls[0]![1];
+      expect(release).toHaveBeenCalledWith(blocked, retryAt, null);
+      // Two spent attempts put this claim on the 30s rung, with half-to-full jitter.
+      expect(retryAt.getTime() - Date.now()).toBeGreaterThanOrEqual(15_000);
+      expect(retryAt.getTime() - Date.now()).toBeLessThanOrEqual(30_000);
+      const outcome = result === 'released' ? `retry at ${retryAt.toISOString()}` : result;
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(outcome));
+      if (result !== 'released') {
+        expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('retry at'));
+      }
+      expect(logger.error).not.toHaveBeenCalled();
+      const logs = JSON.stringify([logger.warn.mock.calls, logger.info.mock.calls]);
+      expect(logs).not.toContain('private');
+      expect(logs).not.toContain(blocked.claimToken);
+      expect(logs).not.toContain(blocked.email);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(mail.sent).toMatchObject([{ to: next.email }]);
+      expect(repo.settled).toMatchObject([{ delivery: next, outcome: 'SUCCESS' }]);
+      expect(repo.published).toMatchObject([
+        {
+          eventName: 'NOTIFICATION_SENT',
+          payload: { deliveryId: next.id, organizationId: next.organizationId, attemptNo: 1 },
+        },
+      ]);
+    },
+  );
+
   it('defers without recording an attempt', async () => {
     // A deferral is not a failure. Recording one would spend a rung of the
     // retry ladder on somebody being asleep, and six nights would kill a

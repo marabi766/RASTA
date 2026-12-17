@@ -28,7 +28,7 @@ import {
 } from '../observability/metrics';
 import type { ContextData } from '../rules/context-sanitiser';
 import type { MailChannel } from './mail.channel.port';
-import { applyQuietHours } from './quiet-hours';
+import { applyQuietHours, type QuietWindow } from './quiet-hours';
 import { renderEmail, EmailRenderError, FALLBACK_LOCALE, type EmailTemplate } from './email-render';
 import type { TemplateReader } from './template.reader';
 
@@ -205,7 +205,13 @@ export class MailWorker implements OnApplicationShutdown {
     const now = this.options.now?.() ?? new Date();
 
     // 1 — is this person asleep?
-    const window = await this.repository.quietWindowFor(delivery.organizationId, delivery.userId);
+    let window: QuietWindow | null;
+    try {
+      window = await this.repository.quietWindowFor(delivery.organizationId, delivery.userId);
+    } catch {
+      // Only a successful read can establish that no window is configured.
+      return this.deferUnavailableLookup(delivery, 'quiet window');
+    }
     const quiet = applyQuietHours(now, delivery.severity, window);
     if (quiet.deferred && quiet.scheduledFor) {
       const scheduledFor = quiet.scheduledFor;
@@ -225,13 +231,7 @@ export class MailWorker implements OnApplicationShutdown {
       // Only a confirmed miss or invalid stored variables condemn the pinned
       // version. A failed read spends no send attempt, even on the last rung.
       if (!(error instanceof EmailRenderError || error instanceof ZodError)) {
-        const retryAt = nextResolutionAt(delivery.attemptCount, this.options.backoffMaxSeconds);
-        const released = await this.repository.releaseUntil(delivery, retryAt, null);
-        this.logger.warn(
-          `Delivery ${delivery.id} template lookup unavailable; ` +
-            (released ? `retry at ${retryAt.toISOString()}` : 'lease lost before deferral'),
-        );
-        return;
+        return this.deferUnavailableLookup(delivery, 'template');
       }
 
       this.logger.error(`Delivery ${delivery.id} template is missing or malformed`);
@@ -349,6 +349,28 @@ export class MailWorker implements OnApplicationShutdown {
             })
         : undefined,
     });
+  }
+
+  private async deferUnavailableLookup(
+    delivery: SendableDelivery,
+    lookup: 'quiet window' | 'template',
+  ): Promise<void> {
+    this.boundary.assertActive();
+    const retryAt = nextResolutionAt(delivery.attemptCount, this.options.backoffMaxSeconds);
+    const message = `Delivery ${delivery.id} ${lookup} lookup unavailable; `;
+    let released: boolean;
+    try {
+      released = await this.repository.releaseUntil(delivery, retryAt, null);
+    } catch {
+      this.boundary.assertActive();
+      // The write may have committed. Leave recovery to the queue or lease expiry.
+      this.logger.warn(message + 'deferral unconfirmed');
+      return;
+    }
+    this.boundary.assertActive();
+    this.logger.warn(
+      message + (released ? `retry at ${retryAt.toISOString()}` : 'lease lost before deferral'),
+    );
   }
 
   /**
