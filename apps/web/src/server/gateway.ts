@@ -452,7 +452,11 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
   }
 
   const returnTarget = method === 'POST' ? returnWriteTarget(route) : undefined;
-  if (returnTarget && (response.status === 204 || response.headers.get('content-length') === '0')) {
+  const placing = method === 'POST' && route === ORDER_PLACEMENT_PATH;
+  if (
+    (returnTarget || placing) &&
+    (response.status === 204 || response.headers.get('content-length') === '0')
+  ) {
     await response.body?.cancel().catch(() => undefined);
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }
@@ -486,9 +490,9 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new GatewayOutcomeUnknownError(502, correlationId, 'UNREADABLE_BODY');
   }
   if (
-    method === 'POST' &&
-    route === ORDER_PLACEMENT_PATH &&
-    (response.status !== 201 || !matchesOrderPlacement(identity['x-organization-id'], body, data))
+    placing &&
+    (response.status !== 201 ||
+      !matchesOrderPlacement(call.credential, call.idempotencyKey, body, data))
   ) {
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }

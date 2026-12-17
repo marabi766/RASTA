@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { createHmac, randomBytes } from 'node:crypto';
 
+import * as placement from '../../../packages/contracts/testing/order-placement.json';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -24,6 +25,7 @@ const line = {
   lineTotalMinor: '27021597764222979',
 };
 const receipt = {
+  receiptProof: placement.proof,
   id: 'ORD_1',
   status: 'PENDING',
   buyerOrganizationId: buyer,
@@ -68,6 +70,10 @@ it('confirms the matching order without disclosing price in the request or the r
 });
 
 it.each([
+  ['a missing proof', { receiptProof: undefined }],
+  ['a malformed proof', { receiptProof: 'invalid' }],
+  ['a different order', { id: 'ORD_2' }],
+  ['a different order line', { lines: [{ ...line, id: 'OLN_2' }] }],
   ['an unrelated workflow status', { status: 'FULFILLED' }],
   ['a missing order identifier', { id: '' }],
   ['a missing product', { lines: [{ ...line, productId: '' }] }],
@@ -111,6 +117,27 @@ it.each([
   expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
 });
 
+it('confirms the same order on a genuine retry but refuses proof from another credential', async () => {
+  const { placeOrder } = await import('@/server/place-order');
+  const send = gateway(receipt);
+  const retry = () => placeOrder(session, request, submission, send);
+  const first = await retry();
+  expect(first).toMatchObject({ kind: 'CREATED', data: { id: receipt.id } });
+  expect(await retry()).toMatchObject({ kind: 'CREATED', data: { id: receipt.id } });
+  const accessToken = actingAccessToken(buyer, ['PROCUREMENT_USER'], { jti: 'refreshed' });
+  expect(await placeOrder({ ...session, accessToken }, request, submission, send)).toMatchObject({
+    kind: 'UNKNOWN_OUTCOME',
+  });
+});
+
+it.each([204, 201])('refuses HTTP %i with an empty body', async (status) => {
+  const { placeOrder } = await import('@/server/place-order');
+  const send = async () => new Response(null, { status, headers: { 'content-length': '0' } });
+  expect(await placeOrder(session, request, submission, send)).toMatchObject({
+    kind: 'UNKNOWN_OUTCOME',
+  });
+});
+
 it.each([200, 202])('does not treat HTTP %i as order creation', async (status) => {
   const { placeOrder } = await import('@/server/place-order');
   expect(await placeOrder(session, request, submission, gateway(receipt, status))).toMatchObject({
@@ -125,10 +152,7 @@ it('rejects a bare order id', async () => {
   );
 });
 
-// Run the cross-lane acceptance cases explicitly until the service and stamp
-// handoff is available. The same receipt belongs to the first submission only.
-const reviewedParts = process.env.REQUIRE_REVIEWED_PARTS === '1' ? it : it.skip;
-reviewedParts.each([
+it.each([
   ['a separate submission', 'sub_BBBBBBBBBBBBBBBBBBBB', {}],
   ['a different seller', submission, { supplierOrganizationId: 'ORG-OTHER' }],
   ['a different product', submission, { lines: [{ ...line, productId: 'PRD_2' }] }],

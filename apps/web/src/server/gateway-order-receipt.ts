@@ -1,4 +1,6 @@
-import { amountMinorSchema, currencySchema, organizationIdSchema } from '@rasta/contracts';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { orderPlacementMessage, orderPlacementReceiptSchema } from '@rasta/contracts';
+import type { GatewayCredential } from './session-organization';
 import { z } from 'zod';
 
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
@@ -9,57 +11,42 @@ const identifier = z
   .string()
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
-const requestedLine = z.object({
+const requestedLine = z.strictObject({
   offerId: identifier,
   offerVersion: z.number().int().positive().max(2_147_483_647),
   quantity: z.number().int().positive().max(PLACE_ORDER_LIMITS.quantity.max),
 });
-const placement = z.object({ lines: z.tuple([requestedLine]) });
-const positiveMinor = z
-  .string()
-  .regex(/^[1-9][0-9]{0,18}$/)
-  .pipe(amountMinorSchema);
-const receipt = z.object({
-  id: identifier,
-  status: z.literal('PENDING'),
-  buyerOrganizationId: organizationIdSchema,
-  supplierOrganizationId: organizationIdSchema,
-  currency: currencySchema,
-  totalAmountMinor: positiveMinor,
-  lines: z.tuple([
-    requestedLine.extend({
-      productId: identifier,
-      currency: currencySchema,
-      unitPriceMinor: positiveMinor,
-      lineTotalMinor: positiveMinor,
-    }),
-  ]),
-});
-
+const placement = z.strictObject({ lines: z.tuple([requestedLine]) });
 /**
  * Check the single-line portal POST against the bytes actually sent before the
  * redirect schema drops all but the id. OrderView alone cannot distinguish
  * identical submissions or attest to the seller and price drawn by the page.
  */
 export function matchesOrderPlacement(
-  buyer: string | undefined,
+  credential: GatewayCredential,
+  key: string | undefined,
   body: string | undefined,
   data: unknown,
 ): boolean {
-  if (!buyer || !body) return false;
+  const buyer = credential.organizationId;
+  if (!buyer || !key || !body) return false;
   const sent = placement.safeParse(JSON.parse(body));
-  const result = receipt.safeParse(data);
+  const result = orderPlacementReceiptSchema.safeParse(data);
   if (!sent.success || !result.success) return false;
 
   const [expected] = sent.data.lines;
   const order = result.data;
+  const message = orderPlacementMessage(buyer, key, sent.data, 201, order);
+  if (!message) return false;
+  const binding = createHash('sha256').update(message).digest('hex');
+  const proof = createHmac('sha256', credential.accessToken).update(binding).digest('base64url');
   const [line] = order.lines;
   return (
-    order.buyerOrganizationId === buyer &&
-    order.supplierOrganizationId !== buyer &&
-    line.offerId === expected.offerId &&
-    line.offerVersion === expected.offerVersion &&
-    line.quantity === expected.quantity &&
+    timingSafeEqual(Buffer.from(proof), Buffer.from(order.receiptProof)) &&
+    identifier.safeParse(order.id).success &&
+    !!line &&
+    identifier.safeParse(line.id).success &&
+    identifier.safeParse(line.productId).success &&
     line.currency === order.currency &&
     line.lineTotalMinor === order.totalAmountMinor &&
     BigInt(line.unitPriceMinor) * BigInt(expected.quantity) === BigInt(order.totalAmountMinor)

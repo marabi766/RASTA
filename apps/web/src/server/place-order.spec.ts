@@ -1,6 +1,8 @@
 /**
  * @jest-environment node
  */
+import { createHash, createHmac } from 'node:crypto';
+import { orderPlacementMessage } from '@rasta/contracts';
 import {
   PLACE_ORDER_FIELD_MAPPING,
   canPlaceOrder,
@@ -165,7 +167,7 @@ function problem(status: number, code: string, message: string, details?: unknow
 }
 
 describe('what reaches the gateway', () => {
-  const receipt = {
+  const view = {
     id: 'ORD_1',
     status: 'PENDING',
     buyerOrganizationId: SESSION.organizationId,
@@ -175,12 +177,20 @@ describe('what reaches the gateway', () => {
     lines: [
       {
         ...REQUEST.lines[0],
+        id: 'OLN_1',
         productId: 'PRD_1',
         unitPriceMinor: '10',
         lineTotalMinor: '30',
         currency: 'IRR',
       },
     ],
+  };
+
+  const message = orderPlacementMessage(SESSION.organizationId!, SUBMISSION, REQUEST, 201, view)!;
+  const binding = createHash('sha256').update(message).digest('hex');
+  const receipt = {
+    ...view,
+    receiptProof: createHmac('sha256', ACCESS_TOKEN_VALUE).update(binding).digest('base64url'),
   };
 
   it('posts the body to /v1/orders with the submission id as Idempotency-Key', async () => {
