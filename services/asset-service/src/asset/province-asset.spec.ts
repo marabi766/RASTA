@@ -1258,10 +1258,28 @@ describe('insurance claim submission receipts', () => {
       return { count: 1 };
     }),
     findFirst: jest.fn(() => receipt),
+    deleteMany: jest.fn(({ where }: { where: Record<string, unknown> }) => {
+      if (!receipt || !Object.entries(where).every(([key, value]) => receipt?.[key] === value)) {
+        return { count: 0 };
+      }
+      receipt = undefined;
+      return { count: 1 };
+    }),
   };
+  const inserted = (data: object) => ({
+    approvedAmountMinor: null,
+    decidedAt: null,
+    decidedBy: null,
+    decisionNotes: null,
+    settledAt: null,
+    settlementReference: null,
+    ...data,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
   const insuranceClaim = {
     create: jest.fn(({ data }: { data: object }) => {
-      row = { ...data, createdAt: new Date(), updatedAt: new Date() };
+      row = inserted(data);
       return row;
     }),
     findFirst: jest.fn(() => row),
@@ -1330,6 +1348,29 @@ describe('insurance claim submission receipts', () => {
       expect(idempotencyKey.create).not.toHaveBeenCalled();
     },
   );
+
+  it('releases the key on a substituted settlement reference and publishes only the retry', async () => {
+    insuranceClaim.create.mockImplementationOnce(({ data }) => ({
+      ...inserted(data),
+      settlementReference: 'private-test-reference',
+    }));
+    const failure = await submit().expect(500);
+    expect(failure.body.code).toBe('INTERNAL_ERROR');
+    expect(failure.text).not.toContain('private-test-reference');
+    expect(failure.text).not.toContain(dto.claimedAmountMinor);
+    expect(receipt).toBeUndefined();
+    expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(enqueueEvent).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+
+    const retry = await submit().expect(201);
+    expect(retry.body).toMatchObject({ ...dto, status: 'SUBMITTED', settlementReference: null });
+    await submit().expect(201, retry.body);
+    expect(insuranceClaim.create).toHaveBeenCalledTimes(2);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(enqueueEvent).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledTimes(1);
+  });
 
   it('coalesces overlapping filings and recovers a lost response after review', async () => {
     // Hold the writer until its contender has read the in-progress reservation.
