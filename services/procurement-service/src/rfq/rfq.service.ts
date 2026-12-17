@@ -279,6 +279,13 @@ export class RfqService {
         };
         await this.repository.insertRfq(tx, {
           ...expected,
+          // Keep the bytes used for read-back verification independent of the write.
+          key: {
+            ...expected.key,
+            nonce: Buffer.from(expected.key.nonce),
+            ciphertext: Buffer.from(expected.key.ciphertext),
+            tag: Buffer.from(expected.key.tag),
+          },
           issuedAt: new Date(expected.issuedAt),
           quotationClosingAt: new Date(expected.quotationClosingAt),
           invitedSupplierOrganizationIds: [...invitees],
