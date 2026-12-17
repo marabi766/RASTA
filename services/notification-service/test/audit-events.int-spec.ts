@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import { runUnscoped } from '@rasta/nest-common';
 import { InAppRepository } from '../src/api/in-app.repository';
 import { EventPublisher } from '../src/events/publisher';
+import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { rulesForProfile } from '../src/rules/rules';
 import { asUser, cleanup, newOrganizationId, newUserId } from './helpers';
 import { seedNotification, startApi, userToken, type ApiHarness } from './api-helpers';
@@ -123,6 +124,61 @@ describe('in-app transitions reach the audit trail', () => {
     await post(`${path}/read`, userToken(me, org)).expect(200);
     expect(await eventsFor(org)).toHaveLength(1);
   });
+
+  it.each(['read', 'dismiss'])(
+    'rolls back %s on a substituted transaction reread',
+    async (action) => {
+      const org = organization();
+      const me = newUserId();
+      const other = newUserId();
+      const actor = { organizationId: org, userId: me };
+      const { id } = await seedNotification(api.prisma, actor);
+      const path = `/v1/notifications/${id}/${action}`;
+      const token = userToken(me, org);
+
+      // Keep the HTTP preflight and the real UPDATE intact. Substitute only the
+      // recipient returned by the transaction's SELECT after it sees the write.
+      let sawUpdate = false;
+      const client = api.prisma.client.$extends({
+        query: {
+          inAppNotification: {
+            async findFirst({ args, query }) {
+              const row = await query(args);
+              if (!row) return null;
+              sawUpdate =
+                row.readAt instanceof Date &&
+                (action === 'read' || row.dismissedAt instanceof Date);
+              return { ...row, userId: other };
+            },
+          },
+        },
+      });
+      const transaction = jest
+        .spyOn(api.prisma, 'transaction')
+        .mockImplementationOnce((work) =>
+          client.$transaction((tx) => work(tx as ExtendedPrismaClient)),
+        );
+      try {
+        await post(path, token).expect(404);
+      } finally {
+        transaction.mockRestore();
+      }
+      expect(sawUpdate).toBe(true);
+      const stored = await asUser(org, me, () =>
+        api.prisma.client.inAppNotification.findFirst({ where: { ...actor, id } }),
+      );
+      expect(stored).toMatchObject({ readAt: null, dismissedAt: null });
+      expect(await eventsFor(org)).toEqual([]);
+
+      const first = await post(path, token).expect(200);
+      const repeat = await post(path, token).expect(200);
+      expect(first.body.state).toBe(action === 'read' ? 'READ' : 'DISMISSED');
+      expect(repeat.body).toEqual(first.body);
+      expect((await eventsFor(org)).map(({ row }) => row.eventName)).toEqual([
+        action === 'read' ? 'NOTIFICATION_READ' : 'NOTIFICATION_DISMISSED',
+      ]);
+    },
+  );
 
   it('publishes NOTIFICATION_READ when a read actually moves the row', async () => {
     const org = organization();
