@@ -319,7 +319,9 @@ export function WalletScreen({
           that the provider is unknown — never an unlabelled balance. */}
       <DemoModeNotice mode={demoModeOf(provider)} />
       {demoModeOf(provider) === 'UNKNOWN' ? (
-        <p role="status" className="text-sm text-content-muted">اطلاعات پرداخت موقتاً در دسترس نیست.</p>
+        <p role="status" className="text-sm text-content-muted">
+          اطلاعات پرداخت موقتاً در دسترس نیست.
+        </p>
       ) : null}
 
       {wallet.kind === 'FORBIDDEN' ? <NoAccessState /> : null}

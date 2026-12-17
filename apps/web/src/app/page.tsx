@@ -41,7 +41,13 @@ import {
 } from './nav';
 import styles from './workspace-home.module.css';
 
-const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
+const PLATFORM_WORK = [
+  '/platform',
+  '/platform/organizations',
+  '/work-report',
+  '/organizations',
+  '/help',
+] as const;
 const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
@@ -49,41 +55,60 @@ const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
-  SELLER_OFFERS, SELLER_LOW_STOCK,
-  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
-  '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
-  '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
+  '/marketplace',
+  '/orders',
+  BUYER_RECEIPTS,
+  SUPPLIER_CONFIRMATIONS,
+  SUPPLIER_DISPATCHES,
+  SELLER_OFFERS,
+  SELLER_LOW_STOCK,
+  '/procurement/demands',
+  AGGREGATIONS,
+  BUYER_RFQS,
+  SUPPLIER_INVITATIONS,
+  PUBLISHED_INVITATIONS,
+  '/suppliers',
+  '/inventory',
+  INCOMING_SHIPMENTS,
+  '/returns',
+  '/assets',
+  '/usage',
+  '/organizations',
+  '/projects',
+  '/maintenance',
+  '/drivers',
+  '/help',
 ] as const;
 
-const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)[number], string> = {
-  '/platform': 'وضعیت سراسری و مدیریت سامانه',
-  '/platform/organizations': 'فهرست و پروندهٔ سازمان‌ها',
-  '/work-report': 'مشاهده و پیگیری فعالیت‌ها',
-  '/organizations': 'اعضا، نقش‌ها و پروندهٔ سازمان',
-  '/assets': 'فهرست و پروندهٔ ماشین‌آلات',
-  '/usage': 'مرور و ثبت کارکرد ماشین‌آلات',
-  '/projects': 'مشاهده و پیگیری پروژه‌ها',
-  '/inventory': 'انبارها و موجودی کالاها',
-  [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
-  '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
-  '/orders': 'مشاهده و پیگیری سفارش‌ها',
-  [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
-  [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
-  [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
-  [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
-  [SELLER_LOW_STOCK]: 'پیشنهادهای منتشرشده با موجودی کمتر از حداقل سفارش',
-  '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
-  [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
-  [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
-  [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
-  [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
-  '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
-  '/returns': 'پیگیری درخواست‌های بازگشت کالا',
-  '/maintenance': 'برنامه و سوابق نگهداری',
-  '/drivers': 'راننده‌ها و تخصیص ماشین‌آلات',
-  '/help': 'راهنمای کار با بخش‌های سامانه',
-};
+const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)[number], string> =
+  {
+    '/platform': 'وضعیت سراسری و مدیریت سامانه',
+    '/platform/organizations': 'فهرست و پروندهٔ سازمان‌ها',
+    '/work-report': 'مشاهده و پیگیری فعالیت‌ها',
+    '/organizations': 'اعضا، نقش‌ها و پروندهٔ سازمان',
+    '/assets': 'فهرست و پروندهٔ ماشین‌آلات',
+    '/usage': 'مرور و ثبت کارکرد ماشین‌آلات',
+    '/projects': 'مشاهده و پیگیری پروژه‌ها',
+    '/inventory': 'انبارها و موجودی کالاها',
+    [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
+    '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
+    '/orders': 'مشاهده و پیگیری سفارش‌ها',
+    [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
+    [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
+    [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
+    [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
+    [SELLER_LOW_STOCK]: 'پیشنهادهای منتشرشده با موجودی کمتر از حداقل سفارش',
+    '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
+    [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
+    [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
+    [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
+    [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
+    '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
+    '/returns': 'پیگیری درخواست‌های بازگشت کالا',
+    '/maintenance': 'برنامه و سوابق نگهداری',
+    '/drivers': 'راننده‌ها و تخصیص ماشین‌آلات',
+    '/help': 'راهنمای کار با بخش‌های سامانه',
+  };
 
 export const dynamic = 'force-dynamic';
 
@@ -108,20 +133,26 @@ export default async function HomePage() {
   const roles = sessionRoles(session) ?? [];
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const navigation = visiblePortalNavigation(session);
-  const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
-  const overviewRequests = actingOrganization ? [
-    {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
-    {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
-    {href:'/inventory', label:'انبارها', read:fetchWarehouses},
-  ].filter(({ href }) => visibleDestinations.has(href)) : [];
+  const visibleDestinations = new Set(
+    navigation.map(({ destination, href }) => destination ?? href),
+  );
+  const overviewRequests = actingOrganization
+    ? [
+        { href: '/assets', label: 'ماشین‌آلات', read: fetchAssets },
+        { href: '/projects', label: 'پروژه‌های عمرانی', read: fetchProjects },
+        { href: '/inventory', label: 'انبارها', read: fetchWarehouses },
+      ].filter(({ href }) => visibleDestinations.has(href))
+    : [];
   const [result, province, overview] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
-    Promise.all(overviewRequests.map(async ({ href, label, read }) => {
-      const response = await read(session);
-      if (response.kind !== 'OK') return null;
-      return { href, label, count: response.data.items.length, more: response.data.hasMore };
-    })),
+    Promise.all(
+      overviewRequests.map(async ({ href, label, read }) => {
+        const response = await read(session);
+        if (response.kind !== 'OK') return null;
+        return { href, label, count: response.data.items.length, more: response.data.hasMore };
+      }),
+    ),
   ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
@@ -130,15 +161,21 @@ export default async function HomePage() {
     !membershipName && actingOrganization && visibleDestinations.has('/organizations')
       ? await fetchOrganization(session, actingOrganization)
       : null;
-  const organizationName = membershipName ??
-    (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
+  const organizationName =
+    membershipName ??
+    (organization?.kind === 'OK' && organization.data.id === actingOrganization
+      ? organization.data.name
+      : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const seller = visibleDestinations.has(SELLER_OFFERS);
   const queues = new Map<string, { href: string; label: string }>();
   if (actingOrganization && visibleDestinations.has('/orders')) {
     if (canPlaceOrder(roles)) {
       queues.set(BUYER_RECEIPTS, {
-        href: pageHref(session, '/orders', { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' }),
+        href: pageHref(session, '/orders', {
+          role: 'BUYER',
+          status: 'AWAITING_RECEIPT_CONFIRMATION',
+        }),
         label: 'سفارش‌های در انتظار تأیید دریافت',
       });
     }
@@ -167,23 +204,33 @@ export default async function HomePage() {
   }
   // Filtered queues must not displace the full RFQ lists or other shortcuts.
   const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size;
-  const shortcuts = workOrder.flatMap(href => {
-    const item = queues.get(href) ?? navigation.find(entry => (entry.destination ?? entry.href) === href);
-    if (!item) return [];
-    const label = href === '/marketplace' ? 'بازارگاه قطعات'
-      : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
-    return [{ ...item, destination: href, label }];
-  }).slice(0, shortcutLimit);
-  const scopeName = organizationName ?? (
-    actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا'
-  );
+  const shortcuts = workOrder
+    .flatMap((href) => {
+      const item =
+        queues.get(href) ?? navigation.find((entry) => (entry.destination ?? entry.href) === href);
+      if (!item) return [];
+      const label =
+        href === '/marketplace'
+          ? 'بازارگاه قطعات'
+          : href === '/procurement/demands'
+            ? 'خرید تجمیعی'
+            : item.label;
+      return [{ ...item, destination: href, label }];
+    })
+    .slice(0, shortcutLimit);
+  const scopeName =
+    organizationName ??
+    (actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا');
 
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
         <TopBar
-          organizationName={organizationName ?? (actingOrganization ? 'سازمان فعال' : actingOrganizationLabel(session))}
+          organizationName={
+            organizationName ??
+            (actingOrganization ? 'سازمان فعال' : actingOrganizationLabel(session))
+          }
           logoutCsrfToken={session.csrfToken}
         />
       }
@@ -192,7 +239,9 @@ export default async function HomePage() {
       {isPlatform ? (
         <>
           <header className="flex flex-wrap items-center justify-between gap-2 text-content">
-            <h1 className="flex items-center gap-2 text-xl font-bold"><LayoutGrid size={18} aria-hidden /> خانه</h1>
+            <h1 className="flex items-center gap-2 text-xl font-bold">
+              <LayoutGrid size={18} aria-hidden /> خانه
+            </h1>
             {result.kind === 'USER' && <IsolatedText>{displayName(result.user)}</IsolatedText>}
             <Presentation />
           </header>
@@ -201,10 +250,15 @@ export default async function HomePage() {
       ) : (
         <header className={styles.hero}>
           <div className={styles.heroContent}>
-            <h1 className={styles.eyebrow}><LayoutGrid size={18} aria-hidden /> خانه</h1>
+            <h1 className={styles.eyebrow}>
+              <LayoutGrid size={18} aria-hidden /> خانه
+            </h1>
             <p className={styles.scopeName}>{scopeName}</p>
             {result.kind === 'USER' ? (
-              <p className={styles.welcome}><UserRound size={17} aria-hidden /> <IsolatedText>{displayName(result.user)}</IsolatedText></p>
+              <p className={styles.welcome}>
+                <UserRound size={17} aria-hidden />{' '}
+                <IsolatedText>{displayName(result.user)}</IsolatedText>
+              </p>
             ) : null}
           </div>
           <div className={styles.network} aria-hidden="true" />
@@ -214,7 +268,9 @@ export default async function HomePage() {
       {result.kind === 'USER' && !actingOrganization && !isPlatform ? (
         <Alert tone="info">
           دسترسی به بخش‌های عملیاتی به عضویت سازمانی نیاز دارد.{' '}
-          <Link href="/help" className="font-semibold underline underline-offset-4">راهنمای دسترسی</Link>
+          <Link href="/help" className="font-semibold underline underline-offset-4">
+            راهنمای دسترسی
+          </Link>
         </Alert>
       ) : null}
 
@@ -225,9 +281,9 @@ export default async function HomePage() {
         <ErrorState correlationId={result.correlationId} code="CONTRACT_MISMATCH" />
       ) : null}
 
-      {overview.some(item => item !== null) ? (
+      {overview.some((item) => item !== null) ? (
         <ul className={styles.overview} aria-label="خلاصهٔ سازمان">
-          {overview.map(item => {
+          {overview.map((item) => {
             if (!item) return null;
             const Icon = portalNavAppearance(item.href)?.icon;
             const count = item.count.toLocaleString('fa-IR');
@@ -246,15 +302,26 @@ export default async function HomePage() {
 
       {shortcuts.length > 0 ? (
         <section className={styles.shortcuts} aria-labelledby="home-shortcuts">
-          <h2 id="home-shortcuts" className="text-lg font-bold text-content">دسترسی سریع</h2>
+          <h2 id="home-shortcuts" className="text-lg font-bold text-content">
+            دسترسی سریع
+          </h2>
           <ul className={styles.shortcutGrid}>
             {shortcuts.map(({ href, label, destination }) => {
-              const Icon = queues.has(destination) ? ClipboardCheck : portalNavAppearance(destination)?.icon;
+              const Icon = queues.has(destination)
+                ? ClipboardCheck
+                : portalNavAppearance(destination)?.icon;
               const descriptionId = `shortcut-${destination.replace(/^\//, '').replace(/[^a-z0-9-]/g, '-')}`;
               return (
                 <li key={href}>
-                  <Link href={href} className={styles.shortcut} aria-label={label} aria-describedby={descriptionId}>
-                    <span className={styles.shortcutIcon}>{Icon ? <Icon size={22} strokeWidth={1.8} aria-hidden /> : null}</span>
+                  <Link
+                    href={href}
+                    className={styles.shortcut}
+                    aria-label={label}
+                    aria-describedby={descriptionId}
+                  >
+                    <span className={styles.shortcutIcon}>
+                      {Icon ? <Icon size={22} strokeWidth={1.8} aria-hidden /> : null}
+                    </span>
                     <span className={styles.shortcutText}>
                       <strong>{label}</strong>
                       <small id={descriptionId}>{WORK_DESCRIPTION[destination]}</small>
@@ -270,15 +337,29 @@ export default async function HomePage() {
 
       {result.kind === 'USER' ? (
         <div className={styles.detailGrid}>
-          <Section headingId="account" title={<span className={styles.sectionTitle}><UserRound size={19} aria-hidden /> حساب شما</span>}>
+          <Section
+            headingId="account"
+            title={
+              <span className={styles.sectionTitle}>
+                <UserRound size={19} aria-hidden /> حساب شما
+              </span>
+            }
+          >
             <dl className={styles.account}>
               <div>
                 <dt>نام کاربری</dt>
-                <dd><Identifier>{result.user.username}</Identifier></dd>
+                <dd>
+                  <Identifier>{result.user.username}</Identifier>
+                </dd>
               </div>
               <div>
                 <dt>وضعیت حساب</dt>
-                <dd><StatusBadge status={result.user.status} label={userStatusLabel(result.user.status)} /></dd>
+                <dd>
+                  <StatusBadge
+                    status={result.user.status}
+                    label={userStatusLabel(result.user.status)}
+                  />
+                </dd>
               </div>
             </dl>
           </Section>
@@ -293,7 +374,11 @@ export default async function HomePage() {
           >
             {roles.length > 0 ? (
               <ul className="flex flex-wrap gap-2">
-                {roles.map(role => <li key={role} className={styles.role}>{roleLabel(role)}</li>)}
+                {roles.map((role) => (
+                  <li key={role} className={styles.role}>
+                    {roleLabel(role)}
+                  </li>
+                ))}
               </ul>
             ) : (
               <Alert tone="info" title="نقشی در این سازمان ثبت نشده">

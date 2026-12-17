@@ -217,7 +217,8 @@ export async function fetchReturnReversal(
         row.returnRequestId === returnRequestId &&
         row.payerOrganizationId === organizationId &&
         row.payerOrganizationId !== row.payeeOrganizationId &&
-        (row.outcome.status !== 'APPLIED' || BigInt(row.outcome.grossMinor) <= BigInt(row.grossAmountMinor)),
+        (row.outcome.status !== 'APPLIED' ||
+          BigInt(row.outcome.grossMinor) <= BigInt(row.grossAmountMinor)),
       { when: ({ issues }) => issues.length === 0 },
     ),
   );

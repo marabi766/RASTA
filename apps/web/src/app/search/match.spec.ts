@@ -51,12 +51,14 @@ describe('searchEntries', () => {
 });
 
 it('matches a record identifier typed with Persian digits or without its punctuation', () => {
-  const records = [{
-    id: 'asset:AST-NO-2026',
-    title: 'ماشین',
-    href: '/assets/AST-NO-2026',
-    group: 'asset',
-    identifier: 'AST-NO-2026',
-  }] as const;
+  const records = [
+    {
+      id: 'asset:AST-NO-2026',
+      title: 'ماشین',
+      href: '/assets/AST-NO-2026',
+      group: 'asset',
+      identifier: 'AST-NO-2026',
+    },
+  ] as const;
   expect(searchEntries(records, 'astno۲۰۲۶')).toEqual(records);
 });

@@ -5,14 +5,16 @@ import { createHmac } from 'node:crypto';
 export function signedTopUp(
   body: Record<string, unknown>,
   ...binding:
-    | [context: {
-        bearer: string;
-        organizationId: string;
-        subject: string;
-        walletId: string;
-        submissionId: string;
-        issuer?: string;
-      }]
+    | [
+        context: {
+          bearer: string;
+          organizationId: string;
+          subject: string;
+          walletId: string;
+          submissionId: string;
+          issuer?: string;
+        },
+      ]
     | [
         token: string,
         organizationId: string,

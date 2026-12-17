@@ -120,10 +120,17 @@ function bindResult(
 ): string {
   if (!resultId || resultId.trim() !== resultId || resultId.includes(':')) throw invalidReplay();
   if (requestHash === undefined) {
-    const checksum = hashRequestBody({ organizationId: getOrganizationId(), endpoint, key, resultId });
+    const checksum = hashRequestBody({
+      organizationId: getOrganizationId(),
+      endpoint,
+      key,
+      resultId,
+    });
     return LEGACY_RESULT_PREFIX + resultId + ':' + checksum;
   }
-  return RESULT_PREFIX + resultId + ':' + resultBinding(endpoint, key, requestHash, status, resultId);
+  return (
+    RESULT_PREFIX + resultId + ':' + resultBinding(endpoint, key, requestHash, status, resultId)
+  );
 }
 
 /** A completed claim remains pinned on corruption. Never log the body or key. */
@@ -618,7 +625,16 @@ export class IdempotencyStore {
       result = await work(async (tx, response, resultId) => {
         binding = receipt?.binding(response);
         const view = binding ? { ...response, binding } : response;
-        await this.complete(tx, endpoint, key, claim.token, successStatus, view, resultId, requestHash);
+        await this.complete(
+          tx,
+          endpoint,
+          key,
+          claim.token,
+          successStatus,
+          view,
+          resultId,
+          requestHash,
+        );
         recorded = true;
       });
     } catch (error) {

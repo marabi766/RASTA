@@ -1,6 +1,17 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FolderKanban, Inbox, LayoutGrid, Package, Search, ShoppingCart, Truck } from 'lucide-react';
+import {
+  Archive,
+  ArrowLeft,
+  Building2,
+  FolderKanban,
+  Inbox,
+  LayoutGrid,
+  Package,
+  Search,
+  ShoppingCart,
+  Truck,
+} from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -55,11 +66,13 @@ export function SearchPanel({
             maxLength={MAX_SEARCH_LENGTH}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={loaded.some(({ group }) => group === 'order')
-              ? 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا'
-              : loaded.some(({ group }) => group === 'product')
-              ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'
-              : 'مثلاً نام یک ماشین، پروژه یا سازمان'}
+            placeholder={
+              loaded.some(({ group }) => group === 'order')
+                ? 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا'
+                : loaded.some(({ group }) => group === 'product')
+                  ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'
+                  : 'مثلاً نام یک ماشین، پروژه یا سازمان'
+            }
             className="w-full rounded-xl border border-border-strong bg-surface-raised py-3 ps-12 pe-4 text-base text-content placeholder:text-content-muted"
           />
         </label>
@@ -68,11 +81,14 @@ export function SearchPanel({
         </p>
       </div>
       {!organizationsAvailable ? (
-        <Alert tone="warning">فهرست سازمان‌ها بارگیری نشد. جست‌وجوی بخش‌ها همچنان در دسترس است.</Alert>
+        <Alert tone="warning">
+          فهرست سازمان‌ها بارگیری نشد. جست‌وجوی بخش‌ها همچنان در دسترس است.
+        </Alert>
       ) : null}
       {unavailable.length > 0 ? (
         <Alert tone="warning">
-          {unavailable.map(({ label }) => label).join('، ')} بارگیری نشد. جست‌وجو در منابع دیگر در دسترس است.
+          {unavailable.map(({ label }) => label).join('، ')} بارگیری نشد. جست‌وجو در منابع دیگر در
+          دسترس است.
         </Alert>
       ) : null}
       {loaded.length > 0 ? (
@@ -81,7 +97,9 @@ export function SearchPanel({
           <ul className="flex flex-wrap gap-x-4 gap-y-1">
             {loaded.map(({ group, label, href, count, limited }) => (
               <li key={group}>
-                {results.some((entry) => entry.group === 'module' && entry.href === href) ? label : (
+                {results.some((entry) => entry.group === 'module' && entry.href === href) ? (
+                  label
+                ) : (
                   <Link
                     href={href}
                     prefetch={isMarketplaceRecord(group) ? false : null}
@@ -90,7 +108,8 @@ export function SearchPanel({
                     {label}
                   </Link>
                 )}
-                {' · '}{toPersianDigits(String(count))} رکورد{limited ? ' از فهرست' : ''}
+                {' · '}
+                {toPersianDigits(String(count))} رکورد{limited ? ' از فهرست' : ''}
               </li>
             ))}
           </ul>
@@ -117,9 +136,13 @@ export function SearchPanel({
                     >
                       <Icon className="size-5 shrink-0 text-accent-on-surface" aria-hidden="true" />
                       <span className="min-w-0 flex-1 break-words">
-                        <span className="block font-bold text-content" dir="auto">{entry.title}</span>
+                        <span className="block font-bold text-content" dir="auto">
+                          {entry.title}
+                        </span>
                         {entry.description ? (
-                          <span className="block text-sm text-content-muted">{entry.description}</span>
+                          <span className="block text-sm text-content-muted">
+                            {entry.description}
+                          </span>
                         ) : null}
                         {entry.identifier ? (
                           <span className="block break-all text-xs text-content-muted">
@@ -127,7 +150,10 @@ export function SearchPanel({
                           </span>
                         ) : null}
                       </span>
-                      <ArrowLeft className="size-4 shrink-0 text-content-muted" aria-hidden="true" />
+                      <ArrowLeft
+                        className="size-4 shrink-0 text-content-muted"
+                        aria-hidden="true"
+                      />
                     </Link>
                   </li>
                 ))}

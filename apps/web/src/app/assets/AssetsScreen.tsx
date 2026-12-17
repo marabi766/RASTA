@@ -218,12 +218,14 @@ export function AssetsScreen({ result, query, registerForm }: AssetsScreenProps)
       <PageHeader
         title="ماشین‌آلات"
         description="دارایی‌های ثبت‌شدهٔ سازمان فعال شما، با وضعیت بهره‌برداری هر کدام."
-        actions={registerForm ? (
-          <ButtonLink href="#register-asset">
-            <Plus size={18} aria-hidden />
-            ثبت ماشین جدید
-          </ButtonLink>
-        ) : undefined}
+        actions={
+          registerForm ? (
+            <ButtonLink href="#register-asset">
+              <Plus size={18} aria-hidden />
+              ثبت ماشین جدید
+            </ButtonLink>
+          ) : undefined
+        }
       />
 
       <Section headingId="filters" title="پالایش">

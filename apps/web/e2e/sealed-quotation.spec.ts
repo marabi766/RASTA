@@ -150,7 +150,9 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
       shortcuts.getByRole('link', { name: 'دعوت‌نامه‌های استعلام قیمت', exact: true }),
     ).toHaveAttribute('href', /^\/procurement\/discovery\?view=supplier&ctx=[\w-]+$/);
     await shortcuts.getByRole('link', published).click();
-    await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue('PUBLISHED');
+    await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue(
+      'PUBLISHED',
+    );
     await supplier.locator('main a[href*="' + detail + '"]').click({ timeout: 15000 });
 
     await supplier.getByLabel(/قیمت واحد/).fill('۳۰۰۲۳۹۹۷۵۱۵۸۰۳۳۱', { timeout: 5000 });

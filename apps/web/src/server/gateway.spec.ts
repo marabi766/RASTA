@@ -127,18 +127,15 @@ describe('the portal may call the gateway and nothing else', () => {
     '/v1/../../portal-other/v1/users/me',
     '//other.test/v1/users/me',
     GATEWAY + '/v1/users/me',
-  ])(
-    'refuses an out-of-scope target before sending credentials to %s',
-    async (path) => {
-      const baseUrl = MOUNT + '/';
-      const fetchImpl = jest.fn(async () => new Response('{}'));
-      await expect(
-        callGateway({ baseUrl, path, credential: CREDENTIAL, fetchImpl }),
-      ).rejects.toBeInstanceOf(GatewayOriginError);
-      expect(fetchImpl).not.toHaveBeenCalled();
-      expect(() => gatewayUrl(baseUrl, path)).toThrow(GatewayOriginError);
-    },
-  );
+  ])('refuses an out-of-scope target before sending credentials to %s', async (path) => {
+    const baseUrl = MOUNT + '/';
+    const fetchImpl = jest.fn(async () => new Response('{}'));
+    await expect(
+      callGateway({ baseUrl, path, credential: CREDENTIAL, fetchImpl }),
+    ).rejects.toBeInstanceOf(GatewayOriginError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(() => gatewayUrl(baseUrl, path)).toThrow(GatewayOriginError);
+  });
 });
 
 describe('provincial economic access', () => {
@@ -214,7 +211,13 @@ describe('provincial economic access', () => {
           ['GET', '/v1/commissions/rules', economic],
           ['GET', '/v1/ledger/accounts', economic],
           ['GET', '/v1/ledger/accounts', economic, MOUNT],
-          ['POST', '/v1/payment-intents/P1/refund', economic, MOUNT + '/', { reason: 'test refund' }],
+          [
+            'POST',
+            '/v1/payment-intents/P1/refund',
+            economic,
+            MOUNT + '/',
+            { reason: 'test refund' },
+          ],
           ['GET', '/portal/v1/ledger', economic, MOUNT + '/'],
           ['GET', 'v1/%4CEDGER/journals/J1', economic, GATEWAY + '/portal/'],
           ['GET', '/v1/settlements', economic],
@@ -353,21 +356,18 @@ describe('what goes on the wire', () => {
       pending.replace('registration', '%72egistration'),
       '/portal' + pending + '&limit=50',
       '/portal' + pending.replace('registration', '%72egistration'),
-    ])(
-      'requires an exact path and query for mounted platform GET %s',
-      async (path) => {
-        const { impl, calls } = fakeFetch(new Response('{}'));
-        await expect(
-          callGateway({
-            baseUrl: MOUNT,
-            path,
-            credential: platformCredential({ organizationId: null, accessToken: platform }),
-            fetchImpl: impl,
-          }),
-        ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
-        expect(calls).toHaveLength(0);
-      },
-    );
+    ])('requires an exact path and query for mounted platform GET %s', async (path) => {
+      const { impl, calls } = fakeFetch(new Response('{}'));
+      await expect(
+        callGateway({
+          baseUrl: MOUNT,
+          path,
+          credential: platformCredential({ organizationId: null, accessToken: platform }),
+          fetchImpl: impl,
+        }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+      expect(calls).toHaveLength(0);
+    });
 
     it('refuses a mounted tenant write to the registration list before fetch', async () => {
       const { impl, calls } = fakeFetch(new Response('{}'));
@@ -414,7 +414,12 @@ describe('what goes on the wire', () => {
       [directory, null, platform, platformCredential],
       [directory + '?membersAfter=M_2&pendingAfter=P_2', ORG, assigned, platformCredential],
       [pending, null, platform, platformCredential],
-      [pending + '&cursor=next_2', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), platformCredential],
+      [
+        pending + '&cursor=next_2',
+        ORG,
+        actingAccessToken(ORG, ['OPERATOR'], globalAdmin),
+        platformCredential,
+      ],
       ['/v1/organizations?limit=100', null, platform, platformCredential],
       [
         '/v1/organizations/ORG-B',
@@ -442,7 +447,10 @@ describe('what goes on the wire', () => {
     );
 
     it('refuses to issue credentials when a forged global role is the only tenant grant', () => {
-      const session = { organizationId: ORG, accessToken: actingAccessToken(ORG, ['SYSTEM_ADMIN']) };
+      const session = {
+        organizationId: ORG,
+        accessToken: actingAccessToken(ORG, ['SYSTEM_ADMIN']),
+      };
       for (const issue of [personalCredential, platformCredential, tenantCredential]) {
         expect(() => issue(session)).toThrow(UnresolvedSessionOrganization);
       }

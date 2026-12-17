@@ -37,7 +37,8 @@ export default async function PendingMembershipsPage({
 
   const params = await pageParams(session, searchParams);
   const report = await fetchPendingMemberships(session, params);
-  const showFirst = report.kind === 'UNAVAILABLE' || (report.kind === 'OK' && params.cursor !== undefined);
+  const showFirst =
+    report.kind === 'UNAVAILABLE' || (report.kind === 'OK' && params.cursor !== undefined);
   const nextCursor = report.kind === 'OK' ? report.nextCursor : null;
   return (
     <AppShell
@@ -85,10 +86,14 @@ export default async function PendingMembershipsPage({
         {showFirst || nextCursor ? (
           <nav aria-label="صفحه‌های درخواست عضویت" className="flex flex-wrap gap-3">
             {showFirst ? (
-              <ButtonLink href={PENDING_MEMBERSHIPS_PATH} tone="secondary">ابتدای فهرست</ButtonLink>
+              <ButtonLink href={PENDING_MEMBERSHIPS_PATH} tone="secondary">
+                ابتدای فهرست
+              </ButtonLink>
             ) : null}
             {nextCursor ? (
-              <ButtonLink href={pageHref(session, PENDING_MEMBERSHIPS_PATH, { cursor: nextCursor })}>
+              <ButtonLink
+                href={pageHref(session, PENDING_MEMBERSHIPS_PATH, { cursor: nextCursor })}
+              >
                 صفحهٔ بعد
               </ButtonLink>
             ) : null}

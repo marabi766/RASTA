@@ -636,7 +636,12 @@ describe('recording an insurance policy, an inspection or a document reference u
     const before = await footprint(route);
     const stored = await asActor(manager, () =>
       prisma.client.idempotencyKey.findFirstOrThrow({
-        where: { organizationId: org.a, endpoint: RECORD_POLICY_ENDPOINT, key: k, state: 'COMPLETED' },
+        where: {
+          organizationId: org.a,
+          endpoint: RECORD_POLICY_ENDPOINT,
+          key: k,
+          state: 'COMPLETED',
+        },
         select: { responseBody: true },
       }),
     );

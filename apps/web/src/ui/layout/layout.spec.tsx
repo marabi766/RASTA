@@ -98,7 +98,9 @@ describe('TopBar', () => {
     expect(logout.querySelector('svg')).toBeInTheDocument();
     expect(logout.closest('form')).toHaveAttribute('method', 'post');
     expect(logout.closest('form')).toHaveAttribute('action', '/auth/logout');
-    expect(logout.closest('form')?.querySelector('input[name="csrf"]')).toHaveValue('session-token');
+    expect(logout.closest('form')?.querySelector('input[name="csrf"]')).toHaveValue(
+      'session-token',
+    );
   });
 });
 

@@ -13,10 +13,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { TransactionDetailScreen } from './TransactionDetailScreen';
-import {
-  actingScope,
-  sessionAuthority,
-} from '@/server/session-organization';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { pageParams } from '@/server/page-context';
 
 /**
@@ -72,7 +69,10 @@ export default async function TransactionPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/wallet" />}
     >

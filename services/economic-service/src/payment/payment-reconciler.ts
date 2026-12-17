@@ -265,7 +265,10 @@ export class PaymentReconciler {
     try {
       const said = await workerOperation(() => this.provider.getRefundStatus({ ...query }));
       assertWorkerActive();
-      if (this.provider.simulated !== simulated || !matchesSimulatedProvider(intent, this.provider)) {
+      if (
+        this.provider.simulated !== simulated ||
+        !matchesSimulatedProvider(intent, this.provider)
+      ) {
         return 'PROVIDER_MISMATCH';
       }
       const reply = refundStatusSchema.safeParse(said);

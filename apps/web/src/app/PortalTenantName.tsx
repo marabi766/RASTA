@@ -6,12 +6,12 @@ import { actingOrganizationId, actingOrganizationLabel } from '@/server/session-
 
 const ACTIVE_ORGANIZATION = 'سازمان فعال';
 
-async function OrganizationName({session, id}: {session: WebSession; id: string}) {
+async function OrganizationName({ session, id }: { session: WebSession; id: string }) {
   const result = await fetchOrganization(session, id);
   return result.kind === 'OK' && result.data.id === id ? result.data.name : ACTIVE_ORGANIZATION;
 }
 
-export function PortalTenantName({session}: {session: WebSession}) {
+export function PortalTenantName({ session }: { session: WebSession }) {
   const id = actingOrganizationId(session);
   if (!id) return actingOrganizationLabel(session);
 

@@ -60,7 +60,9 @@ export function FleetInsightsScreen({
         <form method="get" action={FLEET_INSIGHTS_HREF} className={styles.filter}>
           <ContextField context={context} />
           <div className="grid gap-1.5">
-            <label htmlFor="fleet-start" className="text-sm font-medium text-content">از تاریخ</label>
+            <label htmlFor="fleet-start" className="text-sm font-medium text-content">
+              از تاریخ
+            </label>
             <JalaliDateInput
               id="fleet-start"
               type="date"
@@ -71,7 +73,9 @@ export function FleetInsightsScreen({
             />
           </div>
           <div className="grid gap-1.5">
-            <label htmlFor="fleet-end" className="text-sm font-medium text-content">تا تاریخ</label>
+            <label htmlFor="fleet-end" className="text-sm font-medium text-content">
+              تا تاریخ
+            </label>
             <JalaliDateInput
               id="fleet-end"
               type="date"

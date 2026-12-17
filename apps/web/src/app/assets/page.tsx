@@ -13,10 +13,7 @@ import { AssetsScreen } from './AssetsScreen';
 import { releaseUnresolvedAssetRegistration } from './actions';
 import { UnresolvedRegistrationNotice } from '@/app/UnresolvedRegistrationNotice';
 import { RegisterAssetForm } from './RegisterAssetForm';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -71,7 +68,10 @@ export default async function AssetsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >

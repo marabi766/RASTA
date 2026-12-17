@@ -183,7 +183,10 @@ export function portalNavFor(options: {
   return [...items.slice(0, index), SETTLEMENTS_NAV_ITEM, ...items.slice(index)];
 }
 
-export const FLEET_INSIGHTS_NAV_ITEM: SidebarItem = { href: '/fleet-insights', label: 'تحلیل ناوگان' };
+export const FLEET_INSIGHTS_NAV_ITEM: SidebarItem = {
+  href: '/fleet-insights',
+  label: 'تحلیل ناوگان',
+};
 export const PLATFORM_ORGANIZATIONS_NAV_ITEM: SidebarItem = {
   href: '/platform/organizations',
   label: 'مدیریت سازمان‌ها',

@@ -82,9 +82,7 @@ async function readOrganizations(session: WebSession): Promise<OrganizationResul
   };
 }
 
-export async function loadSearchCatalog(
-  session: WebSession,
-): Promise<{
+export async function loadSearchCatalog(session: WebSession): Promise<{
   entries: SearchEntry[];
   organizationsAvailable: boolean;
   recordCoverage: SearchRecordCoverage[];
@@ -113,6 +111,6 @@ export async function loadSearchCatalog(
       ...records.flatMap(({ entries }) => entries),
     ],
     organizationsAvailable: organizations?.available ?? false,
-    recordCoverage: records.flatMap(({ coverage }) => coverage ? [coverage] : []),
+    recordCoverage: records.flatMap(({ coverage }) => (coverage ? [coverage] : [])),
   };
 }

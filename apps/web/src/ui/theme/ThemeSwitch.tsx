@@ -166,7 +166,15 @@ export function ThemeSwitch({ iconOnly = false }: { iconOnly?: boolean } = {}) {
           : 'shrink-0 whitespace-nowrap aria-pressed:bg-surface-sunken'
       }
     >
-      {iconOnly ? (theme === 'dark' ? <Sun size={20} aria-hidden /> : <Moon size={20} aria-hidden />) : 'حالت تیره'}
+      {iconOnly ? (
+        theme === 'dark' ? (
+          <Sun size={20} aria-hidden />
+        ) : (
+          <Moon size={20} aria-hidden />
+        )
+      ) : (
+        'حالت تیره'
+      )}
     </Button>
   );
 }

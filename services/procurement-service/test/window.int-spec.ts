@@ -224,10 +224,15 @@ describe('the window of an aggregation', () => {
       const id = first.body.aggregationId as string;
       const stored = () =>
         runWithContext(
-          createSystemContext({ correlationId: key(), organizationId, organizationIds: [organizationId] }),
-          async () => harness.prisma.client.demandAggregation.findFirstOrThrow({
-            where: { organizationId, id },
+          createSystemContext({
+            correlationId: key(),
+            organizationId,
+            organizationIds: [organizationId],
           }),
+          async () =>
+            harness.prisma.client.demandAggregation.findFirstOrThrow({
+              where: { organizationId, id },
+            }),
         );
       const before = await stored();
       const k = key();

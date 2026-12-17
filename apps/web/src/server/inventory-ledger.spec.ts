@@ -468,9 +468,9 @@ describe('the shipments', () => {
     },
   ])('rejects substituted or unauthorized tracking %#', async (body) => {
     const { impl, urls } = answering(body);
-    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT))).toStrictEqual(
-      WITHHELD,
-    );
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT)),
+    ).toStrictEqual(WITHHELD);
     expect(urls).toHaveLength(1);
   });
 
@@ -602,7 +602,6 @@ describe('the shipments', () => {
   });
 });
 
-
 describe('shipment scope across configured roles and pins', () => {
   const admin = reader('ORGANIZATION_ADMIN');
   beforeEach(() => {
@@ -676,7 +675,10 @@ describe('shipment scope across configured roles and pins', () => {
         }),
       };
       expect(
-        await withFetch(answering({ items: [incoming], nextCursor: null, hasMore: false }).impl, () => fetchShipments(session)),
+        await withFetch(
+          answering({ items: [incoming], nextCursor: null, hasMore: false }).impl,
+          () => fetchShipments(session),
+        ),
       ).toEqual(malformed);
       expect(
         await withFetch(answering(SHIPMENT).impl, () => fetchShipment(session, SHIPMENT_ID)),
@@ -748,11 +750,10 @@ describe('shipment scope across configured roles and pins', () => {
     const tracking = answering(trackingBody);
     const gateway: typeof fetch = (url, options) =>
       String(url).endsWith('/tracking') ? tracking.impl(url, options) : detail.impl(url, options);
-    expect(
-      await withFetch(gateway, () => fetchShipmentTracking(admin, SHIPMENT_ID)),
-    ).toMatchObject({ kind: 'OK', data: { shipmentId: SHIPMENT_ID } });
+    expect(await withFetch(gateway, () => fetchShipmentTracking(admin, SHIPMENT_ID))).toMatchObject(
+      { kind: 'OK', data: { shipmentId: SHIPMENT_ID } },
+    );
     expect(detail.urls).toHaveLength(1);
     expect(tracking.urls).toHaveLength(1);
   });
-
 });

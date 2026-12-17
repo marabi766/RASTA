@@ -6,10 +6,7 @@ import { mintSubmissionId } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { DriverDetailScreen } from './DriverDetailScreen';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 
 /**
  * The `/drivers/[id]` route (docs/16 § ۱۶٫۶).
@@ -50,7 +47,10 @@ export default async function DriverDetailPage({ params }: { params: Promise<{ i
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/drivers" />}
     >

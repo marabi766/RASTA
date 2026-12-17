@@ -150,7 +150,10 @@ describe('the machinery list', () => {
       const heading = getByRole('heading', { name: 'ثبت ماشین' });
       expect(getByText('فرم نمونهٔ ثبت ماشین')).toBeInTheDocument();
       const list = getByRole('heading', { name: 'فهرست' });
-      expect(getByRole('link', { name: 'ثبت ماشین جدید' })).toHaveAttribute('href', '#register-asset');
+      expect(getByRole('link', { name: 'ثبت ماشین جدید' })).toHaveAttribute(
+        'href',
+        '#register-asset',
+      );
       expect(list.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
         Node.DOCUMENT_POSITION_FOLLOWING,
       );

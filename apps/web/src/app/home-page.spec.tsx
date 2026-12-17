@@ -54,7 +54,9 @@ jest.mock('@/server/organizations', () => ({
   fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
 }));
 const mockNavigation: { href: string; label: string }[] = [];
-beforeEach(() => { mockNavigation.length = 0; });
+beforeEach(() => {
+  mockNavigation.length = 0;
+});
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
   visiblePortalNavigation: () => mockNavigation,
@@ -91,9 +93,12 @@ async function renderHome() {
 
 describe('the roles list', () => {
   it('names every known role in Persian and shows no raw code', async () => {
-    mockToken.current = tokenFor(Object.keys(ROLE_LABELS).filter(role => role !== 'SYSTEM_ADMIN'), {
-      realm_access: { roles: ['SYSTEM_ADMIN'] },
-    });
+    mockToken.current = tokenFor(
+      Object.keys(ROLE_LABELS).filter((role) => role !== 'SYSTEM_ADMIN'),
+      {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      },
+    );
     user = makeUser();
     const { container } = await renderHome();
     const roles = container.querySelector('#roles, [aria-labelledby="roles"]') as HTMLElement;
@@ -231,7 +236,9 @@ describe('organization purchasing shortcuts', () => {
     expect(links.slice(0, 4).map((a) => a.getAttribute('href'))).toEqual([
       '/marketplace',
       '/orders',
-      expect.stringMatching(/^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/),
+      expect.stringMatching(
+        /^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/,
+      ),
       '/procurement/demands',
     ]);
     expect(links[2]?.getAttribute('aria-label')).toBe('سفارش‌های در انتظار تأیید دریافت');
@@ -241,8 +248,14 @@ describe('organization purchasing shortcuts', () => {
     mockNavigation.push({ href: '/help', label: 'راهنما' });
     user = makeUser();
     const { container } = await renderHome();
-    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]')).toBeNull();
-    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/orders?"]')).toBeNull();
-    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]')).toBeNull();
+    expect(
+      container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/orders?"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]'),
+    ).toBeNull();
   });
 });

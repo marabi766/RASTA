@@ -35,7 +35,10 @@
       const dark = html.dataset.rastaTheme !== 'dark';
       html.dataset.rastaTheme = dark ? 'dark' : 'light';
       theme.setAttribute('aria-pressed', String(dark));
-      document.cookie = 'rasta_theme=' + html.dataset.rastaTheme + '; Path=/; Max-Age=31536000; SameSite=Lax; Secure';
+      document.cookie =
+        'rasta_theme=' +
+        html.dataset.rastaTheme +
+        '; Path=/; Max-Age=31536000; SameSite=Lax; Secure';
     });
     toolbar.append(theme);
     login.append(toolbar);
@@ -56,6 +59,7 @@
     document.body.append(footer);
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, { once: true });
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', mount, { once: true });
   else mount();
 })();

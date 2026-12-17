@@ -1,12 +1,42 @@
 (() => {
   'use strict';
 
-  const symbols = ['0', '1', 'A', 'F', '{', '}', '[', ']', '(', ')', '<', '>', '=>', '::', '//', ';', '=', '+', '*', '&', '%', '#', '_', '!', '|', '?'];
+  const symbols = [
+    '0',
+    '1',
+    'A',
+    'F',
+    '{',
+    '}',
+    '[',
+    ']',
+    '(',
+    ')',
+    '<',
+    '>',
+    '=>',
+    '::',
+    '//',
+    ';',
+    '=',
+    '+',
+    '*',
+    '&',
+    '%',
+    '#',
+    '_',
+    '!',
+    '|',
+    '?',
+  ];
 
   function startRain(panel, variant, grid = false) {
     if (panel.querySelector(':scope > canvas.rasta-rain-layer')) return;
     const canvas = document.createElement('canvas');
-    canvas.className = 'rasta-rain-layer' + (grid ? ' rasta-rain-grid' : '') + (variant === 'intro' ? ' rasta-rain-gutter' : '');
+    canvas.className =
+      'rasta-rain-layer' +
+      (grid ? ' rasta-rain-grid' : '') +
+      (variant === 'intro' ? ' rasta-rain-gutter' : '');
     canvas.setAttribute('aria-hidden', 'true');
     const context = canvas.getContext('2d', { alpha: true });
     if (!context) return;
@@ -38,13 +68,16 @@
         x: 12 + index * columnSpacing,
         y: Math.random() * (size.height + (isIntro ? 350 : 0)),
         speed: 57 + Math.random() * 106,
-        tail: isIntro ? 7 + Math.floor(Math.random() * 11) : Math.ceil(size.height / rowSpacing) + 1,
+        tail: isIntro
+          ? 7 + Math.floor(Math.random() * 11)
+          : Math.ceil(size.height / rowSpacing) + 1,
         seed: Math.floor(Math.random() * symbols.length),
       }));
     }
 
     function clickRipple(event) {
-      if (event.button !== 0 || event.target.closest('input, button, a, select, textarea, label')) return;
+      if (event.button !== 0 || event.target.closest('input, button, a, select, textarea, label'))
+        return;
       const box = canvas.getBoundingClientRect();
       const x = event.clientX - box.left;
       const y = event.clientY - box.top;
@@ -72,7 +105,10 @@
           const raw = column.y - index * rowSpacing;
           const y = isIntro ? raw : ((raw % size.height) + size.height) % size.height;
           if (y < 0 || y > size.height) continue;
-          const character = symbols[(column.seed + index * 7 + (index === 0 ? Math.floor(now / 220) : 0)) % symbols.length];
+          const character =
+            symbols[
+              (column.seed + index * 7 + (index === 0 ? Math.floor(now / 220) : 0)) % symbols.length
+            ];
           const bright = variant === 'green' ? 0.27 : 0.43;
           let shiftX = 0;
           let shiftY = 0;
@@ -85,8 +121,8 @@
             if (Math.abs(distanceFromRing) > 42) continue;
             const strength = Math.exp(-Math.pow(distanceFromRing / 25, 2)) * ripple.strength;
             const push = strength * 27;
-            shiftX += dx / length * push;
-            shiftY += dy / length * push;
+            shiftX += (dx / length) * push;
+            shiftY += (dy / length) * push;
             highlight += strength * 0.35;
           }
           const opacity = Math.min(0.8, 0.035 + bright * (1 - index / column.tail) + highlight);
@@ -97,7 +133,7 @@
       for (const wave of waves) {
         context.beginPath();
         context.arc(wave.x, wave.y, wave.radius, 0, Math.PI * 2);
-        context.strokeStyle = 'rgba(' + ink + ',' + (wave.strength * 0.23) + ')';
+        context.strokeStyle = 'rgba(' + ink + ',' + wave.strength * 0.23 + ')';
         context.lineWidth = 1;
         context.stroke();
       }
@@ -133,11 +169,14 @@
       startRain(portalBrand, 'white');
     }
 
-    const splash = document.querySelector('html[data-rasta-intro="active"] [data-rasta-intro-overlay], .rasta-kc-splash');
+    const splash = document.querySelector(
+      'html[data-rasta-intro="active"] [data-rasta-intro-overlay], .rasta-kc-splash',
+    );
     if (splash && getComputedStyle(splash).visibility !== 'hidden') startRain(splash, 'intro');
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, { once: true });
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', mount, { once: true });
   else mount();
   document.addEventListener('rasta:splash-ready', mount);
 })();

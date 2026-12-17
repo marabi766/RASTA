@@ -350,7 +350,9 @@ describe('nothing outside the boundary reads the stored copy', () => {
     const binding = '\n  const credential = tenantCredential(session);';
     expect(usesSessionCredential('credential,', binding)).toBe(true);
     const nested = '\n  try {\n    const credential = tenantCredential(session);';
-    expect(usesSessionCredential('credential,', nested + '\n    const response = await ')).toBe(true);
+    expect(usesSessionCredential('credential,', nested + '\n    const response = await ')).toBe(
+      true,
+    );
     expect(usesSessionCredential('credential,', nested + '\n  } catch {\n    ')).toBe(false);
     expect(usesSessionCredential('credential,', nested.replace('session', 'other'))).toBe(false);
     expect(usesSessionCredential('credential,', binding.replace('session', 'other'))).toBe(false);

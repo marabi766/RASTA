@@ -28,7 +28,10 @@ export function AppShell({
   className?: string;
 }) {
   return (
-    <div data-rasta-workspace className={cn('flex min-h-screen flex-col bg-surface-base', className)}>
+    <div
+      data-rasta-workspace
+      className={cn('flex min-h-screen flex-col bg-surface-base', className)}
+    >
       <a
         href="#main"
         className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:m-2 focus:rounded-md focus:bg-accent focus:px-4 focus:py-2 focus:text-accent-text"
@@ -38,7 +41,11 @@ export function AppShell({
       {topBar}
       <div className="flex flex-1 flex-col md:flex-row">
         {sidebar}
-        <main id="main" data-workspace-main className="flex min-w-0 flex-1 flex-col gap-6 p-4 md:p-6">
+        <main
+          id="main"
+          data-workspace-main
+          className="flex min-w-0 flex-1 flex-col gap-6 p-4 md:p-6"
+        >
           {children}
         </main>
       </div>

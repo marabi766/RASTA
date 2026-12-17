@@ -24,7 +24,8 @@ it('filters by county, grade and Persian text and resets pagination on each chan
   expect(screen.getAllByRole('link', { name: /اعضای/ })).toHaveLength(2);
   click(/دیگر،/);
   expect(screen.getByRole('link', { name: /اعضای/ })).toHaveAttribute(
-    'href', '/platform/organizations/ORG-TEST-9/members',
+    'href',
+    '/platform/organizations/ORG-TEST-9/members',
   );
   click('درجه مصوب');
   click(/بدون درجه،/);
@@ -47,7 +48,11 @@ it('expands only the requested offices on the compact admin home', () => {
 });
 
 it('keeps links usable without claiming zero pending requests', () => {
-  render(<ProvinceBoard data={{ ...data, pending: null, offices: offices.map(o => ({ ...o, pending: null })) }} />);
+  render(
+    <ProvinceBoard
+      data={{ ...data, pending: null, offices: offices.map((o) => ({ ...o, pending: null })) }}
+    />,
+  );
   expect(screen.getAllByText('نامشخص')).toHaveLength(8);
   expect(screen.queryByRole('button', { name: /درخواست‌های عضویت/ })).toBeNull();
   expect(screen.queryByText(/بدون درخواست/)).toBeNull();
@@ -55,14 +60,17 @@ it('keeps links usable without claiming zero pending requests', () => {
 
 it('omits totals on incomplete directories and retains the management route', () => {
   render(<ProvinceBoard data={null} />);
-  expect(screen.getByRole('link', { name: 'همه سازمان‌ها' })).toHaveAttribute('href', '/platform/organizations');
+  expect(screen.getByRole('link', { name: 'همه سازمان‌ها' })).toHaveAttribute(
+    'href',
+    '/platform/organizations',
+  );
   expect(screen.getByText('فهرست کامل سازمان‌ها در دسترس نیست.')).toBeVisible();
 });
 
 it('offers a sourced map only for the configured outline and shares the county filter', () => {
   const view = render(<ProvinceBoard data={data} />);
   expect(screen.queryByText('نقشه شهرستان‌ها')).toBeNull();
-  const local = offices.map((o, i) => i === 9 ? { ...o, county: 'میبد' } : o);
+  const local = offices.map((o, i) => (i === 9 ? { ...o, county: 'میبد' } : o));
   view.rerender(<ProvinceBoard data={{ ...data, offices: local, map: 'yazd' }} />);
   click('نقشه شهرستان‌ها');
   expect(screen.getByText(/ODbL/)).toBeInTheDocument();

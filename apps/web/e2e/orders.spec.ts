@@ -24,28 +24,35 @@ import { installLiveSession } from './live-session';
 async function installSearchSession(context: BrowserContext, role: string): Promise<void> {
   const issuedAt = Math.floor(Date.now() / 1000);
   const subject = 'search-fixture';
-  const value = sealSession({
-    subject,
-    username: subject,
-    organizationId: LAYOUT_ORGANIZATION,
-    accessToken: actingAccessToken(LAYOUT_ORGANIZATION, [role], { sub: subject }),
-    accessTokenExpiresAt: issuedAt + 3600,
-    refreshToken: 'layout-refresh',
-    csrfToken: newCsrfToken(),
-    issuedAt,
-  }, layoutSessionSecret());
+  const value = sealSession(
+    {
+      subject,
+      username: subject,
+      organizationId: LAYOUT_ORGANIZATION,
+      accessToken: actingAccessToken(LAYOUT_ORGANIZATION, [role], { sub: subject }),
+      accessTokenExpiresAt: issuedAt + 3600,
+      refreshToken: 'layout-refresh',
+      csrfToken: newCsrfToken(),
+      issuedAt,
+    },
+    layoutSessionSecret(),
+  );
   await context.addCookies([
     { name: SESSION_COOKIE, value, url: LAYOUT_ORIGIN, httpOnly: true, sameSite: 'Strict' },
   ]);
 }
 
 test.describe('portal product search', () => {
-  const partsEnabled = process.env.RASTA_PROVINCE_PROFILE === undefined ||
+  const partsEnabled =
+    process.env.RASTA_PROVINCE_PROFILE === undefined ||
     loadProvinceProfile().modules.includes('parts');
   const name = 'شیلنگ هیدرولیک صنعتی فشار قوی نوع 1 با اتصال دوسر فلزی';
   const path = '/marketplace/PRD_01J9ZK4W8Q2M6R1T5V7X3C0001';
 
-  test('a buyer finds a part by name and SKU and opens its comparison', async ({ context, page }) => {
+  test('a buyer finds a part by name and SKU and opens its comparison', async ({
+    context,
+    page,
+  }) => {
     test.skip(!partsEnabled, 'The parts module is disabled');
     await installSearchSession(context, 'PROCUREMENT_USER');
     await page.goto(LAYOUT_ORIGIN + '/search');
@@ -530,12 +537,14 @@ test.describe('direct parts order through receipt', () => {
     await shortcut.click();
     await expect(page).toHaveURL((url) => url.searchParams.get('ctx') === context);
     await expect(
-      main.getByRole('navigation', { name: 'سمت سفارش' })
+      main
+        .getByRole('navigation', { name: 'سمت سفارش' })
         .getByRole('link', { name: queue.side, exact: true }),
     ).toHaveAttribute('aria-current', 'page');
-    await expect(
-      main.getByRole('link', { name: queue.filter, exact: true }),
-    ).toHaveAttribute('aria-current', 'true');
+    await expect(main.getByRole('link', { name: queue.filter, exact: true })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
     const order = main.locator(`a[id="order-${id}"]`);
     if (action === 'verify-empty') {
       await expect(main.getByText('سفارشی با این وضعیت پیدا نشد', { exact: true })).toBeVisible();
@@ -596,10 +605,13 @@ test.describe('direct parts order through receipt', () => {
     await input.fill(id);
     await expect(main.getByText('نتیجه‌ای پیدا نشد', { exact: true })).toBeVisible();
     // Only successfully loaded sources have coverage links.
-    await expect(main.getByRole('link', { name: 'سفارش‌های خرید', exact: true }))
-      .toHaveAttribute('href', '/orders');
-    await expect(main.getByRole('link', { name: 'سفارش‌های دریافتی', exact: true }))
-      .toHaveAttribute('href', `/orders?role=SUPPLIER&ctx=${outsider.context}`);
+    await expect(main.getByRole('link', { name: 'سفارش‌های خرید', exact: true })).toHaveAttribute(
+      'href',
+      '/orders',
+    );
+    await expect(
+      main.getByRole('link', { name: 'سفارش‌های دریافتی', exact: true }),
+    ).toHaveAttribute('href', `/orders?role=SUPPLIER&ctx=${outsider.context}`);
     await expect(main.locator('a[href^="/orders/"]')).toHaveCount(0);
   });
 

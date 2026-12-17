@@ -37,7 +37,9 @@ describe.each([MOUNT, MOUNT + '/'])('gateway readers under %s', (baseUrl) => {
   afterEach(() => jest.restoreAllMocks());
 
   function intercept(data: unknown): (session: WebSession, path: string) => void {
-    const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(data));
+    const transport = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => Response.json(data));
     return (session, path) => {
       expect(transport).toHaveBeenCalledTimes(1);
       const [url, init] = transport.mock.calls[0]!;

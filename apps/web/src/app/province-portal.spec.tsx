@@ -73,7 +73,8 @@ const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
 const registration = '/marketplace/products/new';
 const selling = [...purchase, offers, registration];
-const lowStockQueue = '[aria-labelledby="home-shortcuts"] a[href^="/marketplace/offers?status=LOW_STOCK"]';
+const lowStockQueue =
+  '[aria-labelledby="home-shortcuts"] a[href^="/marketplace/offers?status=LOW_STOCK"]';
 const supplierQueues = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=SUPPLIER&"]';
 const confirmationQueue = `${supplierQueues}[href*="&status=FUNDS_HELD&"]`;
 const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
@@ -97,9 +98,11 @@ async function portal(
   const { loadSearchCatalog } = await import('./search/catalog');
   const { portalNavForSession } = await import('@/server/portal-nav');
   const sellerLinks = (href: string): boolean => href === offers || href === registration;
-  expect(portalNavForSession(actor).map(({ href }) => href).filter(sellerLinks)).toEqual(
-    expected.filter(sellerLinks),
-  );
+  expect(
+    portalNavForSession(actor)
+      .map(({ href }) => href)
+      .filter(sellerLinks),
+  ).toEqual(expected.filter(sellerLinks));
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
   expect(home.querySelectorAll(lowStockQueue)).toHaveLength(expected.includes(offers) ? 1 : 0);
@@ -120,8 +123,11 @@ async function portal(
   const { entries } = await loadSearchCatalog(actor);
   if (orderSearchRole) {
     const { ORDERS_PER_PAGE } = await import('@/server/orders');
-    expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
-      .toEqual([[`/v1/orders?role=${orderSearchRole}&limit=${ORDERS_PER_PAGE}`, actor.organizationId]]);
+    expect(
+      gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]),
+    ).toEqual([
+      [`/v1/orders?role=${orderSearchRole}&limit=${ORDERS_PER_PAGE}`, actor.organizationId],
+    ]);
     gateway.mockClear();
   }
   const hrefs = entries.map(({ href }) => href).filter(journey);
@@ -152,8 +158,13 @@ it.each([
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
   const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
-  expect(Array.from(home.querySelectorAll(supplierQueues), link => link.getAttribute('aria-label')))
-    .toEqual(modules.includes('parts') ? ['سفارش‌های در انتظار تأیید فروشنده', 'سفارش‌های آمادهٔ ارسال'] : []);
+  expect(
+    Array.from(home.querySelectorAll(supplierQueues), (link) => link.getAttribute('aria-label')),
+  ).toEqual(
+    modules.includes('parts')
+      ? ['سفارش‌های در انتظار تأیید فروشنده', 'سفارش‌های آمادهٔ ارسال']
+      : [],
+  );
   expect(home.querySelectorAll(receiptQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
   expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 1 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
@@ -189,46 +200,49 @@ it.each([
     status: undefined,
     empty: 'برای سازمان فعال استعلامی یافت نشد.',
   },
-])('opens only the permitted $side RFQ list with status $status and rechecks saved links', async (scenario) => {
-  const { roles, deniedRoles, link, side, empty, status } = scenario;
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-    provinceId: 'sample',
-    modules: ['procurement', 'rfq'],
-  });
-  const actor = session(roles);
-  const { entries, home } = await portal(actor, [...grouped, link]);
-  const [entry] = searchEntries(entries, 'RFQ');
-  const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
-  if (!href) throw new Error('Missing RFQ navigation');
-  const { searchParams } = new URL(href, 'http://portal.test');
-  const { default: DiscoveryPage } = await import('./procurement/discovery/page');
-  const { callGateway } = await import('@/server/gateway');
-  const { renderToStaticMarkup } = await import('react-dom/server');
-  const gateway = jest.mocked(callGateway);
-  gateway.mockResolvedValueOnce({
-    data: { items: [], nextCursor: null },
-    correlationId: 'rfq-list',
-  });
-  const props = { searchParams: Promise.resolve(Object.fromEntries(searchParams)) };
-  const page = await DiscoveryPage(props);
-  const filter = status ? `&status=${status}` : '';
-  expect(gateway).toHaveBeenCalledTimes(1);
-  expect(gateway).toHaveBeenCalledWith(
-    expect.objectContaining({
-      path: expect.stringMatching(`^/v1/rfqs[?]side=${side}&limit=[0-9]+${filter}$`),
-      credential: expect.objectContaining({ organizationId: actor.organizationId }),
-    }),
-  );
-  const { children } = page.props as { children: React.ReactNode };
-  expect(renderToStaticMarkup(children)).toContain(empty);
+])(
+  'opens only the permitted $side RFQ list with status $status and rechecks saved links',
+  async (scenario) => {
+    const { roles, deniedRoles, link, side, empty, status } = scenario;
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['procurement', 'rfq'],
+    });
+    const actor = session(roles);
+    const { entries, home } = await portal(actor, [...grouped, link]);
+    const [entry] = searchEntries(entries, 'RFQ');
+    const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
+    if (!href) throw new Error('Missing RFQ navigation');
+    const { searchParams } = new URL(href, 'http://portal.test');
+    const { default: DiscoveryPage } = await import('./procurement/discovery/page');
+    const { callGateway } = await import('@/server/gateway');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const gateway = jest.mocked(callGateway);
+    gateway.mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'rfq-list',
+    });
+    const props = { searchParams: Promise.resolve(Object.fromEntries(searchParams)) };
+    const page = await DiscoveryPage(props);
+    const filter = status ? `&status=${status}` : '';
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: expect.stringMatching(`^/v1/rfqs[?]side=${side}&limit=[0-9]+${filter}$`),
+        credential: expect.objectContaining({ organizationId: actor.organizationId }),
+      }),
+    );
+    const { children } = page.props as { children: React.ReactNode };
+    expect(renderToStaticMarkup(children)).toContain(empty);
 
-  gateway.mockClear();
-  mockSession = session(deniedRoles);
-  await expect(DiscoveryPage(props)).rejects.toMatchObject({
-    digest: 'NEXT_HTTP_ERROR_FALLBACK;404',
-  });
-  expect(gateway).not.toHaveBeenCalled();
-});
+    gateway.mockClear();
+    mockSession = session(deniedRoles);
+    await expect(DiscoveryPage(props)).rejects.toMatchObject({
+      digest: 'NEXT_HTTP_ERROR_FALLBACK;404',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   {
@@ -252,78 +266,100 @@ it.each([
     filter: 'در انتظار تأیید دریافت از سوی خریدار',
     selector: receiptQueue,
   },
-])('opens the home $role $status queue only in the issuing organization', async ({ role, status, label, filter, selector }) => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
-  const isBuyer = role === 'BUYER';
-  const activeRole = isBuyer ? 'PROCUREMENT_USER' : 'SUPPLIER';
-  const otherRole = isBuyer ? 'SUPPLIER' : 'PROCUREMENT_USER';
-  const actor = {
-    ...session([activeRole]),
-    accessToken: actingAccessToken('ORG-B', [], {
-      org_ids: ['ORG-A', 'ORG-B'],
-      org_roles: [`ORG-A:${activeRole}`, `ORG-B:${otherRole}`],
-    }),
-  };
-  const { callGateway } = await import('@/server/gateway');
-  const { ORDERS_PER_PAGE } = await import('@/server/orders');
-  const { home } = await portal(actor, isBuyer ? purchase : selling, isBuyer ? 'BUYER' : 'SUPPLIER');
-  expect(home.querySelector(isBuyer ? supplierQueues : receiptQueue)).toBeNull();
-  const link = home.querySelector(selector);
-  expect(link?.getAttribute('aria-label')).toBe(label);
-  const href = link?.getAttribute('href') ?? '';
-  expect(href.split('&ctx=')[0]).toBe(`/orders?role=${role}&status=${status}`);
-  expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
-  expect(href).not.toContain(actor.organizationId);
-  const target = new URL(href, 'http://portal.test');
-  const { default: OrdersPage } = await import('./orders/page');
-  const { renderToStaticMarkup } = await import('react-dom/server');
-  const order = {
-    id: 'ORD_QUEUE',
-    status,
-    buyerOrganizationId: isBuyer ? actor.organizationId : 'ORG-OTHER',
-    supplierOrganizationId: isBuyer ? 'ORG-OTHER' : actor.organizationId,
-    createdAt: '2026-09-19T08:00:00.000Z',
-    totalAmountMinor: '50000',
-    currency: 'IRR',
-    lines: [{
-      offerId: 'OFR_TEST', productId: 'PRD_TEST', productName: 'فیلتر روغن', quantity: 1,
-      unitPriceMinor: '50000', lineTotalMinor: '50000', currency: 'IRR',
-    }],
-  };
-  async function follow(active: WebSession, query: string): Promise<HTMLElement> {
-    mockSession = active;
-    const gateway = jest.mocked(callGateway).mockClear();
-    gateway
-      .mockResolvedValueOnce({ data: { items: [order], nextCursor: null }, correlationId: 'orders' })
-      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
-    const page = await OrdersPage({
-      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+])(
+  'opens the home $role $status queue only in the issuing organization',
+  async ({ role, status, label, filter, selector }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['parts'],
     });
-    const reads = gateway.mock.calls.map(([request]) => request);
-    expect(reads.map(({ path }) => path)).toEqual([
-      `/v1/orders?${query}`,
-      '/v1/wallets/provider/disclosure',
-    ]);
-    for (const { credential } of reads) expect(credential.organizationId).toBe(active.organizationId);
-    const { children } = page.props as { children: React.ReactNode };
-    const queue = document.createElement('div');
-    queue.innerHTML = renderToStaticMarkup(children);
-    return queue;
-  }
+    const isBuyer = role === 'BUYER';
+    const activeRole = isBuyer ? 'PROCUREMENT_USER' : 'SUPPLIER';
+    const otherRole = isBuyer ? 'SUPPLIER' : 'PROCUREMENT_USER';
+    const actor = {
+      ...session([activeRole]),
+      accessToken: actingAccessToken('ORG-B', [], {
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: [`ORG-A:${activeRole}`, `ORG-B:${otherRole}`],
+      }),
+    };
+    const { callGateway } = await import('@/server/gateway');
+    const { ORDERS_PER_PAGE } = await import('@/server/orders');
+    const { home } = await portal(
+      actor,
+      isBuyer ? purchase : selling,
+      isBuyer ? 'BUYER' : 'SUPPLIER',
+    );
+    expect(home.querySelector(isBuyer ? supplierQueues : receiptQueue)).toBeNull();
+    const link = home.querySelector(selector);
+    expect(link?.getAttribute('aria-label')).toBe(label);
+    const href = link?.getAttribute('href') ?? '';
+    expect(href.split('&ctx=')[0]).toBe(`/orders?role=${role}&status=${status}`);
+    expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
+    expect(href).not.toContain(actor.organizationId);
+    const target = new URL(href, 'http://portal.test');
+    const { default: OrdersPage } = await import('./orders/page');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const order = {
+      id: 'ORD_QUEUE',
+      status,
+      buyerOrganizationId: isBuyer ? actor.organizationId : 'ORG-OTHER',
+      supplierOrganizationId: isBuyer ? 'ORG-OTHER' : actor.organizationId,
+      createdAt: '2026-09-19T08:00:00.000Z',
+      totalAmountMinor: '50000',
+      currency: 'IRR',
+      lines: [
+        {
+          offerId: 'OFR_TEST',
+          productId: 'PRD_TEST',
+          productName: 'فیلتر روغن',
+          quantity: 1,
+          unitPriceMinor: '50000',
+          lineTotalMinor: '50000',
+          currency: 'IRR',
+        },
+      ],
+    };
+    async function follow(active: WebSession, query: string): Promise<HTMLElement> {
+      mockSession = active;
+      const gateway = jest.mocked(callGateway).mockClear();
+      gateway
+        .mockResolvedValueOnce({
+          data: { items: [order], nextCursor: null },
+          correlationId: 'orders',
+        })
+        .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+      const page = await OrdersPage({
+        searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      });
+      const reads = gateway.mock.calls.map(([request]) => request);
+      expect(reads.map(({ path }) => path)).toEqual([
+        `/v1/orders?${query}`,
+        '/v1/wallets/provider/disclosure',
+      ]);
+      for (const { credential } of reads)
+        expect(credential.organizationId).toBe(active.organizationId);
+      const { children } = page.props as { children: React.ReactNode };
+      const queue = document.createElement('div');
+      queue.innerHTML = renderToStaticMarkup(children);
+      return queue;
+    }
 
-  const queue = await follow(actor, `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}`);
-  expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe(filter);
-  expect(queue.textContent).toContain(order.id);
-  expect(queue.querySelector(`a[href^="/orders/${order.id}?"]`)?.getAttribute('href'))
-    .toBe(`/orders/${order.id}${target.search}`);
-  const switched = { ...actor, organizationId: 'ORG-B' };
-  const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
-  expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
-  expect(other.textContent).not.toContain(order.id);
-  expect(other.textContent).not.toContain('۵۰٬۰۰۰');
-  const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
-  expect(switchedHome.querySelector(selector)).toBeNull();
-});
+    const queue = await follow(actor, `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}`);
+    expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe(filter);
+    expect(queue.textContent).toContain(order.id);
+    expect(queue.querySelector(`a[href^="/orders/${order.id}?"]`)?.getAttribute('href')).toBe(
+      `/orders/${order.id}${target.search}`,
+    );
+    const switched = { ...actor, organizationId: 'ORG-B' };
+    const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
+    expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
+    expect(other.textContent).not.toContain(order.id);
+    expect(other.textContent).not.toContain('۵۰٬۰۰۰');
+    const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
+    expect(switchedHome.querySelector(selector)).toBeNull();
+  },
+);
 
 it('opens low stock only for the seller organization that issued the shortcut', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
@@ -348,18 +384,24 @@ it('opens low stock only for the seller organization that issued the shortcut', 
 
   async function follow(active: WebSession, path: string): Promise<string | null | undefined> {
     mockSession = active;
-    gateway.mockClear()
+    gateway
+      .mockClear()
       .mockResolvedValueOnce({ data: { items: [], nextCursor: null }, correlationId: 'list' })
       .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
-    const page = await SellerOffersPage({ searchParams: Promise.resolve(Object.fromEntries(searchParams)) });
-    expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId])).toEqual([
+    const page = await SellerOffersPage({
+      searchParams: Promise.resolve(Object.fromEntries(searchParams)),
+    });
+    expect(
+      gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId]),
+    ).toEqual([
       [path, active.organizationId],
       ['/v1/wallets/provider/disclosure', active.organizationId],
     ]);
     const { children } = page.props as { children: React.ReactNode };
     const queue = document.createElement('div');
     queue.innerHTML = renderToStaticMarkup(children);
-    return queue.querySelector('nav[aria-label="فیلتر وضعیت پیشنهادها"] [aria-current="page"]')?.textContent;
+    return queue.querySelector('nav[aria-label="فیلتر وضعیت پیشنهادها"] [aria-current="page"]')
+      ?.textContent;
   }
 
   expect(await follow(actor, '/v1/offers?status=LOW_STOCK')).toBe('کمبود موجودی');
@@ -401,10 +443,7 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
   const editor = document.createElement('div');
   editor.innerHTML = renderToStaticMarkup(children);
   const reads = jest.mocked(callGateway).mock.calls.map(([request]) => request);
-  expect(reads.map(({ path }) => path)).toEqual([
-    '/v1/offers',
-    '/v1/wallets/provider/disclosure',
-  ]);
+  expect(reads.map(({ path }) => path)).toEqual(['/v1/offers', '/v1/wallets/provider/disclosure']);
   for (const { credential } of reads) expect(credential.organizationId).toBe(actor.organizationId);
   expect(editor.textContent).toContain('حالت نمایشی');
   expect(editor.querySelector('details summary')?.textContent).toContain('ویرایش پیشنهاد');
@@ -573,15 +612,12 @@ it.each([
     links: [],
   },
   { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
-])(
-  'hides seller tools and seller queues for $reason',
-  async ({ actor, modules, links }) => {
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-    const { home } = await portal(actor, links);
-    expect(home.querySelector(supplierQueues)).toBeNull();
-    expect(home.querySelectorAll(receiptQueue)).toHaveLength(links.includes('/orders') ? 1 : 0);
-  },
-);
+])('hides seller tools and seller queues for $reason', async ({ actor, modules, links }) => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+  const { home } = await portal(actor, links);
+  expect(home.querySelector(supplierQueues)).toBeNull();
+  expect(home.querySelectorAll(receiptQueue)).toHaveLength(links.includes('/orders') ? 1 : 0);
+});
 
 it.each([
   { modules: ['procurement'], reader: 'PROCUREMENT_USER', visible: false },
@@ -621,9 +657,9 @@ describe('incoming shipment navigation', () => {
     const labels = visible ? ['محموله‌های دریافتی'] : [];
     for (const selector of ['nav', '[aria-labelledby="home-shortcuts"]']) {
       const links = home.querySelectorAll(`${selector} a[href="/inventory"]`);
-      expect(Array.from(links, (link) => link.getAttribute('aria-label') ?? link.textContent)).toEqual(
-        labels,
-      );
+      expect(
+        Array.from(links, (link) => link.getAttribute('aria-label') ?? link.textContent),
+      ).toEqual(labels);
     }
     expect(entries.filter(({ href }) => href === '/inventory').map(({ title }) => title)).toEqual(
       labels,
@@ -653,13 +689,10 @@ describe('incoming shipment navigation', () => {
     'PROCUREMENT_USER,UNKNOWN',
     'PROCUREMENT_USER,AUDITOR',
     'PROCUREMENT_USER,SYSTEM_ADMIN',
-  ])(
-    'rejects the entire invalid consignee grant %s',
-    async (grant) => {
-      process.env.INVENTORY_CONSIGNEE_READER_ROLES = grant;
-      await expectIncoming(session(['PROCUREMENT_USER']), false);
-    },
-  );
+  ])('rejects the entire invalid consignee grant %s', async (grant) => {
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = grant;
+    await expectIncoming(session(['PROCUREMENT_USER']), false);
+  });
 
   it('vetoes auditors and platform administrators even with the recipient role', async () => {
     await expectIncoming(session(['PROCUREMENT_USER', 'AUDITOR']), false);
@@ -670,13 +703,27 @@ describe('incoming shipment navigation', () => {
 it.each(['insurance', 'inventory'])(
   'hides excluded links and skips excluded reads with only %s',
   async (enabled) => {
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: [enabled] });
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: [enabled],
+    });
     const actor = session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER']);
     const { entries, home } = await portal(actor, []);
     const inventory = enabled === 'inventory';
     const excluded = [
-      'drivers', 'usage', 'maintenance', 'fleet-insights', 'projects', 'tenders',
-      'contracts', 'suppliers', 'wallet', 'transactions', 'settlements', 'returns', 'rewards',
+      'drivers',
+      'usage',
+      'maintenance',
+      'fleet-insights',
+      'projects',
+      'tenders',
+      'contracts',
+      'suppliers',
+      'wallet',
+      'transactions',
+      'settlements',
+      'returns',
+      'rewards',
     ];
     for (const hrefs of [
       Array.from(home.querySelectorAll('a'), (link) => link.getAttribute('href') ?? ''),
@@ -706,7 +753,8 @@ describe('discovery with configured procurement roles', () => {
 
   it('keeps direct orders, grouped demands and both RFQ shortcuts alongside seller queues', async () => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-      provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'],
+      provinceId: 'sample',
+      modules: ['parts', 'procurement', 'rfq'],
     });
     const { home } = await portal(
       session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'OPERATOR', 'WORKSHOP']),
@@ -721,43 +769,49 @@ describe('discovery with configured procurement roles', () => {
     { modules: ['procurement', 'rfq'], demands: true, rfq: true },
     { modules: ['parts', 'procurement', 'rfq'], demands: true, rfq: true },
     { modules: ['parts'], demands: false, rfq: false },
-  ])('uses the validated selection for $modules across views', async ({ modules, demands, rfq }) => {
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-    const { provinceProfile, provincePageEnabled } = await import('@/server/province');
-    expect(provinceProfile().modules).toEqual(modules);
-    // A second parser would see the opposite RFQ selection in this server bundle.
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-      provinceId: 'sample',
-      modules: rfq ? ['parts'] : ['procurement', 'rfq'],
-    });
-    const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
-    const { sessionAuthority } = await import('@/server/session-organization');
-    const grants = (actor: WebSession) => discoveryCapabilities(sessionAuthority(actor));
-    const denied = {
-      canReadDemands: false,
-      canReadBuyerRfqs: false,
-      canReadSupplierInvitations: false,
-    };
-    expect(grants(session(['OPERATOR']))).toMatchObject({
-      ...denied,
-      canReadDemands: demands,
-      canReadBuyerRfqs: rfq,
-    });
-    expect(grants(session(['FLEET_MANAGER']))).toMatchObject({ ...denied, canReadBuyerRfqs: rfq });
-    expect(grants(session(['FLEET_MANAGER', 'SUPPLIER']))).toMatchObject(denied);
-    expect(grants(session(['WORKSHOP']))).toMatchObject({
-      ...denied,
-      canReadSupplierInvitations: rfq,
-    });
-    expect(grants(session(['PROCUREMENT_USER', 'SUPPLIER']))).toMatchObject(denied);
-    const actor = session(['OPERATOR', 'FLEET_MANAGER', 'WORKSHOP']);
-    expect(grants({ ...actor, organizationId: 'ORG-B' })).toMatchObject(denied);
-    expect(provincePageEnabled('/procurement/discovery/aggregations/A1')).toBe(demands);
-    expect(provincePageEnabled('/procurement/discovery/R1?view=aggregations')).toBe(rfq);
-    await portal(session(['FLEET_MANAGER']), rfq ? [buyer] : []);
-    await portal(session(['WORKSHOP']), rfq ? [supplier] : []);
-    await portal(session(['SUPPLIER']), modules.includes('parts') ? selling : []);
-  });
+  ])(
+    'uses the validated selection for $modules across views',
+    async ({ modules, demands, rfq }) => {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+      const { provinceProfile, provincePageEnabled } = await import('@/server/province');
+      expect(provinceProfile().modules).toEqual(modules);
+      // A second parser would see the opposite RFQ selection in this server bundle.
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+        provinceId: 'sample',
+        modules: rfq ? ['parts'] : ['procurement', 'rfq'],
+      });
+      const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+      const { sessionAuthority } = await import('@/server/session-organization');
+      const grants = (actor: WebSession) => discoveryCapabilities(sessionAuthority(actor));
+      const denied = {
+        canReadDemands: false,
+        canReadBuyerRfqs: false,
+        canReadSupplierInvitations: false,
+      };
+      expect(grants(session(['OPERATOR']))).toMatchObject({
+        ...denied,
+        canReadDemands: demands,
+        canReadBuyerRfqs: rfq,
+      });
+      expect(grants(session(['FLEET_MANAGER']))).toMatchObject({
+        ...denied,
+        canReadBuyerRfqs: rfq,
+      });
+      expect(grants(session(['FLEET_MANAGER', 'SUPPLIER']))).toMatchObject(denied);
+      expect(grants(session(['WORKSHOP']))).toMatchObject({
+        ...denied,
+        canReadSupplierInvitations: rfq,
+      });
+      expect(grants(session(['PROCUREMENT_USER', 'SUPPLIER']))).toMatchObject(denied);
+      const actor = session(['OPERATOR', 'FLEET_MANAGER', 'WORKSHOP']);
+      expect(grants({ ...actor, organizationId: 'ORG-B' })).toMatchObject(denied);
+      expect(provincePageEnabled('/procurement/discovery/aggregations/A1')).toBe(demands);
+      expect(provincePageEnabled('/procurement/discovery/R1?view=aggregations')).toBe(rfq);
+      await portal(session(['FLEET_MANAGER']), rfq ? [buyer] : []);
+      await portal(session(['WORKSHOP']), rfq ? [supplier] : []);
+      await portal(session(['SUPPLIER']), modules.includes('parts') ? selling : []);
+    },
+  );
 
   it.each([
     ['malformed JSON', '{'],

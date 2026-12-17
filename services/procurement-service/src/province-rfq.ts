@@ -44,10 +44,15 @@ export function reviewedRfqRegistration(env?: ProcurementRuntimeEnv): RfqRegistr
       provide: RfqEvidenceClient,
       inject: [InternalTokenService],
       useFactory: (tokens) =>
-        env ? new RfqEvidenceClient({
-          AUDIT_SERVICE_URL: env.AUDIT_SERVICE_URL,
-          PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS: env.PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS,
-        }, tokens) : rfqEvidenceClientProvider.useFactory(tokens),
+        env
+          ? new RfqEvidenceClient(
+              {
+                AUDIT_SERVICE_URL: env.AUDIT_SERVICE_URL,
+                PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS: env.PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS,
+              },
+              tokens,
+            )
+          : rfqEvidenceClientProvider.useFactory(tokens),
     },
     opening: RfqOpeningService,
     evaluation: RfqQualificationService,

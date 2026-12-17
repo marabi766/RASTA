@@ -248,10 +248,7 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  matchesRequest: (
-    body: unknown,
-    organizationId: string | null,
-  ) => boolean,
+  matchesRequest: (body: unknown, organizationId: string | null) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
   const credential = tenantCredential(session);
   try {

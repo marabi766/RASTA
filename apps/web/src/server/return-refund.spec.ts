@@ -69,14 +69,12 @@ const record = {
 const unavailable = { status: 'UNVERIFIED' };
 
 function respond(body: unknown, status = 200): void {
-  jest
-    .mocked(fetch)
-    .mockResolvedValueOnce(
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'content-type': 'application/json', 'x-correlation-id': 'corr-1' },
-      }),
-    );
+  jest.mocked(fetch).mockResolvedValueOnce(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json', 'x-correlation-id': 'corr-1' },
+    }),
+  );
 }
 beforeEach(() => {
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected gateway call'));

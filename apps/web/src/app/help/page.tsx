@@ -3,10 +3,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
-import {
-  actingScope,
-  sessionAuthority,
-} from '@/server/session-organization';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { AppShell, TopBar } from '@/ui';
 
 import { HelpScreen, type HelpScope } from './HelpScreen';

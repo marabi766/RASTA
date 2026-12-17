@@ -349,10 +349,13 @@ export class MockPaymentProvider implements PaymentProvider {
     const suffix = [':refund', ':uncredited'].find((ending) => idempotencyKey.endsWith(ending));
     if (!suffix) return false;
     const original = this.attempts.get(query.paymentIntentId);
-    return original?.captureHash === captureHash({
-      ...query,
-      idempotencyKey: idempotencyKey.slice(0, -suffix.length),
-    });
+    return (
+      original?.captureHash ===
+      captureHash({
+        ...query,
+        idempotencyKey: idempotencyKey.slice(0, -suffix.length),
+      })
+    );
   }
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {

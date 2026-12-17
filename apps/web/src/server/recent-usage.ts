@@ -5,15 +5,17 @@ import { utcInstant } from './instant';
 import type { WebSession } from './session';
 
 const recentUsageSchema = z.object({
-  items: z.array(z.object({
-    id: z.string(),
-    assetId: z.string(),
-    periodStart: utcInstant,
-    periodEnd: utcInstant,
-    hours: z.string().nullable().prefault(null),
-    kilometres: z.string().nullable().prefault(null),
-    notes: z.string().nullable().prefault(null),
-  })),
+  items: z.array(
+    z.object({
+      id: z.string(),
+      assetId: z.string(),
+      periodStart: utcInstant,
+      periodEnd: utcInstant,
+      hours: z.string().nullable().prefault(null),
+      kilometres: z.string().nullable().prefault(null),
+      notes: z.string().nullable().prefault(null),
+    }),
+  ),
 });
 
 export type RecentUsage = z.infer<typeof recentUsageSchema>;

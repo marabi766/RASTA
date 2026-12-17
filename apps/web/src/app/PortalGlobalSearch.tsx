@@ -7,7 +7,8 @@ import { useEffect } from 'react';
 export function PortalGlobalSearch(): React.JSX.Element {
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'k') return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'k')
+        return;
       event.preventDefault();
       if (window.location.pathname === '/search') document.getElementById('portal-search')?.focus();
       else window.location.assign('/search');

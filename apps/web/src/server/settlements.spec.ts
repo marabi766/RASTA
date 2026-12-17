@@ -4,7 +4,12 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 
 import { invalidAmounts } from '@/test/finance-amounts';
-import { fetchReturnReversal, fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
+import {
+  fetchReturnReversal,
+  fetchSettlement,
+  fetchSettlements,
+  SETTLEMENTS_PER_PAGE,
+} from './settlements';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -356,7 +361,6 @@ const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
 const foreign = { payerOrganizationId: 'ORG-C', payeeOrganizationId: 'ORG-D' };
 const reversed = { payerOrganizationId: 'ORG-B', payeeOrganizationId: 'ORG-A' };
 
-
 describe.each(['private-test-value', '2026-09-20', '2026-09-20T08:00:00'])(
   'invalid settlement instant %#',
   (settledAt) => {
@@ -418,7 +422,9 @@ describe('settlement amounts', () => {
 
   it.each(invalidMoney)('rejects the entire detail for invalid money %#', async (amounts) => {
     const { impl } = answering(row(1, amounts));
-    expect(await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)))).toStrictEqual(malformed);
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)))).toStrictEqual(
+      malformed,
+    );
   });
 
   describe.each([

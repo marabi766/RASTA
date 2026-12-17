@@ -26,10 +26,7 @@ import {
   RecordPartForm,
   StartRepairForm,
 } from './RepairOrderForms';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageParams } from '@/server/page-context';
 import { setOwn } from '@/lib/own-key';
 
@@ -142,7 +139,10 @@ export default async function MaintenanceRequestPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/maintenance" />}
     >

@@ -33,10 +33,7 @@ import { ApprovalInbox } from './ApprovalInbox';
 import { CreateProjectForm } from './CreateProjectForm';
 import { UnresolvedCreateNotice } from './UnresolvedCreateNotice';
 import { ProjectsScreen } from './ProjectsScreen';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import type { DecisionTokens } from './[id]/ProjectApprovals';
 import { pageContext, pageParams } from '@/server/page-context';
 import { setOwn } from '@/lib/own-key';
@@ -112,7 +109,10 @@ export default async function ProjectsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/projects" />}
     >

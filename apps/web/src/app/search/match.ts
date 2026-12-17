@@ -1,6 +1,7 @@
 import { normalizePersianText, toLatinDigits, withoutBidiControls } from '@/lib/format';
 
-export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product' | 'order' | 'supplierOrder';
+export type RecordSearchGroup =
+  'asset' | 'project' | 'warehouse' | 'product' | 'order' | 'supplierOrder';
 
 export interface SearchEntry {
   readonly id: string;
@@ -55,7 +56,10 @@ function matchWords(query: readonly string[], field: string, fuzzyField = field)
   for (const token of query) {
     if (words.includes(token)) score += 4;
     else if (words.some((word) => word.startsWith(token))) score += 3;
-    else if (token.length >= MIN_FUZZY_LENGTH && fuzzyWords.some((word) => oneEditAway(token, word)))
+    else if (
+      token.length >= MIN_FUZZY_LENGTH &&
+      fuzzyWords.some((word) => oneEditAway(token, word))
+    )
       score += 1;
     else return 0;
   }
@@ -74,7 +78,10 @@ export function searchEntries(entries: readonly SearchEntry[], input: string): S
   for (const entry of entries) {
     const title = normalize(entry.title);
     const identifier = normalize(entry.identifier ?? '');
-    const fields = [identifier, ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize)];
+    const fields = [
+      identifier,
+      ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize),
+    ];
     const words = [title, ...fields].join(' ');
     // A single edit can identify a different SKU or order. Only tolerate typos in their titles.
     const fuzzyField = isMarketplaceRecord(entry.group) ? title : words;

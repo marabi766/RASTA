@@ -578,7 +578,9 @@ describe('refund', () => {
       mock.authorize({ ...authorizeRequest, instrument: 'fail:NOT_PERMITTED' }),
     ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(await mock.getStatus(providerReference)).toBe('REFUNDED');
-    expect(await mock.refund({ ...first, idempotencyKey: 'idem-key-0001:uncredited' })).toMatchObject({
+    expect(
+      await mock.refund({ ...first, idempotencyKey: 'idem-key-0001:uncredited' }),
+    ).toMatchObject({
       outcome: 'FAILED',
       failureCode: ALREADY_REFUNDED,
     });
@@ -608,7 +610,9 @@ describe('refund', () => {
     await fresh.authorize({ ...authorizeRequest, paymentIntentId: request.paymentIntentId });
     await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect((await fresh.refund(request)).outcome).toBe('REFUNDED');
-    expect(await fresh.refund({ ...request, idempotencyKey: 'idem-key-0001:uncredited' })).toMatchObject({
+    expect(
+      await fresh.refund({ ...request, idempotencyKey: 'idem-key-0001:uncredited' }),
+    ).toMatchObject({
       outcome: 'FAILED',
       failureCode: ALREADY_REFUNDED,
     });

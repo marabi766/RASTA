@@ -13,10 +13,7 @@ import { DriversScreen } from './DriversScreen';
 import { releaseUnresolvedDriverCreation } from './actions';
 import { UnresolvedRegistrationNotice } from '@/app/UnresolvedRegistrationNotice';
 import { NewDriverForm } from './NewDriverForm';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -85,7 +82,10 @@ export default async function DriversPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/drivers" />}
     >

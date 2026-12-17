@@ -24,7 +24,6 @@ import { restoreTopUp } from './top-up-request';
 jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('./top-up-request', () => ({ restoreTopUp: jest.fn() }));
 
-
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN']);
 
@@ -293,7 +292,9 @@ describe('escrow holds', () => {
   it.each(['0', '-1', '1.5', '1e3', ' 1', '01', OVER_MAX, '9'.repeat(100), 1])(
     'rejects the entire holds page for invalid amount %p',
     async (amountMinor) => {
-      const { impl } = answering({ items: [HOLD, { ...HOLD, id: 'HLD_00000000000000000000000002', amountMinor }] });
+      const { impl } = answering({
+        items: [HOLD, { ...HOLD, id: 'HLD_00000000000000000000000002', amountMinor }],
+      });
       expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
         kind: 'MALFORMED',
         correlationId: expect.any(String),
@@ -341,7 +342,6 @@ describe('escrow holds', () => {
   });
 });
 
-
 describe('wallet page response isolation', () => {
   const refreshed = {
     ...SESSION,
@@ -354,7 +354,10 @@ describe('wallet page response isolation', () => {
   const holdsPath = `/v1/wallets/${WALLET.id}/holds`;
 
   it('accepts each organization’s wallet under its own pin with the same refreshed token', async () => {
-    for (const wallet of [WALLET, { ...WALLET, id: 'WLT_00000000000000000000000002', organizationId: 'ORG_2' }]) {
+    for (const wallet of [
+      WALLET,
+      { ...WALLET, id: 'WLT_00000000000000000000000002', organizationId: 'ORG_2' },
+    ]) {
       const { organizationId } = wallet;
       const { impl } = answering(wallet);
       expect(await withFetch(impl, () => fetchWallet({ ...refreshed, organizationId }))).toEqual({
@@ -380,7 +383,12 @@ describe('wallet page response isolation', () => {
     ['inconsistent balances', SESSION, { ...WALLET, availableBalanceMinor: '900000' }],
     ['fractional balance', SESSION, { ...WALLET, pendingBalanceMinor: '1.5' }],
     ['fractional hold in mixed holds', SESSION, WALLET, { amountMinor: '1.5' }],
-    ['wrong wallet in mixed holds', SESSION, WALLET, { walletId: 'WLT_00000000000000000000000002' }],
+    [
+      'wrong wallet in mixed holds',
+      SESSION,
+      WALLET,
+      { walletId: 'WLT_00000000000000000000000002' },
+    ],
     ['wrong currency in mixed holds', SESSION, WALLET, { currency: 'USD' }],
   ] as const)(
     'stops all further reads and top-up restoration on %s',
@@ -422,7 +430,6 @@ describe('wallet page response isolation', () => {
     },
   );
 });
-
 
 describe('wallet top-up', () => {
   const request = { amountMinor: '50000' };
@@ -763,7 +770,11 @@ describe('transaction history', () => {
 
   it('requires explicit incoming scope even for platform readers', async () => {
     const session = { ...reader, accessToken: actingAccessToken('ORG-TEST-A', ['UNION_ADMIN']) };
-    const { impl, urls } = answering({ items: [outgoing, incoming], nextCursor: null, hasMore: false });
+    const { impl, urls } = answering({
+      items: [outgoing, incoming],
+      nextCursor: null,
+      hasMore: false,
+    });
     expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
     expect(new URL(urls[0]!).searchParams.has('includeIncoming')).toBe(false);
     const result = await withFetch(impl, () =>
@@ -782,7 +793,11 @@ describe('transaction history', () => {
       org_roles: ['ORG-TEST-A:ORGANIZATION_ADMIN', 'ORG-TEST-B:ORGANIZATION_ADMIN'],
     });
     const session = { ...reader, accessToken, organizationId: 'ORG-TEST-B' };
-    const { impl } = answering({ items: [{ ...outgoing, counterpartyOrganizationId: other }], nextCursor: null, hasMore: false });
+    const { impl } = answering({
+      items: [{ ...outgoing, counterpartyOrganizationId: other }],
+      nextCursor: null,
+      hasMore: false,
+    });
     expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
     expect(
       (await withFetch(impl, () => fetchTransactions(session, { includeIncoming: true }))).kind,
@@ -790,7 +805,11 @@ describe('transaction history', () => {
   });
 
   it('rejects missing payer evidence', async () => {
-    const { impl } = answering({ items: [{ ...incoming, organizationId: undefined }], nextCursor: null, hasMore: false });
+    const { impl } = answering({
+      items: [{ ...incoming, organizationId: undefined }],
+      nextCursor: null,
+      hasMore: false,
+    });
     expect(
       await withFetch(impl, () => fetchTransactions(reader, { includeIncoming: true })),
     ).toEqual(malformed);
@@ -799,7 +818,9 @@ describe('transaction history', () => {
   it('vetoes an auditor even with a platform grant', async () => {
     const session = {
       ...reader,
-      accessToken: actingAccessToken('ORG-TEST-A', ['AUDITOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+      accessToken: actingAccessToken('ORG-TEST-A', ['AUDITOR'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
     };
     const { impl, urls } = answering({ items: [outgoing], nextCursor: null, hasMore: false });
     expect(await withFetch(impl, () => fetchTransactions(session))).toEqual({ kind: 'FORBIDDEN' });

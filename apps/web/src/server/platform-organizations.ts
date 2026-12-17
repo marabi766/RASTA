@@ -46,8 +46,12 @@ export const ORGANIZATION_STATUS_LABELS = {
   DEACTIVATED: 'غیرفعال‌شده',
 } as const;
 
-const typeSchema = z.enum(Object.keys(ORGANIZATION_TYPE_LABELS) as (keyof typeof ORGANIZATION_TYPE_LABELS)[]);
-const statusSchema = z.enum(Object.keys(ORGANIZATION_STATUS_LABELS) as (keyof typeof ORGANIZATION_STATUS_LABELS)[]);
+const typeSchema = z.enum(
+  Object.keys(ORGANIZATION_TYPE_LABELS) as (keyof typeof ORGANIZATION_TYPE_LABELS)[],
+);
+const statusSchema = z.enum(
+  Object.keys(ORGANIZATION_STATUS_LABELS) as (keyof typeof ORGANIZATION_STATUS_LABELS)[],
+);
 const MAX_SEARCH_LENGTH = 100;
 const MAX_CURSOR_LENGTH = 512;
 const PAGE_SIZE = 25;
@@ -93,8 +97,7 @@ export function canReadPlatformOrganizations(session: Pick<WebSession, 'accessTo
 }
 
 export function readPlatformOrganizationFilters(params: PageParams): PlatformOrganizationFilters {
-  const q =
-    typeof params.q === 'string' ? normalizePersianText(withoutBidiControls(params.q)) : '';
+  const q = typeof params.q === 'string' ? normalizePersianText(withoutBidiControls(params.q)) : '';
   const cursor =
     typeof params.cursor === 'string' && params.cursor.length <= MAX_CURSOR_LENGTH
       ? params.cursor.trim()
@@ -119,7 +122,10 @@ function searchParams(filters: PlatformOrganizationFilters): URLSearchParams {
   return params;
 }
 
-export function platformOrganizationsHref(context: string, filters: PlatformOrganizationFilters): string {
+export function platformOrganizationsHref(
+  context: string,
+  filters: PlatformOrganizationFilters,
+): string {
   return contextHref(context, PLATFORM_ORGANIZATIONS_PATH, {
     ...Object.fromEntries(searchParams(filters)),
     organization: filters.organization,
@@ -175,10 +181,17 @@ const pendingParams = z.strictObject({ cursor: pendingCursor.optional() });
 const MISSING_ORGANIZATION_LABEL = 'یافت نشد';
 
 // Match the organization directory's displayName contract before pairing it with an applicant.
-const organizationLabel = z.string().trim().min(2).max(200)
-  .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
+const organizationLabel = z
+  .string()
+  .trim()
+  .min(2)
+  .max(200)
+  .regex(
+    /^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u,
+  );
 
-export const organizationSummary = organizationSchema.pick({ id: true, type: true })
+export const organizationSummary = organizationSchema
+  .pick({ id: true, type: true })
   .extend({ name: organizationLabel });
 
 const directoryName = z
@@ -240,15 +253,15 @@ export const pendingReference = z.object({
   requestedOrganizationId: organizationIdSchema,
 });
 const pendingRequest = pendingReference.extend({ fullName: directoryName });
-const pendingPage = z.object({
-  items: z.array(pendingRequest).max(PENDING_PAGE_SIZE),
-  nextCursor: pendingCursor.nullable(),
-  hasMore: z.boolean(),
-}).refine(({ items, nextCursor, hasMore }) =>
-  hasMore
-    ? items.length === PENDING_PAGE_SIZE && nextCursor !== null
-    : nextCursor === null,
-);
+const pendingPage = z
+  .object({
+    items: z.array(pendingRequest).max(PENDING_PAGE_SIZE),
+    nextCursor: pendingCursor.nullable(),
+    hasMore: z.boolean(),
+  })
+  .refine(({ items, nextCursor, hasMore }) =>
+    hasMore ? items.length === PENDING_PAGE_SIZE && nextCursor !== null : nextCursor === null,
+  );
 
 type PendingMembership = { fullName: string; organizationName: string };
 type PendingResult =
@@ -267,7 +280,11 @@ export async function fetchPendingMemberships(
   const query = pendingParams.safeParse(params);
   if (!query.success) return { kind: 'UNAVAILABLE' };
   const { cursor } = query.data;
-  const page = await readPlatformData(session, REGISTRATION_REQUESTS + pendingSearch(cursor), pendingPage);
+  const page = await readPlatformData(
+    session,
+    REGISTRATION_REQUESTS + pendingSearch(cursor),
+    pendingPage,
+  );
   if (page.kind !== 'OK') return { kind: page.kind === 'FORBIDDEN' ? 'FORBIDDEN' : 'UNAVAILABLE' };
 
   const { items, nextCursor } = page.data;
@@ -276,10 +293,12 @@ export async function fetchPendingMemberships(
   }
 
   const ids = new Set(items.map((item) => item.requestedOrganizationId));
-  const results = await Promise.all([...ids].map(async (id) => ({
-    id,
-    result: await fetchPlatformOrganization(session, id),
-  })));
+  const results = await Promise.all(
+    [...ids].map(async (id) => ({
+      id,
+      result: await fetchPlatformOrganization(session, id),
+    })),
+  );
   const labels = new Map<OrganizationId, string>();
   for (const { id, result } of results) {
     // Registration can reference an unresolved organization. Only its directory 404 is recoverable.

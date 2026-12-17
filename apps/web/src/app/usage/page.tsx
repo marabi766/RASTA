@@ -1,7 +1,16 @@
 import { Plus } from 'lucide-react';
 import { redirect } from 'next/navigation';
 
-import { Alert, AppShell, ButtonLink, EmptyState, Identifier, PageHeader, Section, TopBar } from '@/ui';
+import {
+  Alert,
+  AppShell,
+  ButtonLink,
+  EmptyState,
+  Identifier,
+  PageHeader,
+  Section,
+  TopBar,
+} from '@/ui';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -68,16 +77,23 @@ export default async function UsagePage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/usage" />}
     >
       <PageHeader
         title="ثبت کارکرد"
         description="کارکرد ماشین‌آلات را در بازه‌های زمانی بررسی و ثبت کنید."
-        actions={canRecord ? (
-          <ButtonLink href="#usage-form"><Plus size={18} aria-hidden /> ثبت کارکرد جدید</ButtonLink>
-        ) : undefined}
+        actions={
+          canRecord ? (
+            <ButtonLink href="#usage-form">
+              <Plus size={18} aria-hidden /> ثبت کارکرد جدید
+            </ButtonLink>
+          ) : undefined
+        }
       />
 
       {demoMode === 'SIMULATED' ? <DemoModeNotice mode={demoMode} /> : null}

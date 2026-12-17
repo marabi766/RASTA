@@ -272,12 +272,7 @@ describe('InsuranceService', () => {
       const save = jest.spyOn(store, 'storeResponse').mockResolvedValue(undefined);
       const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
       const checkRecordAccess = jest.spyOn(h.service, 'checkRecordAccess');
-      const controller = new AssetController(
-        {} as AssetService,
-        h.service,
-        {} as never,
-        store,
-      );
+      const controller = new AssetController({} as AssetService, h.service, {} as never, store);
       const send = (asset = ASSET_ID, submission = key, organizationId = DEH1) =>
         runWithContext(context({ organizationId }), () =>
           controller.recordPolicy(asset, dto, submission, 'Bearer ' + BEARER),
@@ -333,12 +328,10 @@ describe('InsuranceService', () => {
               asset: { findFirst },
               insurancePolicy: {
                 findMany,
-                findFirst: jest.fn(
-                  async (): Promise<unknown> => ({
-                    ...h.createPolicy.mock.calls.at(-1)?.[0].data,
-                    deletedAt: null,
-                  }),
-                ),
+                findFirst: jest.fn(async (): Promise<unknown> => ({
+                  ...h.createPolicy.mock.calls.at(-1)?.[0].data,
+                  deletedAt: null,
+                })),
               },
             },
           },
@@ -431,7 +424,14 @@ describe('InsuranceService', () => {
           await expect(
             h.service.signPolicyReceipt(ASSET_ID, key, dto, dto, BEARER),
           ).rejects.toThrow(RastaError.forbidden('Insurance unavailable'));
-          for (const lookup of [findFirst, findById, findMany, claim, checkRecordAccess, h.transaction])
+          for (const lookup of [
+            findFirst,
+            findById,
+            findMany,
+            claim,
+            checkRecordAccess,
+            h.transaction,
+          ])
             expect(lookup).not.toHaveBeenCalled();
           expect(h.enqueued).toHaveLength(0);
           expect(h.appended).toHaveLength(0);
@@ -439,7 +439,8 @@ describe('InsuranceService', () => {
       );
 
       it('lists scoped premiums and records only once across a replay when enabled', async () => {
-        const { http, post, h, key, claim, save, checkRecordAccess, findMany } = await start(enabled);
+        const { http, post, h, key, claim, save, checkRecordAccess, findMany } =
+          await start(enabled);
         await http.get(quotePath).expect(200);
         const list = await http.get(path).expect(200);
         expect(list.body).toMatchObject([{ premiumMinor: dto.premiumMinor }]);

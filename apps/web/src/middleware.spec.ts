@@ -486,16 +486,13 @@ describe('a session that acts for no organization never reaches a tenant-bound r
     '/platform/organizations/ORG-TEST-B/members/edit',
     '/platform/organizations/ORG-TEST-B/finance',
     '/platform/organizations/not-an-org/members',
-  ])(
-    'a page request for %s is sent to the page that says why — nothing is drawn',
-    async (path) => {
-      const response = await middleware(request(path));
-      expect(response.status).toBe(307);
-      expect(response.headers.get('location')).toBe(
-        'https://portal.example.test/account/no-organization',
-      );
-    },
-  );
+  ])('a page request for %s is sent to the page that says why — nothing is drawn', async (path) => {
+    const response = await middleware(request(path));
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toBe(
+      'https://portal.example.test/account/no-organization',
+    );
+  });
 
   it.each(['/wallet', '/organizations', '/platform/organizations/ORG-TEST-B/members'])(
     'an action POST to %s answers NO_ORGANIZATION',

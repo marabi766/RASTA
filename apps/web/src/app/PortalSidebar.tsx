@@ -85,7 +85,9 @@ export function PortalSidebar({
       <PageThemeOwner subject={session.subject} />
       <Sidebar
         items={navigation}
-        currentHref={navigation.find((item) => item.destination === currentHref)?.href ?? currentHref}
+        currentHref={
+          navigation.find((item) => item.destination === currentHref)?.href ?? currentHref
+        }
         collapsible
       />
     </>

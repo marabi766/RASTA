@@ -143,8 +143,9 @@ export default async function OrganizationsPage({
 
   const roles = sessionRoles(session) ?? [];
   const showDirectory = organizationId === null && roles.includes('SYSTEM_ADMIN');
-  const canReadMembers = !roles.includes('AUDITOR') &&
-    roles.some(role => ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'].includes(role));
+  const canReadMembers =
+    !roles.includes('AUDITOR') &&
+    roles.some((role) => ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'].includes(role));
   const [currentUser, organization, members, directory] = await Promise.all([
     fetchCurrentUser(session),
     organizationId ? fetchOrganization(session, organizationId) : null,
@@ -161,13 +162,26 @@ export default async function OrganizationsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={organization?.kind === 'OK' && organization.data.id === organizationId ? organization.data.name : organizationId ? 'سازمان فعال' : 'بدون سازمان فعال'} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={
+            organization?.kind === 'OK' && organization.data.id === organizationId
+              ? organization.data.name
+              : organizationId
+                ? 'سازمان فعال'
+                : 'بدون سازمان فعال'
+          }
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/organizations" />}
     >
       <PageHeader
         title={showDirectory ? 'فهرست سازمان‌ها' : canReadMembers ? 'سازمان و اعضا' : 'سازمان من'}
-        description={showDirectory ? 'سازمان‌های ثبت‌شده در سامانهٔ رستا.' : 'مشخصات و دسترسی‌های سازمان فعال شما.'}
+        description={
+          showDirectory
+            ? 'سازمان‌های ثبت‌شده در سامانهٔ رستا.'
+            : 'مشخصات و دسترسی‌های سازمان فعال شما.'
+        }
       />
 
       <Confirmation

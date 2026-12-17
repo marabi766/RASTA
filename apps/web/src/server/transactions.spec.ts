@@ -107,14 +107,17 @@ describe('reading one transaction', () => {
     expect((await read({ ...WIRE, ...amounts })).kind).toBe('MALFORMED');
   });
 
-  it.each(validAmounts)('checks transaction detail amounts at storage boundary %#', async (amounts) => {
-    const result = await read({ ...WIRE, ...amounts });
-    if (amounts.netAmountMinor.startsWith('-')) {
-      expect(result.kind).toBe('MALFORMED');
-    } else {
-      expect(result).toMatchObject({ kind: 'OK', data: amounts });
-    }
-  });
+  it.each(validAmounts)(
+    'checks transaction detail amounts at storage boundary %#',
+    async (amounts) => {
+      const result = await read({ ...WIRE, ...amounts });
+      if (amounts.netAmountMinor.startsWith('-')) {
+        expect(result.kind).toBe('MALFORMED');
+      } else {
+        expect(result).toMatchObject({ kind: 'OK', data: amounts });
+      }
+    },
+  );
 
   it('checks both dimensions even for a pinned payer in a parts-only deployment', async () => {
     const original = process.env.RASTA_PROVINCE_PROFILE;
@@ -662,7 +665,6 @@ describe('transaction detail scope', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
-
 
 describe('issuing a command', () => {
   const platform = {

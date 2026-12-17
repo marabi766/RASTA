@@ -5,7 +5,11 @@ import { PortalSidebar, visiblePortalNavigation } from './PortalSidebar';
 import { portalNavForSession } from '@/server/portal-nav';
 import { globalRealmRoles } from '@/server/realm-roles';
 import type { WebSession } from '@/server/session';
-import { actingOrganizationId, sessionAuthority, sessionRoles } from '@/server/session-organization';
+import {
+  actingOrganizationId,
+  sessionAuthority,
+  sessionRoles,
+} from '@/server/session-organization';
 
 jest.mock('@/server/portal-nav');
 jest.mock('@/server/realm-roles');
@@ -29,10 +33,7 @@ beforeEach(() => {
 });
 
 it('shows only personal routes and help outside an organization', () => {
-  expect(visiblePortalNavigation(session).map(({ href }) => href)).toEqual([
-    '/',
-    '/help',
-  ]);
+  expect(visiblePortalNavigation(session).map(({ href }) => href)).toEqual(['/', '/help']);
 });
 
 it('includes the platform link only for system admins and preserves scoped operational links', () => {
@@ -52,7 +53,9 @@ it('includes the platform link only for system admins and preserves scoped opera
   jest.mocked(actingOrganizationId).mockReturnValue('ORG_test');
   jest.mocked(globalRealmRoles).mockReturnValue([]);
   jest.mocked(sessionRoles).mockReturnValue(['ORGANIZATION_ADMIN']);
-  jest.mocked(sessionAuthority).mockReturnValue({ organizationId: 'ORG_test', roles: ['ORGANIZATION_ADMIN'] });
+  jest
+    .mocked(sessionAuthority)
+    .mockReturnValue({ organizationId: 'ORG_test', roles: ['ORGANIZATION_ADMIN'] });
   expect(visiblePortalNavigation(session).map(({ href }) => href)).toEqual([
     '/',
     '/assets',

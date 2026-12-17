@@ -66,7 +66,9 @@ import {
 const targetProof = z.string().regex(/^[0-9a-f]{64}$/);
 const returnReceipt = toJsonSchema(returnReceiptSchema.extend({ returnProof: targetProof }));
 const RECEIPTS: Record<string, JsonSchema> = {
-  'POST /v1/orders': toJsonSchema(orderPlacementReceiptSchema.extend({ placementProof: targetProof })),
+  'POST /v1/orders': toJsonSchema(
+    orderPlacementReceiptSchema.extend({ placementProof: targetProof }),
+  ),
   'POST /v1/orders/{id}/reviews': toJsonSchema(orderReviewReceiptSchema),
   'POST /v1/orders/{orderId}/returns': returnReceipt,
   'POST /v1/returns/{id}/decisions': returnReceipt,

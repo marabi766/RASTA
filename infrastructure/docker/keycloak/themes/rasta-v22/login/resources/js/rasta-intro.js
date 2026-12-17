@@ -29,6 +29,7 @@
     });
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showIntro, { once: true });
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', showIntro, { once: true });
   else showIntro();
 })();

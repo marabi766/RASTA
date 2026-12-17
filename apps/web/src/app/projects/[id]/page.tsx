@@ -59,10 +59,7 @@ import {
   type ProjectToken,
 } from './ProjectCommands';
 import { ProjectDetailScreen } from './ProjectDetailScreen';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 import { ownValue, setOwn } from '@/lib/own-key';
 
@@ -319,7 +316,10 @@ export default async function ProjectPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/projects" />}
     >

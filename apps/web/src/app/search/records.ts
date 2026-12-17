@@ -65,7 +65,10 @@ async function readSource<T extends { readonly id: string }>(
   const result = await readWithinSearchDeadline(request);
   if (result?.kind === 'FORBIDDEN') return { entries: [], coverage: null };
   if (result?.kind !== 'OK') {
-    return { entries: [], coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false } };
+    return {
+      entries: [],
+      coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false },
+    };
   }
 
   const entries = result.data.items.slice(0, SEARCH_RECORDS_PER_SOURCE).map((item): SearchEntry => {
@@ -80,7 +83,9 @@ async function readSource<T extends { readonly id: string }>(
       href,
       state: 'READY',
       count: entries.length,
-      limited: result.data.hasMore === true || Boolean(result.data.nextCursor) ||
+      limited:
+        result.data.hasMore === true ||
+        Boolean(result.data.nextCursor) ||
         result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
     },
   };
@@ -94,55 +99,85 @@ export function readOperationalSearchSources(
   if (actingOrganizationId(session) === null) return [];
   const reads: Promise<SourceResult>[] = [];
   if (visibleLinks.has('/marketplace')) {
-    reads.push(readSource('product', 'کالاها و خدمات', '/marketplace', searchProducts(session), ({ id, name, sku }) => ({
-      title: name,
-      identifier: sku,
-      href: '/marketplace/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource(
+        'product',
+        'کالاها و خدمات',
+        '/marketplace',
+        searchProducts(session),
+        ({ id, name, sku }) => ({
+          title: name,
+          identifier: sku,
+          href: '/marketplace/' + encodeURIComponent(id),
+        }),
+      ),
+    );
   }
   if (visibleLinks.has('/orders')) {
     const roles = sessionRoles(session) ?? [];
     if (canPlaceOrder(roles)) {
-      reads.push(readSource('order', 'سفارش‌های خرید', '/orders', fetchOrders(session, BUYER_QUERY), ({ id }) => ({
-        title: 'سفارش خرید',
-        identifier: id,
-        href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
-      })));
+      reads.push(
+        readSource(
+          'order',
+          'سفارش‌های خرید',
+          '/orders',
+          fetchOrders(session, BUYER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش خرید',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
+          }),
+        ),
+      );
     }
     if (!roles.includes(OVERSIGHT_ROLE) && hasSellerRole(roles)) {
-      reads.push(readSource(
-        'supplierOrder',
-        'سفارش‌های دریافتی',
-        pageHref(session, '/orders', SUPPLIER_QUERY),
-        fetchOrders(session, SUPPLIER_QUERY),
-        ({ id }) => ({
-          title: 'سفارش دریافتی',
-          identifier: id,
-          href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
-        }),
-      ));
+      reads.push(
+        readSource(
+          'supplierOrder',
+          'سفارش‌های دریافتی',
+          pageHref(session, '/orders', SUPPLIER_QUERY),
+          fetchOrders(session, SUPPLIER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش دریافتی',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
+          }),
+        ),
+      );
     }
   }
   if (visibleLinks.has('/assets')) {
-    reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
-      title: name,
-      identifier: id,
-      href: '/assets/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
+        title: name,
+        identifier: id,
+        href: '/assets/' + encodeURIComponent(id),
+      })),
+    );
   }
   if (visibleLinks.has('/projects')) {
-    reads.push(readSource('project', 'پروژه‌ها', '/projects', fetchProjects(session), ({ id, title }) => ({
-      title,
-      identifier: id,
-      href: '/projects/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource('project', 'پروژه‌ها', '/projects', fetchProjects(session), ({ id, title }) => ({
+        title,
+        identifier: id,
+        href: '/projects/' + encodeURIComponent(id),
+      })),
+    );
   }
   if (visibleLinks.has('/inventory')) {
-    reads.push(readSource('warehouse', 'انبارها', '/inventory', fetchWarehouses(session), ({ id, name }) => ({
-      title: name,
-      identifier: id,
-      href: pageHref(session, '/inventory', { warehouse: id }),
-    })));
+    reads.push(
+      readSource(
+        'warehouse',
+        'انبارها',
+        '/inventory',
+        fetchWarehouses(session),
+        ({ id, name }) => ({
+          title: name,
+          identifier: id,
+          href: pageHref(session, '/inventory', { warehouse: id }),
+        }),
+      ),
+    );
   }
   return reads;
 }

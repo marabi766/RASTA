@@ -208,9 +208,10 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    () => holdsPageSchema.refine(({ items }) =>
-      items.every((hold) => hold.walletId === walletId && hold.currency === currency),
-    ),
+    () =>
+      holdsPageSchema.refine(({ items }) =>
+        items.every((hold) => hold.walletId === walletId && hold.currency === currency),
+      ),
   );
 }
 
