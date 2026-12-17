@@ -8,6 +8,7 @@ import {
   toPersianDigits,
 } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
 import { fetchParticipationRules, fetchRewardRules } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
@@ -30,6 +31,20 @@ const triggers = {
   ORDER_COMPLETED: 'تکمیل سفارش',
 };
 const periods = { DAY: 'روزانه', WEEK: 'هفتگی', MONTH: 'ماهانه' };
+const orderTrigger = 'ORDER_COMPLETED';
+const rulesPath = '/rewards/rules';
+
+function validityBadge(
+  rule: { status: 'ACTIVE' | 'INACTIVE'; validFrom: string; validTo: string | null },
+  asOf: number,
+): React.JSX.Element {
+  if (rule.status === 'INACTIVE') return <StatusBadge status="INACTIVE" label="غیرفعال" />;
+  if (asOf < Date.parse(rule.validFrom))
+    return <StatusBadge status="SCHEDULED" label="زمان‌بندی‌شده" />;
+  if (rule.validTo !== null && asOf >= Date.parse(rule.validTo))
+    return <StatusBadge status="EXPIRED" label="منقضی" />;
+  return <StatusBadge status="EFFECTIVE" label="معتبر" />;
+}
 
 function digits(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
@@ -50,21 +65,27 @@ function instant(value: string): React.JSX.Element {
 function RulesError({
   title,
   correlationId,
+  retryHref,
 }: {
   title: string;
   correlationId: string;
+  retryHref: string;
 }): React.JSX.Element {
   return (
     <div className="space-y-3">
       <ErrorState title={title} correlationId={correlationId} />
-      <ButtonLink href="/rewards/rules" tone="quiet">
+      <ButtonLink href={retryHref} tone="quiet">
         تلاش دوباره
       </ButtonLink>
     </div>
   );
 }
 
-export default async function RewardRulesPage(): Promise<React.JSX.Element> {
+export default async function RewardRulesPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards/rules');
@@ -74,6 +95,16 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
   ]);
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
   if (participation.kind === 'FORBIDDEN' || participation.kind === 'NOT_FOUND') notFound();
+
+  const params = await pageParams(session, searchParams);
+  const ordersOnly = params.trigger === orderTrigger;
+  const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger });
+  const retryHref = ordersOnly ? ordersHref : rulesPath;
+  const asOf = new Date();
+  const rules =
+    result.kind === 'OK'
+      ? result.data.items.filter((rule) => !ordersOnly || rule.triggerEvent === orderTrigger)
+      : [];
 
   return (
     <AppShell
@@ -89,33 +120,52 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
       <div dir="rtl" className="space-y-6">
         <PageHeader
           title="قواعد پاداش و مشارکت"
-          description="قواعد سراسری و قواعد سازمان فعال را اینجا می‌بینید. دریافت امتیاز به احراز شرایط هر قاعده بستگی دارد."
+          description="قواعد سراسری و قواعد سازمان فعال را اینجا می‌بینید. اعتبار قاعده به‌تنهایی دریافت امتیاز را تضمین نمی‌کند."
           actions={
             <ButtonLink href="/rewards" tone="quiet">
               امتیازهای من
             </ButtonLink>
           }
         />
-        {result.kind !== 'OK' ? (
-          <RulesError title="دریافت قواعد پاداش ممکن نشد" correlationId={result.correlationId} />
-        ) : result.data.items.length === 0 ? (
-          <EmptyState title="قاعده‌ای برای نمایش در بخش پاداش وجود ندارد" />
-        ) : (
-          <Section
-            headingId="rules"
-            title="قواعد اعطای امتیاز پاداش"
-            description="زمان اعتبار به وقت تهران است. سقف هر قاعده برای هر فرد بر اساس زمان جهانی (UTC) محاسبه می‌شود."
-          >
+        <Section
+          headingId="rules"
+          title={ordersOnly ? 'قواعد پاداش تکمیل سفارش' : 'قواعد اعطای امتیاز پاداش'}
+          description={
+            <>
+              وضعیت اعتبار در {instant(asOf.toISOString())} به وقت تهران. سقف هر قاعده برای هر فرد
+              بر اساس زمان جهانی (UTC) محاسبه می‌شود.
+            </>
+          }
+          actions={
+            (result.kind === 'OK' || ordersOnly) && (
+              <ButtonLink href={ordersOnly ? rulesPath : ordersHref} tone="secondary">
+                {ordersOnly ? 'نمایش همهٔ قواعد پاداش' : 'فقط تکمیل سفارش'}
+              </ButtonLink>
+            )
+          }
+        >
+          {result.kind !== 'OK' ? (
+            <RulesError
+              title="دریافت قواعد پاداش ممکن نشد"
+              correlationId={result.correlationId}
+              retryHref={retryHref}
+            />
+          ) : rules.length === 0 ? (
+            <EmptyState
+              title={
+                ordersOnly
+                  ? 'در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد'
+                  : 'قاعده‌ای برای نمایش در بخش پاداش وجود ندارد'
+              }
+            />
+          ) : (
             <ul className="divide-y divide-border">
-              {result.data.items.map((rule, index) => (
+              {rules.map((rule, index) => (
                 <li key={index} className="space-y-3 py-4">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="font-bold">{triggers[rule.triggerEvent]}</h3>
                     <span>{rule.platform ? 'سراسری' : 'ویژهٔ این سازمان'}</span>
-                    <StatusBadge
-                      status={rule.status}
-                      label={rule.status === 'ACTIVE' ? 'فعال' : 'غیرفعال'}
-                    />
+                    {validityBadge(rule, asOf.getTime())}
                   </div>
                   <dl className="grid gap-3 tabular-nums sm:grid-cols-2 lg:grid-cols-4">
                     <div>
@@ -142,8 +192,8 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
                 </li>
               ))}
             </ul>
-          </Section>
-        )}
+          )}
+        </Section>
         <Section
           headingId="participation-rules"
           title="قواعد محاسبهٔ شاخص مشارکت"
@@ -153,6 +203,7 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
             <RulesError
               title="دریافت قواعد مشارکت ممکن نشد"
               correlationId={participation.correlationId}
+              retryHref={retryHref}
             />
           ) : participation.data.items.length === 0 ? (
             <EmptyState title="هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است" />
