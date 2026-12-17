@@ -27,9 +27,10 @@ import type { RfqKeyProvider, WrappedKey } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { closeProof, projectRfqReplay, type BuyerCommand } from './replay';
 import { RfqClose } from './rfq-close';
-import { RfqRepository } from './rfq.repository';
+import { RfqRepository, type NewRfq } from './rfq.repository';
 import {
   CLOSED_RFQ_STATES,
+  INITIAL_RFQ_STATE,
   deadlinePassed,
   rfqTransition,
   type RfqStateName,
@@ -45,11 +46,49 @@ import { toRfqView } from './views';
 /** How many invitees' standings are asked of supplier-service at once. */
 export const STANDING_CONCURRENCY = 10;
 const IDENTITY_SERVICE = 'identity-service';
+const ISSUE_VERSION = 1;
 type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay' | 'issue';
 
 /** Buyer receipts omit actor IDs. Verify the persisted actor only after current access checks. */
 function assertReplayActor(persisted: string | null, userId: string): void {
   if (persisted !== userId) throw RastaError.internal('RFQ response is inconsistent');
+}
+
+/** Check the issued row before its identity can scope any buyer-only reads. */
+function assertIssuedRfq(row: Rfq | null, expected: NewRfq): asserts row is Rfq {
+  const { key } = expected;
+  if (
+    !row ||
+    row.id !== expected.id ||
+    row.organizationId !== expected.organizationId ||
+    row.aggregationId !== expected.aggregationId ||
+    row.issuedBy !== expected.issuedBy ||
+    row.issuedCorrelationId !== expected.issuedCorrelationId ||
+    row.issuedAt?.getTime() !== expected.issuedAt.getTime() ||
+    row.status !== INITIAL_RFQ_STATE ||
+    row.version !== ISSUE_VERSION ||
+    row.closedAt !== null ||
+    row.closedBy !== null ||
+    row.cancelledAt !== null ||
+    row.cancelledBy !== null ||
+    row.cancelReasonCode !== null ||
+    row.cancelReason !== null ||
+    row.productId !== expected.productId ||
+    row.totalQuantity !== expected.totalQuantity ||
+    row.procurementNature !== expected.procurementNature ||
+    row.quotationClosingAt?.getTime() !== expected.quotationClosingAt.getTime() ||
+    row.criteriaCount !== expected.criteria.length ||
+    row.criteriaDigest !== expected.criteriaDigest ||
+    row.invitationCount !== expected.invitedSupplierOrganizationIds.length ||
+    row.keyId !== key.keyId ||
+    row.publicKeyPem !== key.publicKeyPem ||
+    row.kekId !== key.kekId ||
+    !key.nonce.equals(row.wrapNonce) ||
+    !key.ciphertext.equals(row.wrappedPrivateKey) ||
+    !key.tag.equals(row.wrapTag)
+  ) {
+    throw RastaError.internal('RFQ issue is inconsistent');
+  }
 }
 
 /**
@@ -152,7 +191,7 @@ export class RfqService {
   ): Promise<RfqView> {
     const aggregationId = authorized.id;
     const correlationId = getContext().correlationId;
-    const invitees = dto.invitedSupplierOrganizationIds;
+    const invitees = [...dto.invitedSupplierOrganizationIds];
 
     if (invitees.includes(acting.organizationId)) {
       throw ruleRefusal('The buyer is never invited to its own RFQ', 'rfqIssue', [
@@ -220,7 +259,7 @@ export class RfqService {
           issuedAt: now,
           issuedBy: acting.userId,
         };
-        await this.repository.insertRfq(tx, {
+        const expected: NewRfq = {
           ...issuance,
           ...demand,
           procurementNature: dto.procurementNature,
@@ -237,10 +276,15 @@ export class RfqService {
             tag: key.wrapped.tag,
           },
           issuedCorrelationId: correlationId,
+        };
+        await this.repository.insertRfq(tx, {
+          ...expected,
+          invitedSupplierOrganizationIds: [...invitees],
         });
         await recordIssuer(tx, this.keys, { ...issuance, kekId: key.wrapped.kekId });
         await this.demands.issueRfq(tx, window, rfqId, now);
 
+        const receipt = await this.issuedBuyerView(tx, expected);
         await this.publisher.enqueue(tx, {
           eventName: 'RFQ_ISSUED',
           aggregateId: rfqId,
@@ -250,7 +294,7 @@ export class RfqService {
             rfqId,
             organizationId: acting.organizationId,
             ...demand,
-            rfqVersion: 1,
+            rfqVersion: ISSUE_VERSION,
             procurementNature: dto.procurementNature,
             quotationClosingAt: quotationClosingAt.toISOString(),
             invitedSupplierOrganizationIds: [...invitees],
@@ -262,9 +306,8 @@ export class RfqService {
           },
         });
 
-        const rfq = await this.repository.findRfq(rfqId, tx);
-        if (!rfq) throw new Error(`rfq ${rfqId} vanished inside its own transaction`);
-        return fence.complete(tx, await this.lockedBuyerView(rfq, acting.asOf, tx));
+        assertFreshMemberships(acting.asOf, await this.clock.now(tx), this.env);
+        return fence.complete(tx, receipt);
       });
     } catch (error) {
       if (isLostIssueRace(error)) {
@@ -632,6 +675,22 @@ export class RfqService {
     const record = await this.repository.buyerRecord(rfq, this.prisma.client);
     await recheck();
     return toRfqView(record, 'BUYER');
+  }
+
+  private async issuedBuyerView(tx: ExtendedPrismaClient, expected: NewRfq): Promise<RfqView> {
+    const rfq = await this.repository.findRfq(expected.id, tx);
+    assertIssuedRfq(rfq, expected);
+    const record = await this.repository.buyerRecord(rfq, tx);
+    assertIssuedRfq(record.rfq, expected);
+
+    // The projection checks scoped rows, the recomputed criteria digest and invitation uniqueness.
+    const receipt = toRfqView(record, 'BUYER');
+    const invited = new Set(receipt.invitedSupplierOrganizationIds);
+    const requested = expected.invitedSupplierOrganizationIds;
+    if (invited.size !== requested.length || !requested.every((id) => invited.has(id))) {
+      throw RastaError.internal('RFQ invitations are inconsistent');
+    }
+    return receipt;
   }
 
   /** The transaction excludes new bidders, but membership can still expire during the read. */
