@@ -167,6 +167,22 @@ export class DemandRepository {
     at: Date,
   ): Promise<void> {
     await this.moveWindow(tx, window, 'RFQ_ISSUED', { rfqId, updatedAt: at });
+
+    // Verify the buyer's link before the caller can enqueue RFQ_ISSUED or complete the receipt.
+    const after = await tx.demandAggregation.findFirst({
+      where: { organizationId: window.organizationId, id: window.id },
+      select: { organizationId: true, id: true, status: true, version: true, rfqId: true },
+    });
+    if (
+      !after ||
+      after.organizationId !== window.organizationId ||
+      after.id !== window.id ||
+      after.status !== 'RFQ_ISSUED' ||
+      after.version !== window.version + 1 ||
+      after.rfqId !== rfqId
+    ) {
+      throw RastaError.internal('Inconsistent aggregation transition at RFQ issue');
+    }
   }
 
   /** The end of a window under EXTEND: it moves on by `windows` of its own length; it stays OPEN. */

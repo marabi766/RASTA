@@ -4,7 +4,9 @@ import { rfqIssuedPayloadSchema } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import { DemandRepository } from '../demand/demand.repository';
 import type { DemandAggregation, Rfq } from '../generated/prisma';
+import type { PrismaService } from '../prisma/prisma.service';
 import { QuotationService } from '../quotation/quotation.service';
 import { criteriaDigest } from './dto';
 import { EnvKekProvider } from './key-provider';
@@ -67,8 +69,12 @@ function fixture(
   );
   const standing = { fetchStanding };
   const createProof = jest.fn();
+  const demandAggregation = {
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    findFirst: jest.fn(),
+  };
   const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) =>
-    work({ idempotencyKey: { create: createProof } }),
+    work({ idempotencyKey: { create: createProof }, demandAggregation }),
   );
   const prisma = { client: {}, transaction };
   const fence = { hold: jest.fn(), complete: jest.fn() };
@@ -126,8 +132,9 @@ function fixture(
   const wait = jest.fn(() => {
     now = new Date(Date.parse(at) + lockWaitMs);
   });
+  const repository = new DemandRepository(prisma as unknown as PrismaService);
   const demands = {
-    issueRfq: jest.fn(),
+    issueRfq: jest.fn(repository.issueRfq.bind(repository)),
     findAggregation: async () => window,
     lockWindow: jest.fn(async () => {
       wait();
@@ -235,6 +242,7 @@ function fixture(
     assertNoWrites,
     rfqs,
     demands,
+    demandAggregation,
     publisher,
     fence,
   };
@@ -266,6 +274,14 @@ function issueFixture(header: Partial<Rfq> = {}, record: Partial<Rfq> = {}, invi
   f.rfqs.insertRfq.mockImplementation((_tx: unknown, input: NewRfq) => {
     inserted = input;
   });
+  const issuedAggregation = () => ({
+    organizationId: buyer,
+    id: aggregationId,
+    status: 'RFQ_ISSUED',
+    version: 2,
+    rfqId: inserted.id,
+  });
+  f.demandAggregation.findFirst.mockImplementation(issuedAggregation);
   f.rfqs.findRfq.mockImplementation(() => {
     const { key, criteria, invitedSupplierOrganizationIds, ...fields } = inserted;
     return {
@@ -301,8 +317,41 @@ function issueFixture(header: Partial<Rfq> = {}, record: Partial<Rfq> = {}, invi
     };
   });
   f.fence.complete.mockImplementation((_tx: unknown, view: unknown) => view);
-  return f;
+  return { ...f, issuedAggregation };
 }
+
+it('preserves the optimistic conflict when the aggregation update loses the race', async () => {
+  const f = issueFixture();
+  f.demandAggregation.updateMany.mockResolvedValueOnce({ count: 0 });
+  await expect(f.run()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+  expect(f.demandAggregation.findFirst).not.toHaveBeenCalled();
+  expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['missing row', null],
+  ['foreign buyer', { organizationId: 'ORG-FOREIGN' }],
+  ['substituted aggregation', { id: 'AGG_OTHER' }],
+  ['unmoved status', { status: 'READY' }],
+  ['stale version', { version: 1 }],
+  ['skipped version', { version: 3 }],
+  ['missing link', { rfqId: null }],
+  ['substituted link', { rfqId: 'RFQ_OTHER' }],
+] as const)('aborts RFQ issuance on aggregation readback with %s', async (_, change) => {
+  const f = issueFixture();
+  f.demandAggregation.findFirst.mockImplementationOnce(() =>
+    change === null ? null : { ...f.issuedAggregation(), ...change },
+  );
+  await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.demandAggregation.updateMany).toHaveBeenCalledTimes(1);
+  expect(f.demandAggregation.findFirst).toHaveBeenCalledWith(
+    expect.objectContaining({ where: { organizationId: buyer, id: aggregationId } }),
+  );
+  expect(f.rfqs.findRfq).not.toHaveBeenCalled();
+  expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+});
 
 it('cannot publish or complete a claim when the inserted RFQ is missing', async () => {
   const f = issueFixture();
@@ -363,6 +412,15 @@ it('accepts the same invitees in storage order and binds the receipt to the issu
   const f = issueFixture();
   const receipt = await f.run();
   const [tx, input] = f.rfqs.insertRfq.mock.calls[0]!;
+  expect(tx.demandAggregation).toBe(f.demandAggregation);
+  expect(f.demandAggregation.updateMany).toHaveBeenCalledWith({
+    where: { organizationId: buyer, id: aggregationId, status: 'READY', version: 1 },
+    data: { status: 'RFQ_ISSUED', version: 2, rfqId: input.id, updatedAt: input.issuedAt },
+  });
+  expect(f.demandAggregation.findFirst).toHaveBeenCalledTimes(1);
+  expect(f.demandAggregation.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+    f.demandAggregation.findFirst.mock.invocationCallOrder[0]!,
+  );
   const event = rfqIssuedPayloadSchema.parse(f.publisher.enqueue.mock.calls[0]![1].payload);
   expect(receipt).toMatchObject({
     id: input.id,
