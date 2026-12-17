@@ -36,8 +36,10 @@ export function discoveryCapabilities(authority: TokenAuthority | null): Discove
     canReadDemands,
     canReadAggregationSettings: canReadDemands || canWriteAggregationSettings,
     canWriteAggregationSettings,
+    // ADR-070 §5: the SUPPLIER conflict overrides both buyer grants, as in rfq-discovery-policy.
     canReadBuyerRfqs:
       provinceDiscoveryEnabled('buyer') &&
+      !roles.includes('SUPPLIER') &&
       (canReadDemands || roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role))),
     canReadSupplierInvitations:
       provinceDiscoveryEnabled('supplier') &&

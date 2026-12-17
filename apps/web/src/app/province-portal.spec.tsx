@@ -109,20 +109,74 @@ async function portal(
 it.each([
   { modules: ['parts'], links: selling },
   { modules: ['procurement'], links: grouped },
-  { modules: ['procurement', 'rfq'], links: [...grouped, buyer, supplier] },
+  { modules: ['procurement', 'rfq'], links: [...grouped, supplier] },
   { modules: ['parts', 'procurement'], links: [...selling, ...grouped] },
-  { modules: ['parts', 'procurement', 'rfq'], links: [...selling, ...grouped, buyer, supplier] },
+  { modules: ['parts', 'procurement', 'rfq'], links: [...selling, ...grouped, supplier] },
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
   const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
   expect(home.querySelectorAll(confirmationQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
-  expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 2 : 0);
+  expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 1 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
     modules.includes('parts') ? 1 : 0,
   );
   expect(searchEntries(entries, 'خرید تجمیعی')).toHaveLength(
     modules.includes('procurement') ? 2 : 0,
   );
+});
+
+it.each([
+  {
+    roles: ['SUPPLIER', 'PROCUREMENT_USER'],
+    deniedRoles: ['PROCUREMENT_USER'],
+    link: supplier,
+    side: 'SUPPLIER',
+    empty: 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
+  },
+  {
+    roles: ['PROCUREMENT_USER'],
+    deniedRoles: ['SUPPLIER', 'PROCUREMENT_USER'],
+    link: buyer,
+    side: 'BUYER',
+    empty: 'برای سازمان فعال استعلامی یافت نشد.',
+  },
+])('opens only the permitted $side RFQ list and rechecks saved links', async (scenario) => {
+  const { roles, deniedRoles, link, side, empty } = scenario;
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'sample',
+    modules: ['procurement', 'rfq'],
+  });
+  const actor = session(roles);
+  const { entries } = await portal(actor, [...grouped, link]);
+  const [entry] = searchEntries(entries, 'RFQ');
+  if (!entry) throw new Error('Missing RFQ navigation');
+  const { searchParams } = new URL(entry.href, 'http://portal.test');
+  const { default: DiscoveryPage } = await import('./procurement/discovery/page');
+  const { callGateway } = await import('@/server/gateway');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const gateway = jest.mocked(callGateway);
+  gateway.mockResolvedValueOnce({
+    data: { items: [], nextCursor: null },
+    correlationId: 'rfq-list',
+  });
+  const props = { searchParams: Promise.resolve(Object.fromEntries(searchParams)) };
+  const page = await DiscoveryPage(props);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(gateway).toHaveBeenCalledWith(
+    expect.objectContaining({
+      path: expect.stringMatching(`^/v1/rfqs[?]side=${side}&`),
+      credential: expect.objectContaining({ organizationId: actor.organizationId }),
+    }),
+  );
+  const { children } = page.props as { children: React.ReactNode };
+  expect(renderToStaticMarkup(children)).toContain(empty);
+
+  gateway.mockClear();
+  mockSession = session(deniedRoles);
+  await expect(DiscoveryPage(props)).rejects.toMatchObject({
+    digest: 'NEXT_HTTP_ERROR_FALLBACK;404',
+  });
+  expect(gateway).not.toHaveBeenCalled();
 });
 
 it('opens the home supplier queue only in the organization that issued the link', async () => {
@@ -438,6 +492,7 @@ describe('discovery with configured procurement roles', () => {
       canReadBuyerRfqs: rfq,
     });
     expect(grants(session(['FLEET_MANAGER']))).toMatchObject({ ...denied, canReadBuyerRfqs: rfq });
+    expect(grants(session(['FLEET_MANAGER', 'SUPPLIER']))).toMatchObject(denied);
     expect(grants(session(['WORKSHOP']))).toMatchObject({
       ...denied,
       canReadSupplierInvitations: rfq,
