@@ -135,6 +135,45 @@ export function OrdersScreen({ result, query, demoMode }: OrdersScreenProps) {
   );
 }
 
+function EmptyOrders({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.Element {
+  if (query.cursor) {
+    return (
+      <EmptyState
+        title="در این صفحه سفارشی نیست"
+        action={
+          <ButtonLink href={hrefWith(query, { cursor: undefined })} tone="secondary">
+            بازگشت به صفحهٔ اول
+          </ButtonLink>
+        }
+      />
+    );
+  }
+
+  if (query.status) {
+    return (
+      <EmptyState
+        title="سفارشی با این وضعیت پیدا نشد"
+        action={
+          <ButtonLink href={hrefWith(query, { status: undefined })} tone="secondary">
+            حذف فیلتر وضعیت
+          </ButtonLink>
+        }
+      />
+    );
+  }
+
+  return (
+    <EmptyState
+      title="سفارشی نیست"
+      description={
+        query.role === 'SUPPLIER'
+          ? 'هنوز سفارشی به این سازمان داده نشده است.'
+          : 'این سازمان هنوز سفارشی ثبت نکرده است.'
+      }
+    />
+  );
+}
+
 function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست سفارش‌های این سازمان در اختیار شما نیست." />;
@@ -159,14 +198,7 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
     <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       {page.items.length === 0 ? (
-        <EmptyState
-          title="سفارشی نیست"
-          description={
-            query.role === 'SUPPLIER'
-              ? 'هنوز سفارشی به این سازمان داده نشده است.'
-              : 'این سازمان هنوز سفارشی ثبت نکرده است.'
-          }
-        />
+        <EmptyOrders query={query} />
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((order) => (

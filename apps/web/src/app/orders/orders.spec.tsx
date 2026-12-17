@@ -603,15 +603,77 @@ describe('the list', () => {
     expect(screen.queryAllByRole('form')).toHaveLength(0);
   });
 
-  it('tells an empty supplier list from an empty buyer list', () => {
+  describe.each([
+    ['BUYER', 'این سازمان هنوز سفارشی ثبت نکرده است.'],
+    ['SUPPLIER', 'هنوز سفارشی به این سازمان داده نشده است.'],
+  ] as const)('empty %s list', (role, initialMessage) => {
+    const query = { context: TEST_CONTEXT, role };
+
+    it('keeps the original message on the unfiltered first page', () => {
+      render(<OrdersScreen demoMode="REAL" result={page([])} query={query} />);
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('سفارشی نیست')).toBeInTheDocument();
+      expect(empty.getByText(initialMessage)).toBeInTheDocument();
+      expect(empty.queryByRole('link')).toBeNull();
+    });
+
+    it.each([undefined, 'COMPLETED'])('returns to page one with status %s', (status) => {
+      render(
+        <OrdersScreen
+          demoMode="REAL"
+          result={page([])}
+          query={{ ...query, cursor: 'sample-cursor', status }}
+        />,
+      );
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('در این صفحه سفارشی نیست')).toBeInTheDocument();
+      expect(empty.queryByText(initialMessage)).toBeNull();
+      expect(empty.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders?role=${role}${status ? '&status=COMPLETED' : ''}`),
+      );
+    });
+
+    it('clears only the status on a filtered first page', () => {
+      render(
+        <OrdersScreen demoMode="REAL" result={page([])} query={{ ...query, status: 'FAILED' }} />,
+      );
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('سفارشی با این وضعیت پیدا نشد')).toBeInTheDocument();
+      expect(empty.queryByText(initialMessage)).toBeNull();
+      expect(empty.getByRole('link', { name: 'حذف فیلتر وضعیت' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders?role=${role}`),
+      );
+    });
+  });
+
+  it.each([
+    [{ kind: 'FORBIDDEN' }, 'فهرست سفارش‌های این سازمان در اختیار شما نیست.'],
+    [{ kind: 'NOT_FOUND' }, 'این نشست سازمان فعالی ندارد.'],
+    [
+      { kind: 'UNAVAILABLE', status: 503, correlationId: 'sample-unavailable' },
+      'فهرست سفارش‌ها خوانده نشد. کمی بعد دوباره تلاش کنید.',
+    ],
+    [
+      { kind: 'MALFORMED', correlationId: 'sample-malformed' },
+      'فهرست سفارش‌ها خوانده نشد. کمی بعد دوباره تلاش کنید.',
+    ],
+  ] as const)('keeps %j separate from empty results', (result, message) => {
     render(
       <OrdersScreen
         demoMode="REAL"
-        result={page([])}
-        query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
+        result={result}
+        query={{
+          context: TEST_CONTEXT,
+          role: 'SUPPLIER',
+          cursor: 'sample-cursor',
+          status: 'FAILED',
+        }}
       />,
     );
-    expect(screen.getByText('هنوز سفارشی به این سازمان داده نشده است.')).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /بازگشت به صفحهٔ اول|حذف فیلتر وضعیت/ })).toBeNull();
   });
 });
 
