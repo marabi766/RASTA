@@ -23,6 +23,7 @@ import type { ReadResult } from '@/server/assets';
 import {
   activeOverlaps,
   canPreviewRenewal,
+  freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
   POLICY_COMPARISON_FIELDS,
   renewalBlockers,
@@ -245,6 +246,15 @@ function PolicyList({
             : policy.renewalUnavailableReason;
         const blockers =
           showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
+        // Historical owners' records can also be past validTo. Require the service decision.
+        const newSaleHref =
+          quoteLinks &&
+          window === 'EXPIRED' &&
+          policy.coverage === 'THIRD_PARTY' &&
+          policy.renewalEligible === false &&
+          policy.renewalUnavailableReason === 'EXPIRED'
+            ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)
+            : undefined;
         return (
           <li
             key={policy.id}
@@ -312,6 +322,15 @@ function PolicyList({
               ) : null}
             </dl>
             {link}
+            {newSaleHref ? (
+              <a
+                className="self-start text-sm font-medium underline underline-offset-4"
+                aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
+                href={newSaleHref}
+              >
+                مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
+              </a>
+            ) : null}
           </li>
         );
       })}

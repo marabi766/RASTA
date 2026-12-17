@@ -1,12 +1,15 @@
 'use server';
 
-import { randomUUID } from 'node:crypto';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
-import { reviewInsuranceQuote, type InsuranceReviewResult } from '@/server/asset-records';
+import {
+  freshInsuranceComparisonHref,
+  reviewInsuranceQuote,
+  type InsuranceReviewResult,
+} from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { pageHref } from '@/server/page-context';
+import { pageContext } from '@/server/page-context';
 
 export type InsuranceReviewState =
   | { kind: 'IDLE' }
@@ -36,12 +39,8 @@ export async function submitInsuranceReview(
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind === 'REVIEWED') return result;
 
-  // A distinct URL forces a document GET even on a second retry at the same anchor.
   return {
     kind: result.kind,
-    comparisonHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#insurance-quotes`, {
-      renewalPolicyId,
-      recompare: randomUUID(),
-    }),
+    comparisonHref: freshInsuranceComparisonHref(pageContext(session), assetId, renewalPolicyId),
   };
 }

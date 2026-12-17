@@ -34,6 +34,7 @@ import {
   parseMoneyInput,
   toPersianDigits,
 } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
 
 import {
@@ -400,6 +401,18 @@ function uniquePolicy(
   if (policies?.kind !== 'OK') return null;
   const matches = policies.data.filter((policy) => policy.id === id);
   return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+/** A distinct URL forces a document GET and a new selection even at the same anchor. */
+export function freshInsuranceComparisonHref(
+  context: string,
+  assetId: string,
+  renewalPolicyId: string | null,
+): string {
+  return contextHref(context, `/assets/${encodeURIComponent(assetId)}#insurance-quotes`, {
+    renewalPolicyId,
+    recompare: randomUUID(),
+  });
 }
 
 /** An empty query after an organization switch must not start a new-policy comparison. */

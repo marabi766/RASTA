@@ -3,7 +3,11 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import postcss from 'postcss';
 
-import type { InspectionSummary, InsurancePolicySummary } from '@/server/asset-records';
+import {
+  insuranceComparisonTarget,
+  type InspectionSummary,
+  type InsurancePolicySummary,
+} from '@/server/asset-records';
 
 import { AssetRecords } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
@@ -537,6 +541,71 @@ describe('fixture comparison', () => {
       tokens: { sampleA: 'selection' },
     },
   };
+
+  describe('new insurance after expiry', () => {
+    const expired = {
+      ...renewal,
+      validTo: NOW.toISOString(),
+      daysUntilExpiry: 0,
+      renewalEligible: false,
+      renewalUnavailableReason: 'EXPIRED' as const,
+    };
+    const props = { ...renewalProps, renewal: undefined, policies: ok([expired]) };
+    const name = /مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید/;
+
+    it.each(['ACTIVE', 'EXPIRED'] as const)('opens a fresh comparison at expiry (%s)', (status) => {
+      const policies = ok([{ ...expired, status }]);
+      const { rerender } = render(<AssetRecords {...props} policies={policies} />);
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+      expect(link).toHaveAccessibleName(expect.stringContaining(expired.policyNumber));
+      expect(
+        screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۰)' }),
+      ).not.toBeChecked();
+      const url = new URL(link.href);
+      expect(url.pathname).toBe('/assets/AST-TEST');
+      expect(url.hash).toBe('#insurance-quotes');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({ ctx: quoteLinks.context, recompare: expect.any(String) });
+      const target = insuranceComparisonTarget({ kind: 'valid', params }, policies);
+      expect(target).toEqual({ renewal: undefined, requireSelection: true });
+
+      rerender(
+        <AssetRecords
+          {...props}
+          policies={policies}
+          renewal={target?.renewal}
+          quoteLinks={{ ...quoteLinks, requireSelection: target?.requireSelection ?? false }}
+          quotes={{ ...selectable, ...ok({ ...comparison, coverageOverlap: true as const }) }}
+        />,
+      );
+      expect(screen.getByRole<HTMLAnchorElement>('link', { name }).href).not.toBe(url.href);
+      const section = within(screen.getByRole('region', { name: title }));
+      expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+      expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+      expect(section.getByRole('radio')).not.toBeChecked();
+      expect(section.queryByRole('button')).toBeNull();
+    });
+
+    it.each([
+      { coverage: 'COMPREHENSIVE' as const },
+      { status: 'CANCELLED' as const },
+      { renewalUnavailableReason: undefined },
+      { validTo: renewal.validTo },
+    ])('withholds the link for an ineligible record (%o)', (override) => {
+      render(<AssetRecords {...props} policies={ok([{ ...expired, ...override }])} />);
+      expect(screen.queryByRole('link', { name })).toBeNull();
+    });
+
+    it.each([
+      { quoteLinks: undefined, quotes: undefined },
+      { quotes: { kind: 'FORBIDDEN' as const } },
+      { quotes: { kind: 'NOT_FOUND' as const } },
+    ])('withholds the link without comparison access (%o)', (access) => {
+      render(<AssetRecords {...props} {...access} />);
+      expect(screen.queryByRole('link', { name })).toBeNull();
+      expect(screen.queryByRole('region', { name: title })).toBeNull();
+    });
+  });
 
   it('shows exact opposing differences alongside the overlap warning and sample disclosure', async () => {
     const { container } = render(

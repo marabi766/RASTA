@@ -13,6 +13,7 @@ import {
   fetchInspections,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
+  freshInsuranceComparisonHref,
   insuranceComparisonTarget,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
@@ -1049,6 +1050,65 @@ describe('reading', () => {
         form.set(BASELINE_FIELD, token);
         return form;
       }
+
+      it('rechecks a fresh purchase with overlap using only scoped quote reads', async () => {
+        const href = freshInsuranceComparisonHref(pageContext(manager), ASSET, null);
+        const query = Object.fromEntries(new URL(href, 'https://web.test').searchParams);
+        const expired = {
+          ...renewal,
+          validTo: '2027-01-10T00:00:00Z',
+          daysUntilExpiry: 0,
+          renewalEligible: false,
+          renewalUnavailableReason: 'EXPIRED' as const,
+        };
+        const policies = { kind: 'OK' as const, data: [expired] };
+        const page = await pageParamsWithContext(manager, query);
+        const target = insuranceComparisonTarget(page, policies);
+        expect(target).toEqual({ renewal: undefined, requireSelection: true });
+        const switched = {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        };
+        const rejected = await pageParamsWithContext(switched, query);
+        expect(insuranceComparisonTarget(rejected, policies)).toBeUndefined();
+
+        const { impl, urls } = answering({ ...both, coverageOverlap: true });
+        await withFetch(
+          async (url, init) => {
+            expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+            expect(init?.body).toBeUndefined();
+            const headers = new Headers(init?.headers);
+            expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+            expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+            return impl(url, init);
+          },
+          async () => {
+            if (!target || target.renewal === null) throw new Error('Rejected comparison');
+            const quotes = await fetchInsuranceQuotes(manager, ASSET, target.renewal);
+            expect(quotes).toMatchObject({
+              kind: 'OK',
+              data: { source: 'FIXTURE', coverageOverlap: true },
+              review: { renewalPolicyId: null },
+            });
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            form.set(BASELINE_FIELD, quotes?.review?.tokens.sampleB ?? 'missing');
+            expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+            jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(urls).toHaveLength(1);
+            expect(await submit(form)).toEqual({
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: both.window,
+              offer: selected,
+            });
+          },
+        );
+        const endpoint = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
+        expect(urls).toEqual([endpoint, endpoint]);
+      });
 
       it('offers only available choices and minimal renewal terms to an admitted role', async () => {
         const { impl } = answering(comparison);
