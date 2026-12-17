@@ -1,10 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
+import { quotationRevisedPayloadSchema, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { runWithContext } from '@rasta/nest-common';
 import request from 'supertest';
 import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
-import { withBuyerSelection } from '../src/purchase-order/selection-command';
+import { EventPublisher } from '../src/events/publisher';
+import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
+import {
+  withBuyerApprovalTerms,
+  withBuyerSelection,
+} from '../src/purchase-order/selection-command';
 import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { rfqViewSchema } from '../src/rfq/dto';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
@@ -69,9 +74,27 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       quotationSubmittedPayloadSchema.parse(event),
     );
     expect(submitted).toHaveLength(2);
-    const { quotationId, revision, supplierOrganizationId, previousReceipt } = submitted[0]!;
+    const { quotationId, supplierOrganizationId, previousReceipt } = submitted[0]!;
     const lowerId = submitted[1]!.quotationId;
-    const links = submitted.map((bid, index) => ({
+    const unitPriceMinor = '9007199254740993';
+    await request(api.app.getHttpServer())
+      .put('/v1/rfqs/' + id + '/quotations/mine')
+      .set('authorization', 'Bearer ' + actor(supplierOrganizationId, ['SUPPLIER']))
+      .set('idempotency-key', key())
+      .send({
+        expectedRevision: 1,
+        content: {
+          unitPriceMinor,
+          answers: [{ criterionCode: 'FIT', answer: 'بله' }],
+        },
+      })
+      .expect(200);
+    const revised = quotationRevisedPayloadSchema.parse(
+      (await h.events(organizationId, 'QUOTATION_REVISED'))[0],
+    );
+    const { revision } = revised;
+    expect(revised).toMatchObject({ revision: 2, quotationId });
+    const links = [...submitted, revised].map((bid, index) => ({
       seq: index + 1,
       quotationId: bid.quotationId,
       revision: bid.revision,
@@ -93,7 +116,7 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       return Response.json({
         rfqId: id,
         genesis: previousReceipt,
-        head: submitted[1]!.receipt,
+        head: revised.receipt,
         links,
       });
     });
@@ -147,6 +170,8 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     );
     const env = api.app.get<ProcurementEnv>(ENV);
     const deps = {
+      evidence: api.get(RfqEvidenceClient),
+      publisher: api.get(EventPublisher),
       prisma: api.prisma,
       memberships: api.get(OpeningMemberships),
       standing: api.app.get<SupplierStandingSource>(SUPPLIER_STANDING),
@@ -263,6 +288,78 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       version: evaluated.version,
     });
     expect(await events()).toBe(before);
+
+    const priced = jest.fn();
+    const price = () =>
+      runWithContext(
+        {
+          requestId: key(),
+          correlationId: key(),
+          startedAt: 0,
+          authType: 'USER',
+          organizationId,
+          organizationIds: [organizationId],
+          roles,
+          userId: 'U5',
+          platformUserId: true,
+          issuer: env.OIDC_ISSUER_URL,
+          subject: 'selector',
+        },
+        () =>
+          withBuyerApprovalTerms(
+            deps,
+            id,
+            { expectedVersion: evaluated.version, quotationId },
+            async (tx, terms) => {
+              priced();
+              expect(tx).not.toBe(api.prisma.client);
+              expect(Object.isFrozen(terms)).toBe(true);
+              expect(terms).toMatchObject({
+                organizationId,
+                rfqId: id,
+                quotationId,
+                supplierOrganizationId,
+                revision: 2,
+                quantity: 5,
+                unitPriceMinor,
+                amountMinor: '45035996273704965',
+              });
+            },
+          ),
+      );
+    const chain = jest.spyOn(deps.evidence, 'fetchChain');
+    chain.mockResolvedValueOnce({
+      rfqId: id,
+      genesis: previousReceipt,
+      head: submitted[1]!.receipt,
+      links: links.slice(0, 2),
+    });
+    await expect(price()).rejects.toMatchObject({ status: 422 });
+    chain.mockResolvedValueOnce({
+      rfqId: id,
+      genesis: previousReceipt,
+      head: revised.receipt,
+      links: [...links.slice(0, 2), { ...links[2]!, quotationId: lowerId }],
+    });
+    await expect(price()).rejects.toMatchObject({ status: 422 });
+    expect(priced).not.toHaveBeenCalled();
+    await expect(price()).resolves.toBeUndefined();
+    expect(priced).toHaveBeenCalledTimes(1);
+    const accesses = (await h.events(organizationId, 'QUOTATION_ACCESSED')).slice(-3);
+    expect(accesses).toStrictEqual(
+      ['INCONSISTENT', 'INCONSISTENT', 'READ'].map((outcome) => ({
+        organizationId,
+        rfqId: id,
+        action: 'READ_BUYER_QUOTATIONS',
+        outcome,
+        accessedAt: expect.any(String),
+      })),
+    );
+    expect(await events()).toBe(before + 3);
+    expect((await first.rfq(id).expect(200)).body).toMatchObject({
+      status: 'EVALUATED',
+      version: evaluated.version,
+    });
   } finally {
     jest.restoreAllMocks();
     try {

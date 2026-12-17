@@ -8,6 +8,7 @@ import { canonicalText } from '../quotation/dto';
 import { rfqViewSchema } from '../rfq/dto';
 import { frozenEvaluation } from '../rfq/evaluation-record';
 import { distinctFromSelector } from '../rfq/evaluator-identity';
+import type { Rfq } from '../generated/prisma';
 import type { RfqRepository } from '../rfq/rfq.repository';
 import { inspectEvaluation } from '../rfq/scoring-record';
 import type { RfqKeyProvider } from '../rfq/key-provider';
@@ -67,12 +68,20 @@ function conflict(): never {
  * This binding grants no approval, price access or authority to issue an order.
  */
 export async function bindSelection(
+  ...args: Parameters<typeof bindLockedSelection>
+): Promise<SelectionBinding> {
+  return (await bindLockedSelection(...args)).binding;
+}
+
+// Keep the authoritative row inside the command transaction. Only the binding may
+// leave this layer, never the RFQ's wrapped key or the bid commitment.
+export async function bindLockedSelection(
   tx: ExtendedPrismaClient,
   { keys, env, access, clock, repository }: SelectionDependencies,
   rfqId: string,
   evidence: SelectionEvidence,
   command: unknown,
-): Promise<SelectionBinding> {
+): Promise<{ binding: SelectionBinding; rfq: Rfq; contentCommitment: string }> {
   const context = getContext();
   access.assertRfqBuyerReader();
   const selector = currentActor({ requirePlatformUserId: true });
@@ -171,7 +180,7 @@ export async function bindSelection(
       internalContext: { refusals: ['JUSTIFICATION_REQUIRED'] },
     });
 
-  return Object.freeze({
+  const binding = Object.freeze({
     organizationId: rfq.organizationId,
     rfqId: rfq.id,
     rfqVersion: rfq.version,
@@ -184,4 +193,5 @@ export async function bindSelection(
     tied: row.tied,
     justification: reason,
   });
+  return { binding, rfq, contentCommitment: bid.contentCommitment };
 }
