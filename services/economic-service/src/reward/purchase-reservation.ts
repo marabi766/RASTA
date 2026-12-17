@@ -1,6 +1,4 @@
 import { eventEnvelopeSchema } from '@rasta/contracts';
-import { tryGetContext } from '@rasta/nest-common';
-import { SERVICE_NAME } from '../config/env';
 import type { ProvinceProfileInput } from '../config/province-profile';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
@@ -10,6 +8,10 @@ import {
   type PurchasePointsDecision,
   type PurchasePointsReader,
 } from './purchase-points';
+import {
+  canAccessPurchaseReservation,
+  PurchaseReservationRepository,
+} from './purchase-reservation.repository';
 import { purchaseSettlementReader } from './purchase-settlement';
 import { purchaseSnapshotReader } from './purchase-snapshot';
 
@@ -64,15 +66,7 @@ export async function reservePurchasePoints(
 ): Promise<PurchasePointsDecision> {
   try {
     const envelope = eventEnvelopeSchema.safeParse(event);
-    const caller = tryGetContext();
-    if (
-      !envelope.success ||
-      caller?.authType !== 'SERVICE' ||
-      caller.callerService !== SERVICE_NAME ||
-      !caller.roles.includes('SYSTEM') ||
-      !caller.organizationId ||
-      caller.organizationId !== envelope.data.tenantId
-    )
+    if (!envelope.success || !canAccessPurchaseReservation(envelope.data.tenantId))
       return unconfirmed;
 
     return await db.transaction(async (tx) => {
@@ -102,18 +96,12 @@ export async function reservePurchasePoints(
       if (!decision.eligible && decision.reason !== 'NO_ELIGIBLE_RULE') throw new Refusal(decision);
       if (!subject) throw new Refusal(unavailable);
 
-      const [source, userId, occurredAt] = subject;
-      const ruleIds = decision.eligible ? decision.candidates.map((item) => item.ruleId) : [];
-      const inserted = await tx.$executeRaw`
-        INSERT INTO reward_source_evaluation
-          (organization_id, trigger_event, source_reference, origin, event_id,
-           outcome, rule_ids, subject_user_id, occurred_at)
-        VALUES (${source.organizationId}, ${source.triggerEvent}, ${source.sourceReference},
-                'EVENT', ${envelope.data.eventId}, ${decision.eligible ? 'EVALUATED' : 'NO_RULE'},
-                ${ruleIds}::text[], ${userId}, ${occurredAt})
-        ON CONFLICT (organization_id, trigger_event, source_reference) DO NOTHING
-      `;
-      if (inserted !== 1) throw new Refusal(duplicate);
+      const inserted = await new PurchaseReservationRepository(tx).insert(
+        subject,
+        envelope.data.eventId,
+        decision.eligible ? decision.candidates : [],
+      );
+      if (!inserted) throw new Refusal(duplicate);
       return decision;
     });
   } catch (error) {
