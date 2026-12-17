@@ -1,4 +1,5 @@
 import { RastaError } from '@rasta/nest-common';
+import { MAX_INVITEES_LIMIT } from '../config/env';
 import { criteriaDigest, rfqViewSchema, type Criterion } from './dto';
 import type { RfqRecord } from './rfq.repository';
 import { toRfqView } from './views';
@@ -11,6 +12,11 @@ const scope = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_TEST' };
 const issuedAt = new Date('2030-01-01T00:00:00Z');
 const cancelledAt = new Date('2030-01-02T00:00:00Z');
 const suppliers = ['ORG_INVITED', 'ORG_OTHER'];
+const invitations = suppliers.map((supplierOrganizationId) => ({
+  ...scope,
+  supplierOrganizationId,
+  invitedAt: issuedAt,
+}));
 const record: RfqRecord = {
   rfq: {
     id: scope.rfqId,
@@ -48,11 +54,7 @@ const record: RfqRecord = {
     version: 2,
   },
   criteria: issued.map((criterion, index) => ({ ...scope, position: index + 1, ...criterion })),
-  invitations: suppliers.map((supplierOrganizationId) => ({
-    ...scope,
-    supplierOrganizationId,
-    invitedAt: issuedAt,
-  })),
+  invitations,
 };
 
 it('preserves the issued order and restricts invitations and the cancellation note to the buyer', () => {
@@ -69,6 +71,47 @@ it('preserves the issued order and restricts invitations and the cancellation no
     ...supplier,
     invitedSupplierOrganizationIds: suppliers,
     cancelReason: record.rfq.cancelReason,
+  });
+});
+
+describe('buyer invitation integrity', () => {
+  const [first, second] = invitations;
+  const withoutInvitations = { rfq: record.rfq, criteria: record.criteria };
+  const tooMany = Array.from({ length: MAX_INVITEES_LIMIT + 1 }, (_, index) => ({
+    ...first,
+    supplierOrganizationId: `ORG-TEST-${index}`,
+  }));
+
+  it('keeps the supplier view redacted when invitations are not loaded', () => {
+    expect(toRfqView(withoutInvitations, 'SUPPLIER')).toStrictEqual(toRfqView(record, 'SUPPLIER'));
+  });
+
+  it.each([
+    { change: 'another buyer', rows: [first, { ...second, organizationId: 'ORG_FOREIGN' }] },
+    { change: 'another RFQ', rows: [first, { ...second, rfqId: 'RFQ_FOREIGN' }] },
+    { change: 'duplicate supplier', rows: [first, { ...first }] },
+    { change: 'blank supplier', rows: [first, { ...second, supplierOrganizationId: ' ' }] },
+    {
+      change: 'self-invitation',
+      rows: [first, { ...second, supplierOrganizationId: scope.organizationId }],
+    },
+    { change: 'missing invitation', rows: [first] },
+    { change: 'extra invitation', rows: invitations, count: 1 },
+    { change: 'oversized set with matching count', rows: tooMany, count: tooMany.length },
+    { change: 'empty set with zero count', rows: [], count: 0 },
+    { change: 'unloaded invitations', rows: undefined },
+  ])('refuses $change without disclosing IDs', ({ rows, count = record.rfq.invitationCount }) => {
+    const rfq = { ...record.rfq, invitationCount: count };
+    const input = rows ? { ...record, rfq, invitations: rows } : withoutInvitations;
+    expect(() => toRfqView(input, 'BUYER')).toThrow(
+      expect.objectContaining({
+        code: 'INTERNAL_ERROR',
+        message: 'RFQ invitations are inconsistent',
+        clientSafe: false,
+        details: undefined,
+        internalContext: undefined,
+      }),
+    );
   });
 });
 

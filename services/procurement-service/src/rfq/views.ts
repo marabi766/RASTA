@@ -1,5 +1,6 @@
 import { RastaError } from '@rasta/nest-common';
-import type { RfqCriterion, RfqInvitation } from '../generated/prisma';
+import { MAX_INVITEES_LIMIT } from '../config/env';
+import type { RfqCriterion } from '../generated/prisma';
 import type { RfqStateName } from './rfq.state-machine';
 import { criteriaDigest, MAX_CRITERIA, type Criterion, type RfqView } from './dto';
 import type { RfqRecord } from './rfq.repository';
@@ -66,14 +67,37 @@ export function toRfqView(record: RfqRecord, side: RfqSide): RfqView {
     cancelReasonCode: (rfq.cancelReasonCode as RfqView['cancelReasonCode']) ?? null,
     version: rfq.version,
   };
-  if (side === 'SUPPLIER') return view;
+  if (side !== 'BUYER') return view;
   return {
     ...view,
-    invitedSupplierOrganizationIds: invitedIds(record.invitations ?? []),
+    invitedSupplierOrganizationIds: invitedIds(record),
     cancelReason: rfq.cancelReason ?? null,
   };
 }
 
-function invitedIds(invitations: readonly RfqInvitation[]): string[] {
-  return invitations.map((invitation) => invitation.supplierOrganizationId);
+function invitedIds({ rfq, invitations }: RfqRecord): string[] {
+  if (
+    !invitations ||
+    invitations.length === 0 ||
+    invitations.length > MAX_INVITEES_LIMIT ||
+    invitations.length !== rfq.invitationCount
+  ) {
+    throw RastaError.internal('RFQ invitations are inconsistent');
+  }
+
+  const ids = new Set<string>();
+  for (const row of invitations) {
+    const id = row.supplierOrganizationId;
+    if (
+      row.organizationId !== rfq.organizationId ||
+      row.rfqId !== rfq.id ||
+      !id?.trim() ||
+      id === rfq.organizationId ||
+      ids.has(id)
+    ) {
+      throw RastaError.internal('RFQ invitations are inconsistent');
+    }
+    ids.add(id);
+  }
+  return [...ids];
 }
