@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ID_PREFIXES, isoDateTime, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -12,6 +13,7 @@ import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { rfqIdSchema } from './rfq-links';
 import {
+  MAX_CRITERIA,
   canRequestEvaluation,
   canRequestReview,
   fetchBuyerEvaluation,
@@ -31,6 +33,8 @@ const baselineSchema = z.object({
   id: rfqIdSchema,
   quotationId: seedIdSchema(ID_PREFIXES.quotation),
   version: z.number().int().positive(),
+  revisions: z.array(z.number().int().nonnegative()).min(1).max(MAX_CRITERIA),
+  criteriaDigest: z.string(),
   submissionId: z.string(),
   issuedAt: z.number().int(),
   deadline: z.number().int(),
@@ -39,6 +43,7 @@ const baselineSchema = z.object({
 export interface EvaluationFields {
   csrfToken: string;
   baseline: string;
+  revisions: number[];
 }
 
 // The audited matrix read checks live evaluator permissions and conflicts.
@@ -47,24 +52,48 @@ export async function prepareEvaluations(
   session: WebSession,
   rfq: RfqDetail,
   review: BuyerReview,
-): Promise<ReadonlyMap<string, EvaluationFields> | null> {
+): Promise<ReadonlyMap<string, EvaluationFields | null> | null> {
   if (!review.opened || review.rfqId !== rfq.id || !canRequestEvaluation(session, rfq)) return null;
   const matrix = await fetchBuyerEvaluation(session, rfq);
   if (matrix.kind !== 'OK') return null;
   const ids = new Set(review.items.map((item) => item.quotationId));
   if (matrix.data.rows.some((row) => !ids.has(row.quotationId))) return null;
-  return new Map(Array.from(ids, (id) => [id, mintEvaluation(session, rfq, id)]));
+  const own = new Map(
+    matrix.data.ownScoring.map(({ quotationId, revisions }) => [quotationId, revisions]),
+  );
+  for (const id of own.keys()) if (!ids.has(id)) return null;
+  const forms = new Map<string, EvaluationFields | null>();
+  for (const id of ids) {
+    const cells = own.get(id);
+    if (cells === null) {
+      forms.set(id, null);
+      continue;
+    }
+    const byCode = new Map(cells?.map(({ criterionCode, revision }) => [criterionCode, revision]));
+    const revisions = rfq.criteria.map(({ code }) => byCode.get(code) ?? 0);
+    forms.set(id, mintEvaluation(session, rfq, id, revisions));
+  }
+  return forms;
+}
+
+// Keep the signed payload bounded even with 50 long codes. Pin their order to the revision vector.
+function criteriaDigest(rfq: RfqDetail): string {
+  return createHash('sha256')
+    .update(JSON.stringify(rfq.criteria.map(({ code }) => code)))
+    .digest('base64url');
 }
 
 function mintEvaluation(
   session: WebSession,
   rfq: RfqDetail,
   quotationId: string,
+  revisions: number[],
 ): EvaluationFields {
   const now = Date.now();
   const ttl = demandReplayWindowSeconds();
   return {
     csrfToken: session.csrfToken,
+    revisions,
     baseline: signPayload(
       session,
       PURPOSE,
@@ -73,6 +102,8 @@ function mintEvaluation(
         id: rfq.id,
         quotationId,
         version: rfq.version,
+        criteriaDigest: criteriaDigest(rfq),
+        revisions,
         submissionId: mintSubmissionId(session),
         issuedAt: now,
         deadline: now + ttl * 1000,
@@ -107,7 +138,7 @@ type Command =
   | { kind: 'RECUSAL'; reasonCode: string }
   | { kind: 'SCORE'; criterionCode: string; scoreScaled: number; expectedRevision: number };
 
-function command(input: Input, rfq: RfqDetail): Command | null {
+function command(input: Input, rfq: RfqDetail, revisions: readonly number[]): Command | null {
   switch (input.decision) {
     case 'QUALIFIED':
       return { kind: 'QUALIFICATION', qualified: true };
@@ -116,11 +147,17 @@ function command(input: Input, rfq: RfqDetail): Command | null {
     case 'RECUSED':
       return { kind: 'RECUSAL', reasonCode: input.reasonCode };
     case 'SCORED': {
-      const criterion = rfq.criteria.find((c) => c.code === input.criterionCode);
+      const index = rfq.criteria.findIndex((c) => c.code === input.criterionCode);
+      const criterion = rfq.criteria[index];
       if (!criterion) return null;
       const scoreScaled = parseRfqScore(input.score, criterion);
-      const expectedRevision = parseScoreRevision(input.expectedRevision);
-      if (scoreScaled === null || expectedRevision === null) return null;
+      const expectedRevision = revisions[index];
+      if (
+        scoreScaled === null ||
+        expectedRevision === undefined ||
+        parseScoreRevision(input.expectedRevision) !== expectedRevision
+      )
+        return null;
       return { kind: 'SCORE', criterionCode: criterion.code, scoreScaled, expectedRevision };
     }
   }
@@ -161,10 +198,11 @@ export async function evaluateQuotation(
   if (
     current.kind !== 'OK' ||
     current.data.version !== stamp.version ||
+    criteriaDigest(current.data) !== stamp.criteriaDigest ||
     !canRequestEvaluation(session, current.data)
   )
     return RELOAD;
-  const operation = command(parsed.data, current.data);
+  const operation = command(parsed.data, current.data, stamp.revisions);
   if (!operation || Date.now() >= replayDeadline) return RELOAD;
 
   const receipt = z.strictObject({

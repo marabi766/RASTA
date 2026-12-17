@@ -445,6 +445,7 @@ async function buyerQuotations({
                       یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
                     </p>
                   )}
+                  {fields === null && <p>شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.</p>}
                   {fields && (
                     <RfqEvaluationForm key={fields.baseline} {...fields} criteria={rfq.criteria} />
                   )}

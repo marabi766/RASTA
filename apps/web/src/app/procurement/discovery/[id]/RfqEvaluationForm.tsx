@@ -4,12 +4,7 @@ import { useActionState, useState } from 'react';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
-import {
-  DISQUALIFICATION_REASONS,
-  RECUSAL_REASONS,
-  parseRfqScore,
-  parseScoreRevision,
-} from '@/lib/rfq-evaluation';
+import { DISQUALIFICATION_REASONS, RECUSAL_REASONS, parseRfqScore } from '@/lib/rfq-evaluation';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { EvaluationFields } from '@/server/rfq-evaluation';
 import type { RfqDetail } from '@/server/rfqs';
@@ -26,6 +21,7 @@ const decisions = {
 export function RfqEvaluationForm({
   csrfToken,
   baseline,
+  revisions,
   criteria,
 }: EvaluationFields & Pick<RfqDetail, 'criteria'>): React.JSX.Element {
   const [state, action, pending] = useActionState(submitEvaluation, null);
@@ -33,7 +29,6 @@ export function RfqEvaluationForm({
   const [reason, setReason] = useState('');
   const [code, setCode] = useState('');
   const [score, setScore] = useState('');
-  const [revision, setRevision] = useState('0');
   const retry = state?.kind === 'UNCONFIRMED';
   const reasons =
     decision === 'DISQUALIFIED'
@@ -42,9 +37,11 @@ export function RfqEvaluationForm({
         ? RECUSAL_REASONS
         : null;
   const scoring = decision === 'SCORED';
-  const criterion = criteria.find((c) => c.code === code);
+  const index = criteria.findIndex((c) => c.code === code);
+  const criterion = criteria[index];
+  const revision = revisions[index];
   const validScore =
-    criterion && parseRfqScore(score, criterion) !== null && parseScoreRevision(revision) !== null;
+    criterion && parseRfqScore(score, criterion) !== null && revision !== undefined;
 
   if (state?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>;
@@ -93,7 +90,7 @@ export function RfqEvaluationForm({
         <>
           <input type="hidden" name="criterionCode" value={code} />
           <input type="hidden" name="score" value={score} />
-          <input type="hidden" name="expectedRevision" value={revision} />
+          <input type="hidden" name="expectedRevision" value={revision ?? ''} />
         </>
       )}
       <fieldset disabled={pending || retry} className="flex flex-col gap-3">
@@ -110,7 +107,6 @@ export function RfqEvaluationForm({
                 setReason('');
                 setScore('');
                 setCode('');
-                setRevision('0');
               }}
             >
               <option value="">انتخاب کنید</option>
@@ -164,7 +160,6 @@ export function RfqEvaluationForm({
                   onChange={(event) => {
                     setCode(event.currentTarget.value);
                     setScore('');
-                    setRevision('0');
                   }}
                 >
                   <option value="">معیار را انتخاب کنید</option>
@@ -211,27 +206,14 @@ export function RfqEvaluationForm({
                     از ۰ تا {toPersianDigits(String(criterion.maxScore))} با حداکثر دو رقم اعشار
                   </p>
                 )}
-                <Field label="نسخه قبلی امتیاز" required>
-                  {(control) => (
-                    <input
-                      {...control}
-                      className={controlClassName}
-                      dir="ltr"
-                      inputMode="numeric"
-                      maxLength={16}
-                      required
-                      value={revision}
-                      onChange={(event) => setRevision(event.currentTarget.value)}
-                    />
-                  )}
-                </Field>
-                <p>
-                  برای نخستین امتیاز ۰ و برای اصلاح، شماره نسخه آخرین امتیاز خود برای همین معیار و
-                  پیشنهاد را بنویسید.
+                <p role="status">
+                  {revision === 0
+                    ? 'این نخستین امتیاز شما برای این معیار است.'
+                    : 'با ثبت امتیاز، نسخهٔ ' +
+                      toPersianDigits(String(revision)) +
+                      ' امتیاز شما برای این معیار اصلاح می‌شود.'}
                 </p>
-                {score && !validScore && (
-                  <Alert tone="warning">امتیاز یا شماره نسخه معتبر نیست.</Alert>
-                )}
+                {score && !validScore && <Alert tone="warning">امتیاز معتبر نیست.</Alert>}
               </>
             )}
           </>

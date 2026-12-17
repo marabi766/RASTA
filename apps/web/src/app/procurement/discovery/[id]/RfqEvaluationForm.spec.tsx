@@ -12,6 +12,7 @@ beforeEach(() => {
 const fields = {
   csrfToken: 'csrf',
   baseline: 'signed-quotation',
+  revisions: [2, 0],
   criteria: [
     {
       code: 'QUALITY',
@@ -51,7 +52,7 @@ it('requires a decision and clears the reason between disqualification and recus
   expect(button).toBeEnabled();
 });
 
-it('rejects excess precision, out-of-range points and fractional revisions and resets on criterion changes', () => {
+it('checks score bounds and restores each criterion revision when switching criteria', () => {
   render(<RfqEvaluationForm {...fields} />);
   const button = screen.getByRole('button');
   change(/تصمیم ارزیاب/, 'SCORED');
@@ -62,15 +63,16 @@ it('rejects excess precision, out-of-range points and fractional revisions and r
     expect(button).toBeDisabled();
   }
   change(/^امتیاز/, '۱۰');
-  change(/نسخه قبلی امتیاز/, '۲٫۵');
-  expect(button).toBeDisabled();
-  change(/نسخه قبلی امتیاز/, '۲');
+  expect(screen.getByRole('status')).toHaveTextContent('نسخهٔ ۲');
   expect(button).toBeEnabled();
   change(/^معیار/, 'PASS');
   expect(button).toBeDisabled();
-  expect(screen.getByLabelText(/نسخه قبلی امتیاز/)).toHaveValue('0');
+  expect(screen.getByRole('status')).toHaveTextContent('نخستین امتیاز');
   change(/^امتیاز/, '0');
   expect(button).toBeEnabled();
+  change(/^معیار/, 'QUALITY');
+  expect(screen.getByRole('status')).toHaveTextContent('نسخهٔ ۲');
+  expect(button).toBeDisabled();
   expect(submit).not.toHaveBeenCalled();
 });
 
@@ -82,7 +84,6 @@ it('locks an unconfirmed score to the original request and shows the confirmed r
   change(/تصمیم ارزیاب/, 'SCORED');
   change(/^معیار/, 'QUALITY');
   change(/^امتیاز/, '۸٫۷۵');
-  change(/نسخه قبلی امتیاز/, '۲');
   fireEvent.click(screen.getByRole('button'));
   const retry = await screen.findByRole('button', { name: /تلاش دوباره/ });
   expect(screen.getByLabelText(/^امتیاز/)).toBeDisabled();
@@ -98,7 +99,7 @@ it('locks an unconfirmed score to the original request and shows the confirmed r
       decision: 'SCORED',
       criterionCode: 'QUALITY',
       score: '۸٫۷۵',
-      expectedRevision: '۲',
+      expectedRevision: '2',
     });
   }
 });

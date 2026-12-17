@@ -301,6 +301,21 @@ const evaluationSchema = z.strictObject({
   readinessBlockedBy: z
     .enum(['PENDING_QUALIFICATION', 'NO_QUALIFIED_QUOTATIONS', 'INCOMPLETE_SCORING'])
     .nullable(),
+  ownScoring: z.array(
+    z.strictObject({
+      quotationId: seedIdSchema(ID_PREFIXES.quotation),
+      revisions: z
+        .array(
+          z.strictObject({
+            criterionCode: criterion.shape.code,
+            revision: z.number().int().positive(),
+          }),
+        )
+        .min(1)
+        .max(MAX_CRITERIA)
+        .nullable(),
+    }),
+  ),
   rows: z.array(
     z.strictObject({
       quotationId: seedIdSchema(ID_PREFIXES.quotation),
@@ -315,11 +330,22 @@ const evaluationSchema = z.strictObject({
 export type BuyerEvaluation = z.infer<typeof evaluationSchema>;
 
 function consistentEvaluation(
-  { ready, readinessBlockedBy, rows }: BuyerEvaluation,
+  { ready, readinessBlockedBy, rows, ownScoring }: BuyerEvaluation,
   criteria: RfqDetail['criteria'],
 ): boolean {
   if (ready !== (readinessBlockedBy === null) || (ready && !rows.length)) return false;
-  if (readinessBlockedBy === 'NO_QUALIFIED_QUOTATIONS' && rows.length) return false;
+  if (readinessBlockedBy === 'NO_QUALIFIED_QUOTATIONS' && (rows.length || ownScoring.length))
+    return false;
+  if (new Set(ownScoring.map((item) => item.quotationId)).size !== ownScoring.length) return false;
+  const codes = new Set(criteria.map((c) => c.code));
+  for (const { revisions } of ownScoring) {
+    if (revisions === null) continue;
+    if (
+      new Set(revisions.map((cell) => cell.criterionCode)).size !== revisions.length ||
+      revisions.some((cell) => !codes.has(cell.criterionCode))
+    )
+      return false;
+  }
   if (new Set(rows.map((row) => row.quotationId)).size !== rows.length) return false;
   // The first row is bounded by the frozen criteria, each later row by its predecessor.
   let ceiling = criteria.reduce(

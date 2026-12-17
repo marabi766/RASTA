@@ -1503,6 +1503,7 @@ describe('provisional buyer evaluation', () => {
     rfqId: rfq.id,
     ready: true,
     readinessBlockedBy: null,
+    ownScoring: [],
     rows: [first, second, third],
   };
   const query = (): Query => ({ ctx: pageContext(evaluator), side: 'BUYER', evaluation: '1' });
@@ -1582,14 +1583,19 @@ describe('provisional buyer evaluation', () => {
         { ...third, rank: 2 },
       ],
     });
-    const convert = jest.spyOn(globalThis, 'BigInt');
+    const original = globalThis.BigInt;
+    const convert = jest.fn(original);
+    globalThis.BigInt = Object.assign(convert, {
+      asIntN: original.asIntN,
+      asUintN: original.asUintN,
+    });
     try {
       const html = await detail(query());
       expect(convert).not.toHaveBeenCalledWith(totalScaled);
       expect(html).toContain('مشاهده ارزیابی ممکن نشد');
       expect(html).not.toMatch(/QOT-|برای بررسی نهایی آماده است/);
     } finally {
-      convert.mockRestore();
+      globalThis.BigInt = original;
     }
   });
 
@@ -1700,6 +1706,7 @@ describe('buyer quotation review', () => {
       rfqId: rfq.id,
       ready: false,
       readinessBlockedBy: 'PENDING_QUALIFICATION',
+      ownScoring: [],
       rows: [],
     };
     const receipt = {
@@ -1730,10 +1737,19 @@ describe('buyer quotation review', () => {
         });
     }
 
-    async function formFor(decision = 'QUALIFIED', source = openedRfq): Promise<FormData> {
+    const cell = { criterionCode: 'QUALITY', revision: 2 };
+    const own = { quotationId: bid.quotationId, revisions: [cell] };
+    async function formFor(
+      decision = 'QUALIFIED',
+      source = openedRfq,
+      revision = 0,
+    ): Promise<FormData> {
       answer(source);
       answer(review);
-      answer(matrix);
+      answer({
+        ...matrix,
+        ownScoring: revision ? [{ ...own, revisions: [{ ...cell, revision }] }] : [],
+      });
       const forms = evaluationForms(await detail(assess()), decision);
       expect(forms).toHaveLength(1);
       return forms[0]!;
@@ -1922,8 +1938,112 @@ describe('buyer quotation review', () => {
       },
     );
 
+    it.each(
+      [
+        undefined,
+        [{ ...own, quotationId: 'QOT-2' }],
+        [own, own],
+        [{ ...own, revisions: [cell, cell] }],
+        [{ ...own, revisions: [{ ...cell, criterionCode: 'UNKNOWN' }] }],
+        [{ ...own, actorId: 'private' }],
+        [{ ...own, revisions: [{ ...cell, revision: 0 }] }],
+      ].map((ownScoring) => ({ ownScoring })),
+    )('withholds forms for missing or inconsistent personal revisions %#', async (change) => {
+      answer(openedRfq);
+      answer(review);
+      answer({ ...matrix, ...change });
+      const html = await detail(assess());
+      expect(evaluationForms(html, 'SCORED')).toHaveLength(0);
+      expect(html).toContain('دسترسی به ثبت ارزیابی تأیید نشد');
+    });
+
+    it('withholds only the recused quotation from evaluation', async () => {
+      answer(openedRfq);
+      answer({
+        ...review,
+        count: 2,
+        items: [bid, { ...bid, quotationId: 'QOT-2', supplierOrganizationId: 'ORG-C' }],
+      });
+      answer({ ...matrix, ownScoring: [{ quotationId: bid.quotationId, revisions: null }] });
+      const html = await detail(assess());
+      expect(html).toContain('شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.');
+      expect(evaluationForms(html, 'SCORED')).toHaveLength(1);
+    });
+
+    it('pins each revision to its signed criterion even when the response order changes', async () => {
+      const [original] = rfq.criteria;
+      if (!original) throw new Error('Missing test criterion');
+      const first = { ...original, weightBp: 5000 };
+      const second = { ...first, code: 'SECOND' };
+      const source = { ...openedRfq, criteria: [first, second] };
+      answer(source);
+      answer({
+        ...review,
+        items: [
+          {
+            ...bid,
+            content: {
+              ...bid.content,
+              answers: [...bid.content.answers, { criterionCode: second.code, answer: 'test' }],
+            },
+          },
+        ],
+      });
+      answer({ ...matrix, ownScoring: [own] });
+      const [form] = evaluationForms(await detail(assess()), 'SCORED');
+      if (!form) throw new Error('Missing evaluation form');
+      form.set('expectedRevision', '2');
+      form.set('score', '9');
+      form.set('criterionCode', second.code);
+      gateway.mockClear();
+      answer(source);
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      answer({ ...source, criteria: [second, first] });
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it('recovers after a lost receipt and requires a fresh read after concurrent correction', async () => {
+      async function scoreForm(revision: number): Promise<FormData> {
+        const form = await formFor('SCORED', openedRfq, revision);
+        form.set('expectedRevision', String(revision));
+        form.set('criterionCode', 'QUALITY');
+        form.set('score', '9');
+        return form;
+      }
+      const initial = await scoreForm(0);
+      answer(openedRfq);
+      gateway.mockRejectedValueOnce(new Error('lost'));
+      expect(await submitEvaluation(null, initial)).toMatchObject({ kind: 'UNCONFIRMED' });
+      const stale = await scoreForm(1);
+      stale.set('expectedRevision', '2');
+      gateway.mockClear();
+      answer(openedRfq);
+      expect(await submitEvaluation(null, stale)).toEqual({ kind: 'RELOAD' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      stale.set('expectedRevision', '1');
+      answer(openedRfq);
+      answer({ code: 'OPTIMISTIC_LOCK_FAILED', message: 'conflict', correlationId: 'COR-1' }, 409);
+      expect(await submitEvaluation(null, stale)).toEqual({ kind: 'RELOAD' });
+      const command = {
+        kind: 'SCORE',
+        quotationId: bid.quotationId,
+        criterionCode: 'QUALITY',
+        scoreScaled: 900,
+      };
+      lastKey({ ...command, expectedRevision: 1 });
+      const fresh = await scoreForm(2);
+      answer(openedRfq);
+      answer({ ...receipt, decision: 'SCORED', scoreRevision: 3 }, 201);
+      expect(await submitEvaluation(null, fresh)).toMatchObject({
+        kind: 'RECORDED',
+        scoreRevision: 3,
+      });
+      lastKey({ ...command, expectedRevision: 2 });
+    });
+
     it('holds a lost score response to the same exact command until a matching receipt', async () => {
-      const form = await formFor('SCORED');
+      const form = await formFor('SCORED', openedRfq, 2);
       form.set('criterionCode', 'QUALITY');
       form.set('score', '۹٫۲۹');
       form.set('expectedRevision', '۲');
