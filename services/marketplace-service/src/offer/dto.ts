@@ -106,7 +106,7 @@ export type UpdateOfferPriceDto = z.infer<typeof updateOfferSchema>;
 
 const MAX_OWN_OFFERS = 100;
 const MAX_CATALOGUE_QUERY = 200;
-const offerId = z
+const catalogueId = z
   .string()
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
@@ -118,7 +118,8 @@ export const listOwnOffersQuerySchema = z
       .max(MAX_CATALOGUE_QUERY)
       .refine((value) => !/\p{Cc}/u.test(value))
       .optional(),
-    cursor: offerId.optional(),
+    productId: catalogueId.optional(),
+    cursor: catalogueId.optional(),
     limit: numberInput(z.number().int().min(1).max(MAX_OWN_OFFERS)).prefault(MAX_OWN_OFFERS),
   })
   .strict();
@@ -141,7 +142,7 @@ export type SearchProductsQuery = z.infer<typeof searchProductsQuerySchema>;
 // ---------------------------------------------------------------------------
 
 const offerViewSchema = z.object({
-  id: offerId,
+  id: catalogueId,
   productId: z.string(),
   supplierOrganizationId: z.string(),
   unitPriceMinor: amountMinorSchema,
@@ -174,7 +175,7 @@ export const sellerOfferReceiptSchema = sellerOfferSchema.extend({
 });
 
 const sellerProductSchema = z.object({
-  id: offerId,
+  id: catalogueId,
   name: createProductSchema.shape.name,
   sku: createProductSchema.shape.sku,
   status: z.literal('ACTIVE'),
@@ -184,7 +185,7 @@ export type SellerProduct = z.infer<typeof sellerProductSchema>;
 export const ownOffersPageSchema = z.object({
   items: z.array(sellerOfferSchema).max(MAX_OWN_OFFERS),
   products: z.array(sellerProductSchema).max(MAX_OWN_OFFERS).optional(),
-  nextCursor: offerId.nullable(),
+  nextCursor: catalogueId.nullable(),
 });
 export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;
 

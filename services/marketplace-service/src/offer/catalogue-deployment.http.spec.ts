@@ -255,7 +255,7 @@ describe('catalogue deployment access', () => {
   it('keeps seller reads authenticated, role restricted and tenant scoped with parts enabled', async () => {
     env.RASTA_PROVINCE_PROFILE = enabled;
     const client = request(app.getHttpServer());
-    const search = () => client.get('/v1/offers').query({ q: 'OFR_TEST' });
+    const search = () => client.get('/v1/offers').query({ q: 'OFR_TEST', productId: 'PRD_TEST' });
     await search().expect(401);
     await search()
       .set('Authorization', 'Bearer ' + buyer)
@@ -276,6 +276,7 @@ describe('catalogue deployment access', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           organizationId: 'ORG_TEST',
+          productId: 'PRD_TEST',
           OR: expect.arrayContaining([{ id: 'OFR_TEST' }]),
         }),
       }),

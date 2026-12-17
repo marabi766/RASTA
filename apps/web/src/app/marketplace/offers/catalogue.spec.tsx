@@ -109,6 +109,81 @@ async function renderSearch(q: string): Promise<ReturnType<typeof render>> {
 const exact = { ...first, id: 'PRD-BRAKE' };
 const skuMatch = { ...second, sku: exact.id };
 
+function offerLink(name: RegExp | string): Record<string, string> {
+  const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+  const url = new URL(link.href);
+  expect(url.pathname).toBe('/marketplace/offers');
+  return Object.fromEntries(url.searchParams);
+}
+
+it('opens all own offers for an exact same-name choice and keeps that product while paging', async () => {
+  prepareSearch([first, { ...second, name: first.name }]);
+  const view = render(
+    await sellerPage(
+      boundQuery(seller, { q: 'لنت', status: 'DRAFT', offerQ: 'old', cursor: 'OFR_9' }),
+    ),
+  );
+  fireEvent.click(screen.getByText('بررسی پیشنهادهای سازمان پیش از ثبت پیشنهاد جدید'));
+  expect(offerLink(/PAD-A/)).toEqual(boundQuery(seller, { productId: first.id }));
+  const selected = offerLink(/PAD-B/);
+  expect(selected).toEqual(boundQuery(seller, { productId: second.id }));
+  const older = { ...saved, id: 'OFR_0', status: 'DRAFT' };
+  const reads = jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [saved], nextCursor: saved.id }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [older], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(await sellerPage(selected));
+  expect(reads.mock.calls[3]?.[0]).toMatchObject({
+    path: '/v1/offers?productId=PRD_B',
+    credential: { organizationId: seller.organizationId },
+  });
+  expect(screen.getByText(saved.id)).toBeInTheDocument();
+  expect(offerLink('کمبود موجودی')).toEqual({ ...selected, status: 'LOW_STOCK' });
+  for (const name of ['جست‌وجوی پیشنهادهای فروش', 'جست‌وجوی کالا و خدمت']) {
+    const form = screen.getByRole<HTMLFormElement>('form', { name });
+    expect(new FormData(form).getAll('productId')).toEqual([second.id]);
+  }
+  const next = offerLink('صفحهٔ بعد');
+  expect(next).toEqual({ ...selected, cursor: saved.id });
+  view.rerender(await sellerPage(next));
+  expect(reads.mock.calls[5]?.[0].path).toBe('/v1/offers?productId=PRD_B&cursor=OFR_1');
+  expect(screen.getByText(older.id)).toBeInTheDocument();
+  expect(offerLink('صفحهٔ نخست')).toEqual(selected);
+  expect(offerLink('پاک کردن فیلتر کالا یا خدمت')).toEqual(boundQuery(seller));
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it.each([
+  { ...saved, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_B' },
+  { ...saved, id: 'OFR_SIBLING', productId: first.id },
+])('withholds the entire filtered page if it includes $id', async (other) => {
+  prepareSearch();
+  jest
+    .mocked(callGateway)
+    .mockReset()
+    .mockResolvedValueOnce(response({ items: [saved, other], nextCursor: null }));
+  render(await sellerPage(boundQuery(seller, { productId: second.id })));
+  expect(screen.getByText('دریافت پیشنهادها ممکن نشد')).toBeInTheDocument();
+  expect(screen.queryByText(saved.id)).not.toBeInTheDocument();
+  expect(screen.queryByText(other.id)).not.toBeInTheDocument();
+  expect(screen.queryByRole('table')).not.toBeInTheDocument();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it.each([{ productId: [first.id, second.id] }, { productId: 'PRD_%' }])(
+  'does not broaden an invalid product filter %j',
+  async (params) => {
+    prepareSearch();
+    render(await sellerPage(boundQuery(seller, params)));
+    expect(screen.getByText('شناسهٔ کالا یا خدمت معتبر نیست')).toBeInTheDocument();
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  },
+);
+
 it('allows a first listing by exact ID even when another product has that SKU', async () => {
   prepareSearch([skuMatch]);
   jest.mocked(callGateway).mockResolvedValueOnce(response(exact));
@@ -593,7 +668,7 @@ it.each([0, 2])(
     jest.mocked(currentSession).mockResolvedValue(seller);
     const target = initial + 3;
     const original = { ...saved, availableQuantity: initial, minimumQuantity: target };
-    const query = { status: 'LOW_STOCK', offerQ: second.sku };
+    const query = { status: 'LOW_STOCK', offerQ: second.sku, productId: second.id };
     const reads = jest
       .mocked(callGateway)
       .mockReset()
@@ -602,7 +677,9 @@ it.each([0, 2])(
     const page = await SellerOffersPage({
       searchParams: Promise.resolve(boundQuery(seller, { ...query, cursor: 'OFR_2' })),
     });
-    expect(reads.mock.calls[0]?.[0].path).toBe('/v1/offers?status=LOW_STOCK&q=PAD-B&cursor=OFR_2');
+    expect(reads.mock.calls[0]?.[0].path).toBe(
+      '/v1/offers?status=LOW_STOCK&q=PAD-B&productId=PRD_B&cursor=OFR_2',
+    );
     const view = render(<>{(page.props as { children: ReactNode }).children}</>);
     fireEvent.click(screen.getByText('ویرایش پیشنهاد'));
     const stock = screen.getByRole<HTMLInputElement>('textbox', { name: /موجودی اعلام‌شده/ });
@@ -669,7 +746,9 @@ it.each([0, 2])(
       .mockResolvedValueOnce(response({ simulated: true }));
     const refreshed = await SellerOffersPage({ searchParams: Promise.resolve(params) });
     render(<>{(refreshed.props as { children: ReactNode }).children}</>);
-    expect(reads.mock.calls[2]?.[0].path).toBe('/v1/offers?status=LOW_STOCK&q=PAD-B');
+    expect(reads.mock.calls[2]?.[0].path).toBe(
+      '/v1/offers?status=LOW_STOCK&q=PAD-B&productId=PRD_B',
+    );
     expect(screen.getByText('درخواست شما ثبت شد')).toBeInTheDocument();
     expect(screen.getByText('پیشنهادی با این عبارت پیدا نشد')).toBeInTheDocument();
     expect(screen.queryByText(original.id)).not.toBeInTheDocument();

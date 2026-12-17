@@ -42,6 +42,7 @@ const sellerOffer = z.object({
 });
 
 export const sellerOfferFilter = z.enum([...sellerOffer.shape.status.options, 'LOW_STOCK']);
+export const sellerProductFilter = catalogueId.optional();
 const sellerOfferQuery = catalogueQuery.refine((value) => !/\p{Cc}/u.test(value)).optional();
 
 export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<string | undefined> {
@@ -77,6 +78,7 @@ export type SellerProduct = z.infer<typeof sellerProduct>;
 type SellerOffersResult =
   | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
   | { kind: 'INVALID_CURSOR' }
+  | { kind: 'INVALID_PRODUCT' }
   | { kind: 'INVALID_SEARCH' }
   | { kind: 'INVALID_STATUS' };
 
@@ -119,6 +121,7 @@ export async function listSellerOffers(
   cursor?: string | string[],
   status?: string | string[],
   offerQ?: string | string[],
+  productId?: string | string[],
 ): Promise<SellerOffersResult> {
   const organizationId = sellerOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
@@ -127,11 +130,14 @@ export async function listSellerOffers(
   if (!filter.success) return { kind: 'INVALID_STATUS' };
   const search = parseSellerOfferQuery(offerQ);
   if (!search.success) return { kind: 'INVALID_SEARCH' };
+  const product = sellerProductFilter.safeParse(productId);
+  if (!product.success) return { kind: 'INVALID_PRODUCT' };
   const anchor = catalogueId.optional().safeParse(cursor);
   if (!anchor.success) return { kind: 'INVALID_CURSOR' };
   const query = new URLSearchParams();
   if (filter.data) query.set('status', filter.data);
   if (search.data) query.set('q', search.data);
+  if (product.data) query.set('productId', product.data);
   if (anchor.data) query.set('cursor', anchor.data);
   const searchParams = query.toString();
   try {
@@ -148,6 +154,7 @@ export async function listSellerOffers(
       parsed.data.items.some(
         (offer) =>
           offer.supplierOrganizationId !== organizationId ||
+          (product.data !== undefined && offer.productId !== product.data) ||
           (filter.data === 'LOW_STOCK'
             ? !isLowStock(offer)
             : filter.data !== undefined && offer.status !== filter.data) ||
@@ -171,7 +178,11 @@ const PURPOSE = 'seller-offer';
 // Stay inside even the shortest marketplace retention (one hour), including transit.
 const FORM_SECONDS = 55 * 60;
 // After confirmation start the worklist again, since replenishment can invalidate its cursor.
-const worklist = z.object({ status: z.literal('LOW_STOCK'), offerQ: sellerOfferQuery });
+const worklist = z.object({
+  status: z.literal('LOW_STOCK'),
+  offerQ: sellerOfferQuery,
+  productId: sellerProductFilter,
+});
 export type StockWorklist = z.infer<typeof worklist>;
 const baseline = z.object({
   submissionId: z.string(),
