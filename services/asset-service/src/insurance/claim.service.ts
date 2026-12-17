@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { RastaError, getContext } from '@rasta/nest-common';
+import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import { ID_PREFIXES } from '@rasta/contracts';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
@@ -16,6 +16,8 @@ import {
   DEFAULT_CLAIM_ATTACHMENT_POLICY,
   type ClaimAttachmentPolicy,
 } from './claim-attachment-policy';
+import { CLAIM_STATUSES } from '../asset/dto';
+import type { InsuranceService } from './insurance.service';
 import type {
   AttachClaimDocumentDto,
   ClaimDocumentView,
@@ -64,6 +66,7 @@ export class ClaimService {
   constructor(
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
+    private readonly insurance: Pick<InsuranceService, 'assertInsuranceEnabled'>,
     private readonly authority: ClaimAuthority,
     private readonly attachment: ClaimAttachmentPolicy = DEFAULT_CLAIM_ATTACHMENT_POLICY,
   ) {}
@@ -73,33 +76,57 @@ export class ClaimService {
   // =========================================================================
 
   async listClaims(assetId: string): Promise<InsuranceClaimView[]> {
-    await this.assertAssetExists(assetId);
+    const { organizationId } = await this.assertAssetExists(assetId);
 
     const rows = await this.repository.client.insuranceClaim.findMany({
-      where: { assetId },
+      where: { assetId, organizationId },
       orderBy: [{ incidentAt: 'desc' }, { id: 'desc' }],
     });
 
+    if (
+      rows.some(
+        (row) => !row?.id || row.assetId !== assetId || row.organizationId !== organizationId,
+      )
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
     return rows.map(toClaimView);
   }
 
   async getClaim(assetId: string, claimId: string): Promise<InsuranceClaimDetailView> {
-    await this.assertAssetExists(assetId);
+    const { organizationId } = await this.assertAssetExists(assetId);
     const claim = await this.findClaim(assetId, claimId);
 
     // The dossier already holds every transition; reading it back is cheaper
     // and more honest than a second history table that could drift from it.
+    const sources = CLAIM_STATUSES.map((status) => `${claimId}:${status}`);
     const lines = await this.repository.client.assetTimelineEntry.findMany({
-      where: { assetId, sourceEventId: { startsWith: `${claimId}:` } },
+      where: { organizationId, assetId, category: 'INSURANCE', sourceEventId: { in: sources } },
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
     });
+    for (const line of lines) {
+      const detail = line?.detail as { claimId?: unknown; status?: unknown } | null;
+      if (
+        line?.organizationId !== organizationId ||
+        line.assetId !== assetId ||
+        line.category !== 'INSURANCE' ||
+        detail?.claimId !== claimId ||
+        typeof detail.status !== 'string' ||
+        line.sourceEventId !== `${claimId}:${detail.status}` ||
+        !sources.includes(line.sourceEventId)
+      ) {
+        throw RastaError.notFound('InsuranceClaim', claimId);
+      }
+    }
 
     // Through the tenant-scoped client: the rows are the caller's organization's own.
     // After a transfer the new owner reads the claim without the previous owner's files.
+    const scope = { organizationId, assetId, claimId };
     const documents = await this.repository.client.insuranceClaimDocument.findMany({
-      where: { claimId },
+      where: scope,
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    for (const document of documents) assertDocument(document, scope);
 
     return {
       ...toClaimView(claim),
@@ -116,9 +143,16 @@ export class ClaimService {
     const asset = await this.assertAssetExists(assetId);
 
     const policy = await this.repository.client.insurancePolicy.findFirst({
-      where: { id: dto.policyId, assetId, deletedAt: null },
+      where: { id: dto.policyId, assetId, organizationId: asset.organizationId, deletedAt: null },
     });
-    if (!policy) throw RastaError.notFound('InsurancePolicy', dto.policyId);
+    if (
+      policy?.id !== dto.policyId ||
+      policy.assetId !== assetId ||
+      policy.organizationId !== asset.organizationId ||
+      policy.deletedAt !== null
+    ) {
+      throw RastaError.notFound('InsurancePolicy', dto.policyId);
+    }
 
     if (policy.status === 'CANCELLED') {
       throw RastaError.businessRule('A claim cannot be filed against a cancelled policy', {
@@ -184,6 +218,7 @@ export class ClaimService {
         // A negative claimed amount (L7-36): the API's 400, not a 500.
         throw negativeAmountRefusal(error) ?? error;
       }
+      assertClaim(row, assetId, claimId);
 
       await this.enqueue(
         tx,
@@ -262,10 +297,13 @@ export class ClaimService {
     // call out: a retry of an attach whose response was lost must not depend on
     // document-service being up, or on the file still existing (review #304 r1).
     // Read through the tenant-scoped client, after the asset and claim checks.
-    const held = await this.repository.client.insuranceClaimDocument.findFirst({
-      where: { claimId, documentId: dto.documentId },
-    });
-    if (held) return toDocumentView(held);
+    const scope = { organizationId: asset.organizationId, assetId, claimId };
+    const where = { ...scope, documentId: dto.documentId };
+    const held = await this.repository.client.insuranceClaimDocument.findFirst({ where });
+    if (held) {
+      assertDocument(held, where);
+      return toDocumentView(held);
+    }
 
     // Only a new attachment is validated remotely. Outside the transaction: a
     // network call holds no lock.
@@ -281,22 +319,23 @@ export class ClaimService {
 
       // Serialises attaches (and a decision) on this claim, so the status and
       // the count below are the ones the insert commits against.
-      await tx.$queryRaw`SELECT id FROM insurance_claim WHERE id = ${claimId} FOR UPDATE`;
-      const claim = await tx.insuranceClaim.findFirst({ where: { id: claimId, assetId } });
-      if (!claim) throw RastaError.notFound('InsuranceClaim', claimId);
+      await tx.$queryRaw`SELECT id FROM insurance_claim WHERE id = ${claimId}
+        AND asset_id = ${assetId} AND organization_id = ${asset.organizationId} FOR UPDATE`;
+      const claim = await this.findClaim(assetId, claimId, tx);
 
-      const existing = await tx.insuranceClaimDocument.findFirst({
-        where: { claimId, documentId: dto.documentId },
-      });
-      if (existing) return toDocumentView(existing);
+      const existing = await tx.insuranceClaimDocument.findFirst({ where });
+      if (existing) {
+        assertDocument(existing, where);
+        return toDocumentView(existing);
+      }
 
-      if (!this.attachment.statusesAllowingAttach.includes(claim.status as ClaimStatus)) {
+      if (!this.attachment.statusesAllowingAttach.includes(claim.status)) {
         throw RastaError.businessRule('Documents cannot be attached to a claim in this status', {
           rule: 'CLAIM_NOT_OPEN_FOR_DOCUMENTS',
           status: claim.status,
         });
       }
-      const count = await tx.insuranceClaimDocument.count({ where: { claimId } });
+      const count = await tx.insuranceClaimDocument.count({ where: scope });
       if (count >= this.attachment.maxDocuments) {
         throw RastaError.businessRule('The claim already holds the most documents it takes', {
           rule: 'CLAIM_DOCUMENT_LIMIT',
@@ -307,13 +346,11 @@ export class ClaimService {
       const row = await tx.insuranceClaimDocument.create({
         data: {
           id: refId,
-          claimId,
-          assetId,
-          organizationId: asset.organizationId,
-          documentId: dto.documentId,
+          ...where,
           createdBy: actor,
         },
       });
+      assertDocument(row, where);
 
       await this.enqueue(
         tx,
@@ -329,8 +366,7 @@ export class ClaimService {
         },
       );
 
-      // Its own source id: the claim's history is read back by the `<claimId>:` prefix
-      // and an attachment is not a status.
+      // Attachments have their own source id, separate from status history.
       await this.assets.appendTimeline(tx, {
         assetId,
         organizationId: asset.organizationId,
@@ -531,15 +567,19 @@ export class ClaimService {
     to: ClaimStatus,
     data: Prisma.InsuranceClaimUpdateManyMutationInput,
   ): Promise<ClaimRow> {
-    const current = await tx.insuranceClaim.findFirst({ where: { id: claimId, assetId } });
-    if (!current) throw RastaError.notFound('InsuranceClaim', claimId);
+    const current = await this.findClaim(assetId, claimId, tx);
 
-    assertClaimTransition(current.status as ClaimStatus, to);
+    assertClaimTransition(current.status, to);
 
     let result;
     try {
       result = await tx.insuranceClaim.updateMany({
-        where: { id: claimId, assetId, status: current.status },
+        where: {
+          id: claimId,
+          assetId,
+          organizationId: current.organizationId,
+          status: current.status,
+        },
         data: { ...data, status: to },
       });
     } catch (error) {
@@ -552,18 +592,16 @@ export class ClaimService {
 
     if (result.count !== 1) {
       // Lost the race. Re-read so the error names the state that actually won.
-      const moved = await tx.insuranceClaim.findFirst({ where: { id: claimId, assetId } });
+      const moved = await this.findClaim(assetId, claimId, tx);
       throw RastaError.invalidStateTransition(
         'InsuranceClaim',
-        moved?.status ?? current.status,
+        moved.status,
         to,
         'The claim was changed by another request; reload and retry',
       );
     }
 
-    const row = await tx.insuranceClaim.findFirst({ where: { id: claimId, assetId } });
-    if (!row) throw RastaError.notFound('InsuranceClaim', claimId);
-    return row;
+    return this.findClaim(assetId, claimId, tx);
   }
 
   private enqueue(
@@ -632,22 +670,67 @@ export class ClaimService {
     return getContext().userId ?? 'SYSTEM';
   }
 
-  private async findClaim(assetId: string, claimId: string): Promise<ClaimRow> {
-    const claim = await this.repository.client.insuranceClaim.findFirst({
-      where: { id: claimId, assetId },
+  private async findClaim(
+    assetId: string,
+    claimId: string,
+    client = this.repository.client,
+  ): Promise<ClaimRow> {
+    const claim = await client.insuranceClaim.findFirst({
+      where: { id: claimId, assetId, organizationId: getOrganizationId() },
     });
-    if (!claim) throw RastaError.notFound('InsuranceClaim', claimId);
+    assertClaim(claim, assetId, claimId);
     return claim;
   }
 
   private async assertAssetExists(assetId: string) {
+    this.insurance.assertInsuranceEnabled();
     const asset = await this.repository.findById(assetId);
-    if (!asset) throw RastaError.notFound('Asset', assetId);
+    if (
+      asset?.id !== assetId ||
+      asset.organizationId !== getOrganizationId() ||
+      asset.deletedAt !== null
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
     return asset;
   }
 }
 
+function assertClaim(
+  row: ClaimRow | null,
+  assetId: string,
+  claimId: string,
+): asserts row is ClaimRow {
+  if (
+    row?.id !== claimId ||
+    row.assetId !== assetId ||
+    row.organizationId !== getOrganizationId()
+  ) {
+    throw RastaError.notFound('InsuranceClaim', claimId);
+  }
+}
+
+interface DocumentScope {
+  organizationId: string;
+  assetId: string;
+  claimId: string;
+  documentId?: string;
+}
+
+function assertDocument(row: DocumentScope, scope: DocumentScope): void {
+  if (
+    row?.organizationId !== scope.organizationId ||
+    row.assetId !== scope.assetId ||
+    row.claimId !== scope.claimId ||
+    !row.documentId ||
+    (scope.documentId !== undefined && row.documentId !== scope.documentId)
+  ) {
+    throw RastaError.notFound('InsuranceClaim', scope.claimId);
+  }
+}
+
 interface ClaimRow {
+  organizationId: string;
   id: string;
   assetId: string;
   policyId: string;
@@ -656,7 +739,7 @@ interface ClaimRow {
   incidentAt: Date;
   claimedAmountMinor: bigint | null;
   approvedAmountMinor: bigint | null;
-  status: string;
+  status: ClaimStatus;
   decidedAt: Date | null;
   decidedBy: string | null;
   decisionNotes: string | null;

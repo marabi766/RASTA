@@ -99,7 +99,7 @@ describe('documents on an insurance claim (Q-128)', () => {
       provinceId: 'test',
       modules: ['insurance'],
     });
-    claims = new ClaimService(repository, assets, {
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });

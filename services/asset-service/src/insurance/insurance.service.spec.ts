@@ -53,6 +53,7 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 
 interface Harness {
   service: InsuranceService;
+  claims: ClaimService;
   findDocument: jest.MockedFunction<DocumentLookup['find']>;
   queryRaw: jest.Mock<Promise<unknown[]>, []>;
   lockAsset: jest.MockedFunction<AssetRepository['lockAsset']>;
@@ -120,10 +121,15 @@ function harness(
     appended.push(entry);
   });
 
+  const service = createInsuranceService(repository, assets, {
+    EXPIRY_WARNING_DAYS: 30,
+    RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile),
+  });
   return {
-    service: createInsuranceService(repository, assets, {
-      EXPIRY_WARNING_DAYS: 30,
-      RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile),
+    service,
+    claims: new ClaimService(repository, assets, service, {
+      decisionRoles: ['FLEET_MANAGER'],
+      approvalCeilingMinor: null,
     }),
     findDocument,
     queryRaw: tx.$queryRaw,
@@ -231,7 +237,7 @@ describe('InsuranceService', () => {
       return { h, key, claim, save, release, assertVisible, send, store };
     }
 
-    describe('province policy routes', () => {
+    describe('province insurance routes', () => {
       const quotePath = '/v1/assets/' + ASSET_ID + '/insurance-quotes';
       const path = '/v1/assets/' + ASSET_ID + '/insurance-policies';
       const dto = { ...POLICY, premiumMinor: '9007199254740993' };
@@ -285,7 +291,7 @@ describe('InsuranceService', () => {
           providers: [
             { provide: AssetService, useValue: { assertVisible: replay.assertVisible } },
             { provide: InsuranceService, useValue: h.service },
-            { provide: ClaimService, useValue: {} },
+            { provide: ClaimService, useValue: h.claims },
             { provide: IdempotencyStore, useValue: replay.store },
           ],
         }).compile();
@@ -332,6 +338,34 @@ describe('InsuranceService', () => {
             expect(response.text).not.toContain(dto.premiumMinor);
           }
           await http.post(path).send(dto).expect(403);
+          const claims = '/v1/assets/' + ASSET_ID + '/insurance-claims';
+          const detail = claims + '/CLM_1';
+          await http.get(claims).expect(403);
+          await http.get(detail).expect(403);
+          await http
+            .post(claims)
+            .send({
+              policyId: 'INS_01J0000000000000000000000A',
+              incidentAt: '2026-01-02T00:00:00.000Z',
+              description: 'برخورد با مانع در جاده روستایی',
+            })
+            .expect(403);
+          await http
+            .post(detail + '/documents')
+            .send({ documentId: 'DOC_01J0000000000000000000000A' })
+            .expect(403);
+          await http
+            .post(detail + '/review')
+            .send({})
+            .expect(403);
+          await http
+            .post(detail + '/decision')
+            .send({ decision: 'APPROVED' })
+            .expect(403);
+          await http
+            .post(detail + '/settlement')
+            .send({})
+            .expect(403);
           await expect(run(() => h.service.recordPolicy(ASSET_ID, dto))).rejects.toMatchObject({
             code: 'FORBIDDEN',
           });

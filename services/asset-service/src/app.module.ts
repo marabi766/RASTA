@@ -200,11 +200,17 @@ const CONSUMED_TOPICS = [
 
     {
       provide: ClaimService,
-      inject: [AssetRepository, AssetService, ENV],
-      useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
+      inject: [AssetRepository, AssetService, InsuranceService, ENV],
+      useFactory: (
+        repository: AssetRepository,
+        assets: AssetService,
+        insurance: InsuranceService,
+        env: AssetEnv,
+      ) =>
         new ClaimService(
           repository,
           assets,
+          insurance,
           {
             decisionRoles: env.INSURANCE_CLAIM_DECISION_ROLES,
             approvalCeilingMinor: env.INSURANCE_CLAIM_APPROVAL_CEILING_MINOR,

@@ -88,7 +88,7 @@ describe('insurance money is never negative', () => {
       provinceId: 'test',
       modules: ['insurance'],
     });
-    claims = new ClaimService(repository, assets, {
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });

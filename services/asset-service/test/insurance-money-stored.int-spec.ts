@@ -161,7 +161,7 @@ describe('a negative insurance amount stored before the constraints', () => {
       provinceId: 'test',
       modules: ['insurance'],
     });
-    claims = new ClaimService(repository, assets, {
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });

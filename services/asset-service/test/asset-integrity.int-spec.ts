@@ -158,7 +158,7 @@ describe('asset integrity', () => {
       provinceId: 'test',
       modules: ['insurance'],
     });
-    claims = new ClaimService(repository, assets, {
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
@@ -733,7 +733,7 @@ describe('asset integrity', () => {
         { coveragesFollowingVehicle: [] },
         clearingOwners(),
       );
-      const narrowClaims = new ClaimService(repository, narrowAssets, {
+      const narrowClaims = new ClaimService(repository, narrowAssets, insurance, {
         decisionRoles: ['ORGANIZATION_ADMIN'],
         approvalCeilingMinor: null,
       });
