@@ -303,6 +303,20 @@ it('signs the copied placement on first delivery and authorized replay without s
   expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
 });
 
+it('checks the stored and reauthorized placement against the same receipt binding', async () => {
+  const { invoke, work, view, stored, guard } = harness('PLACE');
+  const expected = await invoke();
+  guard.mockResolvedValueOnce({ ...view });
+  await expect(invoke()).resolves.toStrictEqual(expected);
+  const repriced = { ...view, totalAmountMinor: '1' };
+  guard.mockResolvedValueOnce(repriced);
+  await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  stored().responseBody = { ...(stored().responseBody as Row), ...repriced };
+  guard.mockResolvedValueOnce(view);
+  await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(work).toHaveBeenCalledTimes(1);
+});
+
 it('refuses repriced copies and recovers the original placement on same-key retry', async () => {
   const { invoke, work } = harness('PLACE');
   const totalAmountMinor = '27021597764222982';

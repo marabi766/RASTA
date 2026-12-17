@@ -105,9 +105,14 @@ export class WriteCompletion {
     return Object.assign(result, { [completionHandle]: handle });
   }
 
-  replay<T>(stored: T, status: number): T {
+  replay<T>(stored: T, status: number, projection?: T | void): T {
     if (status !== this.status || !stored || typeof stored !== 'object' || !('binding' in stored)) {
       throw RastaError.internal('Unverified write completion');
+    }
+    if (projection !== undefined) {
+      if (stored.binding !== this.binding(stored))
+        throw RastaError.internal('Invalid write completion');
+      return this.confirm(projection, stored.binding);
     }
     return this.confirm(stored, stored.binding);
   }
