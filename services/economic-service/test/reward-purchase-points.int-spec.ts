@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
-import { type Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
+import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
+import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
   decidePurchasePoints,
   type PurchasePointsDecision,
@@ -423,10 +425,45 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
 
 describe('purchase entitlement reservation (PostgreSQL)', () => {
   const service = new PrismaService(ownerDatabaseUrl());
+  // Share the fixture across independent transactions without creating a public table.
+  // The only SQL identifier interpolated here is generated locally from hex digits.
+  const schemaName = 'reservation_' + randomUUID().replaceAll('-', '');
+  const schema = Prisma.raw(schemaName);
+  async function useFixture(tx: ExtendedPrismaClient): Promise<void> {
+    await tx.$queryRaw`SELECT set_config('search_path', ${schemaName + ', public'}, true)`;
+  }
+  beforeAll(async () => {
+    await service.transaction(async (tx) => {
+      await tx.$executeRaw`CREATE SCHEMA ${schema}`;
+      await tx.$executeRaw`
+        CREATE TABLE ${schema}.reward_purchase_reservation_detail (
+          organization_id text NOT NULL,
+          trigger_event text NOT NULL CHECK (trigger_event = 'ORDER_COMPLETED'),
+          source_reference text NOT NULL,
+          rule_id text NOT NULL,
+          points integer NOT NULL CHECK (points > 0),
+          period_key text NOT NULL CHECK (period_key <> ''),
+          PRIMARY KEY (organization_id, trigger_event, source_reference, rule_id),
+          FOREIGN KEY (organization_id, trigger_event, source_reference)
+            REFERENCES public.reward_source_evaluation (organization_id, trigger_event, source_reference),
+          CONSTRAINT reject_detail CHECK (current_setting('rewards_test.reject_detail', true) IS DISTINCT FROM 'on')
+        )
+      `;
+    });
+  });
   afterAll(async () => {
-    await service.stop();
+    try {
+      await service.client
+        .$executeRaw`DROP TABLE IF EXISTS ${schema}.reward_purchase_reservation_detail`;
+      await service.client.$executeRaw`DROP SCHEMA IF EXISTS ${schema}`;
+    } finally {
+      await service.stop();
+    }
   });
   afterEach(async () => {
+    await service.client.$executeRaw`
+      DELETE FROM ${schema}.reward_purchase_reservation_detail WHERE organization_id = ${buyer}
+    `;
     await service.client.$executeRaw`
       DELETE FROM reward_source_evaluation
       WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
@@ -437,19 +474,21 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
   });
 
   // Independent connections share the actual subject lock and source PK.
-  // Only settlement evidence, rule history and prior grants are session fixtures.
+  // Settlement evidence, rule history and prior grants are session fixtures.
   function reserve(
     key: string,
     {
       change = {},
       prior = 0,
       rollback = false,
+      rejectDetail,
       eventId = id('EVT'),
       placedBy = ITEST_ACTOR,
     }: {
       change?: Seed;
       prior?: number;
       rollback?: boolean;
+      rejectDetail?: (error: unknown) => void;
       eventId?: string;
       placedBy?: string;
     } = {},
@@ -465,6 +504,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
     const db = {
       transaction<T>(run: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> {
         return service.transaction(async (tx) => {
+          await useFixture(tx);
           await seed(tx, { ...change, reference: key });
           await seedMonthlyRule(tx, { sharedEvaluations: true });
           if (prior)
@@ -472,7 +512,11 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
             INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)
             VALUES (${buyer}, ${ITEST_ACTOR}, 'monthly', ${prior}, '2026-03')
           `;
-          const result = await run(tx);
+          if (rejectDetail) await tx.$executeRaw`SET LOCAL rewards_test.reject_detail = 'on'`;
+          const result = await run(tx).catch((error: unknown) => {
+            rejectDetail?.(error);
+            throw error;
+          });
           if (rollback) throw new Error('forced rollback');
           return result;
         });
@@ -494,6 +538,28 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
         correlationId: event.correlationId,
       }),
       () => reservePurchasePoints(claim, { db, profile, marketplace }, at),
+    );
+  }
+
+  function details(
+    sourceReference: string,
+    organizationId = buyer,
+  ): ReturnType<PurchaseReservationRepository['read']> {
+    return runWithContext(
+      createSystemContext({
+        organizationId,
+        callerService: 'economic-service',
+        correlationId: event.correlationId,
+      }),
+      () =>
+        service.transaction(async (tx) => {
+          await useFixture(tx);
+          return new PurchaseReservationRepository(tx).read({
+            organizationId,
+            triggerEvent: 'ORDER_COMPLETED',
+            sourceReference,
+          });
+        }),
     );
   }
 
@@ -558,14 +624,47 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
     expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
   });
 
-  it('clips the last reservation and refuses further orders in the period', async () => {
-    const next = (): Promise<PurchasePointsDecision> =>
-      reserve(id('ORD'), {
+  it('retains the exact 15 + 5 under cap 20 across rereads and replay', async () => {
+    const second = id('ORD');
+    const third = id('ORD');
+    const next = (key: string): Promise<PurchasePointsDecision> =>
+      reserve(key, {
         change: { transaction: id('TXN'), settlement: id('STL') },
       });
-    await expect(next()).resolves.toMatchObject({ eligible: true, candidates: [{ points: 15 }] });
-    await expect(next()).resolves.toMatchObject({ eligible: true, candidates: [{ points: 5 }] });
-    await expect(next()).resolves.toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+    const full = [{ ruleId: 'monthly', points: 15, periodKey: '2026-03' }];
+    const clipped = [{ ...full[0], points: 5 }];
+    await expect(reserve(orderId)).resolves.toMatchObject({ eligible: true, candidates: full });
+    await expect(next(second)).resolves.toMatchObject({ eligible: true, candidates: clipped });
+    expect(await details(orderId)).toEqual(full);
+    expect(await details(second)).toEqual(clipped);
+    expect(await details(second, foreign)).toEqual([]);
+    await expect(next(second)).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
+    await expect(next(third)).resolves.toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+    expect(await details(orderId)).toEqual(full);
+    expect(await details(second)).toEqual(clipped);
+    expect(await details(third)).toEqual([]);
+    expect(await reservations()).toHaveLength(3);
+  });
+
+  it('rolls back the evaluation and subject lock row on a rejected detail insert', async () => {
+    const rejectDetail = jest.fn();
+    await expect(reserve(orderId, { rejectDetail })).resolves.toEqual({
+      eligible: false,
+      reason: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(rejectDetail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'P2010',
+        meta: expect.objectContaining({ code: '23514' }),
+      }),
+    );
+    expect(await reservations()).toEqual([]);
+    expect(await details(orderId)).toEqual([]);
+    expect(await balances()).toEqual([]);
+    await expect(reserve(orderId)).resolves.toMatchObject({ eligible: true });
+    expect(await details(orderId)).toEqual([
+      { ruleId: 'monthly', points: 15, periodKey: '2026-03' },
+    ]);
   });
 
   it.each<Seed>([
@@ -590,6 +689,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       eligible: false,
       reason: 'UPSTREAM_UNAVAILABLE',
     });
+    expect(await details(orderId)).toEqual([]);
     expect(await reservations()).toEqual([]);
     expect(await balances()).toEqual([]);
     await expect(reserve(orderId)).resolves.toMatchObject({ eligible: true });

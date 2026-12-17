@@ -2,6 +2,7 @@ import { createSystemContext, getContext, runWithContext } from '@rasta/nest-com
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
 import { reservePurchasePoints } from './purchase-reservation';
+import { PurchaseReservationRepository } from './purchase-reservation.repository';
 import { previewPurchasePoints } from './purchase-preview';
 import { purchaseSettlementReader } from './purchase-settlement';
 import type { RewardRuleView } from './rule-engine';
@@ -194,7 +195,11 @@ describe('purchase settlement reader and composed preview', () => {
               reservations,
             },
           ]),
-        $executeRaw: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(inserted),
+        $executeRaw: jest
+          .fn()
+          .mockResolvedValueOnce(1)
+          .mockResolvedValueOnce(inserted)
+          .mockResolvedValue(1),
       };
       const db = {
         transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
@@ -231,7 +236,17 @@ describe('purchase settlement reader and composed preview', () => {
               }
             : noRule,
         );
-        expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(points ? 3 : 2);
+        if (points) {
+          expect(tx.$executeRaw.mock.calls[2].slice(1)).toEqual([
+            buyer,
+            event.eventName,
+            orderId,
+            [rule.id],
+            [points],
+            ['2026-03'],
+          ]);
+        }
         expect(tx.$executeRaw.mock.calls[1].slice(1)).toEqual([
           buyer,
           event.eventName,
@@ -246,8 +261,81 @@ describe('purchase settlement reader and composed preview', () => {
     );
 
     it('never reports a lost source insert as reserved', async () => {
-      const { reserve } = reservationFixture(0n, 0n, 0);
+      const { reserve, tx } = reservationFixture(0n, 0n, 0);
       await expect(reserve()).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails closed on a short detail write or a private database error', async () => {
+      const short = reservationFixture();
+      short.tx.$executeRaw.mockResolvedValueOnce(0);
+      await expect(short.reserve()).resolves.toEqual(unavailable);
+      const failed = reservationFixture();
+      failed.tx.$executeRaw.mockRejectedValueOnce(new Error(payload.totalAmountMinor));
+      await expect(failed.reserve()).resolves.toEqual(unavailable);
+    });
+
+    it('refuses a root client that could commit the evaluation alone', () => {
+      const root = { $transaction: jest.fn() } as unknown as ExtendedPrismaClient;
+      expect(() => new PurchaseReservationRepository(root)).toThrow('TRANSACTION_REQUIRED');
+    });
+
+    it('keeps each rule paired with its points and period while the evaluation insert waits', async () => {
+      const tx = { $executeRaw: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2) };
+      const repo = new PurchaseReservationRepository(tx as unknown as ExtendedPrismaClient);
+      const details = [
+        { ruleId: 'monthly', points: 5, periodKey: '2026-03' },
+        { ruleId: 'daily', points: 2, periodKey: '2026-03-01' },
+      ];
+      const pending = runWithContext(principal, () =>
+        repo.insert(
+          [
+            { organizationId: buyer, triggerEvent: 'ORDER_COMPLETED', sourceReference: orderId },
+            placedBy,
+            at,
+          ],
+          event.eventId,
+          details,
+        ),
+      );
+      details.reverse();
+      await expect(pending).resolves.toBe(true);
+      expect(tx.$executeRaw.mock.calls[1].slice(1)).toEqual([
+        buyer,
+        event.eventName,
+        orderId,
+        ['monthly', 'daily'],
+        [5, 2],
+        ['2026-03', '2026-03-01'],
+      ]);
+    });
+
+    it('binds reads and writes to the internal caller tenant before SQL', async () => {
+      const tx = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
+      const repo = new PurchaseReservationRepository(tx as unknown as ExtendedPrismaClient);
+      const source = {
+        organizationId: buyer,
+        triggerEvent: 'ORDER_COMPLETED',
+        sourceReference: orderId,
+      } as const;
+      for (const caller of [
+        context,
+        { ...principal, organizationId: supplier },
+        { ...principal, roles: [] },
+      ]) {
+        await expect(runWithContext(caller, () => repo.read(source))).rejects.toThrow(
+          'SOURCE_UNCONFIRMED',
+        );
+        await expect(
+          runWithContext(caller, () => repo.insert([source, placedBy, at], event.eventId, [])),
+        ).rejects.toThrow('SOURCE_UNCONFIRMED');
+      }
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      const details = [{ ruleId: rule.id, points: 5, periodKey: '2026-03' }];
+      tx.$queryRaw.mockResolvedValue(details);
+      await expect(runWithContext(principal, () => repo.read(source))).resolves.toEqual(details);
+      expect(tx.$queryRaw.mock.calls[0].slice(1)).toEqual([buyer, event.eventName, orderId]);
     });
 
     it('rejects a return or owner failure before any SQL and redacts errors', async () => {
