@@ -53,9 +53,15 @@ function selected(row: Stored, { where }: Selection): boolean {
   );
 }
 
+type StoredWindow = QuietHoursRow & Pick<NotificationActor, 'organizationId' | 'userId'>;
+
 function harness(
   initial: { preferences?: Stored[]; quietHours?: QuietHoursRow | null } = {},
-  shortWrite?: 'delete' | 'insert',
+  fault: {
+    shortWrite?: 'delete' | 'insert';
+    returnedWindow?: Partial<StoredWindow>;
+    quietHoursDeleteCount?: number;
+  } = {},
 ) {
   let preferences: Stored[] = [...(initial.preferences ?? [])];
   let quietHours: QuietHoursRow | null = initial.quietHours ?? null;
@@ -68,12 +74,12 @@ function harness(
       ),
       deleteMany: jest.fn(async (query: Selection) => {
         const matches = preferences.filter((row) => selected(row, query));
-        if (shortWrite === 'delete') matches.pop();
+        if (fault.shortWrite === 'delete') matches.pop();
         preferences = preferences.filter((row) => !matches.includes(row));
         return { count: matches.length };
       }),
       createMany: jest.fn(async ({ data }: { data: Stored[] }) => {
-        const inserted = shortWrite === 'insert' ? data.slice(1) : data;
+        const inserted = fault.shortWrite === 'insert' ? data.slice(1) : data;
         preferences.push(...inserted);
         return { count: inserted.length };
       }),
@@ -83,16 +89,20 @@ function harness(
       deleteMany: jest.fn(async () => {
         const count = quietHours ? 1 : 0;
         quietHours = null;
-        return { count };
+        return { count: fault.quietHoursDeleteCount ?? count };
       }),
-      upsert: jest.fn(async ({ update }: { update: QuietHoursRow }) => {
-        quietHours = {
-          startMinute: update.startMinute,
-          endMinute: update.endMinute,
-          timezone: update.timezone,
-        };
-        return quietHours;
-      }),
+      upsert: jest.fn(
+        async ({ create, update }: { create: StoredWindow; update: QuietHoursRow }) => {
+          const { startMinute, endMinute, timezone } = quietHours ? update : create;
+          quietHours = { startMinute, endMinute, timezone };
+          return {
+            organizationId: create.organizationId,
+            userId: create.userId,
+            ...quietHours,
+            ...fault.returnedWindow,
+          };
+        },
+      ),
     },
   };
 
@@ -162,7 +172,7 @@ describe('replaceOwn — audit', () => {
         { ...rule, userId: 'USR_2' },
         { ...rule, organizationId: 'ORG_B' },
       ];
-      const h = harness({ preferences: original }, operation);
+      const h = harness({ preferences: original }, { shortWrite: operation });
       const replacement = [
         input({ enabled: true }),
         input({ channel: 'IN_APP' }),
@@ -371,11 +381,49 @@ describe('replaceQuietHours — audit', () => {
     timezone: 'Asia/Tehran',
   };
 
+  const MOVED = { ...WINDOW, endMinute: 6 * 60 };
+
+  it.each([
+    { organizationId: 'ORG_B' },
+    { userId: 'USR_2' },
+    { startMinute: 0 },
+    { endMinute: WINDOW.endMinute },
+    { timezone: 'UTC' },
+  ])('rolls back a mismatched upsert result %j without audit', async (returnedWindow) => {
+    const h = harness({ quietHours: WINDOW }, { returnedWindow });
+
+    await expect(h.repository.replaceQuietHours(ACTOR, MOVED, NOW)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+
+    expect(h.tx.notificationQuietHours.upsert).toHaveBeenCalledTimes(1);
+    expect(h.stored().quietHours).toEqual(WINDOW);
+    expect(h.enqueued).toEqual([]);
+  });
+
+  it.each([0, 2])('rolls back a clear reporting %i deletions without audit', async (count) => {
+    const h = harness({ quietHours: WINDOW }, { quietHoursDeleteCount: count });
+
+    await expect(h.repository.replaceQuietHours(ACTOR, null, NOW)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+
+    expect(h.tx.notificationQuietHours.deleteMany).toHaveBeenCalledTimes(1);
+    expect(h.stored().quietHours).toEqual(WINDOW);
+    expect(h.enqueued).toEqual([]);
+  });
+
   it('records exactly one NOTIFICATION_QUIET_HOURS_CHANGED when a window is set', async () => {
     const h = harness();
 
     await h.repository.replaceQuietHours(ACTOR, WINDOW, NOW);
+    await h.repository.replaceQuietHours(ACTOR, WINDOW, NOW);
 
+    expect(h.stored().quietHours).toEqual(WINDOW);
+    expect(h.tx.notificationQuietHours.upsert).toHaveBeenCalledTimes(1);
+    expect(h.tx.notificationQuietHours.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId_userId: ACTOR } }),
+    );
     expect(h.enqueued).toEqual([
       {
         tx: h.tx,
@@ -396,7 +444,11 @@ describe('replaceQuietHours — audit', () => {
     const h = harness({ quietHours: WINDOW });
 
     await h.repository.replaceQuietHours(ACTOR, null, NOW);
+    await h.repository.replaceQuietHours(ACTOR, null, NOW);
 
+    expect(h.stored().quietHours).toBeNull();
+    expect(h.tx.notificationQuietHours.deleteMany).toHaveBeenCalledTimes(1);
+    expect(h.tx.notificationQuietHours.deleteMany).toHaveBeenCalledWith({ where: ACTOR });
     expect(h.enqueued).toHaveLength(1);
     expect(h.enqueued[0].payload).toMatchObject({ quietHours: null });
   });
@@ -404,9 +456,13 @@ describe('replaceQuietHours — audit', () => {
   it('records a moved window', async () => {
     const h = harness({ quietHours: WINDOW });
 
-    await h.repository.replaceQuietHours(ACTOR, { ...WINDOW, endMinute: 6 * 60 }, NOW);
+    await h.repository.replaceQuietHours(ACTOR, MOVED, NOW);
+    await h.repository.replaceQuietHours(ACTOR, MOVED, NOW);
 
+    expect(h.stored().quietHours).toEqual(MOVED);
+    expect(h.tx.notificationQuietHours.upsert).toHaveBeenCalledTimes(1);
     expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0].payload).toMatchObject({ quietHours: MOVED });
   });
 
   it.each([
