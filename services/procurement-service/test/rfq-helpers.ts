@@ -195,7 +195,8 @@ export async function waitForLockWaiter(api: ApiHarness, query: RegExp): Promise
     const rows = await api.prisma.client.$queryRaw<{ query: string }[]>`
       SELECT query FROM pg_stat_activity
        WHERE wait_event_type = 'Lock' AND datname = current_database()`;
-    if (rows.some((row) => query.test(row.query))) return;
+    // pg_stat_activity preserves line breaks and indentation from the repository's SQL.
+    if (rows.some((row) => query.test(row.query.replace(/\s+/g, ' ')))) return;
     if (Date.now() > deadline) throw new Error(`no backend waited on a lock for ${query}`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }

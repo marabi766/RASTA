@@ -480,8 +480,7 @@ describe('issuing an RFQ', () => {
       const first = started(admin.issueRfq(aggregation.id, h.issueBody(aggregation)));
       await gate.reached;
       const second = started(admin.issueRfq(aggregation.id, h.issueBody(aggregation)));
-      await waitForLockWaiter(h.api, LOCK);
-      gate.release();
+      await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
       const [a, b] = await Promise.all([first, second]);
       expect([a.status, b.status]).toEqual([201, 409]);
@@ -503,8 +502,9 @@ describe('issuing an RFQ', () => {
 
         const first = started(admin.issueRfq(aggregation.id, slowBody));
         await parked.reached;
-        const second = await admin.issueRfq(aggregation.id, patient.issueBody(aggregation));
-        parked.release();
+        const second = await started(
+          admin.issueRfq(aggregation.id, patient.issueBody(aggregation)),
+        ).finally(parked.release);
 
         const a = await first;
         expect([second.status, a.status]).toEqual([201, 409]);
@@ -523,8 +523,7 @@ describe('issuing an RFQ', () => {
       const cancel = started(admin.cancel(aggregation.id, aggregation.version));
       await gate.reached;
       const issue = started(admin.issueRfq(aggregation.id, h.issueBody(aggregation)));
-      await waitForLockWaiter(h.api, LOCK);
-      gate.release();
+      await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
       const [c, i] = await Promise.all([cancel, issue]);
       expect([c.status, i.status]).toEqual([200, 409]);
@@ -540,8 +539,7 @@ describe('issuing an RFQ', () => {
       const issue = started(admin.issueRfq(aggregation.id, h.issueBody(aggregation)));
       await gate.reached;
       const cancel = started(admin.cancel(aggregation.id, aggregation.version));
-      await waitForLockWaiter(h.api, LOCK);
-      gate.release();
+      await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
       const [i, c] = await Promise.all([issue, cancel]);
       expect([i.status, c.status]).toEqual([201, 409]);
@@ -564,8 +562,9 @@ describe('issuing an RFQ', () => {
 
       const first = started(admin.issueRfq(aggregation.id, h.issueBody(aggregation)));
       await gate.reached;
-      const second = await admin.issueRfq(aggregation.id, h.issueBody(aggregation));
-      gate.release();
+      const second = await started(
+        admin.issueRfq(aggregation.id, h.issueBody(aggregation)),
+      ).finally(gate.release);
 
       const a = await first;
       expect([second.status, a.status]).toEqual([201, 409]);
