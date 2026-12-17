@@ -188,7 +188,7 @@ export class DemandService {
         return null;
       }
 
-      const demand = await this.repository.insertDemand(tx, {
+      const submission = {
         id: newId(ID_PREFIX.demandRequest),
         organizationId: acting.organizationId,
         aggregationId: window.id,
@@ -198,7 +198,26 @@ export class DemandService {
         submittedAt: now,
         submittedBy: actor.userId,
         submittedCorrelationId: correlationId,
+      };
+      // Bind the entire initial row to this command before joining or retaining a private receipt.
+      const demand: DemandRequest = {
+        ...submission,
+        status: INITIAL_DEMAND_STATE,
+        version: SUBMISSION_VERSION,
+        createdAt: now,
+        updatedAt: now,
+        closedAt: null,
+        withdrawnAt: null,
+        withdrawnBy: null,
+        withdrawReason: null,
+      };
+      const inserted = await this.repository.insertDemand(tx, {
+        ...submission,
+        submittedAt: new Date(now),
       });
+      if (!isDeepStrictEqual(inserted, demand)) {
+        throw RastaError.internal('Inconsistent demand submission');
+      }
       await this.repository.join(tx, window, dto.quantity, now);
 
       await this.publisher.enqueue(tx, {

@@ -545,6 +545,16 @@ function completedStore(body: object, id: string | undefined, status: number, vi
   return { store, existing, transaction, duplicate, idempotencyKey, retained, client };
 }
 
+function insertedDemand(row: Parameters<DemandRepository['insertDemand']>[1]): DemandRequest {
+  return {
+    ...demand,
+    ...row,
+    submittedAt: new Date(row.submittedAt),
+    createdAt: new Date(row.submittedAt),
+    updatedAt: new Date(row.submittedAt),
+  };
+}
+
 describe.each(['join', 'open', 'extend', 'rollover'] as const)(
   'submission under lock: %s',
   (path) => {
@@ -599,10 +609,8 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
           ...mismatch,
         }),
         insertDemand: jest.fn(
-          async (_tx: unknown, row: Parameters<DemandRepository['insertDemand']>[1]) => ({
-            ...demand,
-            ...row,
-          }),
+          async (_tx: unknown, row: Parameters<DemandRepository['insertDemand']>[1]) =>
+            insertedDemand(row),
         ),
         join: jest.fn(),
       });
@@ -671,6 +679,83 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
             claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
           },
         });
+      } finally {
+        await app.close();
+      }
+    });
+
+    const swapped = {
+      id: demand.id,
+      aggregationId: 'AGG_other',
+      submittedBy: 'USR_other',
+      note: 'other private note',
+    };
+    const mismatches: Partial<DemandRequest>[] = [swapped];
+    if (path === 'join') {
+      mismatches.push(
+        { id: swapped.id },
+        { organizationId: 'ORG-B' },
+        { aggregationId: swapped.aggregationId },
+        { productId: 'PRD_other' },
+        { quantity: submit.quantity + 1 },
+        { note: swapped.note },
+        { note: null },
+        { submittedBy: swapped.submittedBy },
+        { submittedCorrelationId: 'other-correlation' },
+        { submittedAt: open.closesAt },
+        { createdAt: open.closesAt },
+        { updatedAt: open.closesAt },
+        { status: 'WITHDRAWN' },
+        { version: demand.version + 1 },
+        { closedAt: open.closesAt },
+        { withdrawnAt: open.closesAt },
+        { withdrawnBy: swapped.submittedBy },
+        { withdrawReason: 'private reason' },
+      );
+    }
+
+    it.each(mismatches)('rejects inconsistent insert %j before joining', async (mismatch) => {
+      const { app, repo, enqueue, send, idempotencyKey, transaction } = await setup();
+      try {
+        repo.insertDemand.mockImplementationOnce(async (_tx, row) => ({
+          ...insertedDemand(row),
+          ...mismatch,
+        }));
+        const response = await send().expect(500);
+        expect(response.body.code).toBe('INTERNAL_ERROR');
+        await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+        });
+        for (const value of [...Object.values(swapped), submit.note, 'ORG-B', 'private reason'])
+          expect(response.text).not.toContain(value);
+        expect(repo.insertDemand).toHaveBeenCalledTimes(1);
+        for (const effect of [repo.join, enqueue, idempotencyKey.updateMany])
+          expect(effect).not.toHaveBeenCalled();
+        expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+          where: {
+            organizationId: buyer.organizationId,
+            endpoint: SUBMIT_DEMAND_ENDPOINT,
+            key,
+            state: 'IN_PROGRESS',
+            claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+          },
+        });
+
+        const retry = await send().expect(201);
+        const accepted = insertedDemand(repo.insertDemand.mock.calls[1]![1]);
+        expect(retry.body).toStrictEqual({ ...toDemandView(accepted), receiptTag });
+        expect(enqueue).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            aggregateId: accepted.id,
+            payload: expect.objectContaining({
+              demandId: accepted.id,
+              aggregationId: accepted.aggregationId,
+            }),
+          }),
+        );
+        for (const effect of [repo.join, enqueue, idempotencyKey.updateMany])
+          expect(effect).toHaveBeenCalledTimes(1);
       } finally {
         await app.close();
       }
@@ -1187,7 +1272,7 @@ it('binds identical submissions in successive windows to their own claims across
     };
     const insertDemand = jest.fn(
       async (_tx: unknown, data: Parameters<DemandRepository['insertDemand']>[1]) => {
-        return { ...demand, ...data };
+        return insertedDemand(data);
       },
     );
     Object.assign(repo, {
