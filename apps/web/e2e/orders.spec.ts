@@ -1,11 +1,72 @@
 import { randomUUID } from 'node:crypto';
+import { loadProvinceProfile } from '@rasta/config';
 
-import { test, type APIRequestContext } from './expect';
-import { expect } from './expect';
+import { test, expect, type APIRequestContext, type BrowserContext } from './expect';
 
 import { formatMoney } from '../src/lib/format';
 import { ORDER_STATUS_LABELS } from '../src/lib/order-fields';
+import { newCsrfToken, sealSession, SESSION_COOKIE } from '../src/server/session';
+import { actingAccessToken } from '../src/test/session-token';
+import { LAYOUT_ORIGIN, layoutSessionSecret } from './layout/constants';
+import { LAYOUT_ORGANIZATION } from './layout/harness';
 import { installLiveSession } from './live-session';
+
+// Restrict the fixture session to one role so admin or seller access cannot mask a buyer regression.
+async function installSearchSession(context: BrowserContext, role: string): Promise<void> {
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const subject = 'search-fixture';
+  const value = sealSession({
+    subject,
+    username: subject,
+    organizationId: LAYOUT_ORGANIZATION,
+    accessToken: actingAccessToken(LAYOUT_ORGANIZATION, [role], { sub: subject }),
+    accessTokenExpiresAt: issuedAt + 3600,
+    refreshToken: 'layout-refresh',
+    csrfToken: newCsrfToken(),
+    issuedAt,
+  }, layoutSessionSecret());
+  await context.addCookies([
+    { name: SESSION_COOKIE, value, url: LAYOUT_ORIGIN, httpOnly: true, sameSite: 'Strict' },
+  ]);
+}
+
+test.describe('portal product search', () => {
+  const partsEnabled = process.env.RASTA_PROVINCE_PROFILE === undefined ||
+    loadProvinceProfile().modules.includes('parts');
+  const name = 'شیلنگ هیدرولیک صنعتی فشار قوی نوع 1 با اتصال دوسر فلزی';
+  const path = '/marketplace/PRD_01J9ZK4W8Q2M6R1T5V7X3C0001';
+
+  test('a buyer finds a part by name and SKU and opens its comparison', async ({ context, page }) => {
+    test.skip(!partsEnabled, 'The parts module is disabled');
+    await installSearchSession(context, 'PROCUREMENT_USER');
+    await page.goto(LAYOUT_ORIGIN + '/search');
+    const main = page.getByRole('main');
+    const input = main.getByRole('searchbox');
+    const result = main.locator(`a[href="${path}"]`);
+    await input.fill('قطعه ناموجود');
+    await expect(result).toHaveCount(0);
+    await input.fill(name);
+    await expect(result).toContainText('SKU-HYD-00001');
+    await input.fill('SKU-HYD-۰۰۰۰۱');
+    await expect(main.locator('a[href^="/marketplace/"]')).toHaveCount(1);
+    await expect(result).toContainText(name);
+    await result.click();
+    await expect(page).toHaveURL(LAYOUT_ORIGIN + path);
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+    await expect(page.getByRole('table', { name: 'فهرست پیشنهادهای تأمین‌کنندگان' })).toBeVisible();
+  });
+
+  test('ineligible sessions see no products or comparisons', async ({ context, page }) => {
+    await installSearchSession(context, partsEnabled ? 'FLEET_MANAGER' : 'PROCUREMENT_USER');
+    await page.goto(LAYOUT_ORIGIN + '/search');
+    const main = page.getByRole('main');
+    await expect(main.getByRole('searchbox')).toBeVisible();
+    await expect(main.locator('a[href^="/marketplace"]')).toHaveCount(0);
+    await main.getByRole('searchbox').fill('SKU-HYD-00001');
+    await expect(main.getByText('نتیجه‌ای پیدا نشد')).toBeVisible();
+    await expect(main.getByText(name)).toHaveCount(0);
+  });
+});
 
 /**
  * Placing an order through the live stack (EXP-003), and who can see it.

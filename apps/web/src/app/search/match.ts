@@ -1,6 +1,6 @@
 import { normalizePersianText, toLatinDigits, withoutBidiControls } from '@/lib/format';
 
-export type RecordSearchGroup = 'asset' | 'project' | 'warehouse';
+export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product';
 
 export interface SearchEntry {
   readonly id: string;
@@ -44,13 +44,14 @@ function oneEditAway(query: string, word: string): boolean {
   return first < 0 || shorter.slice(first) === longer.slice(first + 1);
 }
 
-function matchWords(query: readonly string[], field: string): number {
+function matchWords(query: readonly string[], field: string, fuzzyField = field): number {
   const words = field.split(' ');
+  const fuzzyWords = fuzzyField === field ? words : fuzzyField.split(' ');
   let score = 0;
   for (const token of query) {
     if (words.includes(token)) score += 4;
     else if (words.some((word) => word.startsWith(token))) score += 3;
-    else if (token.length >= MIN_FUZZY_LENGTH && words.some((word) => oneEditAway(token, word)))
+    else if (token.length >= MIN_FUZZY_LENGTH && fuzzyWords.some((word) => oneEditAway(token, word)))
       score += 1;
     else return 0;
   }
@@ -71,7 +72,8 @@ export function searchEntries(entries: readonly SearchEntry[], input: string): S
     const identifier = normalize(entry.identifier ?? '');
     const fields = [identifier, ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize)];
     const words = [title, ...fields].join(' ');
-    let score = matchWords(parts, words);
+    // Product names tolerate typos, but a one-digit difference can identify another SKU.
+    let score = matchWords(parts, words, entry.group === 'product' ? title : words);
     if (identifier && identifier.replaceAll(' ', '') === compactQuery) score += 120;
     else if (title === query) score += 100;
     else if (title.startsWith(query)) score += 60;
