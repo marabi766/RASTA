@@ -1,9 +1,11 @@
+import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { pageHref, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
@@ -16,7 +18,18 @@ import {
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
 import { actingScope, sessionOrganization } from '@/server/session-organization';
-import { AppShell, ButtonLink, EmptyState, ErrorState, PageHeader, Section, TopBar } from '@/ui';
+import {
+  AppShell,
+  Button,
+  ButtonLink,
+  controlClassName,
+  JalaliDateInput,
+  EmptyState,
+  ErrorState,
+  PageHeader,
+  Section,
+  TopBar,
+} from '@/ui';
 
 export const dynamic = 'force-dynamic';
 
@@ -255,11 +268,23 @@ export default async function RewardsPage({
   const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
   const purchases = params.history === PURCHASE_HISTORY;
   const detail = params.detail !== undefined;
+  // Empty native date controls represent open ends. Keep repeated parameters
+  // intact for validation before using any date in a link or form.
+  const range = {
+    grantedFrom: params.grantedFrom || undefined,
+    grantedThrough: params.grantedThrough || undefined,
+  };
+  const grantedFrom = typeof range.grantedFrom === 'string' ? range.grantedFrom : undefined;
+  const grantedThrough =
+    typeof range.grantedThrough === 'string' ? range.grantedThrough : undefined;
+  const clearDatesHref = pageHref(session, '/rewards#recent-grants', { history: PURCHASE_HISTORY });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
   const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: purchases ? PURCHASE_HISTORY : undefined,
       limit: expand ? String(EXPANDED_GRANT_LIMIT) : undefined,
+      grantedFrom,
+      grantedThrough,
       cursor,
       detail: token,
     });
@@ -267,7 +292,7 @@ export default async function RewardsPage({
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, expanded, params.cursor, params.history, params.detail),
+    fetchMyRewards(session, expanded, params.cursor, params.history, params.detail, range),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -352,6 +377,55 @@ export default async function RewardsPage({
                 </div>
               }
             >
+              {purchases && !detail && (
+                <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
+                  <input type="hidden" name={CONTEXT_PARAM} value={pageContext(session)} />
+                  <input type="hidden" name="history" value={PURCHASE_HISTORY} />
+                  {expanded && <input type="hidden" name="limit" value={EXPANDED_GRANT_LIMIT} />}
+                  <fieldset className="space-y-2">
+                    <legend className="font-medium">تاریخ دریافت امتیاز خرید</legend>
+                    <p className="text-sm text-content-muted">
+                      روز آغاز و پایان به وقت تهران در بازه حساب می‌شوند. می‌توانید یکی از تاریخ‌ها
+                      را خالی بگذارید.
+                    </p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="grantedFrom">از تاریخ</Label>
+                        <JalaliDateInput
+                          type="date"
+                          id="grantedFrom"
+                          name="grantedFrom"
+                          defaultValue={grantedFrom}
+                          className={controlClassName}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="grantedThrough">تا تاریخ</Label>
+                        <JalaliDateInput
+                          type="date"
+                          id="grantedThrough"
+                          name="grantedThrough"
+                          defaultValue={grantedThrough}
+                          className={controlClassName}
+                        />
+                      </div>
+                    </div>
+                  </fieldset>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="submit">اعمال بازه</Button>
+                    {(grantedFrom || grantedThrough) && (
+                      <ButtonLink tone="quiet" href={clearDatesHref}>
+                        پاک کردن بازه
+                      </ButtonLink>
+                    )}
+                  </div>
+                </form>
+              )}
+              {detail && (grantedFrom || grantedThrough) && (
+                <p className="mb-2 text-sm text-content-muted">
+                  جزئیات این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
+                </p>
+              )}
               {result.data.purchaseSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
                   <dl className="grid gap-4 sm:grid-cols-2">
@@ -369,8 +443,10 @@ export default async function RewardsPage({
                     </div>
                   </dl>
                   <p className="mt-3 text-sm text-content-muted">
-                    این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد. هر سفارش با چند پاداش هم فقط
-                    یک بار شمرده می‌شود.
+                    {grantedFrom || grantedThrough
+                      ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
+                      : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
+                    هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
                   </p>
                 </div>
               )}
@@ -407,6 +483,16 @@ export default async function RewardsPage({
               )}
             </Section>
           </>
+        ) : result.kind === 'INVALID_RANGE' ? (
+          <div className="space-y-3">
+            <p role="alert">
+              بازهٔ تاریخ دریافت امتیاز خرید معتبر نیست. تاریخ پایان باید برابر یا پس از تاریخ آغاز
+              باشد.
+            </p>
+            <ButtonLink href={clearDatesHref} tone="quiet">
+              بازگشت به سابقهٔ خریدها
+            </ButtonLink>
+          </div>
         ) : result.kind === 'INVALID_HISTORY' ? (
           <div className="space-y-3">
             {result.correlationId ? (

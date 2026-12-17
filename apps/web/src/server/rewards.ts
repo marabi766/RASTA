@@ -2,6 +2,7 @@ import { EnvValidationError } from '@rasta/config';
 import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
+import { localDateFromIso } from './drivers';
 import { utcInstant } from './instant';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
@@ -109,15 +110,40 @@ function rewardOwner(session: WebSession): {
   };
 }
 
+const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
+const grantRange = z
+  .object({
+    grantedFrom: grantDay.optional(),
+    grantedThrough: grantDay.optional(),
+  })
+  .strict()
+  .refine(
+    ({ grantedFrom, grantedThrough }) =>
+      !grantedFrom || !grantedThrough || grantedFrom <= grantedThrough,
+  );
+
 export async function fetchMyRewards(
   session: WebSession,
   expanded = false,
   cursor?: string | string[],
   history?: string | string[],
   detail?: string | string[],
-): Promise<ReadResult<MyRewards> | { kind: 'INVALID_HISTORY'; correlationId?: string }> {
+  range: {
+    grantedFrom?: string | string[] | undefined;
+    grantedThrough?: string | string[] | undefined;
+  } = {},
+): Promise<
+  | ReadResult<MyRewards>
+  | { kind: 'INVALID_HISTORY'; correlationId?: string }
+  | { kind: 'INVALID_RANGE' }
+> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  const dates = grantRange.safeParse(range);
+  if (!dates.success) return { kind: 'INVALID_RANGE' };
+  const { grantedFrom, grantedThrough } = dates.data;
+  if ((grantedFrom || grantedThrough) && history !== PURCHASE_HISTORY)
+    return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   if (
     cursor !== undefined &&
@@ -210,6 +236,14 @@ export async function fetchMyRewards(
       const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
       if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
       if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
+      if (
+        (grantedFrom || grantedThrough) &&
+        rewards.some(({ grantedAt }) => {
+          const day = localDateFromIso(grantedAt);
+          return (grantedFrom && day < grantedFrom) || (grantedThrough && day > grantedThrough);
+        })
+      )
+        return false;
       const { grossPoints, orderCount } = purchaseSummary;
       const orders = new Set(rewards.map((row) => row.sourceReference)).size;
       if (!cursor && !nextCursor) return grossPoints === recentPoints && orderCount === orders;
@@ -229,6 +263,8 @@ export async function fetchMyRewards(
   const query = new URLSearchParams();
   if (expanded) query.set('limit', String(limit));
   if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
+  if (grantedFrom) query.set('grantedFrom', grantedFrom);
+  if (grantedThrough) query.set('grantedThrough', grantedThrough);
   if (cursor) query.set('cursor', cursor);
   const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
   if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)

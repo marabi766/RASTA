@@ -183,6 +183,8 @@ function answer(
     if (
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
+      String(url).startsWith(purchasesUrl + '&granted') ||
+      String(url).startsWith(expandedPurchasesUrl + '&granted') ||
       String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
       String(url) === expandedPurchasesUrl ||
       String(url).startsWith(expandedPurchasesUrl + '&cursor=') ||
@@ -474,6 +476,114 @@ function detailToken(html: string): string {
   if (!token) throw new Error('Missing detail token');
   return token;
 }
+
+const grantDates = { grantedFrom: '2026-03-01', grantedThrough: '2026-03-01' };
+
+it('keeps Tehran grant dates and totals across pages and full purchase detail, resetting the cursor on edits', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const expanded = { history: 'purchases', limit: '100', ...grantDates };
+  const continued = { ...expanded, cursor: rewardId(2) };
+  const link = (query: Record<string, string>): string =>
+    `href="${pageHref(session, '/rewards', query).replaceAll('&', '&amp;')}#recent-grants"`;
+  const rows = fullPage.map(({ id }) => ({
+    ...purchaseGrant,
+    id,
+    points: 1,
+    grantedAt: '2026-03-01T20:29:59.999Z',
+  }));
+  const purchaseSummary = { ...singlePurchase, grossPoints: 101 };
+  answer({ balance, purchaseSummary, rewards: rows, nextCursor: continued.cursor });
+  const first = await render({ ctx, ...expanded });
+  expect(first).toContain(link(continued));
+  const start = '2026-02-28T20:30:00.000Z';
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [{ ...purchaseGrant, id: rewardId(1), points: 1, grantedAt: start }],
+  });
+  const last = await render({ ctx, ...continued });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    expandedPurchasesUrl +
+      '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+      continued.cursor,
+  );
+  for (const html of [first, last]) {
+    expect(html).toContain('>۱۰۱</dd>');
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).toContain('در بازهٔ انتخابی');
+    expect(html).toContain(link({ history: 'purchases' }));
+    expectNotDisclosed(html, ['private-', 'IRR']);
+    const form =
+      html.match(/<form[^>]*action="\/rewards#recent-grants"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(form).toContain(ctx);
+    for (const name of Object.keys(expanded)) expect(form).toContain(`name="${name}"`);
+    expect(form).not.toMatch(/name="(cursor|detail)"/);
+  }
+  const detail = detailToken(last);
+  expect(last).toContain(link({ ...continued, detail }));
+  const grants = [start, '2026-02-28T20:29:59.999Z'].map((grantedAt, index) => ({
+    ...owner,
+    id: rewardId(index + 1),
+    points: 1,
+    triggerEvent: purchaseGrant.triggerEvent,
+    grantedAt,
+  }));
+  answer({ ...owner, totalPoints: 1234, grossPoints: 2, grants });
+  const page = await render({ ctx, ...continued, detail });
+  expect(page).toContain(link(continued));
+  expect(page).toContain('خارج از بازهٔ انتخابی');
+  expect(page).toContain('۲ امتیاز');
+});
+
+it('allows blank ends and shows zero matches separately from the current balance', async () => {
+  answer({
+    balance,
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0 },
+    rewards: [],
+  });
+  const html = await render({
+    ctx: pageContext(member()),
+    history: 'purchases',
+    ...grantDates,
+    grantedFrom: '',
+  });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    purchasesUrl + '&grantedThrough=2026-03-01',
+  );
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html.match(/>۰<\/dd>/g)).toHaveLength(2);
+});
+
+it('rejects invalid, duplicated or misplaced dates without requesting grants or echoing input', async () => {
+  answer({ balance, rewards: [grant] });
+  for (const query of [
+    { grantedFrom: '2026-02-29' },
+    { ...grantDates, grantedThrough: '2026-02-28' },
+    { grantedFrom: ['2026-03-01', '2026-03-01'] },
+    { grantedThrough: 'private-input' },
+    { ...grantDates, history: undefined },
+  ]) {
+    const html = await render({ ctx: pageContext(member()), history: 'purchases', ...query });
+    expect(html).toContain('بازهٔ تاریخ دریافت امتیاز خرید معتبر نیست');
+    expectNotDisclosed(html, ['private-input', '۱٬۲۳۴']);
+  }
+  expect(gateway.mock.calls.every(([url]) => String(url).startsWith(rewardsUrl + '/'))).toBe(true);
+});
+
+it.each(['2026-02-28T20:29:59.999Z', '2026-03-01T20:30:00.000Z'])(
+  'withholds out-of-range purchase data at %s',
+  async (grantedAt) => {
+    answer({
+      balance,
+      rewards: [{ ...purchaseGrant, grantedAt }],
+      purchaseSummary: singlePurchase,
+    });
+    const html = await render({ ctx: pageContext(member()), history: 'purchases', ...grantDates });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(html, ['private-', '۱٬۲۳۴', grantedAt]);
+  },
+);
 
 it('resets the cursor on filter changes and keeps purchases scoped through expansion and continuation', async () => {
   const session = member();
@@ -884,7 +994,13 @@ it('resets missing, stale, repeated or unsupported history choices in the active
   answer({ balance: { ...balance, organizationId: 'ORG-B', totalPoints: 12 }, rewards: [] });
   for (const query of [
     { limit: '100' },
-    { ctx: pageContext(session), limit: '100', cursor: rewardId(2), history: 'purchases' },
+    {
+      ctx: pageContext(session),
+      limit: '100',
+      cursor: rewardId(2),
+      history: 'purchases',
+      ...grantDates,
+    },
     { ctx, limit: ['100', '100'] },
     { ctx, limit: '101' },
   ]) {
