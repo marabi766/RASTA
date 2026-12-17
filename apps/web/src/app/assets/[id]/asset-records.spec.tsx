@@ -360,6 +360,18 @@ describe('fixture comparison', () => {
     },
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
+  const differences = 'تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش';
+  const bothAvailable = {
+    ...comparison,
+    offers: {
+      ...comparison.offers,
+      sampleB: {
+        ...comparison.offers.sampleA,
+        premiumMinor: '9223372036854775806',
+        deductibleMinor: '9223372036854775807',
+      },
+    },
+  };
   const renewal = policy({
     renewalEligible: true,
     id: 'INS_01J00000000000000000000000',
@@ -387,19 +399,78 @@ describe('fixture comparison', () => {
     },
   };
 
-  it('warns about active coverage without hiding the sample or requiring policy details', () => {
-    render(
+  it('shows exact opposing differences alongside the overlap warning and sample disclosure', async () => {
+    const { container } = render(
       <AssetRecords
         {...renewalProps}
         policies={ok([])}
         renewal={undefined}
-        quotes={{ ...selectable, data: { ...comparison, coverageOverlap: true } }}
+        quotes={{
+          ...ok({ ...bothAvailable, coverageOverlap: true as const }),
+          review: { ...selectable.review, tokens: { sampleA: 'first', sampleB: 'second' } },
+        }}
       />,
     );
     const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByRole('heading', { name: differences })).toBeInTheDocument();
+    expect(
+      section.getByText('نمونهٔ الف ۱ ریال بیشتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^حق بیمه/);
+    expect(
+      section.getByText('نمونهٔ الف ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال کمتر از نمونهٔ ب است.')
+        .parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    expect(
+      section.getByText(
+        /همهٔ نام‌ها و مبالغ نمونه‌اند.*استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود/,
+      ),
+    ).toBeInTheDocument();
     expect(section.getByText(/بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد/)).toBeInTheDocument();
     expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
     expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('compares each amount independently when one or both are tied', () => {
+    const { sampleA, sampleB } = bothAvailable.offers;
+    const view = (deductibleMinor: string) => (
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={NOW}
+        quotes={ok({
+          ...comparison,
+          offers: {
+            sampleA,
+            sampleB: { ...sampleB, premiumMinor: sampleA.premiumMinor, deductibleMinor },
+          },
+        })}
+      />
+    );
+    const { rerender } = render(view('35000'));
+    expect(screen.getByText('هر دو نمونه برابرند.').parentElement).toHaveTextContent(/^حق بیمه/);
+    expect(
+      screen.getByText('نمونهٔ الف ۳۵٬۰۰۰ ریال کمتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    rerender(view('0'));
+    expect(screen.getAllByText('هر دو نمونه برابرند.')).toHaveLength(2);
+    expect(screen.queryByText(/کمتر از نمونه/)).toBeNull();
+  });
+
+  it.each([
+    [comparison.offers.sampleB, bothAvailable.offers.sampleB],
+    [comparison.offers.sampleA, comparison.offers.sampleB],
+    [comparison.offers.sampleB, comparison.offers.sampleB],
+  ] as const)('drops differences when an offer becomes unavailable (%#)', (sampleA, sampleB) => {
+    const props = { policies: ok([]), inspections: ok([]), now: NOW };
+    const { rerender } = render(<AssetRecords {...props} quotes={ok(bothAvailable)} />);
+    expect(screen.getByText(differences)).toBeInTheDocument();
+    rerender(
+      <AssetRecords {...props} quotes={ok({ ...comparison, offers: { sampleA, sampleB } })} />,
+    );
+    expect(screen.queryByText(differences)).toBeNull();
+    expect(screen.queryByText(/از نمونهٔ ب است|هر دو نمونه برابرند/)).toBeNull();
+    expect(screen.getAllByText('پیشنهاد در دسترس نیست.').length).toBeGreaterThan(0);
   });
 
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
@@ -515,6 +586,7 @@ describe('fixture comparison', () => {
       />,
     );
     const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.queryByText(differences)).toBeNull();
     expect(section.getByText(/پایان بیمه‌نامهٔ فعلی هم‌زمان است/)).toBeInTheDocument();
     expect(section.queryByText(/وقفهٔ پوشش/)).toBeNull();
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toBeChecked();
@@ -733,7 +805,7 @@ describe('fixture comparison', () => {
         policies={ok([])}
         inspections={ok([])}
         now={now}
-        quotes={ok({ ...comparison, window })}
+        quotes={ok({ ...bothAvailable, window })}
       />,
     );
     expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();

@@ -310,6 +310,30 @@ function InspectionList({
 
 const samples = { sampleA: 'بیمه‌گر نمونهٔ الف', sampleB: 'بیمه‌گر نمونهٔ ب' } as const;
 
+function sampleDifference(first: string, second: string): string {
+  const delta = BigInt(first) - BigInt(second);
+  if (delta === 0n) return 'هر دو نمونه برابرند.';
+  const amount = formatMoney(delta < 0n ? -delta : delta);
+  return `نمونهٔ الف ${amount} ${delta < 0n ? 'کمتر' : 'بیشتر'} از نمونهٔ ب است.`;
+}
+
+function NewSaleDifferences({ offers }: { offers: InsuranceComparison['offers'] }): ReactNode {
+  const { sampleA, sampleB } = offers;
+  if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return null;
+
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      <h3 className="font-medium text-content">تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش</h3>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Pair term="حق بیمه">{sampleDifference(sampleA.premiumMinor, sampleB.premiumMinor)}</Pair>
+        <Pair term="فرانشیز">
+          {sampleDifference(sampleA.deductibleMinor, sampleB.deductibleMinor)}
+        </Pair>
+      </dl>
+    </div>
+  );
+}
+
 function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -411,6 +435,7 @@ export function AssetRecords({
                 </Alert>
               ) : null}
               <InsuranceQuotes data={quotes.data} />
+              {renewal === undefined && <NewSaleDifferences offers={quotes.data.offers} />}
               {quoteLinks &&
               quotes.review?.assetId === quoteLinks.assetId &&
               quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (
