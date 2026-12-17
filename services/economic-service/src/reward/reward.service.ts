@@ -41,28 +41,38 @@ interface RewardStanding {
   rewards: Reward[];
 }
 
-function rewardReader(): { organizationId: string; userId: string } {
+export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
+
+function rewardReader(): RewardOwner {
   const organizationId = getOrganizationId();
   const userId = getContext().userId;
   if (!userId) throw RastaError.forbidden('This request has no user identity to read rewards for');
   return { organizationId, userId };
 }
 
+/** Bind every row to the authenticated reader, even if a scoped lookup returned a mixed set. */
+export function assertOwnRewardRows(rows: readonly RewardOwner[]): void {
+  const { organizationId, userId } = rewardReader();
+  if (!Array.isArray(rows)) throw RastaError.forbidden();
+  for (const row of rows) {
+    if (!row || row.organizationId !== organizationId || row.userId !== userId) {
+      throw RastaError.forbidden();
+    }
+  }
+}
+
 /** Check the entire snapshot before releasing any points, journal references or level details. */
 export function assertOwnRewardStanding({ balance, rewards }: RewardStanding): void {
-  const { organizationId, userId } = rewardReader();
-  const owned = (row: Pick<Reward, 'organizationId' | 'userId'>): boolean =>
-    row?.organizationId === organizationId && row.userId === userId;
-  if (!Array.isArray(rewards) || !rewards.every(owned)) throw RastaError.forbidden();
+  assertOwnRewardRows(rewards);
   if (balance === null) return;
-  if (!owned(balance)) throw RastaError.forbidden();
+  assertOwnRewardRows([balance]);
 
   const { levelId, level } = balance;
   if (levelId === null && level === null) return;
   if (
     !levelId ||
     level?.id !== levelId ||
-    (level.organizationId !== null && level.organizationId !== organizationId)
+    (level.organizationId !== null && level.organizationId !== balance.organizationId)
   ) {
     throw RastaError.forbidden();
   }
@@ -903,6 +913,11 @@ export class RewardService {
   // Reads
   // ==========================================================================
 
+  standingReader(): RewardOwner {
+    if (this.moduleEnabled !== true) throw RastaError.forbidden();
+    return rewardReader();
+  }
+
   /**
    * `GET /v1/rewards/me` — the caller's own points, level and recent grants.
    *
@@ -912,8 +927,7 @@ export class RewardService {
    * visible to anyone else.
    */
   async myRewards(limit: number): Promise<RewardStanding> {
-    if (!this.moduleEnabled) throw RastaError.forbidden();
-    const scope = rewardReader();
+    const scope = this.standingReader();
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {

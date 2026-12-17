@@ -29,7 +29,9 @@ import {
   legacyCreateRewardRuleSchema,
   type UpdateRewardRuleDto,
 } from './dto';
+import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
+import { recognise } from './recognition';
 import { RecognitionService } from './recognition.service';
 import { RewardController } from './reward.controller';
 import { RewardService } from './reward.service';
@@ -388,6 +390,184 @@ describe('reward module selection', () => {
     }
   });
 
+  describe('private participation and recognition', () => {
+    const owner = { organizationId: tenantA, userId: 'USR_driver' };
+    const crossed = [
+      ['user', { ...owner, userId: 'USR_admin' }],
+      ['tenant', { ...owner, organizationId: tenantB }],
+    ] as const;
+    const asOf = new Date('2026-01-03T00:00:00Z');
+    const version = { version: 1, createdAt: asOf, label: null };
+    const triggerEvent = 'USAGE_RECORDED';
+    const points = 87321;
+    const fact = { triggerEvent, sourceReference: 'USG_private', occurredAt: asOf, ordinal: 1 };
+    const count = { triggerEvent, facts: points };
+    const scoring = {
+      ...version,
+      id: 'PCR_test',
+      windowDays: 7,
+      contributions: [{ triggerEvent, weight: 1, maxPerWindow: null }],
+    } as const;
+    const badge = { code: 'PRIVATE', name: 'نشان نمونه', threshold: 1 };
+    const ladder = {
+      ...version,
+      id: 'RCR_test',
+      basis: 'REWARD_POINTS_CUMULATIVE',
+      levels: [{ rank: 1, name: 'سطح نمونه', threshold: 1 }],
+      badges: [badge],
+    } as const;
+
+    async function denied(path: 'participation' | 'recognition'): Promise<void> {
+      const response = await harness
+        .api('driver')
+        .get(root + '/me/' + path)
+        .expect(403);
+      expectNotDisclosed(response.body, [
+        fact.sourceReference,
+        new RegExp(String(points)),
+        badge.name,
+        ladder.levels[0].name,
+      ]);
+    }
+
+    it.each(crossed)(
+      'refuses a substituted participation result from another %s',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        jest.spyOn(harness.app.get(ParticipationService), 'myParticipation').mockResolvedValueOnce({
+          ...scope,
+          breakdown: scoreParticipation({
+            rule: scoring,
+            asOf,
+            factCounts: new Map([[triggerEvent, points]]),
+            recentFacts: [fact],
+          }),
+        });
+        await denied('participation');
+      },
+    );
+
+    it.each(crossed)(
+      'refuses a substituted recognition result from another %s',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        jest.spyOn(harness.app.get(RecognitionService), 'myRecognition').mockResolvedValueOnce({
+          ...scope,
+          recognition: recognise({
+            rule: ladder,
+            asOf,
+            basis: { basis: ladder.basis, value: points },
+          }),
+        });
+        await denied('recognition');
+      },
+    );
+
+    it.each([...crossed, ['missing owner', {}]] as const)(
+      'refuses a points balance with mismatched ownership (%s)',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        harness.tx.recognitionRule.findFirst.mockResolvedValueOnce(ladder);
+        harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+          ...scope,
+          totalPoints: points,
+        });
+        await denied('recognition');
+      },
+    );
+
+    it.each(crossed)('rejects mixed recent facts from another %s', async (_, scope) => {
+      harness = await start(profile('rewards'));
+      harness.tx.participationRule.findFirst.mockResolvedValueOnce(scoring);
+      harness.tx.$queryRaw
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }])
+        .mockResolvedValueOnce([
+          { ...owner, ...fact },
+          { ...scope, ...fact },
+        ]);
+      await denied('participation');
+    });
+
+    it.each(crossed)('rejects mixed counts from another %s on both paths', async (_, scope) => {
+      harness = await start(profile('rewards'));
+      const { tx } = harness;
+      tx.recognitionRule.findFirst.mockResolvedValueOnce({
+        ...ladder,
+        basis: 'PARTICIPATION_SCORE',
+      });
+      tx.participationRule.findFirst.mockResolvedValue(scoring);
+      tx.$queryRaw.mockResolvedValue([]);
+      for (const path of ['participation', 'recognition'] as const) {
+        tx.$queryRaw.mockResolvedValueOnce([{ now: asOf }]).mockResolvedValueOnce([
+          { ...owner, ...count },
+          { ...scope, ...count },
+        ]);
+        await denied(path);
+      }
+    });
+
+    it('reads only scoped points and treats a missing balance as zero', async () => {
+      harness = await start(profile('rewards'));
+      const { tx, api } = harness;
+      tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+      tx.rewardBalance.findUnique.mockResolvedValueOnce({ ...owner, totalPoints: points });
+      for (const value of [points, 0]) {
+        const response = await api('driver')
+          .get(root + '/me/recognition')
+          .expect(200);
+        expect(tx.rewardBalance.findUnique).toHaveBeenCalledWith({
+          where: { organizationId_userId: owner },
+          select: { organizationId: true, userId: true, totalPoints: true },
+        });
+        expect(response.body).toMatchObject({
+          ...owner,
+          basis: { value },
+          badges: value ? [badge] : [],
+        });
+      }
+    });
+
+    it('keeps scoped facts private to their owner and uses counts alone for recognition', async () => {
+      harness = await start(profile('rewards'));
+      const { tx, api } = harness;
+      tx.participationRule.findFirst.mockResolvedValue(scoring);
+      tx.recognitionRule.findFirst.mockResolvedValueOnce({
+        ...ladder,
+        basis: 'PARTICIPATION_SCORE',
+      });
+      tx.$queryRaw
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }])
+        .mockResolvedValueOnce([{ ...owner, ...fact }])
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }]);
+      const score = await api('driver')
+        .get(root + '/me/participation')
+        .expect(200);
+      expect(score.body).toMatchObject({
+        ...owner,
+        score: points,
+        recentFacts: [{ sourceReference: fact.sourceReference }],
+      });
+      expect(score.body.recentFacts[0]).not.toHaveProperty('userId');
+      expect(score.body.recentFacts[0]).not.toHaveProperty('organizationId');
+      const result = await api('driver')
+        .get(root + '/me/recognition')
+        .expect(200);
+      expect(result.body).toMatchObject({ ...owner, basis: { value: points }, badges: [badge] });
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(5);
+      const queries = tx.$queryRaw.mock.calls.filter(([sql]) =>
+        (sql as TemplateStringsArray).join('').includes('FROM reward_source_evaluation'),
+      );
+      expect(queries).toHaveLength(3);
+      for (const [sql, organizationId, userId] of queries) {
+        expect({ organizationId, userId }).toEqual(owner);
+        expect(sql.join('?')).toMatch(/organization_id = \?\s+AND subject_user_id = \?/);
+      }
+    });
+  });
+
   describe('private reward standing', () => {
     const owner = { organizationId: tenantA, userId: 'USR_driver' };
     const at = new Date('2026-01-01T00:00:00Z');
@@ -420,7 +600,7 @@ describe('reward module selection', () => {
       grantedAt: at,
     };
 
-    const readStanding = (): ReturnType<RewardService['myRewards']> =>
+    const asDriver = <T>(read: () => T): T =>
       runWithContext(
         {
           ...owner,
@@ -431,12 +611,20 @@ describe('reward module selection', () => {
           authType: 'USER',
           startedAt: Date.now(),
         },
-        () => harness.app.get(RewardService).myRewards(25),
+        read,
       );
+    const readStanding = (): ReturnType<RewardService['myRewards']> =>
+      asDriver(() => harness.app.get(RewardService).myRewards(25));
 
     it('refuses a disabled read before opening a snapshot', async () => {
       harness = await start(profile('procurement'));
       await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(
+        asDriver(() => harness.app.get(ParticipationService).myParticipation(1)),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(
+        asDriver(() => harness.app.get(RecognitionService).myRecognition()),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(harness.storage).not.toHaveBeenCalled();
     });
 
