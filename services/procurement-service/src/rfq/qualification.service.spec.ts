@@ -285,7 +285,10 @@ async function fixture(
         evidence.push(...data);
         return { count: data.length };
       },
-      create: async ({ data }: { data: IdempotencyKey }) => proofs.push(data),
+      create: async ({ data }: { data: IdempotencyKey }) => {
+        proofs.push(data);
+        return data;
+      },
     },
   } as unknown as ExtendedPrismaClient;
   const proposal = {

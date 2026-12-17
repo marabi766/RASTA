@@ -175,8 +175,16 @@ function fixture(forge = false) {
     $queryRawUnsafe: jest.fn(async () => [{ allocated: ++sequence }]),
     idempotencyKey: {
       createMany: jest.fn(async ({ data }: { data: IdempotencyKey[] }) => ({ count: data.length })),
-      create: jest.fn(async ({ data }: { data: IdempotencyKey }) =>
-        proofs.push({ ...data, expiresAt: new Date(data.expiresAt) }),
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => {
+          const row = {
+            ...data,
+            createdAt: new Date(data.createdAt),
+            expiresAt: new Date(data.expiresAt),
+          };
+          proofs.push(row);
+          return row;
+        },
       ),
       findMany: jest.fn(
         async ({
@@ -687,6 +695,63 @@ describe('RFQ opening', () => {
     expect(f.complete).not.toHaveBeenCalled();
     expect(f.saved.has('confirm-key')).toBe(false);
   });
+
+  describe.each(['proposal', 'confirmation'])('%s proof insert', (step) => {
+    it.each<[string, Partial<IdempotencyKey> | null]>([
+      ['missing result', null],
+      ['tenant', { organizationId: supplier }],
+      ['RFQ', { endpoint: 'internal:rfq-opening:v1:RFQ_' + '7'.repeat(26) }],
+      ['key', { key: 'other-proof' }],
+      ['event', { claimToken: 'other-event' }],
+      ['digest', { requestHash: 'other-digest' }],
+      ['state', { state: 'IN_PROGRESS' }],
+      ['status', { responseStatus: 201 }],
+      ['sequence or body', { responseBody: '9' }],
+      ['event time', { createdAt: later }],
+      ['expiry', { expiresAt: later }],
+    ])('refuses %s before completing the claim', async (_field, change) => {
+      const f = fixture();
+      const proposal = step === 'confirmation' ? await f.propose() : undefined;
+      const saved = new Map(f.saved);
+      f.complete.mockClear();
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) =>
+        change === null ? null : { ...data, ...change },
+      );
+      await expect(f.call(proposal ? second : first, proposal)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted RFQ opening proof is inconsistent',
+      });
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved).toEqual(saved);
+    });
+  });
+
+  it.each(['sequence', 'reviewDigest', 'proposalKey', 'digest'] as const)(
+    'refuses a confirmation with substituted %s in the returned proof',
+    async (field) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      f.complete.mockClear();
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        const body = data.responseBody as {
+          sequence: string;
+          reviewDigest: string;
+          evaluation: { proposalKey: string; digest: string };
+        };
+        if (field === 'sequence' || field === 'reviewDigest') body[field] += '1';
+        else body.evaluation[field] += '1';
+        return data;
+      });
+      await expect(f.call(second, proposal)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted RFQ opening proof is inconsistent',
+      });
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved.has('confirm-key')).toBe(false);
+    },
+  );
 
   it('refuses opening confirmation if qualification evidence is incomplete', async () => {
     const f = fixture();
