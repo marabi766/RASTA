@@ -39,11 +39,45 @@ import type { CreateRewardRuleDto, MyRewardsQuery, UpdateRewardRuleDto } from '.
 type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank' | 'minPoints'>;
 interface RewardStanding {
   balance: (RewardBalance & { level: StandingLevel | null }) | null;
+  purchaseSummary?: PurchaseSummary;
   rewards: Reward[];
   hasMore: boolean;
 }
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
+const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
+
+export interface PurchaseSummary<Points = number> extends RewardOwner {
+  triggerEvent: typeof PURCHASE_TRIGGER;
+  grossPoints: Points;
+  orderCount: Points;
+}
+
+// Each matching rule can grant points for the same order. Only the order count
+// is distinct. The cursor and balance adjustments never narrow this aggregate.
+async function purchaseTotals(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+): Promise<PurchaseSummary> {
+  const rows = await tx.$queryRaw<PurchaseSummary<bigint>[]>`
+    SELECT organization_id AS "organizationId", user_id AS "userId", trigger_event AS "triggerEvent",
+           SUM(points) AS "grossPoints", COUNT(DISTINCT source_reference) AS "orderCount"
+      FROM reward
+     WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
+       AND trigger_event = ${PURCHASE_TRIGGER}
+     GROUP BY organization_id, user_id, trigger_event
+  `;
+  if (rows.length > 1) throw RastaError.forbidden();
+  const [row] = rows;
+  if (!row) return { ...owner, triggerEvent: PURCHASE_TRIGGER, grossPoints: 0, orderCount: 0 };
+  const grossPoints = Number(row.grossPoints);
+  const orderCount = Number(row.orderCount);
+  if (!Number.isSafeInteger(grossPoints) || !Number.isSafeInteger(orderCount)) {
+    throw RastaError.forbidden();
+  }
+  const { organizationId, userId, triggerEvent } = row;
+  return { organizationId, userId, triggerEvent, grossPoints, orderCount };
+}
 
 function rewardReader(): RewardOwner {
   const organizationId = getOrganizationId();
@@ -65,10 +99,16 @@ export function assertOwnRewardRows(rows: readonly RewardOwner[]): void {
 
 /** Check the entire snapshot before releasing any points, journal references or level details. */
 export function assertOwnRewardStanding(
-  { balance, rewards }: RewardStanding,
+  { balance, rewards, purchaseSummary }: RewardStanding,
   triggerEvent?: MyRewardsQuery['triggerEvent'],
 ): void {
   assertOwnRewardRows(rewards);
+  if (triggerEvent === PURCHASE_TRIGGER) {
+    if (purchaseSummary?.triggerEvent !== PURCHASE_TRIGGER) throw RastaError.forbidden();
+    assertOwnRewardRows([purchaseSummary]);
+  } else if (purchaseSummary !== undefined) {
+    throw RastaError.forbidden();
+  }
   if (triggerEvent !== undefined && rewards.some((row) => row.triggerEvent !== triggerEvent)) {
     throw RastaError.forbidden();
   }
@@ -986,6 +1026,9 @@ export class RewardService {
         });
         const standing = {
           balance: balance === null ? null : { ...balance, level },
+          ...(triggerEvent === PURCHASE_TRIGGER
+            ? { purchaseSummary: await purchaseTotals(tx, scope) }
+            : {}),
           rewards,
           hasMore: rewards.length > limit,
         };
