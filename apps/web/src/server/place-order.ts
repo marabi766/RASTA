@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   amountMinorSchema,
@@ -215,8 +216,10 @@ const placedLineSchema = z.object({
 });
 
 // Both placement and an idempotent replay return the original, single-offer snapshot.
+const PLACEMENT_PATH = '/v1/orders';
 const placementReceiptSchema = z.object({
   id: prefixedIdSchema(ID_PREFIXES.order),
+  placementProof: z.string().regex(/^[0-9a-f]{64}$/),
   status: z.literal('PENDING'),
   buyerOrganizationId: z.string().min(1),
   supplierOrganizationId: exactId,
@@ -244,7 +247,7 @@ export async function placeOrder(
 ): Promise<PlaceOrderResult> {
   const buyerOrganizationId = actingOrganizationId(session);
   const result = await writeThroughGateway(session, {
-    path: '/v1/orders',
+    path: PLACEMENT_PATH,
     body: request,
     submissionId,
     schema: placementReceiptSchema,
@@ -256,8 +259,13 @@ export async function placeOrder(
     const { data: order, correlationId } = result;
     const [submitted] = request.lines;
     const [line] = order.lines;
+    // Equal terms can describe distinct purchases. Correlate this receipt with this submission.
+    const expectedProof = createHmac('sha256', submissionId)
+      .update(JSON.stringify([`POST ${PLACEMENT_PATH}`, buyerOrganizationId, order.id]))
+      .digest();
     if (
       order.buyerOrganizationId !== buyerOrganizationId ||
+      !timingSafeEqual(expectedProof, Buffer.from(order.placementProof, 'hex')) ||
       order.supplierOrganizationId === order.buyerOrganizationId ||
       request.lines.length !== 1 ||
       !submitted ||

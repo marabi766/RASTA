@@ -1,12 +1,15 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import { offerTermsDigest, stampOffer } from '@/server/offer-stamp';
 import { offerStampField } from '@/lib/place-order-fields';
+import type * as OrderWrites from '@/server/place-order';
 import type { WebSession } from '@/server/session';
 
+import type * as OrderActions from './place-order-actions';
 import { IDLE_PLACE_ORDER_FORM } from './place-order-form-state';
 import { actingAccessToken } from '@/test/session-token';
 import { landing } from '@/test/landing';
@@ -48,7 +51,7 @@ jest.mock('@/server/place-order', () => {
 
 const actions =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./place-order-actions') as typeof import('./place-order-actions');
+  require('./place-order-actions') as typeof OrderActions;
 const { submitPlaceOrder } = actions;
 
 const SESSION = {
@@ -334,11 +337,50 @@ describe('placing an order — what the service answers', () => {
     });
   });
 
-  it('retries an uncertain order with the same body and the same submission id, then goes to the order', async () => {
+  it('keeps the original key on a crossed receipt for identical terms and redirects only on genuine replay', async () => {
     const submission = mintSubmissionId(SESSION);
-    placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_4' });
+    const orderId = 'ORD_00000000000000000000000001';
+    const receipt = (id: string, key: string): Response =>
+      Response.json(
+        {
+          id,
+          placementProof: createHmac('sha256', key)
+            .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, id]))
+            .digest('hex'),
+          status: 'PENDING',
+          buyerOrganizationId: SESSION.organizationId,
+          supplierOrganizationId: TERMS.supplierOrganizationId,
+          currency: TERMS.currency,
+          totalAmountMinor: '300',
+          lines: [
+            {
+              ...TERMS,
+              id: 'OLN_00000000000000000000000001',
+              offerId: GOOD.offerId,
+              offerVersion: DRAWN,
+              productName: 'واشر',
+              quantity: 3,
+              lineTotalMinor: '300',
+            },
+          ],
+        },
+        { status: 201 },
+      );
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce(receipt('ORD_00000000000000000000000002', mintSubmissionId(SESSION)))
+      .mockResolvedValueOnce(receipt(orderId, submission));
+    const { placeOrder: write } = jest.requireActual<typeof OrderWrites>('@/server/place-order');
+    placeOrder.mockImplementation((session, request, key, drawn) =>
+      write(session, request, key, drawn, fetchImpl),
+    );
     const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission }));
-    expect(first).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(placeOrder.mock.results[0]?.value).resolves.toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: submission });
+    expect(redirect).not.toHaveBeenCalled();
     if (first.kind !== 'UNCONFIRMED') return;
 
     // The retry posts exactly what the state kept: the form's hidden fields.
@@ -350,6 +392,19 @@ describe('placing an order — what the service answers', () => {
     expect(secondCall[1]).toEqual(firstCall[1]);
     expect(secondCall[2]).toBe(submission);
     expect(firstCall[2]).toBe(submission);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init.headers).toMatchObject({ 'idempotency-key': submission });
+      expect(JSON.parse(String(init.body))).toEqual(firstCall[1]);
+    }
+    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(
+      landing(redirect.mock.calls[0]![0] as string, SESSION, orderId, ['PLACED']),
+    ).toMatchObject({
+      path: `/orders/${orderId}`,
+      bound: true,
+      confirmed: 'PLACED',
+    });
   });
 
   it.each(['submission', 'quantity', 'offer', 'version'] as const)(

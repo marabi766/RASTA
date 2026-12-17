@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -42,6 +43,8 @@ import {
   type ResolveDisputeDto,
   type SubmitReviewDto,
 } from './dto';
+
+const PLACEMENT_ENDPOINT = 'POST /v1/orders';
 
 /**
  * The order HTTP surface (`docs/06` § Marketplace).
@@ -103,17 +106,19 @@ export class OrderController {
       'nothing is placed. Every product in a new order must be a good (422 ORDER_REQUIRES_GOODS). ' +
       'New orders require current goods supply approval and no open ' +
       'suspension (422 SUPPLIER_NOT_ELIGIBLE). An unresolved check returns 503 or 504 ' +
-      'before reservation. A committed replay retains its original result.',
+      'before reservation. A committed replay retains its original result. Both responses ' +
+      'include `placementProof`, the lowercase hex HMAC-SHA256 keyed by `Idempotency-Key` ' +
+      'over UTF-8 JSON.stringify(["POST /v1/orders", buyerOrganizationId, id]).',
   })
   async place(
     @Body(zodPipe(createOrderSchema)) dto: CreateOrderDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<OrderView & { placementProof: string }> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
 
     const order = await this.idempotency.run<OrderView>(
-      'POST /v1/orders',
+      PLACEMENT_ENDPOINT,
       key,
       dto,
       201,
@@ -124,7 +129,11 @@ export class OrderController {
     // After the order is committed. A saga started before the commit could
     // observe an order that then rolls back.
     await this.saga.start(order.id);
-    return order;
+    // Derive only on the wire, including for verified replays of older snapshots.
+    const placementProof = createHmac('sha256', key)
+      .update(JSON.stringify([PLACEMENT_ENDPOINT, order.buyerOrganizationId, order.id]))
+      .digest('hex');
+    return { ...order, placementProof };
   }
 
   @Get()

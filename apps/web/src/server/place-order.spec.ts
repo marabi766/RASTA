@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import {
   PLACE_ORDER_FIELD_MAPPING,
   canPlaceOrder,
@@ -160,8 +161,15 @@ const LINE = {
   unitPriceMinor: '3002399751580331',
   lineTotalMinor: '9007199254740993',
 };
+const ORDER_ID = 'ORD_00000000000000000000000001';
+function proofFor(submission: string): string {
+  return createHmac('sha256', submission)
+    .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, ORDER_ID]))
+    .digest('hex');
+}
 const RECEIPT = {
-  id: 'ORD_00000000000000000000000001',
+  id: ORDER_ID,
+  placementProof: proofFor(SUBMISSION),
   status: 'PENDING',
   buyerOrganizationId: SESSION.organizationId,
   supplierOrganizationId: 'ORG-TEST-SUPPLIER',
@@ -247,6 +255,12 @@ describe('what reaches the gateway', () => {
 describe('placement receipts', () => {
   it.each([
     ['id alone', { id: RECEIPT.id }],
+    ['missing proof', { ...RECEIPT, placementProof: undefined }],
+    ['short proof', { ...RECEIPT, placementProof: RECEIPT.placementProof.slice(2) }],
+    ['non-hex proof', { ...RECEIPT, placementProof: 'x'.repeat(64) }],
+    ['raw key as proof', { ...RECEIPT, placementProof: SUBMISSION }],
+    ['another key', { ...RECEIPT, placementProof: proofFor('sub_BBBBBBBBBBBBBBBBBBBB') }],
+    ['proof copied to another order', { ...RECEIPT, id: 'ORD_00000000000000000000000002' }],
     ['invalid order id', { ...RECEIPT, id: '..' }],
     ['failed order', { ...RECEIPT, status: 'FAILED' }],
     ['missing buyer', { ...RECEIPT, buyerOrganizationId: undefined }],

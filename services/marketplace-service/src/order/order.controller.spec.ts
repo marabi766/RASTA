@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
   InternalHttpClient,
@@ -589,12 +589,30 @@ describe('POST /orders — supplier standing at placement', () => {
     const read = () => h.controller.get(committed.id);
     // Even if the repository returns the buyer’s row, a stranger must learn nothing.
     await expect(as(VICTIM_ORG, read)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    await expect(as(BUYER_ORG, read)).resolves.toMatchObject({ id: committed.id });
+    const detail = await as(BUYER_ORG, read);
+    expect(detail).toMatchObject({ id: committed.id });
+    expect(detail).not.toHaveProperty('placementProof');
     await expect(h.place()).resolves.toEqual(committed);
     expect(h.create).toHaveBeenCalledTimes(1);
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
     expect(h.request).toHaveBeenCalledTimes(1);
     expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
+  });
+
+  it('binds the placement and replay to the key without returning it or storing the proof', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const first = await h.place();
+    expect(first.placementProof).toBe(
+      createHmac('sha256', KEY)
+        .update(JSON.stringify(['POST /v1/orders', BUYER_ORG, OWN_ORDER]))
+        .digest('hex'),
+    );
+    expect(JSON.stringify(first)).not.toContain(KEY);
+    expect(h.receipt().responseBody).not.toHaveProperty('placementProof');
+    await expect(h.place()).resolves.toStrictEqual(first);
+    expect(h.create).toHaveBeenCalledTimes(1);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
   });
 
   it('refuses direct placement without effects, allows retry and preserves committed replay', async () => {
@@ -784,6 +802,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const first = await h.place();
     h.receipt().responseBody = {
       ...first,
+      placementProof: 'stale',
       private: 'SENTINEL',
       lines: first.lines.map((line) => ({ ...line, private: 'SENTINEL' })),
     };
