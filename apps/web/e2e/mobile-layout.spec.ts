@@ -1,4 +1,12 @@
-import { test, expect, type Page } from './expect';
+import {
+  loadProvinceProfile,
+  PROVINCE_MODULE_REGISTRY,
+  provinceServices,
+  type ProvinceModule,
+} from '@rasta/config';
+
+import { LAYOUT_ORIGIN } from './layout/constants';
+import { test, expect, type Locator, type Page } from './expect';
 import { installLayoutSession } from './layout/harness';
 
 /**
@@ -22,23 +30,97 @@ import { installLayoutSession } from './layout/harness';
 const PRODUCT = 'PRD_01J9ZK4W8Q2M6R1T5V7X3C0001';
 const ORDER = 'ORD_01J9ZK4W8Q2M6R1T5V7X3C0001';
 
+// Match the all-module default in web-servers.ts. Never infer availability from
+// the response under test: a failed enabled page must still fail its row checks.
+const allModules = Object.keys(PROVINCE_MODULE_REGISTRY) as ProvinceModule[];
+const profile =
+  process.env.RASTA_PROVINCE_PROFILE === undefined
+    ? { provinceId: 'playwright-fixture', modules: allModules }
+    : loadProvinceProfile();
+const services = provinceServices(profile);
+const fullProfile = profile.modules.length === allModules.length;
+const parts = profile.modules.includes('parts');
+const procurement = profile.modules.includes('procurement');
+const rfq = profile.modules.includes('rfq');
+const wallet = services.has('economic');
+const demands = '/procurement/demands';
+const discovery = '/procurement/discovery';
+const supplierPath = discovery + '?view=supplier';
+
 interface PageCase {
+  readonly enabled: boolean;
+  readonly itemLink?: string;
   readonly name: string;
   readonly path: string;
-  /** Rows that must be on the page, in `main` tables. */
+  /** Minimum populated table rows, or linked discovery records. */
   readonly rows: number;
   /** A table on this page is wider than a 360 px screen, so it must scroll in its box. */
   readonly wide: boolean;
 }
 
 const PAGES: readonly PageCase[] = [
-  { name: 'wallet', path: '/wallet', rows: 9, wide: true },
-  { name: 'product offers', path: `/marketplace/${PRODUCT}`, rows: 3, wide: true },
-  { name: 'catalogue', path: '/marketplace', rows: 6, wide: true },
-  { name: 'maintenance list', path: '/maintenance', rows: 8, wide: true },
-  { name: 'drivers', path: '/drivers', rows: 5, wide: true },
-  { name: 'order', path: `/orders/${ORDER}`, rows: 3, wide: false },
+  { name: 'wallet', enabled: wallet, path: '/wallet', rows: 9, wide: true },
+  { name: 'product offers', enabled: parts, path: `/marketplace/${PRODUCT}`, rows: 3, wide: true },
+  { name: 'catalogue', enabled: parts, path: '/marketplace', rows: 6, wide: true },
+  {
+    name: 'maintenance list',
+    enabled: services.has('maintenance'),
+    path: '/maintenance',
+    rows: 8,
+    wide: true,
+  },
+  { name: 'drivers', enabled: services.has('fleet'), path: '/drivers', rows: 5, wide: true },
+  { name: 'order', enabled: parts, path: `/orders/${ORDER}`, rows: 3, wide: false },
+  {
+    name: 'grouped demands',
+    enabled: procurement,
+    path: discovery + '?view=aggregations',
+    itemLink: discovery + '/aggregations/AGG_',
+    rows: 3,
+    wide: false,
+  },
+  {
+    name: 'confidential RFQ invitations',
+    enabled: rfq,
+    path: supplierPath,
+    itemLink: discovery + '/RFQ_',
+    rows: 3,
+    wide: false,
+  },
 ];
+
+const economicNav = wallet && process.env.WEB_ECONOMIC_NAV_AVAILABLE !== 'false';
+// Use a server-rendered page for the menu, including without JavaScript.
+// Discovery streams its sidebar inside a loading boundary.
+const menuPath = economicNav ? '/wallet' : parts ? '/marketplace' : procurement ? demands : '/';
+
+async function expectMenu(nav: Locator): Promise<void> {
+  const links = nav.getByRole('link');
+  if (fullProfile) expect(await links.count()).toBeGreaterThanOrEqual(14);
+  for (const [href, enabled] of [
+    ['/', true],
+    ['/assets', true],
+    ['/wallet', economicNav],
+    ['/orders', parts],
+    ['/marketplace', parts],
+    [demands, procurement],
+    [discovery, procurement],
+    ['/maintenance', services.has('maintenance')],
+    ['/drivers', services.has('fleet')],
+  ] as const) {
+    const link = nav.locator(`a[href="${href}"]`);
+    if (enabled) await expect(link).toBeVisible();
+    else await expect(link).toHaveCount(0);
+  }
+  const invitations = nav.getByRole('link', { name: 'دعوت‌نامه‌های استعلام قیمت' });
+  if (rfq) await expect(invitations).toBeVisible();
+  else {
+    await expect(invitations).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: 'استعلام‌های خرید' })).toHaveCount(0);
+  }
+  if (economicNav) await expect(nav.getByRole('link', { name: 'کیف پول' })).toBeVisible();
+  await expect(nav.locator(`a[href="${menuPath}"]`)).toHaveAttribute('aria-current', 'page');
+}
 
 const PHONES = [360, 390] as const;
 
@@ -72,13 +154,52 @@ for (const width of PHONES) {
       expect(browserErrors.get(page)).toEqual([]);
     });
 
-    for (const { name, path, rows, wide } of PAGES) {
+    for (const { name, path, rows, wide, enabled, itemLink } of PAGES) {
+      if (!enabled) {
+        test(`${name}: disabled route returns a private 404`, async ({ page }) => {
+          const response = await page.goto(path);
+          expect(response?.status()).toBe(404);
+          expect(response?.url()).toBe(new URL(path, LAYOUT_ORIGIN).href);
+          expect(response?.request().redirectedFrom()).toBeNull();
+          expect(response?.headers()['cache-control']).toBe('private, no-store');
+          await expect(page.locator('body')).toHaveText('صفحه پیدا نشد.');
+          await expect(page.locator('main')).toHaveCount(0);
+        });
+        continue;
+      }
       test(`${name}: nothing makes the page scroll sideways`, async ({ page }) => {
-        await page.goto(path);
+        // The layout session includes SUPPLIER, which excludes the buyer view.
+        // Follow the portal's scoped link so pageParams can verify the active tenant.
+        let target = path;
+        if (path === supplierPath) {
+          await page.goto(discovery);
+          const tab = page
+            .getByRole('navigation', { name: 'بخش تدارکات' })
+            .getByRole('link', { name: 'دعوت‌های تأمین‌کننده' });
+          const href = await tab.getAttribute('href');
+          if (!href) throw new Error('Missing supplier discovery link');
+          const url = new URL(href, LAYOUT_ORIGIN);
+          expect(url.origin + url.pathname).toBe(LAYOUT_ORIGIN + discovery);
+          expect(url.searchParams.get('view')).toBe('supplier');
+          expect(url.searchParams.get('ctx')).toBeTruthy();
+          target = href;
+        }
+        const response = await page.goto(target);
+        expect(response?.status()).toBe(200);
+        expect(response?.url()).toBe(new URL(target, LAYOUT_ORIGIN).href);
+        await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
         await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
 
         // Not vacuous: the page is populated and the screen is the width asked for.
-        expect(await page.locator('main table tbody tr').count()).toBeGreaterThanOrEqual(rows);
+        const records = itemLink
+          ? page.locator(`main li a[href^="${itemLink}"]`)
+          : page.locator('main table tbody tr');
+        await expect(records.nth(rows - 1)).toBeVisible();
+        expect(await records.count()).toBeGreaterThanOrEqual(rows);
+        if (path === supplierPath) {
+          await expect(page.locator('main a[href*="/aggregations/"]')).toHaveCount(0);
+          await expect(records.first()).toHaveAttribute('href', /[?&]side=SUPPLIER(?:&|$)/);
+        }
         const sizes = await pageOverflow(page);
         expect(sizes.innerWidth).toBe(width);
 
@@ -117,35 +238,37 @@ for (const width of PHONES) {
       });
     }
 
-    test('the offers table is reachable and scrollable from the keyboard', async ({ page }) => {
-      await page.goto(`/marketplace/${PRODUCT}`);
-      const box = page.getByRole('group', { name: 'فهرست پیشنهادهای تأمین‌کنندگان' });
-      await box.focus();
-      await expect(box).toBeFocused();
-      const before = await box.evaluate((element) => element.scrollLeft);
-      await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('ArrowLeft');
-      // Scrolling by keys is animated by the browser: wait for it, do not sample once.
-      await expect.poll(() => box.evaluate((element) => element.scrollLeft)).not.toBe(before);
-      // The last column, the one that used to be cut off, can be brought into view
-      // by the arrow keys alone (a key scrolls a few dozen pixels at a time).
-      const last = box.getByRole('columnheader', { name: 'احراز صلاحیت' });
-      const screen = page.viewportSize()!;
-      const inView = async () => {
-        const rect = await last.boundingBox();
-        return rect !== null && rect.x >= 0 && rect.x + rect.width <= screen.width;
-      };
-      for (let presses = 0; presses < 60 && !(await inView()); presses += 1) {
+    if (parts) {
+      test('the offers table is reachable and scrollable from the keyboard', async ({ page }) => {
+        await page.goto(`/marketplace/${PRODUCT}`);
+        const box = page.getByRole('group', { name: 'فهرست پیشنهادهای تأمین‌کنندگان' });
+        await box.focus();
+        await expect(box).toBeFocused();
+        const before = await box.evaluate((element) => element.scrollLeft);
         await page.keyboard.press('ArrowLeft');
-        await page.waitForTimeout(60);
-      }
-      expect(await inView()).toBe(true);
-    });
+        await page.keyboard.press('ArrowLeft');
+        // Scrolling by keys is animated by the browser: wait for it, do not sample once.
+        await expect.poll(() => box.evaluate((element) => element.scrollLeft)).not.toBe(before);
+        // The last column, the one that used to be cut off, can be brought into view
+        // by the arrow keys alone (a key scrolls a few dozen pixels at a time).
+        const last = box.getByRole('columnheader', { name: 'احراز صلاحیت' });
+        const screen = page.viewportSize()!;
+        const inView = async () => {
+          const rect = await last.boundingBox();
+          return rect !== null && rect.x >= 0 && rect.x + rect.width <= screen.width;
+        };
+        for (let presses = 0; presses < 60 && !(await inView()); presses += 1) {
+          await page.keyboard.press('ArrowLeft');
+          await page.waitForTimeout(60);
+        }
+        expect(await inView()).toBe(true);
+      });
+    }
 
     test('the menu is collapsed behind a button, and the page starts on screen', async ({
       page,
     }) => {
-      await page.goto('/wallet');
+      await page.goto(menuPath);
       const nav = page.getByRole('navigation', { name: 'ناوبری اصلی' });
       const toggle = nav.getByRole('button', { name: 'منوی ناوبری' });
       await expect(toggle).toBeVisible();
@@ -159,20 +282,17 @@ for (const width of PHONES) {
 
       await toggle.click();
       await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-      // Every entry the person is offered, in the order they are drawn.
-      expect(await nav.getByRole('link').count()).toBeGreaterThanOrEqual(14);
-      await expect(nav.getByRole('link', { name: 'کیف پول' })).toHaveAttribute(
-        'aria-current',
-        'page',
-      );
+      await expectMenu(nav);
     });
 
     test('Escape closes the menu and returns focus to its button', async ({ page }) => {
-      await page.goto('/wallet');
+      await page.goto(menuPath);
       const nav = page.getByRole('navigation', { name: 'ناوبری اصلی' });
       const toggle = nav.getByRole('button', { name: 'منوی ناوبری' });
       await toggle.click();
-      await nav.getByRole('link').nth(3).focus();
+      const link = nav.locator(`a[href="${menuPath}"]`);
+      await link.focus();
+      await expect(link).toBeFocused();
       await page.keyboard.press('Escape');
       await expect(toggle).toHaveAttribute('aria-expanded', 'false');
       await expect(nav.getByRole('link')).toHaveCount(0);
@@ -194,10 +314,12 @@ test.describe('the menu without JavaScript', () => {
     page,
   }) => {
     await installLayoutSession(context);
-    await page.goto('/wallet');
+    await page.goto(menuPath);
+    if (menuPath === demands) {
+      await expect(page.locator(`main li a[href^="${demands}/DMD_"]`)).toHaveCount(3);
+    }
     const nav = page.getByRole('navigation', { name: 'ناوبری اصلی' });
-    expect(await nav.getByRole('link').count()).toBeGreaterThanOrEqual(14);
-    await expect(nav.getByRole('link', { name: 'کیف پول' })).toBeVisible();
+    await expectMenu(nav);
     await expect(nav.getByRole('button')).toHaveCount(0);
   });
 });
@@ -207,11 +329,10 @@ test.describe('a desktop screen', () => {
 
   test('shows the whole menu and no button', async ({ context, page }) => {
     await installLayoutSession(context);
-    await page.goto('/wallet');
+    await page.goto(menuPath);
     const nav = page.getByRole('navigation', { name: 'ناوبری اصلی' });
     await expect(nav.getByRole('button', { name: 'منوی ناوبری' })).toBeHidden();
-    expect(await nav.getByRole('link').count()).toBeGreaterThanOrEqual(14);
-    await expect(nav.getByRole('link', { name: 'کیف پول' })).toBeVisible();
+    await expectMenu(nav);
     const sizes = await pageOverflow(page);
     expect(sizes.html).toBeLessThanOrEqual(sizes.innerWidth);
   });
