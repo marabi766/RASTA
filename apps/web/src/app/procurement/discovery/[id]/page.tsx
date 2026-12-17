@@ -2,7 +2,7 @@ import { RFQ_STATES } from '@rasta/contracts';
 import { notFound } from 'next/navigation';
 import { z } from 'zod';
 import { discoveryCursorSchema } from '@/server/rfq-links';
-import { canAccessQuotation, rfqEnabled } from '@/server/rfq-capability';
+import { canAccessQuotation, canIssueRfq, rfqEnabled } from '@/server/rfq-capability';
 import {
   discoveryLogin,
   rfqSide,
@@ -54,6 +54,7 @@ import type { WebSession } from '@/server/session';
 import { RfqFinalizeForm } from './RfqFinalizeForm';
 import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
 import { RfqEvaluationForm } from './RfqEvaluationForm';
+import { RfqSelectionDraft } from './RfqSelectionDraft';
 import { mintOpening } from '@/server/rfq-opening';
 import { RfqOpeningForm } from './RfqOpeningForm';
 import { RfqCloseForm } from './RfqCloseForm';
@@ -234,13 +235,22 @@ const evaluationBlockers = {
   INCOMPLETE_SCORING: 'امتیازدهی به برخی پیشنهادهای واجد شرایط کامل نیست.',
 } satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
 
-// ADR-070 §6. Display the frozen rank's rule without inferring authority to select.
-function justificationGuidance({ rank, tied }: BuyerEvaluation['rows'][number]): string {
+// ADR-070 §6. Only the service can verify live eligibility to select.
+function justificationRule({ rank, tied }: BuyerEvaluation['rows'][number]): {
+  required: boolean;
+  guidance: string;
+} {
   if (rank !== FIRST_RANK)
-    return 'برای انتخاب پیشنهادی با رتبه پایین‌تر از اول، ثبت دلیل الزامی است.';
-  return tied
-    ? 'برای انتخاب یکی از پیشنهادهای با رتبه اول مشترک، ثبت دلیل الزامی است.'
-    : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.';
+    return {
+      required: true,
+      guidance: 'برای انتخاب پیشنهادی با رتبه پایین‌تر از اول، ثبت دلیل الزامی است.',
+    };
+  return {
+    required: tied,
+    guidance: tied
+      ? 'برای انتخاب یکی از پیشنهادهای با رتبه اول مشترک، ثبت دلیل الزامی است.'
+      : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.',
+  };
 }
 
 type OpenedItems = Extract<BuyerReview, { opened: true }>['items'];
@@ -411,6 +421,7 @@ async function evaluationView({
           <ul className="flex flex-col gap-3">
             {rows.map((row) => {
               const selected = bid?.quotationId === row.quotationId;
+              const rule = justificationRule(row);
               const price =
                 compare === COMPARE_PRICES && comparison?.kind === 'OK'
                   ? comparison.data.get(row.quotationId)
@@ -455,10 +466,18 @@ async function evaluationView({
                           </bdi>
                         </Fact>
                       </dl>
-                      <p className="text-sm font-semibold">{justificationGuidance(row)}</p>
+                      <p className="text-sm font-semibold">{rule.guidance}</p>
                     </Section>
                   ) : (
                     facts
+                  )}
+                  {selected && canIssueRfq(session) && (
+                    <RfqSelectionDraft
+                      context={pageContext(session)}
+                      quotationTag={rankedQuotationTag(rfq, row.quotationId)}
+                      version={rfq.version}
+                      required={rule.required}
+                    />
                   )}
                   {price && (
                     <dl className="mt-3 grid gap-3 sm:grid-cols-2">

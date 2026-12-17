@@ -2025,7 +2025,16 @@ describe('provisional buyer evaluation', () => {
     ];
     const review = { rfqId: rfq.id, count: items.length, opened: true, items };
     const privateData = /ORG-[BCDE]|private-|ریال|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|۹٬۰۰۷|9007199254740993/;
-    const reviewContent = /rfq-bid-review|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات/;
+    const reviewContent =
+      /rfq-bid-review|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات|پیش‌نویس دلیل انتخاب/;
+
+    function expectDraft(html: string, required: boolean): void {
+      const row = html.match(/<li id="rfq-ranked-quotation">([\s\S]*?)<\/li>/)?.[1];
+      expect(row).toContain('پیش‌نویس دلیل انتخاب');
+      expect(html.match(/<textarea\b/g)).toHaveLength(1);
+      expect(row?.match(/<textarea[^>]*>/)?.[0]?.includes('aria-required="true"')).toBe(required);
+      expect(row).not.toMatch(/<form|type="submit"/);
+    }
 
     function revealLinks(html: string): Query[] {
       return [...html.matchAll(/href="([^"]*ranked=[^"]*)"/g)].map((match) => {
@@ -2243,6 +2252,18 @@ describe('provisional buyer evaluation', () => {
       });
     });
 
+    it('keeps audited review available without the draft for a buyer lacking the command role', async () => {
+      mockDemandRoles = 'ORGANIZATION_ADMIN';
+      process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      const html = await detail(selection);
+      expect(reviewPanel(html)).toContain('رتبه اول مشترک');
+      expect(html).not.toMatch(/پیش‌نویس دلیل انتخاب|<textarea/);
+    });
+
     it('waives justification only for an outright first and shows the full RFQ quantity', async () => {
       const ranked = {
         ...matrix,
@@ -2266,6 +2287,7 @@ describe('provisional buyer evaluation', () => {
       expect(panel).toContain('۱٬۱۱۱٬۰۰۰ ریال');
       expect(panel).toContain('رتبه نهایی</dt><dd>۱</dd>');
       expect(panel).toContain('ثبت دلیل الزامی نیست');
+      expectDraft(html, false);
       expect(html).not.toMatch(/ثبت دلیل الزامی است|ORG-[CDE]|private-|۹٬۰۰۷/);
     });
 
@@ -2301,6 +2323,7 @@ describe('provisional buyer evaluation', () => {
       const panel = reviewPanel(html);
       expect(panel).toContain('رتبه نهایی</dt><dd>۱ (مشترک)</dd>');
       expect(panel).toContain('رتبه اول مشترک، ثبت دلیل الزامی است');
+      expectDraft(html, true);
       expect(panel).toContain('مقدار درخواستی</dt><dd>۳</dd>');
       expect(panel).not.toContain('ثبت دلیل الزامی نیست');
       const row = html.match(/<li id="rfq-ranked-quotation">([\s\S]*?)<\/li>/)?.[1];
@@ -2347,6 +2370,7 @@ describe('provisional buyer evaluation', () => {
       expect(panel).toContain('۹٬۹۹۹ ریال');
       expect(panel).toContain('رتبه نهایی</dt><dd>۳</dd>');
       expect(panel).toContain('رتبه پایین‌تر از اول، ثبت دلیل الزامی است');
+      expectDraft(html, true);
       expect(html).not.toMatch(/ORG-[BCE]|private-|۹٬۰۰۷|ثبت دلیل الزامی نیست/);
 
       answer(frozen);
