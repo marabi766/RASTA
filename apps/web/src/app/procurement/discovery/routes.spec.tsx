@@ -1988,6 +1988,127 @@ describe('provisional buyer evaluation', () => {
       return links[1]!;
     }
 
+    describe('explicit comparison of final ranks', () => {
+      const compare = (): Query => ({ ...query(), evaluation: 'compare' });
+
+      function rankedAmounts(html: string): string[][] {
+        return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)]
+          .map(([, row]) => row!)
+          .filter((row) => row.includes('رتبه نهایی'))
+          .map((row) => [
+            row.match(/QOT-\d+/)![0],
+            row.match(/رتبه نهایی<\/dt><dd>([^<]+)/)![1]!,
+            row.match(/([۰-۹٬]+) ریال/)![1]!,
+          ]);
+      }
+
+      it('keeps shuffled price ties separate from score ties and ignores a cheaper unranked bid', async () => {
+        answer(frozen);
+        answer(matrix);
+        const ranks = await detail(query());
+        expect(ranks).not.toMatch(privateData);
+        expect(gateway).toHaveBeenCalledTimes(2);
+        const href = ranks.match(/href="([^"]*evaluation=compare[^"]*)"/)![1]!;
+        const params = new URL(href.replaceAll('&amp;', '&'), 'http://web.test').searchParams;
+        expect(Object.fromEntries(params)).toEqual(compare());
+
+        answer(frozen);
+        answer(matrix);
+        answer({
+          ...review,
+          items: [bid('QOT-3', 'ORG-D', '1111'), items[1], bid('QOT-4', 'ORG-E', '1'), items[3]],
+        });
+        const html = await detail(Object.fromEntries(params));
+        expect(rankedAmounts(html)).toEqual([
+          ['QOT-1', '۱ (مشترک)', '۰'],
+          ['QOT-2', '۱ (مشترک)', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۱۹٬۶۴۶'],
+          ['QOT-3', '۳', '۰'],
+        ]);
+        expect(html.match(/ریال/g)).toHaveLength(3);
+        expect(html).toContain('انتخاب برنده با خریدار است');
+        expect(html).not.toMatch(/ORG-[BCDE]|private-|QOT-4|۱٬۱۱۱|۹٬۰۰۷|\/award|\/purchase-order/);
+        expect(revealLinks(html)).toHaveLength(3);
+        answer(frozen);
+        answer(matrix);
+        expect(await detail(clearedQuery(html))).not.toMatch(privateData);
+        expect(gateway).toHaveBeenCalledTimes(7);
+        for (const [, init] of gateway.mock.calls) {
+          expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+        }
+      });
+
+      it('preserves one-rial unit steps above safe integers even when the last rank is cheapest', async () => {
+        answer(frozen);
+        answer(matrix);
+        answer({
+          ...review,
+          count: 3,
+          items: [
+            items[3],
+            bid('QOT-1', 'ORG-B', '9007199254740994'),
+            bid('QOT-3', 'ORG-D', '9007199254740992'),
+          ],
+        });
+        expect(rankedAmounts(await detail(compare()))).toEqual([
+          ['QOT-1', '۱ (مشترک)', '۶'],
+          ['QOT-2', '۱ (مشترک)', '۳'],
+          ['QOT-3', '۳', '۰'],
+        ]);
+      });
+
+      it.each([
+        ['denied', review, 403],
+        ['sealed', { ...review, opened: false, count: 0, items: [] }, 200],
+        ['foreign', { ...review, rfqId: 'RFQ-2' }, 200],
+        ['missing a ranked bid', { ...review, count: 3, items: items.slice(1) }, 200],
+        [
+          'overflowing',
+          { ...review, items: [bid('QOT-3', 'ORG-D', '9223372036854775807'), ...items.slice(1)] },
+          200,
+        ],
+      ] as const)(
+        'withholds all differences when the review is %s',
+        async (_label, payload, status) => {
+          answer(frozen);
+          answer(matrix);
+          answer(payload, status);
+          const html = await detail(compare());
+          expect(html).toMatch(
+            /مقایسه مبلغ پیشنهادها در دسترس نیست|خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد/,
+          );
+          expect(html).not.toMatch(privateData);
+          expect(html).not.toContain('اختلاف با کمترین مبلغ کل');
+          expect(gateway).toHaveBeenCalledTimes(3);
+        },
+      );
+
+      it('does not request bids after a denied evaluation or for mixed or provisional views', async () => {
+        answer(frozen);
+        answer(matrix, 403);
+        expect(await detail(compare())).not.toMatch(privateData);
+        expect(gateway).toHaveBeenCalledTimes(2);
+        for (const extra of [{ ranked: 'QOT-1' }, { review: '1' }, { assess: '1' }]) {
+          answer(frozen);
+          expect(await detail({ ...compare(), ...extra })).not.toMatch(privateData);
+        }
+        answer(opened);
+        expect(await detail(compare())).not.toMatch(privateData);
+        expect(gateway).toHaveBeenCalledTimes(6);
+      });
+
+      it('rejects a comparison link after a role or organization switch', async () => {
+        const link = compare();
+        session.mockResolvedValueOnce(member('ORG-A', 'ORGANIZATION_ADMIN', 'SUPPLIER'));
+        await expect(detail(link)).rejects.toThrow('not found');
+        session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+        answer({ ...frozen, organizationId: 'ORG-B' });
+        const html = await detail(link);
+        expect(html).not.toMatch(privateData);
+        expect(html).not.toContain('QOT-');
+        expect(gateway).toHaveBeenCalledTimes(1);
+      });
+    });
+
     it('waives justification only for an outright first and shows the full RFQ quantity', async () => {
       const ranked = {
         ...matrix,
