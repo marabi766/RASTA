@@ -110,6 +110,7 @@ const offerId = z
   .regex(/^[A-Za-z0-9_-]+$/);
 export const listOwnOffersQuerySchema = z
   .object({
+    status: z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN']).optional(),
     cursor: offerId.optional(),
     limit: numberInput(z.number().int().min(1).max(MAX_OWN_OFFERS)).prefault(MAX_OWN_OFFERS),
   })

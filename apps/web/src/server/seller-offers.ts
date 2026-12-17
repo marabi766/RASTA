@@ -38,6 +38,7 @@ const sellerOffer = z.object({
   leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
 });
 
+export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN']);
 const MAX_PAGE_SIZE = 100;
 const sellerPage = z
   .object({ items: z.array(sellerOffer).max(MAX_PAGE_SIZE), nextCursor: catalogueId.nullable() })
@@ -45,7 +46,8 @@ const sellerPage = z
 export type SellerOffer = z.infer<typeof sellerOffer>;
 type SellerOffersResult =
   | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
-  | { kind: 'INVALID_CURSOR' };
+  | { kind: 'INVALID_CURSOR' }
+  | { kind: 'INVALID_STATUS' };
 
 function sellerOrganization(session: WebSession): string | null {
   const authority = sessionAuthority(session);
@@ -62,17 +64,22 @@ function sellerOrganization(session: WebSession): string | null {
 export async function listSellerOffers(
   session: WebSession,
   cursor?: string | string[],
+  status?: string | string[],
 ): Promise<SellerOffersResult> {
   const organizationId = sellerOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
 
+  const filter = sellerOfferFilter.optional().safeParse(status);
+  if (!filter.success) return { kind: 'INVALID_STATUS' };
   const anchor = catalogueId.optional().safeParse(cursor);
   if (!anchor.success) return { kind: 'INVALID_CURSOR' };
-  const query = anchor.data ? `?cursor=${encodeURIComponent(anchor.data)}` : '';
+  const query = new URLSearchParams();
+  if (filter.data) query.set('status', filter.data);
+  if (anchor.data) query.set('cursor', anchor.data);
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
-      path: `/v1/offers${query}`,
+      path: `/v1/offers${query.size ? `?${query}` : ''}`,
       credential: tenantCredential(session),
     });
 
@@ -81,7 +88,10 @@ export async function listSellerOffers(
     if (
       !parsed.success ||
       parsed.data.items.some(
-        (offer) => offer.supplierOrganizationId !== organizationId || offer.id === anchor.data,
+        (offer) =>
+          offer.supplierOrganizationId !== organizationId ||
+          (filter.data !== undefined && offer.status !== filter.data) ||
+          offer.id === anchor.data,
       ) ||
       new Set(parsed.data.items.map((offer) => offer.id)).size !== parsed.data.items.length
     ) {

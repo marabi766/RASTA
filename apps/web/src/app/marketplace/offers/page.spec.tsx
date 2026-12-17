@@ -68,6 +68,16 @@ async function renderPage(
   return { key: page.key, html: renderToStaticMarkup(children) };
 }
 
+function linkParams(html: string, label: string): Record<string, string> {
+  const href = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].find(
+    ([, , text]) => text === label,
+  )?.[1];
+  if (!href) throw new Error(`Missing seller link for ${label}`);
+  const url = new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test');
+  expect(url.pathname).toBe('/marketplace/offers');
+  return Object.fromEntries(url.searchParams);
+}
+
 beforeEach(() => {
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected gateway call'));
 });
@@ -245,6 +255,66 @@ it.each([
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it('keeps status on pagination but starts each newly selected status at the first page', async () => {
+  const requests = jest.mocked(fetch);
+  for (const page of [
+    { items: [draft], nextCursor: draft.id },
+    { items: [{ ...draft, id: 'OFR_OLDER' }], nextCursor: null },
+    { items: [published], nextCursor: null },
+    { items: [], nextCursor: null },
+    { items: [], nextCursor: null },
+  ]) {
+    requests
+      .mockResolvedValueOnce(response(page))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+  const first = await renderPage(session, boundQuery(session, { status: 'DRAFT' }));
+  expect(first.html).toContain('name="status" value="DRAFT"');
+  expect(first.html).toMatch(/aria-current="page"[^>]*>پیش‌نویس<\/a>/);
+  const params = linkParams(first.html, 'صفحهٔ بعد');
+  expect(params).toEqual(boundQuery(session, { status: 'DRAFT', cursor: draft.id }));
+  const last = await renderPage(session, params);
+  expect(last.html).toContain('OFR_OLDER');
+  expect(linkParams(last.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, { status: 'DRAFT' }));
+  expect(linkParams(last.html, 'همهٔ وضعیت‌ها')).toEqual({});
+  const live = await renderPage(session, linkParams(last.html, 'منتشرشده'));
+  expect(live.html).toContain(published.id);
+  expect(live.html).not.toContain('صفحهٔ نخست');
+  const withdrawn = await renderPage(session, linkParams(last.html, 'پس‌گرفته‌شده'));
+  expect(withdrawn.html).toContain('پیشنهادی با این وضعیت پیدا نشد');
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, params);
+  expect(switched.html).not.toMatch(/OFR_|صفحهٔ نخست/);
+  expect(requests.mock.calls.filter((_, i) => i % 2 === 0).map(([url]) => String(url))).toEqual([
+    'http://gateway.test/v1/offers?status=DRAFT',
+    'http://gateway.test/v1/offers?status=DRAFT&cursor=' + draft.id,
+    'http://gateway.test/v1/offers?status=PUBLISHED',
+    'http://gateway.test/v1/offers?status=WITHDRAWN',
+    'http://gateway.test/v1/offers',
+  ]);
+  expect(new Headers(requests.mock.calls[8]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
+});
+
+it.each([{ status: 'PRIVATE' }, { status: ['PUBLISHED', 'DRAFT'] }])(
+  'rejects malformed seller status locally (case %#)',
+  async (params) => {
+    const { html } = await renderPage(session, boundQuery(session, params));
+    expect(html).toContain('وضعیت انتخاب‌شده معتبر نیست');
+    expect(html).not.toMatch(/PRIVATE|<table/);
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each([published, { ...draft, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_B' }])(
+  'withholds the whole filtered page for an out-of-scope offer (case %#)',
+  async (row) => {
+    jest.mocked(fetch).mockResolvedValueOnce(response({ items: [draft, row], nextCursor: null }));
+    const { html } = await renderPage(session, boundQuery(session, { status: 'DRAFT' }));
+    expect(html).toContain('CONTRACT_MISMATCH');
+    expect(html).not.toMatch(/OFR_|PRD_|<table/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('follows the rendered link past 100 and resets it when the active organization changes', async () => {
   const items = Array.from({ length: 100 }, (_, i) => ({ ...draft, id: 'OFR_' + (200 - i) }));
   const requests = jest
@@ -256,11 +326,7 @@ it('follows the rendered link past 100 and resets it when the active organizatio
     .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
     .mockResolvedValueOnce(response({ simulated: true }));
   const first = await renderPage();
-  const href = first.html.match(/href="(\/marketplace\/offers\?[^"]+)"/)?.[1];
-  if (!href) throw new Error('Missing continuation link');
-  const params = Object.fromEntries(
-    new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test').searchParams,
-  );
+  const params = linkParams(first.html, 'صفحهٔ بعد');
   expect(params.cursor).toBe('OFR_101');
   expect(first.html).toContain('صفحهٔ بعد');
 

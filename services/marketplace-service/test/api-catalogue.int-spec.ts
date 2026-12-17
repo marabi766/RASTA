@@ -358,6 +358,26 @@ describe('catalogue API', () => {
   });
 
   describe('GET /v1/offers', () => {
+    it('restricts filtered rows and cursors to the same seller and status', async () => {
+      const product = await createProduct();
+      const draft = await publish(product.body.id, supplierOrg, { publish: false });
+      const foreign = await publish(product.body.id, otherSupplierOrg, { publish: false });
+      const published = await publish((await createProduct()).body.id);
+      const readDrafts = () =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'DRAFT' })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      const response = await readDrafts().expect(200);
+      expect(response.body.items).toContainEqual(expect.objectContaining({ id: draft.body.id }));
+      for (const row of response.body.items) {
+        expect(row).toMatchObject({ status: 'DRAFT', supplierOrganizationId: supplierOrg });
+      }
+      for (const cursor of [foreign.body.id, published.body.id]) {
+        await readDrafts().query({ cursor }).expect(400);
+      }
+    });
+
     it('shows a supplier its own offers, drafts included', async () => {
       const product = await createProduct();
       const draft = await publish(product.body.id, supplierOrg, { publish: false });

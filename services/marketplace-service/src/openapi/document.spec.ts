@@ -34,6 +34,11 @@ describe('enrichOpenApiDocument', () => {
     document.paths = { '/v1/offers': { get: { responses: {} } } };
     const operation = enrichOpenApiDocument(document, OPTIONS).paths['/v1/offers']?.get;
     expect(operation?.parameters).toMatchObject([
+      {
+        name: 'status',
+        required: false,
+        schema: { type: 'string', enum: ['DRAFT', 'PUBLISHED', 'WITHDRAWN'] },
+      },
       { name: 'cursor', required: false, schema: { type: 'string' } },
       { name: 'limit', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } },
     ]);
