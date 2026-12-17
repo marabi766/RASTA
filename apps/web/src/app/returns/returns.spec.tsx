@@ -333,8 +333,20 @@ describe('one request', () => {
 
 describe('the returns part of an order', () => {
   const LINES = [
-    { orderLineId: LINE_A, productName: 'شن و ماسه', sold: 10, available: 7 },
-    { orderLineId: LINE_B, productName: 'سیمان', sold: 20, available: 20 },
+    {
+      orderLineId: LINE_A,
+      productName: 'شن و ماسه',
+      identifiers: { productId: 'PRD_A', offerId: 'OFR_A' },
+      sold: 10,
+      available: 7,
+    },
+    {
+      orderLineId: LINE_B,
+      productName: 'سیمان',
+      identifiers: { productId: 'PRD_B', offerId: 'OFR_B' },
+      sold: 20,
+      available: 20,
+    },
   ];
   const props = {
     orderId: ORDER_ID,
@@ -357,8 +369,11 @@ describe('the returns part of an order', () => {
       />,
     );
     const form = await screen.findByRole('form', { name: 'درخواست بازگشت کالا' });
-    expect(within(form).getByLabelText('تعداد بازگشتی — شن و ماسه')).toBeInTheDocument();
-    expect(form).toHaveTextContent('قابل بازگشت: ۷');
+    expect(
+      within(form).getByRole('textbox', {
+        name: 'تعداد بازگشتی — شن و ماسه شناسهٔ محصول PRD_A شناسهٔ پیشنهاد OFR_A',
+      }),
+    ).toHaveAccessibleDescription('فروخته‌شده: ۱۰ · قابل بازگشت: ۷');
     expect(screen.getByRole('list', { name: 'درخواست‌های بازگشت این سفارش' })).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
   });

@@ -115,6 +115,7 @@ export default async function OrderPage({
                 {
                   orderLineId: known.orderLineId,
                   productName: line.productName,
+                  identifiers: { productId: line.productId, offerId: line.offerId },
                   sold: line.quantity,
                   available: known.available,
                 },
