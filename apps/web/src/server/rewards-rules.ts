@@ -72,6 +72,58 @@ export async function fetchParticipationRules(
   return readFromGateway(session, '/v1/rewards/participation-rules', participationRulesSchema);
 }
 
+// Platform configuration only. Strip authors, labels and all non-display metadata.
+const platformOnly = { organizationId: z.never().optional(), userId: z.never().optional() };
+const maxLevels = 50;
+const maxBadges = 100;
+const maxRecognitionName = 80;
+const recognitionTerm = z.object({
+  ...platformOnly,
+  name: z.string().trim().min(1).max(maxRecognitionName),
+  threshold: z.int32().nonnegative(),
+});
+const level = recognitionTerm.extend({ rank: z.int().positive() });
+const badge = recognitionTerm.extend({ code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/) });
+const recognitionVersion = z
+  .object({
+    ...platformOnly,
+    version: z.int32().positive(),
+    createdAt: utcInstant,
+    basis: z.enum(['REWARD_POINTS_CUMULATIVE', 'PARTICIPATION_SCORE']),
+    levels: z.array(level).max(maxLevels),
+    badges: z
+      .array(badge)
+      .max(maxBadges)
+      .refine((badges) => new Set(badges.map(({ code }) => code)).size === badges.length)
+      .pipe(z.array(badge.transform(({ name, threshold }) => ({ name, threshold })))),
+  })
+  .refine(
+    ({ levels, badges }) =>
+      levels.length + badges.length > 0 &&
+      new Set(levels.map(({ name }) => name)).size === levels.length &&
+      levels.every(({ rank, threshold }, i) => {
+        const previous = levels[i - 1];
+        return rank === i + 1 && (!previous || previous.threshold < threshold);
+      }),
+  );
+const recognitionRulesSchema = z.object({
+  ...platformOnly,
+  // The first version is in force. Reject ambiguous histories instead of sorting them.
+  items: z.array(recognitionVersion).refine((items) =>
+    items.every(({ version }, i) => {
+      const previous = items[i - 1];
+      return !previous || previous.version > version;
+    }),
+  ),
+});
+
+export async function fetchRecognitionRules(
+  session: WebSession,
+): Promise<ReadResult<z.infer<typeof recognitionRulesSchema>>> {
+  if (!canReadRewardRules(session)) return { kind: 'FORBIDDEN' };
+  return readFromGateway(session, '/v1/rewards/recognition-rules', recognitionRulesSchema);
+}
+
 export function rewardRuleTime(raw: string | string[]): { local: string; utc: string } | null {
   if (typeof raw !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw))
     return null;

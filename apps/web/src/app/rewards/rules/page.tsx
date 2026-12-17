@@ -16,6 +16,7 @@ import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
 import {
   fetchParticipationRules,
+  fetchRecognitionRules,
   fetchRewardRules,
   rewardRuleTime,
   newRewardRuleSubmission,
@@ -140,6 +141,32 @@ function instant(value: string, precise = false): React.JSX.Element {
   );
 }
 
+function Thresholds({
+  title,
+  items,
+}: {
+  title: string;
+  items: { rank?: number; name: string; threshold: number }[];
+}): React.JSX.Element | null {
+  if (!items.length) return null;
+  return (
+    <div className="min-w-0">
+      <h4 className="font-bold">{title}</h4>
+      <dl className="divide-y divide-border">
+        {items.map(({ rank, name, threshold }, index) => (
+          <div key={index} className="flex flex-wrap justify-between gap-2 py-2">
+            <dt className="min-w-0 break-words">
+              {rank !== undefined && `سطح ${digits(rank)}، `}
+              <bdi>{name}</bdi>
+            </dt>
+            <dd className="tabular-nums">حد نصاب {digits(threshold)}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 function RulesError({
   title,
   correlationId,
@@ -167,12 +194,14 @@ export default async function RewardRulesPage({
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards/rules');
-  const [result, participation] = await Promise.all([
+  const [result, participation, recognition] = await Promise.all([
     fetchRewardRules(session),
     fetchParticipationRules(session),
+    fetchRecognitionRules(session),
   ]);
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
   if (participation.kind === 'FORBIDDEN' || participation.kind === 'NOT_FOUND') notFound();
+  if (recognition.kind === 'FORBIDDEN' || recognition.kind === 'NOT_FOUND') notFound();
 
   const submission = newRewardRuleSubmission(session);
   const params = await pageParams(session, searchParams);
@@ -385,6 +414,48 @@ export default async function RewardRulesPage({
                       </li>
                     ))}
                   </ul>
+                </li>
+              ))}
+            </ol>
+          )}
+        </Section>
+        <Section
+          headingId="recognition-rules"
+          title="قواعد سطح و نشان‌ها"
+          description="این قواعد سراسری‌اند. هر نسخه مبنای ارزیابی و حد نصاب سطح‌ها و نشان‌ها را مشخص می‌کند. زمان ثبت به وقت تهران است."
+        >
+          {recognition.kind !== 'OK' ? (
+            <RulesError
+              title="دریافت قواعد سطح و نشان‌ها ممکن نشد"
+              correlationId={recognition.correlationId}
+              retryHref={retryHref}
+            />
+          ) : recognition.data.items.length === 0 ? (
+            <EmptyState title="برای سطح و نشان‌ها قاعده‌ای تعریف نشده است" />
+          ) : (
+            <ol className="divide-y divide-border">
+              {recognition.data.items.map((rule, index) => (
+                <li key={rule.version} className="space-y-3 py-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h3 className="font-bold">نسخهٔ {digits(rule.version)}</h3>
+                    <StatusBadge
+                      status={index === 0 ? 'ACTIVE' : 'INACTIVE'}
+                      label={index === 0 ? 'جاری' : 'پیشین'}
+                    />
+                    <span>
+                      مبنای ارزیابی،{' '}
+                      {rule.basis === 'PARTICIPATION_SCORE'
+                        ? 'شاخص مشارکت'
+                        : 'مجموع امتیازهای پاداش'}
+                    </span>
+                    <span className="text-sm text-content-muted">
+                      زمان ثبت {instant(rule.createdAt)}
+                    </span>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Thresholds title="سطح‌ها" items={rule.levels} />
+                    <Thresholds title="نشان‌ها" items={rule.badges} />
+                  </div>
                 </li>
               ))}
             </ol>
