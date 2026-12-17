@@ -4,8 +4,10 @@ import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { insurancePolicyReceiptMessage } from '@rasta/contracts';
 import { AllExceptionsFilter, RolesGuard, createTenantGuardExtension } from '@rasta/nest-common';
+import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import { recordTestContext } from '../../test/record-context';
 import request from 'supertest';
+import type * as Ulid from 'ulid';
 import { Prisma } from '../generated/prisma';
 import { ClaimService } from '../insurance/claim.service';
 import { InsuranceService } from '../insurance/insurance.service';
@@ -471,12 +473,13 @@ describe.each([
     modules: ['insurance'],
   });
   const readCompletion = jest.fn();
+  const insertClaim = jest.fn().mockRejectedValue({ code: 'P2002' });
   const claimDb = {
     client: { idempotencyKey: { findFirst: readCompletion } },
     transaction: (work: (client: object) => Promise<unknown>) =>
       work({
         $queryRaw: jest.fn(),
-        idempotencyKey: { create: jest.fn().mockRejectedValue({ code: 'P2002' }) },
+        idempotencyKey: { create: insertClaim },
       }),
   };
   const store = new IdempotencyStore(claimDb as never, {
@@ -514,6 +517,45 @@ describe.each([
   afterAll(async () => app.close());
 
   if (endpoint === RECORD_POLICY_ENDPOINT) {
+    it('issues the portal contract on creation and verified replay with a rotated bearer', async () => {
+      const { body, receipt, original, rotated } = policyWire;
+      const snapshot = { ...body, ...receipt };
+      const send = (credential: typeof original) =>
+        retry(body)
+          .set('Authorization', 'Bearer ' + credential.bearer)
+          .expect(201, { ...snapshot, receiptProof: credential.receiptProof });
+      // Pin only the generated ID and countdown. Both requests go through the
+      // real claim, completion binding, policy service and HTTP serializer.
+      const ids = jest.requireActual<typeof Ulid>('ulid');
+      const nextId = jest.spyOn(ids, 'ulid').mockReturnValueOnce(receipt.id.slice('INS_'.length));
+      const expiry = Date.parse(body.validTo);
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+      try {
+        claim.mockImplementation(readClaim);
+        insertClaim.mockResolvedValueOnce({});
+        await send(original);
+        const [{ data: pending }] = insertClaim.mock.calls[0];
+        const [{ data: completed }] = updateMany.mock.calls[0];
+        expect(pending).toMatchObject({
+          organizationId: policyWire.scope.organizationId,
+          key: policyWire.scope.idempotencyKey,
+          endpoint,
+        });
+        expect(completed.responseBody).toStrictEqual(snapshot);
+        readCompletion.mockResolvedValueOnce({ ...pending, ...completed });
+        clock.mockReturnValue(expiry + 1);
+        await send(rotated);
+        expect(findFirst).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(updateMany).toHaveBeenCalledTimes(1);
+        expect(repository.enqueueEvent).toHaveBeenCalledTimes(1);
+        expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
+      } finally {
+        clock.mockRestore();
+        nextId.mockRestore();
+      }
+    });
+
     it('requires a single bearer before claiming or replaying a policy', async () => {
       await retry().unset('Authorization').expect(401);
       await retry().set('Authorization', 'Bearer one, Bearer two').expect(401);

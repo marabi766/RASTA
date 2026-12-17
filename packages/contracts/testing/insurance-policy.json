@@ -1,0 +1,29 @@
+{
+  "scope": {
+    "organizationId": "org-a",
+    "assetId": "AST_1",
+    "idempotencyKey": "sample-repeat-key"
+  },
+  "body": {
+    "policyNumber": "POL-0001",
+    "insurerName": "بیمه نمونه",
+    "coverage": "THIRD_PARTY",
+    "premiumMinor": "9007199254740993",
+    "insuredValueMinor": "0",
+    "validFrom": "2025-01-01T00:00:00.000Z",
+    "validTo": "2099-01-01T00:00:00.000Z"
+  },
+  "receipt": {
+    "id": "INS_01J0000000000000000000000A",
+    "status": "ACTIVE",
+    "daysUntilExpiry": 1
+  },
+  "original": {
+    "bearer": "eyJhbGciOiJub25lIn0.eyJvcmdfaWQiOiJvcmctYSIsIm9yZ19pZHMiOlsib3JnLWEiXSwib3JnX3JvbGVzIjpbIm9yZy1hOkZMRUVUX01BTkFHRVIiXSwianRpIjoib3JpZ2luYWwifQ.signature",
+    "receiptProof": "xNYuJPc4qKGqqzkoOYdrW37H-3oLxBrQ7RzJiCv2if0"
+  },
+  "rotated": {
+    "bearer": "eyJhbGciOiJub25lIn0.eyJvcmdfaWQiOiJvcmctYSIsIm9yZ19pZHMiOlsib3JnLWEiXSwib3JnX3JvbGVzIjpbIm9yZy1hOkZMRUVUX01BTkFHRVIiXSwianRpIjoicm90YXRlZCJ9.signature",
+    "receiptProof": "O8tExtpXa9XC-B7mXM3BYBumk5AJzeeRz64_S-3bZtg"
+  }
+}

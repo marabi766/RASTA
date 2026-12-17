@@ -3,6 +3,7 @@
  */
 import { createHash, createHmac } from 'node:crypto';
 import { insurancePolicyReceiptMessage, insurancePolicyReceiptProof } from '@rasta/contracts';
+import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import {
   END_NOT_AFTER_START_MESSAGE,
   POLICY_ALREADY_RECORDED_MESSAGE,
@@ -320,6 +321,37 @@ describe('sending', () => {
     }) as typeof fetch;
     return { impl, calls };
   }
+
+  it('accepts the asset controller’s fixed receipts only with the issuing bearer', async () => {
+    const { scope, body, receipt, original, rotated } = policyWire;
+    const { organizationId, assetId, idempotencyKey } = scope;
+    const send = async (
+      accessToken: string,
+      receiptProof: string,
+      expected: object,
+    ): Promise<void> => {
+      const { impl, calls } = recording(201, { ...body, ...receipt, receiptProof });
+      const result = await recordInsurancePolicy(
+        { ...SESSION, organizationId, accessToken },
+        assetId,
+        { ...body, coverage: 'THIRD_PARTY' },
+        idempotencyKey,
+        impl,
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        method: 'POST',
+        url: `http://gateway.test:3000/v1/assets/${assetId}/insurance-policies`,
+        headers: { authorization: `Bearer ${accessToken}`, 'idempotency-key': idempotencyKey },
+        body,
+      });
+      expect(result).toEqual({ ...expected, correlationId: calls[0]!.headers['x-correlation-id'] });
+    };
+    const confirmed = { kind: 'CREATED', data: { id: receipt.id } };
+    await send(original.bearer, original.receiptProof, confirmed);
+    await send(rotated.bearer, original.receiptProof, { kind: 'UNKNOWN_OUTCOME' });
+    await send(rotated.bearer, rotated.receiptProof, confirmed);
+  });
 
   const POLICY_BODY = {
     policyNumber: 'POL-۱',
