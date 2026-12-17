@@ -28,6 +28,13 @@ const offerPriceSchema = amountMinorSchema
   .regex(/[1-9]/, 'Offer price must be positive')
   .describe('Positive integer price in minor units. Leading zeros are allowed.');
 
+// Releasing reservations can raise the stored Int above the seller declaration limit.
+const MAX_DECLARED_QUANTITY = 10_000_000;
+const MAX_STORED_QUANTITY = 2_147_483_647;
+const quantity = z.number().int().min(0);
+const persistedQuantity = quantity.max(MAX_STORED_QUANTITY);
+const declaredQuantity = quantity.max(MAX_DECLARED_QUANTITY);
+
 export const createOfferSchema = z
   .object({
     productId: z.string().trim().min(1).max(64),
@@ -41,9 +48,9 @@ export const createOfferSchema = z
      * this number is the supplier's own declaration and the API says so
      * (ADR-041 § 2).
      */
-    availableQuantity: z.number().int().min(0).max(10_000_000),
+    availableQuantity: declaredQuantity,
     leadTimeDays: z.number().int().min(0).max(365),
-    minimumQuantity: z.number().int().min(1).max(10_000_000).prefault(1),
+    minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY).prefault(1),
     /** Publish immediately, or leave as a draft the supplier can review. */
     publish: z.boolean().prefault(false),
   })
@@ -59,7 +66,7 @@ export const updateOfferSchema = z
     unitPriceMinor: offerPriceSchema.optional(),
     expectedRevision: offerRevision.optional(),
     expectedVersion: z.number().int().min(1).optional(),
-    availableQuantity: z.number().int().min(0).max(10_000_000).optional(),
+    availableQuantity: declaredQuantity.optional(),
     leadTimeDays: z.number().int().min(0).max(365).optional(),
     status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']).optional(),
   })
@@ -131,7 +138,7 @@ const offerViewSchema = z.object({
   supplierOrganizationId: z.string(),
   unitPriceMinor: amountMinorSchema,
   currency: z.string(),
-  availableQuantity: z.number().int(),
+  availableQuantity: persistedQuantity,
   leadTimeDays: z.number().int(),
   minimumQuantity: z.number().int(),
   status: z.string(),
@@ -152,7 +159,6 @@ export type SellerOfferView = z.infer<typeof sellerOfferSchema>;
 // Completed keys contain the canonical write result. Never apply request defaults
 // to missing receipt fields or return undeclared columns from the stored JSON.
 export const sellerOfferReceiptSchema = sellerOfferSchema.extend({
-  availableQuantity: createOfferSchema.shape.availableQuantity,
   leadTimeDays: createOfferSchema.shape.leadTimeDays,
   minimumQuantity: createOfferSchema.shape.minimumQuantity.unwrap(),
   status: updateOfferSchema.shape.status.unwrap(),

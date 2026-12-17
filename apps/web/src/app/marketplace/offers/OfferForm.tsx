@@ -79,7 +79,11 @@ export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): Rea
       <div className={offer ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-3'}>
         {!offer && field('productId', 'شناسه کالا یا خدمت', 'شناسه را از فهرست بازارگاه کپی کنید.')}
         {field('unitPriceMinor', 'قیمت واحد (ریال)', 'عدد صحیح بدون جداکننده')}
-        {field('availableQuantity', 'موجودی اعلام‌شده', 'از صفر تا ۱۰٬۰۰۰٬۰۰۰')}
+        {field(
+          'availableQuantity',
+          'موجودی اعلام‌شده',
+          'برای اعلام موجودی جدید، عددی از صفر تا ۱۰٬۰۰۰٬۰۰۰ وارد کنید.',
+        )}
         {!offer && field('minimumQuantity', 'حداقل تعداد سفارش', 'از ۱ تا ۱۰٬۰۰۰٬۰۰۰')}
         {!offer && field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
       </div>

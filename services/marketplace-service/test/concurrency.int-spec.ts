@@ -1,5 +1,6 @@
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
+import { ownOffersPageSchema, sellerOfferReceiptSchema } from '../src/offer/dto';
 import {
   asActor,
   cleanup,
@@ -134,6 +135,43 @@ describe('concurrency (real database)', () => {
     const saved = await edit(restored.revision);
     expect(saved).toMatchObject({ availableQuantity: 4, version: 1 });
     expect(await read()).toEqual(saved);
+  });
+
+  it('restores a reservation once after a maximum declaration and preserves the suspension receipt', async () => {
+    const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 1 });
+    const supplier = { organizationId: org.supplier, roles: ['SUPPLIER'], userId: 'USR-ITEST-SUP' };
+    const read = async () => {
+      const page = await asActor(supplier, () => wiring.catalogue.listOwnOffers({ limit: 100 }));
+      return ownOffersPageSchema.parse(page).items.find((offer) => offer.id === offerId)!;
+    };
+    const order = await asBuyer(() =>
+      wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] }, key('restore')),
+    );
+    const reserved = await read();
+    expect(reserved.availableQuantity).toBe(0);
+    await asActor(supplier, () =>
+      wiring.catalogue.updateOffer(offerId, {
+        expectedRevision: reserved.revision,
+        availableQuantity: 10_000_000,
+      }),
+    );
+    await asBuyer(() => wiring.orders.cancel(order.id, { reason: 'changed our minds' }));
+    expect((await read()).availableQuantity).toBe(10_000_000);
+    const step = sagaStep();
+    const complete = () =>
+      saga(() => wiring.orders.markCancelled(order.id, 'changed our minds', step));
+    await complete();
+    const restored = await read();
+    expect(restored.availableQuantity).toBe(10_000_001);
+    await complete();
+    expect(await read()).toEqual(restored);
+    const suspended = await asActor(supplier, () =>
+      wiring.catalogue.updateOffer(offerId, { status: 'SUSPENDED' }),
+    );
+    expect(sellerOfferReceiptSchema.parse(suspended)).toMatchObject({
+      status: 'SUSPENDED',
+      availableQuantity: restored.availableQuantity,
+    });
   });
 
   it('refuses the overselling write at the database too, not only in code', async () => {

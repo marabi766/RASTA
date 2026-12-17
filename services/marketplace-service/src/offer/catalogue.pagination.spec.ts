@@ -70,6 +70,23 @@ function fixture(count: number) {
 }
 
 describe('supplier offer pages', () => {
+  it('reads restored units up to the storage limit in the seller organization only', async () => {
+    const { rows, list } = fixture(2);
+    rows[0]!.availableQuantity = 10_000_001;
+    rows[1]!.availableQuantity = 2_147_483_647;
+    const { items } = ownOffersPageSchema.parse(await list({}));
+    expect(items.map((item) => item.availableQuantity)).toEqual([2_147_483_647, 10_000_001]);
+  });
+
+  it.each([-1, 1.5, 2_147_483_648])(
+    'rejects invalid persisted quantity %p',
+    async (availableQuantity) => {
+      const { rows, list } = fixture(1);
+      rows[0]!.availableQuantity = availableQuantity;
+      expect(ownOffersPageSchema.safeParse(await list({})).success).toBe(false);
+    },
+  );
+
   it('reaches offer 101 exactly once despite a newer insert between reads', async () => {
     const { rows, list, findMany } = fixture(101);
     const first = ownOffersPageSchema.parse(await list({}));

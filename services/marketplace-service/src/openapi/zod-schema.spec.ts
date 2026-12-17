@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { isoDateTime } from '@rasta/contracts';
 import { toJsonSchema } from '@rasta/nest-common';
 import { createOrderSchema, listOrdersQuerySchema, submitReviewSchema } from '../order/dto';
-import { createOfferSchema, searchProductsQuerySchema, updateOfferSchema } from '../offer/dto';
+import {
+  createOfferSchema,
+  searchProductsQuerySchema,
+  sellerOfferSchema,
+  updateOfferSchema,
+} from '../offer/dto';
 
 /**
  * The converter publishes the contract clients generate against, so a wrong
@@ -70,6 +75,17 @@ describe('zod to JSON Schema', () => {
   });
 
   describe('numbers', () => {
+    it('distinguishes declaration limits from stored availability', () => {
+      for (const schema of [createOfferSchema, updateOfferSchema]) {
+        expect(toJsonSchema(schema).properties).toMatchObject({
+          availableQuantity: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+        });
+      }
+      expect(toJsonSchema(sellerOfferSchema).properties).toMatchObject({
+        availableQuantity: { type: 'integer', minimum: 0, maximum: 2_147_483_647 },
+      });
+    });
+
     it('distinguishes integers and carries bounds', () => {
       const props = toJsonSchema(listOrdersQuerySchema).properties as Record<
         string,

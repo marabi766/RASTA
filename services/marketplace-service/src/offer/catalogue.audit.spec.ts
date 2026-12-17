@@ -176,6 +176,60 @@ describe('offer write integrity', () => {
     expectedVersion: 1,
   });
 
+  it.each([10_000_000, 10_000_001])(
+    'enforces the declaration ceiling for %i units',
+    (availableQuantity) => {
+      const allowed = availableQuantity === 10_000_000;
+      expect(createOfferSchema.safeParse({ ...create, availableQuantity }).success).toBe(allowed);
+      expect(
+        updateOfferSchema.safeParse({ availableQuantity, expectedRevision: T0.toISOString() })
+          .success,
+      ).toBe(allowed);
+    },
+  );
+
+  it.each([
+    {
+      action: 'suspension',
+      patch: { status: 'SUSPENDED' },
+      status: 'SUSPENDED',
+      version: 1,
+      event: MARKETPLACE_EVENTS.OFFER_UPDATED,
+    },
+    {
+      action: 'repricing',
+      patch,
+      status: 'PUBLISHED',
+      version: 2,
+      event: MARKETPLACE_EVENTS.OFFER_PUBLISHED,
+    },
+  ])(
+    'replays $action with restored stock above the declaration ceiling exactly once',
+    async ({ patch, status, version, event }) => {
+      const initial = offerRow({ availableQuantity: 10_000_001 });
+      const h = replayHarness(initial);
+      const dto = updateOfferSchema.parse(patch);
+      const submit = () => asSupplier(() => h.controller.update(initial.id, dto, key));
+      const first = await submit();
+      expect(first).toMatchObject({
+        availableQuantity: initial.availableQuantity,
+        status,
+        version,
+      });
+      h.idempotencyKey.findUnique.mockResolvedValue(h.completed());
+      h.tx.offer.findUnique.mockResolvedValue(offerRow(h.committed[0]));
+      h.tx.offerPriceHistory.findMany.mockResolvedValue([
+        initial,
+        ...h.tx.offerPriceHistory.create.mock.calls.map(([write]) => write.data),
+      ]);
+      await expect(submit()).resolves.toEqual(first);
+      expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
+      expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(version - 1);
+      expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(h.enqueued.map((entry) => entry.eventName)).toEqual([event]);
+    },
+  );
+
   it('refuses a substituted product before writing', async () => {
     const h = harness();
     h.tx.product.findUnique.mockResolvedValueOnce({ id: 'PRD_OTHER', status: 'ACTIVE' });

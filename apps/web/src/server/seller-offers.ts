@@ -22,6 +22,8 @@ const catalogueId = z
   .max(MAX_ID_LENGTH)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+// A cancellation can restore units on top of the latest seller declaration.
+const persistedQuantity = z.int32().nonnegative();
 const sellerOffer = z.object({
   version: z.number().int().positive(),
   revision: z.iso.datetime({ precision: 3 }),
@@ -31,7 +33,7 @@ const sellerOffer = z.object({
   status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']),
   unitPriceMinor: amountMinorSchema,
   currency: currencySchema,
-  availableQuantity: z.number().int().min(0).max(MAX_DECLARED_QUANTITY),
+  availableQuantity: persistedQuantity,
   minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY),
   leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
 });
@@ -122,7 +124,7 @@ const digits = z.string().trim().transform(toLatinDigits);
 const count = digits.pipe(z.string().regex(/^\d{1,8}$/)).transform(Number);
 const fields = {
   unitPriceMinor: digits.pipe(amountMinorSchema.regex(/[1-9]/)),
-  availableQuantity: count.pipe(sellerOffer.shape.availableQuantity),
+  availableQuantity: count.pipe(persistedQuantity.max(MAX_DECLARED_QUANTITY)),
 };
 const creation = z.strictObject({
   ...fields,
@@ -130,7 +132,17 @@ const creation = z.strictObject({
   leadTimeDays: count.pipe(sellerOffer.shape.leadTimeDays),
   minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
 });
-const edit = z.strictObject({ ...fields, publish: z.literal('yes').optional() });
+const edit = (offer: SellerOffer) =>
+  z.strictObject({
+    ...fields,
+    // Only the unchanged, signed quantity may exceed the cap. The PATCH omits it.
+    availableQuantity: fields.availableQuantity.or(
+      digits
+        .pipe(z.literal(String(offer.availableQuantity)))
+        .transform(() => offer.availableQuantity),
+    ),
+    publish: z.literal('yes').optional(),
+  });
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 
 type SaveResult =
@@ -167,7 +179,7 @@ export async function saveSellerOffer(
   const input = Object.fromEntries(entries);
   let body: Record<string, string | number | boolean>;
   if (offer) {
-    const parsed = edit.safeParse(input);
+    const parsed = edit(offer).safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
     const { availableQuantity, publish } = parsed.data;
     const unitPriceMinor = money(parsed.data.unitPriceMinor).amountMinor;
