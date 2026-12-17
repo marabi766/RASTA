@@ -22,12 +22,20 @@ import {
 } from '../reservation/reservation.controller';
 import { ReservationRepository } from '../reservation/reservation.repository';
 import { ReservationService } from '../reservation/reservation.service';
-import { ReturnShipmentController } from '../return-shipment/return-shipment.controller';
+import {
+  CREATE_RETURN_SHIPMENT_ENDPOINT,
+  INSPECT_RETURN_SHIPMENT_ENDPOINT,
+  RECEIVE_RETURN_SHIPMENT_ENDPOINT,
+  RESOLVE_RETURN_SHIPMENT_ENDPOINT,
+  ReturnShipmentController,
+} from '../return-shipment/return-shipment.controller';
 import type {
   ReturnShipmentRepository,
   ReturnShipmentVisibility,
 } from '../return-shipment/return-shipment.repository';
 import { ReturnShipmentService } from '../return-shipment/return-shipment.service';
+import { RETURN_SHIPMENT_VERSION_OF } from '../return-shipment/return-shipment.state-machine';
+import { toReturnShipmentView } from '../return-shipment/views';
 import type { CreateWarehouseDto, WarehouseView } from '../warehouse/dto';
 import { WarehouseController } from '../warehouse/warehouse.controller';
 import type { WarehouseRepository, WarehouseRow } from '../warehouse/warehouse.repository';
@@ -690,27 +698,54 @@ const returnCommands = ['create', 'receive', 'inspect', 'resolve'] as const;
 type ReturnCommand = (typeof returnCommands)[number];
 type ReturnTarget = 'missing' | 'foreign' | 'sender' | 'owned';
 
+const returnSteps = {
+  create: {
+    endpoint: CREATE_RETURN_SHIPMENT_ENDPOINT,
+    status: 'IN_TRANSIT',
+    at: new Date('2026-01-01T00:00:00Z'),
+  },
+  receive: {
+    endpoint: RECEIVE_RETURN_SHIPMENT_ENDPOINT,
+    status: 'RECEIVED',
+    at: new Date('2026-01-02T00:00:00Z'),
+  },
+  inspect: {
+    endpoint: INSPECT_RETURN_SHIPMENT_ENDPOINT,
+    status: 'INSPECTED',
+    at: new Date('2026-01-03T00:00:00Z'),
+  },
+  resolve: {
+    endpoint: RESOLVE_RETURN_SHIPMENT_ENDPOINT,
+    status: 'RESOLVED',
+    at: new Date('2026-01-04T00:00:00Z'),
+  },
+} as const;
+
 function returnProbe(
   command: ReturnCommand,
   target: ReturnTarget,
   key: (typeof keys)[number],
   roles = [OPERATOR],
 ) {
-  const id = 'return-shipment';
-  const warehouseId = 'destination';
+  const suffix = '00000000000000000000000001';
+  const id = `RSP_${suffix}`;
+  const warehouseId = `WHS_${suffix}`;
+  const orderLineId = `OLN_${suffix}`;
+  const productId = `PRD_${suffix}`;
   const organizationId = target === 'owned' ? ORG : OTHER;
   const buyerOrganizationId = target === 'sender' ? ORG : 'ORG-C';
-  const dispatch = {
-    orderId: 'order',
-    returnRequestId: 'request',
+  const terms = {
+    orderId: `ORD_${suffix}`,
+    returnRequestId: `RET_${suffix}`,
     destinationWarehouseId: warehouseId,
     buyerOrganizationId,
-    lines: [{ orderLineId: 'line', productId: 'product', quantity: 1 }],
   };
+  const dispatch = { ...terms, lines: [{ orderLineId, productId, quantity: 1 }] };
+  const disposition = { orderLineId, disposition: 'RESTOCK' as const, quantity: 1 };
   const moves = {
-    receive: { lines: [{ orderLineId: 'line', receivedQuantity: 1 }] },
-    inspect: { expectedVersion: 2 },
-    resolve: { dispositions: [] },
+    receive: { expectedVersion: 1, lines: [{ orderLineId, receivedQuantity: 1 }] },
+    inspect: { expectedVersion: 2, note: 'بررسی شد' },
+    resolve: { expectedVersion: 3, dispositions: [disposition] },
   };
   const body = command === 'create' ? dispatch : { id, ...moves[command] };
   const { access, context, store, create, read, stored, expectNoKeyAccess } = keyProbe(
@@ -719,6 +754,63 @@ function returnProbe(
     body,
     id,
   );
+  const headers = { 'idempotency-key': 'test-return-key' };
+  const { endpoint, status, at } = returnSteps[command];
+  const version = RETURN_SHIPMENT_VERSION_OF[status];
+  const hash = commandKeyHash(endpoint, headers['idempotency-key']);
+  const received = version >= RETURN_SHIPMENT_VERSION_OF.RECEIVED;
+  const inspected = version >= RETURN_SHIPMENT_VERSION_OF.INSPECTED;
+  const resolved = status === 'RESOLVED';
+  const lines = [
+    {
+      id: 'line',
+      orderLineId,
+      productId,
+      expectedQuantity: 1,
+      receivedQuantity: received ? 1 : null,
+    },
+  ];
+  const dispositions = resolved ? [{ id: 'disposition', ...disposition }] : [];
+  const row = {
+    ...terms,
+    id,
+    organizationId,
+    status,
+    version,
+    commandKeyHash: commandKeyHash(CREATE_RETURN_SHIPMENT_ENDPOINT, headers['idempotency-key']),
+    lineCount: lines.length,
+    carrierName: null,
+    carrierReference: null,
+    createdAt: returnSteps.create.at,
+    createdBy: USER,
+    receivedAt: received ? returnSteps.receive.at : null,
+    receivedBy: received ? USER : null,
+    inspectedAt: inspected ? returnSteps.inspect.at : null,
+    inspectedBy: inspected ? USER : null,
+    inspectionNote: inspected ? moves.inspect.note : null,
+    inspectionReportDocumentId: null,
+    resolvedAt: resolved ? at : null,
+    resolvedBy: resolved ? USER : null,
+    updatedAt: at,
+  };
+  const expected = toReturnShipmentView(row, lines, dispositions);
+  const responseBody: unknown = JSON.parse(JSON.stringify(expected));
+  const retained = stored && { ...stored, responseBody };
+  read.mockResolvedValue(retained);
+  const event = {
+    organizationId,
+    commandKeyHash: hash,
+    returnShipmentId: id,
+    type: status,
+    shipmentVersion: version,
+    recordedBy: USER,
+    occurredAt: at,
+    recordedAt: at,
+  };
+  const tx = {
+    returnTrackingEvent: { findFirst: jest.fn().mockResolvedValue(event) },
+    returnShipment: { findFirst: jest.fn().mockResolvedValue(row) },
+  };
   const find = jest.fn(async (org: string, requested: string) =>
     target !== 'missing' && org === organizationId && requested === warehouseId
       ? { id: warehouseId, organizationId }
@@ -729,13 +821,19 @@ function returnProbe(
     requested === id &&
     ((reader.asDestination && reader.organizationId === organizationId) ||
       (reader.asSender && reader.organizationId === buyerOrganizationId))
-      ? { id, organizationId, buyerOrganizationId }
+      ? row
       : null,
   );
+  const repo = {
+    findVisible,
+    inSnapshot: (work: (client: typeof tx) => Promise<void>): Promise<void> => work(tx),
+    linesOf: jest.fn().mockResolvedValue(new Map([[id, lines]])),
+    dispositionsOf: jest.fn().mockResolvedValue(new Map([[id, dispositions]])),
+  };
   const unused = {} as never;
   const controller = new ReturnShipmentController(
     new ReturnShipmentService(
-      { findVisible } as unknown as ReturnShipmentRepository,
+      repo as unknown as ReturnShipmentRepository,
       { find } as unknown as WarehouseRepository,
       access,
       unused,
@@ -746,7 +844,6 @@ function returnProbe(
     store,
     env,
   );
-  const headers = { 'idempotency-key': 'test-return-key' };
   const calls = {
     create: () => controller.create(dispatch, headers),
     receive: () => controller.receive(id, moves.receive, headers),
@@ -756,11 +853,16 @@ function returnProbe(
   return {
     invoke: () => runWithContext(context, calls[command]),
     lookup: command === 'create' ? find : findVisible,
-    findVisible,
+    find,
+    access,
+    tx,
+    hash,
+    row,
+    expected,
     id,
     create,
     read,
-    stored,
+    retained,
     expectNoKeyAccess,
   };
 }
@@ -797,30 +899,60 @@ describe.each(returnCommands)('return shipment %s authority before idempotency',
     expect(read).toHaveBeenCalledTimes(1);
   });
   it('rechecks the target after reading a retained response', async () => {
-    const { invoke, lookup, read, id, findVisible } = returnProbe(command, 'owned', 'retained');
-    await expect(invoke()).resolves.toEqual({ id });
-    expect(lookup).toHaveBeenCalledTimes(2);
-    expect(lookup.mock.invocationCallOrder[1]).toBeGreaterThan(read.mock.invocationCallOrder[0]!);
-    expect(findVisible).toHaveBeenLastCalledWith(
-      expect.objectContaining({ organizationId: ORG }),
-      id,
-    );
+    const p = returnProbe(command, 'owned', 'retained');
+    await expect(p.invoke()).resolves.toStrictEqual(p.expected);
+    const { returnTrackingEvent, returnShipment } = p.tx;
+    expect(p.lookup.mock.invocationCallOrder[0]).toBeLessThan(p.read.mock.invocationCallOrder[0]!);
+    for (const lookup of [returnTrackingEvent.findFirst, returnShipment.findFirst]) {
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.invocationCallOrder[0]).toBeGreaterThan(
+        p.read.mock.invocationCallOrder[0]!,
+      );
+    }
+    expect(returnTrackingEvent.findFirst).toHaveBeenCalledWith({
+      where: { organizationId: ORG, commandKeyHash: p.hash },
+    });
+    expect(returnShipment.findFirst).toHaveBeenCalledWith({
+      where: { organizationId: ORG, id: p.id },
+    });
+    expect(p.find).toHaveBeenLastCalledWith(ORG, p.row.destinationWarehouseId, p.tx);
   });
-  it('withholds a retained result when the target disappears', async () => {
-    const { invoke, lookup, read, stored } = returnProbe(command, 'owned', 'retained');
+  it('withholds a retained result when the destination warehouse disappears', async () => {
+    const { invoke, find, read, retained } = returnProbe(command, 'owned', 'retained');
     read.mockImplementationOnce(async () => {
-      lookup.mockResolvedValueOnce(null);
-      return stored;
+      find.mockResolvedValueOnce(null);
+      return retained;
     });
     await expect(invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
+  it.each(['missing', 'foreign'] as const)(
+    'rejects a %s shipment in the replay snapshot',
+    async (target) => {
+      const { invoke, row, tx, find } = returnProbe(command, 'owned', 'retained');
+      tx.returnShipment.findFirst.mockResolvedValueOnce(
+        target === 'missing' ? null : { ...row, organizationId: OTHER, buyerOrganizationId: ORG },
+      );
+      await expect(invoke()).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Stored return shipment response could not be verified',
+      });
+      expect(tx.returnShipment.findFirst).toHaveBeenCalledTimes(1);
+      expect(find).not.toHaveBeenCalledWith(ORG, row.destinationWarehouseId, tx);
+    },
+  );
   it('withholds a retained shipment now visible only as sender', async () => {
-    const { invoke, findVisible, read, stored, id } = returnProbe(command, 'owned', 'retained');
+    const { invoke, access, read, retained, tx } = returnProbe(command, 'owned', 'retained');
     read.mockImplementationOnce(async () => {
-      findVisible.mockResolvedValueOnce({ id, organizationId: OTHER, buyerOrganizationId: ORG });
-      return stored;
+      jest.spyOn(access, 'assertReturnShipmentReader').mockReturnValueOnce({
+        organizationId: ORG,
+        asDestination: false,
+        asSender: true,
+      });
+      return retained;
     });
     await expect(invoke()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(tx.returnTrackingEvent.findFirst).not.toHaveBeenCalled();
   });
 });
 
