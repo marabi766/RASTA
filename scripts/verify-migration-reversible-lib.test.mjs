@@ -194,12 +194,22 @@ test('assertionScript stays silent about object kinds a service does not list', 
   assert.match(script, /tablename = 't_one'/);
 });
 
-test('purchase reservation tables are checked in both directions, with data only on up', () => {
+test('purchase reservation objects are checked in both directions, with data only on up', () => {
   const up = assertionScript(EXPECTED.economic, true, SCHEMA);
   const down = assertionScript(EXPECTED.economic, false, SCHEMA);
-  for (const table of ['reward_source_evaluation', 'reward_purchase_reservation_detail']) {
-    assert.ok(up.includes(`table % is missing', '${table}'`));
-    assert.ok(down.includes(`table % is still present', '${table}'`));
+  for (const [kind, name] of [
+    ['table', 'reward_source_evaluation'],
+    ['table', 'reward_purchase_reservation_detail'],
+    ['constraint', 'fk_purchase_detail_evaluation'],
+    ['constraint', 'ck_purchase_detail_event'],
+    ['constraint', 'ck_purchase_detail_rule'],
+    ['constraint', 'ck_purchase_detail_points'],
+    ['constraint', 'ck_purchase_detail_period'],
+    ['trigger', 'tg_purchase_reward_detail_immutable'],
+    ['function', 'preserve_purchase_reward_detail'],
+  ]) {
+    assert.ok(up.includes(`${kind} % is missing', '${name}'`), name);
+    assert.ok(down.includes(`${kind} % is still present', '${name}'`), name);
   }
   assert.doesNotMatch(down, /INSERT INTO|UPDATE |DELETE FROM|\$probe\$/);
   assert.doesNotMatch(assertionScript(SAMPLE, true, SCHEMA), /\$probe\$/);
@@ -209,8 +219,108 @@ test('purchase reservation tables are checked in both directions, with data only
   assert.match(up, /ON CONFLICT \(organization_id, trigger_event, source_reference, rule_id\)/);
   assert.match(up, /IS DISTINCT FROM ARRAY\[15, 5\]/);
   assert.match(up, /WHEN foreign_key_violation/);
+  assert.match(up, /failed_constraint IS DISTINCT FROM 'fk_purchase_detail_evaluation'/);
+  assert.match(up, /IS DISTINCT FROM invalid.expected THEN RAISE/);
+  assert.match(up, /'OTHER_EVENT', monthly, 5, period, 'ck_purchase_detail_event'/);
+  assert.match(up, /' {3}', 5, period, 'ck_purchase_detail_rule'/);
+  assert.match(up, /5, ' {3}', 'ck_purchase_detail_period'/);
   assert.match(up, /UPDATE reward_purchase_reservation_detail/);
   assert.match(up, /DELETE FROM reward_purchase_reservation_detail/);
+  assert.match(up, /TRUNCATE reward_purchase_reservation_detail/);
+  assert.equal(up.match(/EXCEPTION WHEN restrict_violation THEN NULL;/g)?.length, 3);
+});
+
+const PURCHASE_DETAIL = '20261217170000_purchase_reward_reservation_detail';
+const PURCHASE_DOWN = join(
+  ROOT,
+  'services/economic-service/prisma/migrations',
+  PURCHASE_DETAIL,
+  'down.sql',
+);
+
+test('purchase reservation rollback locks before checking for allocations and dropping objects', () => {
+  const { read } = serviceMigrations('economic');
+  const up = withoutComments(read(PURCHASE_DETAIL)).replace(/\s+/g, ' ');
+  assert.match(
+    up,
+    /FOREIGN KEY \(organization_id, trigger_event, source_reference\) REFERENCES reward_source_evaluation \(organization_id, trigger_event, source_reference\) ON UPDATE RESTRICT ON DELETE RESTRICT/,
+  );
+  assert.match(
+    up,
+    /BEFORE UPDATE OR DELETE OR TRUNCATE ON reward_purchase_reservation_detail FOR EACH STATEMENT EXECUTE FUNCTION preserve_purchase_reward_detail\(\)/,
+  );
+  assert.match(up, /ERRCODE = '23001'/);
+  const down = readFileSync(PURCHASE_DOWN, 'utf8');
+  assert.deepEqual(downFileMode(down), { mode: 'single-transaction', problems: [] });
+  const sql = withoutComments(down).trim().replace(/\s+/g, ' ');
+  assert.match(
+    sql,
+    /^LOCK TABLE reward_purchase_reservation_detail IN ACCESS EXCLUSIVE MODE; DO \$\$ BEGIN IF EXISTS \(SELECT 1 FROM reward_purchase_reservation_detail\) THEN RAISE EXCEPTION/,
+  );
+  assert.match(
+    sql,
+    /END IF; END \$\$; DROP TABLE reward_purchase_reservation_detail; DROP FUNCTION preserve_purchase_reward_detail\(\); DELETE FROM "_prisma_migrations"/,
+  );
+  assert.deepEqual(ledgerDeletes(down), [PURCHASE_DETAIL]);
+});
+
+test('purchase reservation refusal runs the fixture and the real down file in one transaction', (t) => {
+  const step = EXPECTED.economic.dataRollback.steps.find(
+    (s) => s.runDownScript?.[0] === PURCHASE_DETAIL,
+  );
+  assert.deepEqual(step.runDownScript, [PURCHASE_DETAIL]);
+  assert.equal(step.mustFail, 'refusing rollback: purchase reward reservation details exist');
+  assert.ok(
+    withoutComments(readFileSync(PURCHASE_DOWN, 'utf8')).includes(
+      `RAISE EXCEPTION '${step.mustFail}'`,
+    ),
+  );
+  assert.match(
+    step.refusalFixture,
+    /INSERT INTO reward_source_evaluation[\s\S]+INSERT INTO reward_purchase_reservation_detail/,
+  );
+  assert.doesNotMatch(step.refusalFixture, /COMMIT|DISABLE|TRUNCATE|DELETE|UPDATE/i);
+  const seen = interceptSpawnSync(t);
+  const run = psqlFileRunner('postgresql://db.example/scratch', SCHEMA);
+  run(PURCHASE_DOWN, step.refusalFixture);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].args.slice(-8), [
+    'ON_ERROR_STOP=1',
+    '--single-transaction',
+    '-c',
+    `SET search_path TO "${SCHEMA}"`,
+    '-c',
+    step.refusalFixture,
+    '--file',
+    PURCHASE_DOWN,
+  ]);
+  assert.equal(run(PURCHASE_DOWN, `${step.refusalFixture} COMMIT;`).ok, false);
+  const dir = mkdtempSync(join(tmpdir(), 'reservation-refusal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wrapped = join(dir, 'down.sql');
+  writeFileSync(wrapped, 'BEGIN; SELECT 1; COMMIT;');
+  assert.equal(run(wrapped, step.refusalFixture).ok, false);
+  assert.equal(seen.length, 1);
+  run(PURCHASE_DOWN);
+  assert.deepEqual(seen[1].args.slice(-5), [
+    '--single-transaction',
+    '-c',
+    `SET search_path TO "${SCHEMA}"`,
+    '--file',
+    PURCHASE_DOWN,
+  ]);
+});
+
+test('purchase reservation fixtures require a single down expected to fail', () => {
+  const { names, read } = serviceMigrations('economic');
+  const step = EXPECTED.economic.dataRollback.steps.find((s) => s.refusalFixture);
+  for (const invalid of [
+    { ...step, mustFail: false },
+    { ...step, runDownScript: [PURCHASE_DETAIL, names[0]] },
+  ]) {
+    const { problems } = downChainProblems({ steps: [invalid] }, names, read);
+    assert.match(problems.join('\n'), /a refusal fixture requires a single down that must fail/);
+  }
 });
 
 test('purchase reservation probe requires an isolated schema identifier', () => {
@@ -600,17 +710,20 @@ function withoutComments(sql) {
   return sql.replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\n]*/g, '');
 }
 
+// PostgreSQL resolves the unquoted lowercase column to the same identifier.
+const LEDGER_PREDICATE = /(?:"migration_name"|\bmigration_name)\s*=\s*'([^']+)'/g;
+const LEDGER_DELETE = new RegExp(
+  String.raw`^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+${LEDGER_PREDICATE.source}\s*;`,
+  'gim',
+);
+
 /**
  * The names a script deletes from the ledger — only real `DELETE FROM
  * "_prisma_migrations" WHERE "migration_name" = '…'` statements, one or two
  * lines, outside comments.
  */
 function ledgerDeletes(sql) {
-  return [
-    ...withoutComments(sql).matchAll(
-      /^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+"migration_name"\s*=\s*'([^']+)'\s*;/gim,
-    ),
-  ].map((m) => m[1]);
+  return [...withoutComments(sql).matchAll(LEDGER_DELETE)].map((m) => m[1]);
 }
 
 test('every down.sql of every service deletes exactly its own ledger row', () => {
@@ -628,7 +741,7 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
         'utf8',
       );
       assert.deepEqual(ledgerDeletes(down), [name], `${service}/${name}/down.sql`);
-      const named = [...withoutComments(down).matchAll(/"migration_name"\s*=\s*'([^']+)'/g)];
+      const named = [...withoutComments(down).matchAll(LEDGER_PREDICATE)];
       assert.equal(
         named.length,
         1,
@@ -641,6 +754,16 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
 test('the ledger-delete matcher accepts only a real DELETE of the row', () => {
   const row = `"_prisma_migrations" WHERE "migration_name" = '20260101000000_a';`;
   assert.deepEqual(ledgerDeletes(`DELETE FROM ${row}`), ['20260101000000_a']);
+  const unquoted = row.replace('"migration_name"', 'migration_name');
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted}`), ['20260101000000_a']);
+  assert.equal(
+    [...`DELETE FROM ${row}\nSELECT 1 FROM ${unquoted}`.matchAll(LEDGER_PREDICATE)].length,
+    2,
+  );
+  for (const column of ['other_migration_name', 'migration_name"', '"migration_name']) {
+    assert.deepEqual(ledgerDeletes(`DELETE FROM ${row.replace('"migration_name"', column)}`), []);
+  }
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted.replace(';', ' OR true;')}`), []);
   assert.deepEqual(
     ledgerDeletes(
       `DELETE FROM "_prisma_migrations"\n WHERE "migration_name" = '20260101000000_a';`,
