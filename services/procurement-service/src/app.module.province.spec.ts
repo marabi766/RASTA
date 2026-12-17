@@ -15,14 +15,17 @@ import { Test } from '@nestjs/testing';
 import type { ProvinceModule } from '@rasta/config';
 import {
   AUTH_OPTIONS,
+  AllowService,
   createSystemContext,
   getContext,
   getOrganizationId,
   InternalTokenService,
   OutboxPurgeScheduler,
   OutboxRelay,
+  Public,
   RastaError,
   RequirePlatformUserId,
+  SkipTenantScope,
   runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
@@ -586,13 +589,59 @@ it('rejects a duplicated dependency in place of evaluation', async () => {
   ).rejects.toThrow(missingRegistration);
 });
 
+@Controller({ path: 'rfqs', version: '1' })
+class EmptyControllerProbe {}
+
+@Controller({ path: 'rfqs', version: '1' })
+class UnlinkedControllerProbe {
+  @Post(':id/evaluations')
+  check(): never {
+    throw new Error('Unexpected dispatch');
+  }
+}
+
+@Public('synthetic invalid RFQ registration')
+class PublicControllerProbe extends EvaluationControllerProbe {}
+
+@AllowService('synthetic-service')
+class ServiceControllerProbe extends EvaluationControllerProbe {}
+
+@SkipTenantScope('synthetic invalid RFQ registration')
+class UnscopedControllerProbe extends EvaluationControllerProbe {}
+
 it.each([
   { reason: 'duplicate controller', controller: OpeningControllerProbe },
   { reason: 'service in place of a controller', controller: EvidenceProbe },
+  { reason: 'missing route', controller: EmptyControllerProbe },
+  { reason: 'missing platform user requirement', controller: UnlinkedControllerProbe },
+  { reason: 'public route', controller: PublicControllerProbe },
+  { reason: 'service route', controller: ServiceControllerProbe },
+  { reason: 'tenant scope exemption', controller: UnscopedControllerProbe },
 ])('rejects an evaluation binding with a $reason', async ({ controller }) => {
   await expect(
     bootProfile(mixed, { ...probeRegistration, evaluationController: controller }),
   ).rejects.toThrow(missingRegistration);
+});
+
+it('rejects swapped opening and evaluation controllers before resolving evidence', async () => {
+  await expect(
+    bootProfile(mixed, {
+      ...probeRegistration,
+      openingController: EvaluationControllerProbe,
+      evaluationController: OpeningControllerProbe,
+    }),
+  ).rejects.toThrow(missingRegistration);
+  expect(evidence).not.toHaveBeenCalled();
+});
+
+it('rejects a factory that resolves without an evidence client during Nest startup', async () => {
+  const useFactory = jest.fn(async () => undefined);
+  const provider = { ...probeRegistration.evidence };
+  Reflect.set(provider, 'useFactory', useFactory);
+  await expect(bootProfile(mixed, { ...probeRegistration, evidence: provider })).rejects.toThrow(
+    missingRegistration,
+  );
+  expect(useFactory).toHaveBeenCalledWith(expect.any(InternalTokenService));
 });
 
 it.each([

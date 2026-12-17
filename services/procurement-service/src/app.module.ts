@@ -4,6 +4,7 @@ import {
   Injectable,
   Module,
   Post,
+  RequestMethod,
   type CanActivate,
   type DynamicModule,
   type ExecutionContext,
@@ -15,8 +16,13 @@ import {
   type Provider,
   type Type,
 } from '@nestjs/common';
-import { CONTROLLER_WATERMARK } from '@nestjs/common/constants';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import {
+  CONTROLLER_WATERMARK,
+  METHOD_METADATA,
+  PATH_METADATA,
+  VERSION_METADATA,
+} from '@nestjs/common/constants';
+import { APP_FILTER, APP_GUARD, MetadataScanner, Reflector } from '@nestjs/core';
 import { ApiExcludeController } from '@nestjs/swagger';
 import {
   AllExceptionsFilter,
@@ -24,6 +30,10 @@ import {
   AUTH_OPTIONS,
   EXCEPTION_FILTER_LOGGER,
   InternalTokenService,
+  IS_PUBLIC_KEY,
+  REQUIRE_PLATFORM_USER_ID_KEY,
+  SKIP_TENANT_SCOPE_KEY,
+  ALLOW_SERVICE_KEY,
   OutboxPurgeScheduler,
   OutboxRelay,
   OutboxShutdown,
@@ -100,6 +110,11 @@ import {
 
 const UPKEEP_INTERVAL_MS = 30_000;
 const MODULE_DISABLED = 'Module disabled for this deployment';
+const INCOMPLETE_RFQ = 'Enabled RFQ requires the complete reviewed RFQ registration';
+const RFQ_ROOT = { path: 'rfqs', version: '1' };
+const QUOTATION_READS = [':id/quotations', ':id/comparison'];
+const OPEN_QUOTATIONS = ':id/open-quotations';
+const RECORD_EVALUATION = ':id/evaluations';
 
 function denyDisabledRfq(): never {
   throw RastaError.forbidden(MODULE_DISABLED);
@@ -127,22 +142,60 @@ const disabledQuotationService = Object.freeze({
 // Preserve the authenticated denial without constructing opening, identity or evidence clients.
 // ProvinceGuard rejects these routes before dispatch. Fail closed even if invoked directly.
 @ApiExcludeController()
-@Controller({ path: 'rfqs', version: '1' })
+@Controller(RFQ_ROOT)
 class DisabledRfqController {
   @RequirePlatformUserId()
-  @Get([':id/quotations', ':id/comparison'])
+  @Get(QUOTATION_READS)
   denyRead(): never {
     return denyDisabledRfq();
   }
 
   @RequirePlatformUserId()
-  @Post([':id/open-quotations', ':id/evaluations'])
+  @Post([OPEN_QUOTATIONS, RECORD_EVALUATION])
   denyCommand(): never {
     return denyDisabledRfq();
   }
 }
 
 const evidenceDependencies = [InternalTokenService] as const;
+
+// Keep enabled bindings aligned with the disabled HTTP surface. A decorated
+// class alone can be empty, point to the wrong operation or bypass a guard.
+function hasRfqRoutes(controller: Type, command: string, reads: string[] = []): boolean {
+  if (
+    Reflect.getMetadata(CONTROLLER_WATERMARK, controller) !== true ||
+    Reflect.getMetadata(PATH_METADATA, controller) !== RFQ_ROOT.path ||
+    Reflect.getMetadata(VERSION_METADATA, controller) !== RFQ_ROOT.version
+  )
+    return false;
+
+  const missing = new Map<string, RequestMethod>([[command, RequestMethod.POST]]);
+  for (const path of reads) missing.set(path, RequestMethod.GET);
+  const metadata = new Reflector();
+  for (const name of new MetadataScanner().getAllMethodNames(controller.prototype)) {
+    const handler = Reflect.get(controller.prototype, name);
+    if (typeof handler !== 'function') continue;
+    const method: unknown = Reflect.getMetadata(METHOD_METADATA, handler);
+    if (method === undefined) continue;
+    const targets = [handler, controller];
+    if (
+      metadata.getAllAndOverride(IS_PUBLIC_KEY, targets) ||
+      metadata.getAllAndOverride(ALLOW_SERVICE_KEY, targets) ||
+      metadata.getAllAndOverride(SKIP_TENANT_SCOPE_KEY, targets) ||
+      metadata.getAllAndOverride(REQUIRE_PLATFORM_USER_ID_KEY, targets) !== true ||
+      (metadata.get(VERSION_METADATA, handler) ?? RFQ_ROOT.version) !== RFQ_ROOT.version
+    )
+      return false;
+    const paths: unknown = Reflect.getMetadata(PATH_METADATA, handler);
+    for (const path of Array.isArray(paths) ? paths : [paths]) {
+      if (typeof path !== 'string') return false;
+      const normalized = path.replace(/^:\w+\//, ':id/');
+      if (missing.get(normalized) !== method) return false;
+      missing.delete(normalized);
+    }
+  }
+  return missing.size === 0;
+}
 
 // Check the runtime bindings too. An incomplete import must fail before Nest builds providers.
 function completeRegistration(
@@ -187,9 +240,8 @@ function completeRegistration(
 
   const { evidence, evidenceToken } = registration;
   return (
-    reviewedControllers.every(
-      (controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true,
-    ) &&
+    hasRfqRoutes(registration.openingController, OPEN_QUOTATIONS, QUOTATION_READS) &&
+    hasRfqRoutes(registration.evaluationController, RECORD_EVALUATION) &&
     (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
     !reservedTokens.has(evidenceToken) &&
     !!evidence &&
@@ -218,7 +270,7 @@ class ProcurementSelection {
     if (this.rfq) {
       const registration = reviewedRfqRegistration();
       if (!registration || !completeRegistration(registration, controllers)) {
-        throw new Error('Enabled RFQ requires the complete reviewed RFQ registration');
+        throw new Error(INCOMPLETE_RFQ);
       }
       this.registration = registration;
       controllers.push(registration.openingController, registration.evaluationController);
@@ -613,7 +665,13 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           {
             provide: registration.evidenceToken,
             inject: [...evidenceDependencies],
-            useFactory: registration.evidence.useFactory,
+            useFactory: async (tokens: InternalTokenService): Promise<object> => {
+              const client = await registration.evidence.useFactory(tokens);
+              if (!client || typeof client !== 'object' || Array.isArray(client)) {
+                throw new Error(INCOMPLETE_RFQ);
+              }
+              return client;
+            },
           },
           registration.opening,
           registration.evaluation,
