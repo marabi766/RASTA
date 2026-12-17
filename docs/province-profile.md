@@ -336,6 +336,8 @@ node scripts/province-bundle.mjs ./staging ./province-output
 بسته‌ساز پس از کپی وب، فایل `.next/server/app-paths-manifest.json` را می‌خواند.
 این فایل باید یک شیء JSON غیرخالی باشد و مقصد هر مسیر وب باید با نشانی نسبی
 به یک فایل عادی در همان پوشهٔ `.next/server` یا زیرپوشه‌های آن برسد.
+در همهٔ نمایه‌ها، فهرست باید مسیرهای `/login/page`، `/auth/login/route`،
+`/auth/callback/route`، `/auth/session/route` و `/auth/logout/route` را داشته باشد.
 اگر فهرست نامعتبر باشد یا حتی یک مقصد پیدا نشود، بسته‌ساز با وجود تطابق چکیده
 هم ساخت را متوقف و پوشهٔ خروجی ناقص را پاک می‌کند.
 
