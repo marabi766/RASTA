@@ -21,7 +21,7 @@ type PurchaseRow = Pick<
     'sourceType' | 'sourceReference' | 'transactionType' | 'businessLine' | 'status'
   >;
 
-/** Read the three facts in one snapshot. Only a rejected correction is clear. */
+/** Check purchase evidence and exclusions in one snapshot. */
 export function purchaseSettlementReader(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
 ): PurchasePointsReader['settlement'] {
@@ -52,6 +52,11 @@ export function purchaseSettlementReader(
          AND t.source_reference = ${orderId}
          AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
          AND t.business_line = 'PARTS' AND t.status = 'SETTLED' AND t.currency = 'IRR'
+         -- Legacy settlements can remain SETTLED with unproven settlement or commission rows.
+         AND NOT EXISTS (
+           SELECT 1 FROM settlement_creation_quarantine q
+            WHERE q.transaction_id = t.id
+         )
          AND NOT EXISTS (
            SELECT 1 FROM settlement_reversal r
             WHERE r.organization_id = ${organizationId}

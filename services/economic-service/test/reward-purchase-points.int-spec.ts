@@ -94,6 +94,7 @@ interface Seed {
   settlementGross?: bigint;
   commission?: bigint;
   reversal?: SettlementReversalStatus;
+  quarantine?: { table: 'settlement' | 'commission'; rowId: string; reason: string };
 }
 
 // Clone only column types in the test session. This permits inconsistent evidence
@@ -102,6 +103,7 @@ async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE settlement_creation_quarantine ON COMMIT DROP AS TABLE public.settlement_creation_quarantine WITH NO DATA`;
 
   const transactionGross = change.transactionGross ?? gross;
   const settlementGross = change.settlementGross ?? gross;
@@ -125,6 +127,16 @@ async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
       ${change.linkedTransaction ?? transactionId}, ${change.payer ?? buyer},
       ${change.payee ?? supplier}, ${settlementGross}, ${commission},
       ${settlementGross - commission}, 'IRR')
+  `;
+  // By default only an unrelated transaction is quarantined.
+  const { table, rowId, reason } = change.quarantine ?? {
+    table: 'settlement',
+    rowId: id('STL'),
+    reason: 'JOURNAL_MISSING',
+  };
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.settlement_creation_quarantine (source_table, row_id, transaction_id, reason)
+    VALUES (${table}, ${rowId}, ${change.quarantine ? transactionId : id('TXN')}, ${reason})
   `;
   // Unrelated cases must never veto this order. A rejection cannot mask a later case.
   await tx.$executeRaw`
@@ -179,6 +191,8 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
   });
 
   it.each<Seed>([
+    { quarantine: { table: 'settlement', rowId: settlementId, reason: 'JOURNAL_MISSING' } },
+    { quarantine: { table: 'commission', rowId: id('COM'), reason: 'SETTLEMENT_DISAGREES' } },
     { transactionOwner: foreign },
     { settlementOwner: foreign },
     { payer: foreign },
