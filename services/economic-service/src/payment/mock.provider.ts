@@ -23,8 +23,24 @@ function refundAttempt({
   return { paymentIntentId, providerReference, idempotencyKey };
 }
 
-function refundKey({ providerReference, idempotencyKey }: RefundStatusQuery): string {
-  return JSON.stringify([providerReference, idempotencyKey]);
+type CaptureTerms = Pick<CaptureRequest, 'paymentIntentId' | 'amountMinor' | 'currency'>;
+type CapturedPayment = Readonly<CaptureTerms> & {
+  status: 'CAPTURED' | 'REFUNDED';
+  readonly refunds: Map<string, RefundResult>;
+};
+type MockPayment = { status: 'AUTHORIZED' | 'FAILED' } | CapturedPayment;
+
+function matchesCapture(
+  payment: MockPayment | undefined,
+  terms: CaptureTerms,
+): payment is CapturedPayment {
+  return (
+    !!payment &&
+    'refunds' in payment &&
+    payment.paymentIntentId === terms.paymentIntentId &&
+    payment.amountMinor === terms.amountMinor &&
+    payment.currency === terms.currency
+  );
 }
 
 /**
@@ -87,10 +103,7 @@ export class MockPaymentProvider implements PaymentProvider {
    * reconciliation. The durable record of every payment is `payment_intent` in
    * this service's own database.
    */
-  private readonly states = new Map<string, ProviderPaymentStatus>();
-
-  /** Refund answers already given, by reference and idempotency key. */
-  private readonly refunds = new Map<string, RefundResult>();
+  private readonly states = new Map<string, MockPayment>();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -114,7 +127,7 @@ export class MockPaymentProvider implements PaymentProvider {
     // The request determines the reply, but only the first authorization
     // initializes the reference. A retry must preserve later capture/refund evidence.
     if (!this.states.has(providerReference)) {
-      this.states.set(providerReference, failureCode ? 'FAILED' : 'AUTHORIZED');
+      this.states.set(providerReference, { status: failureCode ? 'FAILED' : 'AUTHORIZED' });
     }
     if (failureCode) {
       return { outcome: 'FAILED', providerReference, failureCode, simulated: true };
@@ -137,10 +150,10 @@ export class MockPaymentProvider implements PaymentProvider {
     // A valid reference can arrive after a restart without local history.
     // Otherwise only an authorization can advance to a capture outcome.
     const current = this.states.get(request.providerReference);
-    if (current === undefined || current === 'AUTHORIZED') {
-      this.states.set(request.providerReference, failure ? 'FAILED' : 'CAPTURED');
-    }
     if (failure) {
+      if (!current || current.status === 'AUTHORIZED') {
+        this.states.set(request.providerReference, { status: 'FAILED' });
+      }
       return {
         outcome: 'FAILED',
         providerReference: request.providerReference,
@@ -149,13 +162,26 @@ export class MockPaymentProvider implements PaymentProvider {
       };
     }
 
+    if (!current || current.status === 'AUTHORIZED') {
+      const { paymentIntentId, amountMinor, currency } = request;
+      this.states.set(request.providerReference, {
+        status: 'CAPTURED',
+        paymentIntentId,
+        amountMinor,
+        currency,
+        refunds: new Map(),
+      });
+    } else if (!matchesCapture(current, request)) {
+      throw RastaError.internal('Inconsistent mock capture evidence');
+    }
+
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
   /**
    * Refunds, deduplicated by idempotency key as a real provider would.
    *
-   * A repeated call with the same key and reference answers what the first
+   * A repeated call with the same key and full capture terms answers what the first
    * one answered and changes nothing, so a retry is safe and a second call is
    * still observable to a test. A refund under a *different* key of a
    * reference already refunded is refused as `ALREADY_REFUNDED`: money goes
@@ -167,8 +193,13 @@ export class MockPaymentProvider implements PaymentProvider {
       throw RastaError.internal('Inconsistent mock payment reference');
     }
 
-    const dedupeKey = refundKey(request);
-    const replayed = this.refunds.get(dedupeKey);
+    // Missing or conflicting evidence must leave the hold unresolved. A
+    // definitive decline would release it, even after a lost refund reply.
+    const payment = this.states.get(request.providerReference);
+    if (!matchesCapture(payment, request)) {
+      throw RastaError.internal('Inconsistent mock refund evidence');
+    }
+    const replayed = payment.refunds.get(request.idempotencyKey);
     if (replayed) return { ...replayed };
 
     if (directive(request.providerReference, 'hang-refund')) {
@@ -179,12 +210,12 @@ export class MockPaymentProvider implements PaymentProvider {
     const attempt = refundAttempt(request);
     const failureCode =
       directive(attempt.providerReference, 'fail-refund') ??
-      (this.states.get(attempt.providerReference) === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
+      (payment.status === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
     const result: RefundResult = failureCode
       ? { ...attempt, outcome: 'FAILED', failureCode, simulated: true }
       : { ...attempt, outcome: 'REFUNDED', simulated: true };
-    if (result.outcome === 'REFUNDED') this.states.set(attempt.providerReference, 'REFUNDED');
-    this.refunds.set(dedupeKey, { ...result });
+    if (result.outcome === 'REFUNDED') payment.status = 'REFUNDED';
+    payment.refunds.set(attempt.idempotencyKey, { ...result });
     if (directive(request.providerReference, 'lose-refund')) {
       throw new Error('simulated lost provider response');
     }
@@ -198,10 +229,22 @@ export class MockPaymentProvider implements PaymentProvider {
    * it has no record of is `UNKNOWN`, never `NOT_FOUND`: see
    * {@link authoritativeAbsence}.
    */
-  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
+  async getRefundStatus(
+    query: RefundStatusQuery & Partial<CaptureTerms>,
+  ): Promise<RefundStatusResult> {
     await this.delay();
-    const result = this.refunds.get(refundKey(query));
-    if (!result || result.paymentIntentId !== query.paymentIntentId) {
+    const payment = this.states.get(query.providerReference);
+    // Reconciliation sends only identifiers. If the caller supplies terms
+    // too, never attest to a different amount or currency.
+    const result =
+      payment &&
+      'refunds' in payment &&
+      payment.paymentIntentId === query.paymentIntentId &&
+      (!('amountMinor' in query) || query.amountMinor === payment.amountMinor) &&
+      (!('currency' in query) || query.currency === payment.currency)
+        ? payment.refunds.get(query.idempotencyKey)
+        : undefined;
+    if (!result) {
       return { ...refundAttempt(query), refund: 'UNKNOWN', authoritative: false, simulated: true };
     }
     const attempt = refundAttempt(result);
@@ -219,7 +262,7 @@ export class MockPaymentProvider implements PaymentProvider {
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {
     await this.delay();
-    return this.states.get(providerReference) ?? 'UNKNOWN';
+    return this.states.get(providerReference)?.status ?? 'UNKNOWN';
   }
 
   private async delay(): Promise<void> {

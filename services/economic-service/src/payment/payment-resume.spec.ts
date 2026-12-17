@@ -956,10 +956,21 @@ it.each([
   },
 );
 
+it('keeps the hold unresolved when the restarted mock has no capture evidence', async () => {
+  const f = refundRetry('REFUNDED');
+  const restarted = new MockPaymentProvider();
+  f.provider.refund.mockImplementation((request: RefundRequest) => restarted.refund(request));
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: REFUND_UNKNOWN });
+  expectUnresolved(f, 'REFUND');
+  expect(f.release).not.toHaveBeenCalled();
+});
+
 it('rejects a cached success when the mock actually refused this refund attempt', async () => {
   const f = refundRetry('REFUNDED');
   const mock = new MockPaymentProvider();
   f.provider.refund.mockImplementation(async (request: RefundRequest) => {
+    await mock.capture({ ...request, idempotencyKey: key });
     const first = { ...request, idempotencyKey: `${key}:uncredited` };
     const success = await mock.refund(first);
     expect(success.outcome).toBe('REFUNDED');
@@ -1291,6 +1302,7 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
       currency: f.intent.currency,
       reason: 'sample refund',
     };
+    await mock.capture({ ...request, idempotencyKey: key });
     const first = { ...request, idempotencyKey: otherKey };
     await expect(mock.refund(first)).resolves.toMatchObject({ outcome: 'REFUNDED' });
     const second = await mock.refund(request);

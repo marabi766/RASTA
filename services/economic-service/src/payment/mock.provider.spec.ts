@@ -187,9 +187,118 @@ describe('refund', () => {
   );
 
   it('refunds a captured payment', async () => {
-    const result = await provider.refund(refundRequest);
+    const mock = new MockPaymentProvider();
+    await mock.capture({ ...authorizeRequest, providerReference: refundRequest.providerReference });
+    const result = await mock.refund(refundRequest);
     expect(result.outcome).toBe('REFUNDED');
   });
+
+  it('keeps an authorization without capture unresolved and leaves the key usable', async () => {
+    const mock = new MockPaymentProvider();
+    const { providerReference } = await mock.authorize(authorizeRequest);
+    await expect(mock.refund(refundRequest)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await mock.getStatus(providerReference)).toBe('AUTHORIZED');
+    expect(await mock.getRefundStatus(refundRequest)).toMatchObject({
+      refund: 'UNKNOWN',
+      authoritative: false,
+    });
+    await mock.capture({ ...authorizeRequest, providerReference });
+    await expect(mock.refund(refundRequest)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+  });
+
+  it('a failed capture cannot produce a refund or authoritative status', async () => {
+    const mock = new MockPaymentProvider();
+    const { providerReference } = await mock.authorize({
+      ...authorizeRequest,
+      instrument: 'fail-capture:ISSUER_TIMEOUT',
+    });
+    const request = { ...refundRequest, providerReference };
+    expect((await mock.capture({ ...authorizeRequest, providerReference })).outcome).toBe('FAILED');
+    await expect(mock.refund(request)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await mock.getStatus(providerReference)).toBe('FAILED');
+    expect(await mock.getRefundStatus(request)).toMatchObject({
+      refund: 'UNKNOWN',
+      authoritative: false,
+    });
+  });
+
+  it('cannot turn a failed authorization into capture evidence', async () => {
+    const mock = new MockPaymentProvider();
+    const { providerReference } = await mock.authorize({
+      ...authorizeRequest,
+      instrument: 'fail:INSUFFICIENT_FUNDS',
+    });
+    await expect(mock.capture({ ...authorizeRequest, providerReference })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    await expect(mock.refund(refundRequest)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await mock.getStatus(providerReference)).toBe('FAILED');
+  });
+
+  it('retains the original bigint capture even if the caller mutates its request', async () => {
+    const mock = new MockPaymentProvider();
+    const amountMinor = 9_007_199_254_740_993n;
+    const request = { ...refundRequest, amountMinor };
+    const capture = { ...request, idempotencyKey: authorizeRequest.idempotencyKey };
+    await mock.capture(capture);
+    capture.amountMinor -= 1n;
+    await expect(
+      mock.refund({ ...request, amountMinor: capture.amountMinor }),
+    ).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    await expect(mock.refund(request)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+  });
+
+  it('cannot recreate a refund from the reference and key after restart', async () => {
+    const mock = new MockPaymentProvider();
+    const { providerReference } = await mock.authorize(authorizeRequest);
+    await mock.capture({ ...authorizeRequest, providerReference });
+    expect((await mock.refund(refundRequest)).outcome).toBe('REFUNDED');
+
+    const restarted = new MockPaymentProvider();
+    await expect(restarted.refund(refundRequest)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await restarted.getStatus(providerReference)).toBe('UNKNOWN');
+    expect(await restarted.getRefundStatus(refundRequest)).toMatchObject({
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: true,
+    });
+  });
+
+  it.each([{ amountMinor: 99n }, { amountMinor: 101n }, { currency: 'USD' }])(
+    'rejects changed terms %# before and after a genuine refund without poisoning retries',
+    async (change) => {
+      const mock = new MockPaymentProvider();
+      const terms = { ...authorizeRequest, amountMinor: 100n };
+      const { providerReference } = await mock.authorize(terms);
+      const capture = { ...terms, providerReference };
+      const request = { ...refundRequest, providerReference, amountMinor: terms.amountMinor };
+      const changed = { ...request, ...change };
+      const error = { code: 'INTERNAL_ERROR' };
+      const captured = await mock.capture(capture);
+      await expect(mock.refund(changed)).rejects.toMatchObject(error);
+      expect(await mock.getStatus(providerReference)).toBe('CAPTURED');
+      expect(await mock.getRefundStatus(request)).toMatchObject({
+        refund: 'UNKNOWN',
+        authoritative: false,
+      });
+      await expect(mock.capture({ ...capture, ...change })).rejects.toMatchObject(error);
+      expect(await mock.capture(capture)).toEqual(captured);
+      const success = await mock.refund(request);
+      expect(success.outcome).toBe('REFUNDED');
+      await expect(mock.refund(changed)).rejects.toMatchObject(error);
+      expect(await mock.getRefundStatus(changed)).toMatchObject({
+        refund: 'UNKNOWN',
+        authoritative: false,
+      });
+      expect(await mock.refund(request)).toEqual(success);
+      expect(await mock.getRefundStatus(request)).toMatchObject({
+        refund: 'REFUNDED',
+        authoritative: true,
+      });
+    },
+  );
 
   it.each(['authorize', 'capture'] as const)(
     '%s replay cannot reopen a refunded reference for another refund key',
@@ -266,6 +375,7 @@ describe('refund', () => {
       paymentIntentId: 'PAY_DEDUPE',
       providerReference: 'mock_PAY_DEDUPE',
     };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.getStatus('mock_PAY_DEDUPE')).toBe('REFUNDED');
@@ -278,6 +388,7 @@ describe('refund', () => {
       paymentIntentId: 'PAY_TWICE',
       providerReference: 'mock_PAY_TWICE',
     };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect((await fresh.refund(request)).outcome).toBe('REFUNDED');
     expect(await fresh.refund({ ...request, idempotencyKey: 'another-key:refund' })).toMatchObject({
       outcome: 'FAILED',
@@ -292,7 +403,11 @@ describe('refund', () => {
       paymentIntentId: 'PAY_2',
       providerReference: 'mock_PAY_2_fail-refund:NOT_PERMITTED',
     };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     const declined = await fresh.refund(request);
+    await expect(fresh.refund({ ...request, currency: 'USD' })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
     expect(await fresh.refund(request)).toEqual(declined);
     expect(declined).toEqual({
       paymentIntentId: request.paymentIntentId,
@@ -305,10 +420,10 @@ describe('refund', () => {
   });
 
   it('fails when the reference carries a refund directive', async () => {
-    const result = await provider.refund({
-      ...refundRequest,
-      providerReference: 'mock_PAY_1_fail-refund:NOT_PERMITTED',
-    });
+    const mock = new MockPaymentProvider();
+    const providerReference = 'mock_PAY_1_fail-refund:NOT_PERMITTED';
+    await mock.capture({ ...authorizeRequest, providerReference });
+    const result = await mock.refund({ ...refundRequest, providerReference });
     expect(result).toMatchObject({ outcome: 'FAILED', failureCode: 'NOT_PERMITTED' });
   });
 });
@@ -360,9 +475,8 @@ describe('the reference carries the directives that act after authorisation (L7-
       outcome: 'FAILED',
       failureCode: 'ISSUER_TIMEOUT',
     });
-    expect(await refund(authorized.providerReference)).toMatchObject({
-      outcome: 'FAILED',
-      failureCode: 'NOT_PERMITTED',
+    await expect(refund(authorized.providerReference)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
     });
   });
 
@@ -579,6 +693,15 @@ describe('getRefundStatus', () => {
       await expect(mock.refund(refundOf('PAY_RS_LOSE', reference))).rejects.toThrow(
         'simulated lost provider response',
       );
+      const request = refundOf('PAY_RS_LOSE', reference);
+      await expect(mock.refund({ ...request, amountMinor: 1n })).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      await expect(mock.refund(request)).resolves.toEqual({
+        ...query('PAY_RS_LOSE', reference),
+        outcome: 'REFUNDED',
+        simulated: true,
+      });
       expect(await mock.getRefundStatus(query('PAY_RS_LOSE', reference))).toEqual({
         ...query('PAY_RS_LOSE', reference),
         refund: 'REFUNDED',
