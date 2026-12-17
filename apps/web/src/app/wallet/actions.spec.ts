@@ -112,7 +112,7 @@ const DECLINED = {
   transactionId: null,
   journalId: null,
   balances: null,
-  failureReason: 'private-provider-detail',
+  failureReason: 'PROVIDER_DECLINED',
 } as const;
 const WALLET_SUBJECT = { surface: 'wallet', target: WALLET_ID } as const;
 
@@ -205,10 +205,29 @@ describe('top-up gateway responses', () => {
     expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'IDLE' });
   });
 
-  it.each([CAPTURED, DECLINED])('settles fresh and replayed $status receipts', async (receipt) => {
-    const keys = gateway(receipt, receipt);
+  it.each([
+    CAPTURED,
+    DECLINED,
+    ...[
+      'INSUFFICIENT_FUNDS',
+      'ISSUER_TIMEOUT',
+      'NOT_PERMITTED',
+      'PROVIDER_UNAVAILABLE',
+      'UNSUPPORTED_DIRECTIVE',
+      'DECLINED',
+      'CAPTURE_DECLINED',
+      'CAPTURE_NOT_CREDITED',
+      'WALLET_BALANCE_LIMIT',
+    ].map((failureReason) => ({ ...DECLINED, failureReason })),
+  ])('settles fresh and replayed $status receipts $#', async (receipt) => {
     const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
     const key = form.get(SUBMISSION_FIELD);
+    const keys = gateway(receipt, {
+      ...receipt,
+      organizationId: SESSION.organizationId,
+      walletId: WALLET_ID,
+      idempotencyKey: key,
+    });
     for (const attempt of [1, 2]) {
       const result = submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form);
       if (receipt.status === 'CAPTURED') {
@@ -289,6 +308,22 @@ describe('top-up gateway responses', () => {
     ['decline with transaction', { ...DECLINED, transactionId: CAPTURED.transactionId }],
     ['decline with journal', { ...DECLINED, journalId: CAPTURED.journalId }],
     ['decline with balances', { ...DECLINED, balances: CAPTURED.balances }],
+    ['decline missing balances', { ...DECLINED, balances: undefined }],
+    ['unknown refund', { ...DECLINED, failureReason: 'CAPTURED_REFUND_UNKNOWN' }],
+    ['pending credit', { ...DECLINED, failureReason: 'CAPTURED_NOT_CREDITED' }],
+    ['null reason', { ...DECLINED, failureReason: null }],
+    ['missing reason', { ...DECLINED, failureReason: undefined }],
+    ['private reason', { ...DECLINED, failureReason: 'private-provider-detail' }],
+    ['padded reason', { ...DECLINED, failureReason: ' PROVIDER_DECLINED ' }],
+    ['foreign decline', { ...DECLINED, organizationId: 'ORG_OTHER' }],
+    ['foreign capture', { ...CAPTURED, organizationId: 'ORG_OTHER' }],
+    ['wrong declined wallet', { ...DECLINED, walletId: 'WLT_OTHER' }],
+    ['wrong captured wallet', { ...CAPTURED, walletId: 'WLT_OTHER' }],
+    ['wrong decline key', { ...DECLINED, idempotencyKey: 'other-key' }],
+    ['wrong capture key', { ...CAPTURED, idempotencyKey: 'other-key' }],
+    ['null tenant', { ...DECLINED, organizationId: null }],
+    ['conflicting tenant alias', { ...DECLINED, tenantId: 'ORG_OTHER' }],
+    ['conflicting key alias', { ...CAPTURED, submissionId: 'other-key' }],
     ['decline without intent', { ...DECLINED, paymentIntentId: null }],
     ['decline for another amount', { ...DECLINED, amountMinor: '1000001' }],
     ['decline in another currency', { ...DECLINED, currency: 'USD' }],
@@ -304,10 +339,12 @@ describe('top-up gateway responses', () => {
       correlationId: expect.any(String),
       ...saved,
     });
-    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
-      kind: 'HELD',
-      ...saved,
-    });
+    const held = { kind: 'HELD', ...saved };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject(held);
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject(held);
+    const other = formData({ amountMinor: '2000' });
+    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject(held);
     expect(keys).toEqual([submissionId]);
     expect(redirect).not.toHaveBeenCalled();
   });

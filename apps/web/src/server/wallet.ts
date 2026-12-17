@@ -242,8 +242,27 @@ export function fetchPaymentProvider(
 // Top-up — the one write in this module
 // ---------------------------------------------------------------------------
 
+// Mirror payment-replay.ts's TERMINAL_FAILURE_REASONS. CAPTURE_NOT_CREDITED
+// is compensated; CAPTURED_NOT_CREDITED can still credit the wallet (ADR-064).
+const terminalFailureReason = z.enum([
+  'PROVIDER_DECLINED',
+  'INSUFFICIENT_FUNDS',
+  'ISSUER_TIMEOUT',
+  'NOT_PERMITTED',
+  'PROVIDER_UNAVAILABLE',
+  'UNSUPPORTED_DIRECTIVE',
+  'DECLINED',
+  'CAPTURE_DECLINED',
+  'CAPTURE_NOT_CREDITED',
+  'WALLET_BALANCE_LIMIT',
+]);
+
 // economic-service returns 201 for both terminal outcomes, including replays.
-const topUpReceipt = z.object({
+// Its view omits request identifiers. Check any echoes before discarding them.
+const topUpReceipt = z.strictObject({
+  organizationId: z.string().optional(),
+  walletId: z.string().optional(),
+  idempotencyKey: z.string().optional(),
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: balanceMinor.refine((amount) => amount !== '0'),
   currency: z.literal(IRR.code),
@@ -263,12 +282,33 @@ const topUpResultSchema = z.discriminatedUnion('status', [
     status: z.literal('FAILED'),
     transactionId: z.null(),
     journalId: z.null(),
-    balances: z.null().optional(),
-    failureReason: z.string().trim().min(1).nullish(),
+    balances: z.null(),
+    failureReason: terminalFailureReason,
   }),
 ]);
 
-export type TopUpResult = z.infer<typeof topUpResultSchema>;
+const boundTopUpResult = (
+  organizationId: string | null,
+  walletId: string,
+  submissionId: string,
+  amountMinor: string,
+) =>
+  topUpResultSchema.transform((receipt, ctx) => {
+    const { organizationId: tenant, walletId: wallet, idempotencyKey, ...result } = receipt;
+    if (
+      organizationId === null ||
+      (tenant !== undefined && tenant !== organizationId) ||
+      (wallet !== undefined && wallet !== walletId) ||
+      (idempotencyKey !== undefined && idempotencyKey !== submissionId) ||
+      result.amountMinor !== amountMinor
+    ) {
+      ctx.addIssue({ code: 'custom', message: 'Top-up receipt does not match request' });
+      return z.NEVER;
+    }
+    return result;
+  });
+
+export type TopUpResult = z.infer<ReturnType<typeof boundTopUpResult>>;
 
 export interface TopUpRequest {
   readonly amountMinor: string;
@@ -337,7 +377,7 @@ export async function topUpWallet(
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema.refine((receipt) => receipt.amountMinor === amountMinor),
+    schema: boundTopUpResult(actingOrganizationId(session), walletId, submissionId, amountMinor),
     mapping: {
       ...TOP_UP_FIELD_MAPPING,
       byDetailCode: { [TOP_UP_UNRESOLVED]: TOP_UP_UNRESOLVED },
