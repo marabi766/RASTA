@@ -46,6 +46,50 @@ function restart(...modules: ProvinceModule[]): void {
 
 afterEach(() => jest.restoreAllMocks());
 
+describe('anonymous orders', () => {
+  const tag = 'abcdefghijklmnop';
+  const target = `/orders?role=BUYER&status=DISPUTED&cursor=ORD_NEXT-2&ctx=${tag}`;
+
+  it.each([
+    ['GET', '/orders', '/orders'],
+    ['HEAD', `/orders?ctx=${tag}&role=SUPPLIER`, `/orders?role=SUPPLIER&ctx=${tag}`],
+    ['GET', target + '&returnTo=//other.test&note=omit&limit=1', target],
+    ['GET', '/orders?role=SUPPLIER&status=CONFIRMED&cursor=next', '/orders'],
+    ['GET', '/orders?ctx=invalid&role=SUPPLIER', '/orders'],
+  ])(
+    'redirects %s %s to the public login with only tagged navigation',
+    async (method, path, expected) => {
+      restart('parts');
+      const { middleware } = await import('./middleware');
+      const response = await middleware(new NextRequest('https://proxy.test' + path, { method }));
+      expect(response.status).toBe(307);
+      expect(response.headers.get('location')).toBe(
+        origin + '/login?returnTo=' + encodeURIComponent(expected),
+      );
+      expect(response.headers.get('cache-control')).toBe('private, no-store');
+      expect(response.headers.get('content-security-policy')).toBeTruthy();
+      expect(response.headers.has('x-middleware-next')).toBe(false);
+    },
+  );
+
+  it.each([
+    `ctx=${tag}&%63tx=${tag}&role=BUYER`,
+    `ctx=${tag}&role=SUPPLIER&%72ole=BUYER&cursor=next`,
+    `ctx=${tag}&role=PLATFORM&cursor=next`,
+    `ctx=${tag}&status=CONFIRMED&status=CONFIRMED&cursor=next`,
+    `ctx=${tag}&role=BUYER&status=PUBLISHED&cursor=next`,
+    `ctx=${tag}&role=SUPPLIER&cursor=next&cursor=other`,
+    `ctx=${tag}&role=SUPPLIER&cursor=%20`,
+    `ctx=${tag}&role=SUPPLIER&cursor=next%26note%3Domit`,
+    `ctx=${tag}&role=SUPPLIER&cursor=${'x'.repeat(513)}`,
+  ])('drops the entire malformed order query #%#', async (query) => {
+    restart('parts');
+    const { middleware } = await import('./middleware');
+    const response = await middleware(new NextRequest(`${origin}/orders?${query}`));
+    expect(response.headers.get('location')).toBe(origin + '/login?returnTo=%2Forders');
+  });
+});
+
 describe('anonymous discovery', () => {
   const path = '/procurement/discovery';
   const tag = 'abcdefghijklmnop';

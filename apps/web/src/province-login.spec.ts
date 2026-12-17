@@ -21,12 +21,16 @@ jest.mock('@/server/oidc', () => ({
 jest.mock('@/server/credential-fetch', () => ({ credentialFetch: jest.fn() }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 
-async function afterLogin(returnTo: string, role = 'PROCUREMENT_USER'): Promise<NextRequest> {
+async function afterLogin(
+  returnTo: string,
+  role = 'PROCUREMENT_USER',
+  activeOrganization = organizationId,
+): Promise<NextRequest> {
   const { GET: login } = await import('./app/auth/login/route');
   const { GET: callback } = await import('./app/auth/callback/route');
   const { exchangeCode, verifyIdToken } = await import('@/server/oidc');
   jest.mocked(exchangeCode).mockResolvedValueOnce({
-    access_token: actingAccessToken(organizationId, [role]),
+    access_token: actingAccessToken(activeOrganization, [role]),
     refresh_token: 'test-refresh',
     id_token: 'test-identity',
     expires_in: 900,
@@ -51,26 +55,84 @@ async function afterLogin(returnTo: string, role = 'PROCUREMENT_USER'): Promise<
   const session = response.cookies.get(SESSION_COOKIE)?.value;
   if (!location || !session) throw new Error('Missing login redirect or session');
   expect(location).toBe(origin + returnTo);
-  expect(openSession(session, secret)?.organizationId).toBe(organizationId);
+  expect(openSession(session, secret)?.organizationId).toBe(activeOrganization);
   return new NextRequest(location, { headers: { cookie: `${SESSION_COOKIE}=${session}` } });
 }
+
+function configureProfile(modules: readonly string[]): void {
+  jest.resetModules();
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: origin,
+    WEB_SESSION_SECRET: secret,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
+  });
+}
+
+afterEach(() => jest.restoreAllMocks());
+
+describe('post-login orders access', () => {
+  const ctx = contextTagFor(secret, organizationId);
+  const target = `/orders?role=SUPPLIER&status=CONFIRMED&cursor=ORD-NEXT&ctx=${ctx}`;
+
+  it('returns 404 before and after login when parts is disabled', async () => {
+    configureProfile(['procurement', 'rfq']);
+    const { middleware } = await import('./middleware');
+    const anonymous = await middleware(new NextRequest(origin + target));
+    expect(anonymous.status).toBe(404);
+    expect(anonymous.headers.has('location')).toBe(false);
+    const resumed = await afterLogin(target, 'SUPPLIER');
+    expect((await middleware(resumed)).status).toBe(404);
+  });
+
+  it.each([
+    [organizationId, 'role=SUPPLIER&limit=20&status=CONFIRMED&cursor=ORD-NEXT'],
+    ['ORG-OTHER', 'role=BUYER&limit=20'],
+  ])('resumes orders under the callback organization %s', async (active, expectedQuery) => {
+    configureProfile(['parts']);
+    const { middleware } = await import('./middleware');
+    const anonymous = await middleware(new NextRequest(origin + target));
+
+    expect(anonymous.status).toBe(307);
+    const login = new URL(anonymous.headers.get('location') ?? '');
+    expect(login.origin + login.pathname).toBe(origin + '/login');
+    const returnTo = login.searchParams.get('returnTo');
+    expect(returnTo).toBe(target);
+    const request = await afterLogin(returnTo ?? '', 'SUPPLIER', active);
+    expect((await middleware(request)).headers.get('x-middleware-next')).toBe('1');
+
+    const { currentSession } = await import('@/server/current-session');
+    const { credentialFetch } = await import('@/server/credential-fetch');
+    const { default: orders } = await import('./app/orders/page');
+    const session = openSession(request.cookies.get(SESSION_COOKIE)?.value ?? '', secret);
+    if (!session) throw new Error('Missing callback session');
+    jest.mocked(currentSession).mockResolvedValueOnce(session);
+    const read = jest.mocked(credentialFetch);
+    read.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    read.mockResolvedValueOnce(Response.json({ simulated: true }));
+    await orders({
+      searchParams: Promise.resolve(Object.fromEntries(request.nextUrl.searchParams)),
+    });
+    expect(read.mock.calls.map(([url]) => String(url))).toEqual([
+      `http://gateway.test:3000/v1/orders?${expectedQuery}`,
+      'http://gateway.test:3000/v1/wallets/provider/disclosure',
+    ]);
+    for (const [, init] of read.mock.calls) {
+      const headers = new Headers(init.headers);
+      expect(init.method).toBe('GET');
+      expect(headers.get('x-organization-id')).toBe(active);
+      expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+    }
+  });
+});
 
 describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }])(
   'post-login discovery access with $modules',
   ({ modules }) => {
-    beforeEach(() => {
-      jest.resetModules();
-      jest.replaceProperty(process, 'env', {
-        ...process.env,
-        API_GATEWAY_URL: 'http://gateway.test:3000',
-        OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
-        OIDC_CLIENT_ID: 'rasta-web',
-        WEB_PUBLIC_ORIGIN: origin,
-        WEB_SESSION_SECRET: secret,
-        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
-      });
-    });
-    afterEach(() => jest.restoreAllMocks());
+    beforeEach(() => configureProfile(modules));
 
     it.each([
       ['buyer', 'EVALUATED', 'PROCUREMENT_USER'],
