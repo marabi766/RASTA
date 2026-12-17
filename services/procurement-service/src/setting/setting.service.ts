@@ -39,7 +39,7 @@ export class AggregationSettingService {
   /** The settings in force for the caller organization's next windows. */
   async current(): Promise<AggregationSettingView> {
     const acting = this.access.assertSettingReader();
-    return this.viewOf(await this.repository.current(acting.organizationId));
+    return this.viewOf(await this.currentFor(acting.organizationId));
   }
 
   /**
@@ -61,7 +61,7 @@ export class AggregationSettingService {
       return await this.prisma.transaction(async (tx) => {
         await fence.hold(tx);
 
-        const current = await this.repository.current(acting.organizationId, tx);
+        const current = await this.currentFor(acting.organizationId, tx);
         if ((current?.version ?? null) !== dto.expectedCurrentVersion) {
           throw RastaError.optimisticLockFailed('AggregationSetting', acting.organizationId);
         }
@@ -143,8 +143,20 @@ export class AggregationSettingService {
    * opening transaction, or the environment defaults (Q-10) when the organization has none.
    */
   async snapshotFor(tx: ExtendedPrismaClient, organizationId: string): Promise<SettingSnapshot> {
-    const current = await this.repository.current(organizationId, tx);
+    const current = await this.currentFor(organizationId, tx);
     return current ? settingOf(current) : { ...snapshotOf(this.env), settingVersion: null };
+  }
+
+  /** Only a missing row permits defaults or version one. Check ownership before using even the version. */
+  private async currentFor(
+    organizationId: string,
+    tx?: ExtendedPrismaClient,
+  ): Promise<AggregationSetting | null> {
+    const current = await this.repository.current(organizationId, tx);
+    if (current !== null && current.organizationId !== organizationId) {
+      throw RastaError.internal('Inconsistent aggregation setting');
+    }
+    return current;
   }
 
   private viewOf(setting: AggregationSetting | null): AggregationSettingView {
