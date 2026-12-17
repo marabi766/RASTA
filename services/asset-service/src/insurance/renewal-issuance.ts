@@ -1,10 +1,19 @@
+import { Logger } from '@nestjs/common';
 import { z } from 'zod';
+import { isoDateTime } from '@rasta/contracts';
 import { getContext, RastaError } from '@rasta/nest-common';
+import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import type { InsuranceService } from './insurance.service';
+import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
 import { insuranceQuoteQuerySchema } from './insurance-quotes';
 import {
   FixtureIssuanceAdapter,
+  FixtureNewSaleProvider,
   fixtureCommandSchema,
+  insuranceSimulationBodySchema,
+  type NewSaleProvider,
   type PreparedSimulation,
 } from './new-sale-issuance';
 
@@ -41,5 +50,102 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
       request: { key: scope, requestHash, recheckRenewal: recheck },
       beforeDispatch: recheck,
     };
+  }
+}
+
+// Publish the same UTC string constraints as the asset DTOs. Keep the full
+// comparison contract for exact midnight and coverage duration validation.
+const reviewed = insuranceSimulationBodySchema.shape.selection;
+const windowSchema = reviewed.shape.window;
+const selection = reviewed.extend({
+  window: z
+    .strictObject({
+      ...windowSchema.shape,
+      validFrom: z.string().check(isoDateTime()),
+      validTo: z.string().check(isoDateTime()),
+    })
+    .pipe(windowSchema),
+});
+const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
+  selection,
+  operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
+});
+
+// The original strict new-sale body remains valid. Partial renewal commands
+// must never fall through to a new sale.
+export const simulationRequestSchema = z.union([
+  insuranceSimulationBodySchema.extend({ selection }),
+  renewalBody,
+]);
+export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
+
+// Keep opaque fixture acknowledgements across requests on this replica. A
+// cache miss after eviction or restart leaves a timeout UNVERIFIED. Only the
+// durable attempt store can authorize a dispatch or confirm a receipt.
+const maxFixtureReplies = 1024;
+
+class RenewalFixture implements NewSaleProvider {
+  private readonly fixtures = new Map<string, FixtureNewSaleProvider>();
+
+  simulate(binding: string): Promise<unknown> {
+    const fixture = new FixtureNewSaleProvider();
+    if (this.fixtures.size >= maxFixtureReplies) {
+      const oldest = this.fixtures.keys().next();
+      if (!oldest.done) this.fixtures.delete(oldest.value);
+    }
+    this.fixtures.set(binding, fixture);
+    return fixture.simulate(binding);
+  }
+
+  async lookup(binding: string): Promise<unknown> {
+    return this.fixtures.get(binding)?.lookup(binding);
+  }
+}
+
+export class InsuranceSimulations {
+  private readonly logger = new Logger(InsuranceSimulations.name);
+  private readonly renewals?: RenewalIssuanceAdapter;
+
+  constructor(
+    private readonly insurance: InsuranceService,
+    repository?: AssetRepository,
+  ) {
+    if (repository) {
+      this.renewals = new RenewalIssuanceAdapter(
+        insurance,
+        new RenewalFixture(),
+        IN_FLIGHT_WAIT_MS,
+        new NewSaleAttemptStore(repository),
+      );
+    }
+  }
+
+  async run(assetId: string, idempotencyKey: string, body: SimulationRequest): Promise<Simulation> {
+    if (!('operation' in body)) {
+      return this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+    }
+    const { operation, ...review } = body;
+    const command = { assetId, idempotencyKey, ...review };
+    const { userId, organizationId, requestId, correlationId } = getContext();
+    let result: Simulation | undefined;
+    try {
+      if (!this.renewals) throw RastaError.upstreamUnavailable('asset');
+      result =
+        operation === 'RENEWAL_STATUS'
+          ? await this.renewals.status(command)
+          : await this.renewals.issue(command);
+      return result;
+    } finally {
+      this.logger.log({
+        action: 'insurance.renewal.simulation',
+        operation,
+        userId,
+        organizationId,
+        assetId,
+        requestId,
+        correlationId,
+        status: result?.status ?? 'FAILED',
+      });
+    }
   }
 }
