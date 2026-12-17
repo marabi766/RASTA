@@ -1,0 +1,671 @@
+/** @jest-environment node */
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { currentSession } from '@/server/current-session';
+import { submitSellerOffer } from './actions';
+import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
+import type { WebSession } from '@/server/session';
+import { boundQuery } from '@/test/page-context';
+import { actingAccessToken } from '@/test/session-token';
+import SellerOffersPage from './page';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+  }),
+}));
+
+const session: WebSession = {
+  subject: 'USR_1',
+  username: 'seller',
+  organizationId: 'ORG_A',
+  accessToken: actingAccessToken('ORG_B', [], {
+    org_ids: ['ORG_A', 'ORG_B'],
+    org_roles: ['ORG_A:SUPPLIER', 'ORG_B:SUPPLIER'],
+  }),
+  accessTokenExpiresAt: 2_000_000_000,
+  refreshToken: 'test-refresh',
+  csrfToken: 'test-csrf',
+  issuedAt: 1_900_000_000,
+};
+const nextRevision = '2026-10-20T12:00:00.001Z';
+const draft: SellerOffer = {
+  version: 1,
+  revision: '2026-10-20T12:00:00.000Z',
+  id: 'OFR_PRIVATE_A',
+  productId: 'PRD_A',
+  supplierOrganizationId: 'ORG_A',
+  unitPriceMinor: '9007199254740993',
+  currency: 'IRR',
+  availableQuantity: 1234,
+  minimumQuantity: 3,
+  leadTimeDays: 2,
+  status: 'DRAFT',
+};
+const published: SellerOffer = {
+  ...draft,
+  id: 'OFR_PUBLIC',
+  status: 'PUBLISHED',
+  availableQuantity: 0,
+};
+
+function response(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+async function renderPage(
+  active: WebSession = session,
+  params: Record<string, string | string[] | undefined> = {},
+): Promise<{ key: string | null; html: string }> {
+  jest.mocked(currentSession).mockResolvedValue(active);
+  const page = await SellerOffersPage({ searchParams: Promise.resolve(params) });
+  const { children } = page.props as { children: ReactNode };
+  return { key: page.key, html: renderToStaticMarkup(children) };
+}
+
+beforeEach(() => {
+  jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected gateway call'));
+});
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+it('reads offers and disclosure afresh for each pin, including when the token is active elsewhere', async () => {
+  const requests = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ nextCursor: null, items: [draft, published] }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(
+      response({
+        nextCursor: null,
+        items: [
+          {
+            ...draft,
+            id: 'OFR_PRIVATE_B',
+            productId: 'PRD_B',
+            supplierOrganizationId: 'ORG_B',
+            unitPriceMinor: '12',
+          },
+        ],
+      }),
+    )
+    .mockResolvedValueOnce(response({}, 503));
+
+  const a = await renderPage();
+  const b = await renderPage({ ...session, organizationId: 'ORG_B' });
+  expect(b.key).not.toEqual(a.key);
+  expect(requests.mock.calls.map(([url]) => String(url))).toEqual(
+    ['ORG_A', 'ORG_B'].flatMap(() => [
+      'http://gateway.test/v1/offers',
+      'http://gateway.test/v1/wallets/provider/disclosure',
+    ]),
+  );
+  for (const [index, [, init]] of requests.mock.calls.entries()) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+    expect(headers.get('x-organization-id')).toBe(index < 2 ? 'ORG_A' : 'ORG_B');
+  }
+  for (const value of [
+    'OFR_PRIVATE_A',
+    'OFR_PUBLIC',
+    'ثبت و انتشار پیشنهاد',
+    'انتشار پیش‌نویس برای خریداران',
+    'پیش‌نویس',
+    'منتشرشده',
+    '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳',
+    'ریال',
+    '۱٬۲۳۴',
+    'حداقل تعداد سفارش</dt><dd>۳</dd>',
+    'زمان تأمین (روز)</dt><dd>۲</dd>',
+    '>۰<',
+    'حالت نمایشی',
+  ]) {
+    expect(a.html).toContain(value);
+  }
+  expect(b.html).toContain('OFR_PRIVATE_B');
+  expect(b.html).toContain('وضعیت پرداخت مشخص نیست');
+  expect(b.html).not.toMatch(/OFR_PRIVATE_A|OFR_PUBLIC|PRD_A|۹٬۰۰۷|حالت نمایشی/);
+  expect(a.html + b.html).not.toContain(session.accessToken);
+});
+
+it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'])(
+  'allows %s to read in the pinned organization',
+  async (role) => {
+    jest.mocked(fetch).mockResolvedValueOnce(response({ nextCursor: null, items: [] }));
+    const result = await listSellerOffers({
+      ...session,
+      accessToken: actingAccessToken('ORG_A', [role]),
+    });
+    expect(result.kind).toBe('OK');
+  },
+);
+
+it.each([
+  { organizationId: null, accessToken: actingAccessToken(null) },
+  { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_B', ['SUPPLIER']) },
+  { organizationId: 'ORG_A', accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']) },
+  {
+    organizationId: 'ORG_A',
+    accessToken: actingAccessToken('ORG_B', [], {
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: ['ORG_A:PROCUREMENT_USER', 'ORG_B:SUPPLIER'],
+    }),
+  },
+])('refuses absent or insufficient authority before any request (case %#)', async (tokens) => {
+  jest.mocked(currentSession).mockResolvedValue({ ...session, ...tokens });
+  await expect(submitSellerOffer(idle, formFor())).resolves.toEqual({ kind: 'FORBIDDEN' });
+  await expect(submitSellerOffer(idle, formFor(draft))).resolves.toEqual({ kind: 'FORBIDDEN' });
+  expect(await listSellerOffers({ ...session, ...tokens })).toEqual({ kind: 'FORBIDDEN' });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  [403, 'دسترسی ندارید'],
+  [200, 'هنوز پیشنهادی ثبت نشده است'],
+  [404, 'دریافت پیشنهادها ممکن نشد'],
+  [503, 'دریافت پیشنهادها ممکن نشد'],
+] as const)('renders the distinct state for HTTP %i', async (status, message) => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(
+      response(status === 200 ? { nextCursor: null, items: [] } : { message: 'PRIVATE' }, status),
+    );
+  if (status === 200) jest.mocked(fetch).mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage();
+  expect(html.includes('ثبت و انتشار پیشنهاد')).toBe(status === 200);
+  expect(html).toContain(message);
+  expect(html.match(/دسترسی ندارید|هنوز پیشنهادی ثبت نشده است|دریافت پیشنهادها ممکن نشد/g)).toEqual(
+    [message],
+  );
+  expect(html).not.toMatch(/PRIVATE|<table/);
+  expect(fetch).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
+});
+
+it.each([
+  { supplierOrganizationId: 'ORG_B' },
+  { id: published.id },
+  { currency: 'USD' },
+  { unitPriceMinor: 123 },
+  { unitPriceMinor: '1.2' },
+  { version: undefined },
+  { version: 0 },
+  { revision: undefined },
+  { revision: 'invalid' },
+  { availableQuantity: -1 },
+  { availableQuantity: 1.5 },
+  { minimumQuantity: undefined },
+  { minimumQuantity: 0 },
+  { leadTimeDays: undefined },
+  { leadTimeDays: 366 },
+  { status: 'UNKNOWN' },
+])('rejects the entire response on a foreign or malformed row (case %#)', async (change) => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(
+      response({ nextCursor: null, items: [published, { ...draft, ...change }] }),
+    );
+  const { html } = await renderPage();
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/OFR_|PRD_|<table|هنوز پیشنهادی/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('follows the rendered link past 100 and resets it when the active organization changes', async () => {
+  const items = Array.from({ length: 100 }, (_, i) => ({ ...draft, id: 'OFR_' + (200 - i) }));
+  const requests = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items, nextCursor: 'OFR_101' }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [{ ...draft, id: 'OFR_100' }], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const first = await renderPage();
+  const href = first.html.match(/href="(\/marketplace\/offers\?[^"]+)"/)?.[1];
+  if (!href) throw new Error('Missing continuation link');
+  const params = Object.fromEntries(
+    new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test').searchParams,
+  );
+  expect(params.cursor).toBe('OFR_101');
+  expect(first.html).toContain('صفحهٔ بعد');
+
+  const last = await renderPage(session, params);
+  expect(last.html).toContain('OFR_100');
+  expect(last.html).toContain('صفحهٔ نخست');
+  expect(last.html).not.toContain('صفحهٔ بعد');
+  expect(String(requests.mock.calls[2]?.[0])).toBe('http://gateway.test/v1/offers?cursor=OFR_101');
+  expect(new Headers(requests.mock.calls[2]?.[1]?.headers).get('x-organization-id')).toBe('ORG_A');
+
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, params);
+  expect(switched.html).not.toMatch(/OFR_|صفحهٔ نخست|صفحهٔ بعد/);
+  expect(String(requests.mock.calls[4]?.[0])).toBe('http://gateway.test/v1/offers');
+  expect(new Headers(requests.mock.calls[4]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
+});
+
+it('offers a restart for an unknown or foreign cursor without showing the upstream error', async () => {
+  jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE' }, 400));
+  const { html } = await renderPage(session, boundQuery(session, { cursor: 'OFR_FOREIGN' }));
+  expect(html).toContain('پیوند این صفحه معتبر نیست');
+  expect(html).toContain('href="/marketplace/offers"');
+  expect(html).not.toMatch(/PRIVATE|FOREIGN|<table|هنوز پیشنهادی/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ cursor: 'a&limit=1' }, { cursor: ['a', 'b'] }])(
+  'refuses malformed cursor %# locally',
+  async (params) => {
+    const { html } = await renderPage(session, boundQuery(session, params));
+    expect(html).toContain('پیوند این صفحه معتبر نیست');
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { items: [draft] },
+  { items: [], nextCursor: draft.id },
+  { items: [draft], nextCursor: 'OFR_FOREIGN' },
+  { items: [published], nextCursor: published.id },
+])('withholds malformed or repeated continuations (case %#)', async (body) => {
+  jest.mocked(fetch).mockResolvedValueOnce(response(body));
+  const { html } = await renderPage(session, boundQuery(session, { cursor: published.id }));
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/OFR_|<table|صفحهٔ بعد/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+const idle = { kind: 'IDLE' } as const;
+const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
+const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
+
+function formFor(offer: SellerOffer | null = null): FormData {
+  const { stamp, submissionId } = mintSellerForm(session, offer);
+  const form = new FormData();
+  form.set('csrf', session.csrfToken);
+  form.set('submission', submissionId);
+  form.set('baseline', stamp);
+  form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+  form.set('availableQuantity', '۱۲۳۴');
+  if (!offer) {
+    form.set('productId', draft.productId);
+    form.set('minimumQuantity', '۱');
+    form.set('leadTimeDays', '۳');
+  }
+  return form;
+}
+
+describe('seller writes', () => {
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+  });
+
+  describe.each([
+    { action: 'create', offer: null },
+    { action: 'edit', offer: draft },
+  ])('$action', ({ offer }) => {
+    it.each(['0', '000', ' ۰۰۰ ', '٠٠٠', '0۰٠'])(
+      'rejects a zero price (%s) before dispatch',
+      async (price) => {
+        const form = formFor(offer);
+        form.set('unitPriceMinor', price);
+        await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('creates an offer with zero stock and an exact padded price above the safe integer limit', async () => {
+    const form = formFor();
+    form.set('unitPriceMinor', '۰۰۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+    form.set('availableQuantity', '٠٠٠');
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...saved, availableQuantity: 0 }, 201));
+    await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toMatchObject({
+      unitPriceMinor: '9007199254740993',
+      availableQuantity: 0,
+    });
+  });
+
+  it.each([undefined, 0, '1', 2, 99])(
+    'keeps a fresh creation unconfirmed for receipt version %p',
+    async (version) => {
+      const form = formFor();
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(response({ ...saved, version }, 201));
+      const held = await submitSellerOffer(idle, form);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(held).toMatchObject({
+        kind: 'UNCONFIRMED',
+        submissionId: form.get('submission'),
+        values: calls.mock.calls[0]![1]?.body,
+      });
+    },
+  );
+
+  it('holds a lost creation through a version-2 replay until version 1 confirms it', async () => {
+    const form = formFor();
+    const calls = jest
+      .mocked(fetch)
+      .mockRejectedValueOnce(new Error('response lost'))
+      .mockResolvedValueOnce(response({ ...saved, version: 2 }, 201))
+      .mockResolvedValueOnce(response(saved, 201));
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get('submission'),
+      values: calls.mock.calls[0]![1]?.body,
+    });
+    const replay = await submitSellerOffer(held, form);
+    expect(replay).toEqual(held);
+    await expect(submitSellerOffer(replay, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(3);
+    for (const [, init] of calls.mock.calls) {
+      expect(init).toMatchObject({ method: 'POST', body: calls.mock.calls[0]![1]?.body });
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+    }
+  });
+
+  it('binds duplicate publish submissions to one key and fresh forms to a new key', async () => {
+    const calls = jest.mocked(fetch).mockImplementation(async () => response(saved, 201));
+    const form = formFor();
+    for (const submission of [form, form, formFor()]) {
+      await expect(submitSellerOffer(idle, submission)).rejects.toThrow('NEXT_REDIRECT');
+    }
+    const keys = calls.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get('idempotency-key'),
+    );
+    expect(keys.slice(0, 2)).toEqual([form.get('submission'), form.get('submission')]);
+    expect(keys[2]).toBeTruthy();
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('replays the exact publication under the same key and pin after an uncertain send', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response(saved, 201));
+    const form = formFor();
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.set('availableQuantity', '0');
+    const blocked = await submitSellerOffer(held, form);
+    expect(blocked).toEqual(held);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    form.set('availableQuantity', '1234');
+    await expect(submitSellerOffer(blocked, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(2);
+    for (const [url, init] of calls.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test/v1/offers');
+      expect(init).toMatchObject({ method: 'POST', redirect: 'manual', cache: 'no-store' });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG_A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        productId: 'PRD_A',
+        unitPriceMinor: draft.unitPriceMinor,
+        currency: 'IRR',
+        publish: true,
+        availableQuantity: 1234,
+        minimumQuantity: 1,
+        leadTimeDays: 3,
+      });
+    }
+  });
+
+  it.each([
+    ['availableQuantity', '۰', { availableQuantity: 0 }],
+    ['unitPriceMinor', '٠٩٠٠٧١٩٩٢٥٤٧٤٠٩٩٥', { unitPriceMinor: '9007199254740995' }],
+    ['publish', 'yes', { status: 'PUBLISHED' }],
+  ] as const)(
+    'sends only the requested %s change to the signed offer',
+    async (name, value, patch) => {
+      const offer =
+        name === 'publish'
+          ? draft
+          : { ...published, version: 2, availableQuantity: draft.availableQuantity };
+      const form = formFor(offer);
+      form.set(name, value);
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(
+        response({
+          ...offer,
+          ...patch,
+          version: name === 'unitPriceMinor' ? offer.version + 1 : offer.version,
+          revision: nextRevision,
+        }),
+      );
+      await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
+      const [url, init] = calls.mock.calls[0]!;
+      expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
+      expect(init?.method).toBe('PATCH');
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        ...patch,
+        expectedRevision: offer.revision,
+        ...(name === 'unitPriceMinor' ? { expectedVersion: offer.version } : {}),
+      });
+    },
+  );
+
+  it('uses the signed price version and refuses stale repricing without a blind retry', async () => {
+    const offer = {
+      ...published,
+      unitPriceMinor: '100',
+      availableQuantity: draft.availableQuantity,
+    };
+    const form = formFor(offer);
+    form.set('unitPriceMinor', '110');
+    form.set('expectedVersion', '2');
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+    form.delete('expectedVersion');
+    const calls = jest.mocked(fetch).mockResolvedValueOnce(
+      response(
+        {
+          code: 'CONFLICT',
+          message: 'Conflict',
+          details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message: 'Changed' }],
+        },
+        409,
+      ),
+    );
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
+      unitPriceMinor: '110',
+      expectedRevision: offer.revision,
+      expectedVersion: 1,
+    });
+  });
+
+  it('replays the original stock revision and key after an uncertain edit', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response({ ...draft, availableQuantity: 0, revision: nextRevision }));
+    const form = formFor(draft);
+    form.set('availableQuantity', '0');
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(2);
+    for (const [, init] of calls.mock.calls) {
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        availableQuantity: 0,
+        expectedRevision: draft.revision,
+      });
+    }
+  });
+
+  it.each([
+    { unitPriceMinor: '900' },
+    { availableQuantity: 0 },
+    { status: 'WITHDRAWN' },
+    { minimumQuantity: 1500 },
+    { leadTimeDays: 350 },
+  ])(
+    'keeps publication unconfirmed on mismatched terms %j and retries the signed request',
+    async (change) => {
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...publishedDraft, ...change }))
+        .mockResolvedValueOnce(response(publishedDraft));
+      const form = formFor(draft);
+      form.set('publish', 'yes');
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+      await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(2);
+      for (const [, init] of calls.mock.calls) {
+        expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+        expect(JSON.parse(String(init?.body))).toEqual({
+          status: 'PUBLISHED',
+          expectedRevision: draft.revision,
+        });
+      }
+    },
+  );
+
+  it('confirms a committed publication replay against the originally listed terms', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response(publishedDraft));
+    const listed = await listSellerOffers(session);
+    if (listed.kind !== 'OK') throw new Error('Expected seller offers');
+    expect(listed.data.items).toEqual([draft]);
+    const form = formFor(listed.data.items[0]!);
+    form.set('publish', 'yes');
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(3);
+    for (const [url, init] of calls.mock.calls.slice(1)) {
+      expect(String(url)).toBe('http://gateway.test/v1/offers/' + draft.id);
+      expect(init?.method).toBe('PATCH');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(headers.get('x-organization-id')).toBe('ORG_A');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        status: 'PUBLISHED',
+        expectedRevision: draft.revision,
+      });
+    }
+  });
+
+  it.each(['minimumQuantity', 'leadTimeDays'])(
+    'refuses a posted %s on publication',
+    async (field) => {
+      const form = formFor(draft);
+      form.set('publish', 'yes');
+      form.set(field, '4');
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['availableQuantity', '0'],
+    ['publish', 'yes'],
+  ])(
+    'rejects a posted revision and refuses stale %s without retrying against a newer offer',
+    async (field, value) => {
+      const form = formFor(draft);
+      form.set(field, value);
+      form.set('expectedRevision', nextRevision);
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+      form.delete('expectedRevision');
+      jest.mocked(fetch).mockResolvedValueOnce(
+        response(
+          {
+            code: 'CONFLICT',
+            message: 'Conflict',
+            details: [
+              { path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' },
+            ],
+          },
+          409,
+        ),
+      );
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not confirm a different supplier, target or price on a successful HTTP response', async () => {
+    for (const other of [
+      { version: 1 },
+      { version: 3 },
+      { revision: draft.revision },
+      { supplierOrganizationId: 'ORG_B' },
+      { id: 'OFR_B' },
+      { unitPriceMinor: '1' },
+    ]) {
+      jest.mocked(fetch).mockResolvedValueOnce(
+        response({
+          ...draft,
+          revision: nextRevision,
+          version: 2,
+          unitPriceMinor: '2',
+          ...other,
+        }),
+      );
+      const form = formFor(draft);
+      form.set('unitPriceMinor', '2');
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'UNCONFIRMED' });
+    }
+  });
+
+  it('refuses foreign, substituted, switched and expired edits locally', async () => {
+    expect(() => mintSellerForm(session, { ...draft, supplierOrganizationId: 'ORG_B' })).toThrow();
+    const form = formFor(draft);
+    form.set('publish', 'yes');
+    const mixed = formFor(published);
+    mixed.set('baseline', String(form.get('baseline')));
+    await expect(submitSellerOffer(idle, mixed)).resolves.toMatchObject({ kind: 'STALE' });
+    jest.mocked(currentSession).mockResolvedValueOnce({ ...session, organizationId: 'ORG_B' });
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses CSRF, unchanged and duplicate inputs before dispatch', async () => {
+    const form = formFor(draft);
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'UNCHANGED' });
+    form.append('unitPriceMinor', '9');
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    form.set('csrf', 'wrong');
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['unitPriceMinor', '1.2'],
+    ['unitPriceMinor', '9223372036854775808'],
+    ['availableQuantity', '10000001'],
+    ['availableQuantity', '-1'],
+    ['minimumQuantity', '0'],
+    ['leadTimeDays', '366'],
+    ['productId', '../x'],
+    ['supplierOrganizationId', 'ORG_B'],
+  ])('rejects invalid %s (%s)', async (name, value) => {
+    const form = formFor();
+    form.set(name, value);
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

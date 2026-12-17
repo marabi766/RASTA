@@ -56,6 +56,17 @@ function render_(
 }
 
 describe('the product header', () => {
+  it('keeps the product code and unit readable next to Persian text', () => {
+    const { getByRole, getByText } = render_({
+      kind: 'OK',
+      data: { ...PRODUCT, name: 'قطعه \u202eAB-12', unit: '\u202eBOX-10' },
+    });
+    expect(getByRole('heading', { level: 1 })).toHaveTextContent('قطعه AB-12');
+    for (const text of ['قطعه AB-12', 'PARTS', 'BOX-10']) {
+      expect(getByText(text, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    }
+  });
+
   it('shows the product’s own name and unit', () => {
     const { getByText } = render_();
     expect(getByText('شیلنگ هیدرولیک صنعتی')).toBeInTheDocument();
@@ -77,6 +88,28 @@ describe('the product header', () => {
 });
 
 describe('the offers table', () => {
+  it('keeps prices and lead times with the reason each offer is unavailable', () => {
+    const items = [
+      { ...OFFER, availableQuantity: 0 },
+      { ...OFFER, id: 'OFR_2', minimumQuantity: 16 },
+      { ...OFFER, id: 'OFR_3', minimumQuantity: 1_000_001, availableQuantity: 1_000_001 },
+    ];
+    const { getByText } = render_(undefined, { kind: 'OK', data: { items } });
+    for (const reason of ['ناموجود', 'موجودی کمتر از حداقل سفارش', 'حداقل سفارش بیش از سقف مجاز']) {
+      const row = getByText(reason).closest('tr');
+      expect(row).toHaveTextContent(formatMoney(OFFER.unitPriceMinor));
+      expect(row).toHaveTextContent('۵ روز');
+    }
+  });
+
+  it('discloses price and delivery alongside an over-limit minimum', () => {
+    const offer = { ...OFFER, unitPriceMinor: '5000000000000000000', minimumQuantity: 2 };
+    const { getByText } = render_(undefined, { kind: 'OK', data: { items: [offer] } });
+    const row = getByText('مبلغ حداقل سفارش از سقف مجاز بیشتر است').closest('tr');
+    expect(row).toHaveTextContent(formatMoney(offer.unitPriceMinor));
+    expect(row).toHaveTextContent('۵ روز');
+  });
+
   it('lists a supplier’s price, quantity and lead time', () => {
     const { getByText } = render_();
     expect(getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();

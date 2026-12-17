@@ -1,12 +1,16 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
-import { stampOffer } from '@/server/offer-stamp';
+import { signPayload } from '@/server/signed-payload';
+import { drawnOffer, stampOffer } from '@/server/offer-stamp';
 import { offerStampField } from '@/lib/place-order-fields';
+import type * as OrderWrites from '@/server/place-order';
 import type { WebSession } from '@/server/session';
 
+import type * as OrderActions from './place-order-actions';
 import { IDLE_PLACE_ORDER_FORM } from './place-order-form-state';
 import { actingAccessToken } from '@/test/session-token';
 import { landing } from '@/test/landing';
@@ -37,9 +41,10 @@ jest.mock('@/server/current-session', () => ({
   missingSessionReason: () => missingSessionReason(),
 }));
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
-// The provider gate is open here: what it refuses, against a fake gateway, is
-// `app/money-actions-gate.spec.ts`.
-jest.mock('@/server/money-gate', () => ({ mayDispatch: async () => true }));
+const fetchDemoMode = jest.fn();
+jest.mock('@/server/demo-mode', () => ({
+  fetchDemoMode: (...args: unknown[]) => fetchDemoMode(...args),
+}));
 jest.mock('@/server/place-order', () => {
   const actual = jest.requireActual('@/server/place-order');
   return { ...actual, placeOrder: (...args: unknown[]) => placeOrder(...args) };
@@ -47,7 +52,7 @@ jest.mock('@/server/place-order', () => {
 
 const actions =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./place-order-actions') as typeof import('./place-order-actions');
+  require('./place-order-actions') as typeof OrderActions;
 const { submitPlaceOrder } = actions;
 
 const SESSION = {
@@ -63,10 +68,16 @@ const SESSION = {
 
 /** The version the page drew for the offer: what the body names, whatever the form says. */
 const DRAWN = 4;
+const TERMS = {
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
 const GOOD = {
   offerId: 'OFR_SEED_AGGREGATE_D2',
   quantity: '3',
-  offerStamp: stampOffer(SESSION, { id: 'OFR_SEED_AGGREGATE_D2', version: DRAWN }),
+  offerStamp: stampOffer(SESSION, { ...TERMS, id: 'OFR_SEED_AGGREGATE_D2', version: DRAWN }),
 };
 
 function formData(
@@ -89,6 +100,7 @@ beforeEach(() => {
   currentSession.mockResolvedValue(SESSION);
   missingSessionReason.mockReset();
   missingSessionReason.mockResolvedValue('NO_SESSION');
+  fetchDemoMode.mockReset().mockResolvedValue('SIMULATED');
   placeOrder.mockReset();
   placeOrder.mockResolvedValue({
     kind: 'CREATED',
@@ -123,6 +135,7 @@ describe('placing an order — the full order of checks', () => {
       kind: 'REFUSED',
       reason: 'CSRF',
     });
+    expect(fetchDemoMode).not.toHaveBeenCalled();
     expect(placeOrder).not.toHaveBeenCalled();
   });
 
@@ -162,6 +175,48 @@ describe('placing an order — the full order of checks', () => {
   });
 });
 
+describe('pilot order placement', () => {
+  it.each(['REAL', 'UNKNOWN', 'OUTAGE'] as const)(
+    'ignores client claims of simulation when disclosure changes to %s',
+    async (mode) => {
+      const form = formData({ ...GOOD, demoMode: 'SIMULATED', simulated: 'true' });
+      if (mode === 'OUTAGE') fetchDemoMode.mockRejectedValueOnce(new Error('offline'));
+      else fetchDemoMode.mockResolvedValueOnce(mode);
+
+      const state = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+
+      expect(fetchDemoMode).toHaveBeenCalledTimes(1);
+      expect(fetchDemoMode).toHaveBeenCalledWith(SESSION);
+      expect(placeOrder).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+      if (mode === 'REAL') {
+        expect(state).toMatchObject({
+          kind: 'INVALID',
+          message: expect.stringContaining('فقط با پرداخت شبیه‌سازی‌شده'),
+        });
+      } else {
+        expect(state).toEqual({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
+      }
+    },
+  );
+
+  it.each(['REAL', 'UNKNOWN'] as const)(
+    'keeps the original unconfirmed order without resending when disclosure becomes %s',
+    async (mode) => {
+      const form = formData(GOOD);
+      placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_FIRST' });
+      const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+      expect(first.kind).toBe('UNCONFIRMED');
+      fetchDemoMode.mockResolvedValueOnce(mode);
+
+      expect(await submitPlaceOrder(first, form)).toEqual({ ...first, retryRefused: true });
+      expect(fetchDemoMode).toHaveBeenCalledTimes(2);
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('placing an order — what the service answers', () => {
   it('sends the one-line body under the submission id the form carried, then goes to the order', async () => {
     const submission = mintSubmissionId(SESSION);
@@ -169,10 +224,14 @@ describe('placing an order — what the service answers', () => {
       submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission })),
     ).rejects.toThrow(/NEXT_REDIRECT/);
 
+    expect(fetchDemoMode).toHaveBeenCalledTimes(1);
+    expect(fetchDemoMode).toHaveBeenCalledWith(SESSION);
+    expect(placeOrder).toHaveBeenCalledTimes(1);
     expect(placeOrder).toHaveBeenCalledWith(
       SESSION,
       { lines: [{ offerId: 'OFR_SEED_AGGREGATE_D2', offerVersion: DRAWN, quantity: 3 }] },
       submission,
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
     expect(landing(redirect.mock.calls[0]![0] as string, SESSION, 'ORD_1', ['PLACED'])).toEqual({
       path: '/orders/ORD_1',
@@ -279,11 +338,50 @@ describe('placing an order — what the service answers', () => {
     });
   });
 
-  it('retries an uncertain order with the same body and the same submission id, then goes to the order', async () => {
+  it('keeps the original key on a crossed receipt for identical terms and redirects only on genuine replay', async () => {
     const submission = mintSubmissionId(SESSION);
-    placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_4' });
+    const orderId = 'ORD_00000000000000000000000001';
+    const receipt = (id: string, key: string): Response =>
+      Response.json(
+        {
+          id,
+          placementProof: createHmac('sha256', key)
+            .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, id]))
+            .digest('hex'),
+          status: 'PENDING',
+          buyerOrganizationId: SESSION.organizationId,
+          supplierOrganizationId: TERMS.supplierOrganizationId,
+          currency: TERMS.currency,
+          totalAmountMinor: '300',
+          lines: [
+            {
+              ...TERMS,
+              id: 'OLN_00000000000000000000000001',
+              offerId: GOOD.offerId,
+              offerVersion: DRAWN,
+              productName: 'واشر',
+              quantity: 3,
+              lineTotalMinor: '300',
+            },
+          ],
+        },
+        { status: 201 },
+      );
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce(receipt('ORD_00000000000000000000000002', mintSubmissionId(SESSION)))
+      .mockResolvedValueOnce(receipt(orderId, submission));
+    const { placeOrder: write } = jest.requireActual<typeof OrderWrites>('@/server/place-order');
+    placeOrder.mockImplementation((session, request, key, drawn) =>
+      write(session, request, key, drawn, fetchImpl),
+    );
     const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission }));
-    expect(first).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(placeOrder.mock.results[0]?.value).resolves.toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: submission });
+    expect(redirect).not.toHaveBeenCalled();
     if (first.kind !== 'UNCONFIRMED') return;
 
     // The retry posts exactly what the state kept: the form's hidden fields.
@@ -295,9 +393,63 @@ describe('placing an order — what the service answers', () => {
     expect(secondCall[1]).toEqual(firstCall[1]);
     expect(secondCall[2]).toBe(submission);
     expect(firstCall[2]).toBe(submission);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init.headers).toMatchObject({ 'idempotency-key': submission });
+      expect(JSON.parse(String(init.body))).toEqual(firstCall[1]);
+    }
+    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(
+      landing(redirect.mock.calls[0]![0] as string, SESSION, orderId, ['PLACED']),
+    ).toMatchObject({
+      path: `/orders/${orderId}`,
+      bound: true,
+      confirmed: 'PLACED',
+    });
   });
 
-  // Order commits, recording the idempotency response fails (UNCONFIRMED); the
+  it.each(['submission', 'quantity', 'offer', 'version'] as const)(
+    'does not dispatch a retry with a different valid %s',
+    async (change) => {
+      const submission = mintSubmissionId(SESSION);
+      placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_FIRST' });
+      const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission }));
+      const offerId = change === 'offer' ? 'OFR_OTHER' : GOOD.offerId;
+      const retry = formData(
+        {
+          offerId,
+          quantity: change === 'quantity' ? '4' : GOOD.quantity,
+          offerStamp:
+            change === 'version' || change === 'offer'
+              ? stampOffer(SESSION, {
+                  ...TERMS,
+                  id: offerId,
+                  version: change === 'version' ? DRAWN + 1 : DRAWN,
+                })
+              : GOOD.offerStamp,
+        },
+        { submission: change === 'submission' ? mintSubmissionId(SESSION) : submission },
+      );
+      expect(await submitPlaceOrder(first, retry)).toEqual({ ...first, retryRefused: true });
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['viewOnly', 'sessionEnded'] as const)('never resends a %s order', async (reason) => {
+    const submission = mintSubmissionId(SESSION);
+    const previous = {
+      kind: 'UNCONFIRMED',
+      submissionId: submission,
+      correlationId: 'COR_FIRST',
+      values: GOOD,
+      [reason]: true,
+    } as const;
+    expect(await submitPlaceOrder(previous, formData(GOOD, { submission }))).toEqual(previous);
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
+
+  // Order commits, the response is lost (UNCONFIRMED), then the
   // record expires and the offer is withdrawn: pricing refuses the retry before
   // the order-key check. A refusal proves nothing about the first request.
   it.each([
@@ -432,12 +584,13 @@ describe('the offer version is the one the page drew (D-156)', () => {
   it('sends the stamp’s version, whatever version or bare stamp the form also posts', async () => {
     const form = formData(GOOD);
     form.set('offerVersion', '1');
-    form.set('offerStamp', stampOffer(SESSION, { id: GOOD.offerId, version: 1 }));
+    form.set('offerStamp', stampOffer(SESSION, { ...TERMS, id: GOOD.offerId, version: 1 }));
     await expect(submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form)).rejects.toThrow(/NEXT_REDIRECT/);
     expect(placeOrder).toHaveBeenCalledWith(
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       expect.any(String),
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
   });
 
@@ -446,7 +599,10 @@ describe('the offer version is the one the page drew (D-156)', () => {
     ['an empty stamp', () => ({ ...GOOD, offerStamp: '' })],
     [
       'the stamp of another offer the page drew',
-      () => ({ ...GOOD, offerStamp: stampOffer(SESSION, { id: 'OFR_OTHER', version: DRAWN }) }),
+      () => ({
+        ...GOOD,
+        offerStamp: stampOffer(SESSION, { ...TERMS, id: 'OFR_OTHER', version: DRAWN }),
+      }),
     ],
     [
       'a stamp drawn for another login',
@@ -454,7 +610,23 @@ describe('the offer version is the one the page drew (D-156)', () => {
         ...GOOD,
         offerStamp: stampOffer(
           { ...SESSION, csrfToken: 'another-login' },
-          { id: GOOD.offerId, version: DRAWN },
+          { ...TERMS, id: GOOD.offerId, version: DRAWN },
+        ),
+      }),
+    ],
+    [
+      'a correctly signed legacy price digest',
+      () => ({
+        ...GOOD,
+        offerStamp: signPayload(
+          SESSION,
+          'place-order-offer-version',
+          {
+            offerId: GOOD.offerId,
+            version: DRAWN,
+            termsDigest: 'A'.repeat(43),
+          },
+          3600,
         ),
       }),
     ],
@@ -490,6 +662,7 @@ describe('the offer version is the one the page drew (D-156)', () => {
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       submission,
+      drawnOffer(SESSION, GOOD.offerStamp, GOOD.offerId),
     );
   });
 

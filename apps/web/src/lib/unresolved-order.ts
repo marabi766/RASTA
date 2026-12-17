@@ -72,7 +72,8 @@ export type { AccountTags, AnswerOutcome, Binding, StartOutcome };
  */
 
 const KEY_PREFIX = 'rasta.unresolved-order.';
-const VERSION = 1;
+const LEGACY_VERSION = 1;
+const VERSION = 2;
 
 /** Looser than the minted shape on purpose: this is a sanity check on stored text, the server is the judge of an id. */
 const SUBMISSION_ID = /^sub_[A-Za-z0-9_-]{8,128}$/;
@@ -88,7 +89,7 @@ export interface UnresolvedOrder {
 }
 
 interface Stored extends UnresolvedOrder {
-  readonly v: typeof VERSION;
+  readonly v: typeof VERSION | typeof LEGACY_VERSION;
   /** Saved before the action was sent; the outcome of the send is not known. */
   readonly pending?: true;
   readonly owner: string;
@@ -99,7 +100,7 @@ export type RestoredOrder =
   /** Same login: the stored id still verifies, so the retry button may be offered. */
   | { readonly kind: 'RETRYABLE'; readonly order: UnresolvedOrder }
   /**
-   * Same person, another login — or an entry from before entries were kept per
+   * Missing keyed stamp, another login, or an entry from before entries were kept per
    * organization (`lib/unresolved-tenancy.ts`): the id is refused by the server
    * now, or may be another organization's; show it, never re-send it.
    */
@@ -139,7 +140,7 @@ function parse(raw: string): Stored | null {
   const entry = value as Record<string, unknown>;
   const values = entry.values as Record<string, unknown> | null | undefined;
   if (
-    entry.v !== VERSION ||
+    (entry.v !== VERSION && entry.v !== LEGACY_VERSION) ||
     !text(entry.submissionId) ||
     !SUBMISSION_ID.test(entry.submissionId) ||
     !(entry.correlationId === null || text(entry.correlationId)) ||
@@ -158,15 +159,15 @@ function parse(raw: string): Stored | null {
   // here — an entry written with the text as typed still reads as the count it was.
   const quantity = canonicalQuantity(values.quantity);
   if (quantity === null) return null;
-  // An entry from before the stamp was kept restores without one: its retry is
-  // refused by the action (nothing is sent), never sent at another version.
+  // Old stamps could expose a guessable price digest. Never return one to the form.
   const offerStamp =
+    entry.v === VERSION &&
     typeof values.offerStamp === 'string' &&
     values.offerStamp.length <= PLACE_ORDER_LIMITS.offerStamp.max
       ? values.offerStamp
       : '';
   return {
-    v: VERSION,
+    v: entry.v,
     submissionId: entry.submissionId,
     correlationId: entry.correlationId,
     savedAt: entry.savedAt,
@@ -357,8 +358,21 @@ export function restoreUnresolvedOrder(
 
     const { submissionId, values, correlationId, savedAt } = entry;
     const order: UnresolvedOrder = { submissionId, values, correlationId, savedAt };
+    if (!accountClosing && !found.legacy && entry.v === LEGACY_VERSION) {
+      // Remove the old stamp only from the owned slot. Preserve the in-flight
+      // attempt fence and age, even when the original send has no answer yet.
+      try {
+        const raw = JSON.parse(found.raw) as Record<string, unknown>;
+        if (store.getItem(found.key) === found.raw) {
+          store.setItem(found.key, JSON.stringify({ ...raw, v: VERSION, values }));
+        }
+      } catch {
+        // A refused write must still leave the unresolved order visible.
+      }
+    }
     // An old-format entry may have been sent for another organization: never re-sent.
-    const retryable = !found.legacy && entry.session === binding.session;
+    const retryable =
+      !found.legacy && entry.session === binding.session && values.offerStamp !== '';
     return { kind: retryable ? 'RETRYABLE' : 'VIEW_ONLY', order };
   } catch {
     return null;

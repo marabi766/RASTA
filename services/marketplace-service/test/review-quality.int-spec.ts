@@ -1,5 +1,6 @@
 import { runUnscoped } from '@rasta/nest-common';
-import type { PrismaService } from '../src/prisma/prisma.service';
+import type { ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
+import { targeted } from '../src/shared/idempotency';
 import {
   asActor,
   cleanup,
@@ -93,6 +94,52 @@ describe('separate review quality answer (real PostgreSQL)', () => {
       expect(await events(orderId)).toHaveLength(0);
     },
   );
+
+  it('rolls back a mismatched insert result and accepts the same key exactly once', async () => {
+    const orderId = await completedOrder();
+    const reviewKey = key('review-retry');
+    const dto = { rating: 5, qualityRating: 2, comment: 'تحویل به‌موقع' };
+    const send = () =>
+      asBuyer(() =>
+        wiring.idempotency.run<{ id: string; rating: number }>(
+          'POST /v1/orders/:id/reviews',
+          reviewKey,
+          targeted(orderId, dto),
+          201,
+          (record) => wiring.orders.submitReview(orderId, dto, record),
+          (stored) => wiring.orders.replayReview(orderId, dto, stored, org.buyer),
+        ),
+      );
+
+    // Execute the real INSERT and substitute only its result inside the transaction.
+    const faulty = prisma.client.$extends({
+      query: {
+        review: {
+          async create({ args, query }) {
+            const row = await query(args);
+            return { ...row, rating: 1 };
+          },
+        },
+      },
+    });
+    const transaction = jest
+      .spyOn(prisma, 'transaction')
+      .mockImplementationOnce((work) =>
+        faulty.$transaction((tx) => work(tx as ExtendedPrismaClient)),
+      );
+    try {
+      await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    } finally {
+      transaction.mockRestore();
+    }
+    expect(await reviewRows(orderId)).toHaveLength(0);
+    expect(await events(orderId)).toHaveLength(0);
+
+    const receipt = await send();
+    await expect(send()).resolves.toStrictEqual(receipt);
+    expect(await reviewRows(orderId)).toMatchObject([{ ...dto, id: receipt.id }]);
+    expect(await events(orderId)).toHaveLength(1);
+  });
 
   it('rolls back both the quality answer and event on a post-enqueue failure', async () => {
     const orderId = await completedOrder();

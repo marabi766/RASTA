@@ -392,19 +392,24 @@ describe('responses serialised without the bigint shim', () => {
 
     it('wallets, holds, transactions, settlements, commissions, ledger and payments', async () => {
       const rule = ok(
-        await request(http).post('/v1/commissions/rules').set('authorization', asSystem()).send({
-          organizationId: payee,
-          businessLine: 'LOGISTICS',
-          rateBasisPoints: 250,
-          minAmountMinor: '100',
-          maxAmountMinor: BEYOND_DOUBLE,
-        }),
+        await request(http)
+          .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
+          .set('authorization', asSystem())
+          .send({
+            organizationId: payee,
+            businessLine: 'LOGISTICS',
+            rateBasisPoints: 250,
+            minAmountMinor: '100',
+            maxAmountMinor: BEYOND_DOUBLE,
+          }),
         'POST /v1/commissions/rules',
       );
       expect(rule.body.maxAmountMinor).toBe(BEYOND_DOUBLE);
       ok(
         await request(http)
           .patch(`/v1/commissions/rules/${rule.body.id}`)
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send({ label: 'wire' }),
         'PATCH /v1/commissions/rules/{id}',

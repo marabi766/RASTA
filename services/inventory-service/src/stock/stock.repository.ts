@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, type StockMovementType } from '../generated/prisma';
+import { Prisma, type StockMovement, type StockMovementType } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
 /** A stock item as the balance writes see it. */
@@ -197,6 +197,46 @@ export class StockRepository {
 
   async findItem(organizationId: string, id: string) {
     return this.prisma.client.stockItem.findFirst({ where: { organizationId, id } });
+  }
+
+  async findItemOwners(
+    organizationId: string,
+    ids: string[],
+  ): Promise<Pick<StockItemRow, 'id' | 'organizationId'>[]> {
+    return this.prisma.client.stockItem.findMany({
+      where: { organizationId, id: { in: ids } },
+      select: { id: true, organizationId: true },
+    });
+  }
+
+  async findCommandItem(
+    organizationId: string,
+    target: { id: string } | { warehouseId: string; productId: string },
+  ): Promise<StockItemRow | null> {
+    return this.prisma.client.stockItem.findFirst({ where: { ...target, organizationId } });
+  }
+
+  async findCommandMovement(
+    organizationId: string,
+    stockItemId: string,
+    commandKeyHash: string,
+  ): Promise<StockMovement | null> {
+    return this.prisma.client.stockMovement.findFirst({
+      where: { organizationId, stockItemId, commandKeyHash },
+    });
+  }
+
+  /** Reproduce move's monotonic timestamp through this version, excluding subsequent changes. */
+  async latestMovementTime(
+    organizationId: string,
+    stockItemId: string,
+    version: number,
+  ): Promise<Date | null> {
+    const history = await this.prisma.client.stockMovement.aggregate({
+      where: { organizationId, stockItemId, itemVersion: { lte: version } },
+      _max: { createdAt: true },
+    });
+    return history._max.createdAt;
   }
 
   async listItems(

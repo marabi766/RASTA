@@ -1,14 +1,18 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
-import { SupplierService } from './supplier.service';
+import { SupplierRepository } from './supplier.repository';
+import { orderEligibilitySchema } from './dto';
+import { SupplierService, toStandingSnapshotPage } from './supplier.service';
 import {
   aQualification,
   aSupplier,
   asOperatorOf,
   asOwner,
   asRole,
+  asService,
   FakeEvents,
   FakePrisma,
   FakeRepository,
+  PARTS_ENV,
   OTHER_ORG,
   SUPPLIER_ORG,
   type FakeSupplier,
@@ -36,6 +40,7 @@ function harness(seed: FakeSupplier[] = []) {
       prisma.asPrismaService(),
       repository.asRepository(),
       events.asEventPublisher(),
+      PARTS_ENV,
     ),
   };
 }
@@ -422,19 +427,167 @@ describe('ListQualifiedFor', () => {
 });
 
 describe('the standing reads check their caller in the service too, not only in @AllowService', () => {
-  const asService = <T>(callerService: string, fn: () => Promise<T>, organizationId?: string) =>
-    runWithContext(
-      {
-        requestId: 'req-1',
-        correlationId: 'corr-1',
-        authType: 'SERVICE',
-        callerService,
-        roles: [],
-        startedAt: 0,
-        ...(organizationId ? { organizationId } : {}),
-      } as unknown as RequestContext,
-      fn,
+  it('requires a valid signed seller and marketplace identity before the order read', async () => {
+    const { service } = harness();
+    const read = () => service.orderEligibility();
+    for (const seller of [undefined, 'not-an-organization']) {
+      expect(await codeOf(() => asService('marketplace-service', read, seller))).toBe('FORBIDDEN');
+    }
+    expect(await codeOf(() => asService('procurement-service', read, 'ORG-SELLER'))).toBe(
+      'FORBIDDEN',
     );
+    expect(await codeOf(() => asRole('ORG-SELLER', ['PLATFORM_ADMIN'], read))).toBe('FORBIDDEN');
+  });
+
+  describe('direct order eligibility', () => {
+    const organizationId = 'ORG-SELLER';
+    const registeredAt = new Date('2026-01-01T00:00:00Z');
+    const submittedAt = new Date('2026-01-02T00:00:00Z');
+    const suspendedAt = new Date('2026-01-03T00:00:00Z');
+    const now = new Date('2026-01-04T00:00:00Z');
+    const future = new Date('2026-01-04T00:00:00.001Z');
+    const approval = { submittedAt, decidedAt: now };
+    const seller = { organizationId, registeredAt, qualifications: [approval], suspensions: [] };
+
+    function harness() {
+      const findFirst = jest.fn().mockResolvedValue(seller);
+      const clock = jest.fn().mockResolvedValue([{ now }]);
+      const tx = { supplier: { findFirst }, $queryRawUnsafe: clock };
+      const transaction = jest.fn((read: (client: typeof tx) => Promise<boolean>) => read(tx));
+      const prisma = new FakePrisma();
+      const repository = new SupplierRepository({ client: { $transaction: transaction } } as never);
+      const service = new SupplierService(
+        prisma.asPrismaService(),
+        repository,
+        new FakeEvents(prisma).asEventPublisher(),
+        PARTS_ENV,
+      );
+      const read = () =>
+        asService('marketplace-service', () => service.orderEligibility(), organizationId);
+      return { read, findFirst, clock, transaction };
+    }
+
+    it('uses one database instant and only the signed active seller’s standing dates', async () => {
+      const { read, findFirst, clock, transaction } = harness();
+      expect(orderEligibilitySchema.parse(await read())).toEqual({
+        organizationId,
+        eligible: true,
+      });
+      expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(clock).toHaveBeenCalledTimes(1);
+      expect(clock).toHaveBeenCalledWith('SELECT now() AS now');
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { organizationId, status: 'ACTIVE' },
+        select: {
+          organizationId: true,
+          registeredAt: true,
+          qualifications: {
+            where: { organizationId, state: 'APPROVED', capability: 'GOODS_SUPPLY' },
+            select: { submittedAt: true, decidedAt: true },
+          },
+          suspensions: {
+            where: { organizationId },
+            orderBy: [{ suspendedAt: 'asc' }, { reinstatedAt: 'asc' }],
+            select: { suspendedAt: true, reinstatedAt: true },
+          },
+        },
+      });
+    });
+
+    it.each([
+      ['missing seller', null],
+      ['another tenant', { ...seller, organizationId: 'ORG-OTHER' }],
+      ['no approved goods qualification', { ...seller, qualifications: [] }],
+      ['duplicate approvals', { ...seller, qualifications: [approval, approval] }],
+      ['undated approval', { ...seller, qualifications: [{ submittedAt, decidedAt: null }] }],
+      ['future approval', { ...seller, qualifications: [{ submittedAt, decidedAt: future }] }],
+      [
+        'decision before submission',
+        { ...seller, qualifications: [{ submittedAt, decidedAt: registeredAt }] },
+      ],
+      ['submission before registration', { ...seller, registeredAt: suspendedAt }],
+      [
+        'open suspension despite active status',
+        { ...seller, suspensions: [{ suspendedAt, reinstatedAt: null }] },
+      ],
+      ['future reinstatement', { ...seller, suspensions: [{ suspendedAt, reinstatedAt: future }] }],
+      [
+        'future suspension',
+        { ...seller, suspensions: [{ suspendedAt: future, reinstatedAt: future }] },
+      ],
+      [
+        'reinstatement before suspension',
+        { ...seller, suspensions: [{ suspendedAt, reinstatedAt: submittedAt }] },
+      ],
+      [
+        'overlapping suspensions',
+        {
+          ...seller,
+          suspensions: [
+            { suspendedAt: submittedAt, reinstatedAt: now },
+            { suspendedAt, reinstatedAt: now },
+          ],
+        },
+      ],
+    ])('denies %s', async (_reason, row) => {
+      const { read, findFirst } = harness();
+      findFirst.mockResolvedValueOnce(row);
+      await expect(read()).resolves.toEqual({ organizationId, eligible: false });
+    });
+
+    it('accepts approval and reinstatement effective at the database instant', async () => {
+      const { read, findFirst } = harness();
+      findFirst.mockResolvedValueOnce({
+        ...seller,
+        suspensions: [
+          { suspendedAt: submittedAt, reinstatedAt: suspendedAt },
+          { suspendedAt, reinstatedAt: now },
+        ],
+      });
+      await expect(read()).resolves.toEqual({ organizationId, eligible: true });
+    });
+
+    it('propagates clock and seller read failures without guessing standing', async () => {
+      const { read, findFirst, clock } = harness();
+      clock.mockResolvedValueOnce([]);
+      await expect(read()).rejects.toThrow('SELECT now() did not return a timestamp');
+      expect(findFirst).not.toHaveBeenCalled();
+      findFirst.mockRejectedValueOnce(new Error('offline'));
+      await expect(read()).rejects.toThrow('offline');
+    });
+  });
+
+  it('projects only standing identifiers and instants and uses the last visible supplier as cursor', () => {
+    const now = new Date('2026-01-01T00:00:00Z');
+    const row = {
+      id: 'SUP_1',
+      organizationId: SUPPLIER_ORG,
+      displayName: 'Private',
+      qualifications: [{ decidedAt: now }],
+      suspensions: [{ id: 'SUS_1', suspendedAt: now, reinstatedAt: null, reason: 'Private' }],
+    };
+    const next = { ...row, id: 'SUP_2', organizationId: OTHER_ORG };
+    expect(toStandingSnapshotPage([row, next], 1, now)).toEqual({
+      items: [
+        {
+          organizationId: SUPPLIER_ORG,
+          contractingApprovedAt: now.toISOString(),
+          suspensions: [
+            { suspensionId: 'SUS_1', suspendedAt: now.toISOString(), reinstatedAt: null },
+          ],
+        },
+      ],
+      hasMore: true,
+      nextCursor: row.id,
+      snapshotAt: now.toISOString(),
+    });
+    expect(toStandingSnapshotPage([next], 1, now)).toMatchObject({
+      hasMore: false,
+      nextCursor: null,
+    });
+  });
 
   it('refuses procurement-service the paged snapshot, before anything is read', async () => {
     const h = harness();

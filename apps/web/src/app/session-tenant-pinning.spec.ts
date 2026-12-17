@@ -57,6 +57,8 @@ jest.mock('next/navigation', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
+const { TopBar } = require('@/ui') as typeof import('@/ui');
+const { PortalTenantName } = require('./PortalTenantName') as typeof import('./PortalTenantName');
 const { WalletScreen } = require('./wallet/WalletScreen') as typeof import('./wallet/WalletScreen');
 const WalletPage = (require('./wallet/page') as { default: WalletPageFn }).default;
 const HomePage = (require('./page') as { default: () => Promise<ReactElement> }).default;
@@ -374,6 +376,10 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   it('the wallet page is A’s: labelled A, keyed A, and every read names A and is answered for A', async () => {
     await refreshWith(signedInForA(), switched);
     const tree = await wallet();
+    expect(propsOf(tree, TopBar).organizationName).toMatchObject({
+      type: PortalTenantName,
+      props: { session: { organizationId: A } },
+    });
     const { labels } = await renderTenantPage(tree);
     expect(labels).toEqual(['سازمان نخست']);
     expect(sent.some(({ path }) => path === `/v1/organizations/${A}`)).toBe(true);

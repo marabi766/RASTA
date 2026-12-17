@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
-import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
+import { callGateway, GatewayRequestError } from './gateway';
 import { sessionAuthority, sessionRoles, tenantCredential } from './session-organization';
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
@@ -251,20 +251,12 @@ async function read<S extends z.ZodTypeAny>(
   matchesRequest: (
     body: unknown,
     organizationId: string | null,
-    get: (path: string) => Promise<GatewayResponse<unknown>>,
-  ) => boolean | Promise<boolean>,
+  ) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
   const credential = tenantCredential(session);
   try {
-    // Keep tracking and its optional detail check on the same tenant and bearer.
     const settings = webServerEnv();
     const baseUrl = settings.API_GATEWAY_URL;
-    const get = (requestPath: string): Promise<GatewayResponse<unknown>> =>
-      callGateway<unknown>({
-        baseUrl,
-        path: requestPath,
-        credential,
-      });
     // A consignee may see an inbound shipment without access to the warehouse.
     if (
       scope === 'warehouse' &&
@@ -272,9 +264,9 @@ async function read<S extends z.ZodTypeAny>(
     ) {
       return { kind: 'FORBIDDEN' };
     }
-    const response = await get(path);
+    const response = await callGateway<unknown>({ baseUrl, path, credential });
 
-    if (!(await matchesRequest(response.data, credential.organizationId, get))) {
+    if (!matchesRequest(response.data, credential.organizationId)) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const parsed = schema.safeParse(response.data);
@@ -413,37 +405,38 @@ export function fetchShipment(
   );
 }
 
-export function fetchShipmentTracking(
+export async function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
   shipment?: Readonly<z.input<typeof shipmentSchema>>,
 ): Promise<ReadResult<ShipmentTracking>> {
-  const visibility = shipmentVisibility(sessionRoles(session));
-  const path = `/v1/shipments/${encodeURIComponent(shipmentId)}`;
-  // Both paths require the same validated detail. Snapshot it before I/O
-  // and never replace a malformed page result with a different response.
-  const supplied = shipment === undefined ? undefined : shipmentSchema.safeParse(shipment);
-  const tracking = `${path}/tracking`;
-  return read('shipment', session, tracking, trackingSchema, async (body, tenant, get) => {
+  // Bind both reads to one credential and check detail before requesting tracking.
+  const pinned = { ...session };
+  const credential = tenantCredential(pinned);
+  let detail: ShipmentSummary;
+  if (shipment === undefined) {
+    const result = await fetchShipment(pinned, shipmentId);
+    if (result.kind !== 'OK') return result;
+    detail = result.data;
+  } else {
+    // Snapshot the supplied detail. Never replace a rejected result with another lookup.
+    const supplied = shipmentSchema.safeParse(shipment);
+    if (!supplied.success || !matchesShipmentRequest(pinned, shipmentId, supplied.data)) {
+      return { kind: 'NOT_FOUND' };
+    }
+    detail = supplied.data;
+  }
+
+  const path = `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`;
+  return read('shipment', pinned, path, trackingSchema, (body, tenant) => {
     const item = trackingIdentity.safeParse(body);
     if (!item.success || item.data.shipmentId !== shipmentId) return false;
     const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
-    const possibleOrigin =
-      visibility.origin && (organizationId === undefined || organizationId === tenant);
-    const possibleConsignee = visibility.consignee && consigneeOrganizationId === tenant;
-    if (!possibleOrigin && !possibleConsignee) return false;
-
-    let detail = supplied;
-    if (detail === undefined) {
-      const response = await get(path);
-      detail = shipmentSchema.safeParse(response.data);
-    }
     return (
-      detail.success &&
-      matchesShipmentIdentity(detail.data, shipmentId, tenant, visibility) &&
-      (organizationId === undefined || organizationId === detail.data.organizationId) &&
-      detail.data.originWarehouseId === originWarehouseId &&
-      detail.data.consigneeOrganizationId === consigneeOrganizationId
+      tenant === credential.organizationId &&
+      (organizationId === undefined || organizationId === detail.organizationId) &&
+      detail.originWarehouseId === originWarehouseId &&
+      detail.consigneeOrganizationId === consigneeOrganizationId
     );
   });
 }

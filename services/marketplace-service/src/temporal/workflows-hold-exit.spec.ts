@@ -176,7 +176,7 @@ describe('a hold refused after a lost answer (#812)', () => {
         return state.status;
       },
       markCancelled: () => (state.status = 'CANCELLED'),
-      recordReminder: () => undefined,
+      recordReminder: () => true,
       noteReleaseUnconfirmed: () => undefined,
       noteEconomicCallUnconfirmed: () => undefined,
       ...acts(state, { rounds }),

@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -195,6 +196,7 @@ describe('economic edge cases', () => {
 
       rule = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -229,6 +231,7 @@ describe('economic edge cases', () => {
     it('is refused when it would close before it opened', async () => {
       const response = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -258,6 +261,7 @@ describe('economic edge cases', () => {
     it('is closed from now on, never repriced, and never deleted', async () => {
       const created = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 100 })
         .expect(201);
@@ -265,6 +269,7 @@ describe('economic edge cases', () => {
 
       const closed = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: inAnHour })
         .expect(200);
@@ -274,6 +279,7 @@ describe('economic edge cases', () => {
       // already charged references this row, so it is never removed.
       const reopened = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: null })
         .expect(200);
@@ -282,6 +288,7 @@ describe('economic edge cases', () => {
       // A close in the past would drop the rule for work it already covered.
       const backdated = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString() })
         .expect(422);
@@ -290,6 +297,7 @@ describe('economic edge cases', () => {
       // The rate is fixed once the rule exists: a new rate is a new rule.
       const repriced = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ rateBasisPoints: 175 })
         .expect(400);
@@ -300,6 +308,7 @@ describe('economic edge cases', () => {
       const before = Date.now();
       const relabelled = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE', label: 'بازبینی‌شده' })
         .expect(200);
@@ -314,6 +323,7 @@ describe('economic edge cases', () => {
       // A rule inserted into the past would reprice what occurred there.
       const backdated = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: org,
@@ -329,11 +339,13 @@ describe('economic edge cases', () => {
       // new one may start; ended in its turn, it is past moving.
       const ended = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 90 })
         .expect(201);
       await request(http)
         .patch(`/v1/commissions/rules/${ended.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE' })
         .expect(200);
@@ -342,6 +354,7 @@ describe('economic edge cases', () => {
       // under this one.
       const reopened = await request(http)
         .patch(`/v1/commissions/rules/${ended.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: null })
         .expect(422);
@@ -351,6 +364,7 @@ describe('economic edge cases', () => {
     it('answers 404 for a rule that does not exist', async () => {
       await request(http)
         .patch('/v1/commissions/rules/CMR_0000000000000000000000000')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE' })
         .expect(404);
@@ -359,6 +373,7 @@ describe('economic edge cases', () => {
     it('lists enabled rules when no type is named', async () => {
       const partsRule = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ organizationId: org, businessLine: 'PARTS', rateBasisPoints: 100 })
         .expect(201);
@@ -574,6 +589,7 @@ describe('economic edge cases', () => {
 
       const rule = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: org,

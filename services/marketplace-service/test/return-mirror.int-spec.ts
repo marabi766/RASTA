@@ -145,11 +145,17 @@ describe('return mirror (RUN-005 PR 3)', () => {
     await prisma.stop();
   });
 
-  function mirrorWith(rules: { partialDispatchAllowed: boolean }) {
+  function mirrorWith(
+    rules: { partialDispatchAllowed: boolean },
+    repository = new ReturnRepository(prisma),
+  ) {
     return new ReturnMirrorConsumer(
-      null,
+      // These database cases drive an enabled handler directly, without subscribing to Kafka.
+      () => {
+        throw new Error('Unexpected broker subscription in a direct delivery test');
+      },
       prisma,
-      new ReturnRepository(prisma),
+      repository,
       wiring.events,
       rules,
       silent,
@@ -391,6 +397,60 @@ describe('return mirror (RUN-005 PR 3)', () => {
   });
 
   describe('duplicates and order', () => {
+    it.each([1, 2])(
+      'rolls back a crossed buyer on read %i and accepts the original signal once',
+      async (phase) => {
+        const f = await authorizedReturn();
+        const other = await authorizedReturn({
+          parties: { buyer: tenants().other, supplier: f.supplier },
+        });
+        await deliver(event(other, 'DISPATCHED'));
+        const source = event(f, 'DISPATCHED');
+        const repository = new ReturnRepository(prisma);
+        const read = repository.findWithLines.bind(repository);
+        let calls = 0;
+        jest
+          .spyOn(repository, 'findWithLines')
+          .mockImplementation((id, tx, organizationId) =>
+            ++calls === phase
+              ? read(other.requestId, tx, other.buyer)
+              : read(id, tx, organizationId),
+          );
+        const consumer = mirrorWith(STRICT, repository);
+        const before = await stored(f);
+        await expect(deliver(source, consumer)).rejects.toThrow(
+          'Return mirror transition could not be verified',
+        );
+        expect(await stored(f)).toEqual(before);
+        expect(await history(f)).toHaveLength(2);
+        expect(await published(f)).toHaveLength(2);
+        expect(await published(other)).toHaveLength(3);
+        expect(await marked(source.eventId)).toBe(false);
+
+        await expect(deliver(source, consumer)).resolves.toBeUndefined();
+        await expect(deliver(source, consumer)).resolves.toBe('SKIPPED');
+        expect(await marked(source.eventId)).toBe(true);
+        expect(await stored(f)).toMatchObject({
+          status: 'IN_TRANSIT',
+          version: 3,
+          returnShipmentId: f.shipmentId,
+        });
+        expect(await history(f)).toHaveLength(3);
+        const events = await published(f);
+        expect(events).toHaveLength(3);
+        expect(events[2]).toMatchObject({
+          organizationId: f.buyer,
+          eventName: 'RETURN_IN_TRANSIT',
+        });
+        expect(body(events[2]!)).toMatchObject({
+          returnRequestId: f.requestId,
+          returnShipmentId: f.shipmentId,
+          returnVersion: 3,
+        });
+        expect(await published(other)).toHaveLength(3);
+      },
+    );
+
     it('applies a redelivered event once: one history row, one event, one marker', async () => {
       const f = await authorizedReturn();
       const dispatched = event(f, 'DISPATCHED');
@@ -506,7 +566,7 @@ describe('return mirror (RUN-005 PR 3)', () => {
       const f = await authorizedReturn();
       await expectRefused(
         event(f, 'DISPATCHED', { returnRequestId: `RET_${ulid()}` }),
-        DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+        DLQ_REASONS.SOURCE_UNCONFIRMED,
       );
     });
   });

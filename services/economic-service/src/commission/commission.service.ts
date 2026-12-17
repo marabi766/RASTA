@@ -16,6 +16,7 @@ import {
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
 import type { IdempotentAnswer } from '../shared/idempotency';
+import { toCommissionRuleView } from '../shared/views';
 import { formatMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
@@ -27,10 +28,17 @@ import { historyLineScope, transactionHistoryScope } from '../shared/history';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
 import type {
-  CommissionRuleView as RuleReceipt,
+  CommissionRuleView as RuleResponse,
   CreateCommissionRuleDto,
   UpdateCommissionRuleDto,
 } from './dto';
+
+// The actor is bound to the receipt digest, never exposed in the HTTP response.
+// updatedBy on the live rule can already belong to a later change.
+export interface CommissionRuleReceipt {
+  actor: string;
+  rule: RuleResponse;
+}
 
 /**
  * Commission: the rules, and what they produced (docs/10 § 10.7, ADR-023).
@@ -375,7 +383,7 @@ export class CommissionService {
    */
   async createRule(
     dto: CreateCommissionRuleDto,
-    answer?: IdempotentAnswer<{ actor: string; rule: CommissionRuleRow }>,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
   ): Promise<CommissionRuleRow> {
     const scope = {
       organizationId: dto.organizationId ?? null,
@@ -424,7 +432,7 @@ export class CommissionService {
           () => tx.commissionRule.create({ data }),
         );
         await this.recordRuleChange(tx, { rule: created, before: null, actor });
-        await answer?.respond(tx, { actor, rule: created });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(created) });
         return created;
       })
       .catch(overlapAsConflict);
@@ -463,7 +471,7 @@ export class CommissionService {
   async updateRule(
     id: string,
     dto: UpdateCommissionRuleDto,
-    answer?: IdempotentAnswer<{ actor: string; rule: CommissionRuleRow }>,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
   ): Promise<CommissionRuleRow> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
@@ -502,7 +510,7 @@ export class CommissionService {
         );
 
         await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
-        await answer?.respond(tx, { actor, rule: updated });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(updated) });
         return updated;
       })
       .catch(overlapAsConflict);
@@ -536,37 +544,51 @@ export class CommissionService {
     });
   }
 
-  private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
-    const { lines, types } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
-    return { lines, types: types.filter((type) => type !== 'WALLET_TOP_UP') };
-  }
-
-  /** Recheck the immutable scope under today's profile. Later edits must not replace the original answer. */
-  async authorizeRuleReplay(stored: RuleReceipt | undefined, target?: string): Promise<void> {
+  /** Recheck the immutable scope, never reapply effective-date logic to a retry. */
+  async authorizeRuleReplay(
+    target: CreateCommissionRuleDto | string,
+    receipt: CommissionRuleReceipt | undefined,
+  ): Promise<string> {
+    const rule = receipt?.rule;
     if (
-      !stored ||
-      typeof stored.id !== 'string' ||
-      (target !== undefined && stored.id !== target) ||
-      (stored.organizationId !== null && typeof stored.organizationId !== 'string')
+      typeof receipt?.actor !== 'string' ||
+      !receipt.actor ||
+      typeof rule?.id !== 'string' ||
+      !rule.id ||
+      (rule.organizationId !== null && typeof rule.organizationId !== 'string')
     ) {
-      throw RastaError.internal('Invalid commission receipt target');
+      throw RastaError.internal('Missing commission rule receipt');
     }
-    const scope = await runUnscoped(
-      'SYSTEM_ADMIN manages platform and negotiated rules by exact scope',
-      () =>
-        this.prisma.client.commissionRule.findFirst({
-          where: { id: stored.id, organizationId: stored.organizationId },
-          select: { organizationId: true, businessLine: true, transactionType: true },
-        }),
+    const matchesTarget =
+      typeof target === 'string'
+        ? target === rule.id
+        : (target.organizationId ?? null) === rule.organizationId &&
+          target.businessLine === rule.businessLine &&
+          (target.transactionType ?? null) === rule.transactionType;
+    if (!matchesTarget) {
+      throw RastaError.internal('Inconsistent commission rule target');
+    }
+    const scope = await runUnscoped('SYSTEM_ADMIN manages platform and organization rules', () =>
+      this.prisma.client.commissionRule.findUnique({
+        where: { id: rule.id, organizationId: rule.organizationId },
+        select: { organizationId: true, businessLine: true, transactionType: true },
+      }),
     );
     if (
       !scope ||
-      scope.businessLine !== stored.businessLine ||
-      scope.transactionType !== stored.transactionType
+      scope.organizationId !== rule.organizationId ||
+      scope.businessLine !== rule.businessLine ||
+      scope.transactionType !== rule.transactionType
     ) {
       throw RastaError.forbidden('Commission rule scope unavailable');
     }
     this.assertRuleEnabled(scope);
+    return receipt.actor;
+  }
+
+  private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
+    const { lines, types } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    return { lines, types: types.filter((type) => type !== 'WALLET_TOP_UP') };
   }
 
   /** ADR-045: every specified dimension must be enabled, including on legacy rules. */

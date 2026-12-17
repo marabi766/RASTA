@@ -17,6 +17,14 @@ import type { WebSession } from './session';
 import { signedTopUp } from '@/test/top-up-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
+import WalletPage from '@/app/wallet/page';
+import { currentSession } from './current-session';
+import { restoreTopUp } from './top-up-request';
+
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('./top-up-request', () => ({ restoreTopUp: jest.fn() }));
+
+
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN']);
 
@@ -83,7 +91,80 @@ const WALLET = {
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
+const HOLD = {
+  id: 'HLD_1',
+  walletId: WALLET.id,
+  amountMinor: '200000',
+  currency: WALLET.currency,
+  status: 'ACTIVE',
+  reference: 'ORD_1',
+  referenceType: 'ORDER',
+  placedAt: '2026-02-01T00:00:00.000Z',
+};
+
+const MAX_MINOR = '9223372036854775807';
+const OVER_MAX = '9223372036854775808';
+
 describe('the wallet', () => {
+  it.each([
+    ['0', '0', '0'],
+    [MAX_MINOR, MAX_MINOR, '0'],
+    [MAX_MINOR, '0', MAX_MINOR],
+    [MAX_MINOR, '1', '9223372036854775806'],
+  ])('preserves exact balances for %s minus %s', async (ledger, pending, available) => {
+    const wallet = {
+      ...WALLET,
+      ledgerBalanceMinor: ledger,
+      pendingBalanceMinor: pending,
+      availableBalanceMinor: available,
+    };
+    expect(await withFetch(answering(wallet).impl, () => fetchWallet(SESSION))).toEqual({
+      kind: 'OK',
+      data: wallet,
+    });
+  });
+
+  it.each([
+    ['inflated available', '100', '10', '900'],
+    ['one unit off above safe integer precision', MAX_MINOR, '1', MAX_MINOR],
+    ['negative ledger', '-1', '0', '-1'],
+    ['negative pending', '100', '-1', '101'],
+    ['overdrawn wallet', '100', '101', '-1'],
+    ['overflowing ledger', OVER_MAX, '1', MAX_MINOR],
+    ['fractional ledger', '100.5', '10', '90'],
+    ['fractional pending', '100', '10.5', '90'],
+    ['fractional available', '100', '10', '90.5'],
+    ['blank', '100', '', '100'],
+    ['hexadecimal', '100', '0xa', '90'],
+    ['padded', '100', '010', '90'],
+    ['JSON number', 100, '10', '90'],
+  ])('returns only MALFORMED and correlation for %s', async (_, ledger, pending, available) => {
+    const { impl } = answering({
+      ...WALLET,
+      ledgerBalanceMinor: ledger,
+      pendingBalanceMinor: pending,
+      availableBalanceMinor: available,
+    });
+    expect(await withFetch(impl, () => fetchWallet(SESSION))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('rejects unsupported currencies even if the request and response match', async () => {
+    const usd = { ...WALLET, currency: 'USD' };
+    const { impl, urls } = answering(usd);
+    expect(await withFetch(impl, () => fetchWallet(SESSION, 'USD'))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+    expect(new URL(urls[0]!).searchParams.get('currency')).toBe('USD');
+    expect(await withFetch(answering(WALLET).impl, () => fetchWallet(SESSION, 'USD'))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it.each([
     ['0', '0', '0'],
     ['100', '100', '0'],
@@ -200,6 +281,41 @@ describe('escrow holds', () => {
     expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
   });
 
+  it.each(['1', MAX_MINOR])('accepts a positive hold of %s minor units', async (amountMinor) => {
+    const hold = { ...HOLD, amountMinor };
+    const { impl } = answering({ items: [hold] });
+    expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+      kind: 'OK',
+      data: { items: [{ ...hold, resolvedAt: null, resolutionNote: null }] },
+    });
+  });
+
+  it.each(['0', '-1', '1.5', '1e3', ' 1', '01', OVER_MAX, '9'.repeat(100), 1])(
+    'rejects the entire holds page for invalid amount %p',
+    async (amountMinor) => {
+      const { impl } = answering({ items: [HOLD, { ...HOLD, id: 'HLD_00000000000000000000000002', amountMinor }] });
+      expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('rejects an unsupported hold currency even if explicitly selected', async () => {
+    const usd = { ...HOLD, currency: 'USD' };
+    const { impl } = answering({ items: [usd] });
+    expect(
+      await withFetch(impl, () => fetchHolds(SESSION, WALLET.id, 'ACTIVE', 'USD')),
+    ).toMatchObject({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+    expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('reads holds through the requested wallet’s endpoint', async () => {
     const { impl, urls } = answering({ items: [hold] });
     const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
@@ -224,6 +340,89 @@ describe('escrow holds', () => {
     expect(new URL(urls2[0]!).searchParams.get('status')).toBe('ACTIVE');
   });
 });
+
+
+describe('wallet page response isolation', () => {
+  const refreshed = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_2', ['ORGANIZATION_ADMIN'], {
+      org_ids: ['ORG_1', 'ORG_2'],
+      org_roles: ['ORG_1:ORGANIZATION_ADMIN', 'ORG_2:ORGANIZATION_ADMIN'],
+    }),
+  };
+  const walletPath = '/v1/wallets/me?currency=IRR';
+  const holdsPath = `/v1/wallets/${WALLET.id}/holds`;
+
+  it('accepts each organization’s wallet under its own pin with the same refreshed token', async () => {
+    for (const wallet of [WALLET, { ...WALLET, id: 'WLT_00000000000000000000000002', organizationId: 'ORG_2' }]) {
+      const { organizationId } = wallet;
+      const { impl } = answering(wallet);
+      expect(await withFetch(impl, () => fetchWallet({ ...refreshed, organizationId }))).toEqual({
+        kind: 'OK',
+        data: wallet,
+      });
+    }
+  });
+
+  it.each([
+    [
+      'foreign USD wallet on an IRR request',
+      SESSION,
+      { ...WALLET, organizationId: 'ORG_2', currency: 'USD' },
+    ],
+    [
+      'token default differs from the session pin',
+      refreshed,
+      { ...WALLET, organizationId: 'ORG_2' },
+    ],
+    ['previous wallet after a switch', { ...refreshed, organizationId: 'ORG_2' }, WALLET],
+    ['wrong currency', SESSION, { ...WALLET, currency: 'USD' }],
+    ['inconsistent balances', SESSION, { ...WALLET, availableBalanceMinor: '900000' }],
+    ['fractional balance', SESSION, { ...WALLET, pendingBalanceMinor: '1.5' }],
+    ['fractional hold in mixed holds', SESSION, WALLET, { amountMinor: '1.5' }],
+    ['wrong wallet in mixed holds', SESSION, WALLET, { walletId: 'WLT_00000000000000000000000002' }],
+    ['wrong currency in mixed holds', SESSION, WALLET, { currency: 'USD' }],
+  ] as const)(
+    'stops all further reads and top-up restoration on %s',
+    async (...[, session, wallet, mismatch]) => {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      jest.mocked(restoreTopUp).mockClear();
+      const paths: string[] = [];
+      const organizations: (string | null)[] = [];
+      let correlationId: string | null = null;
+      const gateway: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        paths.push(url.pathname + url.search);
+        const headers = new Headers(init?.headers);
+        organizations.push(headers.get('x-organization-id'));
+        correlationId = headers.get('x-correlation-id');
+        return Response.json(
+          paths.length === 1
+            ? wallet
+            : {
+                items: [HOLD, { ...HOLD, id: 'HLD_2', ...mismatch }, { ...HOLD, id: 'HLD_3' }],
+              },
+        );
+      };
+
+      const page = await withFetch(gateway, () =>
+        WalletPage({ searchParams: Promise.resolve({}) }),
+      );
+      expect(paths).toEqual(mismatch ? [walletPath, holdsPath] : [walletPath]);
+      expect(organizations).toEqual(paths.map(() => session.organizationId));
+      expect(restoreTopUp).not.toHaveBeenCalled();
+      expect(correlationId).toBeTruthy();
+      // The error shell must not schedule an organization lookup during rendering.
+      expect(page.props.topBar.props.organizationName).toBe('سازمان فعال');
+      expect(page.props.children.props).toEqual({
+        title: expect.any(String),
+        code: 'CONTRACT_MISMATCH',
+        correlationId,
+      });
+    },
+  );
+});
+
 
 describe('wallet top-up', () => {
   const request = { amountMinor: '50000' };
@@ -546,6 +745,67 @@ describe('transaction history', () => {
     counterpartyOrganizationId: payer,
   };
   const foreign = { ...incoming, id: 'TXN-TEST-3', counterpartyOrganizationId: 'ORG-TEST-C' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+  it.each([false, true])(
+    'rejects an entire mixed page including its cursor (incoming %s)',
+    async (includeIncoming) => {
+      const { impl } = answering({
+        items: [outgoing, foreign],
+        nextCursor: foreign.id,
+        hasMore: true,
+      });
+      expect(await withFetch(impl, () => fetchTransactions(reader, { includeIncoming }))).toEqual(
+        malformed,
+      );
+    },
+  );
+
+  it('requires explicit incoming scope even for platform readers', async () => {
+    const session = { ...reader, accessToken: actingAccessToken('ORG-TEST-A', ['UNION_ADMIN']) };
+    const { impl, urls } = answering({ items: [outgoing, incoming], nextCursor: null, hasMore: false });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
+    expect(new URL(urls[0]!).searchParams.has('includeIncoming')).toBe(false);
+    const result = await withFetch(impl, () =>
+      fetchTransactions(session, { includeIncoming: true }),
+    );
+    expect(new URL(urls[1]!).searchParams.get('includeIncoming')).toBe('true');
+    expect(result).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: 'TXN-TEST-1' }, { id: 'TXN-TEST-2' }] },
+    });
+  });
+
+  it('rejects an outgoing page from the previous pin even when the new tenant is payee', async () => {
+    const accessToken = actingAccessToken('ORG-TEST-A', [], {
+      org_ids: ['ORG-TEST-A', 'ORG-TEST-B'],
+      org_roles: ['ORG-TEST-A:ORGANIZATION_ADMIN', 'ORG-TEST-B:ORGANIZATION_ADMIN'],
+    });
+    const session = { ...reader, accessToken, organizationId: 'ORG-TEST-B' };
+    const { impl } = answering({ items: [{ ...outgoing, counterpartyOrganizationId: other }], nextCursor: null, hasMore: false });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
+    expect(
+      (await withFetch(impl, () => fetchTransactions(session, { includeIncoming: true }))).kind,
+    ).toBe('OK');
+  });
+
+  it('rejects missing payer evidence', async () => {
+    const { impl } = answering({ items: [{ ...incoming, organizationId: undefined }], nextCursor: null, hasMore: false });
+    expect(
+      await withFetch(impl, () => fetchTransactions(reader, { includeIncoming: true })),
+    ).toEqual(malformed);
+  });
+
+  it('vetoes an auditor even with a platform grant', async () => {
+    const session = {
+      ...reader,
+      accessToken: actingAccessToken('ORG-TEST-A', ['AUDITOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+    };
+    const { impl, urls } = answering({ items: [outgoing], nextCursor: null, hasMore: false });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toHaveLength(0);
+  });
+
   const platformAdmin = {
     ...reader,
     accessToken: actingAccessToken(payer, ['OPERATOR'], {

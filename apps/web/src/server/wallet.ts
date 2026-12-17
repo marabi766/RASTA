@@ -40,13 +40,13 @@ const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
 // Bound the input before converting it to bigint, including on malformed reads.
 const boundedMinor = z
   .string()
-  .max(MAX_AMOUNT_MINOR.toString().length)
-  .regex(/^(0|[1-9]\d*)$/)
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true })
   .pipe(amountMinorSchema);
 const boundedPositiveMinor = boundedMinor.refine((value) => value !== '0');
 const boundedSignedMinor = z
   .string()
-  .max(MIN_SIGNED_AMOUNT_MINOR.toString().length)
+  .max(MIN_SIGNED_AMOUNT_MINOR.toString().length, { abort: true })
   .pipe(signedAmountMinorSchema);
 
 const balancesSchema = z
@@ -199,14 +199,18 @@ export function fetchHolds(
   session: WebSession,
   walletId: string,
   status?: string,
+  currency = IRR.code,
 ): Promise<ReadResult<HoldsPage>> {
   const params = new URLSearchParams();
+  if (!walletIdSchema.safeParse(walletId).success) return Promise.resolve({ kind: 'FORBIDDEN' });
   if (status) params.set('status', status);
   const query = params.toString();
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    () => holdsPageSchema.refine(({ items }) => items.every((hold) => hold.walletId === walletId)),
+    () => holdsPageSchema.refine(({ items }) =>
+      items.every((hold) => hold.walletId === walletId && hold.currency === currency),
+    ),
   );
 }
 
@@ -253,7 +257,8 @@ export function fetchPaymentProvider(
 
 // Only a capture from the enabled MVP provider confirms this write. A contradictory
 // 2xx must stay unresolved, even if the credit has already been posted.
-const topUpReceipt = providerSchema.extend({
+const topUpReceipt = z.strictObject({
+  ...providerSchema.shape,
   receiptProof: topUpReceiptProof.schema,
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: boundedPositiveMinor,
@@ -382,6 +387,8 @@ export async function topUpWallet(
       .refine(
         (receipt) =>
           organizationId !== null &&
+          !!session.subject &&
+          !!session.accessToken &&
           receipt.amountMinor === amountMinor &&
           (receipt.organizationId === undefined || receipt.organizationId === organizationId) &&
           (receipt.walletId === undefined || receipt.walletId === walletId) &&

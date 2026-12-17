@@ -3,9 +3,9 @@ import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
 import { PrismaClient } from '../src/generated/prisma';
-import { orderEnvironment, seedHeldOrder } from './historical-order';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
 import { aroundCommissionHistory, cleanup, id, ownerDatabaseUrl, wire } from './helpers';
+import { orderEnvironment, seedHeldOrder } from './historical-order';
 
 /**
  * What was in force at an instant stays what it was (docs/23 D-057; Codex
@@ -20,6 +20,7 @@ import { aroundCommissionHistory, cleanup, id, ownerDatabaseUrl, wire } from './
  *    pricing recorded with its source fact, whatever is written afterwards.
  *  - **F3** A parts order placed before the rollout and recorded after
  *    it is priced as it was before business lines.
+ *  - **F3** Historical maintenance pricing respects the business-line cutover.
  *  - **R1** (round 2) A change that waited for its row or its scope is decided
  *    by the clock once it holds them, not when its transaction began — in the
  *    service and in the trigger.
@@ -34,6 +35,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
   const payer = apiTenant('CPI-PAYER');
   const payee = apiTenant('CPI-PAYEE');
+  const workshop = apiTenant('CPI-WORKSHOP');
   const legacyPayee = apiTenant('CPI-LEGACY');
   const rolling = apiTenant('CPI-ROLLING');
   const fixed = apiTenant('CPI-FIXED');
@@ -74,23 +76,27 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
   async function createHeld(
     label: string,
-    counterpartyOrganizationId: string,
-    occurredAt?: Date,
+    body: Pick<
+      Parameters<typeof seedHeldOrder>[1],
+      'transactionType' | 'businessLine' | 'occurredAt' | 'counterpartyOrganizationId'
+    >,
   ): Promise<string> {
-    const { id: transactionId } = await seedHeldOrder(harness.prisma, {
+    const order = await seedHeldOrder(harness.prisma, {
+      ...body,
       organizationId: payer,
-      counterpartyOrganizationId,
       grossAmountMinor: GROSS,
-      transactionType: 'MARKETPLACE_ORDER',
-      businessLine: 'PARTS',
-      occurredAt: occurredAt ?? (await databaseClock()),
+      occurredAt: body.occurredAt ?? (await databaseClock()),
     });
+    await authorise(label, order.id);
+    return order.id;
+  }
+
+  async function authorise(label: string, transactionId: string): Promise<void> {
     await request(http)
       .post(`/v1/transactions/${transactionId}/authorise-settlement`)
       .set('authorization', as(payer))
       .set('idempotency-key', id(`cpi-${label}-auth`))
       .expect(200);
-    return transactionId;
   }
 
   async function settle(label: string, payerOrg: string, transactionId: string) {
@@ -105,12 +111,16 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
   const transactionRow = (transactionId: string) =>
     runUnscoped('the suite reads the obligation it asserts on', () =>
-      harness.prisma.client.transaction.findUniqueOrThrow({ where: { id: transactionId } }),
+      harness.prisma.client.transaction.findUniqueOrThrow({
+        where: { id: transactionId, organizationId: payer },
+      }),
     );
 
-  const commissionOf = (transactionId: string) =>
+  const commissionOf = (transactionId: string, organizationId = payee) =>
     runUnscoped('the suite reads the charge it asserts on', () =>
-      harness.prisma.client.commission.findFirstOrThrow({ where: { transactionId } }),
+      harness.prisma.client.commission.findFirstOrThrow({
+        where: { transactionId, organizationId },
+      }),
     );
 
   const activeRules = (where: Record<string, unknown>) =>
@@ -202,6 +212,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
   const recipients = [
     payee,
     legacyPayee,
+    workshop,
     rolling,
     fixed,
     unpriced,
@@ -241,7 +252,9 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
     if (platformRules.length > 0) {
       // Started rules are history at the database (#1016 r1 F1): removed around that guard.
       await aroundCommissionHistory((tx) =>
-        tx.commissionRule.deleteMany({ where: { id: { in: platformRules } } }),
+        tx.commissionRule.deleteMany({
+          where: { organizationId: null, id: { in: platformRules } },
+        }),
       );
     }
     await owner.$disconnect();
@@ -295,7 +308,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
     it('lets one of six concurrent creates for one tenant scope through; the rest are 409', async () => {
       const answers = await Promise.all(
         [100, 200, 300, 400, 500, 600].map((rateBasisPoints) =>
-          createRule({ organizationId: payee, businessLine: 'PARTS', rateBasisPoints }),
+          createRule({ organizationId: payer, businessLine: 'PARTS', rateBasisPoints }),
         ),
       );
       const statuses = answers.map((answer) => answer.status).sort();
@@ -304,7 +317,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         expect(refused.body.code).toBe('CONFLICT');
       }
       expect(
-        await activeRules({ organizationId: payee, businessLine: 'PARTS', transactionType: null }),
+        await activeRules({ organizationId: payer, businessLine: 'PARTS', transactionType: null }),
       ).toBe(1);
     });
 
@@ -331,20 +344,20 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
     it('lets a successor start where its predecessor ends, and a narrower rule overlap a wider one', async () => {
       const end = new Date(Date.now() + 2 * HOUR).toISOString();
       const first = await createRule({
-        organizationId: payee,
+        organizationId: payer,
         businessLine: 'INSURANCE',
         rateBasisPoints: 100,
         validTo: end,
       }).expect(201);
       await createRule({
-        organizationId: payee,
+        organizationId: payer,
         businessLine: 'INSURANCE',
         rateBasisPoints: 150,
         validFrom: end,
       }).expect(201);
       // Different specificities overlap by design: the narrower one wins (selectRule).
       await createRule({
-        organizationId: payee,
+        organizationId: payer,
         businessLine: 'INSURANCE',
         transactionType: 'MARKETPLACE_ORDER',
         rateBasisPoints: 175,
@@ -391,7 +404,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
     it('is refused by the database for an INSERT that goes around the API', async () => {
       await createRule({
         organizationId: overlap,
-        businessLine: 'PARTS',
+        businessLine: 'PROCUREMENT',
         rateBasisPoints: 100,
       }).expect(201);
       await expect(
@@ -399,7 +412,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
           `INSERT INTO commission_rule
              (id, organization_id, business_line, rate_basis_points, valid_from, status,
               created_by, updated_by, updated_at)
-           VALUES ($1, $2, 'PARTS', 900, commission_rule_scope_change($2, 'PARTS', NULL), 'ACTIVE',
+           VALUES ($1, $2, 'PROCUREMENT', 900, commission_rule_scope_change($2, 'PROCUREMENT', NULL), 'ACTIVE',
                    'itest-owner', 'itest-owner', now())`,
           `CMR_${ulid()}`,
           overlap,
@@ -438,7 +451,11 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         businessLine: 'PARTS',
         rateBasisPoints: 100,
       }).expect(201);
-      const underFirst = await createHeld('rolling-1', rolling);
+      const underFirst = await createHeld('parts-1', {
+        counterpartyOrganizationId: rolling,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+      });
       expect(await transactionRow(underFirst)).toMatchObject({
         pricingOutcome: 'RULE_APPLIED',
         pricingRuleId: first.body.id,
@@ -455,56 +472,75 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         businessLine: 'PARTS',
         rateBasisPoints: 700,
       }).expect(201);
-      const underSecond = await createHeld('rolling-2', rolling);
-      await settle('rolling-1', payer, underFirst);
-      await settle('rolling-2', payer, underSecond);
-      expect(await commissionOf(underFirst)).toMatchObject({
+      const underSecond = await createHeld('parts-2', {
+        counterpartyOrganizationId: rolling,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+      });
+
+      await settle('parts-1', payer, underFirst);
+      await settle('parts-2', payer, underSecond);
+      expect(await commissionOf(underFirst, rolling)).toMatchObject({
         ruleId: first.body.id,
         rateBasisPoints: 100,
         amountMinor: 10_000n,
       });
-      expect(await commissionOf(underSecond)).toMatchObject({
+      expect(await commissionOf(underSecond, rolling)).toMatchObject({
         ruleId: second.body.id,
         rateBasisPoints: 700,
         amountMinor: 70_000n,
       });
     });
 
-    it('does not reprice a recorded obligation with a rule inserted into its past around the API', async () => {
-      const rule = await createRule({
-        organizationId: fixed,
-        businessLine: 'PARTS',
-        rateBasisPoints: 200,
-      }).expect(201);
-      const recorded = await createHeld('fixed', fixed);
-      // Narrower, so it would win a selection made now — and backdated a day. The database refuses
-      // that INSERT now (guards-read-committed.int-spec.ts, #1016 r1 F1); planted around it, the
-      // recorded pricing still holds.
-      await aroundCommissionHistory((tx) =>
-        tx.$executeRawUnsafe(
-          `INSERT INTO commission_rule
-           (id, organization_id, business_line, transaction_type, rate_basis_points, valid_from,
-            status, created_by, updated_by, updated_at)
-         VALUES ($1, $2, 'PARTS', 'MARKETPLACE_ORDER', 5000,
-                 (now() AT TIME ZONE 'UTC') - interval '1 day', 'ACTIVE',
-                 'itest-owner', 'itest-owner', now())`,
-          `CMR_${ulid()}`,
-          fixed,
-        ),
-      );
+    it.each(['PARTS', 'INSURANCE'] as const)(
+      'does not reprice a recorded %s obligation with a rule inserted into its past around the API',
+      async (businessLine) => {
+        const rule = await createRule({
+          organizationId: fixed,
+          businessLine,
+          rateBasisPoints: 200,
+        }).expect(201);
+        const recorded = await createHeld(businessLine, {
+          counterpartyOrganizationId: fixed,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine,
+        });
 
-      await settle('fixed', payer, recorded);
-      expect(await commissionOf(recorded)).toMatchObject({
-        ruleId: rule.body.id,
-        rateBasisPoints: 200,
-        amountMinor: 20_000n,
-      });
-    });
+        // Narrower, so it would win a selection made now — and backdated a day. The database refuses
+        // that INSERT now (guards-read-committed.int-spec.ts, #1016 r1 F1); planted around it, the
+        // recorded pricing still holds.
+        await aroundCommissionHistory((tx) =>
+          tx.$executeRawUnsafe(
+            `INSERT INTO commission_rule
+             (id, organization_id, business_line, transaction_type, rate_basis_points, valid_from,
+              status, created_by, updated_by, updated_at)
+           VALUES ($1, $2, $3::"BusinessLine", 'MARKETPLACE_ORDER', 5000,
+                   (now() AT TIME ZONE 'UTC') - interval '1 day', 'ACTIVE',
+                   'itest-owner', 'itest-owner', now())`,
+            `CMR_${ulid()}`,
+            fixed,
+            businessLine,
+          ),
+        );
+
+        await settle(businessLine, payer, recorded);
+        expect(await commissionOf(recorded, fixed)).toMatchObject({
+          ruleId: rule.body.id,
+          rateBasisPoints: 200,
+          amountMinor: 20_000n,
+        });
+      },
+    );
 
     it('keeps NO_ACTIVE_RULE for an obligation no rule priced, when a rule appears later', async () => {
       // Occurs an hour ahead: a rule created afterwards would cover it, so only
       // the pricing recorded with the fact keeps it unpriced.
-      const recorded = await createHeld('no-rule', unpriced, new Date(Date.now() + HOUR));
+      const recorded = await createHeld('no-rule', {
+        counterpartyOrganizationId: unpriced,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        occurredAt: new Date((await databaseClock()).getTime() + HOUR),
+      });
       expect(await transactionRow(recorded)).toMatchObject({
         pricingOutcome: 'NO_ACTIVE_RULE',
         pricingRuleId: null,
@@ -519,7 +555,7 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
       const settled = await settle('no-rule', payer, recorded);
       expect(settled.commissionOutcome).toBe('NO_ACTIVE_RULE');
-      expect(await commissionOf(recorded)).toMatchObject({
+      expect(await commissionOf(recorded, unpriced)).toMatchObject({
         outcome: 'NO_ACTIVE_RULE',
         ruleId: null,
         amountMinor: 0n,
@@ -554,11 +590,8 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         ),
       ).rejects.toThrow(/never in the past/);
 
-      const { id: recorded } = await seedHeldOrder(harness.prisma, {
-        organizationId: payer,
+      const recorded = await createHeld('procurement', {
         counterpartyOrganizationId: payee,
-        grossAmountMinor: GROSS,
-        occurredAt: await databaseClock(),
         transactionType: 'PROCUREMENT_ORDER',
         businessLine: 'PROCUREMENT',
       });
@@ -607,9 +640,20 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
       if (!cutover) throw new Error('Missing pricing cutover');
       const recordedBefore = await transactionRow(
-        await createHeld('parts-before', legacyPayee, new Date(cutover.at.getTime() - HOUR)),
+        await createHeld('parts-before', {
+          counterpartyOrganizationId: legacyPayee,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
+          occurredAt: new Date(cutover.at.getTime() - HOUR),
+        }),
       );
-      const recordedAfter = await transactionRow(await createHeld('parts-after', legacyPayee));
+      const recordedAfter = await transactionRow(
+        await createHeld('parts-after', {
+          counterpartyOrganizationId: legacyPayee,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
+        }),
+      );
       expect(recordedBefore).toMatchObject({
         businessLine: 'PARTS',
         pricingRuleId: legacyId,
@@ -621,15 +665,77 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
 
       await settle('parts-before', payer, recordedBefore.id);
       await settle('parts-after', payer, recordedAfter.id);
-      expect(await commissionOf(recordedBefore.id)).toMatchObject({
+      expect(await commissionOf(recordedBefore.id, legacyPayee)).toMatchObject({
         ruleId: legacyId,
         businessLine: 'PARTS',
         amountMinor: 30_000n,
       });
-      expect(await commissionOf(recordedAfter.id)).toMatchObject({
+      expect(await commissionOf(recordedAfter.id, legacyPayee)).toMatchObject({
         ruleId: line.body.id,
         businessLine: 'PARTS',
         amountMinor: 12_000n,
+      });
+    });
+
+    it('uses the type-only rule before the cutover and the line rule afterwards', async () => {
+      const [cutover] = await owner.$queryRawUnsafe<{ at: Date }[]>(
+        `SELECT line_pricing_from AS at FROM commission_pricing_cutover`,
+      );
+      expect(cutover?.at).toBeInstanceOf(Date);
+
+      // In force before the deployment: the workshop's type-only rule, planted in the past around
+      // the database's refusal (#1016 r1 F1).
+      const legacyId = `CMR_${ulid()}`;
+      await aroundCommissionHistory((tx) =>
+        tx.$executeRawUnsafe(
+          `INSERT INTO commission_rule
+           (id, organization_id, business_line, transaction_type, rate_basis_points, valid_from,
+            status, created_by, updated_by, updated_at)
+         VALUES ($1, $2, NULL, 'MAINTENANCE_SERVICE', 300,
+                 (SELECT line_pricing_from FROM commission_pricing_cutover) - interval '30 days',
+                 'ACTIVE', 'itest-owner', 'itest-owner', now())`,
+          legacyId,
+          workshop,
+        ),
+      );
+      // Maintenance is now disabled. Restore its history without originating a new approval.
+      const line = await aroundCommissionHistory((tx) =>
+        tx.commissionRule.create({
+          data: {
+            id: id('CMR'),
+            organizationId: workshop,
+            businessLine: 'MAINTENANCE',
+            rateBasisPoints: 120,
+            validFrom: cutover!.at,
+            status: 'ACTIVE',
+            createdBy: 'itest',
+            updatedBy: 'itest',
+          },
+        }),
+      );
+
+      const { commissions } = wire(harness.prisma);
+      const price = (occurredAt: Date) =>
+        harness.prisma.transaction(async (tx) => {
+          const input = {
+            organizationId: workshop,
+            transactionType: 'MAINTENANCE_SERVICE',
+            businessLine: 'MAINTENANCE',
+            occurredAt,
+            grossAmountMinor: GROSS,
+            currency: 'IRR',
+          } as const;
+          const pricing = await commissions.pricingOf(tx, input);
+          const charge = await commissions.chargeFor(tx, { ...input, ...pricing });
+          return { pricing, charge };
+        });
+      expect(await price(new Date(cutover!.at.getTime() - HOUR))).toMatchObject({
+        pricing: { pricingOutcome: 'RULE_APPLIED', pricingRuleId: legacyId },
+        charge: { ruleId: legacyId, amountMinor: 30_000n },
+      });
+      expect(await price(await databaseClock())).toMatchObject({
+        pricing: { pricingOutcome: 'RULE_APPLIED', pricingRuleId: line.id },
+        charge: { ruleId: line.id, amountMinor: 12_000n },
       });
     });
 
@@ -735,14 +841,14 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
       const validFrom = new Date((await databaseClock()).getTime() + 1_000);
       // Another change to the same scope, holding it.
       const blocker = await hold(
-        `SELECT commission_rule_scope_change($1, 'PARTS'::"BusinessLine", NULL)::TEXT`,
-        clock,
+        `SELECT commission_rule_scope_change($1, 'PROCUREMENT'::"BusinessLine", NULL)::TEXT`,
+        closing,
       );
 
       const creating = tracked(
         createRule({
-          organizationId: clock,
-          businessLine: 'PARTS',
+          organizationId: closing,
+          businessLine: 'PROCUREMENT',
           rateBasisPoints: 100,
           validFrom: validFrom.toISOString(),
         }).then((r) => r),
@@ -798,22 +904,33 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
     ) {
       const blocker = await hold(`LOCK TABLE outbox_message IN SHARE MODE`);
       const changing = tracked(change());
-      await until('the change waits on the outbox', async () => (await waiting('outbox')) >= 1);
-
-      const consuming = tracked(
-        createHeld('race', counterpartyOrganizationId, await databaseClock()),
-      );
-      await until(
-        'the pricing waits, or is done',
-        async () =>
-          consuming.state.settled ||
-          (await waiting('advisory')) >= 1 ||
-          (await waiting('outbox')) >= 2,
-      );
-      await blocker.release();
-
-      const changed = await changing.result;
-      return { changed, recorded: await transactionRow(await consuming.result) };
+      let pricing: ReturnType<typeof tracked<{ id: string }>>;
+      try {
+        await until('the change waits on the outbox', async () => (await waiting('outbox')) >= 1);
+        pricing = tracked(
+          seedHeldOrder(harness.prisma, {
+            organizationId: payer,
+            counterpartyOrganizationId,
+            transactionType: 'MARKETPLACE_ORDER',
+            businessLine: 'PARTS',
+            grossAmountMinor: GROSS,
+            occurredAt: await databaseClock(),
+          }),
+        );
+        await until(
+          'the order waits on the pricing scope',
+          async () =>
+            pricing.state.settled ||
+            (await waiting('advisory')) >= 1 ||
+            (await waiting('outbox')) >= 2,
+        );
+        expect(pricing.state.settled).toBe(false);
+        expect(await waiting('advisory')).toBeGreaterThanOrEqual(1);
+      } finally {
+        await blocker.release();
+      }
+      const [changed, order] = await Promise.all([changing.result, pricing.result]);
+      return { changed, recorded: await transactionRow(order.id) };
     }
 
     it('does not bind an order to a rule a concurrent change ended before it occurred', async () => {
@@ -838,8 +955,9 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         pricingRuleId: recorded.pricingRuleId,
       });
 
+      await authorise('race-close', recorded.id);
       await settle('race-close', payer, recorded.id);
-      expect(await commissionOf(recorded.id)).toMatchObject({
+      expect(await commissionOf(recorded.id, closing)).toMatchObject({
         outcome: 'NO_ACTIVE_RULE',
         amountMinor: 0n,
       });
@@ -891,8 +1009,9 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
         pricingRuleId: recorded.pricingRuleId,
       });
 
+      await authorise('race-open', recorded.id);
       await settle('race-open', payer, recorded.id);
-      expect(await commissionOf(recorded.id)).toMatchObject({
+      expect(await commissionOf(recorded.id, opening)).toMatchObject({
         ruleId: changed.body.id,
         rateBasisPoints: 400,
         amountMinor: 40_000n,

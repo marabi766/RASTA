@@ -2,6 +2,7 @@ import {
   DLQ_REASONS,
   INVENTORY_RETURN_EVENTS,
   INVENTORY_RETURN_EVENT_SCHEMAS,
+  RETURN_SHIPMENT_AGGREGATE,
   type EventEnvelope,
   type InventoryReturnEventName,
   type ReturnShipmentDispatchedPayload,
@@ -113,6 +114,13 @@ export function mirrorStepOf(envelope: EventEnvelope): MirrorStep | null {
       'the envelope tenant is not the payload organizationId (ADR-061 § 5)',
     );
   }
+  if (
+    envelope.aggregateType !== RETURN_SHIPMENT_AGGREGATE ||
+    envelope.aggregateId !== payload.returnShipmentId ||
+    (envelope.streamKey !== undefined && envelope.streamKey !== payload.returnShipmentId)
+  ) {
+    throw refuse(DLQ_REASONS.SOURCE_UNCONFIRMED, envelope, 'shipment identity mismatch');
+  }
   const step = STEP_OF[envelope.eventName];
   if (payload.returnShipmentVersion !== step.seq) {
     // The schema's literal makes this unreachable; kept so a contract change cannot skew the map.
@@ -167,6 +175,29 @@ function stepReached(request: MirroredRequest): number {
 
 const PHYSICAL: readonly ReturnStatus[] = ['IN_TRANSIT', 'RECEIVED', 'INSPECTED', 'RESOLVED'];
 
+type MirrorIdentity = Pick<
+  MirroredRequest,
+  'id' | 'organizationId' | 'supplierOrganizationId' | 'orderId'
+>;
+
+/** Check the lock before loading buyer lines. A miss in the buyer's scope reveals no other tenant. */
+export function assertMirrorSource(
+  envelope: EventEnvelope,
+  step: MirrorStep,
+  request: MirrorIdentity | null,
+): asserts request is MirrorIdentity {
+  const payload = step.payload;
+  if (
+    !request ||
+    request.id !== payload.returnRequestId ||
+    request.supplierOrganizationId !== envelope.tenantId ||
+    request.organizationId !== payload.buyerOrganizationId ||
+    request.orderId !== payload.orderId
+  ) {
+    throw refuse(DLQ_REASONS.SOURCE_UNCONFIRMED, envelope, 'return request identity mismatch');
+  }
+}
+
 /**
  * Checks a step against the request it names (Q-133 (2)): it exists, its parties are the
  * event's, it was authorized and not withdrawn, the shipment is the one already on it, and —
@@ -183,24 +214,7 @@ export function decideMirror(
   rules: MirrorRules,
 ): MirrorDecision {
   const payload = step.payload;
-  if (!request) {
-    throw refuse(
-      DLQ_REASONS.BUSINESS_RULE_VIOLATION,
-      envelope,
-      `return request ${payload.returnRequestId} does not exist here`,
-    );
-  }
-  if (
-    request.supplierOrganizationId !== envelope.tenantId ||
-    request.organizationId !== payload.buyerOrganizationId ||
-    request.orderId !== payload.orderId
-  ) {
-    throw refuse(
-      DLQ_REASONS.SOURCE_UNCONFIRMED,
-      envelope,
-      `return request ${request.id} is not between the event's organizations or of its order`,
-    );
-  }
+  assertMirrorSource(envelope, step, request);
   if (request.status !== 'AUTHORIZED' && !PHYSICAL.includes(request.status)) {
     throw refuse(
       DLQ_REASONS.BUSINESS_RULE_VIOLATION,

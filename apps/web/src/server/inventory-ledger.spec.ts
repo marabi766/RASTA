@@ -117,7 +117,23 @@ describe('the ledger', () => {
     });
     expect(JSON.stringify(result)).not.toContain('USR_SECRET_PERSON');
     expect(JSON.stringify(result)).not.toContain('createdBy');
+    expect(JSON.stringify(result)).not.toContain('warehouseId');
   });
+
+  it.each(['WHS_OTHER', undefined])(
+    'discards the entire ledger page and cursor when a movement names warehouse %s',
+    async (warehouseId) => {
+      const { impl } = answering({
+        items: [MOVEMENT, { ...MOVEMENT, id: 'MOV_2', warehouseId }],
+        nextCursor: 'private',
+        hasMore: true,
+      });
+      expect(await withFetch(impl, () => fetchMovements(SESSION, WAREHOUSE_ID, 'prev'))).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 
   it('knows the service’s own movement (an expiry)', async () => {
     const { impl } = answering({
@@ -376,7 +392,7 @@ describe('the shipments', () => {
       });
       expect(
         await withFetch(impl, () => fetchShipmentTracking(session, SHIPMENT_ID, detail)),
-      ).toStrictEqual(WITHHELD);
+      ).toStrictEqual({ kind: 'NOT_FOUND' });
     },
   );
 
@@ -396,7 +412,7 @@ describe('the shipments', () => {
         await withFetch(trackingWithDetail(tracking.impl, fallback.impl), () =>
           fetchShipmentTracking(session, SHIPMENT_ID, detail),
         ),
-      ).toStrictEqual(WITHHELD);
+      ).toStrictEqual({ kind: 'NOT_FOUND' });
       expect(fallback.urls).toHaveLength(0);
     },
   );
@@ -452,7 +468,7 @@ describe('the shipments', () => {
     },
   ])('rejects substituted or unauthorized tracking %#', async (body) => {
     const { impl, urls } = answering(body);
-    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID))).toStrictEqual(
+    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT))).toStrictEqual(
       WITHHELD,
     );
     expect(urls).toHaveLength(1);
@@ -584,4 +600,159 @@ describe('the shipments', () => {
       await withFetch(answering(body).impl, () => fetchShipment(SESSION, SHIPMENT_ID)),
     ).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
   });
+});
+
+
+describe('shipment scope across configured roles and pins', () => {
+  const admin = reader('ORGANIZATION_ADMIN');
+  beforeEach(() => {
+    process.env.WEB_INVENTORY_ROLES = 'ORGANIZATION_ADMIN,OPERATOR';
+    process.env.WEB_INVENTORY_READER_ROLES = 'FLEET_MANAGER';
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'ORGANIZATION_ADMIN, CONTRACTOR';
+  });
+  const incoming = {
+    ...SHIPMENT,
+    id: 'SHP_INCOMING',
+    organizationId: 'ORG_SENDER',
+    consigneeOrganizationId: 'ORG_OWNER',
+  };
+  const foreign = { ...SHIPMENT, organizationId: 'ORG_SENDER' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  const trackingBody = {
+    shipmentId: SHIPMENT_ID,
+    originWarehouseId: WAREHOUSE_ID,
+    consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
+    status: 'CREATED',
+    events: [],
+  };
+
+  it('rejects a whole mixed page including its cursor and hides a foreign detail', async () => {
+    const page = answering({ items: [incoming, foreign], nextCursor: 'private', hasMore: true });
+    expect(await withFetch(page.impl, () => fetchShipments(admin))).toEqual(malformed);
+    expect(
+      await withFetch(answering(foreign).impl, () => fetchShipment(admin, SHIPMENT_ID)),
+    ).toEqual(malformed);
+  });
+
+  it('permits both authorized sides together but enforces the requested list side', async () => {
+    const { impl } = answering({ items: [SHIPMENT, incoming], nextCursor: null, hasMore: false });
+    expect(await withFetch(impl, () => fetchShipments(admin))).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: SHIPMENT_ID }, { id: incoming.id }] },
+    });
+    for (const side of ['origin', 'consignee'] as const) {
+      expect(await withFetch(impl, () => fetchShipments(admin, { side }))).toEqual(malformed);
+    }
+  });
+
+  it.each([
+    ['OPERATOR', SHIPMENT, incoming],
+    ['FLEET_MANAGER', SHIPMENT, incoming],
+    ['CONTRACTOR', incoming, SHIPMENT],
+  ] as const)(
+    'limits %s to its configured side on lists and detail',
+    async (role, allowed, denied) => {
+      const session = { ...admin, accessToken: actingAccessToken('ORG_OWNER', [role]) };
+      for (const [row, kind] of [
+        [allowed, 'OK'],
+        [denied, 'MALFORMED'],
+      ] as const) {
+        const page = answering({ items: [row], nextCursor: null, hasMore: false });
+        expect(await withFetch(page.impl, () => fetchShipments(session))).toMatchObject({ kind });
+        expect(
+          await withFetch(answering(row).impl, () => fetchShipment(session, row.id)),
+        ).toMatchObject({ kind });
+      }
+    },
+  );
+
+  it.each(['AUDITOR', 'SYSTEM_ADMIN'])(
+    'refuses %s even alongside an administrator grant',
+    async (role) => {
+      const session = {
+        ...admin,
+        accessToken: actingAccessToken('ORG_OWNER', ['ORGANIZATION_ADMIN', role], {
+          realm_access: { roles: role === 'SYSTEM_ADMIN' ? [role] : [] },
+        }),
+      };
+      expect(
+        await withFetch(answering({ items: [incoming], nextCursor: null, hasMore: false }).impl, () => fetchShipments(session)),
+      ).toEqual(malformed);
+      expect(
+        await withFetch(answering(SHIPMENT).impl, () => fetchShipment(session, SHIPMENT_ID)),
+      ).toEqual(malformed);
+    },
+  );
+
+  it('recomputes authority for the pinned tenant even when the token still names the origin', async () => {
+    const owner = {
+      ...admin,
+      accessToken: actingAccessToken('ORG_OWNER', [], {
+        org_ids: ['ORG_OWNER', 'ORG_CONSIGNEE', 'ORG_OTHER'],
+        org_roles: [
+          'ORG_OWNER:ORGANIZATION_ADMIN',
+          'ORG_CONSIGNEE:OPERATOR',
+          'ORG_OTHER:ORGANIZATION_ADMIN',
+        ],
+      }),
+    };
+    const detail = answering(SHIPMENT);
+    expect(await withFetch(detail.impl, () => fetchShipment(owner, SHIPMENT_ID))).toMatchObject({
+      kind: 'OK',
+    });
+    for (const organizationId of ['ORG_CONSIGNEE', 'ORG_OTHER']) {
+      const switched = { ...owner, organizationId };
+      expect(await withFetch(detail.impl, () => fetchShipment(switched, SHIPMENT_ID))).toEqual(
+        malformed,
+      );
+      const tracking = answering(trackingBody);
+      expect(
+        await withFetch(tracking.impl, () =>
+          fetchShipmentTracking(switched, SHIPMENT_ID, SHIPMENT),
+        ),
+      ).toEqual({ kind: 'NOT_FOUND' });
+      expect(tracking.urls).toEqual([]);
+    }
+  });
+
+  it('refuses another authorized shipment for the requested id before tracking', async () => {
+    const detail = answering(SHIPMENT);
+    expect(await withFetch(detail.impl, () => fetchShipment(admin, incoming.id))).toEqual(
+      malformed,
+    );
+    const tracking = answering(trackingBody);
+    expect(
+      await withFetch(tracking.impl, () => fetchShipmentTracking(admin, incoming.id, SHIPMENT)),
+    ).toEqual({ kind: 'NOT_FOUND' });
+    expect(tracking.urls).toEqual([]);
+  });
+
+  it.each(['shipmentId', 'originWarehouseId', 'consigneeOrganizationId'])(
+    'rejects tracking with a mismatched %s',
+    async (field) => {
+      const tracking = answering({ ...trackingBody, [field]: 'OTHER' });
+      expect(
+        await withFetch(tracking.impl, () => fetchShipmentTracking(admin, SHIPMENT_ID, SHIPMENT)),
+      ).toEqual(malformed);
+    },
+  );
+
+  it('verifies detail first when tracking is requested directly', async () => {
+    const denied = answering(foreign);
+    expect(await withFetch(denied.impl, () => fetchShipmentTracking(admin, SHIPMENT_ID))).toEqual(
+      malformed,
+    );
+    expect(denied.urls).toEqual([`http://gateway.test:3000/v1/shipments/${SHIPMENT_ID}`]);
+
+    const detail = answering(SHIPMENT);
+    const tracking = answering(trackingBody);
+    const gateway: typeof fetch = (url, options) =>
+      String(url).endsWith('/tracking') ? tracking.impl(url, options) : detail.impl(url, options);
+    expect(
+      await withFetch(gateway, () => fetchShipmentTracking(admin, SHIPMENT_ID)),
+    ).toMatchObject({ kind: 'OK', data: { shipmentId: SHIPMENT_ID } });
+    expect(detail.urls).toHaveLength(1);
+    expect(tracking.urls).toHaveLength(1);
+  });
+
 });

@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { ENV } from '../tokens';
+import { assertInventoryEnabled } from '../config/province-profile';
 import type { InventoryEnv } from '../config/env';
 
 /**
@@ -74,7 +75,7 @@ export class InventoryAccess {
   private readonly readers: readonly string[];
   private readonly consigneeReaders: readonly string[];
 
-  constructor(@Inject(ENV) env: InventoryEnv) {
+  constructor(@Inject(ENV) private readonly env: InventoryEnv) {
     this.operators = env.INVENTORY_OPERATOR_ROLES;
     this.readers = [...new Set([...env.INVENTORY_READER_ROLES, ...env.INVENTORY_OPERATOR_ROLES])];
     this.consigneeReaders = env.INVENTORY_CONSIGNEE_READER_ROLES;
@@ -153,6 +154,7 @@ export class InventoryAccess {
   }
 
   private assertPerson(): string {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const context = getContext();
     if (context.roles.includes(OVERSIGHT_ROLE)) {
       throw RastaError.forbidden(

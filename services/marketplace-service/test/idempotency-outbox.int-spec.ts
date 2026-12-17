@@ -51,7 +51,8 @@ describe('idempotency and outbox (real database)', () => {
     asActor({ organizationId: org.buyer, roles: ['PROCUREMENT_USER'], userId: 'USR-BUYER' }, fn);
 
   /** The route's replay guard (#253): the caller must still see the order it names. */
-  const stillVisible = (stored: OrderView) => wiring.orders.assertReplayVisible(stored.id, 'place');
+  const placementReplay = (key: string) => (stored: unknown) =>
+    wiring.orders.replayPlacement(key, stored);
 
   // -------------------------------------------------------------------------
 
@@ -68,7 +69,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
       const replay = await asBuyer(() =>
@@ -78,7 +79,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -114,7 +115,7 @@ describe('idempotency and outbox (real database)', () => {
               idempotencyKey,
               record,
             ),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -131,7 +132,7 @@ describe('idempotency and outbox (real database)', () => {
                 idempotencyKey,
                 record,
               ),
-            stillVisible,
+            placementReplay(idempotencyKey),
           ),
         ),
       ).rejects.toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }));
@@ -154,7 +155,7 @@ describe('idempotency and outbox (real database)', () => {
               shared,
               record,
             ),
-          stillVisible,
+          placementReplay(shared),
         ),
       );
 
@@ -174,7 +175,7 @@ describe('idempotency and outbox (real database)', () => {
                 shared,
                 record,
               ),
-            stillVisible,
+            placementReplay(shared),
           ),
       );
 
@@ -186,7 +187,9 @@ describe('idempotency and outbox (real database)', () => {
       // A failed attempt must not wedge the key: an order refused for
       // insufficient availability should be retryable once the supplier
       // restocks, with the same key.
-      const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 1 });
+      const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+        availableQuantity: 1,
+      });
       const idempotencyKey = key('recover');
       const body = { lines: [{ offerId, offerVersion: 1, quantity: 5 }] };
 
@@ -198,13 +201,16 @@ describe('idempotency and outbox (real database)', () => {
             body,
             201,
             (record) => wiring.orders.place(body, idempotencyKey, record),
-            stillVisible,
+            placementReplay(idempotencyKey),
           ),
         ),
       ).rejects.toThrow();
 
       await asActor({ organizationId: org.supplier, roles: ['SUPPLIER'] }, () =>
-        wiring.catalogue.updateOffer(offerId, { availableQuantity: 20 }),
+        wiring.catalogue.updateOffer(offerId, {
+          availableQuantity: 20,
+          expectedRevision: revision,
+        }),
       );
 
       const order = await asBuyer(() =>
@@ -214,7 +220,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
       expect(order.totalAmountMinor).toBe('1250000');
@@ -266,7 +272,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -294,7 +300,7 @@ describe('idempotency and outbox (real database)', () => {
             placed += 1;
             return wiring.orders.place(body, idempotencyKey, record);
           },
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -328,7 +334,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -350,7 +356,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 

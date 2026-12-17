@@ -773,7 +773,7 @@ describe('a run that finds the row an earlier run left (#812 r2 F1)', () => {
       markFundsHeld: () => row.status,
       markFailed: async () => (row.status === 'PENDING' ? close('FAILED')() : row.status),
       markCancelled: close('CANCELLED'),
-      recordReminder: () => undefined,
+      recordReminder: () => true,
       noteReleaseUnconfirmed: () => undefined,
       noteEconomicCallUnconfirmed: (_id: never, operation: never, _round: never, words: never) => {
         rounds.push(`${String(operation)}: ${String(words)}`);

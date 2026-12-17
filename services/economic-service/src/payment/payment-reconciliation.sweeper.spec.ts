@@ -105,8 +105,22 @@ describe('PaymentReconciliationSweeper', () => {
         const reconciler = new PaymentReconciler(
           {
             client: {
+              wallet: {
+                findUnique: async () => ({
+                  id: 'sample-wallet',
+                  organizationId: 'ORG-SWEEP',
+                  currency: 'IRR',
+                }),
+              },
               paymentIntent: {
                 findUnique: async () => ({
+                  id: 'PAY_T0',
+                  providerReference: 'mock_PAY_T0',
+                  walletId: 'sample-wallet',
+                  currency: 'IRR',
+                  amountMinor: 100n,
+                  provider: 'mock',
+                  simulated: true,
                   organizationId: 'ORG-SWEEP',
                   failureReason: stage === 'provider' ? 'REFUND_UNKNOWN' : null,
                 }),
@@ -119,7 +133,7 @@ describe('PaymentReconciliationSweeper', () => {
             ownershipOf: () => ({}),
             retryLater: retry,
           } as unknown as PaymentReconciliationRepository,
-          { getRefundStatus: wait } as unknown as PaymentProvider,
+          { name: 'mock', simulated: true, getRefundStatus: wait } as unknown as PaymentProvider,
           {} as LedgerService,
           {} as WalletRepository,
           env,

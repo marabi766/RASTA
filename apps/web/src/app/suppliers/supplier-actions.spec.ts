@@ -255,6 +255,72 @@ beforeEach(() => {
 
 afterEach(() => useUnresolvedStore(undefined));
 
+describe.each(CASES.filter(({ command }) => command === 'SUSPEND' || command === 'REINSTATE'))(
+  '$command — ambiguous supplier detail',
+  (testCase) => {
+    const suspending = testCase.command === 'SUSPEND';
+    const open = {
+      id: OPEN_EPISODE_ID,
+      suspendedAt: '2026-12-03T08:00:00.000Z',
+      reinstatedAt: null,
+      open: true,
+    };
+    const previous = {
+      id: LATEST_EPISODE_ID,
+      suspendedAt: '2026-12-01T08:00:00.000Z',
+      reinstatedAt: '2026-12-04T08:00:00.000Z',
+      open: false,
+    };
+    const lifted = { ...open, open: false, reinstatedAt: '2026-12-05T08:00:00.000Z' };
+    it.each([
+      {
+        label: 'inconsistent detail',
+        receipt: {
+          id: suspending ? OTHER_SUPPLIER_ID : SUPPLIER_ID,
+          status: 'ACTIVE',
+          suspensions: [open],
+        },
+      },
+      {
+        label: 'overlapping history',
+        receipt: {
+          id: SUPPLIER_ID,
+          status: suspending ? 'SUSPENDED' : 'ACTIVE',
+          suspensions: [suspending ? open : lifted, previous],
+        },
+      },
+    ])('$label keeps the supplier on hold across fresh forms', async ({ receipt }) => {
+      const actual = jest.requireActual<typeof import('@/server/supplier-commands')>(
+        '@/server/supplier-commands',
+      );
+      const gateway = jest.fn(async () => Response.json(receipt));
+      if (testCase.command === 'SUSPEND') {
+        suspendSupplier.mockImplementationOnce((session, id, body) =>
+          actual.suspendSupplier(session, id, body, gateway),
+        );
+      } else {
+        reinstateSupplier.mockImplementationOnce((session, id, body) =>
+          actual.reinstateSupplier(session, id, body, gateway),
+        );
+      }
+
+      const submit = () => testCase.submit(SUPPLIER_ID, formData(testCase));
+      expect(await submit()).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+      expect(await readUnresolved(SESSION, supplierWriteScope(SUPPLIER_ID))).toMatchObject({
+        kind: 'PENDING',
+        request: { inFlight: false },
+      });
+      expect(await readUnresolved(SESSION, supplierWriteScope(OTHER_SUPPLIER_ID))).toEqual({
+        kind: 'NONE',
+      });
+      expect(await submit()).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(sent()).toHaveLength(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+  },
+);
+
 describe.each(CASES)('$command', (testCase) => {
   describe('what is refused before anything is sent', () => {
     it('refuses a post with no session', async () => {

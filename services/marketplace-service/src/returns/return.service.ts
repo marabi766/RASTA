@@ -1,18 +1,31 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
-import { RastaError, getContext } from '@rasta/nest-common';
-import { assertOrderVisible } from '../access/access';
+import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertNotAuditor, assertOrderVisible, type OrderParties } from '../access/access';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { MARKETPLACE_EVENTS } from '../events/events';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { returnRefusalsTotal, returnTransitionsTotal } from '../observability/metrics';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { RecordResponse } from '../shared/idempotency';
+import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { ENV } from '../tokens';
-import type { CancelReturnDto, CreateReturnDto, ListReturnsQuery, ReturnRequestView } from './dto';
-import { RETURN_AUTHORISATION, assertReturnVisible, type ReturnCommand } from './return-access';
+import type {
+  CancelReturnDto,
+  CreateReturnDto,
+  DecideReturnDto,
+  ListReturnsQuery,
+  ReturnRequestView,
+} from './dto';
+import {
+  RETURN_AUTHORISATION,
+  assertReturnVisible,
+  type ReturnCommand,
+  type ReturnParties,
+} from './return-access';
 import { RETURN_GOODS_OWNER, type ReturnGoodsOwner } from './return-goods';
 import { ReturnRepository, type ReturnRequestRow } from './return.repository';
 import {
@@ -30,6 +43,33 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One request per (buyer, command key): the database backstop of the creation key. */
 const REQUEST_COMMAND_INDEX = 'ux_return_request_command';
+
+function unverifiedDecision(): RastaError {
+  return new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return decision could not be verified');
+}
+
+function unverifiedRelease(): RastaError {
+  return new RastaError(
+    ERROR_CODES.INTERNAL_ERROR,
+    'Return dispatch release could not be verified',
+  );
+}
+
+/** Even on supplier reads, the buyer owns every line of the filing. */
+export function hasBoundLines(row: ReturnRequestRow): boolean {
+  return (
+    Array.isArray(row.lines) &&
+    row.lines.length > 0 &&
+    row.lines.every(
+      (line) => line.organizationId === row.organizationId && line.returnRequestId === row.id,
+    )
+  );
+}
+
+/** The database orders lines by generated id, independently of the buyer's submission order. */
+function byLineId(row: ReturnRequestRow): ReturnRequestRow {
+  return { ...row, lines: row.lines.toSorted((a, b) => a.id.localeCompare(b.id)) };
+}
 
 /** Whether a unique violation is the creation key's, by index name or by its column. */
 function isRequestCommandIndex(target: string | undefined): boolean {
@@ -70,6 +110,20 @@ export class ReturnService {
     @Inject(RETURN_GOODS_OWNER) private readonly goods: ReturnGoodsOwner,
   ) {}
 
+  /** Check the parent order before key access, even if a stored return exists. */
+  async assertRequestAllowed(orderId: string): Promise<void> {
+    this.assertRequestBuyer(await this.repository.findOrderParties(orderId), orderId);
+  }
+
+  private assertRequestBuyer(
+    order: OrderParties | null,
+    orderId: string,
+  ): asserts order is OrderParties {
+    if (!order || order.id !== orderId) throw RastaError.notFound('Order', orderId);
+    assertOrderVisible(order);
+    RETURN_AUTHORISATION.request(order);
+  }
+
   // -- the buyer asks ---------------------------------------------------------------------------
 
   /**
@@ -88,7 +142,7 @@ export class ReturnService {
   ): Promise<ReturnRequestView> {
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash('POST /v1/orders/:id/returns', orderId, idempotencyKey);
+    const keyHash = returnCommandHash('request', orderId, idempotencyKey);
 
     try {
       return await this.fileRequest(orderId, dto, keyHash, actor, record);
@@ -120,11 +174,7 @@ export class ReturnService {
     const context = getContext();
     return this.prisma.transaction(async (tx) => {
       const order = await this.repository.lockOrder(tx, orderId);
-      if (!order) throw RastaError.notFound('Order', orderId);
-      // Visible, then the buyer: an organization that is neither party learns nothing (404), the
-      // supplier — who can see the order — is told it may not ask (403).
-      assertOrderVisible(order);
-      RETURN_AUTHORISATION.request(order);
+      this.assertRequestBuyer(order, orderId);
 
       const at = new Date();
       this.assertReturnable(order, at);
@@ -158,7 +208,7 @@ export class ReturnService {
       });
 
       const id = newId(ID_PREFIX.returnRequest);
-      await this.repository.insertRequest(tx, {
+      const request: Omit<ReturnRequestRow, 'lines'> = {
         id,
         organizationId: order.organizationId,
         supplierOrganizationId: order.supplierOrganizationId,
@@ -171,17 +221,36 @@ export class ReturnService {
         requestedBy: actor,
         requestedCorrelationId: context.correlationId,
         updatedAt: at,
-      });
-      for (const line of lines) {
-        await this.repository.insertLine(tx, {
-          id: newId(ID_PREFIX.returnLine),
-          organizationId: order.organizationId,
-          returnRequestId: id,
-          orderLineId: line.id,
-          productId: line.productId,
-          quantity: line.quantity,
-          createdAt: at,
-        });
+        authorizedAt: null,
+        authorizedBy: null,
+        rejectedAt: null,
+        rejectedBy: null,
+        cancelledAt: null,
+        cancelledBy: null,
+        cancelledFrom: null,
+        returnShipmentId: null,
+        inTransitAt: null,
+        receivedAt: null,
+        inspectedAt: null,
+        inspectionReportDocumentId: null,
+        resolvedAt: null,
+        dispatchReservationId: null,
+        dispatchReservedAt: null,
+        dispatchReservedBy: null,
+        dispatchReservedCorrelationId: null,
+      };
+      await this.repository.insertRequest(tx, { ...request });
+      const filedLines = lines.map((line) => ({
+        id: newId(ID_PREFIX.returnLine),
+        organizationId: order.organizationId,
+        returnRequestId: id,
+        orderLineId: line.id,
+        productId: line.productId,
+        quantity: line.quantity,
+        createdAt: at,
+      }));
+      for (const line of filedLines) {
+        await this.repository.insertLine(tx, { ...line });
       }
       await this.repository.insertHistory(tx, {
         id: newId(ID_PREFIX.returnHistory),
@@ -196,7 +265,16 @@ export class ReturnService {
         occurredAt: at,
       });
       const row = await this.repository.findWithLines(id, tx);
-      if (!row) throw new Error(`Return request ${id} vanished inside its own transaction`);
+      // Bind the event and private receipt to these exact writes before either leaves the service.
+      if (
+        !row ||
+        !Array.isArray(row.lines) ||
+        !row.lines.every((line) => typeof line?.id === 'string') ||
+        !isDeepStrictEqual(byLineId(row), byLineId({ ...request, lines: filedLines }))
+      ) {
+        throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Filed return could not be verified');
+      }
+      const view = toReturnView(row);
 
       await this.events.enqueue(tx, {
         eventName: MARKETPLACE_EVENTS.RETURN_REQUESTED,
@@ -211,7 +289,6 @@ export class ReturnService {
       });
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to: 'REQUESTED' });
 
-      const view = toReturnView(row);
       await record?.(tx, view);
       return view;
     });
@@ -235,6 +312,10 @@ export class ReturnService {
     record?: RecordResponse<ReturnRequestView>,
   ): Promise<ReturnRequestView> {
     return this.decide(id, 'REJECTED', 'reject', idempotencyKey, record);
+  }
+
+  assertDispatchEnabled(): void {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
   }
 
   /**
@@ -269,13 +350,18 @@ export class ReturnService {
    * or the request is not (or no longer) unreserved AUTHORIZED: the checks under the lock answer
    * those, and a request found AUTHORIZED there without this confirmation is refused.
    */
-  private async confirmNoGoods(id: string, expected: CancelReturnDto['expectedStatus']) {
+  private async confirmNoGoods(
+    id: string,
+    expected: CancelReturnDto['expectedStatus'],
+  ): Promise<boolean> {
     if (expected !== 'AUTHORIZED') return false;
     // The parties first: nobody else makes this service ask inventory anything.
     const row = await this.visible(id);
     RETURN_AUTHORISATION.cancel(row);
     if (row.status !== 'AUTHORIZED' || row.dispatchReservedAt !== null) return false;
 
+    // A historical dispatch may predate reservations. A disabled lookup cannot prove absence.
+    this.assertDispatchEnabled();
     const shipment = await this.goods.shipmentOf(row.supplierOrganizationId, row.id);
     if (shipment) {
       returnRefusalsTotal.inc({ service: SERVICE_NAME, reason: 'DISPATCHED' });
@@ -309,13 +395,10 @@ export class ReturnService {
     idempotencyKey: string,
     record?: RecordResponse<ReturnRequestView>,
   ): Promise<ReturnRequestView> {
+    this.assertDispatchEnabled();
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash(
-      'POST /v1/returns/:id/dispatch-reconciliation',
-      id,
-      idempotencyKey,
-    );
+    const keyHash = returnCommandHash('reconcile', id, idempotencyKey);
 
     const row = await this.visible(id);
     RETURN_AUTHORISATION.reconcile(row);
@@ -332,7 +415,7 @@ export class ReturnService {
     }
 
     return this.prisma.transaction(async (tx) => {
-      const locked = await this.repository.lockRequest(tx, id);
+      const locked = await this.repository.lockRequest(tx, id, row.organizationId);
       if (!locked) throw RastaError.notFound('ReturnRequest', id);
       assertReturnVisible(locked);
       RETURN_AUTHORISATION.reconcile(locked);
@@ -348,7 +431,20 @@ export class ReturnService {
         throw notReservedRefusal(id);
       }
 
+      // Bind the filing and its lines to both the withdrawal and the row now locked.
+      if (!isDeepStrictEqual(row, { ...row, ...locked })) throw unverifiedRelease();
+      const before = await this.repository.snapshotForDecision(tx, locked);
+      if (!before || !isDeepStrictEqual(before, row)) throw unverifiedRelease();
+
       const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
+      const expected: ReturnRequestRow = {
+        ...before,
+        dispatchReservationId: null,
+        dispatchReservedAt: null,
+        dispatchReservedBy: null,
+        dispatchReservedCorrelationId: null,
+        updatedAt: at,
+      };
       const releaseId = newId(ID_PREFIX.returnDispatchRelease);
       const released = await this.repository.releaseDispatch(
         tx,
@@ -369,6 +465,9 @@ export class ReturnService {
         },
       );
       if (!released) throw RastaError.optimisticLockFailed('ReturnRequest', id);
+      const after = await this.repository.findWithLines(id, tx, locked.organizationId);
+      if (!after || !isDeepStrictEqual(after, expected)) throw unverifiedRelease();
+
       // The release's audit record, with it (AGENTS.md S-06; Codex r2 on #339, finding 1): the
       // person who reconciled, inventory's withdrawal, the reservation that ended. The request's
       // status and version do not move.
@@ -391,8 +490,6 @@ export class ReturnService {
       });
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to: 'DISPATCH_RELEASED' });
 
-      const after = await this.repository.findWithLines(id, tx);
-      if (!after) throw new Error(`Return request ${id} vanished inside its own transaction`);
       const view = toReturnView(after);
       await record?.(tx, view);
       return view;
@@ -409,11 +506,11 @@ export class ReturnService {
   ): Promise<ReturnRequestView> {
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash(`POST /v1/returns/:id/${command}`, id, idempotencyKey);
+    const keyHash = returnCommandHash(command, id, idempotencyKey);
 
     return this.prisma.transaction(async (tx) => {
       const locked = await this.repository.lockRequest(tx, id);
-      if (!locked) throw RastaError.notFound('ReturnRequest', id);
+      if (!locked || locked.id !== id) throw RastaError.notFound('ReturnRequest', id);
       // Visibility before the party check, as for orders: a stranger gets 404, never the 403
       // that would confirm the request exists. A real party who tries the other side's command
       // can already see the request, so for it 403 is the truth.
@@ -453,11 +550,23 @@ export class ReturnService {
         }
       }
 
+      // The lock projects only lifecycle fields. Bind the private filing and its immutable lines
+      // to that lock before advancing, so a crossed reread cannot supply either to the receipt.
+      const before = await this.repository.snapshotForDecision(tx, locked);
+      const version = versionAfter(to, locked.status);
+      if (
+        !before ||
+        !isDeepStrictEqual(before, { ...before, ...locked }) ||
+        version !== locked.version + 1 ||
+        !hasBoundLines(before)
+      ) {
+        throw unverifiedDecision();
+      }
+
       // Never before what it follows: a command whose transaction began before the previous move
       // committed (it then waited on the row) still records its step after that one.
       const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
-      const version = versionAfter(to, locked.status);
-      const moved = await this.repository.advance(tx, locked, {
+      const change = {
         status: to,
         version,
         updatedAt: at,
@@ -470,7 +579,9 @@ export class ReturnService {
               cancelledFrom: locked.status as 'REQUESTED' | 'AUTHORIZED',
             }
           : {}),
-      });
+      };
+      const expected = { ...before, ...change, lines: before.lines.map((line) => ({ ...line })) };
+      const moved = await this.repository.advance(tx, locked, { ...change });
       if (!moved) throw RastaError.optimisticLockFailed('ReturnRequest', id);
 
       await this.repository.insertHistory(tx, {
@@ -486,8 +597,9 @@ export class ReturnService {
         occurredAt: at,
       });
 
-      const row = await this.repository.findWithLines(id, tx);
-      if (!row) throw new Error(`Return request ${id} vanished inside its own transaction`);
+      // Both reads order lines by id. Every field outside this decision must be unchanged.
+      const row = await this.repository.findWithLines(id, tx, locked.organizationId);
+      if (!row || !isDeepStrictEqual(row, expected)) throw unverifiedDecision();
       await this.publish(tx, row, to, locked.status, actor, at);
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to });
 
@@ -554,7 +666,22 @@ export class ReturnService {
   async list(
     query: ListReturnsQuery,
   ): Promise<{ items: ReturnRequestView[]; nextCursor: string | null }> {
+    assertNotAuditor();
+    const organizationId = getOrganizationId();
+    const side = query.role === 'BUYER' ? 'organizationId' : 'supplierOrganizationId';
     const rows = await this.repository.list(query);
+    // Verify the whole page before projecting private reasons or deriving a cursor.
+    if (
+      rows.some(
+        (row) =>
+          row[side] !== organizationId ||
+          (query.orderId !== undefined && row.orderId !== query.orderId) ||
+          (query.status !== undefined && row.status !== query.status) ||
+          !hasBoundLines(row),
+      )
+    ) {
+      throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return page could not be verified');
+    }
     return {
       items: rows.map(toReturnView),
       nextCursor: rows.length === query.limit ? (rows[rows.length - 1]?.id ?? null) : null,
@@ -565,19 +692,120 @@ export class ReturnService {
    * Whether the caller may still do what a stored response says it did (#253): the request is
    * still visible to it, and — for a decision — it is still the party that command requires.
    */
-  async assertReplayVisible(id: string, command: Exclude<ReturnCommand, 'request'>): Promise<void> {
-    const row = await this.visible(id);
+  async assertReplayVisible(
+    id: string,
+    command: Exclude<ReturnCommand, 'request'>,
+    retry?: {
+      key: string;
+      body: DecideReturnDto | CancelReturnDto | undefined;
+      receipt: ReturnRequestView;
+    },
+  ): Promise<void> {
+    if (command === 'reconcile') this.assertDispatchEnabled();
+    const row = await this.visibleParties(id);
     RETURN_AUTHORISATION[command](row);
+    if (!retry) return;
+    const { key, body, receipt } = retry;
+    if (
+      command === 'cancel' &&
+      (!body || !('expectedStatus' in body) || body.expectedStatus !== receipt.cancelledFrom)
+    )
+      throw invalidReplay();
+    await this.checkReceipt(row, command, key, receipt);
   }
 
-  /** A replay of the request itself: the caller must still see the request it created. */
-  async assertRequestReplayVisible(id: string): Promise<void> {
-    await this.visible(id);
+  async assertRequestReplayVisible(
+    orderId: string,
+    dto: CreateReturnDto,
+    key: string,
+    receipt: ReturnRequestView,
+  ): Promise<void> {
+    const order = await this.repository.findOrderParties(orderId);
+    this.assertRequestBuyer(order, orderId);
+    // Stored lines follow their generated ids, not necessarily the submission order.
+    const submitted = new Map(dto.lines.map((line) => [line.orderLineId, line.quantity]));
+    if (receipt.reason !== dto.reason || receipt.lines.length !== submitted.size)
+      throw invalidReplay();
+    for (const { orderLineId, quantity } of receipt.lines) {
+      if (submitted.get(orderLineId) !== quantity) throw invalidReplay();
+      submitted.delete(orderLineId);
+    }
+    await this.checkReceipt({ ...order, id: receipt.id, orderId }, 'request', key, receipt);
+  }
+
+  private async checkReceipt(
+    parties: ReturnParties,
+    command: ReturnCommand,
+    key: string,
+    receipt: ReturnRequestView,
+  ): Promise<void> {
+    const status = (
+      {
+        request: 'REQUESTED',
+        authorize: 'AUTHORIZED',
+        reject: 'REJECTED',
+        cancel: 'CANCELLED',
+        reconcile: 'AUTHORIZED',
+      } as const
+    )[command];
+    const from = receipt.cancelledFrom === 'AUTHORIZED' ? 'AUTHORIZED' : 'REQUESTED';
+    const version = versionAfter(status, from);
+    if (
+      receipt.status !== status ||
+      receipt.version !== version ||
+      receipt.id !== parties.id ||
+      receipt.orderId !== parties.orderId ||
+      receipt.buyerOrganizationId !== parties.organizationId ||
+      receipt.supplierOrganizationId !== parties.supplierOrganizationId
+    )
+      throw invalidReplay();
+
+    const context = getContext();
+    const target = command === 'request' ? parties.orderId : parties.id;
+    const row = await this.repository.findRecordedReturn(
+      parties,
+      returnCommandHash(command, target, key),
+      context.userId ?? context.callerService ?? SERVICE_NAME,
+      command === 'reconcile' ? 'release' : { status, version },
+    );
+    if (!row) throw invalidReplay();
+
+    // Reconstruct the original view. Later decisions and physical progress must neither
+    // invalidate a genuine retry nor disclose anything from after the recorded command.
+    const authorized = status === 'AUTHORIZED' || (status === 'CANCELLED' && from === 'AUTHORIZED');
+    const expected = toReturnView({
+      ...row,
+      status,
+      version,
+      authorizedAt: authorized ? row.authorizedAt : null,
+      authorizedBy: authorized ? row.authorizedBy : null,
+      rejectedAt: status === 'REJECTED' ? row.rejectedAt : null,
+      rejectedBy: status === 'REJECTED' ? row.rejectedBy : null,
+      cancelledAt: status === 'CANCELLED' ? row.cancelledAt : null,
+      cancelledBy: status === 'CANCELLED' ? row.cancelledBy : null,
+      cancelledFrom: status === 'CANCELLED' ? row.cancelledFrom : null,
+      returnShipmentId: null,
+      inTransitAt: null,
+      receivedAt: null,
+      inspectedAt: null,
+      inspectionReportDocumentId: null,
+      resolvedAt: null,
+      dispatchReservedAt: null,
+    });
+    if (!isDeepStrictEqual(receipt, expected)) throw invalidReplay();
+  }
+
+  private async visibleParties(id: string): Promise<ReturnParties> {
+    const row = await this.repository.findReturnParties(id);
+    if (!row || row.id !== id) throw RastaError.notFound('ReturnRequest', id);
+    assertReturnVisible(row);
+    return row;
   }
 
   private async visible(id: string): Promise<ReturnRequestRow> {
     const row = await this.repository.findWithLines(id);
-    if (!row) throw RastaError.notFound('ReturnRequest', id);
+    if (!row || row.id !== id || !hasBoundLines(row))
+      throw RastaError.notFound('ReturnRequest', id);
     assertReturnVisible(row);
     return row;
   }
@@ -723,4 +951,10 @@ export function notReservedRefusal(returnRequestId: string): RastaError {
  */
 export function commandKeyHash(route: string, target: string, key: string): string {
   return createHash('sha256').update(`${route}\n${target}\n${key}`).digest('hex');
+}
+
+function returnCommandHash(command: ReturnCommand, target: string, key: string): string {
+  if (command === 'request') return commandKeyHash('POST /v1/orders/:id/returns', target, key);
+  const action = command === 'reconcile' ? 'dispatch-reconciliation' : command;
+  return commandKeyHash(`POST /v1/returns/:id/${action}`, target, key);
 }

@@ -1,6 +1,7 @@
 import {
   Button,
   EmptyState,
+  Identifier,
   ErrorState,
   NoAccessState,
   PageHeader,
@@ -10,10 +11,11 @@ import {
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
-import { formatMoney } from '@/lib/format';
-import type { ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
-import type { InContext } from '@/lib/page-context';
+import { formatMoney, toPersianDigits } from '@/lib/format';
+import type { Product, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
+import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
+import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
 
 /**
  * `/marketplace` — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -25,13 +27,12 @@ import { ContextField } from '@/app/ContextField';
  * with — a page of products, an empty catalogue, a filter that matched
  * nothing, a refusal, an outage — is renderable in a test.
  *
- * Each row leads with the cheapest published offer, because
- * `searchProducts` already returns every product's offers sorted the way the
- * `sort` query asked — showing it here costs no second request, and a buyer
- * scanning a list wants the price before they click through to compare.
+ * The starting price and shortest lead time may come from different
+ * offers the acting organization can order directly in the same published snapshot.
  */
 
 export interface MarketplaceScreenProps {
+  readonly buyerOrganizationId: string | null;
   readonly result: ReadResult<ProductPage>;
   readonly query: InContext<ProductSearchQuery>;
   /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
@@ -94,7 +95,63 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
   );
 }
 
-function ProductRows({ page }: { page: ProductPage }) {
+type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId'>;
+
+function OfferSummary({
+  product: { id, kind, offers },
+  buyerOrganizationId,
+}: Buyer & { product: Product }) {
+  if (!offers.length || !validOfferSnapshot(id, offers)) {
+    return (
+      <td colSpan={2} className="p-3 text-content-muted">
+        —
+      </td>
+    );
+  }
+
+  let minimum: bigint | undefined;
+  let shortest: number | undefined;
+  for (const offer of offers) {
+    if (
+      kind !== 'GOOD' ||
+      offer.supplierQualification !== 'QUALIFIED' ||
+      !buyerOrganizationId ||
+      offer.supplierOrganizationId === buyerOrganizationId ||
+      !hasPermittedQuantity(offer)
+    )
+      continue;
+    const price = BigInt(offer.unitPriceMinor);
+    if (minimum === undefined || price < minimum) minimum = price;
+    if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
+  }
+  if (minimum === undefined || shortest === undefined) {
+    return (
+      <td colSpan={2} className="p-3 text-content-muted">
+        ناموجود برای سفارش
+      </td>
+    );
+  }
+  return (
+    <>
+      <td className="p-3">{formatMoney(minimum)}</td>
+      <td className="p-3">{toPersianDigits(String(shortest))} روز</td>
+    </>
+  );
+}
+
+function comparisonHref(
+  productId: string,
+  { context, sort }: InContext<ProductSearchQuery>,
+): string {
+  const path = `/marketplace/${encodeURIComponent(productId)}`;
+  return sort ? contextHref(context, path, { sort }) : path;
+}
+
+function ProductRows({
+  page,
+  query,
+  buyerOrganizationId,
+}: Buyer & { page: ProductPage; query: InContext<ProductSearchQuery> }) {
   return (
     <TableScroll label="فهرست کالا و خدمت">
       <table className="w-full border-collapse text-sm">
@@ -114,6 +171,9 @@ function ProductRows({ page }: { page: ProductPage }) {
               شروع قیمت
             </th>
             <th scope="col" className="p-3 text-start font-medium">
+              کوتاه‌ترین زمان تحویل
+            </th>
+            <th scope="col" className="p-3 text-start font-medium">
               تعداد پیشنهاد
             </th>
           </tr>
@@ -123,18 +183,21 @@ function ProductRows({ page }: { page: ProductPage }) {
             <tr key={product.id} className="border-b border-border">
               <td className="p-3">
                 <a
-                  href={`/marketplace/${encodeURIComponent(product.id)}`}
+                  href={comparisonHref(product.id, query)}
                   className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                 >
                   {product.name}
                 </a>
+                <div className="text-content-muted">
+                  <Identifier>{product.id}</Identifier>
+                </div>
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <td className="p-3">
-                {product.offers.length > 0 ? formatMoney(product.offers[0]!.unitPriceMinor) : '—'}
+              <OfferSummary product={product} buyerOrganizationId={buyerOrganizationId} />
+              <td className="p-3 text-content-muted">
+                {toPersianDigits(String(product.offers.length))}
               </td>
-              <td className="p-3 text-content-muted">{product.offers.length}</td>
             </tr>
           ))}
         </tbody>
@@ -143,14 +206,19 @@ function ProductRows({ page }: { page: ProductPage }) {
   );
 }
 
-export function MarketplaceScreen({ result, query, demoMode }: MarketplaceScreenProps) {
+export function MarketplaceScreen({
+  result,
+  query,
+  demoMode,
+  buyerOrganizationId,
+}: MarketplaceScreenProps) {
   const filtered = Boolean(query.q || query.category);
 
   return (
     <>
       <PageHeader
         title="جست‌وجوی کالا و خدمت"
-        description="کاتالوگ کالا و خدمت هر تأمین‌کننده‌ای که پیشنهادی منتشرکرده باشد."
+        description="همهٔ پیشنهادهای منتشرشده را مقایسه کنید. قیمت و زمان تحویل فقط از پیشنهادهای قابل سفارشِ تأمین‌کنندگان دارای صلاحیت محاسبه می‌شوند."
       />
 
       <DemoModeNotice mode={demoMode} />
@@ -197,7 +265,7 @@ export function MarketplaceScreen({ result, query, demoMode }: MarketplaceScreen
         ) : null}
 
         {result.kind === 'OK' && result.data.items.length > 0 ? (
-          <ProductRows page={result.data} />
+          <ProductRows page={result.data} query={query} buyerOrganizationId={buyerOrganizationId} />
         ) : null}
       </Section>
     </>

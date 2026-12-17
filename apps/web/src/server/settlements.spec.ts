@@ -3,7 +3,8 @@
  */
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 
-import { fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
+import { invalidAmounts } from '@/test/finance-amounts';
+import { fetchReturnReversal, fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -339,5 +340,166 @@ describe('fetchSettlement', () => {
     );
     expect(theirs).toEqual(missing);
     expect(theirs).toEqual({ kind: 'NOT_FOUND' });
+  });
+});
+
+// A refreshed token can have B active while this session is still pinned to A.
+const refreshed: WebSession = {
+  ...SESSION,
+  accessToken: actingAccessToken('ORG-B', [], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:ORGANIZATION_ADMIN'],
+  }),
+};
+const switched: WebSession = { ...refreshed, organizationId: 'ORG-B' };
+const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+const foreign = { payerOrganizationId: 'ORG-C', payeeOrganizationId: 'ORG-D' };
+const reversed = { payerOrganizationId: 'ORG-B', payeeOrganizationId: 'ORG-A' };
+
+
+describe.each(['private-test-value', '2026-09-20', '2026-09-20T08:00:00'])(
+  'invalid settlement instant %#',
+  (settledAt) => {
+    it('rejects the detail without disclosing the value', async () => {
+      const { impl } = answering(row(1, { settledAt }));
+      const result = await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)));
+      expect(JSON.stringify(result).includes(settledAt)).toBe(false);
+      expect(result).toStrictEqual(malformed);
+    });
+
+    it.each([
+      { position: 'visible', index: 0 },
+      { position: 'lookahead', index: SETTLEMENTS_PER_PAGE },
+    ])('rejects both views without disclosing the $position value', async ({ index }) => {
+      const items = Array.from({ length: index + 1 }, (_, i) =>
+        row(i, i === index ? { settledAt } : {}),
+      );
+      await withFetch(answering({ items }).impl, async () => {
+        const paid = await fetchSettlements(refreshed, { view: 'PAID' });
+        const received = await fetchSettlements(switched, { view: 'RECEIVED' });
+        for (const result of [paid, received]) {
+          expect(JSON.stringify(result).includes(settledAt)).toBe(false);
+          expect(result).toStrictEqual(malformed);
+        }
+      });
+    });
+  },
+);
+
+describe('settlement amounts', () => {
+  const validSplits = [
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '90' },
+    { grossAmountMinor: MAX, commissionAmountMinor: '0', netAmountMinor: MAX },
+    { grossAmountMinor: MAX, commissionAmountMinor: MAX, netAmountMinor: '0' },
+  ];
+  const invalidSplits = [
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '900' },
+    { grossAmountMinor: '100', commissionAmountMinor: '10', netAmountMinor: '-3' },
+    // Balances algebraically, but commission cannot exceed gross.
+    { grossAmountMinor: '100', commissionAmountMinor: '103', netAmountMinor: '-3' },
+    // A one-rial shortfall that would disappear with Number arithmetic.
+    {
+      grossAmountMinor: MAX,
+      commissionAmountMinor: '1',
+      netAmountMinor: '9223372036854775805',
+    },
+  ];
+  const invalidMoney = [...invalidAmounts, ...invalidSplits];
+
+  it.each(validSplits)('preserves exact strings in detail and list %#', async (amounts) => {
+    const item = row(1, amounts);
+    const detail = await withFetch(answering(item).impl, () => fetchSettlement(SESSION, item.id));
+    const page = await withFetch(answering({ items: [item] }).impl, () =>
+      fetchSettlements(SESSION, { view: 'PAID' }),
+    );
+    expect(detail).toMatchObject({ kind: 'OK', data: amounts });
+    expect(page).toMatchObject({ kind: 'OK', data: { items: [amounts], nextCursor: null } });
+  });
+
+  it.each(invalidMoney)('rejects the entire detail for invalid money %#', async (amounts) => {
+    const { impl } = answering(row(1, amounts));
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)))).toStrictEqual(malformed);
+  });
+
+  describe.each([
+    { position: 'visible', index: 1 },
+    { position: 'lookahead', index: SETTLEMENTS_PER_PAGE },
+  ])('invalid money in a $position row', ({ index }) => {
+    it.each(invalidMoney)('rejects both page directions %#', async (amounts) => {
+      const items = Array.from({ length: index }, (_, i) => row(i));
+      items.push(row(index, amounts));
+      await withFetch(answering({ items }).impl, async () => {
+        expect(await fetchSettlements(refreshed, { view: 'PAID' })).toStrictEqual(malformed);
+        expect(await fetchSettlements(switched, { view: 'RECEIVED' })).toStrictEqual(malformed);
+      });
+    });
+  });
+});
+
+describe('fetchSettlements', () => {
+  it.each([
+    { view: 'PAID', session: refreshed, invalid: foreign },
+    { view: 'RECEIVED', session: switched, invalid: foreign },
+    { view: 'PAID', session: refreshed, invalid: reversed },
+    { view: 'RECEIVED', session: switched, invalid: reversed },
+  ] as const)(
+    'rejects the entire $view page when the extra row has payer $invalid.payerOrganizationId',
+    async ({ view, session, invalid }) => {
+      const items = Array.from({ length: SETTLEMENTS_PER_PAGE }, (_, i) => row(i));
+      items.push(row(SETTLEMENTS_PER_PAGE, invalid));
+      const { impl } = answering({ items });
+      const result = await withFetch(impl, () =>
+        fetchSettlements(session, { view, cursor: settlementId(99) }),
+      );
+      expect(result).toStrictEqual(malformed);
+    },
+  );
+
+  it('checks both directions against the session pin after an organization switch', async () => {
+    const { impl } = answering({ items: [row(1)] });
+    await withFetch(impl, async () => {
+      expect((await fetchSettlements(refreshed, { view: 'PAID' })).kind).toBe('OK');
+      expect(await fetchSettlements(refreshed, { view: 'RECEIVED' })).toStrictEqual(malformed);
+      expect(await fetchSettlements(switched, { view: 'PAID' })).toStrictEqual(malformed);
+      expect((await fetchSettlements(switched, { view: 'RECEIVED' })).kind).toBe('OK');
+    });
+  });
+});
+
+describe('fetchReturnReversal', () => {
+  const settlementId = 'STL_' + 'A'.repeat(26);
+  const returnRequestId = 'RET_' + 'B'.repeat(26);
+  const reversal = {
+    settlementId,
+    returnRequestId,
+    transactionId: 'TX_1',
+    orderId: 'ORD_1',
+    payerOrganizationId: 'ORG-A',
+    payeeOrganizationId: 'ORG-B',
+    currency: 'IRR',
+    simulated: true,
+    grossAmountMinor: MAX,
+    outcome: { status: 'APPLIED', grossMinor: MAX },
+  };
+
+  it('accepts the largest storable reversal', async () => {
+    const result = await withFetch(answering(reversal).impl, () =>
+      fetchReturnReversal(SESSION, settlementId, returnRequestId),
+    );
+    expect(result).toStrictEqual({ kind: 'OK', data: reversal });
+  });
+
+  it.each([
+    { grossAmountMinor: OVERFLOW },
+    { outcome: { status: 'APPLIED', grossMinor: OVERFLOW } },
+    { settlementId: 'STL_' + 'C'.repeat(26) },
+    { returnRequestId: 'RET_' + 'C'.repeat(26) },
+    { payerOrganizationId: 'ORG-C' },
+    { grossAmountMinor: '1' },
+  ])('rejects mismatched or overflowing reversals %#', async (invalid) => {
+    const result = await withFetch(answering({ ...reversal, ...invalid }).impl, () =>
+      fetchReturnReversal(SESSION, settlementId, returnRequestId),
+    );
+    expect(result).toStrictEqual(malformed);
   });
 });

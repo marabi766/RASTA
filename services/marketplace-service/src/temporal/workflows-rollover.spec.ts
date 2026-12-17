@@ -236,6 +236,7 @@ describe('history rollover on real Temporal', () => {
       },
       recordReminder: async () => {
         reminders++;
+        return true;
       },
     } satisfies Partial<OrderActivities>;
     const taskQueue = `rollover-reminder-${++serial}`;
@@ -1571,6 +1572,7 @@ describe('history rollover on real Temporal', () => {
       }),
       recordReminder: async () => {
         reminders++;
+        return true;
       },
       disputeObligation: async () => {
         disputed++;
@@ -1649,6 +1651,7 @@ describe('history rollover on real Temporal', () => {
       readOrder: async () => state,
       recordReminder: async () => {
         reminders++;
+        return true;
       },
     } satisfies Partial<OrderActivities>;
     const taskQueue = `rollover-seed-${++serial}`;
@@ -1734,6 +1737,7 @@ describe('history rollover on real Temporal', () => {
           }),
           recordReminder: async () => {
             reminders++;
+            return true;
           },
           disputeObligation: async () => {
             disputed++;

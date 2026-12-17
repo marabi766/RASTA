@@ -144,6 +144,10 @@ export async function startApi(env: Record<string, string> = {}): Promise<ApiHar
   // proves a silent owner refuses the dispatch does not wait the default three seconds.
   const marketplace = await startMarketplaceFake(INTERNAL_SECRET);
   const restoreEnvironment = applyEnvironment({
+    RASTA_PROVINCE_PROFILE: JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    }),
     MARKETPLACE_SERVICE_URL: marketplace.url,
     INVENTORY_MARKETPLACE_REQUEST_TIMEOUT_MS: '1000',
     ...env,

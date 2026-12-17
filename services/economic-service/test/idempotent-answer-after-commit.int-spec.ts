@@ -384,8 +384,10 @@ describe('a failure after the commit of an idempotent economic command (HTTP)', 
     expect(record).toMatchObject({ state: 'COMPLETED', responseStatus: 201 });
     const replay = await topUp('3000', undefined, key);
     expect(replay.status).toBe(201);
-    expect(replay.body).toEqual(record!.responseBody);
-    expect(replay.body).toMatchObject({ status: 'CAPTURED' });
+    const { receiptProof, ...historical } = replay.body;
+    expect(receiptProof).toMatch(/^[a-f0-9]{64}$/);
+    expect(historical).toEqual(record!.responseBody);
+    expect(historical).toMatchObject({ status: 'CAPTURED' });
     const captures = await runUnscoped('the suite reads the top-up transaction', () =>
       harness.prisma.client.transaction.count({
         where: { sourceType: 'PAYMENT_INTENT', sourceReference: replay.body.paymentIntentId },

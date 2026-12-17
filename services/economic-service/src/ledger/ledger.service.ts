@@ -10,7 +10,7 @@ import { assertBalanced, reverseEntries, singleCurrency, type DraftEntry } from 
 import { formatMinor } from '../shared/money';
 import { toEntryView, toJournalView } from '../shared/views';
 import type { JournalView, LedgerEntryView } from './dto';
-import { moduleSelected, visibleTransactionTypes } from '../config/province-profile';
+import { moduleSelected, visibleHistoryDimensions } from '../config/province-profile';
 import { ledgerEntriesTotal, journalsPostedTotal } from '../observability/metrics';
 import { ENV, LOGGER } from '../tokens';
 import { ECONOMIC_TOPIC, SERVICE_NAME, type EconomicEnv } from '../config/env';
@@ -335,7 +335,7 @@ export class LedgerService {
   private disclosableJournalIds(ids: readonly string[]): Promise<ReadonlySet<string>> {
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     return this.repository.disclosableJournalIds(ids, {
-      transactionTypes: visibleTransactionTypes(profile),
+      dimensions: visibleHistoryDimensions(profile),
       rewardsEnabled: moduleSelected(profile, 'rewards'),
     });
   }

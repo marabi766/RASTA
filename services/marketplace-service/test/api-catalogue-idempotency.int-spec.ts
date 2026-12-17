@@ -191,41 +191,172 @@ describe('catalogue writes are idempotent (real database)', () => {
   });
 
   describe('PATCH /v1/offers/{id}', () => {
-    async function newOffer(): Promise<string> {
+    async function newOffer(): Promise<{ id: string; revision: string }> {
       const productId = await newProduct();
       const response = await postOffer(offerBody(productId), apiKey('idem-patch-offer')).expect(
         201,
       );
-      return response.body.id as string;
+      return { id: response.body.id as string, revision: response.body.revision as string };
     }
 
     it('refuses a request with no Idempotency-Key with 400, and changes nothing', async () => {
-      const offerId = await newOffer();
-      const response = await patchOffer(offerId, { unitPriceMinor: '300000' }).expect(400);
+      const { id: offerId, revision } = await newOffer();
+      const response = await patchOffer(offerId, {
+        unitPriceMinor: '300000',
+        expectedVersion: 1,
+        expectedRevision: revision,
+      }).expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
       expect(await count.priceVersions(offerId)).toBe(1);
     });
 
-    it('replays the same key and body: one repricing, one version', async () => {
-      const offerId = await newOffer();
+    it('replays a committed price edit but rejects a fresh stale edit after the price returns', async () => {
+      const { id, revision } = await newOffer();
       const key = apiKey('idem-patch-replay');
-
-      const first = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-      const replay = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-
+      const body = { unitPriceMinor: '300000', expectedVersion: 1, expectedRevision: revision };
+      await patchOffer(
+        id,
+        { unitPriceMinor: body.unitPriceMinor, expectedRevision: revision },
+        apiKey('missing-version'),
+      ).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
       expect(first.body.version).toBe(2);
+      const restored = await patchOffer(
+        id,
+        { unitPriceMinor: '250000', expectedVersion: 2, expectedRevision: first.body.revision },
+        apiKey('restore'),
+      ).expect(200);
+      expect(restored.body.version).toBe(3);
+      const stale = await patchOffer(id, body, apiKey('stale-price')).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' }),
+      ]);
+      const replay = await patchOffer(id, body, key).expect(200);
       expect(replay.body).toEqual(first.body);
-      expect(await count.priceVersions(offerId)).toBe(2);
+      const reused = await patchOffer(id, { ...body, expectedVersion: 3 }, key).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const changedRevision = await patchOffer(
+        id,
+        { ...body, expectedRevision: restored.body.revision },
+        key,
+      ).expect(409);
+      expect(changedRevision.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(await count.priceVersions(id)).toBe(3);
+      expect(await count.eventsFor(id)).toBe(3);
+    });
+
+    it('requires a fresh draft and replays its committed publication without undoing withdrawal', async () => {
+      const productId = await newProduct();
+      const created = await postOffer(
+        offerBody(productId, { publish: false, unitPriceMinor: '100' }),
+        apiKey('draft'),
+      ).expect(201);
+      const id = created.body.id as string;
+      const publish = { status: 'PUBLISHED' };
+      await patchOffer(id, publish, apiKey('missing-revision')).expect(400);
+      const repriceKey = apiKey('reprice');
+      const reprice = {
+        unitPriceMinor: '900',
+        expectedVersion: 1,
+        expectedRevision: created.body.revision,
+      };
+      const changed = await patchOffer(id, reprice, repriceKey).expect(200);
+      const stale = await patchOffer(
+        id,
+        { ...publish, expectedRevision: created.body.revision },
+        apiKey('old-draft'),
+      ).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      expect(await count.eventsFor(id)).toBe(2);
+
+      const body = { ...publish, expectedRevision: changed.body.revision };
+      const key = apiKey('publish');
+      const first = await patchOffer(id, body, key).expect(200);
+      expect(first.body).toMatchObject({
+        status: 'PUBLISHED',
+        unitPriceMinor: '900',
+        version: changed.body.version,
+      });
+      const draftEdit = await patchOffer(
+        id,
+        {
+          unitPriceMinor: '1',
+          expectedVersion: changed.body.version,
+          expectedRevision: changed.body.revision,
+        },
+        apiKey('draft-edit'),
+      ).expect(409);
+      expect(draftEdit.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      const replayEdit = await patchOffer(id, reprice, repriceKey).expect(200);
+      expect(replayEdit.body).toEqual(changed.body);
+      expect(await count.eventsFor(id)).toBe(3);
+      expect(await count.priceVersions(id)).toBe(2);
+      const withdrawn = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('withdraw')).expect(
+        200,
+      );
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      await patchOffer(
+        id,
+        { ...publish, expectedRevision: withdrawn.body.revision },
+        apiKey('republish'),
+      ).expect(409);
+      const current = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('noop')).expect(200);
+      expect(current.body).toEqual(withdrawn.body);
+      expect(await count.eventsFor(id)).toBe(4);
+      expect(await count.priceVersions(id)).toBe(2);
+    });
+
+    it('replays a stock edit without overwriting a later edit or accepting a changed revision', async () => {
+      const { id, revision } = await newOffer();
+      const key = apiKey('stock-replay');
+      const body = { availableQuantity: 5, expectedRevision: revision };
+      await patchOffer(id, { availableQuantity: 0 }, apiKey('missing-revision')).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
+      const later = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: first.body.revision },
+        apiKey('later'),
+      ).expect(200);
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      const reused = await patchOffer(
+        id,
+        { ...body, expectedRevision: later.body.revision },
+        key,
+      ).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const stale = await patchOffer(id, body, apiKey('stale')).expect(409);
+      expect(stale.body).toMatchObject({
+        code: 'CONFLICT',
+        details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+      });
+      expect(stale.headers['retry-after']).toBeUndefined();
+      const current = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: later.body.revision },
+        apiKey('unchanged'),
+      ).expect(200);
+      expect(current.body).toEqual(later.body);
+      expect(await count.priceVersions(id)).toBe(1);
     });
 
     it('refuses the same key on another offer with 409 IDEMPOTENCY_KEY_REUSED, rather than replaying', async () => {
-      const mine = await newOffer();
-      const other = await newOffer();
+      const { id: mine, revision } = await newOffer();
+      const { id: other } = await newOffer();
       const key = apiKey('idem-patch-target');
-      await patchOffer(mine, { availableQuantity: 5 }, key).expect(200);
+      await patchOffer(mine, { availableQuantity: 5, expectedRevision: revision }, key).expect(200);
 
-      const response = await patchOffer(other, { availableQuantity: 5 }, key).expect(409);
+      const response = await patchOffer(
+        other,
+        { availableQuantity: 5, expectedRevision: revision },
+        key,
+      ).expect(409);
 
       expect(response.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
       const untouched = await runUnscoped('the suite reads the other offer', () =>

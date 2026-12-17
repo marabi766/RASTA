@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import type { Order } from '@/server/orders';
 import type { ReturnRequest, ReturnShipment } from '@/server/returns';
 
@@ -104,6 +105,34 @@ export const CANCELLED: ReturnRequest = {
   cancelledAt: '2026-10-07T08:00:00.000Z',
   cancelledFrom: 'AUTHORIZED',
 };
+
+export function commandProof(
+  key: string,
+  actor: string,
+  command: 'AUTHORIZE' | 'REJECT' | 'CANCEL',
+  status: string,
+  from = 'REQUESTED',
+): string {
+  const withdrawal = command === 'CANCEL';
+  return createHmac('sha256', key)
+    .update(
+      JSON.stringify([
+        withdrawal ? 'POST /v1/returns/:id/cancellation' : 'POST /v1/returns/:id/decisions',
+        withdrawal ? BUYER : SUPPLIER,
+        'USER',
+        actor,
+        null,
+        RETURN_ID,
+        command,
+        from,
+        status,
+        ORDER_ID,
+        BUYER,
+        SUPPLIER,
+      ]),
+    )
+    .digest('hex');
+}
 
 /** The goods of {@link AUTHORIZED} — every line, as authorized — received and inspected. */
 export const INSPECTED_SHIPMENT: ReturnShipment = {

@@ -1,5 +1,6 @@
+import { uncachedSagaStep } from '../../test/fixtures/uncached-saga-step';
 import { Logger } from '@nestjs/common';
-import { createActivities } from './activities';
+import { createActivities, type HeldResult } from './activities';
 import { economicCallsUnconfirmedTotal, releasesUnconfirmedTotal } from '../observability/metrics';
 import { ActivityFailure } from '@temporalio/client';
 import { RastaError } from '@rasta/nest-common';
@@ -218,6 +219,8 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     correlationId: 'COR',
     receiptConfirmed: true,
     totalAmountMinor: '1000',
+    supplierOrganizationId: 'SELLER',
+    currency: 'IRR',
   };
   afterEach(() => {
     order.receiptConfirmed = true;
@@ -237,7 +240,7 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     const activities = createActivities({
       orders: {
         describe: async () => order,
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         claimHoldSend: async (_o: unknown, proposed?: string) => ({
           holdNotAfter: proposed ?? null,
           claims: 1,
@@ -262,7 +265,19 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
         resolveDispute: failing,
         readObligation: async () => {
           reads += 1;
-          return read();
+          const state = read();
+          if (!state || typeof state !== 'object') return state;
+          return {
+            id: 'TXN',
+            organizationId: order.buyerOrganizationId,
+            counterpartyOrganizationId: order.supplierOrganizationId,
+            transactionType: 'MARKETPLACE_ORDER',
+            grossAmountMinor: order.totalAmountMinor,
+            currency: order.currency,
+            sourceType: 'ORDER',
+            sourceReference: order.id,
+            ...state,
+          };
         },
       } as unknown as EconomicClient,
       currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
@@ -605,13 +620,13 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     ['compensate', (a: Activities) => a.compensate('ORD', 'TXN', 'why')],
     ['disputeObligation', (a: Activities) => a.disputeObligation('ORD', 'TXN', 'DSP', 'why')],
   ] as const)(
-    '%s undeclared is not behind the wait: no mark, and only a state refusal asks',
-    async (_name, call) => {
+    '%s undeclared keeps the refusal unmarked after any preflight',
+    async (name, call) => {
       const { activities, reads } = over(refused, obligation('HELD'), () => 2);
       const caught = await failure(call(activities));
       expect(caught.type).toBe('FORBIDDEN');
       expect(caught.details ?? []).toEqual([]);
-      expect(reads()).toBe(0);
+      expect(reads()).toBe(name === 'compensate' ? 1 : 0);
     },
   );
 
@@ -630,7 +645,7 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
       { status: 'DISPUTED', disputeReason: 'why', disputeId: 'E' },
       ['SETTLED', 'REFUNDED', 'CANCELLED', 'FAILED'],
     ],
-  ] as const)('%s behind the wait (FU-117)', (_name, call, effect, finals) => {
+  ] as const)('%s behind the wait (FU-117)', (name, call, effect, finals) => {
     it('its first attempt is proof, unread', async () => {
       const first = over(refused, obligation('HELD'), () => 1);
       const caught = await failure(call(first.activities));
@@ -647,7 +662,8 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
       const caught = await failure(call(later.activities, inDoubt));
       expect(caught.type).toBe('FORBIDDEN');
       expect(caught.details ?? []).toEqual([]);
-      expect(later.reads()).toBe(1);
+      // A refund also checks before sending. The refusal requires a fresh read.
+      expect(later.reads()).toBe(name === 'compensate' ? 2 : 1);
     });
 
     it('in doubt, its effect is the answer', async () => {
@@ -771,6 +787,21 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
   });
 });
 
+function heldObligation(id: string) {
+  return {
+    id,
+    organizationId: 'ORG',
+    counterpartyOrganizationId: 'SUP',
+    transactionType: 'MARKETPLACE_ORDER',
+    grossAmountMinor: '1000',
+    currency: 'IRR',
+    sourceType: 'ORDER',
+    sourceReference: 'ORD',
+    status: 'HELD',
+    heldProven: true,
+  };
+}
+
 /**
  * Review of #812 F1, executed: `describe()` before the awaited `onceForSaga()` lookup, the
  * order closed in between, printed `sent: 1` for both FAILED and CANCELLED.
@@ -815,7 +846,7 @@ describe('every guard of an economic step reads the order after the step looked'
         requiresOrderHoldDeadline: async () => true,
         createObligation: send,
         authoriseSettlement: send,
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: async () => heldObligation('TXN_KNOWN'),
       } as unknown as EconomicClient,
       currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
       currentAttempt: () => 1,
@@ -830,6 +861,7 @@ describe('every guard of an economic step reads the order after the step looked'
     correlationId: 'COR',
     receiptConfirmed: true,
     totalAmountMinor: '1000',
+    currency: 'IRR',
     economicTransactionId: null as string | null,
   });
 
@@ -886,22 +918,33 @@ describe('every guard of an economic step reads the order after the step looked'
   });
 });
 
-describe('the deadline of a hold (D-132)', () => {
+describe('hold verification, replay and the send deadline (D-132)', () => {
   const DEADLINE = '2026-11-07T00:00:00.000Z';
   function sending(answer: () => unknown, attempt = 1, rowDeadline?: string) {
     const send = jest.fn(async (_input: { holdNotAfter?: string }) => answer());
+    const read = jest.fn(async (): Promise<unknown> => heldObligation('TXN'));
+    const confirm = jest.fn();
+    const confirmFound = jest.fn();
+    const order = {
+      id: 'ORD',
+      status: 'PENDING',
+      buyerOrganizationId: 'ORG',
+      supplierOrganizationId: 'SUP',
+      correlationId: 'COR',
+      totalAmountMinor: '1000',
+      currency: 'IRR',
+      economicTransactionId: null as string | null,
+    };
+    let recorded: HeldResult | undefined;
     const activities = createActivities({
       orders: {
-        describe: async () => ({
-          id: 'ORD',
-          status: 'PENDING',
-          buyerOrganizationId: 'ORG',
-          supplierOrganizationId: 'SUP',
-          correlationId: 'COR',
-          totalAmountMinor: '1000',
-          economicTransactionId: null,
-        }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        describe: async () => ({ ...order }),
+        onceForSaga: async (
+          _order: unknown,
+          _step: unknown,
+          _activity: unknown,
+          call: () => Promise<HeldResult>,
+        ) => (recorded ??= await call()),
         claimHoldSend: async (_o: unknown, proposed?: string) => ({
           holdNotAfter: rowDeadline ?? proposed ?? null,
           claims: 1,
@@ -909,19 +952,87 @@ describe('the deadline of a hold (D-132)', () => {
         closeHoldSendsOnRefusal: async () => true,
         // The durable call record (#836, FU-145): opened before the send, confirmed after it.
         openSagaCall: async () => ({ generation: 1, started: true }),
-        confirmSagaCall: async () => undefined,
+        confirmSagaCall: confirm,
+        confirmSagaCallsOn: confirmFound,
       } as unknown as OrderService,
       economic: {
         // economic-service with the D-150 rule, which the row's proof needs (FU-233).
         requiresOrderHoldDeadline: async () => true,
         createObligation: send,
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: read,
+        findObligations: async () => [await read()],
       } as unknown as EconomicClient,
       currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
       currentAttempt: () => attempt,
     });
-    return { activities, send };
+    return { activities, send, read, confirm, confirmFound, order, cached: () => recorded };
   }
+
+  const inconsistent = { type: 'RECONCILIATION_READ_FAILED', nonRetryable: false };
+  it.each([
+    { id: 'OTHER' },
+    { organizationId: 'OTHER_BUYER' },
+    { counterpartyOrganizationId: 'OTHER_SELLER' },
+    { grossAmountMinor: '1001' },
+    { currency: 'USD' },
+    { transactionType: 'OTHER_TYPE' },
+    { sourceType: 'OTHER_SOURCE' },
+    { sourceReference: 'OTHER_ORDER' },
+    { counterpartyOrganizationId: null },
+  ])('leaves a proven hold with conflicting evidence %j unresolved', async (different) => {
+    const { activities, read, cached, confirm } = sending(() => ({ id: 'TXN' }));
+    read.mockResolvedValueOnce({ ...heldObligation('TXN'), ...different });
+    await expect(activities.createObligation('ORD', DEADLINE)).rejects.toMatchObject(inconsistent);
+    expect(cached()).toBeUndefined();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('rejects an empty create identity before asking for a transaction', async () => {
+    const { activities, read, cached, confirm } = sending(() => ({ id: ' ' }));
+    await expect(activities.createObligation('ORD', DEADLINE)).rejects.toMatchObject(inconsistent);
+    expect(read).not.toHaveBeenCalled();
+    expect(cached()).toBeUndefined();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('checks a recorded answer on every replay without placing another hold', async () => {
+    const { activities, send, read, cached, confirm } = sending(() => ({ id: 'TXN' }));
+    const create = () => activities.createObligation('ORD', DEADLINE);
+    const expected = { transactionId: 'TXN' };
+    await expect(create()).resolves.toEqual(expected);
+    expect(cached()).toEqual(expected);
+    read.mockResolvedValueOnce({ ...heldObligation('TXN'), grossAmountMinor: '999' });
+    await expect(create()).rejects.toMatchObject(inconsistent);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    await expect(create()).resolves.toEqual(expected);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith({
+      orderId: 'ORD',
+      transactionId: 'TXN',
+      buyerOrganizationId: 'ORG',
+      correlationId: 'COR',
+    });
+  });
+
+  it('never replaces an order’s linked hold with another on identical terms', async () => {
+    const { activities, send, order, cached, confirm, confirmFound } = sending(() => ({
+      id: 'TXN',
+    }));
+    order.economicTransactionId = 'LINKED';
+    await expect(activities.createObligation('ORD', DEADLINE)).rejects.toMatchObject(inconsistent);
+    expect(cached()).toBeUndefined();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    await expect(activities.findObligation('ORD')).resolves.toEqual({
+      mismatch: true,
+      transactionIds: ['TXN'],
+      differ: ['transactionId'],
+    });
+    expect(confirmFound).not.toHaveBeenCalled();
+  });
+
   const past = () => {
     throw new RastaError('HOLD_DEADLINE_PASSED', 'past it');
   };
@@ -1005,7 +1116,7 @@ describe('no authorisation past the order as it stands (FU-178)', () => {
           correlationId: 'COR',
           receiptConfirmed: true,
         }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: async (_id: string, fn: (held: unknown) => unknown) => {
           trace.push('hold');
           try {
@@ -1157,7 +1268,7 @@ describe('no authorisation past the order as it stands (FU-178)', () => {
     const economic = createActivities({
       orders: {
         describe: async () => ({ id: 'ORD', buyerOrganizationId: 'ORG', correlationId: 'COR' }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: held,
         // The durable call record (#836, FU-145); a refund answers the open ones on it.
         openSagaCall: async () => ({ generation: 1, started: true }),
@@ -1218,7 +1329,7 @@ describe('a fenced authorisation never confirms its call record (D-151)', () => 
           correlationId: 'COR',
           receiptConfirmed: true,
         }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: async (_id: string, fn: (held: unknown) => unknown) =>
           fn({ receiptConfirmed: true, ...row }),
         openSagaCall: async () => {

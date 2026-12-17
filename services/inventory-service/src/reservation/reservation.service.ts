@@ -20,6 +20,7 @@ import type {
   ReserveStockDto,
 } from './dto';
 import { ExpiryBacklog, ReservationExpiry, type ExpiryBatch } from './expiry';
+import { verifyEndReplay, verifyReserveReplay } from './replay';
 import { ReservationRepository, type ReservationRow } from './reservation.repository';
 import { canMove, isDue } from './reservation.state-machine';
 import { toReservationView } from './views';
@@ -53,6 +54,18 @@ export class ReservationService {
   ) {}
 
   // -- reserve ------------------------------------------------------------------------------
+
+  /** Check ownership before key access. Availability and expiry can change before a replay. */
+  async assertCanReserve(dto: ReserveStockDto): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const ids = dto.lines.map((line) => line.stockItemId);
+    const items = await this.stock.findItemOwners(organizationId, ids);
+    const owned = new Set(
+      items.filter((item) => item.organizationId === organizationId).map((item) => item.id),
+    );
+    const missing = ids.find((id) => !owned.has(id));
+    if (missing !== undefined) throw RastaError.notFound('StockItem', missing);
+  }
 
   /** Reserves every line, or none. One reservation per line, returned in the lines' order. */
   async reserve(
@@ -245,6 +258,18 @@ export class ReservationService {
 
   // -- release and issue --------------------------------------------------------------------
 
+  /** A replay can name an ended reservation. Check ownership only before key access. */
+  async assertCanEnd(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    await this.owned(organizationId, id);
+  }
+
+  private async owned(organizationId: string, id: string): Promise<ReservationRow> {
+    const row = await this.reservations.find(organizationId, id);
+    if (!row) throw RastaError.notFound('StockReservation', id);
+    return row;
+  }
+
   /** Ends an ACTIVE reservation without the stock leaving: reserved falls, on hand does not. */
   async release(
     id: string,
@@ -270,8 +295,7 @@ export class ReservationService {
     command: Command<ReservationView>,
   ): Promise<ReservationView> {
     const acting = this.access.assertOperator();
-    const found = await this.reservations.find(acting.organizationId, id);
-    if (!found) throw RastaError.notFound('StockReservation', id);
+    const found = await this.owned(acting.organizationId, id);
     const correlationId = getContext().correlationId;
     const status = kind === 'release' ? 'RELEASED' : 'CONSUMED';
 
@@ -363,9 +387,7 @@ export class ReservationService {
 
   async get(id: string): Promise<ReservationView> {
     const { organizationId } = this.access.assertReader();
-    const row = await this.reservations.find(organizationId, id);
-    if (!row) throw RastaError.notFound('StockReservation', id);
-    return toReservationView(row);
+    return toReservationView(await this.owned(organizationId, id));
   }
 
   async list(query: ListReservationsQuery): Promise<CursorPage<ReservationView>> {
@@ -379,9 +401,29 @@ export class ReservationService {
     return pageOf(rows, query.limit, toReservationView);
   }
 
-  /** Whether the caller may still see this reservation (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.get(id);
+  async assertReserveReplay(dto: ReserveStockDto, keyHash: string, stored: unknown): Promise<void> {
+    const acting = this.access.assertOperator();
+    const items = dto.lines.map((line) => line.stockItemId);
+    const [rows, movements] = await Promise.all([
+      this.reservations.reservedBy(acting.organizationId, keyHash, items),
+      this.reservations.commandMovements(acting.organizationId, keyHash, items),
+    ]);
+    verifyReserveReplay({ acting, keyHash, movements, stored }, dto, rows);
+  }
+
+  async assertEndReplay(
+    kind: 'release' | 'issue',
+    id: string,
+    dto: EndReservationDto,
+    keyHash: string,
+    stored: unknown,
+  ): Promise<void> {
+    const acting = this.access.assertOperator();
+    const row = await this.owned(acting.organizationId, id);
+    const movements = await this.reservations.commandMovements(acting.organizationId, keyHash, [
+      row.stockItemId,
+    ]);
+    verifyEndReplay({ acting, keyHash, movements, stored }, kind, id, dto, row);
   }
 }
 

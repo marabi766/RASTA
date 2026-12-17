@@ -14,6 +14,7 @@ import {
 import { PaymentService } from '../src/payment/payment.service';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { declinedRefund } from './payment-refund-replies';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { RefundRequest } from '../src/payment/provider';
@@ -244,14 +245,7 @@ describe('payment reconciliation tasks (real database)', () => {
       jest
         .spyOn(wiring.wallets, 'credit')
         .mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
-      jest
-        .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
-          outcome: 'FAILED' as const,
-          ...attempt,
-          failureCode: 'REFUND_DECLINED',
-          simulated: true,
-        }));
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('REFUND_DECLINED'));
       await expect(
         asActor({ organizationId }, () =>
           payments.topUp(wallet.id, { amountMinor: '600', idempotencyKey: `PRT-D-${ulid()}` }),
@@ -329,14 +323,7 @@ describe('payment reconciliation tasks (real database)', () => {
     it('makes a decline whose hold was not returned due now, and closes it on release', async () => {
       const organizationId = `${org.b}-DECLINED-PENDING`;
       const { intentId } = await topUp(organizationId, 650n);
-      jest
-        .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
-          outcome: 'FAILED' as const,
-          ...attempt,
-          failureCode: 'REFUND_DECLINED',
-          simulated: true,
-        }));
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('REFUND_DECLINED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
 
       await expect(refundBy(organizationId, intentId)).rejects.toMatchObject({
@@ -386,14 +373,7 @@ describe('payment reconciliation tasks (real database)', () => {
     it('closes it on a decline, and a later refund opens a task of its own', async () => {
       const organizationId = `${org.b}-DECLINE`;
       const { intentId } = await topUp(organizationId, 550n);
-      jest
-        .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
-          outcome: 'FAILED' as const,
-          ...attempt,
-          failureCode: 'REFUND_DECLINED',
-          simulated: true,
-        }));
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('REFUND_DECLINED'));
 
       await expect(refundBy(organizationId, intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',

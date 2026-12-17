@@ -97,6 +97,40 @@ export interface ReturnLineView {
   quantity: number;
 }
 
+const optionalReceiptField = z.string().nullable();
+export const returnReceiptSchema = z.object({
+  id: z.string().min(1),
+  orderId: z.string().min(1),
+  status: z.string(),
+  version: z.number().int().positive(),
+  buyerOrganizationId: z.string(),
+  supplierOrganizationId: z.string(),
+  reason: z.string(),
+  lines: z.array(
+    z.object({
+      orderLineId: z.string(),
+      productId: z.string(),
+      quantity: z.number().int().positive(),
+    }),
+  ),
+  requestedAt: z.string(),
+  requestedBy: z.string(),
+  authorizedAt: optionalReceiptField,
+  authorizedBy: optionalReceiptField,
+  rejectedAt: optionalReceiptField,
+  rejectedBy: optionalReceiptField,
+  cancelledAt: optionalReceiptField,
+  cancelledBy: optionalReceiptField,
+  cancelledFrom: optionalReceiptField,
+  returnShipmentId: optionalReceiptField,
+  inTransitAt: optionalReceiptField,
+  receivedAt: optionalReceiptField,
+  inspectedAt: optionalReceiptField,
+  inspectionReportDocumentId: optionalReceiptField,
+  resolvedAt: optionalReceiptField,
+  dispatchReservedAt: optionalReceiptField,
+});
+
 export interface ReturnRequestView {
   id: string;
   orderId: string;

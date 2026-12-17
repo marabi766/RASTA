@@ -1749,14 +1749,14 @@ describe('the proof of a settlement at its creation (real database, runtime role
       });
 
       describe('a refund told a hold that is not what it refunds', () => {
-        const refundOf = (holdId: string, referenceType: HoldPurpose) =>
+        const refundOf = (holdId: string) =>
           asActor({ organizationId: payer }, () =>
             wiring.prisma.transaction(async (tx) => {
               const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
               return wiring.wallets.refundHold(tx, {
                 wallet: locked!,
                 holdId,
-                referenceType,
+                referenceType: 'TRANSACTION',
                 transactionId: `TXN_${ulid()}`,
                 note: 'itest',
                 resolvedBy: 'itest',
@@ -1765,22 +1765,24 @@ describe('the proof of a settlement at its creation (real database, runtime role
           );
 
         it.each([
-          ['of another purpose', () => ({ reference_type: 'OTHER' })],
+          ['of another purpose', () => ({ reference_type: 'OTHER' }), 'INTERNAL_ERROR'],
           [
             'of another organization, on this wallet',
             () => ({ of: stranger, wallet_id: walletId }),
+            'NOT_FOUND',
           ],
-          ['on another wallet', () => ({ of: stranger })],
+          ['on another wallet', () => ({ of: stranger }), 'NOT_FOUND'],
           [
             'claiming this organization, on another wallet',
             () => ({ of: stranger, organization_id: payer }),
+            'INTERNAL_ERROR',
           ],
-        ] as const)('%s: refused, and nothing is built', async (_label, row) => {
+        ] as const)('%s: refused, and nothing is built', async (_label, row, code) => {
           const reference = `REF_${ulid()}`;
           const hold = await planted(reference, row());
           const before = await balancesOf(payer);
-          await expect(refundOf(hold, 'TRANSACTION')).rejects.toMatchObject({
-            code: 'INTERNAL_ERROR',
+          await expect(refundOf(hold)).rejects.toMatchObject({
+            code,
           });
           expect(await holdsOf(reference)).toEqual([{ id: hold, status: 'ACTIVE' }]);
           expect(await balancesOf(payer)).toEqual(before);

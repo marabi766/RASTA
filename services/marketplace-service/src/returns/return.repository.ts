@@ -1,7 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { Prisma } from '../generated/prisma';
+import { Prisma } from '../generated/prisma';
+import type { OrderParties } from '../access/access';
+import { PARTY_SELECT, partyWhere, readOrderParties } from '../access/party-lookup';
+import type { ReturnParties } from './return-access';
 import type { ReturnStatus } from './state-machine';
 
 /**
@@ -72,6 +75,55 @@ interface RawLockedReturn {
 export class ReturnRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Read just the parties before key access and again before replay. */
+  findOrderParties(id: string): Promise<OrderParties | null> {
+    return readOrderParties(this.prisma.client, id);
+  }
+
+  async findReturnParties(id: string): Promise<ReturnParties | null> {
+    const where = partyWhere(id);
+    return runUnscoped(
+      'a return is visible to either named organization and platform operators',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where,
+          select: { ...PARTY_SELECT, orderId: true },
+        }),
+    );
+  }
+
+  /** Bind a receipt to the authorized parties and the command committed alongside it. */
+  async findRecordedReturn(
+    parties: ReturnParties,
+    commandKeyHash: string,
+    actor: string,
+    outcome: { status: ReturnStatus; version: number } | 'release',
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId } = parties;
+    const proof = { organizationId, returnRequestId: id, commandKeyHash };
+    const recorded =
+      outcome === 'release'
+        ? { releases: { some: { ...proof, releasedBy: actor } } }
+        : {
+            history: {
+              some: {
+                ...proof,
+                actorId: actor,
+                toStatus: outcome.status,
+                version: outcome.version,
+              },
+            },
+          };
+    return runUnscoped(
+      'a supplier may verify a command only on its authorized buyer-owned return',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, ...recorded },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
+  }
+
   /**
    * Locks the order a request is made against, so two requests for one order serialise — and an
    * order that moves on (a dispute, say) is read in the state the request is judged against.
@@ -109,10 +161,18 @@ export class ReturnRepository {
   }
 
   /**
-   * Locks one request `FOR UPDATE`. Unscoped because the supplier decides a request the buyer
-   * owns; the caller checks both visibility and the party before anything is written.
+   * Lock the buyer's request, pinning its tenant when already known from a party read.
+   * The caller checks visibility and the acting party before writing.
    */
-  async lockRequest(tx: ExtendedPrismaClient, id: string): Promise<LockedReturnRow | null> {
+  async lockRequest(
+    tx: ExtendedPrismaClient,
+    id: string,
+    organizationId?: string,
+  ): Promise<LockedReturnRow | null> {
+    const scope =
+      organizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${organizationId}`;
     const rows = await runUnscoped(
       'a return request names two organizations and its supplier decides it; the party check follows in access',
       () => tx.$queryRaw<RawLockedReturn[]>`
@@ -120,7 +180,7 @@ export class ReturnRepository {
                authorized_at, return_shipment_id, dispatch_reservation_id, dispatch_reserved_at,
                dispatch_reserved_by, dispatch_reserved_correlation_id, updated_at
         FROM "return_request"
-        WHERE id = ${id}
+        WHERE id = ${id} ${scope}
         FOR UPDATE
       `,
     );
@@ -141,6 +201,22 @@ export class ReturnRepository {
       dispatchReservedCorrelationId: row.dispatch_reserved_correlation_id,
       updatedAt: row.updated_at,
     };
+  }
+
+  /** Capture the original filing under the request lock before a decision or release. */
+  async snapshotForDecision(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId, status, version } = locked;
+    return runUnscoped(
+      'an authorized party reads the buyer filing scoped to the locked request and both parties',
+      () =>
+        tx.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, status, version },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
   }
 
   async insertRequest(
@@ -181,7 +257,7 @@ export class ReturnRepository {
       'the supplier decides, or the buyer withdraws, a request locked above under its version',
       () =>
         tx.returnRequest.updateMany({
-          where: { id: locked.id, version: locked.version },
+          where: { id: locked.id, organizationId: locked.organizationId, version: locked.version },
           data,
         }),
     );
@@ -264,6 +340,8 @@ export class ReturnRepository {
         const { count } = await tx.returnRequest.updateMany({
           where: {
             id: locked.id,
+            organizationId: locked.organizationId,
+            status: locked.status,
             version: locked.version,
             dispatchReservationId: locked.dispatchReservationId,
           },
@@ -281,14 +359,20 @@ export class ReturnRepository {
   }
 
   /** One request with its lines, for either party — the caller checks which. */
-  async findWithLines(id: string, tx?: ExtendedPrismaClient): Promise<ReturnRequestRow | null> {
+  async findWithLines(
+    id: string,
+    tx?: ExtendedPrismaClient,
+    organizationId?: string,
+  ): Promise<ReturnRequestRow | null> {
     const client = tx ?? this.prisma.client;
+    const scope = organizationId === undefined ? {} : { organizationId };
+    const where = tx ? { id, ...scope } : { ...partyWhere(id), ...scope };
     return runUnscoped(
       'a return request names two organizations and the seller is one of them; the party check follows in access',
       () =>
         client.returnRequest.findUnique({
-          where: { id },
-          include: { lines: { orderBy: { id: 'asc' } } },
+          where,
+          include: { lines: { where: scope, orderBy: { id: 'asc' } } },
         }),
     );
   }

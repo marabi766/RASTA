@@ -60,8 +60,8 @@ function claimLost(endpoint: string): RastaError {
 /**
  * Stores the response for replay **inside the work's own transaction** `tx`,
  * as its last statement. The work and its completed key commit together, or
- * neither does. Supply resultId when the command creates a distinct object
- * (e.g. a dispute) that a later read of the order cannot identify.
+ * neither does. Supply the created row's ID or a receipt digest when identical
+ * requests on the same target can produce different historical receipts.
  */
 export type RecordResponse<T> = (
   tx: ExtendedPrismaClient,
@@ -75,10 +75,9 @@ export type RecordResponse<T> = (
  * would meet now — not the one that held when it was stored. No mutation and
  * no state-transition check. Throws what the live endpoint would answer (403
  * or 404); the stored body is then never returned (#253). Return the allowed
- * projection for result-bound replays. Only legacy visibility checks may
- * return void.
+ * projection after validation. A missing projection never releases a stored body.
  */
-export type ReplayGuard<T> = (stored: T, resultId?: string) => Promise<NoInfer<T> | void>;
+export type ReplayGuard<T> = (stored: unknown, resultId?: string) => Promise<T>;
 
 type Claim =
   | { kind: 'PROCEED'; token: string }
@@ -103,6 +102,48 @@ function resultBinding(
     status,
     resultId,
   });
+}
+
+// Only IN_PROGRESS needs the random lease fence. At completion we can use
+// the same text column to pin a result independently of responseBody.
+// v2 covers the same inputs as the original response envelope, including
+// the caller-bound request hash and status. Retain v1 for existing rows.
+const LEGACY_RESULT_PREFIX = 'result:v1:';
+const RESULT_PREFIX = 'result:v2:';
+
+function bindResult(
+  endpoint: string,
+  key: string,
+  resultId: string,
+  status: number,
+  requestHash?: string,
+): string {
+  if (!resultId || resultId.trim() !== resultId || resultId.includes(':')) throw invalidReplay();
+  if (requestHash === undefined) {
+    const checksum = hashRequestBody({ organizationId: getOrganizationId(), endpoint, key, resultId });
+    return LEGACY_RESULT_PREFIX + resultId + ':' + checksum;
+  }
+  return RESULT_PREFIX + resultId + ':' + resultBinding(endpoint, key, requestHash, status, resultId);
+}
+
+/** A completed claim remains pinned on corruption. Never log the body or key. */
+export function invalidReplay(): RastaError {
+  return new RastaError('INTERNAL_ERROR', 'Stored response could not be verified');
+}
+
+/** Project only declared response fields and bind a targeted write to its route. */
+export function projectReplay<T extends { id: string }>(
+  schema: z.ZodType<T>,
+  authorize: (receipt: T, resultId?: string) => Promise<void>,
+  target?: string,
+): ReplayGuard<T> {
+  return async (stored, resultId) => {
+    const parsed = schema.safeParse(stored);
+    if (!parsed.success || (target !== undefined && parsed.data.id !== target))
+      throw invalidReplay();
+    await authorize(parsed.data, resultId);
+    return parsed.data;
+  };
 }
 
 /**
@@ -200,7 +241,7 @@ export class IdempotencyStore {
    * produced under someone else's authority (#253).
    */
   hash(body: unknown): string {
-    return hashRequestBody({ caller: callerIdentity(), body });
+    return hashCallerRequest(body);
   }
 
   /** When a **completed** response stops being replayed. */
@@ -313,15 +354,27 @@ export class IdempotencyStore {
     }
 
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
-    if (existing.responseStatus == null) {
-      throw RastaError.internal('Missing write completion status');
-    }
+    if (existing.state !== 'COMPLETED' || existing.responseStatus == null) throw invalidReplay();
 
     const { responseStatus: status, responseBody: completion } = existing;
     // A structured token carries its own evidence. Never silently discard it
     // in favour of a view or even an independently valid response binding.
-    if (!reservationToken.safeParse(existing.claimToken).success) {
-      throw RastaError.internal('Invalid completion claim token');
+    const binding = existing.claimToken;
+    let resultId: string | undefined;
+    if (!reservationToken.safeParse(binding).success) {
+      if (typeof binding !== 'string') throw RastaError.internal('Invalid completion claim token');
+      const prefix = binding.startsWith(RESULT_PREFIX) ? RESULT_PREFIX : LEGACY_RESULT_PREFIX;
+      const id = binding.slice(prefix.length).split(':')[0];
+      if (
+        !id ||
+        !binding.startsWith(prefix) ||
+        id.trim() !== id ||
+        binding !==
+          bindResult(endpoint, key, id, status, prefix === RESULT_PREFIX ? requestHash : undefined)
+      ) {
+        throw RastaError.internal('Invalid completion claim token');
+      }
+      resultId = id;
     }
     // A view's own resultId or response field is never replay evidence.
     if (
@@ -330,6 +383,7 @@ export class IdempotencyStore {
       ('resultBinding' in completion || 'recordedResponse' in completion)
     ) {
       if (
+        resultId !== undefined ||
         !('resultId' in completion) ||
         typeof completion.resultId !== 'string' ||
         !('recordedResponse' in completion) ||
@@ -346,7 +400,9 @@ export class IdempotencyStore {
         resultId: completion.resultId,
       };
     }
-    return { kind: 'REPLAY', status, body: completion };
+    const replay: Claim = { kind: 'REPLAY', status, body: completion };
+    if (resultId !== undefined) replay.resultId = resultId;
+    return replay;
   }
 
   /**
@@ -397,12 +453,17 @@ export class IdempotencyStore {
     token: string,
     status: number,
     body: unknown,
+    resultId?: string,
+    requestHash?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
+        ...(resultId === undefined
+          ? {}
+          : { claimToken: bindResult(endpoint, key, resultId, status, requestHash) }),
         responseStatus: status,
         responseBody: body as object,
         expiresAt: this.expiry(new Date()),
@@ -533,19 +594,19 @@ export class IdempotencyStore {
       if (claim.status !== successStatus) {
         throw RastaError.internal('Unexpected write completion status');
       }
-      const authorize = async (stored: T): Promise<T> => {
+      const authorize = async (stored: unknown): Promise<T> => {
         const projection =
           claim.resultId === undefined
             ? await stillVisible(stored)
             : await stillVisible(stored, claim.resultId);
-        if (claim.resultId !== undefined && projection == null) {
+        if (projection == null) {
           throw RastaError.internal('Missing authorized replay projection');
         }
-        return projection === undefined ? stored : projection;
+        return projection;
       };
       const result = receipt
-        ? await receipt.replay(claim.body, claim.status, authorize)
-        : await authorize(claim.body as T);
+        ? await receipt.replay<T>(claim.body, claim.status, authorize)
+        : await authorize(claim.body);
       idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
       return { result, executed: false };
     }
@@ -557,15 +618,7 @@ export class IdempotencyStore {
       result = await work(async (tx, response, resultId) => {
         binding = receipt?.binding(response);
         const view = binding ? { ...response, binding } : response;
-        const completion =
-          resultId === undefined
-            ? view
-            : {
-                recordedResponse: view,
-                resultId,
-                resultBinding: resultBinding(endpoint, key, requestHash, successStatus, resultId),
-              };
-        await this.complete(tx, endpoint, key, claim.token, successStatus, completion);
+        await this.complete(tx, endpoint, key, claim.token, successStatus, view, resultId, requestHash);
         recorded = true;
       });
     } catch (error) {
@@ -703,6 +756,10 @@ function sortKeys(value: unknown): unknown {
     return sorted;
   }
   return value;
+}
+
+export function hashCallerRequest(body: unknown): string {
+  return hashRequestBody({ caller: callerIdentity(), body });
 }
 
 /**

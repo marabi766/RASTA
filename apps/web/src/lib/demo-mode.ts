@@ -134,11 +134,21 @@ export const MONEY_EFFECTS: MoneyEffects = {
 export type ProviderRefusal = 'PROVIDER_UNKNOWN';
 
 /**
- * Whether a screen may offer an action: one that moves money, not while the
- * provider is unknown. An effect the table does not name counts as money.
+ * Order holds, settlements and refunds require explicit simulation.
+ * Deposits and rewards retain their own disclosure policy.
  */
 export function mayOffer(mode: DemoMode, effect: MoneyEffect | undefined): boolean {
-  return effect === 'NONE' || mode !== 'UNKNOWN';
+  if (effect === 'NONE') return true;
+  if (effect === 'REWARD_CREDIT' || effect === 'DEPOSIT') {
+    return mode === 'SIMULATED' || mode === 'REAL';
+  }
+  return (
+    mode === 'SIMULATED' &&
+    (effect === 'HOLD' ||
+      effect === 'SETTLEMENT' ||
+      effect === 'REFUND' ||
+      effect === 'SETTLEMENT_OR_REFUND')
+  );
 }
 
 /**

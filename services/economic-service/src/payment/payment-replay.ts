@@ -11,9 +11,18 @@ import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources'
 import { isConsistent, type Balances } from '../wallet/balances';
 import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
-import { MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
+import {
+  MOCK_DIRECTIVE_CODES,
+  MOCK_PROVIDER_NAME,
+  UNSUPPORTED,
+  isMockReference,
+  mockAuthorizationTerms,
+  mockCaptureFailureCode,
+  mockRefundTerms,
+} from './mock.provider';
+import { REFUND_MARKERS } from './payment-reconciliation.decision';
 import type { RefundResultView, TopUpResult } from './payment.service';
-import type { PaymentProvider } from './provider';
+import { refundTermsSchema, type PaymentProvider } from './provider';
 
 // Claims can expire, be purged or predate actor binding. Only the exact
 // verified issuer/subject pair on the durable intent proves who may retry.
@@ -51,7 +60,7 @@ export function refundReason(intentId: string, reason: string): string {
 }
 
 function invalid(): RastaError {
-  return RastaError.internal('Inconsistent payment evidence');
+  return RastaError.internal('Inconsistent payment replay');
 }
 
 // The store authorizes the owned records before checking the response receipt.
@@ -94,14 +103,52 @@ export function matchesPaymentProvider(intent: PaymentIntent, provider: Provider
   return intent.provider === provider.name && intent.simulated === provider.simulated;
 }
 
+export function matchesSimulatedProvider(
+  intent: PaymentIntent,
+  provider: ProviderIdentity,
+): boolean {
+  return (
+    provider.name === MOCK_PROVIDER_NAME &&
+    intent.simulated === true &&
+    matchesPaymentProvider(intent, provider)
+  );
+}
+
+export function matchesPaymentWallet(intent: PaymentIntent, wallet: PaymentWallet): boolean {
+  return (
+    intent.organizationId === wallet.organizationId &&
+    intent.walletId === wallet.id &&
+    intent.currency === wallet.currency
+  );
+}
+
+// Status and markers may advance while a provider call is in flight. Its
+// answer can only be used for the same attempt and the same financial terms.
+export function sameRefundTarget(row: PaymentIntent, expected: PaymentIntent): boolean {
+  return isMockReference(row.id, row.providerReference) && samePaymentTarget(row, expected);
+}
+
+// An authorization decline has no provider reference on either row.
+export function samePaymentTarget(row: PaymentIntent, expected: PaymentIntent): boolean {
+  return (
+    row.id === expected.id &&
+    row.organizationId === expected.organizationId &&
+    row.walletId === expected.walletId &&
+    row.currency === expected.currency &&
+    row.amountMinor === expected.amountMinor &&
+    row.transactionId === expected.transactionId &&
+    row.idempotencyKey === expected.idempotencyKey &&
+    row.providerReference === expected.providerReference &&
+    row.provider === expected.provider &&
+    row.simulated === expected.simulated
+  );
+}
+
 function terms(wallet: PaymentWallet, intent: PaymentIntent, provider: ProviderIdentity) {
   if (
-    intent.organizationId !== wallet.organizationId ||
-    intent.walletId !== wallet.id ||
-    intent.currency !== wallet.currency ||
-    intent.amountMinor <= 0n ||
-    intent.simulated !== true ||
-    !matchesPaymentProvider(intent, provider)
+    !matchesPaymentWallet(intent, wallet) ||
+    !refundTermsSchema.safeParse(intent).success ||
+    !matchesSimulatedProvider(intent, provider)
   ) {
     throw invalid();
   }
@@ -112,6 +159,71 @@ function terms(wallet: PaymentWallet, intent: PaymentIntent, provider: ProviderI
     provider: intent.provider,
     simulated: intent.simulated,
   };
+}
+
+// A matching journal proves a posting, but the original instrument also
+// determines whether the mock could have reached that stage at all.
+export function assertTopUpOutcome(
+  intent: PaymentIntent,
+  authorization: ReturnType<typeof mockAuthorizationTerms>,
+): void {
+  if (!intent.id) throw invalid();
+  const { status, failureReason, providerReference } = intent;
+  if (status !== 'REFUNDED' && intent.refundedAt !== null) throw invalid();
+  if (status === 'CREATED') {
+    if (providerReference !== null || failureReason !== null) throw invalid();
+    return;
+  }
+
+  // A declined authorization never persisted a reference. Every later
+  // stage retains the exact one issued for this intent and instrument.
+  if (authorization.failureCode !== undefined) {
+    if (
+      status !== 'FAILED' ||
+      providerReference !== null ||
+      failureReason !== authorization.failureCode
+    )
+      throw invalid();
+    return;
+  }
+  if (providerReference !== authorization.providerReference) throw invalid();
+  if (status === 'AUTHORIZED' && failureReason === null) return;
+
+  const decline = mockCaptureFailureCode(providerReference);
+  if (decline !== undefined) {
+    if (status !== 'FAILED' || failureReason !== decline) throw invalid();
+    return;
+  }
+
+  const refund = mockRefundTerms(providerReference);
+  const canReturnFunds = !refund.hangs && refund.failureCode === undefined;
+  const canDeclineRefund =
+    !refund.hangs && (!refund.losesReply || refund.failureCode !== undefined);
+  switch (status) {
+    case 'FAILED':
+      // A successful capture can fail locally only after compensation.
+      if (
+        !canReturnFunds ||
+        (failureReason !== 'CAPTURE_NOT_CREDITED' && failureReason !== WALLET_BALANCE_LIMIT)
+      )
+        throw invalid();
+      return;
+    case 'REFUNDED':
+      if (!canReturnFunds || failureReason !== null) throw invalid();
+      return;
+    case 'CAPTURED':
+      if (failureReason !== null && !REFUND_MARKERS.has(failureReason)) throw invalid();
+      if (failureReason === 'REFUNDED_NOT_REVERSED' && !canReturnFunds) throw invalid();
+      if (failureReason === 'REFUND_DECLINED_RELEASE_PENDING' && !canDeclineRefund) throw invalid();
+      return;
+    case 'AUTHORIZED':
+      // Recovery can credit only after a definitive refund decline.
+      if (failureReason === 'CAPTURED_REFUND_UNKNOWN') return;
+      if (failureReason !== 'CAPTURED_NOT_CREDITED' || !canDeclineRefund) throw invalid();
+      return;
+    default:
+      throw invalid();
+  }
 }
 
 // Only terminal declines (including legacy DECLINED) and compensated captures
@@ -353,7 +465,8 @@ export async function captureEvidence(
     intent.organizationId !== getOrganizationId() ||
     intent.status !== status ||
     !platformId ||
-    (status === 'REFUNDED' && !intent.refundedAt)
+    !wallet.ledgerAccountId ||
+    (status === 'REFUNDED') !== Boolean(intent.refundedAt)
   )
     throw invalid();
   terms(wallet, intent, provider);
@@ -417,6 +530,7 @@ export async function replayTopUp(
   ) {
     throw invalid();
   }
+  assertTopUpOutcome(intent, mockAuthorizationTerms(intent.id, dto.instrument));
   if (intent.status === 'FAILED') {
     const failure = await failedTopUpView(db, wallet, intent, provider);
     return () => failure;
@@ -453,7 +567,12 @@ export async function replayRefund(
   const payment = terms(wallet, intent, provider);
   // Terminal refusals are projected separately by the store and have no reversal.
   if (!hasResponse) return undefined;
-  if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
+  if (
+    intent.status !== 'REFUNDED' ||
+    !intent.refundedAt ||
+    !isMockReference(intent.id, intent.providerReference)
+  )
+    throw invalid();
   const { reversalJournalId } = await captureEvidence(
     db,
     wallet,

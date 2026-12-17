@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -14,7 +15,7 @@ import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
-import { CommissionService } from './commission.service';
+import { CommissionService, type CommissionRuleReceipt } from './commission.service';
 import { assertNotAuditor } from '../access/access';
 import {
   toCommissionRuleView,
@@ -34,18 +35,9 @@ import {
   type UpdateCommissionRuleDto,
 } from './dto';
 
-interface RuleReceipt {
-  actor: string;
-  rule: CommissionRuleView;
-}
-
-function ruleReceipt({ actor, rule }: { actor: string; rule: CommissionRuleRow }): RuleReceipt {
-  return { actor, rule: toCommissionRuleView(rule) };
-}
-
 const MAX_KEY_LENGTH = 128;
 
-function ruleKey(value: string): string {
+function ruleKey(value: string | undefined): string {
   const key = requireIdempotencyKey(value);
   if (key.length > MAX_KEY_LENGTH) {
     throw RastaError.validation(
@@ -133,7 +125,7 @@ export class CommissionController {
   }
 
   @Post('rules')
-  @HttpCode(201)
+  @HttpCode(HttpStatus.CREATED)
   @Roles('SYSTEM_ADMIN')
   @ApiOperation({
     summary: 'Define a commission rate',
@@ -149,21 +141,20 @@ export class CommissionController {
       'may not overlap another of the same organization (or the platform), line and type (409). ' +
       'An organization-specific rule takes precedence over a platform-wide ' +
       'one. Label demonstration data "نمونه — نیازمند تصویب" so a sample rate can never be ' +
-      'mistaken for an approved one.',
+      'mistaken for an approved one. Requires an `Idempotency-Key`. A retry returns the original creation response.',
   })
   async createRule(
-    @Headers('idempotency-key') key: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(createCommissionRuleSchema)) dto: CreateCommissionRuleDto,
   ): Promise<CommissionRuleView> {
     assertNotAuditor();
-    if (key === undefined) return toCommissionRuleView(await this.commissions.createRule(dto));
-    const receipt = await this.idempotency.run<RuleReceipt, string>(
+    const receipt = await this.idempotency.run<CommissionRuleReceipt, string>(
       'POST /v1/commissions/rules',
-      ruleKey(key),
+      ruleKey(idempotencyKey),
       dto,
-      201,
-      (answer) => this.commissions.createRule(dto, answer.map(ruleReceipt)),
-      this.ruleReplay(201),
+      HttpStatus.CREATED,
+      (answer) => this.commissions.createRule(dto, answer),
+      this.replayOptions(dto, HttpStatus.CREATED),
     );
     return receipt.rule;
   }
@@ -185,39 +176,39 @@ export class CommissionController {
       'extension or reinstatement that would overlap an active rule of the same scope is a 409. ' +
       'The deployment must enable every line or type on the stored rule (403), including ' +
       'the type on a legacy rule. Every change publishes `COMMISSION_RULE_CHANGED` (v2) ' +
-      'with the actor and the terms before and after.',
+      'with the actor and the terms before and after. Requires an `Idempotency-Key`. A retry returns the original response even after later edits.',
   })
   async updateRule(
     @Param('id') id: string,
-    @Headers('idempotency-key') key: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(updateCommissionRuleSchema)) dto: UpdateCommissionRuleDto,
   ): Promise<CommissionRuleView> {
     assertNotAuditor();
-    if (key === undefined) return toCommissionRuleView(await this.commissions.updateRule(id, dto));
-    const receipt = await this.idempotency.run<RuleReceipt, string>(
+    const receipt = await this.idempotency.run<CommissionRuleReceipt, string>(
       'PATCH /v1/commissions/rules/:id',
-      ruleKey(key),
+      ruleKey(idempotencyKey),
       targeted(id, dto),
-      200,
-      (answer) => this.commissions.updateRule(id, dto, answer.map(ruleReceipt)),
-      this.ruleReplay(200, id),
+      HttpStatus.OK,
+      (answer) => this.commissions.updateRule(id, dto, answer),
+      this.replayOptions(id, HttpStatus.OK),
     );
     return receipt.rule;
   }
 
-  private ruleReplay(expectedStatus: number, target?: string) {
+  private replayOptions(target: CreateCommissionRuleDto | string, expectedStatus: HttpStatus) {
     return {
+      mayReplay: (receipt: CommissionRuleReceipt | undefined) =>
+        this.commissions.authorizeRuleReplay(target, receipt),
       bindResponse: { recordedActor: (actor: string) => actor },
-      mayReplay: async (stored: RuleReceipt | undefined): Promise<string> => {
-        if (!stored || typeof stored.actor !== 'string')
-          throw RastaError.internal('Invalid commission receipt');
-        await this.commissions.authorizeRuleReplay(stored.rule, target);
-        return stored.actor;
-      },
-      stored: (stored: RuleReceipt, status: number | null, _evidence: string, verified?: true) => {
+      stored: (
+        receipt: CommissionRuleReceipt,
+        status: number | null,
+        _actor: string,
+        verified?: true,
+      ) => {
         if (!verified || status !== expectedStatus)
-          throw RastaError.internal('Invalid commission receipt');
-        return stored;
+          throw RastaError.internal('Invalid commission rule receipt');
+        return receipt;
       },
     };
   }

@@ -91,6 +91,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationBatchView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanReserve(dto);
     const keyHash = commandKeyHash(RESERVE_STOCK_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationBatchView>(
       RESERVE_STOCK_ENDPOINT,
@@ -98,11 +99,7 @@ export class ReservationController {
       dto,
       201,
       (fence) => this.reservations.reserve(dto, { fence, keyHash }),
-      async (stored) => {
-        for (const reservation of stored.reservations) {
-          await this.reservations.assertVisible(reservation.id);
-        }
-      },
+      (stored) => this.reservations.assertReserveReplay(dto, keyHash, stored),
     );
     return result;
   }
@@ -132,6 +129,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanEnd(id);
     const keyHash = commandKeyHash(RELEASE_RESERVATION_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationView>(
       RELEASE_RESERVATION_ENDPOINT,
@@ -139,7 +137,7 @@ export class ReservationController {
       { id, ...dto },
       200,
       (fence) => this.reservations.release(id, dto, { fence, keyHash }),
-      (stored) => this.reservations.assertVisible(stored.id),
+      (stored) => this.reservations.assertEndReplay('release', id, dto, keyHash, stored),
     );
     return result;
   }
@@ -170,6 +168,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanEnd(id);
     const keyHash = commandKeyHash(ISSUE_RESERVATION_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationView>(
       ISSUE_RESERVATION_ENDPOINT,
@@ -177,7 +176,7 @@ export class ReservationController {
       { id, ...dto },
       200,
       (fence) => this.reservations.issue(id, dto, { fence, keyHash }),
-      (stored) => this.reservations.assertVisible(stored.id),
+      (stored) => this.reservations.assertEndReplay('issue', id, dto, keyHash, stored),
     );
     return result;
   }

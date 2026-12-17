@@ -228,6 +228,15 @@ describe('transaction history', () => {
     expect(queryByRole('option', { name: 'خدمت نگهداری' })).toBeNull();
   });
 
+  it('withholds transaction links and pagination when a page fails validation', () => {
+    const { container, queryByRole } = render_({
+      transactions: { kind: 'MALFORMED', correlationId: 'COR_SCOPE' },
+    });
+    expect(container.textContent).toContain('COR_SCOPE');
+    expect(container.querySelector('a[href^="/transactions/"]')).toBeNull();
+    expect(queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+  });
+
   it('links each transaction to its own page, where its dispute is shown', () => {
     const { getAllByRole } = render_();
     const links = getAllByRole('link').filter((link) =>

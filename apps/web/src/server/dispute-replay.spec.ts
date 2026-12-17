@@ -141,13 +141,18 @@ describe('what it is bound to', () => {
  */
 describe('the dispute a resolution decides', () => {
   const submission = mintSubmissionId(SESSION);
-  const target = { transactionId: TXN, disputeId: 'TXD_A' };
+  const parties = { organizationId: 'ORG_PAYER', counterpartyOrganizationId: 'ORG_PAYEE' };
+  const target = { transactionId: TXN, disputeId: 'TXD_A', parties };
 
   it('is signed into the stamp and returned on verification', () => {
     const stamp = mintReplayStamp(SESSION, target, submission, T0, SHORT);
+    const body = Buffer.from(stamp.token.split('.')[0]!, 'base64url').toString('utf8');
+    expect(body).not.toContain(parties.organizationId);
+    expect(body).not.toContain(parties.counterpartyOrganizationId);
     expect(verifyReplayStamp(SESSION, stamp.token, TXN, submission, T0 + HOUR / 2, SHORT)).toEqual({
       ...stamp,
       disputeId: 'TXD_A',
+      partyTag: expect.any(String),
     });
   });
 

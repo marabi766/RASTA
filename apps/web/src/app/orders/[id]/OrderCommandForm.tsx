@@ -1,9 +1,8 @@
 'use client';
 
-import { useActionState } from 'react';
+import { useActionState, useEffect, useRef } from 'react';
 
 import { Alert, Button, Field, controlClassName } from '@/ui';
-import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
@@ -69,12 +68,30 @@ export function OrderCommandForm({
   const invalid = state.kind === 'INVALID';
   const values: OrderCommandFormValues = invalid ? state.values : EMPTY_ORDER_COMMAND_FORM;
   const errors: Partial<Record<OrderCommandField, string>> = invalid ? state.fieldErrors : {};
-  const currentSubmissionId = invalid ? state.submissionId : submissionId;
+  const currentSubmissionId =
+    invalid || state.kind === 'UNCONFIRMED' ? (state.submissionId ?? submissionId) : submissionId;
   const irreversible = IRREVERSIBLE_COMMANDS.has(command);
   const headingId = `command-${command}`;
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    const form = formRef.current;
+    if (!form || state.kind === 'IDLE') return;
+    // Disabling the pending submit button can move focus to the body. Leave
+    // anyone who has moved on to another command or the line items there.
+    if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;
+    const invalidField = form.querySelector<HTMLElement>('[aria-invalid="true"]');
+    const target =
+      invalidField instanceof HTMLFieldSetElement
+        ? (invalidField.querySelector<HTMLInputElement>('input:checked') ??
+          invalidField.querySelector('input'))
+        : invalidField;
+    (target ?? form.querySelector('h3'))?.focus();
+  }, [state]);
 
   return (
     <form
+      ref={formRef}
       action={action}
       aria-labelledby={headingId}
       className="flex flex-col gap-3 rounded-lg border border-border bg-surface-raised p-4"
@@ -86,7 +103,7 @@ export function OrderCommandForm({
         <input type="hidden" name="disputeId" value={disputeId ?? ''} />
       ) : null}
 
-      <h3 id={headingId} className="text-base font-medium">
+      <h3 id={headingId} tabIndex={-1} className="scroll-mt-24 text-base font-medium">
         {COMMAND_LABELS[command]}
       </h3>
       <p className="text-sm text-content-muted">{COMMAND_CONSEQUENCES[command]}</p>
@@ -321,7 +338,7 @@ function Choice({
   const errorId = `${name}-error`;
   return (
     <fieldset
-      className="flex flex-col gap-2"
+      className="flex min-w-0 flex-col gap-2"
       aria-invalid={error ? true : undefined}
       aria-describedby={error ? errorId : undefined}
     >
@@ -360,7 +377,11 @@ function CommandBanner({ state }: { state: OrderCommandFormState }) {
   }
 
   if (state.kind === 'REFUSED' && state.reason === 'PROVIDER_UNKNOWN') {
-    return <ProviderUnknownRefusal />;
+    return (
+      <Alert tone="warning" title="درخواست ارسال نشد">
+        حالت نمایشی تأیید نشد. این فرم فرستاده نشد و چیزی تغییر نکرد.
+      </Alert>
+    );
   }
 
   if (state.kind === 'REFUSED') {

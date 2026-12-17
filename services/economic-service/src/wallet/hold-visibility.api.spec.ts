@@ -36,7 +36,9 @@ describe('wallet hold HTTP visibility', () => {
   // Execute the repository predicate and LIMIT on synthetic rows. Only PostgreSQL
   // enum casts and the driver's timestamp conversion need adapting for SQLite.
   const read = jest.fn(async (query: Prisma.Sql) => {
-    const statement = db.prepare(query.sql.replace(/::"(?:HoldStatus|TransactionType)"/g, ''));
+    const statement = db.prepare(
+      query.sql.replace(/::"(?:HoldStatus|TransactionType|BusinessLine)"/g, ''),
+    );
     statement.setReadBigInts(true);
     return statement.all(...(query.values as (string | number)[])).map((row) => ({
       ...row,
@@ -103,11 +105,12 @@ describe('wallet hold HTTP visibility', () => {
     read.mockClear();
     db = new DatabaseSync(':memory:');
     db.exec(`
-      CREATE TABLE "transaction" (id TEXT, organization_id TEXT, transaction_type TEXT);
+      CREATE TABLE "transaction" (id TEXT, organization_id TEXT, transaction_type TEXT, business_line TEXT);
       INSERT INTO "transaction" VALUES
-        ('TX_ORDER', 'payer', 'MARKETPLACE_ORDER'),
-        ('TX_GROUP', 'payer', 'PROCUREMENT_ORDER'), ('TX_LEGACY','payer','LOGISTICS'),
-        ('TX_FOREIGN', 'foreign', 'PROCUREMENT_ORDER');
+        ('TX_ORDER', 'payer', 'MARKETPLACE_ORDER', 'PARTS'),
+        ('TX_GROUP', 'payer', 'PROCUREMENT_ORDER', 'PROCUREMENT'),
+        ('TX_LEGACY','payer','LOGISTICS', NULL),
+        ('TX_FOREIGN', 'foreign', 'MARKETPLACE_ORDER', 'INSURANCE');
       CREATE TABLE wallet_hold (
         id TEXT, organization_id TEXT DEFAULT 'payer', wallet_id TEXT DEFAULT 'WAL_A',
         reference TEXT, reference_type TEXT DEFAULT 'TRANSACTION', status TEXT DEFAULT 'ACTIVE',
@@ -158,6 +161,53 @@ describe('wallet hold HTTP visibility', () => {
       expect(result.text).toContain('HLD_REFUND');
     },
   );
+
+  it('filters disabled lines before the limit while preserving null lines and refunds', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['parts']);
+    db.exec(`
+      INSERT INTO "transaction" VALUES
+        ('TX_NULL', 'payer', 'MARKETPLACE_ORDER', NULL),
+        ('TX_INSURED', 'payer', 'MARKETPLACE_ORDER', 'INSURANCE');
+      INSERT INTO wallet_hold(id, reference) VALUES ('HLD_NULL', 'TX_NULL');
+      WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100)
+      INSERT INTO wallet_hold(id, reference, placed_at)
+        SELECT 'HLD_INSURED_' || n, 'TX_INSURED', '2026-01-02' FROM seq;
+    `);
+    const result = await request(app.getHttpServer())
+      .get(path + '/holds?status=ACTIVE')
+      .expect(200);
+    expect(result.body.items).toMatchObject([
+      { reference: 'PAY_1' },
+      { reference: 'TX_ORDER' },
+      { reference: 'TX_NULL' },
+    ]);
+  });
+
+  it('keeps only unclassified top-ups and refunds when no lines are selected', async () => {
+    db.exec(`
+      INSERT INTO "transaction" VALUES
+        ('TX_CORE', 'payer', 'WALLET_TOP_UP', NULL),
+        ('TX_PRIVATE', 'payer', 'WALLET_TOP_UP', 'INSURANCE');
+      INSERT INTO wallet_hold(id, reference) VALUES
+        ('HLD_CORE', 'TX_CORE'), ('HLD_PRIVATE', 'TX_PRIVATE');
+    `);
+    const result = await request(app.getHttpServer())
+      .get(path + '/holds')
+      .expect(200);
+    expect(result.body.items).toMatchObject([{ reference: 'PAY_1' }, { reference: 'TX_CORE' }]);
+  });
+
+  it('allows the selected insurance line only for orders in the wallet tenant', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['parts', 'insurance']);
+    db.exec(`
+      UPDATE "transaction" SET business_line = 'INSURANCE' WHERE id = 'TX_ORDER';
+      INSERT INTO wallet_hold(id, reference) VALUES ('HLD_MISMATCH', 'TX_FOREIGN');
+    `);
+    const result = await request(app.getHttpServer())
+      .get(path + '/holds?status=ACTIVE')
+      .expect(200);
+    expect(result.body.items).toMatchObject([{ reference: 'PAY_1' }, { reference: 'TX_ORDER' }]);
+  });
 
   it('filters before the limit and keeps the full wallet balances', async () => {
     env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);

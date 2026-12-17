@@ -76,6 +76,7 @@ class EconomicLedger {
   constructor(
     private readonly prisma: PrismaService,
     private readonly buyer: string,
+    private readonly supplier: string,
   ) {}
 
   private refuse(what: string): never {
@@ -96,6 +97,10 @@ class EconomicLedger {
     return {
       id: this.transactionId,
       organizationId: this.buyer,
+      counterpartyOrganizationId: this.supplier,
+      sourceType: 'ORDER',
+      grossAmountMinor: '120000',
+      currency: 'IRR',
       transactionType: 'MARKETPLACE_ORDER',
       status: this.status,
       // This stand-in places its hold for real, so what HELD says is proven.
@@ -135,7 +140,10 @@ class EconomicLedger {
         return {
           settlementId: `STL_${ulid()}`,
           commissionAmountMinor: '0',
-          netAmountMinor: '1',
+          transactionId: this.transactionId,
+          grossAmountMinor: '120000',
+          currency: 'IRR',
+          netAmountMinor: '120000',
         };
       },
       refund: async () => {
@@ -257,7 +265,7 @@ describe('a pre-receipt dispute settled by an operator resumes the order (D-083,
     const order = await asBuyer(() =>
       wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] }, key('d083')),
     );
-    const ledger = new EconomicLedger(prisma, org.buyer);
+    const ledger = new EconomicLedger(prisma, org.buyer, org.supplier);
     const taskQueue = `d083-${(queues += 1)}-${ulid()}`;
     const worker = await Worker.create({
       connection: env.nativeConnection,

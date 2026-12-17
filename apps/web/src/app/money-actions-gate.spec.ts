@@ -15,11 +15,12 @@
  * by path, so "nothing was sent" is the gateway never being asked for the
  * write — not a stub left uncalled.
  *
- * And the other side, so the gate is not simply shut: an accepted disclosure
+ * And the other side, so the gate is not simply shut: a permitted provider
  * gets the write sent, and a command that moves no money is sent without the
  * provider being asked at all.
  */
 
+import { createHmac } from 'node:crypto';
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import { CSRF_FIELD } from '@/server/csrf';
 import { sealRepairOrderBaseline } from '@/server/repair-order-commands';
@@ -130,6 +131,15 @@ const failures = (malformed: unknown): [string, Answer][] => [
 const REQUEST_ID = 'MNT_01J00000000000000000000000';
 const REPAIR_ORDER = 'RPO_01J00000000000000000000000';
 const ORDER_ID = 'ORD_1';
+const ORDER_OFFER = {
+  id: 'OFR_SEED_AGGREGATE_D2',
+  version: 1,
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
+const PLACE_ORDER_PATH = '/v1/orders';
 const WALLET_ID = 'WLT_1';
 
 /** A form as the page drew it: this session's CSRF token and a submission id minted for it. */
@@ -250,16 +260,13 @@ const GATED: readonly GatedAction[] = [
     malformed: { provider: 'mock' },
     draw: () =>
       drawnForm({
-        offerId: 'OFR_SEED_AGGREGATE_D2',
+        offerId: ORDER_OFFER.id,
         quantity: '3',
         // The page draws a stamp per offer (D-156); without it nothing would be sent anyway.
-        'offerStamp:OFR_SEED_AGGREGATE_D2': stampOffer(session, {
-          id: 'OFR_SEED_AGGREGATE_D2',
-          version: 1,
-        }),
+        [`offerStamp:${ORDER_OFFER.id}`]: stampOffer(session, ORDER_OFFER),
       }),
     submit: (form) => submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form),
-    write: '/v1/orders',
+    write: PLACE_ORDER_PATH,
   },
   {
     name: 'wallet top-up (deposits), by the wallet’s own provider read',
@@ -315,16 +322,27 @@ describe.each(GATED)('$name', (action) => {
     },
   );
 
-  const accepted: [string, Answer][] = [['simulated', action.known]];
-  if (action.read === DISCLOSURE) {
-    accepted.push(['real', { status: 200, body: { simulated: false } }]);
-  }
-  it.each(accepted)('the same form is sent while the provider is %s', async (_, answer) => {
-    answers[action.read] = answer;
+  it.each([
+    ['simulated', true],
+    ['real', false],
+  ])('checks the retained form against the current %s provider', async (_, simulated) => {
+    answers[action.read] = action.known;
     const form = action.draw();
+    const known = action.known as { status: number; body: Record<string, unknown> };
+    answers[action.read] = { status: 200, body: { ...known.body, simulated } };
 
-    await submitted(() => action.submit(form));
+    const state = await submitted(() => action.submit(form));
 
+    if (!simulated && (action.read === PROVIDER || action.write.startsWith(PLACE_ORDER_PATH + '/'))) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toEqual({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
+      return;
+    }
+    if (action.write === PLACE_ORDER_PATH && !simulated) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toMatchObject({ kind: 'INVALID' });
+      return;
+    }
     expect(writes(action.write)).toEqual([{ method: 'POST', path: action.write }]);
     // Read before the write, not after.
     expect(asked.findIndex((call) => call.path === action.read)).toBeLessThan(
@@ -366,27 +384,98 @@ it('keeps an unresolved top-up under its original key when the provider changes'
   expect(writes(write)).toEqual([{ method: 'POST', path: write }]);
 });
 
+function orderReceipt(offer: typeof ORDER_OFFER, submission: string): Answer {
+  const orderId = 'ORD_00000000000000000000000001';
+  const { id, version, productId, supplierOrganizationId, unitPriceMinor, currency } = offer;
+  const quantity = 3;
+  const totalAmountMinor = String(BigInt(unitPriceMinor) * BigInt(quantity));
+  return {
+    status: 201,
+    body: {
+      id: orderId,
+      placementProof: createHmac('sha256', submission)
+        .update(JSON.stringify(['POST /v1/orders', session.organizationId, orderId]))
+        .digest('hex'),
+      status: 'PENDING',
+      buyerOrganizationId: session.organizationId,
+      supplierOrganizationId,
+      currency,
+      totalAmountMinor,
+      lines: [
+        {
+          id: 'OLN_TEST',
+          offerId: id,
+          offerVersion: version,
+          productId,
+          productName: 'قطعهٔ آزمایشی',
+          quantity,
+          currency,
+          unitPriceMinor,
+          lineTotalMinor: totalAmountMinor,
+        },
+      ],
+    },
+  };
+}
+
 describe('a retry of an unconfirmed order is the same hold, and is gated too', () => {
+  it.each([
+    { supplierOrganizationId: 'ORG-OTHER' },
+    { productId: 'PRD_OTHER' },
+    { unitPriceMinor: '900' },
+    { currency: 'USD' },
+  ])('keeps the original key on fresh and replayed receipts substituting %p', async (changes) => {
+    const gateway = jest.fn(globalThis.fetch);
+    globalThis.fetch = gateway;
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(session, ORDER_OFFER);
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
+    const submission = String(form.get(SUBMISSION_FIELD));
+    for (const [field, value] of Object.entries(changes)) form.set(field, value);
+    answers[DISCLOSURE] = disclosed;
+    answers[PLACE_ORDER_PATH] = orderReceipt({ ...ORDER_OFFER, ...changes }, submission);
+
+    const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+    expect(first).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: { offerId, quantity: '3', offerStamp },
+    });
+    const retry = await submitPlaceOrder(first, form);
+    expect(retry).toEqual({ ...first, retryUnknown: true });
+
+    answers[PLACE_ORDER_PATH] = orderReceipt(ORDER_OFFER, submission);
+    await expect(submitPlaceOrder(retry, form)).rejects.toThrow(
+      /NEXT_REDIRECT:\/orders\/ORD_00000000000000000000000001/,
+    );
+    const posts = gateway.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(3);
+    for (const [, init] of posts) {
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get(SUBMISSION_FIELD));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        lines: [{ offerId, offerVersion: ORDER_OFFER.version, quantity: 3 }],
+      });
+    }
+  });
+
   it('is not sent while the provider is unknown, and the original stays unknown', async () => {
     answers[DISCLOSURE] = disclosed;
-    const form = drawnForm({ offerId: 'OFR_SEED_AGGREGATE_D2', quantity: '3' });
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(session, ORDER_OFFER);
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
     const submissionId = String(form.get(SUBMISSION_FIELD));
     const previous = {
       kind: 'UNCONFIRMED',
       correlationId: 'COR_1',
       submissionId,
-      values: {
-        offerId: 'OFR_SEED_AGGREGATE_D2',
-        quantity: '3',
-        offerStamp: 'stamp-OFR_SEED_AGGREGATE_D2',
-      },
+      values: { offerId, quantity: '3', offerStamp },
     } as const;
 
     answers[DISCLOSURE] = { status: 503 };
     const state = await submitPlaceOrder(previous, form);
 
     expect(state).toEqual({ ...previous, retryRefused: true });
-    expect(writes('/v1/orders')).toEqual([]);
+    expect(asked).toEqual([{ method: 'GET', path: DISCLOSURE }]);
   });
 });
 

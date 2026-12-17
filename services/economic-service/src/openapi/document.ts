@@ -149,6 +149,8 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
  * others would make the gateway's rule wrong rather than coarse.
  */
 const REQUIRED_KEY_ROUTES = new Set([
+  'POST /v1/commissions/rules',
+  'PATCH /v1/commissions/rules/{id}',
   'POST /v1/wallets/{id}/top-up',
   'POST /v1/transactions',
   'POST /v1/transactions/{id}/authorise-settlement',
@@ -172,12 +174,6 @@ const REQUIRED_KEY_ROUTES = new Set([
   // (economic audit F1). Required by the service, as the two above.
   'POST /v1/rewards/rules',
   'PATCH /v1/rewards/rules/{id}',
-]);
-
-const IDEMPOTENT_ROUTES = new Set([
-  ...REQUIRED_KEY_ROUTES,
-  'POST /v1/commissions/rules',
-  'PATCH /v1/commissions/rules/{id}',
 ]);
 
 /**
@@ -431,18 +427,15 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         operation.parameters = [...(operation.parameters ?? []), ...toQueryParameters(query)];
       }
 
-      if (IDEMPOTENT_ROUTES.has(key)) {
+      if (REQUIRED_KEY_ROUTES.has(key)) {
         operation.parameters = [
           ...(operation.parameters ?? []),
           {
             name: 'Idempotency-Key',
             in: 'header',
-            required: REQUIRED_KEY_ROUTES.has(key),
+            required: true,
             schema: { type: 'string', minLength: 8, maxLength: 128 },
             description:
-              (REQUIRED_KEY_ROUTES.has(key)
-                ? 'Required. '
-                : 'Optional. Omission executes a new command. ') +
               'A retry by the same actor with the same key returns the first response without ' +
               'executing again; the same key with a different body or target is refused with 409 ' +
               'IDEMPOTENCY_KEY_REUSED, and while the first request is still in flight with ' +
@@ -469,7 +462,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
             (internal ? INTERNAL_STATUS_TEXT[status] : undefined) ??
             STATUS_TEXT[status] ??
             'Error',
-          ...(status === 409 && IDEMPOTENT_ROUTES.has(key)
+          ...(status === 409 && REQUIRED_KEY_ROUTES.has(key)
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),
           content: {

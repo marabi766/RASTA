@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { RETURN_REFUSAL_TEXT } from '@/lib/return-fields';
 import {
   AUTHORIZED,
@@ -17,6 +18,7 @@ import {
   STRANGER,
   SUPPLIER,
   accessToken,
+  commandProof,
 } from '@/test/return-fixtures';
 
 import {
@@ -40,7 +42,6 @@ import {
 import type { WebSession } from './session';
 import type { ReturnRequest, ReturnShipment } from './returns';
 import { pinnedTokens } from '@/test/session-token';
-import { signedReturn } from '@/test/return-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -192,6 +193,19 @@ describe('what each line still allows', () => {
 describe('through the gateway', () => {
   let calls: { url: string; init: RequestInit }[];
   let answer: () => Response;
+  // The token still defaults to the buyer after the session switches organizations.
+  const buyer = {
+    ...SESSION,
+    accessToken: actingAccessToken(BUYER, [], {
+      sub: SESSION.subject,
+      rasta_uid: 'USR_TEST',
+      org_ids: [BUYER, SUPPLIER, STRANGER],
+      org_roles: [BUYER, SUPPLIER, STRANGER].map((id) => `${id}:ORGANIZATION_ADMIN`),
+    }),
+  };
+  const supplier = { ...buyer, organizationId: SUPPLIER };
+  const switched = { ...buyer, organizationId: STRANGER };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
 
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), {
@@ -213,16 +227,47 @@ describe('through the gateway', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('lists one side, by status and order, and keeps no person', async () => {
+  it('lists the pinned supplier’s side by status and keeps no person', async () => {
     answer = () =>
       json(200, {
         items: [{ ...REQUESTED, requestedBy: 'USR-1', authorizedBy: null }],
         nextCursor: null,
       });
-    const result = await fetchReturns(SESSION, { side: 'SUPPLIER', status: 'REQUESTED' });
+    const result = await fetchReturns(supplier, { side: 'SUPPLIER', status: 'REQUESTED' });
     expect(new URL(calls[0]!.url).search).toBe('?role=SUPPLIER&limit=20&status=REQUESTED');
     expect(result.kind === 'OK' && result.data.items[0]).toEqual(REQUESTED);
     expect(JSON.stringify(result)).not.toContain('USR-1');
+  });
+
+  it('only releases the requested detail and reason to the two parties', async () => {
+    answer = () => json(200, REQUESTED);
+    for (const session of [buyer, supplier]) {
+      expect(await fetchReturn(session, RETURN_ID)).toStrictEqual({ kind: 'OK', data: REQUESTED });
+      expect(await fetchReturn(session, 'RET_OTHER')).toStrictEqual(malformed);
+    }
+    expect(await fetchReturn(switched, RETURN_ID)).toStrictEqual(malformed);
+  });
+
+  it.each([
+    { side: 'BUYER', session: buyer },
+    { side: 'SUPPLIER', session: supplier },
+  ] as const)(
+    'rejects a mixed $side page including its cursor after one wrong-side row',
+    async ({ side, session }) => {
+      const reversed = {
+        ...REQUESTED,
+        id: 'RET_OTHER',
+        buyerOrganizationId: SUPPLIER,
+        supplierOrganizationId: BUYER,
+      };
+      answer = () => json(200, { items: [REQUESTED, reversed], nextCursor: 'private-cursor' });
+      expect(await fetchReturns(session, { side })).toStrictEqual(malformed);
+    },
+  );
+
+  it('rejects the previous buyer’s page after a tenant switch', async () => {
+    answer = () => json(200, { items: [REQUESTED], nextCursor: 'private-cursor' });
+    expect(await fetchReturns(switched, { side: 'BUYER' })).toStrictEqual(malformed);
   });
 
   it('a request of a third organization is the same absence as one that does not exist', async () => {
@@ -240,20 +285,298 @@ describe('through the gateway', () => {
     expect(await fetchReturnShipments(SESSION, RETURN_ID)).toEqual({ kind: 'FORBIDDEN' });
   });
 
+  const submission = 'sub_KEYKEYKEYKEY';
+  function proofFor(
+    key: string,
+    buyerId = BUYER,
+    orderId = ORDER_ID,
+    lines = [
+      [LINE_A, 3],
+      [LINE_B, 1],
+    ],
+  ): string {
+    return createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          'POST /v1/orders/:id/returns',
+          buyerId,
+          'USER',
+          'USR_TEST',
+          null,
+          orderId,
+          RETURN_ID,
+          SUPPLIER,
+          REQUESTED.reason,
+          lines,
+        ]),
+      )
+      .digest('hex');
+  }
+  const confirmed = {
+    ...REQUESTED,
+    returnProof: proofFor(submission, BUYER, ORDER_ID, [[LINE_A, 3]]),
+  };
+
   it('asks with exactly the body the DTO takes, under the submission id', async () => {
-    answer = () => signedReturn(SESSION, 'sub_KEYKEYKEYKEY', body, 'REQUEST');
-    const body = { reason: 'سه کیسه خیس رسید.', lines: [{ orderLineId: LINE_A, quantity: 3 }] };
-    const result = await issueReturnRequest(SESSION, ORDER_ID, body, 'sub_KEYKEYKEYKEY');
-    expect(result.kind).toBe('CREATED');
+    answer = () => json(201, confirmed);
+    const body = { reason: REQUESTED.reason, lines: [{ orderLineId: LINE_A, quantity: 3 }] };
+    const result = await issueReturnRequest(buyer, ORDER_ID, body, submission);
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'REQUESTED' },
+      correlationId: expect.any(String),
+    });
     expect(calls[0]!.url).toBe(`http://gateway.test:3000/v1/orders/${ORDER_ID}/returns`);
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual(body);
     expect(new Headers(calls[0]!.init.headers).get('idempotency-key')).toBe('sub_KEYKEYKEYKEY');
   });
 
+  it('keeps the original request key until the gateway supplies the bound return proof', async () => {
+    const body = { reason: REQUESTED.reason, lines: [{ orderLineId: LINE_A, quantity: 3 }] };
+    answer = () => json(201, { ...REQUESTED, receiptProof: confirmed.returnProof });
+    expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toMatchObject({
+      kind: 'UNKNOWN_OUTCOME',
+    });
+    answer = () => json(201, confirmed);
+    expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toMatchObject({
+      kind: 'CREATED',
+    });
+    expect(calls.map(({ init }) => new Headers(init.headers).get('idempotency-key'))).toEqual([
+      submission,
+      submission,
+    ]);
+  });
+
+  const withdrawn = { ...CANCELLED, cancelledFrom: 'REQUESTED', authorizedAt: null, version: 2 };
+  describe('mismatched confirmations', () => {
+    const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+    it.each([
+      ['AUTHORIZE', supplier, AUTHORIZED],
+      ['REJECT', supplier, REJECTED],
+      ['CANCEL', buyer, withdrawn],
+    ] as const)(
+      'only confirms %s for the original key, actor, parties and command',
+      async (command, actor, snapshot) => {
+        const returnProof = commandProof(submission, 'USR_TEST', command, snapshot.status);
+        const receipt = { ...snapshot, returnProof };
+        answer = () => json(200, receipt);
+        const confirmed = {
+          kind: 'CREATED',
+          data: { id: RETURN_ID, status: snapshot.status },
+          correlationId: expect.any(String),
+        };
+        expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(confirmed);
+        expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_OTHEROTHER')).toEqual(
+          unknown,
+        );
+        const other = {
+          ...actor,
+          accessToken: actingAccessToken(actor.organizationId, ['ORGANIZATION_ADMIN'], {
+            sub: SESSION.subject,
+            rasta_uid: 'USR_OTHER',
+          }),
+        };
+        expect(await issueReturnCommand(other, RETURN_ID, command, submission)).toEqual(unknown);
+        expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(confirmed);
+
+        const party = command === 'CANCEL' ? 'buyerOrganizationId' : 'supplierOrganizationId';
+        answer = () => json(200, { ...receipt, [party]: STRANGER });
+        expect(await issueReturnCommand(switched, RETURN_ID, command, submission)).toEqual(unknown);
+        answer = () => json(200, { ...receipt, id: 'RET_OTHER' });
+        expect(await issueReturnCommand(actor, 'RET_OTHER', command, submission)).toEqual(unknown);
+        for (const reply of [
+          snapshot,
+          { ...receipt, returnProof: 'malformed' },
+          { ...receipt, orderId: 'ORD_OTHER' },
+          {
+            ...receipt,
+            returnProof: commandProof(
+              submission,
+              'USR_TEST',
+              command,
+              snapshot.status,
+              'AUTHORIZED',
+            ),
+          },
+          {
+            ...receipt,
+            returnProof: commandProof(
+              submission,
+              'USR_TEST',
+              command === 'AUTHORIZE' ? 'REJECT' : 'AUTHORIZE',
+              snapshot.status,
+            ),
+          },
+        ]) {
+          answer = () => json(200, reply);
+          expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(unknown);
+        }
+      },
+    );
+
+    it.each([
+      ['CANCEL', buyer, { ...withdrawn, id: 'RET_OTHER' }],
+      ['CANCEL', buyer, REJECTED],
+      ['CANCEL', supplier, withdrawn],
+      ['CANCEL', SESSION, withdrawn],
+      ['CANCEL', buyer, CANCELLED],
+      ['AUTHORIZE', supplier, { ...AUTHORIZED, id: 'RET_OTHER' }],
+      ['AUTHORIZE', supplier, REJECTED],
+      [
+        'AUTHORIZE',
+        { ...supplier, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER', 'AUDITOR']) },
+        AUTHORIZED,
+      ],
+      ['AUTHORIZE', buyer, AUTHORIZED],
+      ['REJECT', supplier, AUTHORIZED],
+      ['REJECT', switched, REJECTED],
+      ['REJECT', supplier, { id: RETURN_ID, status: 'REJECTED' }],
+    ] as const)('leaves %s unconfirmed (case %#)', async (command, actor, reply) => {
+      answer = () =>
+        json(200, {
+          ...reply,
+          returnProof: commandProof(submission, 'USR_TEST', command, reply.status),
+        });
+      expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_KEYKEYKEYKEY')).toEqual(
+        unknown,
+      );
+    });
+
+    const a = REQUESTED.lines[0]!;
+    const b = { orderLineId: LINE_B, productId: 'PRD_B', quantity: 1 };
+    const body = {
+      reason: REQUESTED.reason,
+      lines: [a, b].map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+    };
+    const request = { ...REQUESTED, lines: [a, b], returnProof: proofFor(submission) };
+    it.each([
+      ['proof for identical terms under another key', { returnProof: proofFor('sub_OTHEROTHER') }],
+      ['proof for another order', { returnProof: proofFor(submission, BUYER, 'ORD_OTHER') }],
+      ['proof for another buyer', { returnProof: proofFor(submission, STRANGER) }],
+      [
+        'legacy proof without actor or terms',
+        {
+          returnProof: createHmac('sha256', submission)
+            .update(JSON.stringify(['POST /v1/orders/:id/returns', BUYER, ORDER_ID, RETURN_ID]))
+            .digest('hex'),
+        },
+      ],
+      ['altered return id with original proof', { id: 'RET_OTHER' }],
+      ['missing proof', { returnProof: undefined }],
+      ['short proof', { returnProof: request.returnProof.slice(2) }],
+      ['non-hex proof', { returnProof: 'x'.repeat(64) }],
+      ['uppercase proof', { returnProof: request.returnProof.toUpperCase() }],
+      ['unsafe redirect id', { id: '../other' }],
+      ['order', { orderId: 'ORD_OTHER' }],
+      ['buyer', { buyerOrganizationId: STRANGER }],
+      ['changed supplier with original proof', { supplierOrganizationId: STRANGER }],
+      ['same organization on both sides', { supplierOrganizationId: BUYER }],
+      ['status', { status: 'AUTHORIZED' }],
+      ['reason', { reason: 'موضوع دیگری' }],
+      ['missing line', { lines: [a] }],
+      ['extra line', { lines: [a, b, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['replaced line', { lines: [a, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['duplicate line', { lines: [a, a] }],
+      [
+        'swapped quantities',
+        {
+          lines: [
+            { ...a, quantity: b.quantity },
+            { ...b, quantity: a.quantity },
+          ],
+        },
+      ],
+    ] as const)('leaves a creation unconfirmed for %s', async (_, patch) => {
+      answer = () => json(201, { ...request, ...patch });
+      expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toEqual(unknown);
+    });
+
+    it.each([
+      ['reason', { reason: 'موضوع دیگری' }],
+      ['quantity', { lines: [a, { ...b, quantity: 5 }] }],
+      ['reason and quantity', { reason: 'موضوع دیگری', lines: [a, { ...b, quantity: 5 }] }],
+      ['line identity', { lines: [a, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['line count', { lines: [a] }],
+      [
+        'quantity assignment',
+        {
+          lines: [
+            { ...a, quantity: 1 },
+            { ...b, quantity: 3 },
+          ],
+        },
+      ],
+    ] as const)(
+      'rejects the original proof when both submission and reply change %s',
+      async (_, patch) => {
+        const altered = { ...request, ...patch };
+        answer = () => json(201, altered);
+        const terms = {
+          reason: altered.reason,
+          lines: altered.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+        };
+        expect(await issueReturnRequest(buyer, ORDER_ID, terms, submission)).toEqual(unknown);
+      },
+    );
+
+    it.each([
+      ['another platform actor', { sub: SESSION.subject, rasta_uid: 'USR_OTHER' }],
+      ['a different subject', { sub: 'other-user' }],
+      ['no actor', {}],
+    ] as const)('withholds the same buyer proof for %s', async (_, claims) => {
+      const accessToken = actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], claims);
+      answer = () => json(201, request);
+      expect(
+        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
+      ).toEqual(unknown);
+    });
+
+    it('requires a buyer role in the pinned organization', async () => {
+      const accessToken = actingAccessToken(BUYER, ['OPERATOR'], {
+        sub: SESSION.subject,
+        rasta_uid: 'USR_TEST',
+      });
+      answer = () => json(201, request);
+      expect(
+        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
+      ).toEqual(unknown);
+    });
+
+    it('accepts each requested line exactly once in any order', async () => {
+      answer = () => json(201, { ...request, lines: [b, a] });
+      expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toMatchObject({
+        kind: 'CREATED',
+      });
+      const reversed = { ...body, lines: [...body.lines].reverse() };
+      answer = () => json(201, request);
+      expect(await issueReturnRequest(buyer, ORDER_ID, reversed, submission)).toMatchObject({
+        kind: 'CREATED',
+      });
+      expect(reversed.lines).toEqual([...body.lines].reverse());
+    });
+  });
+
   it('decides with one word and withdraws naming the status it saw', async () => {
-    answer = () => json(200, AUTHORIZED);
-    await issueReturnCommand(SESSION, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY');
-    await issueReturnCommand(SESSION, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY');
+    answer = () =>
+      json(200, {
+        ...REJECTED,
+        returnProof: commandProof(submission, 'USR_TEST', 'REJECT', 'REJECTED'),
+      });
+    expect(await issueReturnCommand(supplier, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY')).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'REJECTED' },
+      correlationId: expect.any(String),
+    });
+    answer = () =>
+      json(200, {
+        ...withdrawn,
+        returnProof: commandProof(submission, 'USR_TEST', 'CANCEL', 'CANCELLED'),
+      });
+    expect(await issueReturnCommand(buyer, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY')).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'CANCELLED' },
+      correlationId: expect.any(String),
+    });
     expect(calls.map((call) => [call.url, JSON.parse(String(call.init.body))])).toEqual([
       [`http://gateway.test:3000/v1/returns/${RETURN_ID}/decisions`, { decision: 'REJECT' }],
       [
@@ -531,6 +854,22 @@ describe('reading every page', () => {
     ...REQUESTED,
     id: `RET_${String(index).padStart(26, '0')}`,
     lines: [{ orderLineId: LINE_A, productId: 'PRD_A', quantity: 1 }],
+  });
+
+  it.each([
+    { mismatch: 'order', row: { ...oneUnit(2), orderId: 'ORD_OTHER' } },
+    { mismatch: 'buyer', row: { ...oneUnit(2), buyerOrganizationId: STRANGER } },
+  ])('discards all pages on a later $mismatch mismatch before counting units', async ({ row }) => {
+    pages = {
+      first: { items: [oneUnit(1)], nextCursor: 'NEXT' },
+      NEXT: { items: [row], nextCursor: 'private-cursor' },
+    };
+    const result = await fetchReturnsOfOrder(SESSION, ORDER_ID, 'BUYER');
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'NEXT']);
+    expect(urls.map((url) => url.searchParams.get('orderId'))).toEqual([ORDER_ID, ORDER_ID]);
+    const lines = returnableLines(COMPLETED_ORDER, result.kind === 'OK' ? result.data : null);
+    expect(lines.map((line) => line.available)).toEqual([null, null]);
   });
 
   it('200 sold, 101 open one-unit requests over two pages: 99 left, not 100', async () => {

@@ -18,6 +18,7 @@ import {
 } from '@/lib/return-fields';
 import {
   collect,
+  handlerOf,
   literalsOf,
   parseSource,
   readSource,
@@ -189,7 +190,13 @@ describe('the bodies', () => {
     expect(squash(text)).toContain(
       "cancel(@Param('id')id:string,@Body(zodPipe(cancelReturnSchema))dto:CancelReturnDto,@Headers('idempotency-key')idempotencyKey?:string",
     );
-    expect(squash(text)).toMatch(/idempotencyKey\?:string,?\)\{constkey=requireIdempotencyKey/);
+    const cancel = handlerOf(controller, 'cancel');
+    expect(
+      cancel.body?.statements.slice(0, 2).map((statement) => squash(statement.getText())),
+    ).toEqual([
+      'assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);',
+      'constkey=requireIdempotencyKey(idempotencyKey);',
+    ]);
     // The one field, required, a status the service cancels from — and the portal's is one of them.
     expect(squash(topLevelConst(dto, 'cancelReturnSchema').getText())).toBe(
       'z.object({expectedStatus:z.enum(CANCELLABLE_STATUSES)}).strict()',

@@ -9,11 +9,7 @@ import {
   type TokenVerifier,
 } from '@rasta/nest-common';
 import { mintTestInternalToken } from '@rasta/testing';
-import { InMemoryEventPublisher } from '../src/outbox/kafka.publisher';
-import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
-import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authority.consumer';
-import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
-import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
+import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { AppModule, economicLogger } from '../src/app.module';
 import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
@@ -53,19 +49,9 @@ import { ulid } from 'ulid';
  * and the one `outbox.int-spec.ts` proves end to end. What is skipped is the
  * relay's network hop, which no controller assertion depends on.
  *
- * **The two consumers, and the outbox relay.** Replaced with inert objects.
- * The consumers would otherwise subscribe to two topics and replay them from
- * the beginning; their behaviour is covered by `event-flow.int-spec.ts`
- * against a real broker and by `consumers.int-spec.ts` branch by branch.
- *
- * The relay matters more, and stopping it here is a correctness fix rather
- * than a speed one. It polls **every** pending row in the database, not this
- * suite's — so while one of these applications is alive it drains outbox rows
- * that other suites in the same run wrote and are about to assert are still
- * pending. Sequentially that is a narrow window; under `--coverage`, which
- * slows every suite down, it is wide enough that `outbox.int-spec.ts` failed.
- * The relay's own behaviour is that suite's subject, and it is exercised for
- * real there.
+ * **The outbox relay.** The real relay polls every pending row, including
+ * rows that other suites expect to stay pending. An inert relay here avoids
+ * a race with `outbox.int-spec.ts`, which exercises the real relay.
  *
  * **The token verifier.** Replaced with one that reads a base64 claims blob.
  * This is the one place in the platform's tests where a signature is not
@@ -193,15 +179,11 @@ export function apiEnvironment(overrides: NodeJS.ProcessEnv = {}): EconomicEnv {
   source.OIDC_AUDIENCE ??= 'rasta-api';
   source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
   source.KAFKA_BROKERS ??= 'localhost:9092';
-  // Nothing built here reaches the broker (the relay and consumers are
-  // inert), so the app may be built without this service's broker
+  // The relay is inert and no inbound consumers are registered,
+  // so the app may be built without this service's broker
   // credential: the explicit opt-out, honoured only under NODE_ENV test
   // (RUN-006). A suite that does reach the broker authenticates.
   source.KAFKA_ALLOW_PLAINTEXT ??= 'true';
-  // The consumers are replaced below, so nothing dials these (ADR-061 § 4).
-  source.MAINTENANCE_SERVICE_URL ??= 'http://127.0.0.1:9';
-  source.FLEET_SERVICE_URL ??= 'http://127.0.0.1:9';
-  source.CONTRACT_SERVICE_URL ??= 'http://127.0.0.1:9';
   // Nothing listens here: a suite that does not stand organization-service up
   // and still asks it (a union administrator acting for another organization,
   // docs/24 Q-136) gets the fail-closed 503, never a stray answer.
@@ -212,12 +194,6 @@ export function apiEnvironment(overrides: NodeJS.ProcessEnv = {}): EconomicEnv {
   source.ECONOMIC_BALANCE_AUDIT_ENABLED = 'false';
   return loadEconomicEnv({ ...source, ...overrides });
 }
-
-/** Stopped as an `OutboxShutdown` worker, like the consumers it stands in for. */
-const inertConsumer = {
-  onModuleInit: async () => undefined,
-  stop: async () => undefined,
-};
 
 /** A relay that never polls. See the note on the overrides above. */
 const inertRelay = { start: () => undefined, stop: async () => undefined };
@@ -344,12 +320,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
   const moduleRef = await builder
     .overrideProvider(KafkaEventPublisher)
     .useValue(publisher)
-    .overrideProvider(SettlementAuthorityConsumer)
-    .useValue(inertConsumer)
-    .overrideProvider(StatementSettlementConsumer)
-    .useValue(inertConsumer)
-    .overrideProvider(RewardTriggerConsumer)
-    .useValue(inertConsumer)
     .overrideProvider(OutboxRelay)
     .useValue(inertRelay)
     .overrideProvider(AUTH_OPTIONS)

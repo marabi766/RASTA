@@ -10,7 +10,14 @@ import {
   StatusBadge,
   TableScroll,
 } from '@/ui';
-import { formatJalaliDateLong, formatJalaliDateTime, toPersianDigits } from '@/lib/format';
+import type { ReturnRefund } from '@/server/return-refund';
+import {
+  IRR,
+  formatMoney,
+  formatJalaliDateLong,
+  formatJalaliDateTime,
+  toPersianDigits,
+} from '@/lib/format';
 import {
   RETURN_CANCEL_NOT_IN_PORTAL,
   RETURN_DONE_MESSAGES,
@@ -33,11 +40,12 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
  *
  * Read-only for every party marketplace-service lets read; a third
  * organization is told exactly what an id that does not exist is told. The
- * forms are the ones `server/returns.ts` says the service would accept. No
- * refund is offered and none is claimed: a return moves no money (Q-76).
+ * forms are the ones `server/returns.ts` says the service would accept. Only
+ * a separately posted reversal can evidence a simulated credit (Q-76).
  */
 
 export interface ReturnDetailScreenProps {
+  readonly refund?: ReturnRefund | null;
   readonly result: ReadResult<ReturnRequest>;
   /** Each order line's product name, from the order, when it could be read. */
   readonly productNames: ReadonlyMap<string, string> | null;
@@ -277,7 +285,31 @@ function Goods({
   );
 }
 
+function RefundNotice({ refund }: { refund: ReturnRefund }) {
+  if (refund.status === 'APPLIED') {
+    return (
+      <Alert tone="info" className="mt-3">
+        در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای این
+        بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+      </Alert>
+    );
+  }
+  const messages = {
+    UNLINKED:
+      'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است. بازپرداخت به تصمیم جداگانه نیاز دارد.',
+    PENDING: 'پروندهٔ بازپرداخت در انتظار تصمیم است. هنوز اعتباری برای این پرونده ثبت نشده است.',
+    REJECTED: 'بازپرداخت این پرونده رد شده و اعتباری برای آن ثبت نشده است.',
+    UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست. بسته شدن بازگشت کالا به معنی بازگشت وجه نیست.',
+  };
+  return (
+    <Alert tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-3">
+      {messages[refund.status]}
+    </Alert>
+  );
+}
+
 export function ReturnDetailScreen({
+  refund,
   result,
   productNames,
   shipments,
@@ -334,6 +366,7 @@ export function ReturnDetailScreen({
           درخواست بازگشت بازپرداخت نیست: هیچ وضعیتی از آن وجهی جابه‌جا نمی‌کند و بازپرداخت از این
           صفحه ممکن نیست.
         </p>
+        {request.status === 'RESOLVED' && refund ? <RefundNotice refund={refund} /> : null}
         <div className="mt-4">
           <History request={request} />
         </div>

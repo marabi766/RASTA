@@ -105,7 +105,7 @@ describe('provincial economic startup', () => {
         StatementSettlementConsumer,
         RewardTriggerConsumer,
       ]) {
-        expect(app.get(token)).toBeNull();
+        expect(() => app.get(token)).toThrow(/could not find/i);
       }
       expect(relayStart).toHaveBeenCalledTimes(1);
       const transactions = app.get(TransactionService);

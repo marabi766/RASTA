@@ -6,7 +6,7 @@ import { OFFER_SORTS, searchProducts, type ProductSearchQuery } from '@/server/m
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { MarketplaceScreen } from './MarketplaceScreen';
-import { actingScope } from '@/server/session-organization';
+import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -62,6 +62,7 @@ export default async function MarketplacePage({
       sidebar={<PortalSidebar session={session} currentHref="/marketplace" />}
     >
       <MarketplaceScreen
+        buyerOrganizationId={actingOrganizationId(session)}
         result={result}
         query={{ ...query, context: pageContext(session) }}
         demoMode={demoMode}

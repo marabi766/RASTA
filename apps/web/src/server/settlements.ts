@@ -10,9 +10,10 @@ import {
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
+import { positiveMinor } from './finance-amounts';
 import { utcInstant } from './instant';
 import { rolesGuardAdmits } from './roles-guard';
-import { sessionRoles, tenantCredential } from './session-organization';
+import { actingOrganizationId, sessionRoles, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -44,8 +45,8 @@ export type { ReadResult };
 // Bound canonical digits before amountMinorSchema converts them to bigint.
 const minorUnits = z
   .string()
-  .max(MAX_AMOUNT_MINOR.toString().length)
-  .regex(/^(0|[1-9]\d*)$/)
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true })
   .pipe(amountMinorSchema);
 
 // economic-service issues STL_<ULID>. There is no shared settlement prefix yet.
@@ -141,7 +142,7 @@ export async function fetchSettlements(
 ): Promise<ReadResult<SettlementPage>> {
   const incoming = query.view === 'RECEIVED';
   const party = incoming ? 'payeeOrganizationId' : 'payerOrganizationId';
-  const organizationId = session.organizationId;
+  const organizationId = actingOrganizationId(session);
   const limit = SETTLEMENTS_PER_PAGE + 1;
   const settlementItemsSchema = z.object({
     items: z.array(settlementSchema.refine((item) => item[party] === organizationId)).max(limit),
@@ -149,6 +150,7 @@ export async function fetchSettlements(
   const search = new URLSearchParams({ limit: String(limit), incoming: String(incoming) });
   if (query.cursor) search.set('cursor', query.cursor);
 
+  // Even the extra row influences what the page discloses through nextCursor.
   const result = await read(session, `/v1/settlements?${search.toString()}`, settlementItemsSchema);
   if (result.kind !== 'OK') return result;
 
@@ -164,11 +166,59 @@ export async function fetchSettlement(
   settlementId: string,
 ): Promise<ReadResult<Settlement>> {
   if (!settlementIdSchema.safeParse(settlementId).success) return { kind: 'NOT_FOUND' };
-  const organizationId = session.organizationId;
+  const organizationId = actingOrganizationId(session);
   const detail = settlementSchema.refine(
     (item) =>
       item.id === settlementId &&
       (item.payerOrganizationId === organizationId || item.payeeOrganizationId === organizationId),
   );
   return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, detail);
+}
+
+const returnIdSchema = z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/);
+const reversalSchema = z
+  .object({
+    settlementId: settlementIdSchema,
+    transactionId: z.string().min(1),
+    orderId: z.string().min(1),
+    returnRequestId: returnIdSchema,
+    payerOrganizationId: z.string().min(1),
+    payeeOrganizationId: z.string().min(1),
+    grossAmountMinor: positiveMinor,
+    currency: z.literal('IRR'),
+    simulated: z.literal(true),
+    outcome: z.union([
+      z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
+      z.object({ status: z.literal('APPLIED'), grossMinor: positiveMinor }).strict(),
+    ]),
+  })
+  .strict();
+
+export type ReturnReversal = z.infer<typeof reversalSchema>;
+
+export async function fetchReturnReversal(
+  session: WebSession,
+  settlementId: string,
+  returnRequestId: string,
+): Promise<ReadResult<ReturnReversal> | null> {
+  if (
+    !settlementIdSchema.safeParse(settlementId).success ||
+    !returnIdSchema.safeParse(returnRequestId).success
+  ) {
+    return null;
+  }
+  const organizationId = actingOrganizationId(session);
+  return read(
+    session,
+    `/v1/settlements/${settlementId}/returns/${returnRequestId}`,
+    reversalSchema.refine(
+      (row) =>
+        row.settlementId === settlementId &&
+        row.returnRequestId === returnRequestId &&
+        row.payerOrganizationId === organizationId &&
+        row.payerOrganizationId !== row.payeeOrganizationId &&
+        (row.outcome.status !== 'APPLIED' || BigInt(row.outcome.grossMinor) <= BigInt(row.grossAmountMinor)),
+      { when: ({ issues }) => issues.length === 0 },
+    ),
+  );
 }

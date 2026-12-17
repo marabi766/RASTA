@@ -122,8 +122,7 @@ export const ITEST_REWARD_PROFILE = JSON.stringify({
 
 /**
  * The environment the services see.
- * Select the province before validation so the profile and owner URLs
- * always come from the same startup input, as they do in AppModule.forRoot.
+ * Validate the selected profile once before wiring services, as at startup.
  *
  * The platform organization is test-specific so a run cannot post into the
  * platform accounts a developer's local stack is using — and so `cleanup` can
@@ -195,8 +194,7 @@ export interface Wiring {
  * Builds the same object graph `app.module.ts` builds, by hand.
  *
  * By hand rather than through `Test.createTestingModule` because the module
- * also starts two Kafka consumers, an outbox relay and a reconciliation timer;
- * a suite that wanted a repository would be starting a broker subscription.
+ * also starts the outbox relay and reconciliation timers.
  */
 /** `env` defaults to {@link testEnv}; a suite that needs another setting passes its own. */
 export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wiring {

@@ -1,8 +1,10 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import {
+  Alert,
   Button,
   EmptyState,
   ErrorState,
+  IsolatedText,
   NoAccessState,
   PageHeader,
   Section,
@@ -10,7 +12,7 @@ import {
   TableScroll,
 } from '@/ui';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
-import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
+import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import {
   OFFER_SUPPLIER_NAME_UNKNOWN,
@@ -23,6 +25,7 @@ import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplac
 import type { SupplierSummary } from '@/server/suppliers';
 
 import { PlaceOrderForm } from './PlaceOrderForm';
+import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -37,9 +40,8 @@ import { ContextField } from '@/app/ContextField';
  *
  * The supplier column names the supplier and the qualification column says
  * whether it is qualified, both from the supplier directory (task 305,
- * `lib/offer-supplier-standing.ts`). `marketplace-service`'s own
- * `supplierQualification` is always `'UNAVAILABLE'` — nothing was checked — so
- * it is not shown; a supplier the directory did not answer for is «نامشخص»,
+ * `lib/offer-supplier-standing.ts`). Catalogue ranking does not replace this
+ * independent lookup. A supplier the directory did not answer for is «نامشخص»,
  * never qualified by default (`docs/16 § ۱۶٫۱۱`, ADR-041).
  */
 
@@ -60,7 +62,7 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly productId: string;
   readonly sort?: string;
-  /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
+  /** The pilot only offers order placement on a confirmed simulated provider. */
   readonly demoMode: DemoMode;
   /**
    * What placing an order needs from the page: the signed-in session's CSRF
@@ -117,11 +119,21 @@ function SortControl({
   );
 }
 
+function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean {
+  return (
+    offer.supplierQualification === 'QUALIFIED' &&
+    standing === 'QUALIFIED' &&
+    hasPermittedQuantity(offer)
+  );
+}
+
 function OfferRows({
   offers,
+  productKind,
   suppliers,
 }: {
   offers: OffersPage;
+  productKind: Product['kind'];
   suppliers: ReadonlyMap<string, SupplierSummary>;
 }) {
   if (offers.items.length === 0) {
@@ -165,10 +177,15 @@ function OfferRows({
               offer.supplierOrganizationId,
               suppliers.get(offer.supplierOrganizationId),
             );
+            // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
+            const state =
+              productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
             return (
               <tr key={offer.id} className="border-b border-border">
                 <td className="p-3">
-                  <div>{standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}</div>
+                  <IsolatedText className="wrap-anywhere">
+                    {standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}
+                  </IsolatedText>
                   <div className="text-xs text-content-muted">
                     <OrganizationReference id={offer.supplierOrganizationId} />
                   </div>
@@ -176,6 +193,15 @@ function OfferRows({
                 <td className="p-3">{formatMoney(offer.unitPriceMinor)}</td>
                 <td className="p-3 text-content-muted">
                   {toPersianDigits(String(offer.availableQuantity))}
+                  {!hasPermittedQuantity(offer) && (
+                    <div className="text-xs font-medium">
+                      {offer.availableQuantity === 0
+                        ? 'ناموجود'
+                        : offer.availableQuantity < offer.minimumQuantity
+                          ? 'موجودی کمتر از حداقل سفارش'
+                          : (minimumAmountIssue(offer) ?? 'حداقل سفارش بیش از سقف مجاز')}
+                    </div>
+                  )}
                 </td>
                 <td className="p-3 text-content-muted">
                   {toPersianDigits(String(offer.minimumQuantity))}
@@ -185,9 +211,12 @@ function OfferRows({
                 </td>
                 <td className="p-3">
                   <StatusBadge
-                    status={STANDING_BADGE[standing.state]}
-                    label={offerSupplierStateLabel(standing.state)}
+                    status={STANDING_BADGE[state]}
+                    label={offerSupplierStateLabel(state)}
                   />
+                  {productKind === 'GOOD' && !confirmedForOrder(offer, state) && (
+                    <div className="text-xs text-content-muted">فقط برای مقایسه</div>
+                  )}
                 </td>
               </tr>
             );
@@ -203,7 +232,11 @@ function OrderSection({
   ordering,
   productId,
   demoMode,
+  product,
+  suppliers,
 }: {
+  product: Product;
+  suppliers: ReadonlyMap<string, SupplierSummary>;
   offers: OffersPage;
   ordering: NonNullable<OffersScreenProps['ordering']>;
   productId: string;
@@ -211,25 +244,40 @@ function OrderSection({
 }) {
   // A plain link back to this page: a full navigation, so a new submission id is minted.
   const newOrderHref = `/marketplace/${encodeURIComponent(productId)}`;
-  // An organization cannot order from itself; the service refuses it, and
-  // offering the choice only to refuse it would be a form built to fail.
-  const orderable = offers.items.filter(
-    (offer) => offer.supplierOrganizationId !== ordering.organizationId,
-  );
+  // Both the catalogue and the independent directory must confirm a new order.
+  const orderable = offers.items.filter((offer) => {
+    const id = offer.supplierOrganizationId;
+    if (id === ordering.organizationId) return false;
+    return confirmedForOrder(offer, offerSupplierStanding(id, suppliers.get(id)).state);
+  });
 
   return (
     <Section headingId="place-order" title="سفارش از یکی از پیشنهادها">
-      {/* Placing an order holds its amount in escrow: not offered while the provider is unknown (Q-14). */}
-      {!mayOffer(demoMode, MONEY_EFFECTS.placeOrder) ? (
-        <MoneyActionWithheld title="ثبت سفارش اکنون در دسترس نیست" />
-      ) : orderable.length === 0 ? (
+      {demoMode === 'REAL' ? (
         <EmptyState
-          title="پیشنهادی برای سفارش نیست"
-          description="هیچ پیشنهاد منتشرشده‌ای از سازمانی غیر از سازمان شما برای این کالا یا خدمت نیست."
+          title="ثبت سفارش اکنون در دسترس نیست"
+          description="در دورهٔ آزمایشی، ثبت سفارش فقط با پرداخت شبیه‌سازی‌شده امکان‌پذیر است."
+        />
+      ) : demoMode !== 'SIMULATED' ? (
+        <MoneyActionWithheld title="ثبت سفارش اکنون در دسترس نیست" />
+      ) : product.kind !== 'GOOD' ? (
+        <EmptyState
+          title="سفارش قطعات فقط برای کالاهاست"
+          description="می‌توانید این پیشنهادها را مقایسه کنید. برای ثبت سفارش، یک کالا انتخاب کنید."
         />
       ) : (
         <PlaceOrderForm
           offers={orderable}
+          product={{ name: product.name, sku: product.sku, unit: product.unit }}
+          supplierNames={Object.fromEntries(
+            orderable.flatMap((offer) => {
+              const name = offerSupplierStanding(
+                offer.supplierOrganizationId,
+                suppliers.get(offer.supplierOrganizationId),
+              ).name;
+              return name ? [[offer.supplierOrganizationId, name]] : [];
+            }),
+          )}
           offerStamps={Object.fromEntries(
             orderable.map((offer) => [offer.id, ordering.stampOffer(offer)]),
           )}
@@ -257,6 +305,19 @@ export function OffersScreen({
   ordering,
   demoMode,
 }: OffersScreenProps) {
+  if (
+    product.kind === 'OK' &&
+    (product.data.id !== productId ||
+      (offers.kind === 'OK' && !validOfferSnapshot(productId, offers.data.items)))
+  ) {
+    return (
+      <>
+        <PageHeader title="مقایسهٔ پیشنهادها" />
+        <DemoModeNotice mode={demoMode} />
+        <Alert tone="warning">اطلاعات پیشنهادها معتبر نیست. صفحه را تازه کنید.</Alert>
+      </>
+    );
+  }
   const title =
     product.kind === 'OK'
       ? product.data.name
@@ -267,11 +328,16 @@ export function OffersScreen({
   return (
     <>
       <PageHeader
-        title={title}
+        className="wrap-anywhere"
+        title={<IsolatedText>{title}</IsolatedText>}
         description={
-          product.kind === 'OK'
-            ? `${productKindLabel(product.data.kind)} — ${product.data.category} — واحد: ${product.data.unit}`
-            : undefined
+          product.kind === 'OK' ? (
+            <>
+              {productKindLabel(product.data.kind)} —{' '}
+              <IsolatedText>{product.data.category}</IsolatedText> — واحد:{' '}
+              <IsolatedText>{product.data.unit}</IsolatedText>
+            </>
+          ) : undefined
         }
       />
 
@@ -308,13 +374,17 @@ export function OffersScreen({
           {offers.kind === 'NOT_FOUND' ? (
             <EmptyState title="پیشنهادی یافت نشد" description="این مسیر در بازار پاسخی نداشت." />
           ) : null}
-          {offers.kind === 'OK' ? <OfferRows offers={offers.data} suppliers={suppliers} /> : null}
+          {offers.kind === 'OK' ? (
+            <OfferRows offers={offers.data} productKind={product.data.kind} suppliers={suppliers} />
+          ) : null}
         </Section>
       ) : null}
 
       {product.kind === 'OK' && offers.kind === 'OK' && ordering ? (
         <OrderSection
           offers={offers.data}
+          product={product.data}
+          suppliers={suppliers}
           ordering={ordering}
           productId={productId}
           demoMode={demoMode}

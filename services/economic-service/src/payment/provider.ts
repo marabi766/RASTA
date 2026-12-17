@@ -1,3 +1,6 @@
+import { currencySchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { z } from 'zod';
+
 /**
  * The payment provider boundary (ADR-024, docs/10 § 10.6).
  *
@@ -73,6 +76,7 @@ export interface RefundRequest extends RefundStatusQuery {
   reason: string;
 }
 
+/** Both outcomes must echo the attempt identifiers and capture terms (ADR-064). */
 export interface RefundResult extends RefundStatusQuery {
   outcome: 'REFUNDED' | 'FAILED';
   failureCode?: string;
@@ -92,11 +96,11 @@ export type ProviderPaymentStatus =
  * could not credit. Two keys of one reference are two attempts.
  */
 export interface RefundStatusQuery {
-  amountMinor: bigint;
-  currency: string;
   paymentIntentId: string;
   providerReference: string;
   idempotencyKey: string;
+  amountMinor: bigint;
+  currency: string;
 }
 
 /**
@@ -146,4 +150,13 @@ export interface PaymentProvider {
   refund(request: RefundRequest): Promise<RefundResult>;
   getStatus(providerReference: string): Promise<ProviderPaymentStatus>;
   getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult>;
+}
+
+export const refundTermsSchema = z.object({
+  amountMinor: z.bigint().positive().max(MAX_AMOUNT_MINOR),
+  currency: currencySchema,
+});
+
+export function hasRefundReference(reference: unknown): reference is string {
+  return typeof reference === 'string' && reference.length > 0 && reference.trim() === reference;
 }

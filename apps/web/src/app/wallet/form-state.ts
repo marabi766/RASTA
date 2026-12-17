@@ -17,6 +17,7 @@ import type { TopUpFormField, TopUpFormValues } from '@/lib/wallet-fields';
  */
 export type TopUpFormState =
   | { readonly kind: 'IDLE' }
+  | { readonly kind: 'DECLINED'; readonly submissionId: string; readonly correlationId: string }
   | RequestNotChecked
   | {
       readonly kind: 'HELD';

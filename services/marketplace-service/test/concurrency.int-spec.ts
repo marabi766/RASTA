@@ -7,12 +7,13 @@ import {
   newPrisma,
   publishOffer,
   sagaStep,
+  sellerSnapshot,
   tenants,
   waitFor,
   wire,
   type Wiring,
 } from './helpers';
-import type { PrismaService } from '../src/prisma/prisma.service';
+import type { ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
 
 /**
  * What happens when two requests arrive at once.
@@ -46,6 +47,17 @@ describe('concurrency (real database)', () => {
 
   // -------------------------------------------------------------------------
 
+  const saga = <T>(fn: () => Promise<T>) =>
+    asActor(
+      {
+        organizationId: org.buyer,
+        authType: 'SERVICE',
+        callerService: 'marketplace-service',
+        roles: ['SERVICE'],
+      },
+      fn,
+    );
+
   it('never sells more than the offer has, however many buyers arrive at once', async () => {
     // Ten concurrent orders for three units each, against nine available.
     // Exactly three can succeed; the rest must be refused rather than taking
@@ -78,6 +90,50 @@ describe('concurrency (real database)', () => {
     // The number that makes the claim provable: never negative, and exactly
     // what nine minus three lots of three leaves.
     expect(offer?.availableQuantity).toBe(0);
+  });
+
+  it('invalidates seller snapshots on reservation and restoration even when stock returns to its original value', async () => {
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+      availableQuantity: 3,
+    });
+    const supplier = { organizationId: org.supplier, roles: ['SUPPLIER'], userId: 'USR-ITEST-SUP' };
+    const read = async () => {
+      const page = await asActor(supplier, () => wiring.catalogue.listOwnOffers({ limit: 100 }));
+      return page.items.find((offer) => offer.id === offerId)!;
+    };
+    const edit = (expectedRevision: string) =>
+      asActor(supplier, () =>
+        wiring.catalogue.updateOffer(offerId, { availableQuantity: 4, expectedRevision }),
+      );
+    const place = () =>
+      asBuyer(() =>
+        wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] }, key('stock')),
+      );
+    const order = await place();
+    const reserved = await read();
+    expect(reserved).toMatchObject({ availableQuantity: 1, version: 1 });
+    expect(Date.parse(reserved.revision)).toBeGreaterThan(Date.parse(revision));
+    await expect(edit(revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(place()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(await read()).toEqual(reserved);
+
+    await asBuyer(() => wiring.orders.cancel(order.id, { reason: 'changed our minds' }));
+    // A request alone does not release stock. Only the completed saga does.
+    expect(await read()).toEqual(reserved);
+    const step = sagaStep();
+    const complete = () =>
+      saga(() => wiring.orders.markCancelled(order.id, 'changed our minds', step));
+    await complete();
+    const restored = await read();
+    await complete();
+    expect(await read()).toEqual(restored);
+    expect(restored).toMatchObject({ availableQuantity: 3, version: 1 });
+    expect(Date.parse(restored.revision)).toBeGreaterThan(Date.parse(reserved.revision));
+    await expect(edit(reserved.revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(edit(revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    const saved = await edit(restored.revision);
+    expect(saved).toMatchObject({ availableQuantity: 4, version: 1 });
+    expect(await read()).toEqual(saved);
   });
 
   it('refuses the overselling write at the database too, not only in code', async () => {
@@ -167,8 +223,12 @@ describe('concurrency (real database)', () => {
   /** What an order could have written: the offer's availability, its lines, the buyer's events. */
   async function footprint(offerId: string) {
     return runUnscoped('the suite reads what a refused order must not have written', async () => {
-      const offer = await prisma.client.offer.findUniqueOrThrow({ where: { id: offerId } });
-      const lines = await prisma.client.orderLine.count({ where: { offerId } });
+      const offer = await prisma.client.offer.findUniqueOrThrow({
+        where: { id: offerId, organizationId: org.supplier },
+      });
+      const lines = await prisma.client.orderLine.count({
+        where: { offerId, organizationId: org.buyer },
+      });
       const events = await prisma.client.outboxMessage.count({
         where: { organizationId: org.buyer },
       });
@@ -177,17 +237,16 @@ describe('concurrency (real database)', () => {
   }
 
   /**
-   * Resolves once another backend of this database is waiting on a row lock —
-   * the barrier that makes the interleaving below real rather than hoped for.
+   * Wait for a backend blocked specifically by this transaction. Unrelated
+   * tests waiting on their own locks cannot satisfy the barrier.
    */
-  function lockWaiter(): Promise<true> {
+  function lockWaiter(tx: ExtendedPrismaClient): Promise<true> {
     return waitFor(
-      'a transaction waiting on the offer row lock',
+      'a transaction waiting on this row lock',
       async () => {
-        const [row] = await prisma.client.$queryRaw<{ waiting: bigint }[]>`
-          SELECT count(*) AS waiting FROM pg_stat_activity
-           WHERE datname = current_database() AND wait_event_type = 'Lock'
-             AND query LIKE '%FOR UPDATE%'`;
+        const [row] = await tx.$queryRaw<{ waiting: bigint }[]>`
+          SELECT count(*) AS waiting FROM pg_locks
+           WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`;
         return (row?.waiting ?? 0n) > 0n ? (true as const) : null;
       },
       10_000,
@@ -212,12 +271,18 @@ describe('concurrency (real database)', () => {
   }
 
   it('refuses an order at the version the buyer read once a reprice has committed, and writes nothing', async () => {
-    const { offerId } = await publishOffer(wiring, org.supplier, {
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
       unitPriceMinor: '100000',
       availableQuantity: 5,
     });
     // The buyer reads v1, then the supplier reprices before the order arrives.
-    await asSupplier(() => wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '175000' }));
+    await asSupplier(() =>
+      wiring.catalogue.updateOffer(offerId, {
+        expectedVersion: 1,
+        expectedRevision: revision,
+        unitPriceMinor: '175000',
+      }),
+    );
     const before = await footprint(offerId);
     expect(before.version).toBe(2);
 
@@ -243,48 +308,194 @@ describe('concurrency (real database)', () => {
     expect(order.totalAmountMinor).toBe('350000');
   });
 
+  it('refuses placement waiting behind an archive without reserving stock or publishing', async () => {
+    const { productId, offerId } = await publishOffer(wiring, org.supplier);
+    const before = await footprint(offerId);
+    let placing: Promise<unknown> | undefined;
+    await asSupplier(() =>
+      prisma.transaction(async (tx) => {
+        await tx.product.update({
+          where: { id: productId, organizationId: org.supplier },
+          data: { status: 'ARCHIVED' },
+        });
+        placing = asBuyer(() =>
+          wiring.orders.place(
+            { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+            key('behind-archive'),
+          ),
+        ).catch((error: unknown) => error);
+        await lockWaiter(tx);
+      }),
+    );
+    expect(await placing).toMatchObject({ code: 'NOT_FOUND' });
+    expect(await footprint(offerId)).toEqual(before);
+  });
+
+  it('holds the product through placement and keeps its snapshot after a waiting archive', async () => {
+    const name = 'واشر';
+    const { productId, offerId } = await publishOffer(wiring, org.supplier, { name });
+    let archiving: Promise<unknown> | undefined;
+    const order = await asBuyer(() =>
+      wiring.orders.place(
+        { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+        key('ahead-of-archive'),
+        async (tx) => {
+          archiving = asSupplier(() =>
+            prisma.transaction((client) =>
+              client.product.update({
+                where: { id: productId, organizationId: org.supplier },
+                data: { status: 'ARCHIVED', name: 'واشر بایگانی شده' },
+              }),
+            ),
+          );
+          await lockWaiter(tx);
+        },
+      ),
+    );
+    expect(await archiving).toMatchObject({ status: 'ARCHIVED' });
+    const after = await asBuyer(() => wiring.orders.get(order.id));
+    expect(after.lines[0]).toMatchObject({ productName: name, unitPriceMinor: '250000' });
+    expect(after.totalAmountMinor).toBe('250000');
+  });
+
+  it.each([{ unitPriceMinor: '1' }, { leadTimeDays: 0 }])(
+    'rejects a draft edit %j waiting on publication of the same version',
+    async (patch) => {
+      const { productId } = await publishOffer(wiring, org.other);
+      const draft = await asSupplier(() =>
+        wiring.catalogue.createOffer({
+          productId,
+          unitPriceMinor: '100',
+          currency: 'IRR',
+          availableQuantity: 10,
+          leadTimeDays: 3,
+          minimumQuantity: 1,
+          publish: false,
+        }),
+      );
+      let waiting: Promise<unknown> | undefined;
+      const published = await asSupplier(() =>
+        wiring.catalogue.updateOffer(
+          draft.id,
+          { status: 'PUBLISHED', expectedRevision: draft.revision },
+          async (tx) => {
+            waiting = asSupplier(() =>
+              wiring.catalogue.updateOffer(draft.id, {
+                ...patch,
+                expectedVersion: draft.version,
+                expectedRevision: draft.revision,
+              }),
+            ).catch((error: unknown) => error);
+            await lockWaiter(tx);
+          },
+        ),
+      );
+      expect(published.version).toBe(draft.version);
+      expect(await waiting).toMatchObject({
+        code: 'CONFLICT',
+        details: [
+          expect.objectContaining({ path: 'expectedRevision', code: 'OFFER_REVISION_STALE' }),
+        ],
+      });
+      expect(await sellerSnapshot(prisma, org.supplier, draft.id)).toEqual({
+        expectedVersion: draft.version,
+        expectedRevision: published.revision,
+      });
+    },
+  );
+
+  it('refuses the second seller edit waiting on a repricing of the same version', async () => {
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+      unitPriceMinor: '100',
+    });
+    let second: Promise<unknown> | undefined;
+    await asSupplier(() =>
+      wiring.catalogue.updateOffer(
+        offerId,
+        { unitPriceMinor: '900', expectedVersion: 1, expectedRevision: revision },
+        async (tx) => {
+          second = asSupplier(() =>
+            wiring.catalogue.updateOffer(offerId, {
+              unitPriceMinor: '110',
+              expectedVersion: 1,
+              expectedRevision: revision,
+            }),
+          ).catch((error: unknown) => error);
+          await lockWaiter(tx);
+        },
+      ),
+    );
+    expect(await second).toMatchObject({
+      code: 'CONFLICT',
+      details: [expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' })],
+    });
+    expect((await footprint(offerId)).version).toBe(2);
+  });
+
   it('refuses an order that waited on a reprice holding the offer lock (reprice first)', async () => {
-    const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+      unitPriceMinor: '100000',
+    });
     const before = await footprint(offerId);
 
     let placing: Promise<unknown> | undefined;
     // The reprice's last statement runs under its offer lock: the order starts
     // there, blocks on the same row, and is let through only by the commit.
     await asSupplier(() =>
-      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '120000' }, async () => {
-        placing = asBuyer(() =>
-          wiring.orders.place(
-            { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
-            key('behind-reprice'),
-          ),
-        ).catch((error: unknown) => error);
-        await lockWaiter();
-      }),
+      wiring.catalogue.updateOffer(
+        offerId,
+        { expectedVersion: 1, expectedRevision: revision, unitPriceMinor: '120000' },
+        async (tx) => {
+          placing = asBuyer(() =>
+            wiring.orders.place(
+              { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+              key('behind-reprice'),
+            ),
+          ).catch((error: unknown) => error);
+          await lockWaiter(tx);
+        },
+      ),
     );
 
     expect(await placing).toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
     expect(await footprint(offerId)).toEqual({ ...before, version: 2 });
   });
 
-  it('commits an order holding the offer lock at its price; the waiting reprice then makes v+1 (order first)', async () => {
-    const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
+  it('requires a fresh seller read when an order reserves stock ahead of a waiting reprice', async () => {
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+      unitPriceMinor: '100000',
+    });
 
     let repricing: Promise<unknown> | undefined;
     const order = await asBuyer(() =>
       wiring.orders.place(
         { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
         key('ahead-of-reprice'),
-        async () => {
+        async (tx) => {
           // The order's last statement, under its offer lock: the reprice
           // blocks on `updateOffer`'s own FOR UPDATE of the same row.
           repricing = asSupplier(() =>
-            wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '130000' }),
-          );
-          await lockWaiter();
+            wiring.catalogue.updateOffer(offerId, {
+              expectedVersion: 1,
+              expectedRevision: revision,
+              unitPriceMinor: '130000',
+            }),
+          ).catch((error: unknown) => error);
+          await lockWaiter(tx);
         },
       ),
     );
-    expect(await repricing).toMatchObject({ version: 2, unitPriceMinor: '130000' });
+    expect(await repricing).toMatchObject({
+      code: 'CONFLICT',
+      details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+    });
+    const snapshot = await sellerSnapshot(prisma, org.supplier, offerId);
+    expect(snapshot.expectedVersion).toBe(1);
+    await expect(
+      asSupplier(() =>
+        wiring.catalogue.updateOffer(offerId, { ...snapshot, unitPriceMinor: '130000' }),
+      ),
+    ).resolves.toMatchObject({ version: 2, unitPriceMinor: '130000' });
 
     // The line keeps v1 and its price; the offer moved on to v2 after it.
     const after = await asBuyer(() => wiring.orders.get(order.id));
@@ -302,7 +513,8 @@ describe('concurrency (real database)', () => {
     let committed = 0;
 
     for (let round = 0; round < 12; round += 1) {
-      const read = (await footprint(offerId)).version;
+      const snapshot = await sellerSnapshot(prisma, org.supplier, offerId);
+      const read = snapshot.expectedVersion;
       const order = (buyer: string, label: string) =>
         asBuyer(
           () =>
@@ -316,13 +528,28 @@ describe('concurrency (real database)', () => {
           (error: unknown) => ({ ok: false as const, error }),
         );
 
-      const [a, b] = await Promise.all([
+      const [a, b, edit] = await Promise.all([
         order(org.buyer, 'a'),
         order(org.other, 'b'),
         asSupplier(() =>
-          wiring.catalogue.updateOffer(offerId, { unitPriceMinor: String(100_000 + round + 1) }),
+          wiring.catalogue.updateOffer(offerId, {
+            ...snapshot,
+            unitPriceMinor: String(100_000 + round + 1),
+          }),
+        ).then(
+          () => ({ ok: true as const }),
+          (error: unknown) => ({ ok: false as const, error }),
         ),
       ]);
+      // A reservation changes only the revision. Both buyers can still buy
+      // at this version, but the seller must read the new stock first.
+      if (!edit.ok) {
+        expect(edit.error).toMatchObject({
+          code: 'CONFLICT',
+          details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+        });
+      }
+      expect([a.ok, b.ok]).toEqual([!edit.ok, !edit.ok]);
       for (const result of [a, b]) {
         if (result.ok) {
           committed += 1;
@@ -345,8 +572,9 @@ describe('concurrency (real database)', () => {
       wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] }, key('frozen')),
     );
 
+    const snapshot = await sellerSnapshot(prisma, org.supplier, offerId);
     await asActor({ organizationId: org.supplier, roles: ['SUPPLIER'] }, () =>
-      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '999999' }),
+      wiring.catalogue.updateOffer(offerId, { ...snapshot, unitPriceMinor: '999999' }),
     );
 
     const after = await asBuyer(() => wiring.orders.get(order.id));
@@ -362,17 +590,6 @@ describe('concurrency (real database)', () => {
     const order = await asBuyer(() =>
       wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] }, key('trans')),
     );
-
-    const saga = <T>(fn: () => Promise<T>) =>
-      asActor(
-        {
-          organizationId: org.buyer,
-          authType: 'SERVICE',
-          callerService: 'marketplace-service',
-          roles: ['SERVICE'],
-        },
-        fn,
-      );
 
     const transactionId = `TXN_${ulid()}`;
     // Two attempts of one scheduled activity — Temporal starts the second when

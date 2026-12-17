@@ -61,10 +61,24 @@ describe('loadEconomicEnv', () => {
       'CONTRACT_SERVICE_URL',
     ] as const) {
       for (const url of [undefined, 'invalid', base[name]]) {
-        expect(loadEconomicEnv({ ...base, [name]: url })[name]).toBeUndefined();
+        expect(loadEconomicEnv({ ...base, [name]: url })).not.toHaveProperty(name);
       }
     }
     expect(loadEconomicEnv(base).ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS).toBe(3000);
+  });
+
+  it('boots without excluded sources and ignores legacy URLs while retaining auth checks', () => {
+    const legacy = {
+      MAINTENANCE_SERVICE_URL: 'https://maintenance.invalid',
+      FLEET_SERVICE_URL: 'https://fleet.invalid',
+      CONTRACT_SERVICE_URL: 'https://contract.invalid',
+    };
+    const env = loadEconomicEnv(base);
+    for (const name of Object.keys(legacy)) expect(env).not.toHaveProperty(name);
+    expect(loadEconomicEnv({ ...base, ...legacy })).toEqual(env);
+    expect(() => loadEconomicEnv({ ...base, INTERNAL_TOKEN_SECRET: undefined })).toThrow(
+      EnvValidationError,
+    );
   });
 
   it('records a statement under no business line unless one is configured (Q-130), and only a declared one', () => {

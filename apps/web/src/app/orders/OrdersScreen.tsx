@@ -1,6 +1,7 @@
 import Link from 'next/link';
 
 import {
+  Alert,
   ButtonLink,
   EmptyState,
   ErrorState,
@@ -17,7 +18,7 @@ import {
   type OrderListRole,
 } from '@/lib/order-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
-import type { DemoMode } from '@/lib/demo-mode';
+import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
 import { withContext, type InContext } from '@/lib/page-context';
 
@@ -64,6 +65,15 @@ export function formatOrderAmount(minorUnits: string, currency: string): string 
   return `${toPersianDigits(minorUnits)} ${currency}`;
 }
 
+export function OrderAmountNotice({ mode }: { readonly mode: DemoMode }): React.JSX.Element | null {
+  if (mode !== 'UNKNOWN') return null;
+  return (
+    <Alert tone="warning" title="وضعیت درگاه پرداخت معلوم نیست" className="mb-3">
+      مشخص نیست پرداخت‌ها واقعی‌اند یا شبیه‌سازی‌شده. نمایش مبلغ به معنی تأیید پرداخت نیست.
+    </Alert>
+  );
+}
+
 function SideTabs({ query }: { query: InContext<OrderListQuery> }) {
   return (
     <nav aria-label="سمت سفارش" className="flex flex-wrap gap-2">
@@ -85,7 +95,7 @@ function SideTabs({ query }: { query: InContext<OrderListQuery> }) {
   );
 }
 
-function OrderRow({ order }: { order: Order }) {
+function OrderRow({ order, demoMode }: { order: Order; demoMode: DemoMode }): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -104,7 +114,9 @@ function OrderRow({ order }: { order: Order }) {
         {toPersianDigits(String(order.lines.length))} قلم · ثبت در{' '}
         {formatJalaliDateLong(order.createdAt)}
       </p>
-      {order.availableActions.length > 0 ? (
+      {order.availableActions.some((command) =>
+        mayOffer(demoMode, MONEY_EFFECTS.order[command]),
+      ) ? (
         // A cue, not the actions: they are taken on the order's own page,
         // where the stepper says what each one does.
         <p className="mt-2 text-sm font-medium">اقدامی از سوی شما لازم است</p>
@@ -118,12 +130,12 @@ export function OrdersScreen({ result, query, demoMode }: OrdersScreenProps) {
     <div className="flex flex-col gap-4">
       <DemoModeNotice mode={demoMode} />
       <SideTabs query={query} />
-      <OrdersBody result={result} query={query} />
+      <OrdersBody result={result} query={query} demoMode={demoMode} />
     </div>
   );
 }
 
-function OrdersBody({ result, query }: Omit<OrdersScreenProps, 'demoMode'>) {
+function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست سفارش‌های این سازمان در اختیار شما نیست." />;
   }
@@ -145,6 +157,7 @@ function OrdersBody({ result, query }: Omit<OrdersScreenProps, 'demoMode'>) {
 
   return (
     <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
+      {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       {page.items.length === 0 ? (
         <EmptyState
           title="سفارشی نیست"
@@ -157,7 +170,7 @@ function OrdersBody({ result, query }: Omit<OrdersScreenProps, 'demoMode'>) {
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((order) => (
-            <OrderRow key={order.id} order={order} />
+            <OrderRow key={order.id} order={order} demoMode={demoMode} />
           ))}
         </ul>
       )}

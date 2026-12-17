@@ -64,6 +64,7 @@ import {
   returnRequestShipmentViewSchema,
   withdrawDispatchSchema,
 } from '../return-shipment/dto';
+import { ENV } from '../tokens';
 import { ReturnDispatchFenceService } from '../return-shipment/dispatch-fence';
 import { InternalReturnRequestController } from '../return-shipment/internal-return-request.controller';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -348,6 +349,7 @@ export function buildInventoryOpenApiDocument(app: INestApplication): OpenAPIObj
     InternalReturnRequestController,
   ],
   providers: [
+    { provide: ENV, useValue: {} },
     { provide: ReturnDispatchFenceService, useValue: {} },
     { provide: WarehouseService, useValue: {} },
     { provide: StockService, useValue: {} },

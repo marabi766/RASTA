@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import type * as ReturnActions from './return-actions';
+import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, RETURN_REFUSAL_TEXT, quantityField } from '@/lib/return-fields';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -12,15 +12,19 @@ import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import {
   AUTHORIZED,
   BUYER,
+  CANCELLED,
   LINE_A,
   ORDER_ID,
+  REJECTED,
   REQUESTED,
   RETURN_ID,
+  STRANGER,
   SUPPLIER,
+  commandProof,
 } from '@/test/return-fixtures';
 
+import type * as ReturnActions from './return-actions';
 import { IDLE_RETURN_FORM, type UnconfirmedReturn } from './return-form-state';
-import { signedReturn } from '@/test/return-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -53,23 +57,36 @@ jest.mock('@/server/current-session', () => ({
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
 
 const { submitReturnRequest, submitReturnCommand } =
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./return-actions') as typeof ReturnActions;
+  jest.requireActual<typeof ReturnActions>('./return-actions');
 
-const SESSION = {
+const SUPPLIER_SESSION = {
   subject: 'user-1',
   username: 'supplier',
   organizationId: SUPPLIER,
-  accessToken: actingAccessToken(SUPPLIER),
+  accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER'], { sub: 'user-1' }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
 
+const BUYER_SESSION = {
+  ...SUPPLIER_SESSION,
+  username: 'buyer',
+  organizationId: BUYER,
+  accessToken: actingAccessToken(BUYER, ['PROCUREMENT_USER'], { sub: SUPPLIER_SESSION.subject }),
+};
+let session: WebSession;
+function useSession(actor: WebSession): void {
+  session = actor;
+  currentSession.mockResolvedValue(actor);
+}
+
+const WITHDRAWN = { ...CANCELLED, cancelledFrom: 'REQUESTED', authorizedAt: null, version: 2 };
+const CANCEL: ReturnTarget = { command: 'CANCEL', returnId: RETURN_ID };
 const AUTHORIZE: ReturnTarget = { command: 'AUTHORIZE', returnId: RETURN_ID };
 const REQUEST: ReturnTarget = { command: 'REQUEST', orderId: ORDER_ID };
-const REASON = 'سه کیسه از شن رسیده خیس بود.';
+const REASON = REQUESTED.reason;
 
 interface Sent {
   readonly url: string;
@@ -91,6 +108,16 @@ function json(status: number, body: unknown): Response {
   });
 }
 
+const COMMAND_SNAPSHOTS = { AUTHORIZE: AUTHORIZED, REJECT: REJECTED, CANCEL: WITHDRAWN } as const;
+
+function commandAnswer(command: keyof typeof COMMAND_SNAPSHOTS, key = sent.at(-1)!.key!): Response {
+  const snapshot = COMMAND_SNAPSHOTS[command];
+  return json(200, {
+    ...snapshot,
+    returnProof: commandProof(key, session.subject, command, snapshot.status),
+  });
+}
+
 function problem(status: number, code: string, message = 'An English sentence never shown') {
   return json(status, { code, message, correlationId: `corr-${sent.length}` });
 }
@@ -102,38 +129,22 @@ function form(
 ): FormData {
   const data = new FormData();
   for (const [key, value] of Object.entries(fields)) data.set(key, value);
-  const csrf = options.csrf === undefined ? SESSION.csrfToken : options.csrf;
+  const csrf = options.csrf === undefined ? session.csrfToken : options.csrf;
   if (csrf !== null) data.set(CSRF_FIELD, csrf);
-  const submission = options.submission ?? mintSubmissionId(SESSION);
+  const submission = options.submission ?? mintSubmissionId(session);
   data.set(SUBMISSION_FIELD, submission);
-  if (target) data.set(REPLAY_FIELD, mintReturnStamp(SESSION, target, submission).token);
+  if (target) data.set(REPLAY_FIELD, mintReturnStamp(session, target, submission).token);
   return data;
 }
 
 const REQUEST_FIELDS = { [REASON_FIELD]: REASON, [quantityField(LINE_A)]: '۳' };
 
-function actAs(org: string): void {
-  SESSION.organizationId = org;
-  SESSION.accessToken = actingAccessToken(org);
-  currentSession.mockResolvedValue(SESSION);
-}
-
-function success(): Response {
-  const { url, key, body } = sent.at(-1)!;
-  const command = url.endsWith('/returns')
-    ? 'REQUEST'
-    : url.endsWith('/cancellation')
-      ? 'CANCEL'
-      : 'AUTHORIZE';
-  return signedReturn(SESSION, key!, body, command);
-}
-
 beforeEach(() => {
   sent = [];
-  actAs(SUPPLIER);
+  useSession(SUPPLIER_SESSION);
   missingSessionReason.mockResolvedValue('NO_SESSION');
   redirect.mockClear();
-  answer = success;
+  answer = () => commandAnswer('AUTHORIZE');
   reads = [];
   current = () => json(200, REQUESTED);
   jest.spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init: RequestInit) => {
@@ -193,6 +204,71 @@ describe('the order of checks — nothing is sent until every one passes', () =>
   });
 });
 
+describe('mismatched confirmations', () => {
+  it.each([
+    { target: AUTHORIZE, actor: SUPPLIER_SESSION },
+    { target: { command: 'REJECT', returnId: RETURN_ID } as const, actor: SUPPLIER_SESSION },
+    { target: CANCEL, actor: BUYER_SESSION },
+  ] as const)(
+    'withholds $target.command success until a verified retry',
+    async ({ target, actor }) => {
+      useSession(actor);
+      const data = form({}, target);
+      const key = data.get(SUBMISSION_FIELD);
+      answer = () => commandAnswer(target.command, 'sub_OTHEROTHER');
+      const first = await decide(data);
+      expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: key });
+      answer = () => json(200, COMMAND_SNAPSHOTS[target.command]);
+      const again = await decide(data, first);
+      expect(again).toEqual({ ...first, retryUnknown: true });
+      expect(redirect).not.toHaveBeenCalled();
+      answer = () => commandAnswer(target.command);
+      await expect(decide(data, again)).rejects.toThrow('NEXT_REDIRECT');
+      expect(sent.map((post) => post.key)).toEqual([key, key, key]);
+    },
+  );
+
+  it.each([
+    { target: CANCEL, actor: BUYER_SESSION, submit: decide },
+    { target: AUTHORIZE, actor: SUPPLIER_SESSION, submit: decide },
+    {
+      target: { command: 'REJECT', returnId: RETURN_ID } as const,
+      actor: SUPPLIER_SESSION,
+      submit: decide,
+    },
+    { target: REQUEST, actor: BUYER_SESSION, submit: ask },
+  ])(
+    'keeps the original $target.command on fresh and replayed foreign replies',
+    async ({ target, actor, submit }) => {
+      useSession(actor);
+      const data = form(target.command === 'REQUEST' ? REQUEST_FIELDS : {}, target);
+      const key = data.get(SUBMISSION_FIELD);
+      answer = () =>
+        json(200, {
+          ...REJECTED,
+          id: 'RET_OTHER',
+          orderId: 'ORD_OTHER',
+          buyerOrganizationId: STRANGER,
+          supplierOrganizationId: 'ORG_OTHER',
+          reason: 'متن محرمانهٔ دیگر',
+        });
+      const first = await submit(data);
+      expect(first).toMatchObject({
+        kind: 'UNCONFIRMED',
+        command: target.command,
+        submissionId: key,
+        replay: { token: data.get(REPLAY_FIELD) },
+      });
+      expect(JSON.stringify(first)).not.toMatch(/RET_OTHER|ORD_OTHER|محرمانه/);
+      if (target.command === 'CANCEL') current = () => json(200, WITHDRAWN);
+      expect(await submit(data, first)).toEqual({ ...first, retryUnknown: true });
+      expect(sent.map((post) => post.key)).toEqual([key, key]);
+      expect(sent[1]).toEqual(sent[0]);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('a decision', () => {
   it('sends the command the page signed — whatever the form posts', async () => {
     const data = form({ decision: 'REJECT', command: 'CANCEL' }, AUTHORIZE);
@@ -210,7 +286,7 @@ describe('a decision', () => {
     await expect(decide(form({}, AUTHORIZE))).rejects.toThrow('NEXT_REDIRECT');
     const url = new URL(redirect.mock.calls[0]![0], 'http://portal.test');
     expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
-    expect(readFlash(SESSION, url.searchParams.get('flash'), RETURN_ID, ['AUTHORIZE'])).toBe(
+    expect(readFlash(session, url.searchParams.get('flash'), RETURN_ID, ['AUTHORIZE'])).toBe(
       'AUTHORIZE',
     );
   });
@@ -231,15 +307,9 @@ describe('a decision', () => {
     });
   });
 
-  it('a withdrawal posts to …/cancellation naming the status it saw', async () => {
-    actAs(BUYER);
-    await expect(decide(form({}, { command: 'CANCEL', returnId: RETURN_ID }))).rejects.toThrow(
-      'NEXT_REDIRECT',
-    );
-    expect(sent[0]).toMatchObject({
-      url: `http://gateway.test:3000/v1/returns/${RETURN_ID}/cancellation`,
-      body: { expectedStatus: 'REQUESTED' },
-    });
+  it('a decision is not re-read first: the service decides', async () => {
+    await expect(decide(form({}, AUTHORIZE))).rejects.toThrow('NEXT_REDIRECT');
+    expect(reads).toHaveLength(0);
   });
 });
 
@@ -249,17 +319,32 @@ describe('a decision', () => {
  * crafted stamp, must not withdraw one that is — the action re-reads first.
  */
 describe('a withdrawal, re-read before it is sent', () => {
-  beforeEach(() => actAs(BUYER));
-  const CANCEL: ReturnTarget = { command: 'CANCEL', returnId: RETURN_ID };
+  beforeEach(() => useSession(BUYER_SESSION));
   const REQUEST_URL = `http://gateway.test:3000/v1/returns/${RETURN_ID}`;
 
+  it.each([
+    { mismatch: 'id', request: { ...REQUESTED, id: 'RET_OTHER' } },
+    { mismatch: 'tenant', request: { ...REQUESTED, buyerOrganizationId: STRANGER } },
+  ])('stops before withdrawal when the $mismatch differs', async ({ request }) => {
+    current = () => json(200, request);
+    expect(await decide(form({}, CANCEL))).toEqual({ kind: 'REFUSED', reason: 'CANCEL_UNCHECKED' });
+    expect(reads).toEqual([REQUEST_URL]);
+    expect(sent).toHaveLength(0);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
   it('a REQUESTED one is read, then withdrawn, then confirmed', async () => {
-    answer = success;
+    answer = () => commandAnswer('CANCEL');
     await expect(decide(form({}, CANCEL))).rejects.toThrow('NEXT_REDIRECT');
     expect(reads).toEqual([REQUEST_URL]);
-    expect(sent.map((write) => write.url)).toEqual([`${REQUEST_URL}/cancellation`]);
+    expect(sent).toEqual([
+      expect.objectContaining({
+        url: `${REQUEST_URL}/cancellation`,
+        body: { expectedStatus: 'REQUESTED' },
+      }),
+    ]);
     const url = new URL(redirect.mock.calls[0]![0], 'http://portal.test');
-    expect(readFlash(SESSION, url.searchParams.get('flash'), RETURN_ID, ['CANCEL'])).toBe('CANCEL');
+    expect(readFlash(session, url.searchParams.get('flash'), RETURN_ID, ['CANCEL'])).toBe('CANCEL');
   });
 
   it('an AUTHORIZED one is refused, in fixed words, and nothing is sent — even with a validly signed stamp', async () => {
@@ -329,8 +414,8 @@ describe('a withdrawal, re-read before it is sent', () => {
       answer = unconfirmed;
       const first = (await decide(data)) as UnconfirmedReturn;
       expect(first.kind).toBe('UNCONFIRMED');
-      current = () => json(200, { ...REQUESTED, status: 'CANCELLED' });
-      answer = success;
+      current = () => json(200, WITHDRAWN);
+      answer = () => commandAnswer('CANCEL');
       await expect(decide(data, first)).rejects.toThrow('NEXT_REDIRECT');
       expect(sent).toHaveLength(2);
       expect(sent[1]!.key).toBe(sent[0]!.key);
@@ -349,16 +434,11 @@ describe('a withdrawal, re-read before it is sent', () => {
     });
     expect(sent).toHaveLength(1);
   });
-
-  it('a decision is not re-read first: the service decides', async () => {
-    actAs(SUPPLIER);
-    await expect(decide(form({}, AUTHORIZE))).rejects.toThrow('NEXT_REDIRECT');
-    expect(reads).toHaveLength(0);
-  });
 });
 
 describe('a request', () => {
-  beforeEach(() => actAs(BUYER));
+  beforeEach(() => useSession(BUYER_SESSION));
+
   it('an unreadable form is refused before anything is sent, the values kept', async () => {
     const state = await ask(
       form({ [REASON_FIELD]: 'کوتاه', [quantityField(LINE_A)]: '3' }, REQUEST),
@@ -372,16 +452,41 @@ describe('a request', () => {
     expect(sent).toHaveLength(0);
   });
 
+  function confirmed(
+    submissionId: string,
+    actorId = BUYER_SESSION.subject,
+    quantity = 3,
+  ): typeof REQUESTED & { returnProof: string } {
+    const returnProof = createHmac('sha256', submissionId)
+      .update(
+        JSON.stringify([
+          'POST /v1/orders/:id/returns',
+          BUYER,
+          'USER',
+          actorId,
+          null,
+          ORDER_ID,
+          RETURN_ID,
+          SUPPLIER,
+          REASON,
+          [[LINE_A, quantity]],
+        ]),
+      )
+      .digest('hex');
+    return { ...REQUESTED, returnProof };
+  }
+
   it('confirmed: to the new request, with its confirmation', async () => {
-    answer = success;
-    await expect(ask(form(REQUEST_FIELDS, REQUEST))).rejects.toThrow('NEXT_REDIRECT');
+    const data = form(REQUEST_FIELDS, REQUEST);
+    answer = () => json(201, confirmed(String(data.get(SUBMISSION_FIELD))));
+    await expect(ask(data)).rejects.toThrow('NEXT_REDIRECT');
     expect(sent[0]).toMatchObject({
       url: `http://gateway.test:3000/v1/orders/${ORDER_ID}/returns`,
       body: { reason: REASON, lines: [{ orderLineId: LINE_A, quantity: 3 }] },
     });
     const url = new URL(redirect.mock.calls[0]![0], 'http://portal.test');
     expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
-    expect(readFlash(SESSION, url.searchParams.get('flash'), RETURN_ID, ['REQUEST'])).toBe(
+    expect(readFlash(session, url.searchParams.get('flash'), RETURN_ID, ['REQUEST'])).toBe(
       'REQUEST',
     );
   });
@@ -416,7 +521,7 @@ describe('a request', () => {
     /** The unconfirmed view's form: the kept body, the kept key, the kept stamp. */
     function retryForm(state: UnconfirmedReturn): FormData {
       const data = new FormData();
-      data.set(CSRF_FIELD, SESSION.csrfToken);
+      data.set(CSRF_FIELD, session.csrfToken);
       data.set(SUBMISSION_FIELD, state.submissionId);
       data.set(REPLAY_FIELD, state.replay?.token ?? '');
       data.set(REASON_FIELD, state.body?.reason ?? '');
@@ -437,9 +542,42 @@ describe('a request', () => {
       });
     });
 
+    it.each([
+      'another key',
+      'another actor',
+      'another quantity',
+      'altered return id',
+      'missing proof',
+    ] as const)(
+      'withholds redirect for %s until a retry supplies the original proof',
+      async (fault) => {
+        const data = form(REQUEST_FIELDS, REQUEST);
+        const submissionId = String(data.get(SUBMISSION_FIELD));
+        const original = confirmed(submissionId);
+        const reply = {
+          'another key': confirmed(mintSubmissionId(session)),
+          'another actor': confirmed(submissionId, 'user-2'),
+          'another quantity': confirmed(submissionId, BUYER_SESSION.subject, 5),
+          'altered return id': { ...original, id: 'RET_OTHER' },
+          'missing proof': REQUESTED,
+        }[fault];
+        answer = () => json(201, reply);
+        const state = (await ask(data)) as UnconfirmedReturn;
+        expect(state).toMatchObject({ kind: 'UNCONFIRMED', submissionId });
+        expect(state).not.toHaveProperty('returnProof');
+        expect(await ask(retryForm(state), state)).toEqual({ ...state, retryUnknown: true });
+        expect(redirect).not.toHaveBeenCalled();
+
+        answer = () => json(201, original);
+        await expect(ask(retryForm(state), state)).rejects.toThrow('NEXT_REDIRECT');
+        expect(redirect).toHaveBeenCalledWith(expect.stringMatching(`^/returns/${RETURN_ID}\\?`));
+        expect(sent.map(({ key }) => key)).toEqual([submissionId, submissionId, submissionId]);
+      },
+    );
+
     it('a retry is the same key and the same body', async () => {
       const { state } = await unconfirmed();
-      answer = success;
+      answer = () => json(201, confirmed(state.submissionId));
       await expect(ask(retryForm(state), state)).rejects.toThrow('NEXT_REDIRECT');
       expect(sent).toHaveLength(2);
       expect(sent[1]!.key).toBe(sent[0]!.key);

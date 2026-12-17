@@ -2,6 +2,7 @@ import { setEligibilityFixture } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
 import { asActor, cleanup, newPrisma, tenants, wire, type Wiring, testEnv } from './helpers';
+import { declinedRefund } from './payment-refund-replies';
 import { PaymentService } from '../src/payment/payment.service';
 import { PaymentReconciler } from '../src/payment/payment-reconciler';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
@@ -289,14 +290,7 @@ describe('the refund outcome events (real database)', () => {
     it('announces one of each when a declined refund later succeeds', async () => {
       const organizationId = `${org.a}-DECLINE-THEN-OK`;
       const made = await topUp(organizationId, 1_100n);
-      jest
-        .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
-          outcome: 'FAILED' as const,
-          ...attempt,
-          failureCode: 'NOT_PERMITTED',
-          simulated: true,
-        }));
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
 
       await expect(refundBy(organizationId, made.intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',

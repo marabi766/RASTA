@@ -10,6 +10,7 @@ export interface WarehouseRow {
   latitude: number | null;
   longitude: number | null;
   status: string;
+  createdBy: string;
   createdAt: Date;
   updatedAt: Date;
   version: number;
@@ -18,7 +19,7 @@ export interface WarehouseRow {
 const COLUMNS = Prisma.sql`
   "id", "organization_id" AS "organizationId", "name",
   ST_Y("location"::geometry) AS "latitude", ST_X("location"::geometry) AS "longitude",
-  "status", "created_at" AS "createdAt", "updated_at" AS "updatedAt", "version"`;
+  "status", "created_by" AS "createdBy", "created_at" AS "createdAt", "updated_at" AS "updatedAt", "version"`;
 
 /**
  * Warehouse persistence. In SQL, because Prisma has no geography type: every statement names

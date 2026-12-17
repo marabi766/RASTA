@@ -58,8 +58,7 @@ export default async function TransactionPage({
 
   const result = await fetchTransaction(session, id);
 
-  // A token that cannot be read offers no form: a form that leads to a refusal
-  // is the worse mistake, and the record still shows.
+  // Only a verified transaction can supply a dispute target.
   const authority = sessionAuthority(session);
   const commands =
     result.kind === 'OK'

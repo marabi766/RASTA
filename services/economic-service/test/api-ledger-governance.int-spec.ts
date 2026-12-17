@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -269,6 +270,7 @@ describe('ledger and governance API', () => {
 
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asOrg())
       .send(body)
       .expect(403);
@@ -277,12 +279,14 @@ describe('ledger and governance API', () => {
     // by the steering group and the platform records who applied it.
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asPlatform())
       .send(body)
       .expect(403);
 
     const created = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send(body)
       .expect(201);
@@ -303,6 +307,7 @@ describe('ledger and governance API', () => {
     // force is that close, from now (docs/23 D-057).
     const closed = await request(http)
       .patch(`/v1/commissions/rules/${created.body.id}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ status: 'INACTIVE' })
       .expect(200);
@@ -313,6 +318,7 @@ describe('ledger and governance API', () => {
   it('refuses a rate outside nought to one hundred per cent', async () => {
     const response = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         organizationId: org,
@@ -327,6 +333,7 @@ describe('ledger and governance API', () => {
   it('charges the configured rate on a settlement and reports the rule that matched', async () => {
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         // Against the **payee**: the commission is deducted from the proceeds

@@ -1,5 +1,5 @@
-import { platformId, refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
 import { RastaError, createSystemContext, runWithContext } from '@rasta/nest-common';
+import { paymentJournals, platformId } from '../../test/payment-journals';
 import type { EconomicEnv } from '../config/env';
 import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -7,7 +7,7 @@ import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import { MockPaymentProvider } from './mock.provider';
+import { mockAuthorizationTerms, MockPaymentProvider } from './mock.provider';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
@@ -22,15 +22,21 @@ const keyStates = ['fresh', 'conflicting', 'retained'] as const;
 
 // Keep the actual ownership checks and the store's execution/replay dispatch.
 // Only the target rows and the outcome of claiming the key are scripted.
-function fixture(route: (typeof routes)[number], state: (typeof keyStates)[number]) {
+function fixture(
+  route: (typeof routes)[number],
+  state: (typeof keyStates)[number],
+  instrument?: string,
+) {
   const wallet = { findUnique: jest.fn() };
   const paymentIntent = { findUnique: jest.fn() };
   const transaction = { findFirst: jest.fn() };
   const journal = { findMany: jest.fn() };
+  const writeTransaction = jest.fn();
   const prisma = {
     client: { wallet, paymentIntent, transaction, journal },
+    transaction: writeTransaction,
   } as unknown as PrismaService;
-  const ledger = {} as LedgerService;
+  const ledger = { ownerOf: () => platformId } as unknown as LedgerService;
   const env = { ECONOMIC_PLATFORM_ORGANIZATION_ID: platformId } as EconomicEnv;
   const repository = new WalletRepository(prisma);
   const wallets = new WalletService(repository, ledger, prisma, env);
@@ -70,13 +76,15 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   const request = (): Promise<unknown> =>
     runWithContext(context, async () => {
       if (route === 'topUp') {
-        const { receiptProof, ...view } = await new WalletController(
-          wallets,
-          payments,
-          store,
-        ).topUp(id, key, { amountMinor: '2500' }, 'Bearer test-credential');
-        expect(receiptProof).toMatch(/^[0-9a-f]{64}$/);
-        return view;
+        return new WalletController(wallets, payments, store).topUp(
+          id,
+          key,
+          {
+            amountMinor: '2500',
+            ...(instrument && { instrument }),
+          },
+          'Bearer sample-access',
+        );
       }
       return new PaymentController(payments, store).refund(id, key, { reason: 'sample refund' });
     });
@@ -92,16 +100,20 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
     paymentIntent,
     transaction,
     journal,
+    writeTransaction,
     execute,
   };
 }
 
-it('conceals a substituted wallet in the same organization before claiming a key', async () => {
-  const { request, read, claim } = fixture('topUp', 'fresh');
-  read.mockResolvedValue({ id: 'other-wallet', organizationId });
-  await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-  expect(claim).not.toHaveBeenCalled();
-});
+it.each(routes)(
+  'conceals a substituted %s target in the same organization before claiming a key',
+  async (route) => {
+    const { request, read, claim } = fixture(route, 'fresh');
+    read.mockResolvedValue({ id: 'other-target', organizationId });
+    await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(claim).not.toHaveBeenCalled();
+  },
+);
 
 describe.each(routes)('%s ownership before idempotency', (route) => {
   describe.each(keyStates)('%s key', (state) => {
@@ -113,7 +125,9 @@ describe.each(routes)('%s ownership before idempotency', (route) => {
       read.mockResolvedValue(row && { ...row, id });
 
       await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-      expect(read).toHaveBeenCalledWith({ where: { id } });
+      expect(read).toHaveBeenCalledWith({
+        where: route === 'refund' ? { id, organizationId } : { id },
+      });
       expect(run).not.toHaveBeenCalled();
       expect(claim).not.toHaveBeenCalled();
       expect(release).not.toHaveBeenCalled();
@@ -147,6 +161,9 @@ const payment = {
   simulated: true,
   provider: 'mock',
 };
+// Synthetic v2 vectors bind the receipt to this tenant, creator, wallet and request.
+const captureProof = '3c47ff6313268ffc025aa6dda4a12cdea0f4c8ea79f4457cf2da40f8fdc1f70e';
+const declineProof = '252fe890d71a21eab38e2e0dc974997aaeead462debadfde04ac9c35fd3ba28d';
 const balances = {
   ledgerBalanceMinor: '3100',
   pendingBalanceMinor: '100',
@@ -176,24 +193,18 @@ const intent = {
   simulated: true,
   amountMinor: 2500n,
   provider: payment.provider,
+  providerReference: `mock_${payment.paymentIntentId}`,
   idempotencyKey: key,
   transactionId: topUp.transactionId,
   status: 'REFUNDED',
+  failureReason: null,
   refundedAt: new Date(refundedAt),
   requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument: null }),
 };
-const leg = { organizationId, accountId: 'account', amountMinor: 2500n, currency };
+const ledgerAccountId = 'account';
 
-const original = topUpJournal(organizationId, leg.accountId, 'tx', 'credit');
-const reversal = refundJournal(
-  original,
-  'reversal',
-  'Refund of payment intent-sample: sample refund',
-);
-const reversed = { ...original, reversedBy: { id: reversal.id } };
-
-function retained(route: (typeof routes)[number]) {
-  const f = fixture(route, 'retained');
+function retained(route: (typeof routes)[number], instrument?: string) {
+  const f = fixture(route, 'retained', instrument);
   const view = route === 'topUp' ? topUp : refund;
   const endpoint =
     route === 'topUp' ? 'POST /v1/wallets/:id/top-up' : 'POST /v1/payment-intents/:id/refund';
@@ -217,18 +228,40 @@ function retained(route: (typeof routes)[number]) {
     id: walletId,
     organizationId,
     currency,
-    ledgerAccountId: leg.accountId,
+    ledgerAccountId,
   });
   const row = route === 'topUp' ? intent : { ...intent, idempotencyKey: 'original-top-up-key' };
   f.paymentIntent.findUnique.mockResolvedValue(row);
   f.transaction.findFirst.mockResolvedValue({ id: 'tx' });
-  f.journal.findMany.mockResolvedValue([reversal, reversed]);
+  const {
+    journal: capture,
+    reversal,
+    debit,
+    walletDebit,
+    clearingCredit,
+  } = paymentJournals(row, ledgerAccountId, topUp.journalId, refund.reversalJournalId);
+  capture.reversedBy = { id: reversal.id };
+  f.journal.findMany.mockResolvedValue([reversal, capture]);
   const rejected = async (code = 'INTERNAL_ERROR'): Promise<void> => {
     await expect(f.request()).rejects.toMatchObject({ code });
     expect(f.execute).not.toHaveBeenCalled();
+    expect(f.writeTransaction).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
   };
-  return { ...f, row, view, success, store, legacy, rejected };
+  return {
+    ...f,
+    row,
+    view,
+    success,
+    store,
+    legacy,
+    rejected,
+    capture,
+    reversal,
+    debit,
+    walletDebit,
+    clearingCredit,
+  };
 }
 
 it('checks the durable creator even when a retained top-up claim permits replay', async () => {
@@ -239,6 +272,37 @@ it('checks the durable creator even when a retained top-up claim permits replay'
 });
 
 describe.each(routes)('%s retained payment', (route) => {
+  it.each([
+    null,
+    '',
+    `${intent.providerReference}0`,
+    `${intent.providerReference}_fail-refund:OTHER`,
+    `${intent.providerReference}_lose-refund:ISSUER_TIMEOUT,lose-refund:ISSUER_TIMEOUT`,
+  ])(
+    'rejects invalid provider reference %# despite a valid reversal and receipt',
+    async (providerReference) => {
+      const f = retained(route);
+      f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, providerReference });
+      await f.rejected();
+      expect(f.transaction.findFirst).not.toHaveBeenCalled();
+      expect(f.journal.findMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts a canonical reference after a lost refund answer is reconciled', async () => {
+    const instrument = 'lose-refund:ISSUER_TIMEOUT';
+    const f = retained(route, instrument);
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...f.row,
+      providerReference: `${intent.providerReference}_${instrument}`,
+      requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
+    });
+    const expected = route === 'topUp' ? { ...topUp, receiptProof: captureProof } : refund;
+    await expect(f.request()).resolves.toStrictEqual(expected);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.writeTransaction).not.toHaveBeenCalled();
+  });
+
   it('rejects a bound receipt matching a substituted intent provider', async () => {
     const f = retained(route);
     const provider = 'other';
@@ -290,8 +354,9 @@ describe.each(routes)('%s retained payment', (route) => {
       failureReason: 'private',
       balances: { ...f.view.balances, accountId: 'private' },
     });
-    await expect(f.request()).resolves.toStrictEqual(f.view);
-    await expect(f.request()).resolves.toStrictEqual(f.view);
+    const expected = route === 'topUp' ? { ...f.view, receiptProof: captureProof } : f.view;
+    await expect(f.request()).resolves.toStrictEqual(expected);
+    await expect(f.request()).resolves.toStrictEqual(expected);
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
     expect(f.transaction.findFirst).toHaveBeenCalledWith({
@@ -334,61 +399,6 @@ describe.each(routes)('%s retained payment', (route) => {
     }
   });
 
-  const [credit, debit] = reversal.entries;
-  it.each([
-    {
-      defect: 'different clearing account',
-      patch: { entries: [{ ...credit, accountId: 'another-clearing' }, debit] },
-    },
-    {
-      defect: 'foreign credit owner',
-      patch: { entries: [{ ...credit, organizationId: 'other' }, debit] },
-    },
-    {
-      defect: 'foreign wallet account owner',
-      patch: {
-        entries: [credit, { ...debit, account: { ...debit.account, organizationId: 'other' } }],
-      },
-    },
-    {
-      defect: 'wrong clearing account type',
-      patch: {
-        entries: [{ ...credit, account: { ...credit.account, accountType: 'LIABILITY' } }, debit],
-      },
-    },
-    {
-      defect: 'wrong wallet account',
-      patch: { entries: [credit, { ...debit, accountId: 'other' }] },
-    },
-    { defect: 'wrong currency', patch: { entries: [{ ...credit, currency: 'USD' }, debit] } },
-    {
-      defect: 'different amount',
-      patch: { entries: reversal.entries.map((entry) => ({ ...entry, amountMinor: 1n })) },
-    },
-    { defect: 'two debits', patch: { entries: [{ ...credit, direction: 'DEBIT' }, debit] } },
-    { defect: 'extra hidden legs', patch: { _count: { entries: 4 } } },
-    { defect: 'missing credit', patch: { entries: [debit] } },
-    { defect: 'foreign header', patch: { organizationId: 'other' } },
-    { defect: 'different transaction', patch: { transactionId: 'other' } },
-    { defect: 'unlinked reversal', patch: { id: 'other' } },
-    { defect: 'wrong original', patch: { reversesId: 'other' } },
-    { defect: 'reversed reversal', patch: { reversedBy: { id: 'other' } } },
-    {
-      defect: 'wrong payment reason',
-      patch: { reversalReason: 'Refund of payment other: sample refund' },
-    },
-  ])('rejects a reversal with $defect', async ({ patch }) => {
-    const f = retained(route);
-    f.journal.findMany.mockResolvedValue([reversed, { ...reversal, ...patch }]);
-    await f.rejected();
-  });
-
-  it('rejects duplicate reversals even when one matches', async () => {
-    const f = retained(route);
-    f.journal.findMany.mockResolvedValue([reversed, reversal, { ...reversal, id: 'other' }]);
-    await f.rejected();
-  });
-
   it.each([
     { paymentIntentId: 'unrelated' },
     { amountMinor: '2501' },
@@ -418,10 +428,76 @@ describe.each(routes)('%s retained payment', (route) => {
     await f.rejected();
   });
 
+  it.each<[string, (f: ReturnType<typeof retained>) => void]>([
+    ['foreign clearing leg', (f) => (f.clearingCredit.organizationId = 'other')],
+    ['foreign wallet account', (f) => (f.walletDebit.account.organizationId = 'other')],
+    ['wrong clearing direction', (f) => (f.clearingCredit.direction = 'DEBIT')],
+    ['mismatched reversal id', (f) => (f.reversal.id = 'other')],
+    [
+      'balanced reversal for a different amount',
+      (f) => {
+        f.walletDebit.amountMinor = 1n;
+        f.clearingCredit.amountMinor = 1n;
+      },
+    ],
+    [
+      'balanced reversal to commission revenue',
+      (f) => {
+        f.clearingCredit.accountId = 'commission';
+        f.clearingCredit.account.purpose = 'COMMISSION_REVENUE';
+        f.clearingCredit.account.accountType = 'REVENUE';
+      },
+    ],
+    ['wrong clearing debit', (f) => (f.debit.amountMinor -= 1n)],
+    ['foreign capture', (f) => (f.capture.organizationId = 'other')],
+    [
+      'duplicate capture',
+      (f) =>
+        f.journal.findMany.mockResolvedValue([
+          f.capture,
+          f.reversal,
+          { ...f.capture, id: 'other', entries: [] },
+        ]),
+    ],
+    ['missing reversal', (f) => f.journal.findMany.mockResolvedValue([f.capture])],
+    [
+      'duplicate reversal',
+      (f) =>
+        f.journal.findMany.mockResolvedValue([
+          f.capture,
+          f.reversal,
+          { ...f.reversal, id: 'other' },
+        ]),
+    ],
+    ['unlinked capture', (f) => (f.capture.reversedBy = null)],
+    ['unrelated reversal', (f) => (f.reversal.reversesId = 'other')],
+    ['reversed reversal', (f) => (f.reversal.reversedBy = { id: 'again' })],
+    [
+      'wrong refund reference',
+      (f) => (f.reversal.reversalReason = 'Refund of payment other: sample refund'),
+    ],
+    ['foreign reversal', (f) => (f.reversal.organizationId = 'other')],
+    ['different transaction', (f) => (f.reversal.transactionId = 'other')],
+    ['extra foreign reversal leg', (f) => (f.reversal._count.entries = 3)],
+    ['missing clearing credit', (f) => f.reversal.entries.pop()],
+    ['substituted clearing account', (f) => (f.clearingCredit.accountId = 'other')],
+    ['foreign clearing owner', (f) => (f.clearingCredit.account.organizationId = 'other')],
+    ['wrong clearing currency', (f) => (f.clearingCredit.currency = 'USD')],
+    ['wrong clearing amount', (f) => (f.clearingCredit.amountMinor += 1n)],
+    ['wrong clearing type', (f) => (f.clearingCredit.account.accountType = 'LIABILITY')],
+    ['substituted wallet', (f) => (f.walletDebit.accountId = 'other')],
+    ['wrong wallet direction', (f) => (f.walletDebit.direction = 'CREDIT')],
+    ['foreign wallet leg', (f) => (f.walletDebit.organizationId = 'other')],
+  ])('does not replay a receipt with %s', async (_, change) => {
+    const f = retained(route);
+    change(f);
+    await f.rejected();
+  });
+
   it.each(['transaction', 'journal'] as const)('requires the matching %s', async (name) => {
     const f = retained(route);
     if (name === 'journal') f.journal.findMany.mockResolvedValue([]);
-    else f[name].findFirst.mockResolvedValue(null);
+    else f.transaction.findFirst.mockResolvedValue(null);
     await f.rejected();
   });
 });
@@ -451,20 +527,47 @@ it.each([
   await f.rejected();
 });
 
+it('rejects a reversed capture while the intent still says CAPTURED', async () => {
+  const f = retained('topUp');
+  f.paymentIntent.findUnique.mockResolvedValue({ ...intent, status: 'CAPTURED', refundedAt: null });
+  f.journal.findMany.mockResolvedValue([f.capture]);
+  await f.rejected();
+});
+
+it.each([null, 'mock_other-intent', `${intent.providerReference}_lose-refund:ISSUER_TIMEOUT`])(
+  'rejects a capture with a reference inconsistent with the original instrument %#',
+  async (providerReference) => {
+    const f = retained('topUp');
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...intent,
+      status: 'CAPTURED',
+      refundedAt: null,
+      providerReference,
+    });
+    f.journal.findMany.mockResolvedValue([{ ...f.capture, reversedBy: null }]);
+    await f.rejected();
+    expect(f.transaction.findFirst).not.toHaveBeenCalled();
+  },
+);
+
 it('preserves the capture while a refund is unresolved', async () => {
   const f = retained('topUp');
-  f.journal.findMany.mockResolvedValue([original]);
   f.paymentIntent.findUnique.mockResolvedValue({
     ...intent,
     status: 'CAPTURED',
     refundedAt: null,
     failureReason: 'REFUND_UNKNOWN',
   });
-  await expect(f.request()).resolves.toStrictEqual(topUp);
+  f.journal.findMany.mockResolvedValue([{ ...f.capture, reversedBy: null }]);
+  await expect(f.request()).resolves.toStrictEqual({ ...topUp, receiptProof: captureProof });
 });
 
-function retainedFailure(failureReason: string | null, provider = payment.provider) {
-  const f = retained('topUp');
+function retainedFailure(
+  failureReason: string | null,
+  instrument = 'fail:',
+  provider = payment.provider,
+) {
+  const f = retained('topUp', instrument);
   const failed = {
     ...payment,
     provider,
@@ -477,6 +580,10 @@ function retainedFailure(failureReason: string | null, provider = payment.provid
   f.paymentIntent.findUnique.mockResolvedValue({
     ...intent,
     ...failed,
+    providerReference: instrument.startsWith('fail:')
+      ? null
+      : mockAuthorizationTerms(intent.id, instrument).providerReference,
+    requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
     id: intent.id,
     amountMinor: 2500n,
     refundedAt: null,
@@ -488,36 +595,72 @@ function retainedFailure(failureReason: string | null, provider = payment.provid
 it.each(['legacy', 'store'] as const)(
   'rejects a %s decline matching a substituted intent provider',
   async (kind) => {
-    const f = retainedFailure('DECLINED', 'other');
+    const f = retainedFailure('PROVIDER_DECLINED', 'fail:', 'other');
     f[kind](f.failed);
     await f.rejected();
     expect(f.transaction.findFirst).not.toHaveBeenCalled();
   },
 );
 
-it.each([null, '', 'UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'REFUND_REQUESTED', 'private text'])(
-  'refuses a receipt matching an invalid failure reason %#',
-  async (reason) => {
-    const f = retainedFailure(reason);
-    f.store({ ...f.failed, failureReason: reason ?? 'UNKNOWN' });
+it.each([
+  null,
+  '',
+  'UNKNOWN',
+  'DECLINED',
+  'CAPTURE_DECLINED',
+  'CAPTURED_REFUND_UNKNOWN',
+  'REFUND_REQUESTED',
+  'private text',
+])('refuses a receipt matching an invalid failure reason %#', async (reason) => {
+  const f = retainedFailure(reason);
+  f.store({ ...f.failed, failureReason: reason ?? 'UNKNOWN' });
+  await f.rejected();
+});
+
+it.each([
+  ['PROVIDER_DECLINED', 'sample'],
+  ['CAPTURE_NOT_CREDITED', 'fail-refund:NOT_PERMITTED'],
+  ['WALLET_BALANCE_LIMIT', 'hang-refund:ISSUER_TIMEOUT'],
+])('rejects a matching receipt for an impossible %s on %s', async (reason, instrument) => {
+  const f = retainedFailure(reason, instrument);
+  f.store(f.failed);
+  await f.rejected();
+});
+
+it.each(['fail:INSUFFICIENT_FUNDS', 'fail-capture:ISSUER_TIMEOUT', 'fail-refund:NOT_PERMITTED'])(
+  'rejects refunded evidence inconsistent with %s',
+  async (instrument) => {
+    const f = retained('topUp', instrument);
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...intent,
+      providerReference: mockAuthorizationTerms(intent.id, instrument).providerReference,
+      requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
+    });
     await f.rejected();
   },
 );
 
-it.each(['PROVIDER_DECLINED', 'CAPTURE_DECLINED', 'WALLET_BALANCE_LIMIT', 'CAPTURE_NOT_CREDITED'])(
-  'replays the terminal failure %s without disclosing balances',
-  async (reason) => {
-    const f = retainedFailure(reason);
-    f.store(f.failed);
-    await expect(f.request()).resolves.toStrictEqual(f.failed);
-  },
-);
+it.each([
+  ['PROVIDER_DECLINED', 'fail:'],
+  ['ISSUER_TIMEOUT', 'fail-capture:ISSUER_TIMEOUT'],
+  ['WALLET_BALANCE_LIMIT', 'sample'],
+  ['CAPTURE_NOT_CREDITED', 'lose-refund:ISSUER_TIMEOUT'],
+  ['UNSUPPORTED_DIRECTIVE', 'fail:private'],
+  ['NOT_PERMITTED', 'fail:NOT_PERMITTED,fail-capture:ISSUER_TIMEOUT'],
+])('replays the terminal failure %s without disclosing balances', async (reason, instrument) => {
+  const f = retainedFailure(reason, instrument);
+  f.store(f.failed);
+  await expect(f.request()).resolves.toStrictEqual({
+    ...f.failed,
+    receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+});
 
 it('replays only the recorded failure without inventing a capture', async () => {
-  const f = retainedFailure('DECLINED');
+  const f = retainedFailure('PROVIDER_DECLINED');
   const { failed } = f;
   f.legacy({ ...failed, providerReference: 'private' });
-  await expect(f.request()).resolves.toStrictEqual(failed);
+  await expect(f.request()).resolves.toStrictEqual({ ...failed, receiptProof: declineProof });
   expect(f.transaction.findFirst).toHaveBeenCalledWith({
     where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: intent.id },
     select: { id: true },
@@ -539,24 +682,9 @@ it.each([{ reversalJournalId: 'other' }, { refundedAt: '2026-01-01T00:00:00.000Z
   },
 );
 
-it('refuses to replay a refund with ambiguous top-up evidence', async () => {
+it('requires a reversal matching the command and original credit', async () => {
   const f = retained('refund');
-  f.journal.findMany.mockResolvedValue([reversed, reversal, { ...reversed, id: 'duplicate' }]);
-  await f.rejected();
-});
-
-it('requires a reversal matching the command reason', async () => {
-  const f = retained('refund');
-  f.journal.findMany.mockResolvedValue([
-    reversed,
-    { ...reversal, reversalReason: 'Refund of payment intent-sample: different' },
-  ]);
-  await f.rejected();
-});
-
-it('requires the linked reversal to exist', async () => {
-  const f = retained('refund');
-  f.journal.findMany.mockResolvedValue([reversed]);
+  f.reversal.reversalReason = 'Refund of payment intent-sample: different reason';
   await f.rejected();
 });
 
@@ -588,16 +716,3 @@ it.each(['REFUND_DECLINED', 'REFUND_DECLINED_EARLIER'])(
     await f.rejected();
   },
 );
-
-it('rejects a balanced refund crediting commission revenue', async () => {
-  const f = retained('refund');
-  const [credit, debit] = reversal.entries;
-  const commission = {
-    ...credit,
-    accountId: 'commission',
-    account: { ...credit.account, purpose: 'COMMISSION_REVENUE', accountType: 'REVENUE' },
-  };
-  const bad = { ...reversal, entries: [commission, debit] };
-  f.journal.findMany.mockResolvedValue([reversed, bad]);
-  await f.rejected();
-});

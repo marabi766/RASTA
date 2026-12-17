@@ -59,10 +59,12 @@ export default async function OrderPage({
   // request form where `canRequestReturn` — a copy of marketplace-service's
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
+  let isBuyer = false;
   if (result.kind === 'OK') {
     const order = result.data;
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
+    isBuyer = side === 'BUYER';
     if (side !== null) {
       const requests = await fetchReturnsOfOrder(session, order.id, side);
       const mayRequest = side === 'BUYER' && canRequestReturn(caller, order);
@@ -128,6 +130,7 @@ export default async function OrderPage({
       <div className="mt-4">
         <OrderDetailScreen
           result={result}
+          isBuyer={isBuyer}
           csrfToken={session.csrfToken}
           mintSubmissionId={() => mintSubmissionId(session)}
           done={done}

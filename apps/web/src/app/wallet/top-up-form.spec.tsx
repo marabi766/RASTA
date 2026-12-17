@@ -116,6 +116,18 @@ describe('TopUpForm', () => {
     expect(failed.getByText(/COR_2/)).toBeInTheDocument();
   });
 
+  it('explains a verified decline and uses a fresh key for the next payment', async () => {
+    const { container, getByText, getByRole } = renderForm({
+      kind: 'DECLINED',
+      submissionId: 'fresh-key',
+      correlationId: 'corr-declined',
+    });
+    expect(getByText(/پرداخت نمایشی ناموفق بود/)).toHaveTextContent('corr-declined');
+    expect(container.querySelector('[name="submission"]')).toHaveValue('fresh-key');
+    expect(getByRole('button')).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
   it('disables submission while pending', () => {
     const { getByRole } = renderForm({ kind: 'IDLE' }, true);
     expect(getByRole('button', { name: /در حال ثبت/ })).toBeDisabled();

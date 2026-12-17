@@ -11,6 +11,7 @@ export interface ShipmentRow {
   orderReference: string | null;
   status: ShipmentStatus;
   legCount: number;
+  commandKeyHash: string;
   createdAt: Date;
   createdBy: string;
   dispatchedAt: Date | null;
@@ -49,7 +50,8 @@ export interface Visibility {
 const COLUMNS = Prisma.sql`
   "id", "organization_id" AS "organizationId", "origin_warehouse_id" AS "originWarehouseId",
   "consignee_organization_id" AS "consigneeOrganizationId", "order_reference" AS "orderReference",
-  "status", "leg_count" AS "legCount", "created_at" AS "createdAt", "created_by" AS "createdBy",
+  "status", "leg_count" AS "legCount", "command_key_hash" AS "commandKeyHash",
+  "created_at" AS "createdAt", "created_by" AS "createdBy",
   "dispatched_at" AS "dispatchedAt", "delivered_at" AS "deliveredAt",
   "updated_at" AS "updatedAt", "version"`;
 

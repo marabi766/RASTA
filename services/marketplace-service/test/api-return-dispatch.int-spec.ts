@@ -35,7 +35,7 @@ describe('return request: internal dispatch routes and the cancellation boundary
 
   beforeAll(async () => {
     process.env.MARKETPLACE_RETURN_WINDOW_DAYS = '30';
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
     asInventory = await internalToken('inventory-service', { organizationId: supplierOrg });
   });

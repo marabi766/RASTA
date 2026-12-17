@@ -1,6 +1,12 @@
 import type { INestApplication } from '@nestjs/common';
 import type { OpenAPIObject } from '@nestjs/swagger';
-import { apiErrorSchema, orderReviewReceiptSchema, returnReceiptSchema } from '@rasta/contracts';
+import {
+  apiErrorSchema,
+  orderPlacementReceiptSchema,
+  orderReviewReceiptSchema,
+  returnReceiptSchema,
+} from '@rasta/contracts';
+import { z } from 'zod';
 import {
   applyOperationSecurity,
   INTERNAL_TOKEN_SCHEME,
@@ -22,8 +28,13 @@ import {
   submitReviewSchema,
 } from '../order/dto';
 import {
+  cataloguePageSchema,
+  comparisonPageSchema,
   createOfferSchema,
   createProductSchema,
+  listOwnOffersQuerySchema,
+  ownOffersPageSchema,
+  sellerOfferSchema,
   searchProductsQuerySchema,
   updateOfferSchema,
 } from '../offer/dto';
@@ -50,11 +61,16 @@ import {
  * produce for these routes.
  */
 
+// Placement and return controllers sign the target in addition to the
+// bearer-bound receipt issued at the HTTP boundary. Reviews use one proof.
+const targetProof = z.string().regex(/^[0-9a-f]{64}$/);
+const returnReceipt = toJsonSchema(returnReceiptSchema.extend({ returnProof: targetProof }));
 const RECEIPTS: Record<string, JsonSchema> = {
+  'POST /v1/orders': toJsonSchema(orderPlacementReceiptSchema.extend({ placementProof: targetProof })),
   'POST /v1/orders/{id}/reviews': toJsonSchema(orderReviewReceiptSchema),
-  'POST /v1/orders/{orderId}/returns': toJsonSchema(returnReceiptSchema),
-  'POST /v1/returns/{id}/decisions': toJsonSchema(returnReceiptSchema),
-  'POST /v1/returns/{id}/cancellation': toJsonSchema(returnReceiptSchema),
+  'POST /v1/orders/{orderId}/returns': returnReceipt,
+  'POST /v1/returns/{id}/decisions': returnReceipt,
+  'POST /v1/returns/{id}/cancellation': returnReceipt,
 };
 
 /** Request bodies, keyed by `METHOD /path` as Nest emits them. */
@@ -68,7 +84,38 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/orders/{id}/reviews': toJsonSchema(submitReviewSchema),
   'POST /v1/products': toJsonSchema(createProductSchema),
   'POST /v1/offers': toJsonSchema(createOfferSchema),
-  'PATCH /v1/offers/{id}': toJsonSchema(updateOfferSchema),
+  'PATCH /v1/offers/{id}': {
+    ...toJsonSchema(updateOfferSchema),
+    // Zod's cross-field refinements have no automatic JSON Schema equivalent.
+    minProperties: 1,
+    allOf: [
+      {
+        anyOf: [
+          { required: ['unitPriceMinor'] },
+          { required: ['leadTimeDays'] },
+          { required: ['availableQuantity'] },
+          { required: ['status'] },
+        ],
+      },
+      {
+        anyOf: [
+          { required: ['expectedVersion', 'expectedRevision'] },
+          { not: { anyOf: [{ required: ['unitPriceMinor'] }, { required: ['leadTimeDays'] }] } },
+        ],
+      },
+    ],
+    anyOf: [
+      { required: ['expectedRevision'] },
+      {
+        not: {
+          anyOf: [
+            { required: ['availableQuantity'] },
+            { required: ['status'], properties: { status: { enum: ['PUBLISHED'] } } },
+          ],
+        },
+      },
+    ],
+  },
   // RUN-005: the order path parameter is `orderId` there, as the controller names it.
   'POST /v1/orders/{orderId}/returns': toJsonSchema(createReturnSchema),
   'POST /v1/returns/{id}/decisions': toJsonSchema(decideReturnSchema),
@@ -76,9 +123,19 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/returns/{id}/cancellation': toJsonSchema(cancelReturnSchema),
 };
 
+const SUCCESS_SCHEMAS: Record<string, JsonSchema> = {
+  ...RECEIPTS,
+  'GET /v1/products': toJsonSchema(cataloguePageSchema),
+  'GET /v1/products/{id}/offers': toJsonSchema(comparisonPageSchema),
+  'GET /v1/offers': toJsonSchema(ownOffersPageSchema),
+  'POST /v1/offers': toJsonSchema(sellerOfferSchema),
+  'PATCH /v1/offers/{id}': toJsonSchema(sellerOfferSchema),
+};
+
 /** Query schemas, so filtering and pagination are described, not implied. */
 const QUERY_SCHEMAS: Record<string, JsonSchema> = {
   'GET /v1/orders': toJsonSchema(listOrdersQuerySchema),
+  'GET /v1/offers': toJsonSchema(listOwnOffersQuerySchema),
   'GET /v1/products': toJsonSchema(searchProductsQuerySchema),
   'GET /v1/products/{id}/offers': toJsonSchema(searchProductsQuerySchema),
   'GET /v1/returns': toJsonSchema(listReturnsQuerySchema),
@@ -148,7 +205,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/products': COMMON,
   'GET /v1/products/{id}/offers': READ_ONE,
   'POST /v1/products': WRITE,
-  'GET /v1/offers': COMMON,
+  'GET /v1/offers': [...COMMON, 400],
   'POST /v1/offers': WRITE,
   'PATCH /v1/offers/{id}': WRITE,
   // A malformed filter is refused with 400 before anything is read.
@@ -305,17 +362,22 @@ export function enrichOpenApiDocument(
             : successStatus(method);
       operation.responses[success] = {
         description: 'Success',
-        content: {
-          'application/json': {
-            schema: RECEIPTS[key] ?? {},
-          },
-        },
+        content: { 'application/json': { schema: SUCCESS_SCHEMAS[key] ?? {} } },
       };
 
+      const partsRoute =
+        path === '/v1/orders' ||
+        path.startsWith('/v1/orders/') ||
+        path === '/v1/returns' ||
+        path.startsWith('/v1/returns/');
       for (const status of ERRORS[key] ?? []) {
         operation.responses[String(status)] = {
           description:
-            (internal ? INTERNAL_STATUS_TEXT[status] : undefined) ?? STATUS_TEXT[status] ?? 'Error',
+            status === 403 && partsRoute
+              ? 'Parts must be enabled for this deployment, including on replay. The role and organization must also be permitted.'
+              : ((internal ? INTERNAL_STATUS_TEXT[status] : undefined) ??
+                STATUS_TEXT[status] ??
+                'Error'),
           ...(status === 409 && IDEMPOTENT_ROUTES.has(key)
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),

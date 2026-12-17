@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import type { InventoryEnv } from '../config/env';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -9,7 +11,7 @@ import { CommandRunner } from '../shared/command-runner';
 import { pageOf, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
 import { ENV } from '../tokens';
-import { WarehouseRepository } from '../warehouse/warehouse.repository';
+import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
 import type {
   CreateReturnShipmentDto,
   InspectReturnShipmentDto,
@@ -25,7 +27,11 @@ import {
   type ReturnShipmentLineRow,
   type ReturnShipmentRow,
 } from './return-shipment.repository';
-import { dispatchReservationIdSchema } from './dto';
+import {
+  dispatchReservationIdSchema,
+  RETURN_SHIPMENT_STATES,
+  returnShipmentViewSchema,
+} from './dto';
 import { assertShipmentMatchesRequest } from './return-request-check';
 import {
   MARKETPLACE_SERVICE,
@@ -82,12 +88,29 @@ export class ReturnShipmentService {
 
   // -- dispatch -----------------------------------------------------------------------------
 
+  /** Check only ownership before key access. A successful dispatch must remain replayable. */
+  async assertDestination(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    await this.requireDestination(organizationId, id);
+  }
+
+  private async requireDestination(
+    organizationId: string,
+    id: string,
+    tx?: ExtendedPrismaClient,
+  ): Promise<WarehouseRow> {
+    const warehouse = await this.warehouses.find(organizationId, id, tx);
+    if (!warehouse) throw RastaError.notFound('Warehouse', id);
+    return warehouse;
+  }
+
   /** Records goods of a return as on their way to one of the owner's warehouses: IN_TRANSIT. */
   async dispatch(
     dto: CreateReturnShipmentDto,
     command: Command<ReturnShipmentView>,
   ): Promise<ReturnShipmentView> {
     const acting = this.access.assertOperator();
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const correlationId = getContext().correlationId;
 
     if (dto.buyerOrganizationId === acting.organizationId) {
@@ -223,8 +246,7 @@ export class ReturnShipmentService {
   ) {
     // Another organization's warehouse, or none: 404 — a return arrives in its owner's
     // warehouse and no other (the composite foreign key says the same).
-    const warehouse = await this.warehouses.find(organizationId, dto.destinationWarehouseId, tx);
-    if (!warehouse) throw RastaError.notFound('Warehouse', dto.destinationWarehouseId);
+    const warehouse = await this.requireDestination(organizationId, dto.destinationWarehouseId, tx);
 
     // One consignment per return (Q-133): a second dispatch under another key is refused, with
     // the unique index behind this read for two that race.
@@ -238,6 +260,124 @@ export class ReturnShipmentService {
       );
     }
     return warehouse;
+  }
+
+  /** Check authority before claiming a key and again on replay. State and version require the lock. */
+  async assertCanMove(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const reader = this.access.assertReturnShipmentReader();
+    const row = await this.shipments.findVisible(reader, id);
+    if (!row) throw RastaError.notFound('ReturnShipment', id);
+    if (row.organizationId !== organizationId) throw senderCannotMove();
+  }
+
+  /** A retry proves the original transition without running the live workflow again. */
+  async assertReplay(command: ReplayCommand, keyHash: string, stored: unknown): Promise<void> {
+    const { organizationId, userId } = this.access.assertOperator();
+    const reader = this.access.assertReturnShipmentReader();
+    if (!reader.asDestination || reader.organizationId !== organizationId) throw senderCannotMove();
+
+    const { status } = command;
+    const version = RETURN_SHIPMENT_VERSION_OF[status];
+    const parsed = returnShipmentViewSchema.safeParse(stored);
+    requireEvidence(
+      parsed.success && parsed.data.status === status && parsed.data.version === version,
+    );
+    const receiptId = parsed.data.id;
+    if (command.status !== 'IN_TRANSIT') {
+      const { expectedVersion } = command.dto;
+      requireEvidence(
+        command.id === receiptId &&
+          (expectedVersion === undefined || expectedVersion === version - 1),
+      );
+    }
+
+    await this.shipments.inSnapshot(async (tx) => {
+      const event = await tx.returnTrackingEvent.findFirst({
+        where: { organizationId, commandKeyHash: keyHash },
+      });
+      requireEvidence(
+        event &&
+          event.organizationId === organizationId &&
+          event.commandKeyHash === keyHash &&
+          event.type === status &&
+          event.shipmentVersion === version &&
+          event.recordedBy === userId &&
+          event.returnShipmentId === receiptId,
+      );
+      const id = event.returnShipmentId;
+      const row = await tx.returnShipment.findFirst({ where: { organizationId, id } });
+      requireEvidence(
+        row &&
+          row.organizationId === organizationId &&
+          row.id === id &&
+          row.version >= version &&
+          RETURN_SHIPMENT_STATES[row.version - 1] === row.status,
+      );
+      const destination = await this.requireDestination(
+        organizationId,
+        row.destinationWarehouseId,
+        tx,
+      );
+      requireEvidence(
+        destination.organizationId === organizationId &&
+          destination.id === row.destinationWarehouseId,
+      );
+      const [at, actor] = (
+        {
+          IN_TRANSIT: [row.createdAt, row.createdBy],
+          RECEIVED: [row.receivedAt, row.receivedBy],
+          INSPECTED: [row.inspectedAt, row.inspectedBy],
+          RESOLVED: [row.resolvedAt, row.resolvedBy],
+        } as const
+      )[status];
+      requireEvidence(
+        at &&
+          actor === userId &&
+          event.occurredAt.getTime() === at.getTime() &&
+          event.recordedAt.getTime() === at.getTime(),
+      );
+
+      const lines = (await this.shipments.linesOf([row], tx)).get(id) ?? [];
+      requireEvidence(lines.length > 0 && lines.length === row.lineCount);
+      const dispositions =
+        status === 'RESOLVED'
+          ? ((await this.shipments.dispositionsOf([row], tx)).get(id) ?? [])
+          : [];
+
+      // The row accumulates fields once per transition. Expose only those present at this step.
+      const received = status !== 'IN_TRANSIT';
+      const inspected = status === 'INSPECTED' || status === 'RESOLVED';
+      if (received)
+        requireEvidence(
+          row.receivedAt &&
+            lines.every(
+              (line) =>
+                line.receivedQuantity !== null &&
+                line.receivedQuantity >= 0 &&
+                line.receivedQuantity <= line.expectedQuantity,
+            ),
+        );
+      if (inspected) requireEvidence(row.inspectedAt);
+      const receipt = toReturnShipmentView(
+        {
+          ...row,
+          status,
+          version,
+          updatedAt: at,
+          receivedAt: received ? row.receivedAt : null,
+          inspectedAt: inspected ? row.inspectedAt : null,
+          inspectionNote: inspected ? row.inspectionNote : null,
+          inspectionReportDocumentId: inspected ? row.inspectionReportDocumentId : null,
+          resolvedAt: status === 'RESOLVED' ? row.resolvedAt : null,
+        },
+        lines,
+        dispositions,
+      );
+      if (!received) requireEvidence(row.commandKeyHash === keyHash);
+      verifyTerms(command, receipt);
+      requireEvidence(isDeepStrictEqual(stored, receipt));
+    });
   }
 
   // -- receive ------------------------------------------------------------------------------
@@ -556,11 +696,7 @@ export class ReturnShipmentService {
         id,
         tx,
       );
-      if (asSender) {
-        return RastaError.forbidden(
-          'A return shipment is moved by the owner of its destination warehouse; its sender reads it',
-        );
-      }
+      if (asSender) return senderCannotMove();
     }
     return RastaError.notFound('ReturnShipment', id);
   }
@@ -615,18 +751,12 @@ export class ReturnShipmentService {
       );
     });
   }
+}
 
-  /** Whether the caller may still see this return shipment (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.visible(id);
-  }
-
-  private async visible(id: string): Promise<ReturnShipmentRow> {
-    const reader = this.access.assertReturnShipmentReader();
-    const row = await this.shipments.findVisible(reader, id);
-    if (!row) throw RastaError.notFound('ReturnShipment', id);
-    return row;
-  }
+function senderCannotMove(): RastaError {
+  return RastaError.forbidden(
+    'A return shipment is moved by the owner of its destination warehouse; its sender reads it',
+  );
 }
 
 /** What every return-shipment event says about the shipment (`@rasta/contracts`, inventory-returns). */
@@ -640,4 +770,75 @@ function returnShipmentFacts(row: ReturnShipmentRow, trackingEventId: string) {
     destinationWarehouseId: row.destinationWarehouseId,
     trackingEventId,
   };
+}
+
+type ReplayCommand =
+  | { status: 'IN_TRANSIT'; dto: CreateReturnShipmentDto }
+  | { status: 'RECEIVED'; id: string; dto: ReceiveReturnShipmentDto }
+  | { status: 'INSPECTED'; id: string; dto: InspectReturnShipmentDto }
+  | { status: 'RESOLVED'; id: string; dto: ResolveReturnShipmentDto };
+
+function requireEvidence(valid: unknown): asserts valid {
+  if (!valid) throw RastaError.internal('Stored return shipment response could not be verified');
+}
+
+// Dispatch and resolution return insertion order. Receipt and inspection read in order-line order.
+function verifyTerms(command: ReplayCommand, receipt: ReturnShipmentView): void {
+  const { status, dto } = command;
+  const lines = new Map(receipt.lines.map((line) => [line.orderLineId, line]));
+  requireEvidence(lines.size === receipt.lines.length);
+  switch (status) {
+    case 'IN_TRANSIT':
+      requireEvidence(
+        receipt.destinationWarehouseId === dto.destinationWarehouseId &&
+          receipt.returnRequestId === dto.returnRequestId &&
+          receipt.orderId === dto.orderId &&
+          receipt.buyerOrganizationId === dto.buyerOrganizationId &&
+          receipt.carrierName === (dto.carrierName ?? null) &&
+          receipt.carrierReference === (dto.carrierReference ?? null) &&
+          lines.size === dto.lines.length,
+      );
+      receipt.lines = dto.lines.map(({ orderLineId, productId, quantity }) => {
+        const line = lines.get(orderLineId);
+        requireEvidence(line && line.productId === productId && line.expectedQuantity === quantity);
+        lines.delete(orderLineId);
+        return { ...line, receivedQuantity: null };
+      });
+      break;
+    case 'RECEIVED':
+      requireEvidence(lines.size === dto.lines.length);
+      for (const { orderLineId, receivedQuantity } of dto.lines) {
+        requireEvidence(lines.get(orderLineId)?.receivedQuantity === receivedQuantity);
+        lines.delete(orderLineId);
+      }
+      break;
+    case 'INSPECTED':
+      requireEvidence(
+        receipt.inspectionNote === (dto.note ?? null) &&
+          receipt.inspectionReportDocumentId === (dto.reportDocumentId ?? null),
+      );
+      break;
+    case 'RESOLVED': {
+      const unallocated = new Map(
+        receipt.lines.map((line) => [line.orderLineId, line.receivedQuantity ?? 0]),
+      );
+      const remaining = new Map(
+        receipt.dispositions.map((row) => [row.orderLineId + '|' + row.disposition, row]),
+      );
+      requireEvidence(
+        remaining.size === receipt.dispositions.length &&
+          remaining.size === dto.dispositions.length,
+      );
+      receipt.dispositions = dto.dispositions.map(({ orderLineId, disposition, quantity }) => {
+        const key = orderLineId + '|' + disposition;
+        const row = remaining.get(key);
+        const available = unallocated.get(orderLineId);
+        requireEvidence(row && row.quantity === quantity && available !== undefined);
+        unallocated.set(orderLineId, available - quantity);
+        remaining.delete(key);
+        return row;
+      });
+      requireEvidence([...unallocated.values()].every((quantity) => quantity === 0));
+    }
+  }
 }

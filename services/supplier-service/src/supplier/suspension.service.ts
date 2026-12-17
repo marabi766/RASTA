@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
@@ -15,7 +15,9 @@ import {
 } from './suspension.state-machine';
 import type { ReinstateSupplierDto, SupplierDetailView, SuspendSupplierDto } from './dto';
 import { suspensionTransitionsTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type SupplierEnv } from '../config/env';
+import { assertSuppliersEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 
 /**
  * The closed `details[].code` of a suspension command refused because the
@@ -71,6 +73,7 @@ export class SuspensionService {
     private readonly prisma: PrismaService,
     private readonly repository: SupplierRepository,
     private readonly events: EventPublisher,
+    @Inject(ENV) private readonly env: Pick<SupplierEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   /**
@@ -88,6 +91,7 @@ export class SuspensionService {
    * nobody asked for, and would destroy the record of the original one.
    */
   async suspend(supplierId: string, dto: SuspendSupplierDto): Promise<SupplierDetailView> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const supplier = await this.repository.findSupplier(supplierId);
     if (!supplier) throw RastaError.notFound('Supplier', supplierId);
 
@@ -154,6 +158,7 @@ export class SuspensionService {
    * would erase the record of who suspended the supplier and why.
    */
   async reinstate(supplierId: string, dto: ReinstateSupplierDto): Promise<SupplierDetailView> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const supplier = await this.repository.findSupplier(supplierId);
     if (!supplier) throw RastaError.notFound('Supplier', supplierId);
 

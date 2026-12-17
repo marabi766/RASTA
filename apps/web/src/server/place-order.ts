@@ -1,5 +1,13 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  currencySchema,
+  ID_PREFIXES,
+  legacyParse,
+  MAX_AMOUNT_MINOR,
+  prefixedIdSchema,
+} from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { BIDI_CONTROL, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -13,7 +21,9 @@ import {
   type PlaceOrderFormValues,
 } from '@/lib/place-order-fields';
 
+import { matchesPlacementTerms, type DrawnOffer } from './offer-stamp';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
@@ -160,6 +170,9 @@ export const PLACE_ORDER_FIELD_MAPPING: FieldMapping<PlaceOrderField> = {
   },
   byDetailCode: {
     OFFER_VERSION_CHANGED: OFFER_CHANGED_MESSAGE,
+    ORDER_REQUIRES_GOODS: 'سفارش قطعات فقط برای کالاهاست. برای ثبت سفارش، یک کالا انتخاب کنید.',
+    SUPPLIER_NOT_ELIGIBLE:
+      'این تأمین‌کننده اکنون شرایط ثبت سفارش را ندارد. صفحه را تازه کنید و پیشنهاد دیگری برگزینید.',
   },
   byCode: {
     OPTIMISTIC_LOCK_FAILED: OFFER_CHANGED_MESSAGE,
@@ -177,37 +190,106 @@ export const PLACE_ORDER_FIELD_MAPPING: FieldMapping<PlaceOrderField> = {
   fallback: 'سفارش با این اطلاعات پذیرفته نشد و ثبت نشد؛ پیشنهاد و تعداد را بررسی کنید.',
 };
 
-/** What the redirect needs of the placed order: only that it exists. */
-const placedOrderSchema = z.object({ id: z.string().min(1) });
+// OrderView serializes prices and totals as canonical decimal strings (ADR-022).
+const positiveMinor = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length)
+  .regex(/^[1-9]\d*$/)
+  .pipe(amountMinorSchema);
+
+// Never normalize a substituted identifier into a match with the signed terms.
+const exactId = z
+  .string()
+  .min(1)
+  .refine((id) => id === id.trim());
+
+const placedLineSchema = z.object({
+  id: z.string().trim().min(1),
+  offerId: z.string().min(1),
+  offerVersion: z.number().int().positive(),
+  productId: exactId,
+  productName: z.string().trim().min(1),
+  quantity: z.number().int().positive().max(LIMITS.quantity.max),
+  unitPriceMinor: positiveMinor,
+  lineTotalMinor: positiveMinor,
+  currency: currencySchema,
+});
+
+// Both placement and an idempotent replay return the original, single-offer snapshot.
+const PLACEMENT_PATH = '/v1/orders';
+const placementReceiptSchema = z.object({
+  id: prefixedIdSchema(ID_PREFIXES.order),
+  placementProof: z.string().regex(/^[0-9a-f]{64}$/),
+  status: z.literal('PENDING'),
+  buyerOrganizationId: z.string().min(1),
+  supplierOrganizationId: exactId,
+  currency: currencySchema,
+  totalAmountMinor: positiveMinor,
+  lines: z.tuple([placedLineSchema]),
+});
 
 export type PlaceOrderResult =
-  | Exclude<
-      WriteResult<z.infer<typeof placedOrderSchema>, PlaceOrderField>,
-      { readonly kind: 'UNAVAILABLE' }
-    >
+  | Exclude<WriteResult<{ id: string }, PlaceOrderField>, { readonly kind: 'UNAVAILABLE' }>
   /** A definite refusal of the version the page drew (D-156): nothing was placed. */
   | { readonly kind: 'OFFER_CHANGED'; readonly correlationId: string };
 
 /**
- * The service stores its idempotency response *after* its transaction, so a 5xx
- * can follow a committed order. On this write only a definite refusal (a 4xx with
- * a code, mapped above) means "not placed": every `UNAVAILABLE` — a 5xx, or a
- * status with no problem body — is unconfirmed.
+ * The order may have committed even if the response is lost or inconsistent.
+ * A failed receipt check takes the gateway's UNKNOWN_OUTCOME path so the form
+ * retries with the original key. Only the verified id reaches the redirect.
  */
 export async function placeOrder(
   session: WebSession,
   request: PlaceOrderRequest,
   submissionId: string,
+  drawn: DrawnOffer,
   fetchImpl?: typeof fetch,
 ): Promise<PlaceOrderResult> {
+  const buyerOrganizationId = actingOrganizationId(session);
   const result = await writeThroughGateway(session, {
-    path: '/v1/orders',
+    path: PLACEMENT_PATH,
     body: request,
     submissionId,
-    schema: placedOrderSchema,
+    schema: placementReceiptSchema,
     mapping: PLACE_ORDER_FIELD_MAPPING,
     fetchImpl,
   });
+  if (result.kind === 'CREATED') {
+    // Convert only after schema validation. A Zod refinement can still run on malformed amounts.
+    const { data: order, correlationId } = result;
+    const [submitted] = request.lines;
+    const [line] = order.lines;
+    // Equal terms can describe distinct purchases. Correlate this receipt with this submission.
+    const expectedProof = createHmac('sha256', submissionId)
+      .update(JSON.stringify([`POST ${PLACEMENT_PATH}`, buyerOrganizationId, order.id]))
+      .digest();
+    if (
+      order.buyerOrganizationId !== buyerOrganizationId ||
+      !timingSafeEqual(expectedProof, Buffer.from(order.placementProof, 'hex')) ||
+      order.supplierOrganizationId === order.buyerOrganizationId ||
+      request.lines.length !== 1 ||
+      !submitted ||
+      line.offerId !== submitted.offerId ||
+      line.offerVersion !== submitted.offerVersion ||
+      line.offerId !== drawn.offerId ||
+      line.offerVersion !== drawn.version ||
+      !matchesPlacementTerms(session, drawn, {
+        id: line.offerId,
+        version: line.offerVersion,
+        productId: line.productId,
+        supplierOrganizationId: order.supplierOrganizationId,
+        unitPriceMinor: line.unitPriceMinor,
+        currency: line.currency,
+      }) ||
+      line.quantity !== submitted.quantity ||
+      line.currency !== order.currency ||
+      BigInt(line.unitPriceMinor) * BigInt(line.quantity) !== BigInt(line.lineTotalMinor) ||
+      line.lineTotalMinor !== order.totalAmountMinor
+    ) {
+      return { kind: 'UNKNOWN_OUTCOME', correlationId };
+    }
+    return { kind: 'CREATED', data: { id: order.id }, correlationId };
+  }
   if (result.kind === 'UNAVAILABLE') {
     return { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
   }

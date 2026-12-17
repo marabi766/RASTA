@@ -13,6 +13,7 @@ import type { PaymentReconciliationKind } from './payment-reconciliation.reposit
  * reversal never takes money out of a wallet that is not ACTIVE.
  */
 
+// Provider evidence retains the full attempt. Operator decisions use a separate path.
 export type ProviderRefundAnswer = RefundStatusResult | 'UNREACHABLE' | null;
 
 interface DecisionState {
@@ -51,10 +52,13 @@ export type Verdict =
       action: 'RETRY';
       outcome: 'PROVIDER_OUTCOME_UNKNOWN' | 'PROVIDER_NOT_FOUND_UNCERTAIN' | 'PROVIDER_UNREACHABLE';
     }
-  | { action: 'ESCALATE'; outcome: 'HOLD_WITHOUT_MARKER' };
+  | {
+      action: 'ESCALATE';
+      outcome: 'HOLD_WITHOUT_MARKER' | 'PROVIDER_MISMATCH' | 'WALLET_MISMATCH' | 'INTENT_MISMATCH';
+    };
 
 const UNKNOWN_REFUND = new Set(['REFUND_REQUESTED', 'REFUND_UNKNOWN']);
-const REFUND_MARKERS = new Set([
+export const REFUND_MARKERS: ReadonlySet<string> = new Set([
   'REFUND_REQUESTED',
   'REFUND_UNKNOWN',
   'REFUNDED_NOT_REVERSED',
@@ -82,11 +86,12 @@ function retryFor(answer: ProviderRefundAnswer): Verdict {
 /** What the provider's answer established, or null when it established nothing. */
 export function established(
   answer: ProviderRefundAnswer,
-  expected: RefundAttempt,
+  expected?: RefundAttempt,
 ): RefundOutcome | null {
   const parsed = refundStatusSchema.safeParse(answer);
-  if (!parsed.success || !parsed.data.authoritative || !matchesRefundAttempt(parsed.data, expected))
-    return null;
+  if (!parsed.success || !parsed.data.authoritative) return null;
+  // A standalone classification has no effect. Every decision binds the locked attempt.
+  if (!matchesRefundAttempt(parsed.data, expected ?? parsed.data)) return null;
   const { refund } = parsed.data;
   if (refund === 'NOT_FOUND') return 'NOT_REACHED';
   return refund === 'UNKNOWN' ? null : refund;
@@ -95,7 +100,8 @@ export function established(
 export type RefundOutcome = 'REFUNDED' | 'DECLINED' | 'NOT_REACHED';
 
 export function decideReconciliation(input: DecisionInput): Verdict {
-  return decide(input, established(input.answer, input.expected), input.answer);
+  const confirmed = input.expected ? established(input.answer, input.expected) : null;
+  return decide(input, confirmed, input.answer);
 }
 
 // ADR-064 § 6: operator evidence goes through proposal and approval independently

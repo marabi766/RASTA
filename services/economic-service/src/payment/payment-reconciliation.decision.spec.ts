@@ -3,6 +3,7 @@ import {
   backoffSeconds,
   decideOperatorReconciliation,
   decideReconciliation,
+  established,
   needsProviderAnswer,
   shouldEscalate,
   type DecisionInput,
@@ -113,6 +114,25 @@ describe('decideReconciliation', () => {
     const confirmed = await provider.getRefundStatus(original);
     expect(decideReconciliation(refund({ answer: confirmed })).action).toBe('RECORD_REFUNDED');
     expect(decideReconciliation(uncredited({ answer: confirmed })).action).toBe('FAIL_UNCREDITED');
+  });
+
+  it.each([
+    { ...said('DECLINED'), failureCode: 'ALREADY_REFUNDED' },
+    { ...said('REFUNDED'), failureCode: 'NOT_PERMITTED' },
+    { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
+    said('REFUNDED', false),
+    said('DECLINED', false),
+  ])('moves nothing on inconclusive evidence (%j)', (answer) => {
+    expect(established(answer)).toBeNull();
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('accepts a confirmed provider decline with its reason', () => {
+    const answer = { ...said('DECLINED'), failureCode: 'NOT_PERMITTED' };
+    expect(established(answer)).toBe('DECLINED');
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETURN_HOLD');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('MARK_CREDITABLE');
   });
 
   describe('a known outcome needs no question', () => {

@@ -24,11 +24,15 @@ export const createProductSchema = z
 
 export type CreateProductDto = z.infer<typeof createProductSchema>;
 
+const offerPriceSchema = amountMinorSchema
+  .regex(/[1-9]/, 'Offer price must be positive')
+  .describe('Positive integer price in minor units. Leading zeros are allowed.');
+
 export const createOfferSchema = z
   .object({
     productId: z.string().trim().min(1).max(64),
     /** Minor units as a string, never a JSON number (ADR-022). */
-    unitPriceMinor: amountMinorSchema,
+    unitPriceMinor: offerPriceSchema,
     currency: currencySchema.prefault('IRR'),
     /**
      * What the supplier says it can supply.
@@ -47,19 +51,63 @@ export const createOfferSchema = z
 
 export type CreateOfferDto = z.infer<typeof createOfferSchema>;
 
+// Offer.updatedAt is stored in UTC with millisecond precision.
+const offerRevision = z.iso.datetime({ precision: 3 });
+
 export const updateOfferSchema = z
   .object({
-    unitPriceMinor: amountMinorSchema.optional(),
+    unitPriceMinor: offerPriceSchema.optional(),
+    expectedRevision: offerRevision.optional(),
+    expectedVersion: z.number().int().min(1).optional(),
     availableQuantity: z.number().int().min(0).max(10_000_000).optional(),
     leadTimeDays: z.number().int().min(0).max(365).optional(),
     status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']).optional(),
   })
   .strict()
-  .refine((value) => Object.keys(value).length > 0, {
-    message: 'At least one field must change',
-  });
+  .refine(
+    (value) =>
+      value.expectedRevision !== undefined ||
+      (value.unitPriceMinor === undefined &&
+        value.leadTimeDays === undefined &&
+        value.availableQuantity === undefined &&
+        value.status !== 'PUBLISHED'),
+    {
+      path: ['expectedRevision'],
+      message:
+        'Stock, price and delivery edits and publication require the revision of the offer you read',
+    },
+  )
+  .refine(
+    (value) =>
+      value.expectedVersion !== undefined ||
+      (value.unitPriceMinor === undefined && value.leadTimeDays === undefined),
+    {
+      path: ['expectedVersion'],
+      message: 'Price and delivery edits require the offer version you read',
+    },
+  )
+  .refine(
+    ({ unitPriceMinor, availableQuantity, leadTimeDays, status }) =>
+      [unitPriceMinor, availableQuantity, leadTimeDays, status].some(
+        (value) => value !== undefined,
+      ),
+    { message: 'At least one field must change' },
+  );
 
 export type UpdateOfferPriceDto = z.infer<typeof updateOfferSchema>;
+
+const MAX_OWN_OFFERS = 100;
+const offerId = z
+  .string()
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/);
+export const listOwnOffersQuerySchema = z
+  .object({
+    cursor: offerId.optional(),
+    limit: numberInput(z.number().int().min(1).max(MAX_OWN_OFFERS)).prefault(MAX_OWN_OFFERS),
+  })
+  .strict();
+export type ListOwnOffersQuery = z.infer<typeof listOwnOffersQuerySchema>;
 
 export const searchProductsQuerySchema = z
   .object({
@@ -77,27 +125,60 @@ export type SearchProductsQuery = z.infer<typeof searchProductsQuerySchema>;
 // Views
 // ---------------------------------------------------------------------------
 
-export interface OfferView {
-  id: string;
-  productId: string;
-  supplierOrganizationId: string;
-  unitPriceMinor: string;
-  currency: string;
-  availableQuantity: number;
-  leadTimeDays: number;
-  minimumQuantity: number;
-  status: string;
-  version: number;
-  /**
-   * Whether the supplier's qualification could be established (ADR-041).
-   *
-   * Always `UNAVAILABLE` until supplier-service exists — never `false`. A
-   * `false` would say the check ran and the supplier failed it, and a UI
-   * rendering "unverified" on that basis would be reporting something nobody
-   * checked.
-   */
-  supplierQualification: 'UNAVAILABLE';
-}
+const offerViewSchema = z.object({
+  id: offerId,
+  productId: z.string(),
+  supplierOrganizationId: z.string(),
+  unitPriceMinor: amountMinorSchema,
+  currency: z.string(),
+  availableQuantity: z.number().int(),
+  leadTimeDays: z.number().int(),
+  minimumQuantity: z.number().int(),
+  status: z.string(),
+  version: z.number().int(),
+  // Seller reads and immutable write receipts never carry live standing.
+  supplierQualification: z.literal('UNAVAILABLE'),
+});
+// Buyer comparisons disclose only a positive current GOODS_SUPPLY check.
+const comparisonOfferSchema = offerViewSchema.extend({
+  supplierQualification: z.enum(['QUALIFIED', 'UNAVAILABLE']),
+});
+export type OfferView = z.infer<typeof comparisonOfferSchema>;
+export const comparisonPageSchema = z.object({ items: z.array(comparisonOfferSchema) });
+
+export const sellerOfferSchema = offerViewSchema.extend({ revision: offerRevision });
+export type SellerOfferView = z.infer<typeof sellerOfferSchema>;
+
+// Completed keys contain the canonical write result. Never apply request defaults
+// to missing receipt fields or return undeclared columns from the stored JSON.
+export const sellerOfferReceiptSchema = sellerOfferSchema.extend({
+  availableQuantity: createOfferSchema.shape.availableQuantity,
+  leadTimeDays: createOfferSchema.shape.leadTimeDays,
+  minimumQuantity: createOfferSchema.shape.minimumQuantity.unwrap(),
+  status: updateOfferSchema.shape.status.unwrap(),
+  version: z.number().int().positive(),
+});
+
+export const ownOffersPageSchema = z.object({
+  items: z.array(sellerOfferSchema).max(MAX_OWN_OFFERS),
+  nextCursor: offerId.nullable(),
+});
+export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;
+
+export const productReceiptSchema = z.object({
+  id: z.string().min(1),
+  sku: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  category: z.string(),
+  kind: z.string(),
+  unit: z.string(),
+  status: z.string(),
+});
+
+export const cataloguePageSchema = z.object({
+  items: z.array(productReceiptSchema.extend({ offers: z.array(comparisonOfferSchema) })),
+});
 
 export interface ProductView {
   id: string;

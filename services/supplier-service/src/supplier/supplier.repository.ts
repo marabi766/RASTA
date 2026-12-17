@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
 import type { Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { transactionNow } from '../shared/clock';
 import type { SupplierCapability } from './capabilities';
 import type { QualificationStateName } from './qualification.state-machine';
 import type { SupplierStatusName } from './suspension.state-machine';
@@ -142,6 +143,60 @@ export interface ReviewQueueFilter {
 @Injectable()
 export class SupplierRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Read only the seller's standing dates, all at the same database instant. */
+  async isEligibleForOrder(organizationId: string): Promise<boolean> {
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const asOf = await transactionNow(tx);
+        const row = await tx.supplier.findFirst({
+          where: { organizationId, status: 'ACTIVE' },
+          select: {
+            organizationId: true,
+            registeredAt: true,
+            qualifications: {
+              where: { organizationId, capability: 'GOODS_SUPPLY', state: 'APPROVED' },
+              select: { submittedAt: true, decidedAt: true },
+            },
+            suspensions: {
+              where: { organizationId },
+              orderBy: [{ suspendedAt: 'asc' }, { reinstatedAt: 'asc' }],
+              select: { suspendedAt: true, reinstatedAt: true },
+            },
+          },
+        });
+        if (!row || row.organizationId !== organizationId || row.qualifications.length !== 1) {
+          return false;
+        }
+        const [approval] = row.qualifications;
+        if (
+          !approval?.decidedAt ||
+          !(
+            row.registeredAt <= approval.submittedAt &&
+            approval.submittedAt <= approval.decidedAt &&
+            approval.decidedAt <= asOf
+          )
+        ) {
+          return false;
+        }
+
+        // ACTIVE requires every suspension to have ended by asOf. A new
+        // suspension can start at the previous reinstatement, never before it.
+        let previousEnd = row.registeredAt;
+        for (const { suspendedAt, reinstatedAt } of row.suspensions) {
+          if (
+            !reinstatedAt ||
+            !(previousEnd <= suspendedAt && suspendedAt <= reinstatedAt && reinstatedAt <= asOf)
+          ) {
+            return false;
+          }
+          previousEnd = reinstatedAt;
+        }
+        return true;
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
 
   // -- writes ---------------------------------------------------------------
 

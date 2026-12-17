@@ -1,4 +1,14 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, Roles, zodPipe } from '@rasta/nest-common';
 import { SupplierService } from './supplier.service';
@@ -17,6 +27,7 @@ import {
   suspendSupplierSchema,
   type ApproveQualificationDto,
   type ListQualifiedForQuery,
+  type OrderEligibility,
   type RegisterSupplierDto,
   type ReinstateSupplierDto,
   type RejectQualificationDto,
@@ -29,6 +40,7 @@ import {
 import {
   DIRECTORY_ROLES,
   PLATFORM_ROLES,
+  ORDER_ELIGIBILITY_CALLER,
   STANDING_OF_CALLERS,
   SUPPLIER_SIDE_ROLES,
 } from '../access/access';
@@ -107,11 +119,24 @@ export class SupplierController {
     return this.suppliers.search(query);
   }
 
+  @Get('order-eligibility')
+  @AllowService(ORDER_ELIGIBILITY_CALLER)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Check the signed seller for a direct order',
+    description:
+      'Only marketplace-service with a seller-bound service token. Returns false for an unknown, suspended or unapproved goods supplier. No profile or history is returned.',
+  })
+  orderEligibility(): Promise<OrderEligibility> {
+    return this.suppliers.orderEligibility();
+  }
+
   @Get('standing-snapshot')
   @AllowService('construction-service')
   @ApiOperation({
     summary: 'The standing snapshot construction-service bootstraps from',
     description:
+      'Provincial profiles exclude construction and refuse this read with 403. ' +
       'Service-to-service only (ADR-061 § 4, ADR-035): `construction-service` with a token signed ' +
       'for no tenant. A person with any role, any other service, or a token signed for a ' +
       'tenant is refused 403. Per supplier organization that has anything to say, keyset by ' +
@@ -133,9 +158,10 @@ export class SupplierController {
     description:
       'The single-organization variant of the snapshot, service-only: `construction-service` ' +
       '(a bid) or `procurement-service` (an RFQ invitation or a quotation, ADR-070 § 7) with a ' +
-      'token signed for no tenant, 403 for anyone else. Read at ' +
+      'token signed for no tenant. Provincial profiles require procurement and RFQ together ' +
+      'and allow only `procurement-service`. Other callers receive 403. Read at ' +
       'the moment of asking, so it includes a suspension committed here and not yet relayed on ' +
-      '`rasta.supplier.v1`, and one whose event has expired from the log. Always 200: an ' +
+      '`rasta.supplier.v1`, and one whose event has expired from the log. On success (200), an ' +
       'organization with no profile answers with no approval and no episodes. Identifiers and ' +
       'instants only: the latest CONTRACTING and GOODS_SUPPLY approvals, the suspension ' +
       'episodes, and `asOf`, the database instant it was read at. A literal two-segment path, ' +

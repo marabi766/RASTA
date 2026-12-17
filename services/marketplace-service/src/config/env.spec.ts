@@ -160,10 +160,27 @@ describe('the return mirror is off by default and fails closed', () => {
     expect(env(AUTHENTICATED).MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED).toBe(false);
   });
 
-  it('starts over this service’s own SASL credential and TLS', () => {
-    const loaded = env({ ...AUTHENTICATED, ...ENABLED });
+  it('passes the deployment profile to the mirror over this service’s own SASL credential and TLS', () => {
+    const profile = JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    });
+    const loaded = env({ ...AUTHENTICATED, ...ENABLED, RASTA_PROVINCE_PROFILE: profile });
     expect(loaded.MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED).toBe(true);
+    expect(loaded.RASTA_PROVINCE_PROFILE).toBe(profile);
     expect(brokerConnectionIsAuthenticated(loaded)).toBe(true);
+  });
+
+  it('refuses another broker principal even if the service name is overridden to match', () => {
+    expect(() =>
+      env({
+        ...ENABLED,
+        SERVICE_NAME: 'inventory-service',
+        KAFKA_SASL_USERNAME: 'inventory-service',
+        KAFKA_SASL_PASSWORD: 'synthetic',
+        KAFKA_SSL: 'true',
+      }),
+    ).toThrow(REFUSED);
   });
 
   it('refuses the PLAINTEXT opt-out, SASL without TLS, TLS without SASL and another principal', () => {
@@ -311,4 +328,24 @@ it('refuses a shutdown deadline shorter than the starter database stop budget', 
         }),
       ]),
     );
+});
+
+describe('supplier standing while offer rows are locked', () => {
+  it('defaults to supplier-service with a two-second deadline', () => {
+    const env = loadMarketplaceEnv({ ...BASE });
+    expect(env.SUPPLIER_SERVICE_URL).toBe('http://localhost:3108');
+    expect(env.MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS).toBe(2_000);
+  });
+
+  it.each(['99', '2501', 'unbounded'])('rejects a deadline of %s at startup', (value) => {
+    expect(() =>
+      loadMarketplaceEnv({ ...BASE, MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: value }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('rejects a malformed supplier URL', () => {
+    expect(() => loadMarketplaceEnv({ ...BASE, SUPPLIER_SERVICE_URL: 'supplier-service' })).toThrow(
+      EnvValidationError,
+    );
+  });
 });

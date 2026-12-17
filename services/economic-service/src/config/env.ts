@@ -10,8 +10,6 @@ import {
   kafkaEnvSchema,
   loadEnv,
   loadProvinceProfile,
-  provinceServices,
-  type ProvinceService,
   type ProvinceModule,
   type ProvinceProfile,
   outboxPurgeEnvSchema,
@@ -199,6 +197,9 @@ export const economicEnvSchema = baseEnvSchema
      */
     ECONOMIC_REWARD_CASHBACK_ENABLED: booleanEnv(false),
 
+    // Selects provincial domains for financial commands and linked history.
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
+
     /**
      * Whether the payee's financial administrator may return escrowed funds
      * to the payer (docs/24 Q-62).
@@ -237,10 +238,8 @@ export const economicEnvSchema = baseEnvSchema
       z.union([z.undefined(), booleanEnv(false)]),
     ),
 
-    // Only selected owners must be reachable for confirmation (ADR-061 § 4).
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
-    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
-    CONTRACT_SERVICE_URL: serviceUrlSchema.optional(),
+    /** One source read, body included. A timeout is retried, never acted on. */
+    ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).prefault(3000),
 
     /**
      * The business line a contract statement's obligation is recorded under
@@ -259,9 +258,6 @@ export const economicEnvSchema = baseEnvSchema
       (value) => (value === '' ? undefined : value),
       businessLineSchema.optional(),
     ),
-
-    /** One source read, body included. A timeout is retried, never acted on. */
-    ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).prefault(3000),
 
     /**
      * Where a union administrator's subtree is confirmed (docs/24 Q-136):
@@ -384,17 +380,10 @@ export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule)
 
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
   const profile = loadProvinceProfile(source);
-  const services = provinceServices(profile);
-  // Ignore stale host settings. A selected owner with no URL must fail URL validation at boot.
-  const ownerUrl = (owner: ProvinceService, url: string | undefined): string | undefined =>
-    services.has(owner) ? (url ?? '') : undefined;
   const env = loadEnv(
     economicEnvSchema,
     {
       ...source,
-      MAINTENANCE_SERVICE_URL: ownerUrl('maintenance', source.MAINTENANCE_SERVICE_URL),
-      FLEET_SERVICE_URL: ownerUrl('fleet', source.FLEET_SERVICE_URL),
-      CONTRACT_SERVICE_URL: ownerUrl('contract', source.CONTRACT_SERVICE_URL),
       SERVICE_NAME: source.SERVICE_NAME ?? 'economic-service',
       PORT: source.PORT ?? source.PORT_ECONOMIC ?? '3112',
       DATABASE_URL: source.DATABASE_URL ?? source.DATABASE_URL_ECONOMIC,

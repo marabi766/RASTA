@@ -1,21 +1,52 @@
-import { Injectable } from '@nestjs/common';
+import { isDeepStrictEqual } from 'node:util';
+import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
-import { assertNotAuditor, assertOfferOwner } from '../access/access';
+import { assertNotAuditor, assertOfferOwner, hasPlatformScope } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { productSearchesTotal } from '../observability/metrics';
+import { OrderSupplierStanding } from '../order/order-supplier-standing';
+import { MAX_ORDER_LINE_QUANTITY } from '../order/dto';
 import type {
   CreateOfferDto,
   CreateProductDto,
+  ListOwnOffersQuery,
   OfferView,
+  OwnOffersPage,
   ProductView,
   SearchProductsQuery,
+  SellerOfferView,
   UpdateOfferPriceDto,
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
-import type { RecordResponse } from '../shared/idempotency';
+import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
+
+const MAX_CONCURRENT_STANDING_CHECKS = 6;
+
+// Price history omits stock and status. Pin the entire seller view, including
+// the assigned ID and revision, to the caller and validated request. The store
+// binds this digest to the tenant, endpoint and key in the write transaction.
+function offerReceiptId(
+  dto: CreateOfferDto | UpdateOfferPriceDto,
+  receipt: SellerOfferView,
+): string {
+  return hashCallerRequest({ dto, receipt });
+}
+
+function assertTargetOffer(
+  row: { id: string; organizationId: string } | null,
+  offerId: string,
+): asserts row {
+  if (!row) throw RastaError.notFound('Offer', offerId);
+  if (row.id !== offerId || !row.organizationId) {
+    throw RastaError.internal('Invalid offer identity');
+  }
+  assertOfferOwner(row);
+}
 
 /**
  * Products and the offers made against them.
@@ -31,6 +62,8 @@ export class CatalogueService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventPublisher,
+    @Inject(OrderSupplierStanding)
+    private readonly standing: Pick<OrderSupplierStanding, 'isEligible'>,
   ) {}
 
   // =========================================================================
@@ -84,7 +117,7 @@ export class CatalogueService {
         });
 
         const view = toProductView(created);
-        await record?.(tx, view);
+        await record?.(tx, view, hashCallerRequest({ dto, receipt: view }));
         return view;
       });
     } catch (error) {
@@ -101,46 +134,90 @@ export class CatalogueService {
   /**
    * Catalogue search (ADR-042).
    *
-   * Text matching runs against the trigram index on `search_text`. Sorting
-   * accepts price and lead time only: supplier rating lives in
-   * supplier-service, which does not exist, and accepting `RATING` while
-   * sorting by something else would tell a client its ordering was applied
-   * when it was not (ADR-041).
+   * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
+   * among verified GOODS_SUPPLY suppliers other than the buyer, using only goods whose minimum fits stock and a direct order line.
    */
   async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
     assertNotAuditor();
+    const buyerOrganizationId = getOrganizationId();
 
     productSearchesTotal.inc({
       service: SERVICE_NAME,
       mode: query.q ? 'TEXT' : 'FILTER',
     });
 
-    const rows = await runUnscoped(
-      'a marketplace shows every organization the catalogue; only published offers are joined',
+    const orderBy = orderingFor(query.sort);
+    const matching = Prisma.sql`FROM offer o JOIN product p ON p.id = o.product_id
+      WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
+        ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
+        ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}`;
+    const attainable = Prisma.sql`p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
+      AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
+      AND o.available_quantity >= o.minimum_quantity
+      AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)`;
+    // Discover every possible contributor before LIMIT. Keep network I/O out
+    // of both the unscoped read and the ranking transaction. A newly published
+    // seller absent from this check is comparison-only until the next search.
+    const candidates = await runUnscoped(
+      'identify suppliers of published goods matching this buyer search',
       () =>
-        this.prisma.client.product.findMany({
-          where: {
-            status: 'ACTIVE',
-            ...(query.category ? { category: query.category } : {}),
-            ...(query.q ? { searchText: { contains: query.q, mode: 'insensitive' } } : {}),
-            // A product with no published offer is not for sale, so it is not
-            // a search result.
-            offers: { some: { status: 'PUBLISHED' } },
+        this.prisma.client.$queryRaw<{ organizationId: string }[]>(Prisma.sql`
+        SELECT DISTINCT o.organization_id AS "organizationId"
+        ${matching} AND ${attainable}
+      `),
+    );
+    const eligible = await this.eligibleSuppliers(candidates);
+
+    const rows = await runUnscoped(
+      'buyers rank active catalogue products and compare only published offers across suppliers',
+      () =>
+        this.prisma.client.$transaction(
+          async (tx) => {
+            // Prisma groupBy cannot compare price with a per-row amount ceiling.
+            // Filter the aggregate, not the rows: a product with no attainable
+            // minimum still fills a spare slot by ID. Divide before comparing
+            // so even MAX_AMOUNT_MINOR at minimum two cannot overflow BIGINT.
+            const key =
+              query.sort === 'LEAD_TIME_ASC'
+                ? Prisma.sql`o.lead_time_days`
+                : Prisma.sql`o.unit_price_minor`;
+            const direction = query.sort === 'PRICE_DESC' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+            const ranked = await tx.$queryRaw<{ productId: string }[]>(Prisma.sql`
+              SELECT o.product_id AS "productId"
+              ${matching}
+              GROUP BY o.product_id
+              ORDER BY MIN(${key}) FILTER (
+                WHERE ${attainable} AND o.organization_id = ANY(${[...eligible]}::text[])
+              ) ${direction} NULLS LAST, o.product_id ASC
+              LIMIT ${query.limit}
+            `);
+            const ids = ranked.map(({ productId }) => productId);
+            if (!ids.length) return [];
+            const products = await tx.product.findMany({
+              where: { id: { in: ids }, status: 'ACTIVE' },
+              include: { offers: { where: { status: 'PUBLISHED' }, orderBy } },
+            });
+            // IN does not preserve the aggregate order.
+            const byId = new Map(products.map((product) => [product.id, product]));
+            return ids.map((id) => {
+              const product = byId.get(id);
+              if (!product) throw RastaError.internal('Ranked catalogue product missing');
+              assertComparisonProduct(product, id);
+              for (const offer of product.offers) assertPublishedOffer(offer, id);
+              return product;
+            });
           },
-          include: {
-            offers: {
-              where: { status: 'PUBLISHED' },
-              orderBy: orderingFor(query.sort),
-            },
-          },
-          // Deterministic and neutral: the tiebreak is the id, so no
-          // organization can be favoured by ordering (`docs/04` § 4.8).
-          orderBy: { id: 'asc' },
-          take: query.limit,
-        }),
+          // A concurrent reprice must not change the snapshot between ranking and display.
+          { isolationLevel: 'RepeatableRead' },
+        ),
     );
 
-    return { items: rows.map((row) => toProductView(row, row.offers)) };
+    return {
+      items: rows.map((row) => ({
+        ...toProductView(row),
+        offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId, eligible),
+      })),
+    };
   }
 
   /**
@@ -163,30 +240,66 @@ export class CatalogueService {
       'a compare page needs the product it names, regardless of which organization catalogued it',
       () => this.prisma.client.product.findUnique({ where: { id: productId } }),
     );
-    if (!row || row.status !== 'ACTIVE') throw RastaError.notFound('Product', productId);
+    assertActiveProduct(row, productId);
+    if (row.id !== productId) throw RastaError.notFound('Product', productId);
 
     return toProductView(row);
   }
 
-  /** Offers for one product, cheapest first unless asked otherwise. */
+  /** Directly orderable offers first, with the selected sort within each group. */
   async offersFor(productId: string, sort: SearchProductsQuery['sort']): Promise<OfferView[]> {
     assertNotAuditor();
+    const buyerOrganizationId = getOrganizationId();
 
     const rows = await runUnscoped('a buyer compares offers across suppliers', () =>
       this.prisma.client.offer.findMany({
-        where: { productId, status: 'PUBLISHED' },
+        where: { productId, status: 'PUBLISHED', product: { status: 'ACTIVE' } },
+        include: { product: { select: { id: true, status: true, kind: true } } },
         orderBy: orderingFor(sort),
       }),
     );
 
-    return rows.map(toOfferView);
+    if (!rows.length) return [];
+    // Validate the entire comparison before contacting any supplier service,
+    // including rows that will only be displayed as unavailable.
+    const kind = rows[0].product?.kind;
+    for (const row of rows) {
+      assertComparisonProduct(row.product, productId, kind);
+      assertPublishedOffer(row, productId);
+    }
+    const eligible = await this.eligibleSuppliers(
+      rows.filter((row) => fitsDirectOrder(row, kind, buyerOrganizationId)),
+    );
+    return comparisonOffers(rows, kind, buyerOrganizationId, eligible);
+  }
+
+  private async eligibleSuppliers(
+    candidates: readonly { organizationId: string }[],
+  ): Promise<ReadonlySet<string>> {
+    const sellers = new Set(candidates.map(({ organizationId }) => organizationId));
+    const pending = sellers.values();
+    const eligible = new Set<string>();
+    const check = async (): Promise<void> => {
+      for (const id of pending) {
+        // Only a fresh positive decision may contribute terms. A failed
+        // lookup leaves this seller visible without disclosing the reason.
+        if (await this.standing.isEligible(id).catch(() => false)) eligible.add(id);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(sellers.size, MAX_CONCURRENT_STANDING_CHECKS) }, check),
+    );
+    return eligible;
   }
 
   // =========================================================================
   // Offers
   // =========================================================================
 
-  async createOffer(dto: CreateOfferDto, record?: RecordResponse<OfferView>): Promise<OfferView> {
+  async createOffer(
+    dto: CreateOfferDto,
+    record?: RecordResponse<SellerOfferView>,
+  ): Promise<SellerOfferView> {
     assertNotAuditor();
     const organizationId = getOrganizationId();
     const actor = getContext().userId ?? SERVICE_NAME;
@@ -202,25 +315,38 @@ export class CatalogueService {
       throw RastaError.notFound('Product');
     }
 
+    if (product.id !== dto.productId) throw RastaError.internal('Invalid offer product');
+
     const offerId = newId(ID_PREFIX.offer);
     const publishedAt = dto.publish ? new Date() : null;
 
     return this.prisma.transaction(async (tx) => {
-      const created = await tx.offer.create({
-        data: {
-          id: offerId,
-          organizationId,
-          productId: dto.productId,
-          unitPriceMinor: BigInt(dto.unitPriceMinor),
-          currency: dto.currency,
-          availableQuantity: dto.availableQuantity,
-          leadTimeDays: dto.leadTimeDays,
-          minimumQuantity: dto.minimumQuantity,
-          status: dto.publish ? 'PUBLISHED' : 'DRAFT',
-          publishedAt,
-          createdBy: actor,
-        },
-      });
+      const data = {
+        id: offerId,
+        organizationId,
+        productId: dto.productId,
+        unitPriceMinor: BigInt(dto.unitPriceMinor),
+        currency: dto.currency,
+        availableQuantity: dto.availableQuantity,
+        leadTimeDays: dto.leadTimeDays,
+        minimumQuantity: dto.minimumQuantity,
+        status: dto.publish ? 'PUBLISHED' : 'DRAFT',
+        publishedAt,
+        createdBy: actor,
+      } satisfies Prisma.OfferUncheckedCreateInput;
+      // Only the generated timestamps are unknown before insertion.
+      const expected = { ...data, version: 1, updatedBy: null };
+      const created = await tx.offer.create({ data });
+      const { createdAt, updatedAt, ...saved } = created;
+      if (
+        !isDeepStrictEqual(saved, expected) ||
+        !(createdAt instanceof Date) ||
+        !Number.isFinite(createdAt.getTime()) ||
+        !(updatedAt instanceof Date) ||
+        !Number.isFinite(updatedAt.getTime())
+      ) {
+        throw RastaError.internal('Invalid created offer');
+      }
 
       await tx.offerPriceHistory.create({
         data: {
@@ -277,46 +403,75 @@ export class CatalogueService {
       }
 
       // The last statement: the offer and its completed key commit together.
-      const view = toOfferView(created);
-      await record?.(tx, view);
+      const view = toSellerOfferView(created);
+      await record?.(tx, view, offerReceiptId(dto, view));
       return view;
     });
   }
 
   /**
-   * Reprices an offer, or changes what is available.
-   *
-   * The version is incremented and a history row written in the same
-   * transaction. That pair is what makes "which price did this order agree to"
-   * answerable years later: an `OrderLine` records the version, and this table
-   * says what that version cost.
-   *
-   * **Orders already placed are untouched.** They copied the price at
-   * placement (ADR-037 § 5), so a supplier cannot reprice work already sold.
+   * Price and lead time together define the buyer's quote. Each new version
+   * needs its own price snapshot for the OrderLine foreign key, even when
+   * only delivery changes. Placed orders retain their original price and
+   * promised delivery date (ADR-037 § 5, ADR-052 § 1-a).
    */
   async updateOffer(
     offerId: string,
     dto: UpdateOfferPriceDto,
-    record?: RecordResponse<OfferView>,
-  ): Promise<OfferView> {
+    record?: RecordResponse<SellerOfferView>,
+  ): Promise<SellerOfferView> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
       // Locked before it is read (Codex #115 R1-1). Every field compared
       // below — and the `previousStatus` an audit record names — comes from
       // this snapshot, which no concurrent update can change until this
-      // transaction ends. Read unlocked, a withdrawal committed by somebody
-      // else in between was reported as this caller's change. The lock is
-      // taken by id alone, before the owner check, and holds nothing a
-      // stranger could learn from.
-      await tx.$executeRaw`SELECT 1 FROM "offer" WHERE id = ${offerId} FOR UPDATE`;
+      // transaction ends. Suppliers only lock rows within their tenant.
+      const owner = hasPlatformScope() ? undefined : getOrganizationId();
+      const scope = owner === undefined ? Prisma.empty : Prisma.sql`AND organization_id = ${owner}`;
+      await tx.$executeRaw`SELECT 1 FROM "offer" WHERE id = ${offerId} ${scope} FOR UPDATE`;
 
-      const existing = await runUnscoped('an offer is located before its owner is checked', () =>
-        tx.offer.findUnique({ where: { id: offerId } }),
+      const existing = await runUnscoped(
+        'platform operators may manage offers across tenants',
+        () =>
+          tx.offer.findUnique({
+            where: owner === undefined ? { id: offerId } : { id: offerId, organizationId: owner },
+          }),
       );
-      if (!existing) throw RastaError.notFound('Offer', offerId);
+      assertTargetOffer(existing, offerId);
 
-      assertOfferOwner(existing);
+      // Price and delivery share the buyer's quote version. Even a price that
+      // has returned to its original value belongs to a different quote.
+      const editsTerms = dto.unitPriceMinor !== undefined || dto.leadTimeDays !== undefined;
+      if (
+        (editsTerms || dto.expectedVersion !== undefined) &&
+        dto.expectedVersion !== existing.version
+      ) {
+        const message = 'The offer terms changed. Review the current offer before editing.';
+        throw new RastaError('CONFLICT', message, {
+          details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message }],
+        });
+      }
+
+      // Compare under the same row lock as reservations and restorations, before
+      // even a no-op. A previously observed quantity can recur after cancellation.
+      // Publication advances the revision without changing the quote version.
+      // An edit reviewed on a draft must never apply to a newly live offer.
+      const publishing = dto.status === 'PUBLISHED';
+      const checkRevision =
+        publishing ||
+        editsTerms ||
+        dto.availableQuantity !== undefined ||
+        dto.expectedRevision !== undefined;
+      if (
+        (publishing && existing.status !== 'DRAFT') ||
+        (checkRevision && dto.expectedRevision !== existing.updatedAt.toISOString())
+      ) {
+        const message = 'The offer changed. Review the current offer before editing.';
+        throw new RastaError('CONFLICT', message, {
+          details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message }],
+        });
+      }
 
       const nextPrice =
         dto.unitPriceMinor !== undefined ? BigInt(dto.unitPriceMinor) : existing.unitPriceMinor;
@@ -337,13 +492,13 @@ export class CatalogueService {
       // (Codex #115 R1-2) — not even `updatedBy`/`updatedAt`, and not a
       // re-publication of terms nobody changed.
       if (changedFields.length === 0) {
-        const unchanged = toOfferView(existing);
-        await record?.(tx, unchanged);
+        const unchanged = toSellerOfferView(existing);
+        await record?.(tx, unchanged, offerReceiptId(dto, unchanged));
         return unchanged;
       }
 
-      const repriced = changedFields.includes('unitPriceMinor');
-      const nextVersion = repriced ? existing.version + 1 : existing.version;
+      const termsChanged =
+        changedFields.includes('unitPriceMinor') || changedFields.includes('leadTimeDays');
       const willPublish = nextStatus === 'PUBLISHED';
       const publishedAt =
         willPublish && !existing.publishedAt
@@ -352,31 +507,35 @@ export class CatalogueService {
             ? null
             : existing.publishedAt;
 
-      // `assertOfferOwner` above has already decided who may write this row,
-      // and for a platform operator that decision is deliberately *not* the
-      // owning organization (access.ts, `hasPlatformScope`). The tenant guard
-      // cannot see that decision, so an operator's write would be scoped to
-      // their own organization, match nothing, and surface as a 500 — the
-      // exemption would exist in the check and be unreachable in practice.
-      // The crossing is narrow: one row, located by its own id, whose owner
-      // was checked a few lines above.
+      const data = {
+        ...(changedFields.includes('unitPriceMinor') ? { unitPriceMinor: nextPrice } : {}),
+        ...(termsChanged ? { version: existing.version + 1 } : {}),
+        ...(changedFields.includes('availableQuantity')
+          ? { availableQuantity: dto.availableQuantity }
+          : {}),
+        ...(changedFields.includes('leadTimeDays') ? { leadTimeDays: dto.leadTimeDays } : {}),
+        ...(changedFields.includes('status') ? { status: nextStatus } : {}),
+        publishedAt,
+        // Like OrderRepository, advance at least one TIMESTAMP(3) tick
+        // even on same-millisecond writes or clock skew.
+        updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
+        updatedBy: actor,
+      } satisfies Prisma.OfferUncheckedUpdateInput;
+      // Include unchanged terms from the locked row, even on a stock-only edit.
+      const expected = { ...existing, ...data };
+      // An authorized operator can edit another seller's offer. Scope the write
+      // to the verified owner in both cases, even across the tenant guard.
       const updated = await runUnscoped('the offer owner was checked before this write', () =>
         tx.offer.update({
-          where: { id: offerId },
-          data: {
-            ...(repriced ? { unitPriceMinor: nextPrice, version: nextVersion } : {}),
-            ...(changedFields.includes('availableQuantity')
-              ? { availableQuantity: dto.availableQuantity }
-              : {}),
-            ...(changedFields.includes('leadTimeDays') ? { leadTimeDays: dto.leadTimeDays } : {}),
-            ...(changedFields.includes('status') ? { status: nextStatus } : {}),
-            publishedAt,
-            updatedBy: actor,
-          },
+          where: { id: offerId, organizationId: existing.organizationId },
+          data,
         }),
       );
+      if (!isDeepStrictEqual({ ...updated }, expected)) {
+        throw RastaError.internal('Invalid updated offer');
+      }
 
-      if (repriced) {
+      if (termsChanged) {
         // Owned by the supplier whose offer it records, never by whoever
         // changed it — the history is the offer's, and an operator correction
         // must not file a row under the operator's organization.
@@ -386,9 +545,9 @@ export class CatalogueService {
               id: newId(ID_PREFIX.priceHistory),
               organizationId: existing.organizationId,
               offerId,
-              version: nextVersion,
-              unitPriceMinor: nextPrice,
-              currency: existing.currency,
+              version: updated.version,
+              unitPriceMinor: updated.unitPriceMinor,
+              currency: updated.currency,
               changedBy: actor,
             },
           }),
@@ -445,42 +604,166 @@ export class CatalogueService {
         });
       }
 
-      const view = toOfferView(updated);
-      await record?.(tx, view);
+      const view = toSellerOfferView(updated);
+      await record?.(tx, view, offerReceiptId(dto, view));
       return view;
     });
   }
 
-  /**
-   * The replay guard of `POST /v1/products` (#253): the product a stored
-   * response names must still be readable by the caller, by `getProduct`'s
-   * rule as it is now — otherwise its 404, never the stored body.
-   */
-  async assertProductReplayVisible(productId: string): Promise<void> {
-    await this.getProduct(productId);
+  async assertProductReplayVisible(
+    dto: CreateProductDto,
+    receipt: ProductView,
+    resultId: string | undefined,
+  ): Promise<void> {
+    assertNotAuditor();
+    // Reject unbound or substituted receipts before using their ID in a query.
+    if (resultId !== hashCallerRequest({ dto, receipt })) throw invalidReplay();
+    const expected = {
+      ...dto,
+      id: receipt.id,
+      description: dto.description ?? null,
+      status: 'ACTIVE',
+    };
+    if (!isDeepStrictEqual(receipt, expected)) throw invalidReplay();
+
+    // Catalogue reads are public across tenants. Creation always belongs to
+    // the original actor in the active organization, including for operators.
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.product.findUnique({
+      where: { id: receipt.id, organizationId },
+    });
+    assertActiveProduct(row, receipt.id);
+    if (
+      row.organizationId !== organizationId ||
+      row.createdBy !== (getContext().userId ?? SERVICE_NAME) ||
+      !isDeepStrictEqual(toProductView(row), receipt)
+    )
+      throw invalidReplay();
   }
 
   /**
    * The replay guard of `POST /v1/offers` and `PATCH /v1/offers/{id}` (#253):
    * the object check `updateOffer` runs before it writes — the offer exists
    * (404) and `assertOfferOwner` passes by the caller's roles and organization
-   * as they are now (403 for the role, 404 for a stranger's offer). Nothing is
-   * locked or written and no state is checked.
+   * as they are now (403 for the role, 404 for a stranger's offer). A replay
+   * verifies the original outcome without repeating a transition or write.
    */
-  async assertOfferReplayVisible(offerId: string): Promise<void> {
-    const existing = await runUnscoped('an offer is located before its owner is checked', () =>
-      this.prisma.client.offer.findUnique({ where: { id: offerId } }),
-    );
-    if (!existing) throw RastaError.notFound('Offer', offerId);
+  async assertOfferReplayVisible(
+    offerId: string,
+    retry?: {
+      dto: CreateOfferDto | UpdateOfferPriceDto;
+      receipt: SellerOfferView;
+      resultId: string | undefined;
+    },
+  ): Promise<void> {
+    // Never use an unverified create receipt to select an offer, even for
+    // older completed keys that lack a result binding.
+    if (retry && retry.resultId !== offerReceiptId(retry.dto, retry.receipt)) throw invalidReplay();
 
-    assertOfferOwner(existing);
+    // Operators can edit across tenants, but always create in their own organization.
+    const verify = retry !== undefined;
+    const creating = retry && 'productId' in retry.dto;
+    const where =
+      !creating && hasPlatformScope()
+        ? { id: offerId }
+        : { id: offerId, organizationId: getOrganizationId() };
+    const existing = await runUnscoped(
+      'platform operators may also manage offers across tenants',
+      () =>
+        this.prisma.client.offer.findUnique({
+          where,
+          select: {
+            id: true,
+            organizationId: true,
+            createdBy: verify,
+            productId: verify,
+            minimumQuantity: verify,
+            unitPriceMinor: verify,
+            currency: verify,
+            availableQuantity: verify,
+            leadTimeDays: verify,
+            status: verify,
+            version: verify,
+            updatedAt: verify,
+          },
+        }),
+    );
+    assertTargetOffer(existing, offerId);
+    if (!retry) return;
+    const { dto, receipt } = retry;
+    const actor = getContext().userId ?? SERVICE_NAME;
+    const current = toSellerOfferView(existing);
+    if (
+      receipt.id !== current.id ||
+      receipt.supplierOrganizationId !== current.supplierOrganizationId ||
+      receipt.productId !== current.productId ||
+      receipt.currency !== current.currency ||
+      receipt.minimumQuantity !== current.minimumQuantity ||
+      receipt.version > current.version ||
+      receipt.revision > current.revision ||
+      (receipt.revision === current.revision && !isDeepStrictEqual(receipt, current)) ||
+      (receipt.version === current.version &&
+        (receipt.unitPriceMinor !== current.unitPriceMinor ||
+          receipt.leadTimeDays !== current.leadTimeDays)) ||
+      (creating &&
+        (existing.createdBy !== actor || existing.organizationId !== getOrganizationId()))
+    )
+      throw invalidReplay();
+    assertRequestedTerms(dto, receipt);
+
+    // A later quote can have a different price. Verify the original amount
+    // against its immutable seller-scoped snapshot (ADR-052), never a float.
+    const previous = 'expectedVersion' in dto ? dto.expectedVersion : undefined;
+    const bumped = previous !== undefined && receipt.version !== previous;
+    const history = await runUnscoped('price history of the authorized offer and supplier', () =>
+      this.prisma.client.offerPriceHistory.findMany({
+        where: {
+          organizationId: existing.organizationId,
+          offerId,
+          version: { in: bumped ? [previous, receipt.version] : [receipt.version] },
+        },
+        select: { version: true, unitPriceMinor: true, currency: true, changedBy: true },
+      }),
+    );
+    const quote = history.find((row) => row.version === receipt.version);
+    if (
+      !quote ||
+      quote.unitPriceMinor.toString() !== receipt.unitPriceMinor ||
+      quote.currency !== receipt.currency ||
+      (bumped && quote.changedBy !== actor)
+    )
+      throw invalidReplay();
+    if (bumped) {
+      const before = history.find((row) => row.version === previous);
+      if (!before || before.currency !== receipt.currency) throw invalidReplay();
+      const priceChanged = before.unitPriceMinor !== quote.unitPriceMinor;
+      if (priceChanged ? dto.unitPriceMinor === undefined : dto.leadTimeDays === undefined)
+        throw invalidReplay();
+    }
   }
 
   /** A supplier's own offers, in whatever state. */
-  async listOwnOffers(): Promise<OfferView[]> {
+  async listOwnOffers({ cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
-    const rows = await this.prisma.client.offer.findMany({ orderBy: { id: 'desc' }, take: 100 });
-    return rows.map(toOfferView);
+    const organizationId = getOrganizationId();
+    // Read the anchor and one extra row in the same tenant-scoped snapshot.
+    // A missing or foreign ID must never act as a range boundary.
+    const start = cursor ? 1 : 0;
+    const end = start + limit;
+    const rows = await this.prisma.client.offer.findMany({
+      where: { organizationId, ...(cursor && { id: { lte: cursor } }) },
+      orderBy: { id: 'desc' },
+      take: end + 1,
+    });
+    if (cursor && (rows[0]?.id !== cursor || rows[0].organizationId !== organizationId)) {
+      throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
+    }
+    // The lookahead affects nextCursor even though it is never projected.
+    if (rows.some((row) => row.organizationId !== organizationId)) {
+      throw RastaError.internal('Invalid seller offer page');
+    }
+    const items = rows.slice(start, end).map(toSellerOfferView);
+    return { items, nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null };
   }
 }
 
@@ -518,6 +801,71 @@ type ProductRow = {
   status: string;
 };
 
+function assertActiveProduct(row: ProductRow | null, id: string): asserts row is ProductRow {
+  if (!row || row.status !== 'ACTIVE') throw RastaError.notFound('Product', id);
+}
+
+function assertComparisonProduct(
+  product: Pick<ProductRow, 'id' | 'status' | 'kind'>,
+  productId: string,
+  expectedKind?: string,
+): void {
+  if (
+    product?.id !== productId ||
+    product.status !== 'ACTIVE' ||
+    (product.kind !== 'GOOD' && product.kind !== 'SERVICE') ||
+    (expectedKind !== undefined && product.kind !== expectedKind)
+  ) {
+    throw RastaError.internal('Invalid comparison product');
+  }
+}
+
+function assertPublishedOffer(row: OfferRow, productId: string): void {
+  if (row.productId !== productId || row.status !== 'PUBLISHED') {
+    throw RastaError.internal('Invalid comparison offer');
+  }
+}
+
+function assertRequestedTerms(
+  dto: CreateOfferDto | UpdateOfferPriceDto,
+  receipt: SellerOfferView,
+): void {
+  if (
+    (dto.unitPriceMinor !== undefined &&
+      BigInt(dto.unitPriceMinor).toString() !== receipt.unitPriceMinor) ||
+    (dto.availableQuantity !== undefined && dto.availableQuantity !== receipt.availableQuantity) ||
+    (dto.leadTimeDays !== undefined && dto.leadTimeDays !== receipt.leadTimeDays)
+  )
+    throw invalidReplay();
+  if ('productId' in dto) {
+    if (
+      receipt.version !== 1 ||
+      receipt.productId !== dto.productId ||
+      receipt.currency !== dto.currency ||
+      receipt.minimumQuantity !== dto.minimumQuantity ||
+      receipt.status !== (dto.publish ? 'PUBLISHED' : 'DRAFT')
+    )
+      throw invalidReplay();
+    return;
+  }
+
+  if (dto.status !== undefined && receipt.status !== dto.status) throw invalidReplay();
+  const editsTerms = dto.unitPriceMinor !== undefined || dto.leadTimeDays !== undefined;
+  const expected = dto.expectedVersion;
+  const bumped = expected !== undefined && receipt.version !== expected;
+  if (bumped && (!editsTerms || receipt.version !== expected + 1)) throw invalidReplay();
+  if (dto.expectedRevision === undefined) return;
+  // Publication and a new quote always advance the revision. Resubmitting
+  // unchanged terms alone is a no-op, while stock/status may change independently.
+  const advanced = receipt.revision > dto.expectedRevision;
+  if (
+    receipt.revision < dto.expectedRevision ||
+    (!advanced && (bumped || dto.status === 'PUBLISHED')) ||
+    (advanced && !bumped && dto.availableQuantity === undefined && dto.status === undefined)
+  )
+    throw invalidReplay();
+}
+
 type OfferRow = {
   id: string;
   organizationId: string;
@@ -531,7 +879,40 @@ type OfferRow = {
   version: number;
 };
 
-export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView {
+function fitsDirectOrder(
+  row: OfferRow,
+  kind: ProductRow['kind'],
+  buyerOrganizationId: string,
+): boolean {
+  return (
+    kind === 'GOOD' &&
+    row.organizationId !== buyerOrganizationId &&
+    row.minimumQuantity >= 1 &&
+    row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
+    row.availableQuantity >= row.minimumQuantity &&
+    row.unitPriceMinor * BigInt(row.minimumQuantity) <= MAX_AMOUNT_MINOR
+  );
+}
+
+function comparisonOffers(
+  rows: readonly OfferRow[],
+  kind: ProductRow['kind'],
+  buyerOrganizationId: string,
+  eligible: ReadonlySet<string>,
+): OfferView[] {
+  const available: OfferView[] = [];
+  const unavailable: OfferView[] = [];
+  for (const row of rows) {
+    const qualified =
+      eligible.has(row.organizationId) && fitsDirectOrder(row, kind, buyerOrganizationId);
+    const view = toOfferView(row);
+    if (qualified) available.push({ ...view, supplierQualification: 'QUALIFIED' });
+    else unavailable.push(view);
+  }
+  return available.concat(unavailable);
+}
+
+export function toProductView(row: ProductRow): ProductView {
   return {
     id: row.id,
     sku: row.sku,
@@ -541,11 +922,14 @@ export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView
     kind: row.kind,
     unit: row.unit,
     status: row.status,
-    ...(offers ? { offers: offers.map(toOfferView) } : {}),
   };
 }
 
-export function toOfferView(row: OfferRow): OfferView {
+function toSellerOfferView(row: OfferRow & { updatedAt: Date }): SellerOfferView {
+  return { ...toOfferView(row), revision: row.updatedAt.toISOString() };
+}
+
+export function toOfferView(row: OfferRow): Omit<SellerOfferView, 'revision'> {
   return {
     id: row.id,
     productId: row.productId,

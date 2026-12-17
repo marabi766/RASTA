@@ -102,7 +102,12 @@ async function attempt(transactionId: string, form: FormData): Promise<DisputeFo
   if (!request) return { kind: 'REFUSED', reason: 'COMMAND' };
 
   const { command } = request;
-  const result = await issueDisputeCommand(session, transactionId, request, submissionId);
+  const result = await issueDisputeCommand(
+    session,
+    transactionId,
+    { ...request, partyTag: replay.partyTag },
+    submissionId,
+  );
 
   switch (result.kind) {
     case 'CREATED':

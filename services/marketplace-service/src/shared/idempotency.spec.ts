@@ -25,7 +25,11 @@ const sameRequest = (body: unknown): string =>
   new IdempotencyStore(null as unknown as PrismaService, ENV).hash(body);
 
 /** A guard that lets every replay through. */
-const stillVisible = (): Promise<void> => Promise.resolve();
+const stillVisible = async (stored: unknown): Promise<{ id: string }> => {
+  if (!stored || typeof stored !== 'object' || !('id' in stored) || typeof stored.id !== 'string')
+    throw new Error('Invalid receipt');
+  return { id: stored.id };
+};
 
 /**
  * A claim-side statement runs in a short transaction of its own, its lock
@@ -600,14 +604,14 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
   }
 
   it('a replay runs nothing and stores nothing, once the guard has seen the stored response', async () => {
-    const { store, idempotencyKey } = storeReplaying({ id: 'ORD_STORED' });
+    const { store, idempotencyKey } = storeReplaying({ id: 'ORD_STORED', private: 'SENTINEL' });
     const work = jest.fn();
     const guard = jest.fn(stillVisible);
 
     await expect(
       asTenant(() => store.execute('POST /v1/products', 'K', {}, 201, work, guard)),
     ).resolves.toEqual({ result: { id: 'ORD_STORED' }, executed: false });
-    expect(guard).toHaveBeenCalledWith({ id: 'ORD_STORED' });
+    expect(guard).toHaveBeenCalledWith({ id: 'ORD_STORED', private: 'SENTINEL' });
     expect(work).not.toHaveBeenCalled();
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
     expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
@@ -637,7 +641,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
   it('does not trust result IDs inside the view and returns only the projection', async () => {
     const view = { id: 'OFFER_STORED', resultId: 'UNBOUND', response: 'SENTINEL-price' };
     const { store } = storeReplaying(view, 200);
-    const guard = jest.fn(async ({ id }: { id: string }) => ({ id }));
+    const guard = jest.fn(stillVisible);
     await expect(
       asTenant(() => store.execute('PATCH /v1/offers/:id', 'K', {}, 200, jest.fn(), guard)),
     ).resolves.toStrictEqual({ result: { id: 'OFFER_STORED' }, executed: false });
@@ -650,6 +654,15 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
   const view = { id: 'ORD_1', status: 'DISPUTED' };
   const original = 'DSP_ORIGINAL';
   type Row = Record<string, unknown>;
+
+  // Recorded by cf0453a with this synthetic request. A writer and reader
+  // changing their hash inputs together must still break this test.
+  const checksum = '29e3d1fc1348452bb291fabefcee0b0ef91475123d74ad6507b61f0c55e5fe24';
+
+  function useEnvelope(row: Row): void {
+    row.claimToken = '00000000-0000-4000-8000-000000000001';
+    row.responseBody = { recordedResponse: view, resultId: original, resultBinding: checksum };
+  }
 
   function dispute() {
     // Deliberately return the same completion even for a crossed lookup.
@@ -673,9 +686,18 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
       return view;
     });
     const guard = jest.fn(
-      async (stored: typeof view, resultId?: string): Promise<typeof view | void> => {
+      async (stored: unknown, resultId?: string): Promise<typeof view> => {
         if (resultId !== original) throw RastaError.notFound('Dispute', original);
-        return { id: stored.id, status: stored.status };
+        const { id } = await stillVisible(stored);
+        if (
+          !stored ||
+          typeof stored !== 'object' ||
+          !('status' in stored) ||
+          stored.status !== view.status
+        ) {
+          throw RastaError.internal('Invalid dispute receipt');
+        }
+        return { id, status: view.status };
       },
     );
     const invoke = ({
@@ -714,16 +736,13 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
   it('reauthorizes the original dispute after reopening, strips private fields and signals once', async () => {
     const { invoke, stored, completion, guard, signal, work, idempotencyKey } = dispute();
     await expect(invoke()).resolves.toStrictEqual({ result: view, executed: true });
-    // Recorded by cf0453a with this synthetic request. A writer and reader
-    // changing their hash inputs together must still break this test.
     expect(stored()).toMatchObject({
       requestHash: '90bc1c6256a1b2bc38a84cd2a1352db9116292ecd621322cd46e286a9e78247b',
-      responseBody: {
-        recordedResponse: view,
-        resultId: original,
-        resultBinding: '29e3d1fc1348452bb291fabefcee0b0ef91475123d74ad6507b61f0c55e5fe24',
-      },
+      claimToken: 'result:v2:' + original + ':' + checksum,
+      responseBody: view,
     });
+    await expect(invoke()).resolves.toStrictEqual({ result: view, executed: false });
+    useEnvelope(stored());
     const reopened = {
       ...view,
       currentDisputeId: 'DSP_LATER',
@@ -736,11 +755,34 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
     const denied = RastaError.notFound('Dispute', original);
     guard.mockRejectedValueOnce(denied);
     await expect(invoke()).rejects.toBe(denied);
-    guard.mockResolvedValueOnce(undefined);
+    guard.mockResolvedValueOnce(undefined as never);
     await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(signal).toHaveBeenCalledTimes(1);
     expect(work).toHaveBeenCalledTimes(1);
     expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a legacy result token alone and rejects conflicting or damaged evidence', async () => {
+    const { invoke, stored, guard, work, signal } = dispute();
+    await invoke();
+    const row = stored();
+    const digest = hashRequestBody({
+      organizationId: 'ORG_A',
+      endpoint,
+      key: RAW_KEY,
+      resultId: original,
+    });
+    const token = 'result:v1:' + original + ':' + digest;
+    row.claimToken = token;
+    await expect(invoke()).resolves.toStrictEqual({ result: view, executed: false });
+    row.claimToken = token + 'x';
+    await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    useEnvelope(row);
+    row.claimToken = token;
+    await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(work).toHaveBeenCalledTimes(1);
+    expect(signal).toHaveBeenCalledTimes(1);
   });
 
   it.each(['plain view', 'bound response'])(
@@ -749,6 +791,7 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
       const { invoke, stored, guard, signal, work, idempotencyKey } = dispute();
       await invoke();
       const row = stored();
+      if (format === 'bound response') useEnvelope(row);
       const nonce = row.claimToken;
       if (format === 'plain view') {
         row.responseBody = { ...view, resultId: original, unitPriceMinor: '900' };
@@ -772,8 +815,10 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
   it.each([{ organizationId: 'ORG_B' }, { route: endpoint + '/resolve' }, { key: 'K2' }])(
     'rejects a completion copied across %j before authorization',
     async (change) => {
-      const { invoke, guard, signal, work, idempotencyKey } = dispute();
+      const { invoke, stored, guard, signal, work, idempotencyKey } = dispute();
       await invoke();
+      await expect(invoke(change)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      useEnvelope(stored());
       await expect(invoke(change)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       expect(idempotencyKey.findUnique).toHaveBeenCalledWith({
         where: {
@@ -801,6 +846,7 @@ describe('IdempotencyStore.execute — dispute result identity', () => {
       await expect(invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     }
     stored().responseStatus = 200;
+    useEnvelope(stored());
     const valid = completion();
     for (const change of [
       { resultId: 'DSP_LATER' },

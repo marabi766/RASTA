@@ -21,7 +21,8 @@ import {
 
 import { financialReader, transactionDimensions, transactionIdentity } from './financial-read';
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { sessionAuthority, tenantCredential } from './session-organization';
+import { disputePartyTag } from './dispute-replay';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -70,8 +71,8 @@ export type { ReadResult };
 // Bound the input before amountMinorSchema converts digits to bigint.
 const minorUnits = z
   .string()
-  .max(MAX_AMOUNT_MINOR.toString().length)
-  .regex(/^(0|[1-9]\d*)$/)
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true })
   .pipe(amountMinorSchema);
 
 const transactionFields = transactionIdentity.extend({
@@ -155,14 +156,16 @@ export async function fetchTransaction(
     });
 
     const parsed = transactionSchema.safeParse(response.data);
-    if (
-      !parsed.success ||
-      parsed.data.id !== transactionId ||
-      (!reader.canReadAnyTransactionDetail &&
-        parsed.data.organizationId !== reader.organizationId &&
-        parsed.data.counterpartyOrganizationId !== reader.organizationId)
-    ) {
+    if (!parsed.success || parsed.data.id !== transactionId) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
+    // Mirror assertTransactionVisible even when the gateway answered 200.
+    if (
+      !reader.canReadAnyTransactionDetail &&
+      parsed.data.organizationId !== reader.organizationId &&
+      parsed.data.counterpartyOrganizationId !== reader.organizationId
+    ) {
+      return { kind: 'NOT_FOUND' };
     }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
@@ -189,8 +192,22 @@ export interface DisputeViewer {
    * could not be read.
    */
   readonly roles: readonly string[] | null;
-  /** The organization the request resolves to — the token's `org_id`, the one the service compares. */
+  /** The session's pinned organization, sent with the gateway request. */
   readonly organizationId: string | null;
+}
+
+function canActForPayer(
+  viewer: DisputeViewer | null,
+  payer: string,
+  command: DisputeCommand,
+): boolean {
+  if (!viewer?.organizationId || !viewer.roles) return false;
+  const { roles } = viewer;
+  return (
+    !roles.includes(NEVER_ROLE) &&
+    DISPUTE_COMMAND_ROLES[command].some((role) => roles.includes(role)) &&
+    (viewer.organizationId === payer || PLATFORM_ROLES.some((role) => roles.includes(role)))
+  );
 }
 
 /**
@@ -211,8 +228,7 @@ export interface DisputeViewer {
  * gets one, so a disputed transaction without it is a view this portal cannot
  * bind a decision to.
  *
- * Roles that could not be read offer nothing: a form that leads to a refusal is
- * the worse mistake, and the page still shows the transaction.
+ * Offer no commands when the viewer's roles cannot be established.
  */
 export function disputeCommandsFor(
   transaction: Pick<
@@ -228,17 +244,12 @@ export function disputeCommandsFor(
   viewer: DisputeViewer,
 ): readonly DisputeCommand[] {
   if (!transactionDimensions.safeParse(transaction).success) return [];
-  const { roles } = viewer;
-  if (roles === null || roles.includes(NEVER_ROLE)) return [];
   if (disputedThroughOrder(transaction) !== null) return [];
-  const platform = PLATFORM_ROLES.some((role) => roles.includes(role));
-  const commitsPayer = platform || viewer.organizationId === transaction.organizationId;
 
   return DISPUTE_COMMANDS.filter(
     (command) =>
       DISPUTE_FROM_STATES[command].includes(transaction.status) &&
-      DISPUTE_COMMAND_ROLES[command].some((role) => roles.includes(role)) &&
-      commitsPayer &&
+      canActForPayer(viewer, transaction.organizationId, command) &&
       // A resolution must name the dispute it decides; with none to name, none is offered.
       (command !== 'RESOLVE_DISPUTE' || transaction.disputeId !== null),
   );
@@ -345,7 +356,7 @@ export function boundDisputeRequest(
   disputeId: string | null,
 ): DisputeCommandRequest | null {
   if (request.command !== 'RESOLVE_DISPUTE') return request;
-  if (disputeId === null) return null;
+  if (!disputeId?.trim()) return null;
   return { ...request, body: { ...request.body, disputeId } };
 }
 
@@ -368,15 +379,35 @@ export const DISPUTE_FIELD_MAPPING: FieldMapping<DisputeField> = {
   fallback: 'این درخواست پذیرفته نشد. صفحه را تازه کنید و وضعیت تراکنش را ببینید.',
 };
 
-/**
- * What a confirmed answer must look like: this transaction, in a state the
- * command leads to. A replay answers with the stored result, which is that same
- * state, so a 2xx that shows anything else cannot be told from "maybe" and is
- * unconfirmed (`writeThroughGateway`).
- */
-const answerSchema = (transactionId: string, command: DisputeCommand) =>
-  transactionDimensions
-    .extend({ id: z.literal(transactionId), status: z.enum(DISPUTE_TARGET_STATES[command]) })
+type DisputeWrite = DisputeCommandRequest & { readonly partyTag?: string | undefined };
+
+/** Fresh and stored answers must prove the same parties and the same decision. */
+const answerSchema = (
+  session: WebSession,
+  transactionId: string,
+  request: DisputeWrite,
+  submissionId: string,
+) =>
+  transactionIdentity
+    .extend({
+      id: z.literal(transactionId),
+      status: z.enum(DISPUTE_TARGET_STATES[request.command]),
+      disputeId: z.string().regex(/\S/),
+      resolvedDisputeId: z.string().regex(/\S/).nullable(),
+    })
+    .refine((answer) => {
+      if (
+        !canActForPayer(sessionAuthority(session), answer.organizationId, request.command) ||
+        request.partyTag !== disputePartyTag(submissionId, answer)
+      )
+        return false;
+      // A reopened dispute may still name the previous resolution (D-060).
+      if (request.command === 'DISPUTE') return answer.disputeId !== answer.resolvedDisputeId;
+      return (
+        answer.disputeId === request.body.disputeId &&
+        answer.resolvedDisputeId === request.body.disputeId
+      );
+    })
     .transform(({ id, status }) => ({ id, status }));
 
 export type DisputeCommandResult = Exclude<
@@ -387,7 +418,7 @@ export type DisputeCommandResult = Exclude<
 export async function issueDisputeCommand(
   session: WebSession,
   transactionId: string,
-  request: DisputeCommandRequest,
+  request: DisputeWrite,
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<DisputeCommandResult> {
@@ -395,7 +426,7 @@ export async function issueDisputeCommand(
     path: `/v1/transactions/${encodeURIComponent(transactionId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    schema: answerSchema(transactionId, request.command),
+    schema: answerSchema(session, transactionId, request, submissionId),
     mapping: DISPUTE_FIELD_MAPPING,
     fetchImpl,
   });

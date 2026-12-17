@@ -120,7 +120,7 @@ describe('enrichOpenApiDocument', () => {
       enriched.paths['/v1/commissions/rules/{id}']?.patch,
     ]) {
       expect(operation?.parameters).toContainEqual(
-        expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false }),
+        expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true }),
       );
       expect(operation?.responses['409']).toHaveProperty(['headers', 'Retry-After']);
     }
@@ -166,10 +166,9 @@ describe('enrichOpenApiDocument', () => {
   it.each([
     ['/v1/rewards/rules', 'post', '201'],
     ['/v1/rewards/rules/{id}', 'patch', '200'],
-  ])('publishes %s %s as idempotent, with its key’s errors', (path, method, status) => {
-    // The service requires the key itself: the gateway's `rewards` prefix
-    // does not (api-gateway routes.ts), so it is this document that tells a
-    // client a retry is safe only with one.
+    ['/v1/commissions/rules', 'post', '201'],
+    ['/v1/commissions/rules/{id}', 'patch', '200'],
+  ] as const)('publishes idempotency headers and errors for %s %s', (path, method, status) => {
     const document = emptyDocument();
     document.paths = { [path]: { [method]: nest(status) } } as never;
 

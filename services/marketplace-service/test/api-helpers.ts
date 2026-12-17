@@ -15,6 +15,7 @@ import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka
 import { OrderSagaWorker } from '../src/temporal/worker';
 import { OrderSagaClient } from '../src/temporal/saga.client';
 import { databaseUrl } from './helpers';
+import { startOrderUpstreams, type OrderUpstreams } from './order-upstreams';
 import { startInventoryFake, type InventoryFake } from './inventory-fake';
 
 /**
@@ -76,6 +77,7 @@ export interface ApiHarness {
   publisher: InMemoryEventPublisher;
   /** inventory-service's dispatch-fence routes, on a real port (`inventory-fake.ts`). */
   inventory: InventoryFake;
+  upstreams: OrderUpstreams;
   close(): Promise<void>;
 }
 
@@ -140,7 +142,8 @@ export function supplier(organizationId: string): string {
  * (docs/24 Q-136) — {@link unionAdmin}, `dispute-decision-authority.int-spec.ts`.
  */
 export function platformAdmin(organizationId = 'ORG-APITEST-PLATFORM'): string {
-  return actor(organizationId, ['SYSTEM_ADMIN']);
+  // Global roles alone do not constitute an active organizational membership.
+  return actor(organizationId, ['SYSTEM_ADMIN', 'DRIVER']);
 }
 
 /** A union administrator acting for `organizationId` — its union. */
@@ -240,16 +243,44 @@ const inertWorker = {
   stop: async () => undefined,
 };
 
-export async function startApi(): Promise<ApiHarness> {
+export async function startApi(eligibleSupplier?: string | readonly string[]): Promise<ApiHarness> {
   applyEnvironment();
   // The owner of a return's goods, asked before an AUTHORIZED return is cancelled and when a
   // dispatch reservation is reconciled (Q-133 (9)): a stand-in on a real port that verifies this
   // run's internal tokens and, unless a suite says otherwise, holds no shipment. A short deadline,
   // so the suite proving a silent inventory refuses does not wait the default two seconds.
   const inventory = await startInventoryFake(INTERNAL_SECRET);
-  process.env.INVENTORY_SERVICE_URL = inventory.url;
-  process.env.MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS = '500';
+  let upstreams: OrderUpstreams | undefined;
+  const previous = {
+    RASTA_PROVINCE_PROFILE: process.env.RASTA_PROVINCE_PROFILE,
+    INVENTORY_SERVICE_URL: process.env.INVENTORY_SERVICE_URL,
+    MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS: process.env.MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS,
+    SUPPLIER_SERVICE_URL: process.env.SUPPLIER_SERVICE_URL,
+    ECONOMIC_SERVICE_URL: process.env.ECONOMIC_SERVICE_URL,
+  };
+  try {
+    upstreams = await startOrderUpstreams(INTERNAL_SECRET, eligibleSupplier);
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    });
+    process.env.INVENTORY_SERVICE_URL = inventory.url;
+    process.env.MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS = '500';
+    process.env.SUPPLIER_SERVICE_URL = upstreams.url;
+    process.env.ECONOMIC_SERVICE_URL = upstreams.url;
+    return await bootApi(inventory, upstreams);
+  } catch (error) {
+    await Promise.all([inventory.close(), upstreams?.close()]);
+    throw error;
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 
+async function bootApi(inventory: InventoryFake, upstreams: OrderUpstreams): Promise<ApiHarness> {
   const publisher = new InMemoryEventPublisher();
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -301,9 +332,13 @@ export async function startApi(): Promise<ApiHarness> {
     prisma: moduleRef.get(PrismaService),
     publisher,
     inventory,
+    upstreams,
     close: async () => {
-      await app.close();
-      await inventory.close();
+      try {
+        await app.close();
+      } finally {
+        await Promise.all([inventory.close(), upstreams.close()]);
+      }
     },
   };
 }

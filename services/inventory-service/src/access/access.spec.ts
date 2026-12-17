@@ -18,6 +18,7 @@ function env(overrides: NodeJS.ProcessEnv = {}): InventoryEnv {
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: 'a-throwaway-value-used-only-by-this-spec-32',
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_inventory?schema=public',
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['inventory'] }),
     ...overrides,
   });
 }

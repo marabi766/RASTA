@@ -38,7 +38,7 @@ describe('available actions, along a real order lifecycle', () => {
   const strangerOrg = apiTenant('AVA-OTH');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 

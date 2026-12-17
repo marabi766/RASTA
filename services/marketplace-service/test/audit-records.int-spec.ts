@@ -252,8 +252,8 @@ describe('L7-14 audit records (real database)', () => {
 
   it('attributes a concurrent withdrawal to its own author, not to the update that waited', async () => {
     // Codex #115 R1-1. A withdraws and is held at its outbox write; B changes
-    // the stock. B must wait for A, then report only its own change.
-    const { offerId } = await publishOffer(wiring, org.supplier);
+    // the stock. B must wait for A, refresh, then report only its own change.
+    const { offerId, revision } = await publishOffer(wiring, org.supplier);
 
     let reached!: () => void;
     let release!: () => void;
@@ -273,7 +273,7 @@ describe('L7-14 audit records (real database)', () => {
       await atGate;
 
       const restocking = asSupplier(() =>
-        wiring.catalogue.updateOffer(offerId, { availableQuantity: 3 }),
+        wiring.catalogue.updateOffer(offerId, { availableQuantity: 3, expectedRevision: revision }),
       );
       const marker = Symbol('pending');
       const raced = await Promise.race([
@@ -283,9 +283,16 @@ describe('L7-14 audit records (real database)', () => {
       expect(raced).toBe(marker); // blocked on the offer lock
 
       release();
-      await withdrawing;
-      await restocking;
+      const withdrawn = await withdrawing;
+      await expect(restocking).rejects.toMatchObject({ code: 'CONFLICT' });
+      await asSupplier(() =>
+        wiring.catalogue.updateOffer(offerId, {
+          availableQuantity: 3,
+          expectedRevision: withdrawn.revision,
+        }),
+      );
     } finally {
+      release();
       spy.mockRestore();
     }
 
@@ -318,6 +325,7 @@ describe('L7-14 audit records (real database)', () => {
         wiring.catalogue.updateOffer(offerId, {
           status: 'WITHDRAWN',
           availableQuantity: before.availableQuantity,
+          expectedRevision: before.updatedAt.toISOString(),
         }),
     );
 

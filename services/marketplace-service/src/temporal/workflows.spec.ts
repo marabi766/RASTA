@@ -1,3 +1,4 @@
+import { uncachedSagaStep } from '../../test/fixtures/uncached-saga-step';
 import { createTemporalTestEnvironment } from '../../test/temporal-environment';
 import {
   eventually as askUntil,
@@ -252,7 +253,7 @@ function recordingActivities(order: FakeOrder, overrides: Partial<OrderActivitie
     markCancelled: recorded('markCancelled', () => order.step('CANCELLED', ['CANCELLING'])),
     disputeObligation: recorded('disputeObligation', () => undefined),
     resolveObligationDispute: recorded('resolveObligationDispute', () => undefined),
-    recordReminder: recorded('recordReminder', () => undefined),
+    recordReminder: recorded('recordReminder', () => true),
     noteReleaseUnconfirmed: recorded(
       'noteReleaseUnconfirmed',
       (_id: string, round: number, failure: string) => {
@@ -1785,7 +1786,7 @@ describe('the order saga', () => {
               correlationId: 'COR',
               receiptConfirmed: true,
             }),
-            onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+            onceForSaga: uncachedSagaStep,
             whileOrderHeld: (_id: string, fn: (row: unknown) => unknown) =>
               fn({ status: order.status, receiptConfirmed: true }),
             // The durable call record (#836, FU-145): opened before the call, confirmed after it.
@@ -2190,7 +2191,7 @@ describe('the order saga', () => {
               status: 'RECEIPT_CONFIRMED',
               receiptConfirmed: true,
             }),
-            onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+            onceForSaga: uncachedSagaStep,
             whileOrderHeld: (_id: string, fn: (row: unknown) => unknown) =>
               fn({ status: 'RECEIPT_CONFIRMED', receiptConfirmed: true }),
             // The durable call record (#836, FU-145): opened before the call, confirmed after it.

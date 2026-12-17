@@ -7,6 +7,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { SERVICE_NAME, type InventoryEnv } from '../config/env';
+import { assertInventoryEnabled, moduleSelected } from '../config/province-profile';
 import { expiryTransactionTimeoutMs } from '../config/operation-budgets';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { inventoryReservationsExpiredTotal } from '../observability/metrics';
@@ -125,8 +126,13 @@ export class ReservationExpiry {
     @Inject(ENV) private readonly env: InventoryEnv,
   ) {}
 
+  get enabled(): boolean {
+    return moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'inventory');
+  }
+
   /** Called after stock locking, BEFORE the single decision instant is sampled. */
   async lockCandidates(tx: ExtendedPrismaClient, item: StockItemRow): Promise<ReservationRow[]> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.reservations.lockExpirable(
       tx,
       item.organizationId,
@@ -147,6 +153,7 @@ export class ReservationExpiry {
     path: 'command' | 'sweeper',
     candidates: readonly ReservationRow[],
   ): Promise<ExpiryBatch> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const size = this.env.INVENTORY_RESERVATION_EXPIRY_BATCH_SIZE;
     // Candidates were locked before at; no reservation lock may wait after the clock sample.
     const due = candidates.filter((reservation) => isDue(reservation, at));
@@ -209,6 +216,7 @@ export class ReservationExpiry {
     correlationId: string,
     path: 'command' | 'sweeper',
   ): Promise<ExpiryBatch | null> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const lockTimeoutMs = this.env.INVENTORY_LOCK_TIMEOUT_MS;
     return runWithContext(expiryContext(organizationId, correlationId), () =>
       this.prisma.transaction(

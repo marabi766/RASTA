@@ -2,11 +2,10 @@
 
 import { redirect } from 'next/navigation';
 
-import { MONEY_EFFECTS } from '@/lib/demo-mode';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
-import { mayDispatch } from '@/server/money-gate';
-import { drawnOfferVersion } from '@/server/offer-stamp';
+import { fetchDemoMode } from '@/server/demo-mode';
+import { drawnOffer } from '@/server/offer-stamp';
 import {
   placeOrder,
   parsePlaceOrderForm,
@@ -24,8 +23,7 @@ import { ORDER_PLACED } from '@/lib/order-fields';
  * The place-order form's one server action.
  *
  * Same order as every write in this portal (ADR-059 § 3, § 5): session, CSRF,
- * submission id, the form, the provider read again (placing an order holds
- * money, so nothing is sent while it is unknown — `mayDispatch`), then the
+ * submission id, the form, a fresh disclosure confirming simulation, then the
  * gateway — each gate returning before the next runs. A retry is gated the same
  * way: it is the same hold. An order is placed against an *offer*, which the form posts; the
  * service — not the portal — decides whether that offer is published, large
@@ -40,8 +38,9 @@ export async function submitPlaceOrder(
   previous: PlaceOrderFormState,
   form: FormData,
 ): Promise<PlaceOrderFormState> {
-  const state = await attempt(form);
+  const state = await attempt(form, previous);
   if (previous.kind !== 'UNCONFIRMED') return state;
+  if (previous.viewOnly || previous.sessionEnded) return previous;
 
   // A retry of an unconfirmed submission: no answer to it but a successful one
   // (which redirects, above) may claim the first request did not commit. The
@@ -64,7 +63,10 @@ function sentQuantity(request: PlaceOrderRequest): string {
   return String(request.lines[0].quantity);
 }
 
-async function attempt(form: FormData): Promise<PlaceOrderFormState> {
+async function attempt(
+  form: FormData,
+  previous: PlaceOrderFormState,
+): Promise<PlaceOrderFormState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
 
@@ -75,6 +77,19 @@ async function attempt(form: FormData): Promise<PlaceOrderFormState> {
   if (!isBoundSubmissionId(submissionId, session)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
 
   const values = placeOrderFormValues(form);
+  // A second valid key could create a second order. The previous view can only
+  // restrict dispatch: the session, key and signed stamp still verify independently.
+  if (
+    previous.kind === 'UNCONFIRMED' &&
+    (previous.viewOnly ||
+      previous.sessionEnded ||
+      submissionId !== previous.submissionId ||
+      values.offerId !== previous.values?.offerId ||
+      values.quantity !== previous.values.quantity ||
+      values.offerStamp !== previous.values.offerStamp)
+  ) {
+    return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  }
   const parsed = parsePlaceOrderForm(values);
   if (!parsed.ok) {
     return {
@@ -87,15 +102,26 @@ async function attempt(form: FormData): Promise<PlaceOrderFormState> {
   }
 
   // The price the person agrees to is the version this page drew (D-156).
-  const offerVersion = drawnOfferVersion(session, values.offerStamp, parsed.line.offerId);
-  if (offerVersion === null) return { kind: 'REFUSED', reason: 'SUBMISSION' };
-  const request = placeOrderRequest(parsed.line, offerVersion);
+  const drawn = drawnOffer(session, values.offerStamp, parsed.line.offerId);
+  if (drawn === null) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  const request = placeOrderRequest(parsed.line, drawn.version);
 
-  if (!(await mayDispatch(session, MONEY_EFFECTS.placeOrder))) {
-    return { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
+  // The general money gate also permits real providers. Pilot orders hold
+  // funds, so require explicit simulation on every attempt, including retries.
+  const mode = await fetchDemoMode(session).catch(() => 'UNKNOWN' as const);
+  if (mode === 'REAL') {
+    return {
+      kind: 'INVALID',
+      submissionId,
+      values,
+      fieldErrors: {},
+      message:
+        'درخواست ارسال نشد. در دورهٔ آزمایشی، ثبت سفارش فقط با پرداخت شبیه‌سازی‌شده امکان‌پذیر است. صفحه را تازه کنید.',
+    };
   }
+  if (mode !== 'SIMULATED') return { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
 
-  const result = await placeOrder(session, request, submissionId);
+  const result = await placeOrder(session, request, submissionId, drawn);
 
   switch (result.kind) {
     case 'CREATED':

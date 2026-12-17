@@ -2,8 +2,8 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
-import { IdempotencyStore } from '../src/shared/idempotency';
-import type { OfferView } from '../src/offer/dto';
+import { IdempotencyStore, projectReplay } from '../src/shared/idempotency';
+import { type OfferView, sellerOfferSchema } from '../src/offer/dto';
 import type { MarketplaceEnv } from '../src/config/env';
 import { ENV } from '../src/tokens';
 import {
@@ -26,7 +26,7 @@ import { asActor, cleanup, wire, type Wiring } from './helpers';
  * edits organization B's **draft** offer with key K — platform scope allows it
  * — and a supplier in A who sends the same offer id, body and K received B's
  * private draft from the cache without any owner check. Now the caller is part
- * of the request (another user's identical request is `409
+ * of the request (another authorized user's identical request is `409
  * IDEMPOTENCY_KEY_REUSED`), and before a stored response is returned the
  * route's current read/owner check runs again: an original caller who has
  * since lost the role gets the live endpoint's answer, not the stored body.
@@ -49,7 +49,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   const buyerOrg = apiTenant('RPL-BUY');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(ownerOrg);
     http = harness.app.getHttpServer() as Server;
     store = harness.app.get(IdempotencyStore);
     wiring = wire(harness.prisma);
@@ -84,7 +84,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   }
 
   /** An offer of `ownerOrg` that nobody else may see: a draft. */
-  async function privateDraft(): Promise<{ id: string; price: string }> {
+  async function privateDraft(): Promise<{ id: string; price: string; revision: string }> {
     const price = String(100_000 + Math.trunc(Math.random() * 800_000));
     const response = await request(http)
       .post('/v1/offers')
@@ -101,7 +101,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
       })
       .expect(201);
     expect(response.body.status).toBe('DRAFT');
-    return { id: response.body.id as string, price };
+    return { id: response.body.id as string, price, revision: response.body.revision as string };
   }
 
   const patchOffer = (authorization: string, id: string, body: object, key: string) =>
@@ -132,10 +132,10 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   }
 
   describe('F1 — a stored response is never handed to a caller who may not see it', () => {
-    it('operator → supplier in the same organization: the supplier gets 409 IDEMPOTENCY_KEY_REUSED, no foreign data', async () => {
+    it('operator → supplier in the same organization: the supplier gets 404 before key lookup', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-supplier');
-      const body = { availableQuantity: 4 };
+      const body = { availableQuantity: 4, expectedRevision: draft.revision };
 
       // Platform scope lets the operator edit another organization's offer.
       const operator = await patchOffer(asOperator(), draft.id, body, key).expect(200);
@@ -152,8 +152,8 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         draft.id,
         body,
         key,
-      ).expect(409);
-      expect(replayAttempt.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      ).expect(404);
+      expect(replayAttempt.body.code).toBe('NOT_FOUND');
       expectNothingOf(replayAttempt, draft);
 
       // What that supplier is told live, with a key of its own: the offer is
@@ -170,7 +170,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
     it('the same user replays as before: the stored response, nothing written again', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-same');
-      const body = { availableQuantity: 3 };
+      const body = { availableQuantity: 3, expectedRevision: draft.revision };
 
       const first = await patchOffer(asOperator(), draft.id, body, key).expect(200);
       const versions = () =>
@@ -187,7 +187,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
     it('the original caller who lost the role is refused on replay exactly as the live route refuses', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-demoted');
-      const body = { availableQuantity: 2 };
+      const body = { availableQuantity: 2, expectedRevision: draft.revision };
 
       await patchOffer(asOperator(), draft.id, body, key).expect(200);
 
@@ -260,7 +260,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         .expect(201);
       const orderId = placed.body.id as string;
 
-      const asParty = (organizationId: string, roles: string[]) => (fn: () => Promise<void>) =>
+      const asParty = (organizationId: string, roles: string[]) => (fn: () => Promise<string>) =>
         asActor({ organizationId, roles, userId: `USR-RPL-${organizationId}` }, fn);
 
       // The buyer may see it and is the buyer: every buyer command's guard passes.
@@ -377,7 +377,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         .patch(`/v1/offers/${offerId}`)
         .set('authorization', `Bearer ${supplier(ownerOrg)}`)
         .set('idempotency-key', apiKey('rpl-f2-restock'))
-        .send({ availableQuantity: 10 })
+        .send({ availableQuantity: 10, expectedRevision: offer.body.revision })
         .expect(200);
       await lapse(key);
 
@@ -424,7 +424,9 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
               await work();
               return wiring.catalogue.createOffer(dto, record);
             },
-            (stored) => wiring.catalogue.assertOfferReplayVisible(stored.id),
+            projectReplay(sellerOfferSchema, (stored) =>
+              wiring.catalogue.assertOfferReplayVisible(stored.id),
+            ),
           ),
         );
 

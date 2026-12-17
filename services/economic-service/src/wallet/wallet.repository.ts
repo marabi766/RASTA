@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, type TransactionType } from '../generated/prisma';
+import type { HistoryDimensions } from '../config/province-profile';
+import { Prisma, type WalletHold } from '../generated/prisma';
+import { transactionHistorySql } from '../shared/history';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -293,7 +295,16 @@ export class WalletRepository {
    */
   async resolveHold(
     tx: ExtendedPrismaClient,
-    holdId: string,
+    hold: Pick<
+      WalletHold,
+      | 'id'
+      | 'walletId'
+      | 'organizationId'
+      | 'reference'
+      | 'referenceType'
+      | 'amountMinor'
+      | 'currency'
+    >,
     data: {
       status: 'RELEASED' | 'REFUNDED';
       resolvedJournalId: string;
@@ -306,7 +317,16 @@ export class WalletRepository {
       'a hold is resolved during a settlement that spans two organizations',
       () =>
         tx.walletHold.updateMany({
-          where: { id: holdId, status: 'ACTIVE' },
+          where: {
+            id: hold.id,
+            organizationId: hold.organizationId,
+            walletId: hold.walletId,
+            reference: hold.reference,
+            referenceType: hold.referenceType,
+            amountMinor: hold.amountMinor,
+            currency: hold.currency,
+            status: 'ACTIVE',
+          },
           data,
         }),
     );
@@ -345,9 +365,13 @@ export class WalletRepository {
     );
   }
 
-  findHoldById(tx: ExtendedPrismaClient, id: string) {
+  findHoldById(
+    tx: ExtendedPrismaClient,
+    id: string,
+    organizationId: string,
+  ): Promise<WalletHold | null> {
     return runUnscoped('a hold lookup happens inside a cross-tenant settlement', () =>
-      tx.walletHold.findUnique({ where: { id } }),
+      tx.walletHold.findUnique({ where: { id, organizationId } }),
     );
   }
 
@@ -370,7 +394,7 @@ export class WalletRepository {
     organizationId: string,
     walletId: string,
     status: ListHoldsQuery['status'],
-    transactionTypes: TransactionType[],
+    dimensions: HistoryDimensions,
   ): Promise<HoldRow[]> {
     // Prove the transaction belongs to this tenant and a selected domain before limiting.
     const visibility = Prisma.sql`AND (
@@ -378,7 +402,7 @@ export class WalletRepository {
             h.reference_type = 'TRANSACTION' AND EXISTS (
               SELECT 1 FROM "transaction" t
               WHERE t.organization_id = h.organization_id AND t.id = h.reference
-                AND t.transaction_type IN (${Prisma.join(transactionTypes.map((type) => Prisma.sql`${type}::"TransactionType"`))})
+                AND ${transactionHistorySql(dimensions)}
             )
           )
         )`;
