@@ -119,6 +119,11 @@ export function matchesPaymentWallet(intent: PaymentIntent, wallet: PaymentWalle
 // Status and markers may advance while a provider call is in flight. Its
 // answer can only be used for the same attempt and the same financial terms.
 export function sameRefundTarget(row: PaymentIntent, expected: PaymentIntent): boolean {
+  return isMockReference(row.id, row.providerReference) && samePaymentTarget(row, expected);
+}
+
+// An authorization decline has no provider reference on either row.
+export function samePaymentTarget(row: PaymentIntent, expected: PaymentIntent): boolean {
   return (
     row.id === expected.id &&
     row.organizationId === expected.organizationId &&
@@ -127,7 +132,6 @@ export function sameRefundTarget(row: PaymentIntent, expected: PaymentIntent): b
     row.amountMinor === expected.amountMinor &&
     row.transactionId === expected.transactionId &&
     row.idempotencyKey === expected.idempotencyKey &&
-    isMockReference(row.id, row.providerReference) &&
     row.providerReference === expected.providerReference &&
     row.provider === expected.provider &&
     row.simulated === expected.simulated

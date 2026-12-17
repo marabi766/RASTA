@@ -46,6 +46,7 @@ import {
   failedTopUpView,
   matchesPaymentWallet,
   matchesSimulatedProvider,
+  samePaymentTarget,
   sameRefundTarget,
   topUpRequestHash,
   refundReason,
@@ -276,14 +277,7 @@ export class PaymentService {
     }
     const authorization = authorized.data;
     if (authorization.outcome === 'FAILED') {
-      return this.fail(
-        intentId,
-        organizationId,
-        amountMinor,
-        wallet.currency,
-        authorization.failureCode,
-        answer,
-      );
+      return this.fail(target, 'CREATED', authorization.failureCode, answer);
     }
 
     // The state change and its event commit together or not at all (ADR-021).
@@ -352,14 +346,7 @@ export class PaymentService {
     }
     const capture = captured.data;
     if (capture.outcome === 'FAILED') {
-      return this.fail(
-        intentId,
-        organizationId,
-        amountMinor,
-        wallet.currency,
-        capture.failureCode,
-        answer,
-      );
+      return this.fail(target, 'AUTHORIZED', capture.failureCode, answer);
     }
 
     const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
@@ -503,14 +490,22 @@ export class PaymentService {
     tx: ExtendedPrismaClient,
     target: CaptureTarget,
   ): Promise<LockedWallet> {
+    const wallet = await this.lockTopUpWallet(tx, target);
+    if (wallet.status !== 'ACTIVE') throw RastaError.internal('Inconsistent payment wallet');
+    return wallet;
+  }
+
+  private async lockTopUpWallet(
+    tx: ExtendedPrismaClient,
+    target: CaptureTarget,
+  ): Promise<LockedWallet> {
     const [wallet] = await this.walletRepository.lock(tx, [target.walletId], target.organizationId);
     if (
       !wallet ||
       wallet.id !== target.walletId ||
       wallet.organizationId !== target.organizationId ||
       wallet.ledgerAccountId !== target.ledgerAccountId ||
-      wallet.currency !== target.currency ||
-      wallet.status !== 'ACTIVE'
+      wallet.currency !== target.currency
     ) {
       throw RastaError.internal('Inconsistent payment wallet');
     }
@@ -710,7 +705,11 @@ export class PaymentService {
    *     and fails the intent or makes it creditable.
    */
   private async returnUncreditedCapture(
-    {
+    target: CaptureTarget,
+    cause: unknown,
+    answer: IdempotentAnswer<TopUpResult> | undefined,
+  ): Promise<TopUpResult> {
+    const {
       intentId,
       walletId,
       organizationId,
@@ -718,10 +717,7 @@ export class PaymentService {
       currency,
       providerReference,
       idempotencyKey,
-    }: CaptureTarget,
-    cause: unknown,
-    answer: IdempotentAnswer<TopUpResult> | undefined,
-  ): Promise<TopUpResult> {
+    } = target;
     const reason = isWalletBalanceLimit(cause) ? WALLET_BALANCE_LIMIT : 'CAPTURE_NOT_CREDITED';
     this.logger.error(
       `Payment intent ${intentId} was captured but could not be credited (${reason}); ` +
@@ -809,7 +805,7 @@ export class PaymentService {
       throw topUpUnresolved(intentId, 'AUTHORIZED', marker);
     }
 
-    return this.fail(intentId, organizationId, amountMinor, currency, reason, answer);
+    return this.fail(target, 'AUTHORIZED', reason, answer);
   }
 
   /**
@@ -953,28 +949,19 @@ export class PaymentService {
    * (AGENTS.md S-09).
    */
   private async fail(
-    intentId: string,
-    organizationId: string,
-    amountMinor: bigint,
-    currency: string,
+    target: CaptureTarget,
+    stage: 'CREATED' | 'AUTHORIZED',
     reason: string,
     answer: IdempotentAnswer<TopUpResult> | undefined,
   ): Promise<TopUpResult> {
-    const failed: TopUpResult = {
-      paymentIntentId: intentId,
-      transactionId: null,
-      journalId: null,
-      status: 'FAILED',
-      amountMinor,
-      currency,
-      balances: null,
-      provider: this.provider.name,
-      simulated: this.provider.simulated,
-      failureReason: reason,
-    };
-    await this.prisma.transaction(async (tx) => {
-      await this.recordFailure(tx, { intentId, organizationId, amountMinor, currency, reason });
-      await answer?.respond(tx, failed);
+    const failed = await this.prisma.transaction(async (tx) => {
+      const intent = await this.lockCaptureIntent(tx, target);
+      // A freeze during compensation must still allow recording the return.
+      // No wallet money moves, as in FAIL_UNCREDITED reconciliation.
+      const wallet = await this.lockTopUpWallet(tx, target);
+      const result = await this.recordFailure(tx, intent, wallet, stage, reason);
+      await answer?.respond(tx, result);
+      return result;
     });
 
     paymentIntentsTotal.inc({
@@ -984,7 +971,7 @@ export class PaymentService {
       outcome: 'FAILED',
     });
 
-    this.logger.warn(`Payment intent ${intentId} failed: ${reason}`);
+    this.logger.warn(`Payment intent ${target.intentId} failed: ${reason}`);
 
     return failed;
   }
@@ -997,35 +984,72 @@ export class PaymentService {
    */
   async recordFailure(
     tx: ExtendedPrismaClient,
-    failure: {
-      intentId: string;
-      organizationId: string;
-      amountMinor: bigint;
-      currency: string;
-      reason: string;
-    },
-  ): Promise<void> {
-    const failedAt = new Date();
-    await tx.paymentIntent.update({
-      where: { id: failure.intentId, organizationId: failure.organizationId },
-      data: { status: 'FAILED', failedAt, failureReason: failure.reason },
-    });
+    intent: PaymentIntent,
+    wallet: LockedWallet,
+    stage: 'CREATED' | 'AUTHORIZED' | typeof CAPTURED_REFUND_UNKNOWN,
+    reason: string,
+  ): Promise<TopUpResult> {
+    this.assertTopUpProvider();
+    const status = stage === CAPTURED_REFUND_UNKNOWN ? 'AUTHORIZED' : stage;
+    const marker = stage === CAPTURED_REFUND_UNKNOWN ? stage : null;
+    if (
+      intent.status !== status ||
+      intent.failureReason !== marker ||
+      intent.transactionId !== null ||
+      intent.capturedAt !== null ||
+      intent.refundedAt !== null ||
+      intent.failedAt !== null
+    ) {
+      throw RastaError.internal('Inconsistent payment failure');
+    }
 
+    const failedAt = new Date();
+    const updated = await tx.paymentIntent.update({
+      where: {
+        id: intent.id,
+        organizationId: intent.organizationId,
+        status,
+        failureReason: marker,
+        AND: { transactionId: null, capturedAt: null, failedAt: null, refundedAt: null },
+        walletId: intent.walletId,
+        amountMinor: intent.amountMinor,
+        currency: intent.currency,
+        provider: intent.provider,
+        simulated: intent.simulated,
+        providerReference: intent.providerReference,
+      },
+      data: { status: 'FAILED', failedAt, failureReason: reason },
+    });
+    if (
+      !samePaymentTarget(updated, intent) ||
+      updated.requestHash !== intent.requestHash ||
+      updated.failureReason !== reason ||
+      updated.failedAt?.getTime() !== failedAt.getTime() ||
+      updated.capturedAt !== null ||
+      updated.refundedAt !== null
+    ) {
+      throw RastaError.internal('Inconsistent payment failure');
+    }
+
+    // A credit may name the intent even if its transactionId is missing.
+    // Apply the same evidence check as a retry before either durable output.
+    const failed = await failedTopUpView(tx, wallet, updated, this.provider);
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.PAYMENT_FAILED,
-      aggregateId: failure.intentId,
-      organizationId: failure.organizationId,
+      aggregateId: updated.id,
+      organizationId: updated.organizationId,
       payload: {
-        paymentIntentId: failure.intentId,
-        organizationId: failure.organizationId,
-        amountMinor: formatMinor(failure.amountMinor),
-        currency: failure.currency,
-        provider: this.provider.name,
-        simulated: this.provider.simulated,
-        reason: failure.reason,
-        failedAt: failedAt.toISOString(),
+        paymentIntentId: updated.id,
+        organizationId: updated.organizationId,
+        amountMinor: formatMinor(updated.amountMinor),
+        currency: updated.currency,
+        provider: updated.provider,
+        simulated: updated.simulated,
+        reason,
+        failedAt: updated.failedAt.toISOString(),
       },
     });
+    return failed;
   }
 
   /**

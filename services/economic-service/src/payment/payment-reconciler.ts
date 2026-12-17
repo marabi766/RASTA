@@ -25,6 +25,7 @@ import type { PaymentProvider } from './provider';
 import { matchesRefundAttempt, simulatedRefundStatus } from './refund-evidence';
 import {
   CAPTURED_NOT_CREDITED,
+  CAPTURED_REFUND_UNKNOWN,
   PaymentService,
   REFUND_HOLD_REFERENCE_TYPE,
 } from './payment.service';
@@ -384,13 +385,13 @@ export class PaymentReconciler {
         );
         break;
       case 'FAIL_UNCREDITED':
-        await this.payments.recordFailure(tx, {
-          intentId: row.id,
-          organizationId: row.organizationId,
-          amountMinor: row.amountMinor,
-          currency: row.currency,
-          reason: 'CAPTURE_NOT_CREDITED',
-        });
+        await this.payments.recordFailure(
+          tx,
+          row,
+          wallet,
+          CAPTURED_REFUND_UNKNOWN,
+          'CAPTURE_NOT_CREDITED',
+        );
         break;
       case 'MARK_CREDITABLE':
         await tx.paymentIntent.update({
