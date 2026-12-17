@@ -68,6 +68,24 @@ export function assertOwnRewardStanding({ balance, rewards }: RewardStanding): v
   }
 }
 
+/** Reject the whole list before exposing any credit rates or author identities. */
+export function assertVisibleRewardRules(
+  rows: readonly RewardRuleRow[],
+  triggerEvent?: string,
+): void {
+  const organizationId = getOrganizationId();
+  if (!Array.isArray(rows)) throw RastaError.forbidden();
+  for (const row of rows) {
+    if (
+      !row ||
+      (row.organizationId !== null && row.organizationId !== organizationId) ||
+      (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
+    ) {
+      throw RastaError.forbidden();
+    }
+  }
+}
+
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
  *
@@ -840,19 +858,22 @@ export class RewardService {
     });
   }
 
-  listRules(triggerEvent?: string) {
+  async listRules(triggerEvent?: string): Promise<RewardRuleRow[]> {
+    if (!this.moduleEnabled) throw RastaError.forbidden();
     const organizationId = getOrganizationId();
-    return runUnscoped(
+    const rows = await runUnscoped(
       'a tenant sees platform-wide rules and its own; the OR below is the scope',
       () =>
         this.prisma.client.rewardRule.findMany({
           where: {
-            ...(triggerEvent ? { triggerEvent } : {}),
+            ...(triggerEvent !== undefined ? { triggerEvent } : {}),
             OR: [{ organizationId: null }, { organizationId }],
           },
           orderBy: [{ triggerEvent: 'asc' }, { validFrom: 'desc' }],
         }),
     );
+    assertVisibleRewardRules(rows, triggerEvent);
+    return rows;
   }
 
   // ==========================================================================

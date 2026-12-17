@@ -16,7 +16,7 @@ import {
 import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
-import { Prisma, type IdempotencyKey } from '../generated/prisma';
+import { Prisma, type IdempotencyKey, type RewardRule } from '../generated/prisma';
 import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { IdempotentAnswer, IdempotencyStore } from '../shared/idempotency';
@@ -544,12 +544,8 @@ describe('reward module selection', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  const deactivate = { status: 'INACTIVE' } as const;
-  async function editable(organizationId: string | null = 'ORG_A') {
-    harness = await start(profile('rewards'), LegacyRewardService);
-    const { db, api } = harness;
-    db.$queryRaw.mockImplementation(() => [{ at: new Date(), id: 'RWR_1', organizationId }]);
-    const row = {
+  function storedRule(organizationId: string | null): RewardRule {
+    return {
       ...rule,
       points: 5,
       id: 'RWR_1',
@@ -568,6 +564,117 @@ describe('reward module selection', () => {
       updatedAt: new Date(),
       updatedBy: 'USR_creator',
     };
+  }
+
+  describe('reward rule visibility', () => {
+    const own = storedRule('ORG_A');
+    const globalRule = { ...storedRule(null), id: 'RWR_global' };
+    const foreign = { ...storedRule('ORG_B'), id: 'RWR_private', updatedBy: 'USR_private' };
+    const unrelated = { ...globalRule, triggerEvent: 'MAINTENANCE_COMPLETED' };
+    const list = (triggerEvent?: string): Promise<RewardRule[]> =>
+      runWithContext(
+        {
+          organizationId: 'ORG_A',
+          organizationIds: ['ORG_A'],
+          userId: 'USR_admin',
+          roles: ['SYSTEM_ADMIN'],
+          authType: 'USER',
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          startedAt: Date.now(),
+        },
+        () => harness.app.get(RewardService).listRules(triggerEvent),
+      );
+
+    it('denies a disabled service read before storage', async () => {
+      harness = await start(profile('procurement'));
+      await expect(list()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    describe.each([
+      ['mixed tenants', foreign, undefined],
+      ['wrong global trigger', unrelated, rule.triggerEvent],
+    ] as const)('%s', (_, invalid, triggerEvent) => {
+      const rows = [own, invalid];
+      it('refuses the whole list for a direct service caller', async () => {
+        harness = await start(profile('rewards'));
+        harness.db.rewardRule.findMany.mockResolvedValueOnce(rows);
+        await expect(list(triggerEvent)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      });
+
+      it.each(['storage', 'service'])(
+        'refuses a substituted %s result before disclosure',
+        async (boundary) => {
+          harness = await start(profile('rewards'));
+          if (boundary === 'storage') harness.db.rewardRule.findMany.mockResolvedValueOnce(rows);
+          else jest.spyOn(harness.app.get(RewardService), 'listRules').mockResolvedValueOnce(rows);
+          const response = await harness
+            .api('admin')
+            .get(root + '/rules')
+            .query({ triggerEvent })
+            .expect(403);
+          expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+          expect(response.body).not.toHaveProperty('items');
+          expectNotDisclosed(response.body, [
+            own.id,
+            invalid.id,
+            invalid.createdBy,
+            invalid.updatedBy,
+            '9007199254740993',
+          ]);
+        },
+      );
+    });
+
+    it('rejects a missing owner instead of treating it as global', async () => {
+      harness = await start(profile('rewards'));
+      harness.db.rewardRule.findMany.mockResolvedValueOnce([
+        globalRule,
+        { ...own, organizationId: undefined },
+      ]);
+      await harness
+        .api('admin')
+        .get(root + '/rules')
+        .query({ triggerEvent: rule.triggerEvent })
+        .expect(403);
+    });
+
+    it('allows different triggers when the caller omits the filter', async () => {
+      harness = await start(profile('rewards'));
+      harness.db.rewardRule.findMany.mockResolvedValueOnce([unrelated, own]);
+      await expect(list()).resolves.toEqual([unrelated, own]);
+    });
+
+    it('returns global and own matches in query order with exact credit strings', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db } = harness;
+      db.rewardRule.findMany.mockResolvedValueOnce([globalRule, own]);
+      const response = await api('admin')
+        .get(root + '/rules')
+        .query({ triggerEvent: rule.triggerEvent })
+        .expect(200);
+      expect(db.rewardRule.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            triggerEvent: rule.triggerEvent,
+            OR: [{ organizationId: null }, { organizationId: 'ORG_A' }],
+          },
+        }),
+      );
+      expect(response.body.items).toMatchObject([
+        { id: globalRule.id, organizationId: null, creditPerPointMinor: '9007199254740993' },
+        { id: own.id, organizationId: 'ORG_A', creditPerPointMinor: '9007199254740993' },
+      ]);
+    });
+  });
+
+  const deactivate = { status: 'INACTIVE' } as const;
+  async function editable(organizationId: string | null = 'ORG_A') {
+    harness = await start(profile('rewards'), LegacyRewardService);
+    const { db, api } = harness;
+    db.$queryRaw.mockImplementation(() => [{ at: new Date(), id: 'RWR_1', organizationId }]);
+    const row = storedRule(organizationId);
     let current = row;
     db.rewardRule.findUnique.mockImplementation(() => Promise.resolve(current));
     db.rewardRule.update.mockImplementation(({ data }) => {

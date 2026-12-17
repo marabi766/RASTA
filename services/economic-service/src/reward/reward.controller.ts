@@ -14,7 +14,7 @@ import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { RULE_ENDPOINT } from './rule-reservation';
-import { assertOwnRewardStanding, RewardService } from './reward.service';
+import { assertOwnRewardStanding, assertVisibleRewardRules, RewardService } from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
@@ -265,9 +265,12 @@ export class RewardController {
     summary: 'Reward rules that could apply to this organization',
     description: 'Platform-wide rules and this organization own.',
   })
-  async listRules(@Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery) {
+  async listRules(
+    @Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery,
+  ): Promise<{ items: ReturnType<typeof toRewardRuleView>[] }> {
     this.assertAccess();
     const rows = await this.rewards.listRules(query.triggerEvent);
+    assertVisibleRewardRules(rows, query.triggerEvent);
     return { items: rows.map(toRewardRuleView) };
   }
 
