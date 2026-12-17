@@ -10,6 +10,7 @@ import {
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { EnvValidationError } from '@rasta/config';
 import {
+  INSURANCE_FIXTURE_DAYS,
   insuranceComparisonSchema,
   type InsuranceComparison,
 } from '@rasta/contracts/dist/common/insurance-quotes';
@@ -190,6 +191,7 @@ const verificationSchema = z
   })
   .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
 
+const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const policySchema = z
   .object({
     id: z.string(),
@@ -204,6 +206,7 @@ const policySchema = z
     verification: verificationSchema.optional(),
     renewalEligible: z.boolean().optional(),
     renewalOpensAt: utcInstant.optional(),
+    renewalBlockingPolicyIds: z.array(policyId).min(1).optional(),
     renewalUnavailableReason: z
       .enum(['NOT_STARTED', 'TOO_EARLY', 'EXPIRED', 'INACTIVE', 'UNSUPPORTED_COVERAGE', 'OVERLAP'])
       .optional(),
@@ -212,6 +215,12 @@ const policySchema = z
   .refine((policy) => {
     const { renewalEligible, renewalOpensAt, renewalUnavailableReason: reason } = policy;
     if (reason && renewalEligible !== false) return false;
+    const ids = policy.renewalBlockingPolicyIds;
+    if (
+      ids &&
+      (reason !== 'OVERLAP' || ids.includes(policy.id) || new Set(ids).size !== ids.length)
+    )
+      return false;
     const hasWindow = reason === 'NOT_STARTED' || reason === 'TOO_EARLY' || reason === 'OVERLAP';
     // Older lists give only a boolean. New opening times must fall inside the policy.
     if (!renewalOpensAt) return !hasWindow;
@@ -224,6 +233,15 @@ const policySchema = z
   });
 
 export type InsurancePolicySummary = z.infer<typeof policySchema>;
+
+const policyListSchema = z.array(policySchema).refine((rows) => {
+  if (!rows.some((row) => row.renewalBlockingPolicyIds)) return true;
+  const ids = new Set(rows.map((row) => row.id));
+  return (
+    ids.size === rows.length &&
+    rows.every((row) => row.renewalBlockingPolicyIds?.every((id) => ids.has(id)) ?? true)
+  );
+});
 
 const inspectionSchema = z.object({
   id: z.string(),
@@ -238,13 +256,12 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
-const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
-
 // Older policy lists carry no decision. Recheck dates in case the policy expired in transit.
 export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
   return (
     policy.renewalEligible === true &&
     policy.renewalUnavailableReason === undefined &&
+    policy.renewalBlockingPolicyIds === undefined &&
     (policy.renewalOpensAt === undefined || Date.parse(policy.renewalOpensAt) <= now.getTime()) &&
     policyId.safeParse(policy.id).success &&
     policy.status === 'ACTIVE' &&
@@ -258,6 +275,49 @@ const quoteResponseSchema = insuranceComparisonSchema.extend({
 });
 type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
 
+function renewalStart(validTo: string): number {
+  const expiry = new Date(validTo);
+  const midnight = new Date(expiry).setUTCHours(0, 0, 0, 0);
+  return midnight === expiry.getTime() ? midnight : expiry.setUTCHours(24, 0, 0, 0);
+}
+
+export function activeOverlaps(
+  policies: readonly InsurancePolicySummary[],
+  coverage: string,
+  start: number,
+  end: number,
+): InsurancePolicySummary[] {
+  return policies.filter((policy) => {
+    if (policy.status !== 'ACTIVE' || policy.coverage !== coverage) return false;
+    const from = Date.parse(policy.validFrom);
+    const to = Date.parse(policy.validTo);
+    return from < to && from < end && start < to;
+  });
+}
+
+export function renewalBlockers(
+  policy: InsurancePolicySummary,
+  policies: readonly InsurancePolicySummary[],
+): InsurancePolicySummary[] {
+  if (
+    policy.renewalEligible !== false ||
+    policy.renewalUnavailableReason !== 'OVERLAP' ||
+    !policy.renewalBlockingPolicyIds
+  )
+    return [];
+  // History can include prior owners. Dates can narrow the service's list, never expand it.
+  const ids = new Set(policy.renewalBlockingPolicyIds);
+  const start = renewalStart(policy.validTo);
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + INSURANCE_FIXTURE_DAYS);
+  return activeOverlaps(
+    policies.filter((row) => ids.has(row.id)),
+    policy.coverage,
+    start,
+    end.getTime(),
+  );
+}
+
 // ADR-046. Read the server clock at validation time, including on requests spanning midnight.
 export function insuranceComparisonSchemaFor(
   clock: () => Date,
@@ -266,10 +326,9 @@ export function insuranceComparisonSchemaFor(
   return quoteResponseSchema.refine(({ window, coverageOverlap }) => {
     const now = clock();
     if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
-    const start = new Date(renewal?.validTo ?? now);
-    const midnight = new Date(start).setUTCHours(0, 0, 0, 0);
-    const expected =
-      renewal && midnight === start.getTime() ? midnight : start.setUTCHours(24, 0, 0, 0);
+    const expected = renewal
+      ? renewalStart(renewal.validTo)
+      : new Date(now).setUTCHours(24, 0, 0, 0);
     return Date.parse(window.validFrom) === expected;
   });
 }
@@ -469,7 +528,7 @@ export async function fetchInsurancePolicies(
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
-    z.array(policySchema),
+    policyListSchema,
   );
 }
 

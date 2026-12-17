@@ -1438,6 +1438,7 @@ describe('reading', () => {
       { renewalEligible: false },
       { renewalEligible: undefined },
       { renewalUnavailableReason: 'OVERLAP' as const },
+      { renewalBlockingPolicyIds: ['INS-BLOCK'] },
       { renewalOpensAt: '2027-01-11T00:00:00Z' },
       { id: 'POL-PRIVATE' },
       { coverage: 'COMPREHENSIVE' },
@@ -1653,6 +1654,42 @@ describe('reading', () => {
     expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
       kind: 'OK',
       data: [decision],
+    });
+  });
+
+  const overlap = {
+    renewalEligible: false,
+    renewalOpensAt: '2027-09-23T20:30:00.000Z',
+    renewalUnavailableReason: 'OVERLAP',
+    renewalBlockingPolicyIds: ['INS-BLOCK'],
+  };
+  const blocker = {
+    ...POLICY,
+    id: 'INS-BLOCK',
+    policyNumber: 'BLOCK',
+    validFrom: '2027-10-01T00:00:00Z',
+    validTo: '2028-10-01T00:00:00Z',
+  };
+  it('keeps only references to blockers in the returned list', async () => {
+    const { impl } = answering([{ ...POLICY, ...overlap }, blocker]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [overlap, { id: blocker.id, policyNumber: blocker.policyNumber }],
+    });
+  });
+
+  it.each([
+    { ...overlap, renewalUnavailableReason: 'TOO_EARLY' },
+    { ...overlap, renewalBlockingPolicyIds: [] },
+    { ...overlap, renewalBlockingPolicyIds: [blocker.id, blocker.id] },
+    { ...overlap, renewalBlockingPolicyIds: ['INS-SOURCE'] },
+    { ...overlap, renewalBlockingPolicyIds: ['INS-MISSING'] },
+    { ...overlap, renewalBlockingPolicyIds: [blocker] },
+  ])('rejects invalid blocker references #%#', async (decision) => {
+    const { impl } = answering([{ ...POLICY, id: 'INS-SOURCE', ...decision }, blocker]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
     });
   });
 
