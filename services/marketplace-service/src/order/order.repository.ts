@@ -1,10 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { OrderParties } from '../access/access';
 import { partyWhere, readOrderParties } from '../access/party-lookup';
 import { newId, ID_PREFIX } from '../events/publisher';
-import { type OrderStatus, Prisma } from '../generated/prisma';
+import { type OrderStatus, type OrderStatusHistory, Prisma } from '../generated/prisma';
 
 /**
  * What every path that builds an order view selects (`toView`): its lines,
@@ -316,22 +317,27 @@ export class OrderRepository {
     },
   ): Promise<void> {
     const context = getContext();
-    await runUnscoped('history mirrors the order it belongs to and carries its own tenant', () =>
-      tx.orderStatusHistory.create({
-        data: {
-          id: newId(ID_PREFIX.history),
-          organizationId: input.organizationId,
-          orderId: input.orderId,
-          kind: input.kind,
-          fromStatus: input.fromStatus,
-          toStatus: input.toStatus,
-          reason: input.reason ?? null,
-          actorId: context.userId ?? context.callerService ?? 'unknown',
-          actorType: context.authType,
-          correlationId: context.correlationId,
-        },
-      }),
+    // Keep the expected scalar values independent of the mutable Prisma arguments.
+    const expected = {
+      id: newId(ID_PREFIX.history),
+      organizationId: input.organizationId,
+      orderId: input.orderId,
+      kind: input.kind,
+      fromStatus: input.fromStatus,
+      toStatus: input.toStatus,
+      reason: input.reason ?? null,
+      actorId: context.userId ?? context.callerService ?? 'unknown',
+      actorType: context.authType,
+      correlationId: context.correlationId,
+    } satisfies Omit<OrderStatusHistory, 'occurredAt'>;
+    const row = await runUnscoped(
+      'history mirrors the order it belongs to and carries its own tenant',
+      () => tx.orderStatusHistory.create({ data: { ...expected } }),
     );
+    const fields = Object.keys(expected) as (keyof typeof expected)[];
+    if (!row || fields.some((field) => row[field] !== expected[field])) {
+      throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order history could not be verified');
+    }
   }
 
   /**

@@ -8,8 +8,8 @@ import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events
 import type { PrismaService } from '../prisma/prisma.service';
 import { ECONOMIC_SERVICE, type MarketplaceEnv } from '../config/env';
 import type { HierarchyQuestion } from '../organization/organization-hierarchy';
-import type { OrderStatus } from '../generated/prisma';
-import type { LockedOrderRow, OrderRepository, SagaStep } from './order.repository';
+import type { OrderStatus, OrderStatusHistory, Prisma } from '../generated/prisma';
+import { type LockedOrderRow, OrderRepository, type SagaStep } from './order.repository';
 import { OrderService, SAGA_CLOCK_SKEW_MS } from './order.service';
 
 /**
@@ -24,6 +24,7 @@ import { OrderService, SAGA_CLOCK_SKEW_MS } from './order.service';
  */
 
 const BUYER = 'ORG-BUYER';
+type HistoryWrite = Omit<OrderStatusHistory, 'occurredAt'>;
 
 function order(overrides: Partial<LockedOrderRow> = {}): LockedOrderRow {
   return {
@@ -61,21 +62,59 @@ function harness(
     organizationId: string;
     payload: unknown;
   }> = [];
+  // Keep attempted writes visible to Jest, but expose effects to a retry only on commit.
+  const pending: (() => void)[] = [];
+  const committed = {
+    updates: [] as Prisma.OrderUpdateArgs[],
+    releases: 0,
+    events: 0,
+    history: [] as HistoryWrite[],
+    steps: new Map<string, { result: unknown }>(),
+  };
+  const historyReply = jest.fn((data: HistoryWrite): HistoryWrite | null => ({ ...data }));
   const tx = {
-    order: { update: jest.fn(async () => undefined) },
+    order: {
+      update: jest.fn(async (args: Prisma.OrderUpdateArgs) => {
+        pending.push(() => committed.updates.push(args));
+      }),
+    },
+    orderStatusHistory: {
+      create: jest.fn(async ({ data }: { data: HistoryWrite }) => {
+        pending.push(() => committed.history.push(data));
+        return historyReply(data);
+      }),
+    },
     orderDispute: { update: jest.fn(async () => undefined) },
     fulfillment: { findFirst: jest.fn(async (): Promise<{ id: string } | null> => null) },
     orderLine: { findMany: jest.fn(async () => [{ offerId: 'OFR_1', quantity: 3 }]) },
   };
   const prisma = {
-    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
+      try {
+        const result = await fn(tx);
+        for (const commit of pending) commit();
+        return result;
+      } finally {
+        pending.length = 0;
+      }
+    }),
   } as unknown as PrismaService;
+  const orders = new OrderRepository(prisma);
   const repository = {
     lockOrder: jest.fn(async () => row),
-    recordHistory: jest.fn(async () => undefined),
-    restoreAvailability: jest.fn(async () => undefined),
-    findSagaStep: jest.fn(async () => recorded),
-    recordSagaStep: jest.fn(async () => undefined),
+    recordHistory: jest.fn(orders.recordHistory.bind(orders)),
+    restoreAvailability: jest.fn(async () => {
+      pending.push(() => committed.releases++);
+    }),
+    findSagaStep: jest.fn(
+      async (_tx: unknown, _order: unknown, step: SagaStep) =>
+        recorded ?? committed.steps.get(step.key) ?? null,
+    ),
+    recordSagaStep: jest.fn(
+      async (...[, , step, , result]: Parameters<OrderRepository['recordSagaStep']>) => {
+        pending.push(() => committed.steps.set(step.key, { result }));
+      },
+    ),
     hasSagaHistorySince: jest.fn(async () => inHistory),
   } as unknown as OrderRepository;
   const events = {
@@ -86,6 +125,7 @@ function harness(
       ) => {
         validateMarketplacePayload(input.eventName as never, input.payload);
         enqueued.push({ tx: client, ...input });
+        pending.push(() => committed.events++);
       },
     ),
   } as unknown as EventPublisher;
@@ -113,7 +153,17 @@ function harness(
       fn,
     );
 
-  return { tx, enqueued, service, asSaga, repository, assertSimulated, withinVersion };
+  return {
+    tx,
+    committed,
+    historyReply,
+    enqueued,
+    service,
+    asSaga,
+    repository,
+    assertSimulated,
+    withinVersion,
+  };
 }
 
 const parties = {
@@ -123,6 +173,87 @@ const parties = {
   totalAmountMinor: '500000',
   currency: 'IRR',
 };
+
+describe.each(['TRANSITION', 'REMINDER'] as const)('%s history integrity', (kind) => {
+  const transition = kind === 'TRANSITION';
+  const fromStatus = transition ? 'PENDING' : 'CONFIRMED';
+  const toStatus = transition ? 'FAILED' : fromStatus;
+  const reason = transition
+    ? 'private refusal'
+    : 'The configured window elapsed and the order is still waiting';
+
+  it.each<[string, Partial<HistoryWrite> | null]>([
+    ['missing row', null],
+    ['id', { id: 'OSH_OTHER' }],
+    ['organizationId', { organizationId: 'ORG-OTHER' }],
+    ['orderId', { orderId: 'ORD_OTHER' }],
+    ['kind', { kind: transition ? 'REMINDER' : 'TRANSITION' }],
+    ['fromStatus', { fromStatus: 'DISPUTED' }],
+    ['toStatus', { toStatus: 'COMPLETED' }],
+    ['reason', { reason: null }],
+    ['actorId', { actorId: 'OTHER' }],
+    ['actorType', { actorType: 'USER' }],
+    ['correlationId', { correlationId: 'COR_OTHER' }],
+  ])('rolls back on %s and commits once across retries', async (_, mismatch) => {
+    const row = order({ status: fromStatus });
+    const h = harness(row);
+    const step = sagaStep();
+    const run = () =>
+      h.asSaga<OrderStatus | boolean>(() =>
+        transition
+          ? h.service.markFailed(row.id, reason, step)
+          : h.service.recordReminder(row.id, step, 'CONFIRMED'),
+      );
+    // Mutate the very object passed to Prisma to catch an aliased expectation.
+    h.historyReply.mockImplementationOnce((data) => mismatch && Object.assign(data, mismatch));
+
+    await expect(run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Order history could not be verified',
+    });
+    expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(h.repository.restoreAvailability).toHaveBeenCalledTimes(transition ? 1 : 0);
+    expect(h.enqueued).toHaveLength(transition ? 1 : 0);
+    expect(h.committed).toEqual({
+      updates: [],
+      releases: 0,
+      events: 0,
+      history: [],
+      steps: new Map(),
+    });
+
+    const answer = transition ? toStatus : true;
+    await expect(run()).resolves.toBe(answer);
+    await expect(run()).resolves.toBe(answer);
+    expect(h.tx.orderStatusHistory.create).toHaveBeenCalledTimes(2);
+    expect(h.committed.history).toEqual([
+      {
+        id: expect.stringMatching(/^OSH_/),
+        organizationId: BUYER,
+        orderId: row.id,
+        kind,
+        fromStatus,
+        toStatus,
+        reason,
+        actorId: 'marketplace-service',
+        actorType: 'SERVICE',
+        correlationId: 'COR_1',
+      },
+    ]);
+    expect(h.committed.updates).toHaveLength(1);
+    expect(h.committed.updates[0]).toMatchObject({
+      where: { id: row.id, organizationId: BUYER },
+      data: transition ? { status: toStatus } : { reminderCount: { increment: 1 } },
+    });
+    expect(h.committed.releases).toBe(transition ? 1 : 0);
+    expect(h.committed.events).toBe(transition ? 1 : 0);
+    expect(h.repository.recordSagaStep).toHaveBeenCalledTimes(1);
+    expect(h.committed.steps.get(step.key)).toEqual({
+      result: transition ? { status: toStatus } : true,
+    });
+  });
+});
 
 describe('stock under compensation', () => {
   const fulfilledAt = new Date('2026-10-14T10:00:00Z');
@@ -206,6 +337,20 @@ describe('stock under compensation', () => {
 });
 
 describe('the saga’s transitions are audited', () => {
+  it('rejects a reason added only to the returned row when the transition has none', async () => {
+    const h = harness(order({ status: 'RECEIPT_CONFIRMED' }));
+    h.historyReply.mockImplementationOnce((data) => ({ ...data, reason: 'unexpected text' }));
+    await expect(h.asSaga(() => h.service.markSettling('ORD_1', sagaStep()))).rejects.toMatchObject(
+      {
+        code: 'INTERNAL_ERROR',
+        message: 'Order history could not be verified',
+      },
+    );
+    expect(h.historyReply).toHaveBeenCalledWith(expect.objectContaining({ reason: null }));
+    expect(h.committed.history).toEqual([]);
+    expect(h.committed.events).toBe(0);
+  });
+
   it.each<
     [
       string,
