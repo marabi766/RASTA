@@ -492,7 +492,7 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
   if (
     placing &&
     (response.status !== 201 ||
-      !matchesOrderPlacement(call.credential, call.idempotencyKey, body, data))
+      !matchesOrderPlacement(call.credential, call.idempotencyKey, call.body, body, data))
   ) {
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }

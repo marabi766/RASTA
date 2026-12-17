@@ -1,5 +1,6 @@
 /** @jest-environment node */
-import { createHmac, randomBytes } from 'node:crypto';
+import { orderPlacementMessage } from '@rasta/contracts';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 import * as placement from '../../../packages/contracts/testing/order-placement.json';
 import type { WebSession } from '@/server/session';
@@ -33,6 +34,15 @@ const receipt = {
   currency: line.currency,
   totalAmountMinor: line.lineTotalMinor,
   lines: [line],
+};
+
+const offer = {
+  id: requested.offerId,
+  version: requested.offerVersion,
+  supplierOrganizationId: receipt.supplierOrganizationId,
+  productId: line.productId,
+  currency: line.currency,
+  unitPriceMinor: line.unitPriceMinor,
 };
 
 beforeAll(() => {
@@ -167,14 +177,6 @@ it.each([
 ] as const)('checks the order against %s', async (_label, key, change) => {
   const { placeOrder, placeOrderRequest } = await import('@/server/place-order');
   const { stampOffer, drawnOfferVersion } = await import('@/server/offer-stamp');
-  const offer = {
-    id: requested.offerId,
-    version: requested.offerVersion,
-    supplierOrganizationId: receipt.supplierOrganizationId,
-    productId: line.productId,
-    currency: line.currency,
-    unitPriceMinor: line.unitPriceMinor,
-  };
   const version = drawnOfferVersion(session, stampOffer(session, offer), offer.id);
   if (version === null) throw new Error('Offer stamp not accepted');
   const drawn = placeOrderRequest(requested, version);
@@ -182,6 +184,78 @@ it.each([
   expect(original.kind).toBe('CREATED');
   const result = await placeOrder(session, drawn, key, gateway({ ...receipt, ...change }));
   expect(result.kind).toBe('UNKNOWN_OUTCOME');
+});
+
+describe('signed offer terms', () => {
+  it('binds a stamp to the login, buyer, offer and lifetime without disclosing the terms', async () => {
+    const { DrawnPlacement, stampPlacementTerms } = await import('@/server/gateway-order-terms');
+    const { stampOffer } = await import('@/server/offer-stamp');
+    const token = stampPlacementTerms(session, offer);
+    const visible = JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString());
+    expect(visible).toEqual({
+      offerId: offer.id,
+      version: offer.version,
+      exp: expect.any(Number),
+      terms: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+    });
+    const otherBuyer = {
+      ...session,
+      organizationId: 'ORG-OTHER',
+      accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER']),
+    };
+    expect(DrawnPlacement.verify(otherBuyer, token, requested)).toBeNull();
+    expect(
+      DrawnPlacement.verify({ ...session, csrfToken: 'another-login' }, token, requested),
+    ).toBeNull();
+    expect(DrawnPlacement.verify(session, token, { ...requested, offerId: 'OFR_2' })).toBeNull();
+    expect(DrawnPlacement.verify(session, token, { ...requested, quantity: 0 })).toBeNull();
+    expect(DrawnPlacement.verify(session, token, requested, visible.exp * 1000 + 1)).toBeNull();
+    expect(DrawnPlacement.verify(session, token + 'x', requested)).toBeNull();
+    expect(DrawnPlacement.verify(session, stampOffer(session, offer), requested)).toBeNull();
+  });
+
+  it.each([
+    ['seller', { supplierOrganizationId: 'ORG-OTHER' }],
+    ['product', { lines: [{ ...line, productId: 'PRD_2' }] }],
+    [
+      'price',
+      {
+        totalAmountMinor: '27021597764222982',
+        lines: [
+          { ...line, unitPriceMinor: '9007199254740994', lineTotalMinor: '27021597764222982' },
+        ],
+      },
+    ],
+  ] as const)(
+    'rejects a freshly signed change to the drawn %s on a retry',
+    async (_label, change) => {
+      const { placeOrder } = await import('@/server/place-order');
+      const { DrawnPlacement, stampPlacementTerms } = await import('@/server/gateway-order-terms');
+      const drawn = DrawnPlacement.verify(session, stampPlacementTerms(session, offer), requested);
+      if (!drawn) throw new Error('Rejected genuine offer');
+      const send = gateway(receipt);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(await placeOrder(session, drawn, submission, send)).toMatchObject({
+          kind: 'CREATED',
+          data: { id: receipt.id },
+        });
+        expect(JSON.parse(String(send.mock.calls[attempt]![1]!.body))).toEqual(request);
+      }
+      const changed = { ...receipt, ...change };
+      const message = orderPlacementMessage(buyer, submission, request, 201, changed);
+      if (!message) throw new Error('Expected a valid service response');
+      const binding = createHash('sha256').update(message).digest('hex');
+      const receiptProof = createHmac('sha256', session.accessToken)
+        .update(binding)
+        .digest('base64url');
+      expect(
+        await placeOrder(session, drawn, submission, gateway({ ...changed, receiptProof })),
+      ).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 });
 
 describe('parts review confirmation', () => {
@@ -308,6 +382,12 @@ it('does not send an order or review when parts is disabled', async () => {
     await jest.isolateModulesAsync(async () => {
       const { placeOrder } = await import('@/server/place-order');
       const send = gateway(receipt);
+      const { DrawnPlacement, stampPlacementTerms } = await import('@/server/gateway-order-terms');
+      const drawn = DrawnPlacement.verify(session, stampPlacementTerms(session, offer), requested);
+      if (!drawn) throw new Error('Rejected genuine offer');
+      expect(await placeOrder(session, drawn, submission, send)).toMatchObject({
+        kind: 'FORBIDDEN',
+      });
       expect(await placeOrder(session, request, submission, send)).toMatchObject({
         kind: 'FORBIDDEN',
       });

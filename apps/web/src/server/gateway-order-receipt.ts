@@ -1,5 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { orderPlacementMessage, orderPlacementReceiptSchema } from '@rasta/contracts';
+import { DrawnPlacement } from './gateway-order-terms';
 import type { GatewayCredential } from './session-organization';
 import { z } from 'zod';
 
@@ -25,6 +26,7 @@ const placement = z.strictObject({ lines: z.tuple([requestedLine]) });
 export function matchesOrderPlacement(
   credential: GatewayCredential,
   key: string | undefined,
+  request: unknown,
   body: string | undefined,
   data: unknown,
 ): boolean {
@@ -47,6 +49,15 @@ export function matchesOrderPlacement(
     !!line &&
     identifier.safeParse(line.id).success &&
     identifier.safeParse(line.productId).success &&
+    (!(request instanceof DrawnPlacement) ||
+      request.matches(buyer, {
+        id: line.offerId,
+        version: line.offerVersion,
+        supplierOrganizationId: order.supplierOrganizationId,
+        productId: line.productId,
+        currency: line.currency,
+        unitPriceMinor: line.unitPriceMinor,
+      })) &&
     line.currency === order.currency &&
     line.lineTotalMinor === order.totalAmountMinor &&
     BigInt(line.unitPriceMinor) * BigInt(expected.quantity) === BigInt(order.totalAmountMinor)
