@@ -19,6 +19,8 @@ import type { ReadResult } from './assets';
  */
 
 export const OFFER_SORTS = ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'] as const;
+export const PRODUCT_SEARCH_LIMITS = [25, 50, 100] as const;
+const DEFAULT_SEARCH_LIMIT = PRODUCT_SEARCH_LIMITS[0];
 
 const offerSchema = z.object({
   id: z.string(),
@@ -50,16 +52,15 @@ const productSchema = z.object({
 
 export type Product = z.infer<typeof productSchema>;
 
-const productPageSchema = z.object({
-  items: z.array(productSchema),
-});
+function productPageSchema(limit: number) {
+  return z.object({ items: z.array(productSchema).max(limit) });
+}
 
-export type ProductPage = z.infer<typeof productPageSchema>;
+export type ProductPage = z.infer<ReturnType<typeof productPageSchema>>;
 
 export const MAX_CATALOGUE_QUERY = 200;
 export const catalogueQuery = plainText().min(1).max(MAX_CATALOGUE_QUERY);
 
-const DEFAULT_SEARCH_LIMIT = 25;
 const productIdentifier = seedIdSchema(ID_PREFIXES.product);
 // Only send selection fields to the seller's client form, never the comparison offers.
 const catalogueChoice = z.object({
@@ -116,6 +117,7 @@ export interface ProductSearchQuery {
   readonly q?: string;
   readonly category?: string;
   readonly sort?: (typeof OFFER_SORTS)[number];
+  readonly limit?: (typeof PRODUCT_SEARCH_LIMITS)[number];
 }
 
 function productSearchPath(query: ProductSearchQuery): string {
@@ -123,6 +125,7 @@ function productSearchPath(query: ProductSearchQuery): string {
   if (query.q) params.set('q', query.q);
   if (query.category) params.set('category', query.category);
   if (query.sort) params.set('sort', query.sort);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
   const search = params.toString();
 
   return `/v1/products${search ? `?${search}` : ''}`;
@@ -132,7 +135,11 @@ export function searchProducts(
   session: WebSession,
   query: ProductSearchQuery = {},
 ): Promise<ReadResult<ProductPage>> {
-  return read(session, productSearchPath(query), productPageSchema);
+  return read(
+    session,
+    productSearchPath(query),
+    productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT),
+  );
 }
 
 export async function searchCatalogueChoices(
