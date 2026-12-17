@@ -39,7 +39,7 @@ it.each([
   expect(screen.getByRole('link', { current: 'page' }).textContent).toBe(name);
   expect(screen.getByRole('heading', { name })).toBeTruthy();
   expect(screen.getByText(message)).toBeTruthy();
-  if (view === 'aggregations') expect(screen.queryByRole('combobox')).toBeNull();
+  expect(screen.getByRole<HTMLSelectElement>('combobox').value).toBe('');
   expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
 });
 
@@ -111,6 +111,42 @@ it.each([
     }
   },
 );
+
+it('resets the grouped purchase cursor on either filter change and clears the filter on tab changes', () => {
+  const ctx = 'tenant-tag';
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer']}
+      view="aggregations"
+      context={ctx}
+      cursor="AGG-11"
+      status="OPEN"
+      result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
+    />,
+  );
+  const form = screen.getByRole<HTMLFormElement>('form', { name: 'پالایش خریدهای تجمیعی' });
+  expect(form.method).toBe('get');
+  expect(form.getAttribute('action')).toBe('/procurement/discovery');
+  const select = within(form).getByRole<HTMLSelectElement>('combobox', {
+    name: 'وضعیت پنجره تجمیع',
+  });
+  expect(select.value).toBe('OPEN');
+  expect(Array.from(select.options, (option) => option.value)).toEqual(['', 'OPEN']);
+  expect(screen.getByRole('link', { name: 'از ابتدای فهرست' }).getAttribute('href')).toBe(
+    '/procurement/discovery?view=aggregations&status=OPEN&ctx=tenant-tag',
+  );
+  expect(screen.getByRole('link', { name: 'استعلام‌های سازمان' }).getAttribute('href')).toBe(
+    '/procurement/discovery?view=buyer&ctx=tenant-tag',
+  );
+  for (const value of ['', 'OPEN']) {
+    fireEvent.change(select, { target: { value } });
+    expect(Object.fromEntries(new FormData(form))).toEqual({
+      ctx,
+      view: 'aggregations',
+      status: value,
+    });
+  }
+});
 
 it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
   const product = 'P'.repeat(120);

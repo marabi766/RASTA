@@ -28,6 +28,7 @@ export type AggregationDiscoveryPage = z.infer<typeof page>;
 export async function fetchAggregations(
   session: WebSession,
   cursor?: string,
+  status?: 'OPEN',
 ): Promise<ReadResult<AggregationDiscoveryPage>> {
   const organizationId = actingOrganizationId(session);
   if (!organizationId) return { kind: 'NOT_FOUND' };
@@ -35,6 +36,7 @@ export async function fetchAggregations(
   if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
   const canReadRfq = views.includes('buyer');
   const query = new URLSearchParams({ limit: '20' });
+  if (status !== undefined) query.set('status', status);
   if (cursor) query.set('cursor', cursor);
   try {
     const response = await callGateway<unknown>({
@@ -47,7 +49,10 @@ export async function fetchAggregations(
       !parsed.success ||
       parsed.data.nextCursor === cursor ||
       parsed.data.items.some(
-        (row) => row.organizationId !== organizationId || !hasConsistentRfqLink(row, canReadRfq),
+        (row) =>
+          row.organizationId !== organizationId ||
+          (status !== undefined && row.status !== status) ||
+          !hasConsistentRfqLink(row, canReadRfq),
       )
     )
       return { kind: 'MALFORMED', correlationId: response.correlationId };

@@ -44,15 +44,22 @@ export function discoveryCursor(value: unknown): string | undefined {
   return discoveryCursorSchema.safeParse(value).data;
 }
 
-const statusSchema = z.enum(RFQ_STATES);
-export function discoveryStatus(
-  view: DiscoveryView | undefined,
-  value: unknown,
-): (typeof RFQ_STATES)[number] | undefined {
-  if (view === 'aggregations' || value === undefined || value === '') return undefined;
-  const parsed = statusSchema.safeParse(value);
+const rfqStatus = z.enum(RFQ_STATES).optional();
+const windowStatus = z.literal('OPEN').optional();
+type DiscoveryFilter =
+  | { view: 'aggregations'; status: z.infer<typeof windowStatus> }
+  | { view: Exclude<DiscoveryView, 'aggregations'> | undefined; status: z.infer<typeof rfqStatus> };
+
+export function discoveryFilter(view: DiscoveryView | undefined, value: unknown): DiscoveryFilter {
+  const status = value === '' ? undefined : value;
+  if (view === 'aggregations') {
+    const parsed = windowStatus.safeParse(status);
+    if (!parsed.success) notFound();
+    return { view, status: parsed.data };
+  }
+  const parsed = rfqStatus.safeParse(status);
   if (!parsed.success) notFound();
-  return parsed.data;
+  return { view, status: parsed.data };
 }
 
 // Anonymous requests have no session to validate the tag against. Carry only the
@@ -78,8 +85,7 @@ export async function discoveryLogin(
           path,
           id === undefined
             ? {
-                view,
-                status: discoveryStatus(view, query.status),
+                ...discoveryFilter(view, query.status),
                 cursor: discoveryCursor(query.cursor),
               }
             : { side: rfqSide(query.side) },
