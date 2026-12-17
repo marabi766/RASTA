@@ -92,41 +92,46 @@ export class DemandRepository {
   }
 
   /** A demand joins the window it holds the lock of: the total and the count move with it. */
-  async join(
+  join(
     tx: ExtendedPrismaClient,
     window: DemandAggregation,
     quantity: number,
     at: Date,
   ): Promise<void> {
-    const change = {
+    return this.updateMembership(tx, window, at, {
       totalQuantity: window.totalQuantity + BigInt(quantity),
       demandCount: window.demandCount + 1,
-      updatedAt: new Date(at),
-    };
-    const expected = { ...window, ...change, updatedAt: at, version: window.version + 1 };
-    await this.moveWindow(tx, window, 'OPEN', change);
+    });
+  }
 
-    // Only the counters, update time and version may change before DEMAND_SUBMITTED.
+  /** A withdrawn demand leaves the open window it holds the lock of. */
+  leave(
+    tx: ExtendedPrismaClient,
+    window: DemandAggregation,
+    quantity: number,
+    at: Date,
+  ): Promise<void> {
+    return this.updateMembership(tx, window, at, {
+      totalQuantity: window.totalQuantity - BigInt(quantity),
+      demandCount: window.demandCount - 1,
+    });
+  }
+
+  /** Verify the entire locked window before publishing DEMAND_SUBMITTED or DEMAND_WITHDRAWN. */
+  private async updateMembership(
+    tx: ExtendedPrismaClient,
+    window: DemandAggregation,
+    at: Date,
+    counters: Pick<DemandAggregation, 'totalQuantity' | 'demandCount'>,
+  ): Promise<void> {
+    const expected = { ...window, ...counters, updatedAt: at, version: window.version + 1 };
+    await this.moveWindow(tx, window, 'OPEN', { ...counters, updatedAt: new Date(at) });
     const after = await tx.demandAggregation.findFirst({
       where: { organizationId: window.organizationId, id: window.id },
     });
     if (!isDeepStrictEqual(after, expected)) {
-      throw RastaError.internal('Inconsistent aggregation after demand submission');
+      throw RastaError.internal('Inconsistent aggregation after demand membership change');
     }
-  }
-
-  /** A withdrawn demand leaves the open window it holds the lock of. */
-  async leave(
-    tx: ExtendedPrismaClient,
-    window: DemandAggregation,
-    quantity: number,
-    at: Date,
-  ): Promise<void> {
-    await this.moveWindow(tx, window, 'OPEN', {
-      totalQuantity: window.totalQuantity - BigInt(quantity),
-      demandCount: window.demandCount - 1,
-      updatedAt: at,
-    });
   }
 
   /**
