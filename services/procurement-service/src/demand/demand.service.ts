@@ -193,7 +193,7 @@ export class DemandService {
       await fence.hold(tx);
 
       const found = await this.repository.findDemand(id, tx);
-      if (!found) throw RastaError.notFound('DemandRequest', id);
+      if (!found || found.id !== id) throw RastaError.notFound('DemandRequest', id);
       assertOwnedBy(found, acting, 'DemandRequest');
 
       // The window first, then the demand: the one lock order of this service.
@@ -202,8 +202,26 @@ export class DemandService {
         acting.organizationId,
         found.aggregationId,
       );
+      // Bind both locks to the original lookup, even if a different pair agrees internally.
+      // A mismatch must reveal neither the other row nor its lifecycle state.
+      if (
+        !window ||
+        window.organizationId !== acting.organizationId ||
+        window.id !== found.aggregationId ||
+        window.productId !== found.productId
+      ) {
+        throw RastaError.notFound('DemandRequest', id);
+      }
       const demand = await this.repository.lockDemand(tx, acting.organizationId, id);
-      if (!window || !demand) throw RastaError.notFound('DemandRequest', id);
+      if (
+        !demand ||
+        demand.organizationId !== acting.organizationId ||
+        demand.id !== id ||
+        demand.aggregationId !== found.aggregationId ||
+        demand.productId !== found.productId
+      ) {
+        throw RastaError.notFound('DemandRequest', id);
+      }
 
       if (demand.status !== 'SUBMITTED') {
         throw ruleRefusal('Only a submitted demand is withdrawn', 'withdrawal', [

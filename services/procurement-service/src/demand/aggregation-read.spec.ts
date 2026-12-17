@@ -23,6 +23,7 @@ import {
   AggregationController,
   DemandController,
   SUBMIT_DEMAND_ENDPOINT,
+  WITHDRAW_DEMAND_ENDPOINT,
 } from './demand.controller';
 import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
@@ -535,6 +536,125 @@ function completedStore(body: object, id: string | undefined, status: number, vi
 
   return { store, existing, transaction, duplicate, idempotencyKey, retained, client };
 }
+
+describe('withdrawal under lock', () => {
+  const url = `${requests}/${demand.id}/withdraw`;
+  const key = 'withdraw-key';
+  const open = {
+    ...issued,
+    productId: demand.productId,
+    status: 'OPEN',
+    closedAt: null,
+    rfqId: null,
+  };
+  const otherTenant = { organizationId: 'ORG-B' };
+  const otherProduct = { productId: 'PRD_other' };
+  const otherWindow = { id: 'AGG_other' };
+  const moved = { aggregationId: otherWindow.id };
+
+  async function setup() {
+    const state = completedStore(reason, demand.id, 200, toDemandView(withdrawn));
+    const app = await startApp(procurementOnly, { ...buyer, path: url }, { store: state.store });
+    const repo = Object.assign(jest.mocked(app.get(DemandRepository)), {
+      lockWindow: jest.fn().mockResolvedValue(open),
+      lockDemand: jest.fn().mockResolvedValue(demand),
+      withdraw: jest.fn().mockResolvedValue(withdrawn),
+      leave: jest.fn(),
+    });
+    const enqueue = jest.fn();
+    state.client.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    Object.assign(app.get(PrismaService), { transaction: state.transaction });
+    Object.assign(app.get(EventPublisher), { enqueue });
+    Object.assign(app.get(DatabaseClock), {
+      now: jest.fn().mockResolvedValue(withdrawn.withdrawnAt),
+    });
+    const send = () =>
+      request(app.getHttpServer()).post(url).set('Idempotency-Key', key).send(reason);
+    return { ...state, app, repo, enqueue, send };
+  }
+
+  it.each([
+    ['wrong lookup ID', { id: 'DMD_other' }, {}, {}],
+    ['foreign lookup', otherTenant, {}, {}],
+    ['wrong locked demand ID', {}, { id: 'DMD_other' }, {}],
+    ['foreign demand', {}, otherTenant, {}],
+    ['foreign window', {}, {}, otherTenant],
+    ['moved demand', {}, moved, {}],
+    ['wrong window', {}, {}, otherWindow],
+    ['matching pair in another window', {}, moved, otherWindow],
+    ['wrong demand product', {}, otherProduct, {}],
+    ['wrong window product', {}, {}, otherProduct],
+    ['matching pair for another product', {}, otherProduct, otherProduct],
+  ] as const)('rejects %s without effects', async (_label, found, locked, window) => {
+    const { app, repo, enqueue, send, idempotencyKey } = await setup();
+    try {
+      // The controller sees the intended demand before claiming the key.
+      repo.findDemand.mockResolvedValueOnce(demand).mockResolvedValueOnce({ ...demand, ...found });
+      repo.lockDemand.mockResolvedValue({ ...demand, ...locked });
+      repo.lockWindow.mockResolvedValue({ ...open, ...window });
+      const response = await send().expect(404);
+      expect(response.body).toStrictEqual({
+        code: 'NOT_FOUND',
+        message: 'DemandRequest not found',
+        path: url,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
+        expect(effect).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: buyer.organizationId,
+          endpoint: WITHDRAW_DEMAND_ENDPOINT,
+          key,
+          state: 'IN_PROGRESS',
+          claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('withdraws once and replays the completed receipt', async () => {
+    const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
+    try {
+      const view = toDemandView(withdrawn);
+      await send().expect(200, view);
+      const receipt = idempotencyKey.updateMany.mock.calls[0]![0].data;
+      expect(receipt).toMatchObject({
+        state: 'COMPLETED',
+        responseBody: view,
+        responseStatus: 200,
+      });
+      repo.findDemand.mockResolvedValue(withdrawn);
+      idempotencyKey.create.mockRejectedValue(duplicate);
+      idempotencyKey.findFirst.mockResolvedValue({ ...retained, ...receipt });
+      await send().expect(200, view);
+      expect(repo.lockWindow).toHaveBeenCalledWith(client, buyer.organizationId, open.id);
+      expect(repo.lockDemand).toHaveBeenCalledWith(client, buyer.organizationId, demand.id);
+      expect(repo.withdraw).toHaveBeenCalledWith(client, demand, {
+        by: buyer.userId,
+        reason: reason.reason,
+        at: withdrawn.withdrawnAt,
+      });
+      expect(repo.leave).toHaveBeenCalledWith(client, open, demand.quantity, withdrawn.withdrawnAt);
+      expect(enqueue).toHaveBeenCalledWith(
+        client,
+        expect.objectContaining({
+          eventName: 'DEMAND_WITHDRAWN',
+          aggregateId: demand.id,
+          organizationId: buyer.organizationId,
+        }),
+      );
+      for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
+        expect(effect).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
 
 it('binds identical submissions in successive windows to their own claims across withdrawal', async () => {
   const { store, client, transaction, idempotencyKey, retained, duplicate } = completedStore(
