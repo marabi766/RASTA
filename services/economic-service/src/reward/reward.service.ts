@@ -28,7 +28,7 @@ import type { IdempotentAnswer } from '../shared/idempotency';
 import { rewardsGrantedTotal, rewardsSkippedTotal } from '../observability/metrics';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type Reward } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
@@ -811,25 +811,33 @@ export class RewardService {
    * data about a person, and nothing in the product document asks for it to be
    * visible to anyone else.
    */
-  async myRewards(limit: number) {
+  async myRewards(limit: number): Promise<{
+    balance: Prisma.RewardBalanceGetPayload<{ include: { level: true } }> | null;
+    rewards: Reward[];
+  }> {
     const organizationId = getOrganizationId();
     const userId = getContext().userId;
     if (!userId) {
       throw RastaError.forbidden('This request has no user identity to read rewards for');
     }
 
-    const balance = await this.prisma.client.rewardBalance.findUnique({
-      where: { organizationId_userId: { organizationId, userId } },
-      include: { level: true },
-    });
-
-    const rewards = await this.prisma.client.reward.findMany({
-      where: { organizationId, userId },
-      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-      take: limit,
-    });
-
-    return { balance, rewards };
+    // A grant committed between reads must never appear against an older balance.
+    const scope = { organizationId, userId };
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const balance = await tx.rewardBalance.findUnique({
+          where: { organizationId_userId: scope },
+          include: { level: true },
+        });
+        const rewards = await tx.reward.findMany({
+          where: scope,
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          take: limit,
+        });
+        return { balance, rewards };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 }
 

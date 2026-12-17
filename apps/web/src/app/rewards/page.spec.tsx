@@ -45,6 +45,11 @@ const grant = {
   monetised: true,
   currency: 'IRR',
 };
+const secondGrant = { ...grant, id: 'private-grant-2' };
+const recentWindow = Array.from({ length: 25 }, (_, index) => ({
+  ...grant,
+  id: 'private-recent-' + index,
+}));
 
 function member(roles: string[] = ['DRIVER'], claims: Record<string, unknown> = {}): WebSession {
   return {
@@ -132,7 +137,7 @@ it.each([
 );
 
 it('reads only the active user’s points with a single uncached tenant GET', async () => {
-  answer({ balance, rewards: [grant, { ...grant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
+  answer({ balance, rewards: [grant, { ...secondGrant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
   const html = await render();
   expect(gateway).toHaveBeenCalledTimes(1);
   const [url, init] = gateway.mock.calls[0]!;
@@ -172,16 +177,30 @@ it.each([
   });
 });
 
+it('keeps the cumulative balance when only the latest 25 grants are returned', async () => {
+  answer({ balance, rewards: recentWindow });
+  const html = await render();
+  expect(html).toContain('۱٬۲۳۴');
+  expect(html.match(/۱۵ امتیاز/g)).toHaveLength(25);
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+});
+
 it.each([
+  { balance: { ...balance, totalPoints: 5 }, rewards: [grant, secondGrant] },
+  { balance: { ...balance, totalPoints: 29 }, rewards: [grant, secondGrant] },
+  { balance, rewards: [grant, grant] },
+  { balance, rewards: [grant, secondGrant, { ...grant, points: 1 }] },
+  { balance, rewards: [{ ...grant, id: undefined }] },
+  { balance, rewards: [{ ...grant, id: '   ' }] },
   { balance: { ...balance, userId: 'subject' }, rewards: [grant] },
   { balance: { ...balance, organizationId: 'ORG-B' }, rewards: [grant] },
-  { balance, rewards: [grant, { ...grant, userId: 'USR-B' }] },
-  { balance, rewards: [grant, { ...grant, organizationId: 'ORG-B' }] },
-  { balance, rewards: [grant, { ...grant, userId: undefined }] },
+  { balance, rewards: [grant, { ...secondGrant, userId: 'USR-B' }] },
+  { balance, rewards: [grant, { ...secondGrant, organizationId: 'ORG-B' }] },
+  { balance, rewards: [grant, { ...secondGrant, userId: undefined }] },
   { balance, rewards: [{ ...grant, grantedAt: 'private-date' }] },
   { balance, rewards: [{ ...grant, points: 0.5 }] },
   { balance, rewards: [{ ...grant, points: 1_000_001 }] },
-  { balance, rewards: Array.from({ length: 26 }, () => grant) },
+  { balance, rewards: [...recentWindow, grant] },
   { balance: { ...balance, totalPoints: 2_147_483_648 }, rewards: [] },
   { balance, rewards: [{ ...grant, triggerEvent: 'private-event' }] },
   { balance: { ...balance, totalPoints: -1 }, rewards: [] },
@@ -191,7 +210,7 @@ it.each([
   answer(data);
   const html = await render();
   expect(html).toContain('دریافت امتیازها ممکن نشد');
-  expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|private-|در این فهرست امتیازی/);
+  expect(html).not.toMatch(/مجموع امتیازهای من|ثبت کارکرد|private-|در این فهرست امتیازی/);
 });
 
 it('uses the switched organization even when the token default still points to the old one', async () => {
@@ -205,16 +224,17 @@ it('uses the switched organization even when the token default still points to t
   jest.mocked(currentSession).mockResolvedValue({ ...session, organizationId: 'ORG-B' });
   answer({ balance, rewards: [grant] });
   expect(await render()).toContain('دریافت امتیازها ممکن نشد');
-  answer({
-    balance: { ...balance, organizationId: 'ORG-B', totalPoints: 42 },
-    rewards: [{ ...grant, organizationId: 'ORG-B' }],
-  });
+  const switchedBalance = { ...balance, organizationId: 'ORG-B', totalPoints: 30 };
+  const switchedGrants = [grant, secondGrant].map((row) => ({ ...row, organizationId: 'ORG-B' }));
+  answer({ balance: { ...switchedBalance, totalPoints: 29 }, rewards: switchedGrants });
+  expect(await render()).toContain('دریافت امتیازها ممکن نشد');
+  answer({ balance: switchedBalance, rewards: switchedGrants });
   const switched = await render();
-  expect(switched).toContain('۴۲');
+  expect(switched).toContain('۳۰');
   expect(switched).not.toContain('۱٬۲۳۴');
   expect(
     gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('x-organization-id')),
-  ).toEqual(['ORG-A', 'ORG-B', 'ORG-B']);
+  ).toEqual(['ORG-A', 'ORG-B', 'ORG-B', 'ORG-B']);
 });
 
 it('distinguishes no balance from a confirmed zero with empty history', async () => {

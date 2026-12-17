@@ -1,5 +1,57 @@
 # Provincial reward verification
 
+## Personal reward history consistency
+
+Base `90743a3a83ec8699a22405bf0eac65941a2a83f3`. The service reads the balance
+and newest grants in one repeatable-read transaction. The web reader checks
+unique grant IDs before removing them. Recent points may equal or fall below
+the cumulative balance because older grants can fall outside the 25-row window.
+An inconsistent response withholds the entire standing. Awards remain disabled.
+
+### STATUS SELF-CHECK
+
+Reviewed both queries and the display projection against the base. Both reads
+use the acting organization and authenticated user. Checked stale tenant data,
+mixed owners, duplicate IDs with changed points, totals of 5 and 29 against 30,
+exact equality after a tenant switch, a full truncated window, and null versus
+zero. The display model excludes identities and credit fields. No change to
+rule writes, idempotency, authorization or event processing.
+
+### Focused evidence
+
+Synthetic gateway, Nest/Supertest and storage doubles on 2026-12-17 UTC.
+All commands used `timeout --kill-after=20s 12m`. Final runs exited 0 with
+no tests skipped. Local logs use `.git/rewards-<label>.log`.
+
+```bash
+# apps/web
+# web-final 00:45:23–00:45:27, 48 passed
+pnpm exec jest --runInBand --runTestsByPath src/app/rewards/page.spec.tsx
+# web-type-final 00:45:23–00:45:31
+pnpm typecheck
+# web-lint-final 00:45:12–00:45:23
+pnpm exec eslint src/server/rewards.ts src/app/rewards/page.spec.tsx
+
+# services/economic-service
+# service 00:44:37–00:44:48, 66 passed
+pnpm exec jest --runInBand --runTestsByPath src/reward/reward.controller.spec.ts src/consumers/reward-profile.spec.ts
+# service-type 00:44:38–00:45:16
+pnpm typecheck
+# service-lint 00:44:53–00:45:07
+pnpm exec eslint src/reward/reward.service.ts src/reward/reward.controller.spec.ts
+```
+
+Before the fix, the same web Jest command returned 7 failed and 41 passed
+(`red`, 00:42:38–00:42:44, exit 1). The first ESLint run flagged
+`zod/coercion-boundary` (`web-lint`, 00:44:17–00:44:29, exit 1). Moving
+the display projection after successful validation resolved it.
+
+### Pending evidence
+
+The transaction double verifies scope and isolation options. Concurrent
+commits in PostgreSQL still need integration evidence. Full builds, E2E,
+independent review and CI remain outside this focused local verification.
+
 ## Provincial awards unavailable pending eligible events
 
 Base `ffd8ca8f25aa8ecfa0538190224477267e01b691`. Selecting rewards permits authorized

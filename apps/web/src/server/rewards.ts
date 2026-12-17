@@ -61,18 +61,30 @@ export async function fetchMyRewards(session: WebSession): Promise<ReadResult<My
     .object({
       balance: z
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
-        .transform(({ totalPoints }) => totalPoints)
         .nullable(),
       rewards: z
-        .array(
-          grant.extend(owner).transform(({ points, grantedAt, triggerEvent }) => ({
-            points,
-            grantedAt,
-            triggerEvent,
-          })),
-        )
+        .array(grant.extend({ ...owner, id: z.string().regex(/^\S+$/u) }))
         .max(recentGrantLimit),
     })
-    .refine(({ balance, rewards }) => balance !== null || rewards.length === 0);
-  return readFromGateway(session, '/v1/rewards/me', schema);
+    .refine(({ balance, rewards }) => {
+      if (!balance) return rewards.length === 0;
+      const ids = new Set(rewards.map(({ id }) => id));
+      const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
+      return ids.size === rewards.length && recentPoints <= balance.totalPoints;
+    });
+
+  const result = await readFromGateway(session, '/v1/rewards/me', schema);
+  if (result.kind !== 'OK') return result;
+  const { balance, rewards } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      balance: balance?.totalPoints ?? null,
+      rewards: rewards.map(({ points, grantedAt, triggerEvent }) => ({
+        points,
+        grantedAt,
+        triggerEvent,
+      })),
+    },
+  };
 }

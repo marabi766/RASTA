@@ -144,11 +144,15 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       { aggregateId: input.aggregateId, payload: { ...input, tenantId: input.organizationId } },
     ]);
   });
-  const db = {
+  // Only the transaction client can read standing, so a root-client read fails the test.
+  const tx = {
     ...snapshot,
-    $transaction: (read: (tx: typeof snapshot) => Promise<unknown>) => read(snapshot),
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     reward: { findMany: jest.fn().mockResolvedValue([]) },
+  };
+  const db = {
+    ...snapshot,
+    $transaction: jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx)),
   };
   const storage = jest.fn(() => db);
   const module = await Test.createTestingModule({
@@ -199,7 +203,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
 
   const api = (actor: string) =>
     request.agent(app.getHttpServer()).set('Authorization', 'Bearer ' + actor);
-  return { app, api, storage, replay, run, db, receipt, enqueue, store };
+  return { app, api, storage, replay, run, db, tx, receipt, enqueue, store };
 }
 
 describe('reward module selection', () => {
@@ -286,23 +290,30 @@ describe('reward module selection', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it('scopes enabled standing to the authenticated person in the acting tenant', async () => {
+  it('reads standing in one snapshot for the authenticated person in the acting tenant', async () => {
     harness = await start(profile('inventory', 'rewards'));
-    const { api, db } = harness;
+    const { api, db, tx } = harness;
     for (const [actor, organizationId] of [
       ['driver', 'ORG_A'],
       ['other', 'ORG_B'],
     ] as const) {
+      db.$transaction.mockClear();
       await api(actor)
         .get(root + '/me')
-        .expect(200);
+        .expect(200, { balance: null, rewards: [] });
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
       const scope = { organizationId, userId: 'USR_' + actor };
-      expect(db.rewardBalance.findUnique).toHaveBeenLastCalledWith(
+      expect(tx.rewardBalance.findUnique).toHaveBeenLastCalledWith(
         expect.objectContaining({ where: { organizationId_userId: scope } }),
       );
-      expect(db.reward.findMany).toHaveBeenLastCalledWith(
-        expect.objectContaining({ where: scope }),
-      );
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: scope,
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        take: 25,
+      });
       for (const path of ['/me/participation', '/me/recognition']) {
         const response = await api(actor)
           .get(root + path)
