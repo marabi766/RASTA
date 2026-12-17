@@ -46,6 +46,11 @@ export interface NewSaleProvider {
   lookup(binding: string): Promise<unknown>;
 }
 
+// Cache only opaque fixture acknowledgements on this replica. Eviction or
+// restart leaves a missing reply unverified. Only the durable attempt store
+// decides whether a dispatch is allowed.
+const maxFixtureReplies = 1024;
+
 // ADR-046: the double only acknowledges an opaque request. It cannot register
 // a policy, collect a premium or disclose asset or customer details.
 export class FixtureNewSaleProvider implements NewSaleProvider {
@@ -55,6 +60,10 @@ export class FixtureNewSaleProvider implements NewSaleProvider {
     const reply =
       this.replies.get(binding) ??
       Object.freeze({ source: 'FIXTURE', binding, reference: randomUUID() } as const);
+    if (!this.replies.has(binding) && this.replies.size >= maxFixtureReplies) {
+      const oldest = this.replies.keys().next();
+      if (!oldest.done) this.replies.delete(oldest.value);
+    }
     this.replies.set(binding, reply);
     return Promise.resolve(reply);
   }

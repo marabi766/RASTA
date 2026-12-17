@@ -50,6 +50,8 @@ describe('POST insurance-simulations', () => {
     transaction,
     enqueueEvent: publish,
   } as unknown as AssetRepository;
+  const recordReply = FixtureNewSaleProvider.prototype.simulate;
+  const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
   const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
   const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
 
@@ -298,6 +300,7 @@ describe('POST insurance-simulations', () => {
     expect(attempts.updateMany).toHaveBeenCalledTimes(1);
     expect(audit).toHaveBeenCalledWith({
       action: 'insurance.new-sale.simulation',
+      operation: 'NEW_SALE_SIMULATION',
       userId: 'user-sample',
       organizationId: 'org-a',
       assetId,
@@ -411,12 +414,69 @@ describe('POST insurance-simulations', () => {
     expect(simulate).toHaveBeenCalledTimes(1);
   });
 
+  const statusRequest = { selection, receipt: 'BOUND_V1', operation: 'NEW_SALE_STATUS' };
+  const authorized = () => post().set('Authorization', 'Bearer sample-credential');
+
+  it('never claims a missing attempt or treats an invalid status request as a sale', async () => {
+    await post().send(statusRequest).expect(401);
+    await authorized().send({ selection, operation: statusRequest.operation }).expect(400);
+    await authorized()
+      .send({ ...statusRequest, renewalPolicyId: 'INS_01J0000000000000000000000A' })
+      .expect(400);
+    await authorized().send(statusRequest).expect(200, { status: 'UNVERIFIED' });
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(attempts.updateMany).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('recovers the stored new-sale reply only for the original caller and selection', async () => {
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+      const reply = await recordReply.call(this, binding);
+      reference = 'SIM-' + reply.reference;
+      throw new Error('lost fixture reply');
+    });
+    await authorized()
+      .send({ selection, receipt: 'BOUND_V1' })
+      .expect(200, { status: 'UNVERIFIED' });
+    await authorized().set('test-role', 'DRIVER').send(statusRequest).expect(403);
+    await authorized().set('test-org', 'org-b').send(statusRequest).expect(404);
+    await authorized().set('test-user', 'another').send(statusRequest).expect(409);
+    await authorized()
+      .send({
+        ...statusRequest,
+        selection: { ...selection, sample: 'sampleB', offer: offers.sampleB },
+      })
+      .expect(409);
+    expect(lookup).not.toHaveBeenCalled();
+
+    const result = (await authorized().send(statusRequest).expect(200)).body;
+    expect(result).toEqual({ status: 'SIMULATED', reference, receiptProof: expect.any(String) });
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: 'NEW_SALE_STATUS',
+        status: 'SIMULATED',
+        organizationId: 'org-a',
+        userId: 'user-sample',
+      }),
+    );
+    expect(JSON.stringify(audit.mock.calls)).not.toContain('sample-credential');
+    insurance = service(enabled);
+    await authorized().send(statusRequest).expect(200, result);
+    await authorized().send({ selection, receipt: 'BOUND_V1' }).expect(200, result);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps an uncertain dispatch unverified and never sends it again', async () => {
     simulate.mockRejectedValueOnce(new Error('private fixture detail'));
     await post()
       .set('Authorization', 'Bearer sample-credential')
       .send({ selection, receipt: 'BOUND_V1' })
       .expect(200, { status: 'UNVERIFIED' });
+    await authorized().send(statusRequest).expect(200, { status: 'UNVERIFIED' });
     await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
     expect(simulate).toHaveBeenCalledTimes(1);
   });

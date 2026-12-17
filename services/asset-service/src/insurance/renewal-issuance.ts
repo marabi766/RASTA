@@ -14,7 +14,6 @@ import {
   FixtureNewSaleProvider,
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
-  type NewSaleProvider,
   type PreparedSimulation,
 } from './new-sale-issuance';
 
@@ -81,6 +80,11 @@ const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).
 // must never fall through to a new sale.
 export const simulationRequestSchema = z.union([
   insuranceSimulationBodySchema.extend({ selection, receipt: z.literal('BOUND_V1').optional() }),
+  insuranceSimulationBodySchema.extend({
+    selection,
+    operation: z.literal('NEW_SALE_STATUS'),
+    receipt: z.literal('BOUND_V1'),
+  }),
   renewalBody,
   renewalBody.omit({ ownershipGeneration: true }).extend({
     ownershipBinding: ownershipBindingSchema,
@@ -94,29 +98,6 @@ export const simulationResponseSchema = z.union([
 ]);
 export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
 
-// Keep opaque fixture acknowledgements across requests on this replica. A
-// cache miss after eviction or restart leaves a timeout UNVERIFIED. Only the
-// durable attempt store can authorize a dispatch or confirm a receipt.
-const maxFixtureReplies = 1024;
-
-class RenewalFixture implements NewSaleProvider {
-  private readonly fixtures = new Map<string, FixtureNewSaleProvider>();
-
-  simulate(binding: string): Promise<unknown> {
-    const fixture = new FixtureNewSaleProvider();
-    if (this.fixtures.size >= maxFixtureReplies) {
-      const oldest = this.fixtures.keys().next();
-      if (!oldest.done) this.fixtures.delete(oldest.value);
-    }
-    this.fixtures.set(binding, fixture);
-    return fixture.simulate(binding);
-  }
-
-  async lookup(binding: string): Promise<unknown> {
-    return this.fixtures.get(binding)?.lookup(binding);
-  }
-}
-
 export class InsuranceSimulations {
   private readonly logger = new Logger(InsuranceSimulations.name);
   private readonly renewals?: RenewalIssuanceAdapter;
@@ -128,7 +109,7 @@ export class InsuranceSimulations {
     if (repository) {
       this.renewals = new RenewalIssuanceAdapter(
         insurance,
-        new RenewalFixture(),
+        new FixtureNewSaleProvider(),
         IN_FLIGHT_WAIT_MS,
         new NewSaleAttemptStore(repository),
       );
@@ -144,9 +125,14 @@ export class InsuranceSimulations {
     const bound = 'receipt' in body && body.receipt === 'BOUND_V1';
     if (bound && !token) throw RastaError.unauthenticated('Missing bearer token');
     const result =
-      'operation' in body
+      'renewalPolicyId' in body
         ? await this.runRenewal(assetId, idempotencyKey, body)
-        : await this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+        : await this.insurance.simulateNewSale(
+            assetId,
+            idempotencyKey,
+            body.selection,
+            'operation' in body ? body.operation : undefined,
+          );
     if (!bound || !token || result.status !== 'SIMULATED') return result;
 
     // Bind only a confirmed outcome. The credential and proof stay out of the
@@ -177,7 +163,7 @@ export class InsuranceSimulations {
   private async runRenewal(
     assetId: string,
     idempotencyKey: string,
-    body: Extract<SimulationRequest, { operation: string }>,
+    body: Extract<SimulationRequest, { renewalPolicyId: string }>,
   ): Promise<Simulation> {
     const { operation, selection, renewalPolicyId } = body;
     const command = {

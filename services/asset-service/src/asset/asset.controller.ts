@@ -229,9 +229,9 @@ export class AssetController {
   @Header('Cache-Control', 'private, no-store')
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   @ApiOperation({
-    summary: 'Simulate a reviewed offer or check renewal status using fixtures only',
+    summary: 'Simulate a reviewed offer or check its status using fixtures only',
     description:
-      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. For renewal include renewalPolicyId, operation RENEWAL_SIMULATION and the reviewed ownershipBinding with receipt BOUND_V1. Renewal proofs additionally bind the policy and ownershipBinding. Legacy generation-based commands omit receipt. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
+      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. To check a new sale repeat the reviewed selection with operation NEW_SALE_STATUS and receipt BOUND_V1. For renewal include renewalPolicyId, operation RENEWAL_SIMULATION and the reviewed ownershipBinding with receipt BOUND_V1. Renewal proofs additionally bind the policy and ownershipBinding. Legacy generation-based commands omit receipt. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
   })
   @ApiOkResponse({
     schema: simulationResponseSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
