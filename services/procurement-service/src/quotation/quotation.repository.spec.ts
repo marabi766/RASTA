@@ -306,7 +306,7 @@ describe('QuotationRepository.insertReceipt', () => {
     const tx = {
       $queryRaw: jest
         .fn()
-        .mockResolvedValueOnce([rfq])
+        .mockResolvedValueOnce([{ ...rfq, supplierOrganizationId: first.supplierOrganizationId }])
         .mockResolvedValueOnce(revising ? [lockedIdentity] : [])
         .mockResolvedValueOnce(criteria)
         .mockResolvedValueOnce([scope]),
@@ -519,16 +519,39 @@ describe('immediate predecessor of a quotation receipt', () => {
 });
 
 describe('QuotationRepository issued criteria locks', () => {
+  const rfq = { id: revised.rfqId, organizationId: revised.organizationId };
+  const invitationRow = { ...rfq, supplierOrganizationId: revised.supplierOrganizationId };
+  const repository = new QuotationRepository();
+
+  it('returns null when the supplier has no invitation', async () => {
+    const tx = { $queryRaw: jest.fn().mockResolvedValue([]) } as unknown as ExtendedPrismaClient;
+    await expect(
+      repository.lockInvitedRfq(tx, revised.supplierOrganizationId, rfq.id),
+    ).resolves.toBeNull();
+  });
+
+  it.each([
+    ['duplicate', [invitationRow, invitationRow]],
+    ['RFQ', [{ ...invitationRow, id: 'RFQ_OTHER' }]],
+    ['supplier', [{ ...invitationRow, supplierOrganizationId: 'ORG_OTHER' }]],
+    ['missing supplier', [rfq]],
+    ['missing row', [null]],
+  ] as const)('rejects inconsistent invitation locks (%s)', async (_label, rows) => {
+    const tx = { $queryRaw: jest.fn().mockResolvedValue(rows) } as unknown as ExtendedPrismaClient;
+    await expect(
+      repository.lockInvitedRfq(tx, revised.supplierOrganizationId, rfq.id),
+    ).rejects.toMatchObject(inconsistent);
+  });
+
   it('locks the invited RFQ and reads only that buyer’s criteria in issue order', async () => {
-    const rfq = { id: revised.rfqId, organizationId: revised.organizationId };
-    const query = jest.fn().mockResolvedValueOnce([rfq]).mockResolvedValueOnce([]);
+    const query = jest.fn().mockResolvedValueOnce([invitationRow]).mockResolvedValueOnce([]);
     const tx = { $queryRaw: query } as unknown as ExtendedPrismaClient;
-    const repository = new QuotationRepository();
     const locked = await repository.lockInvitedRfq(tx, revised.supplierOrganizationId, rfq.id);
-    expect(locked).toBe(rfq);
+    expect(locked).toStrictEqual(rfq);
     await repository.lockCriteria(tx, locked!);
     const [invitation, ...scope] = query.mock.calls[0];
     const invitedSql = (invitation as TemplateStringsArray).join('?');
+    expect(invitedSql).toContain('i.supplier_organization_id AS "supplierOrganizationId"');
     expect(invitedSql).toContain('r.criteria_count AS "criteriaCount"');
     expect(invitedSql).toContain('r.criteria_digest AS "criteriaDigest"');
     expect(invitedSql).toContain('i.organization_id = r.organization_id AND i.rfq_id = r.id');
@@ -635,7 +658,7 @@ describe('QuotationRepository.receiptOf', () => {
     const tx = {
       $queryRaw: jest
         .fn()
-        .mockResolvedValueOnce([rfq])
+        .mockResolvedValueOnce([{ ...rfq, supplierOrganizationId: revised.supplierOrganizationId }])
         .mockResolvedValueOnce([lockedIdentity])
         .mockResolvedValueOnce([scope]),
       quotation: {

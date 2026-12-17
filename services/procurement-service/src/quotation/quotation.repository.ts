@@ -127,8 +127,10 @@ export class QuotationRepository {
     supplierOrganizationId: string,
     rfqId: string,
   ): Promise<LockedRfqForQuotation | null> {
-    const rows = await tx.$queryRaw<LockedRfqForQuotation[]>`
+    type InvitedRfq = LockedRfqForQuotation & { supplierOrganizationId: string };
+    const rows = await tx.$queryRaw<InvitedRfq[]>`
       SELECT r.id, r.organization_id AS "organizationId", r.status,
+             i.supplier_organization_id AS "supplierOrganizationId",
              r.issued_at AS "issuedAt", r.quotation_closing_at AS "quotationClosingAt", r.total_quantity AS "totalQuantity",
              r.criteria_count AS "criteriaCount", r.criteria_digest AS "criteriaDigest",
              r.key_id AS "keyId", r.public_key_pem AS "publicKeyPem"
@@ -136,7 +138,14 @@ export class QuotationRepository {
         JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
        WHERE r.id = ${rfqId} AND i.supplier_organization_id = ${supplierOrganizationId}
          FOR SHARE OF r`;
-    return rows[0] ?? null;
+    if (rows.length === 0) return null;
+    const [locked] = rows;
+    if (rows.length !== 1 || !locked) throw RastaError.internal(INCONSISTENT_IDENTITY);
+    const { supplierOrganizationId: invitedSupplierId, ...rfq } = locked;
+    if (rfq.id !== rfqId || invitedSupplierId !== supplierOrganizationId) {
+      throw RastaError.internal(INCONSISTENT_IDENTITY);
+    }
+    return rfq;
   }
 
   /** Keep the buyer’s issued rows stable through sealing. Read one extra to detect overflow. */
