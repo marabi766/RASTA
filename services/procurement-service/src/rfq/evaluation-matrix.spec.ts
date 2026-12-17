@@ -45,7 +45,7 @@ function matches(filter: Filter, value: string): boolean {
 }
 
 // Keep the signed evidence produced by the real writers. Matrix reads get no write methods.
-function evidenceStore(): { writer: ExtendedPrismaClient; reader: ExtendedPrismaClient } {
+function evidenceStore() {
   const rows: IdempotencyKey[] = [];
   const findMany = async ({ where }: Query): Promise<IdempotencyKey[]> => {
     expect(where.organizationId).toBe(rfq.organizationId);
@@ -74,10 +74,12 @@ function evidenceStore(): { writer: ExtendedPrismaClient; reader: ExtendedPrisma
         rows.push(...data);
         return { count: data.length };
       },
-      create: async ({ data }: { data: IdempotencyKey }) => {
-        rows.push(data);
-        return { ...data };
-      },
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => {
+          rows.push(data);
+          return { ...data };
+        },
+      ),
       updateMany: async ({
         where,
         data,
@@ -97,13 +99,14 @@ function evidenceStore(): { writer: ExtendedPrismaClient; reader: ExtendedPrisma
     },
   };
   return {
+    create: writer.idempotencyKey.create,
     reader: reader as unknown as ExtendedPrismaClient,
     writer: writer as unknown as ExtendedPrismaClient,
   };
 }
 
-it('ranks only complete qualified bids and recomputes provisional ranks after recusal', async () => {
-  const { reader, writer } = evidenceStore();
+async function matrixFixture() {
+  const { reader, writer, create } = evidenceStore();
   const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
   const lower = bid('3');
   const first = bid('4');
@@ -170,6 +173,35 @@ it('ranks only complete qualified bids and recomputes provisional ranks after re
       async () => evaluationMatrixSchema.parse(await evaluationMatrix(reader, keys, rfq, opened)),
     );
 
+  return { create, lower, first, rejected, second, decide, record, score, matrix };
+}
+
+it.each(['missing result', 'sequence', 'tenant', 'evaluator', 'score', 'digest'])(
+  'rejects a mismatched scoring result even when the write input is intact: %s',
+  async (field) => {
+    const { create, first, decide, score } = await matrixFixture();
+    await decide(first, true);
+    create.mockImplementationOnce(async ({ data }) => {
+      if (field === 'missing result') return null;
+      const input = data.responseBody as { actorId: string; command: { scoreScaled: number } };
+      const body = { ...input, command: { ...input.command } };
+      const row = { ...data, responseBody: body };
+      if (field === 'sequence') row.key = '2'.padStart(row.key.length, '0');
+      if (field === 'tenant') row.organizationId = first.supplierOrganizationId;
+      if (field === 'evaluator') body.actorId = 'USR_ANOTHER';
+      if (field === 'score') body.command.scoreScaled++;
+      if (field === 'digest') row.requestHash += '1';
+      return row;
+    });
+    await expect(score(first, 'fit', 750)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Persisted RFQ scoring entry is inconsistent',
+    });
+  },
+);
+
+it('ranks only complete qualified bids and recomputes provisional ranks after recusal', async () => {
+  const { lower, first, rejected, second, decide, record, score, matrix } = await matrixFixture();
   await decide(lower, true);
   await decide(first, true);
   await decide(second, true);
