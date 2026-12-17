@@ -261,27 +261,62 @@ describe('wallet top-up', () => {
 
   // Consume the exact controller responses asserted by payment-resume.spec.ts.
   it.each(responses)(
-    'accepts the controller’s $receipt.status only with the matching credential',
+    'requires the controller’s v2 layout and current credential for $receipt.status and replay',
     async ({ receipt: wire, proof, refreshedProof }) => {
       process.env.OIDC_ISSUER_URL = `${ENV.OIDC_ISSUER_URL}/`;
-      const submit = (accessToken: string, receiptProof: string) =>
+      const submit = (accessToken: string, body: Record<string, unknown>) =>
         topUpWallet(
           { ...SESSION, accessToken },
           WALLET.id,
           { amountMinor: wire.amountMinor },
           submissionId,
-          answering({ ...wire, receiptProof }, 201).impl,
+          answering(body, 201).impl,
         );
       const expected = wire.status === 'CAPTURED' ? 'CREATED' : 'DECLINED';
-      for (const result of [
-        await submit(ACCESS_TOKEN_VALUE, proof),
-        await submit(refreshed, refreshedProof),
-      ]) {
+      const oldTag = 'rasta:wallet-top-up:v1';
+      for (const [token, current, other] of [
+        [ACCESS_TOKEN_VALUE, proof, refreshedProof],
+        [refreshed, refreshedProof, proof],
+      ] as const) {
+        const body = { ...wire, receiptProof: current };
+        const fixture = [
+          wire,
+          token,
+          WALLET.organizationId,
+          WALLET.id,
+          submissionId,
+          ENV.OIDC_ISSUER_URL,
+          SESSION.subject,
+        ] as const;
+        expect(signedTopUp(...fixture)).toStrictEqual(body);
+        const result = await submit(token, body);
         expect(result.kind).toBe(expected);
         expect(result).not.toHaveProperty('data.receiptProof');
+        if (result.kind === 'DECLINED') expect(result).not.toHaveProperty('data');
+
+        // Isolate tag and order changes even when the scope and signing key still match.
+        for (const altered of [
+          { ...body, receiptProof: other },
+          signedTopUp(...fixture, { tag: oldTag }),
+          signedTopUp(...fixture, { amountFirst: true }),
+          signedTopUp(...fixture, { tag: oldTag, amountFirst: true }),
+          { ...body, paymentIntentId: 'PAY_00000000000000000000000009' },
+          wire.balances
+            ? {
+                ...body,
+                balances: {
+                  ...wire.balances,
+                  ledgerBalanceMinor: '2501',
+                  availableBalanceMinor: '2501',
+                },
+              }
+            : { ...body, failureReason: 'DECLINED' },
+        ]) {
+          const rejected = await submit(token, altered);
+          expect(rejected.kind).toBe('UNKNOWN_OUTCOME');
+          expect(rejected).not.toHaveProperty('data');
+        }
       }
-      expect((await submit(refreshed, proof)).kind).toBe('UNKNOWN_OUTCOME');
-      expect((await submit(ACCESS_TOKEN_VALUE, refreshedProof)).kind).toBe('UNKNOWN_OUTCOME');
     },
   );
 

@@ -10,21 +10,25 @@ export function signedTopUp(
   key: string,
   issuer = 'http://keycloak.test/realms/rasta',
   subject = 'USR_1',
+  {
+    tag = 'rasta:wallet-top-up:v2',
+    amountFirst = false,
+  }: {
+    tag?: string;
+    amountFirst?: boolean;
+  } = {},
 ): Record<string, unknown> {
   const balances = body.balances as Record<string, unknown> | null | undefined;
+  const payment = [body.paymentIntentId, body.transactionId, body.journalId, body.status];
+  const money = [body.amountMinor, body.currency];
   const message = JSON.stringify([
-    'rasta:wallet-top-up:v2',
+    tag,
     organizationId,
     issuer,
     subject,
     walletId,
     key,
-    body.paymentIntentId,
-    body.transactionId,
-    body.journalId,
-    body.status,
-    body.amountMinor,
-    body.currency,
+    ...(amountFirst ? [...money, ...payment] : [...payment, ...money]),
     body.provider,
     body.simulated,
     body.failureReason ?? null,
