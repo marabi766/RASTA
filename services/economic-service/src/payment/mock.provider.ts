@@ -259,28 +259,28 @@ export class MockPaymentProvider implements PaymentProvider {
    * reference already refunded is refused as `ALREADY_REFUNDED`: money goes
    * back once (ADR-064).
    */
-  async refund(request: RefundRequest): Promise<RefundResult> {
+  async refund(input: RefundRequest): Promise<RefundResult> {
+    const attempt = refundAttempt(input);
     await this.delay();
-    if (!isMockReference(request.paymentIntentId, request.providerReference)) {
+    if (!isMockReference(attempt.paymentIntentId, attempt.providerReference)) {
       throw RastaError.internal('Inconsistent mock payment reference');
     }
 
     // Missing or conflicting evidence must leave the hold unresolved. A
     // definitive decline would release it, even after a lost refund reply.
-    const payment = this.states.get(request.providerReference);
-    if (!matchesCapture(payment, request)) {
+    const payment = this.states.get(attempt.providerReference);
+    if (!matchesCapture(payment, attempt)) {
       throw RastaError.internal('Inconsistent mock refund evidence');
     }
-    const replayed = payment.refunds.get(request.idempotencyKey);
+    const replayed = payment.refunds.get(attempt.idempotencyKey);
     if (replayed) return { ...replayed };
 
-    const terms = mockRefundTerms(request.providerReference);
+    const terms = mockRefundTerms(attempt.providerReference);
     if (terms.hangs) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
     }
 
-    const attempt = refundAttempt(request);
     const failureCode =
       terms.failureCode ?? (payment.status === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
     const result: RefundResult = failureCode
@@ -301,14 +301,15 @@ export class MockPaymentProvider implements PaymentProvider {
    * it has no record of is `UNKNOWN`, never `NOT_FOUND`: see
    * {@link authoritativeAbsence}.
    */
-  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
+  async getRefundStatus(input: RefundStatusQuery): Promise<RefundStatusResult> {
+    const query = refundAttempt(input);
     await this.delay();
     const payment = this.states.get(query.providerReference);
     const result = matchesCapture(payment, query)
       ? payment.refunds.get(query.idempotencyKey)
       : undefined;
     if (!result) {
-      return { ...refundAttempt(query), refund: 'UNKNOWN', authoritative: false, simulated: true };
+      return { ...query, refund: 'UNKNOWN', authoritative: false, simulated: true };
     }
     const attempt = refundAttempt(result);
     if (result.outcome === 'REFUNDED') {

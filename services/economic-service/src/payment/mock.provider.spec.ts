@@ -6,6 +6,7 @@ import {
   mockReferenceWithDirective,
 } from './mock.provider';
 import { failureCodeFrom } from './payment.service';
+import type { RefundStatusQuery } from './provider';
 
 describe('failureCodeFrom — what a provider code may become in storage, events and logs', () => {
   it('keeps a code-shaped value', () => {
@@ -299,7 +300,7 @@ describe('refund', () => {
   );
 
   it.each(['capture', 'refund'] as const)(
-    'checks the reference after the %s delay',
+    'cannot create evidence for a substituted reference during %s',
     async (method) => {
       const mock = new MockPaymentProvider();
       const request = { ...refundRequest };
@@ -667,6 +668,75 @@ describe('getStatus', () => {
     // provider: it keeps no durable records, because it is not a real one. The
     // durable record is `payment_intent` in this service's own database.
     expect(await new MockPaymentProvider().getStatus('mock_SOMETHING_ELSE')).toBe('UNKNOWN');
+  });
+});
+
+describe.each([0, 5])('refund input isolation with %i ms latency', (latencyMs) => {
+  async function captureForRefund(
+    mock: MockPaymentProvider,
+    { organizationId, ...terms }: typeof authorizeRequest,
+  ): Promise<RefundStatusQuery> {
+    const { providerReference } = await mock.authorize({ ...terms, organizationId });
+    const capture = { ...terms, providerReference };
+    await expect(mock.capture(capture)).resolves.toMatchObject({ outcome: 'CAPTURED' });
+    return { ...capture, idempotencyKey: `${terms.idempotencyKey}:refund` };
+  }
+
+  const otherPayment = {
+    organizationId: 'ORG-B',
+    paymentIntentId: 'PAY_2',
+    idempotencyKey: 'sample-other-payment',
+    amountMinor: 9_007_199_254_740_993n,
+    currency: 'USD',
+  };
+
+  it('refunds only the submitted capture and replays the original key', async () => {
+    const mock = new MockPaymentProvider(latencyMs);
+    const original = await captureForRefund(mock, authorizeRequest);
+    const other = await captureForRefund(mock, otherPayment);
+    const request = { ...original, reason: 'cancelled' };
+    const pending = mock.refund(request);
+    Object.assign(request, other);
+
+    const expected = { ...original, outcome: 'REFUNDED', simulated: true };
+    await expect(pending).resolves.toStrictEqual(expected);
+    await expect(mock.refund({ ...original, reason: 'cancelled' })).resolves.toStrictEqual(
+      expected,
+    );
+    expect(await mock.getStatus(original.providerReference)).toBe('REFUNDED');
+    expect(await mock.getStatus(other.providerReference)).toBe('CAPTURED');
+    expect(await mock.getRefundStatus(other)).toStrictEqual({
+      ...other,
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: true,
+    });
+  });
+
+  it('keeps concurrent status queries bound to their original organizations', async () => {
+    const mock = new MockPaymentProvider(latencyMs);
+    const original = await captureForRefund(mock, authorizeRequest);
+    const other = await captureForRefund(mock, otherPayment);
+    await mock.refund({ ...other, reason: 'cancelled' });
+    const query = { ...original };
+    const pending = mock.getRefundStatus(query);
+    Object.assign(query, other);
+    const otherQuery = { ...other };
+    const pendingOther = mock.getRefundStatus(otherQuery);
+    Object.assign(otherQuery, original);
+
+    const unknown = { ...original, refund: 'UNKNOWN', authoritative: false, simulated: true };
+    const refunded = {
+      ...other,
+      refund: 'REFUNDED',
+      authoritative: true,
+      simulated: true,
+    };
+    await expect(pending).resolves.toStrictEqual(unknown);
+    await expect(pendingOther).resolves.toStrictEqual(refunded);
+    expect(await mock.getRefundStatus(original)).toStrictEqual(unknown);
+    expect(await mock.getRefundStatus(other)).toStrictEqual(refunded);
+    expect(await mock.getStatus(original.providerReference)).toBe('CAPTURED');
   });
 });
 
