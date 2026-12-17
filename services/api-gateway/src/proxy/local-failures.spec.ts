@@ -532,6 +532,35 @@ describe('provincial module selection over HTTP', () => {
     expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_B']);
   });
 
+  it('relays the same scoped simulation key and upstream conflict on retry with insurance enabled', async () => {
+    const port = await startGateway(service.port, ['insurance']);
+    const path = '/v1/assets/A1/insurance-simulations';
+    const key = 'sample-simulation-key';
+    const headers = { 'idempotency-key': key, 'x-organization-id': 'ORG_A' };
+    const attempt = { method: 'POST', path, headers };
+    expect(await send(port, { ...attempt, caller: 'ANON' })).toMatchObject({ status: 401 });
+    expect(received).toHaveLength(0);
+
+    // The asset service owns the receipt and decides whether the key can be replayed.
+    behaviour = () => {
+      throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Request refused');
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await send(port, { ...attempt, caller: 'B' })).toMatchObject({
+        status: 409,
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+    }
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: { 'x-organization-id': 'ORG_B', 'x-user-id': 'USR_B', 'idempotency-key': key },
+      });
+    }
+  });
+
   it('sends no optional traffic for either tenant with all three purchase journeys enabled', async () => {
     const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
     const blocked = [
@@ -542,6 +571,9 @@ describe('provincial module selection over HTTP', () => {
       ['GET', '/v1/rewards/me'],
       ['GET', '/v1/insurance-policies'],
       ['POST', '/v1/assets/A1/insurance-policies'],
+      ['POST', '/v1/assets/A1/insurance-simulations'],
+      ['POST', '/v1/assets/A1%2FB/%69nsurance%2DSimulations'],
+      ['POST', '/v1/assets/A1%2finsurance-simulations'],
     ] as const;
     for (const caller of ['A', 'B']) {
       for (const [method, path] of blocked) {
