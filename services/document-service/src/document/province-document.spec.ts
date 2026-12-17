@@ -473,6 +473,85 @@ describe('provincial document selection', () => {
     return fixture;
   }
 
+  describe('intent expiry during sealing', () => {
+    const expiresAt = active.expiresAt.getTime();
+    const remainingMs = 1_000;
+
+    beforeEach(() => {
+      jest.useFakeTimers({ now: expiresAt - remainingMs });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it.each([
+      { offsetMs: -1, accepted: true },
+      { offsetMs: 0, accepted: false },
+      { offsetMs: 1, accepted: false },
+    ])('finishes sealing with a $offsetMs ms offset from expiry', ({ offsetMs, accepted }) =>
+      asUser(async () => {
+        const { service, uploadIntent, storage, document, enqueue } = setupUpload();
+        const consumedAt = new Date(expiresAt + offsetMs);
+        storage.copyToSealedKey.mockImplementation(() => {
+          jest.advanceTimersByTime(remainingMs + offsetMs);
+        });
+        // Model the database comparison against the actual update predicate.
+        uploadIntent.updateMany.mockImplementation(
+          ({ where }: { where: { expiresAt?: { gt: Date } } }) => ({
+            count: !where.expiresAt || active.expiresAt > where.expiresAt.gt ? 1 : 0,
+          }),
+        );
+
+        const result = service.finalize({ uploadIntentId });
+        if (accepted) {
+          const registered = await result;
+          expect(enqueue).toHaveBeenCalledTimes(1);
+          expect(enqueue).toHaveBeenCalledWith(
+            expect.objectContaining({ document, uploadIntent }),
+            expect.objectContaining({
+              eventName: DOCUMENT_EVENTS.DOCUMENT_UPLOADED,
+              aggregateId: registered.id,
+            }),
+          );
+          expect(storage.remove).toHaveBeenCalledTimes(1);
+          expect(storage.remove).toHaveBeenCalledWith(active.objectKey);
+        } else {
+          await expect(result).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+          expect(enqueue).not.toHaveBeenCalled();
+          expect(storage.remove).not.toHaveBeenCalled();
+        }
+        expect(storage.copyToSealedKey).toHaveBeenCalledTimes(1);
+        expect(document.create).toHaveBeenCalledTimes(1);
+        expect(uploadIntent.updateMany).toHaveBeenCalledTimes(1);
+        expect(uploadIntent.updateMany).toHaveBeenCalledWith({
+          where: {
+            id: uploadIntentId,
+            organizationId: active.organizationId,
+            state: 'ISSUED',
+            expiresAt: { gt: consumedAt },
+          },
+          data: { state: 'CONSUMED', consumedAt, consumedDocumentId: expect.any(String) },
+        });
+      }),
+    );
+  });
+
+  it.each([0, 2, -1, 0.5, '1', undefined])(
+    'does not publish or remove staging for intent consumption count %p',
+    (count) =>
+      asUser(async () => {
+        const { service, uploadIntent, storage, enqueue } = setupUpload();
+        uploadIntent.updateMany.mockResolvedValue({ count });
+        await expect(service.finalize({ uploadIntentId })).rejects.toMatchObject({
+          code: 'BUSINESS_RULE_VIOLATION',
+        });
+        expect(uploadIntent.updateMany).toHaveBeenCalledTimes(1);
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(storage.remove).not.toHaveBeenCalled();
+      }),
+  );
+
   it('rejects a different intent returned for the requested ID before storage', () =>
     asUser(async () => {
       const { service, uploadIntent, expectNoEffects } = setupUpload();
@@ -594,7 +673,12 @@ describe('provincial document selection', () => {
       expect(storage.remove).toHaveBeenCalledWith(active.objectKey);
       expect(uploadIntent.updateMany).toHaveBeenCalledTimes(1);
       expect(uploadIntent.updateMany).toHaveBeenCalledWith({
-        where: { id: uploadIntentId, state: 'ISSUED' },
+        where: {
+          id: uploadIntentId,
+          organizationId: active.organizationId,
+          state: 'ISSUED',
+          expiresAt: { gt: expect.any(Date) },
+        },
         data: expect.objectContaining({ state: 'CONSUMED', consumedDocumentId: result.id }),
       });
       expect(enqueue).toHaveBeenCalledTimes(1);

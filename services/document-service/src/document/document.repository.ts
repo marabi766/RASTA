@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
 import type { DocumentClass } from '../content/policy';
 import type { Document } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -75,26 +75,28 @@ export class DocumentRepository {
   /**
    * Redeems an intent, exactly once.
    *
-   * The `state: 'ISSUED'` predicate is the concurrency control: two requests
-   * finalizing the same intent race here, and the loser updates zero rows and
-   * is refused. Without it both would create a document against one object.
+   * Sealing can outlast the intent. Check expiry at the recorded redemption
+   * instant in the same write that excludes a competing finalizer.
    */
   async consumeIntent(
     tx: ExtendedPrismaClient,
     intentId: string,
     documentId: string,
   ): Promise<void> {
-    const changed = await runUnscoped('the intent is redeemed by the document it produced', () =>
-      tx.uploadIntent.updateMany({
-        where: { id: intentId, state: 'ISSUED' },
-        data: { state: 'CONSUMED', consumedAt: new Date(), consumedDocumentId: documentId },
-      }),
-    );
+    const consumedAt = new Date();
+    const changed = await tx.uploadIntent.updateMany({
+      where: {
+        id: intentId,
+        organizationId: getOrganizationId(),
+        state: 'ISSUED',
+        expiresAt: { gt: consumedAt },
+      },
+      data: { state: 'CONSUMED', consumedAt, consumedDocumentId: documentId },
+    });
 
-    if (changed.count === 0) {
-      // Rolls the whole transaction back, including the document row and its
-      // event — so a lost race leaves nothing behind.
-      throw RastaError.businessRule('This upload intent has already been used', {
+    if (changed.count !== 1) {
+      // Abort the document insert before the upload event can be enqueued.
+      throw RastaError.businessRule('This upload intent cannot be redeemed', {
         uploadIntentId: intentId,
       });
     }
