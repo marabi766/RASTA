@@ -447,7 +447,7 @@ export class DocumentService {
     authorize: typeof assertDocumentReadable,
   ): Promise<Document> {
     const document = await this.repository.findById(documentId);
-    if (!document) throw RastaError.notFound('Document', documentId);
+    if (!document || document.id !== documentId) throw RastaError.notFound('Document', documentId);
 
     authorize(document);
     if (!this.visibleClasses.includes(document.documentClass)) {
@@ -577,12 +577,29 @@ export class DocumentService {
     const deletedAt = new Date();
 
     const tombstoned = await this.prisma.transaction(async (tx) => {
-      const updated = await this.repository.markDeleted(tx, document.id, {
+      const updated = await this.repository.markDeleted(tx, document, {
         deletedAt,
         deletedBy: actor,
         reason: dto.reason,
-        expectedVersion: document.version,
       });
+
+      // Abort inside the transaction before the outbox records a deletion
+      // or the post-commit cleanup can remove the authorized object.
+      if (
+        !updated ||
+        updated.id !== documentId ||
+        updated.organizationId !== document.organizationId ||
+        updated.documentClass !== document.documentClass ||
+        updated.objectKey !== objectKey ||
+        updated.status !== 'DELETED' ||
+        updated.version !== document.version + 1 ||
+        updated.deletedBy !== actor ||
+        updated.deletionReason !== dto.reason ||
+        !(updated.deletedAt instanceof Date) ||
+        updated.deletedAt.getTime() !== deletedAt.getTime()
+      ) {
+        throw RastaError.optimisticLockFailed('Document', documentId);
+      }
 
       await this.events.enqueue(tx, {
         eventName: DOCUMENT_EVENTS.DOCUMENT_DELETED,

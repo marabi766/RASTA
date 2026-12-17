@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
 import type { DocumentClass } from '../content/policy';
+import type { Document } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ListDocumentsQuery } from './dto';
 
@@ -188,29 +189,23 @@ export class DocumentRepository {
   /**
    * Writes the deletion tombstone.
    *
-   * Conditional on the version, so two concurrent deletions cannot both
-   * believe they were the one that deleted it — and the second is answered
-   * from the row rather than by writing a second tombstone over the first,
-   * which would overwrite the original actor and reason.
+   * A concurrent loser gets a version conflict. A later retry reads the
+   * original actor and reason without overwriting either.
    */
   async markDeleted(
     tx: ExtendedPrismaClient,
-    documentId: string,
-    input: { deletedAt: Date; deletedBy: string; reason: string; expectedVersion: number },
-  ) {
-    // Unscoped for the same reason the id lookups above are: a platform
-    // operator may delete a document belonging to another organization
-    // (`assertDocumentWritable`, which admits platform scope), and that
-    // decision has already been made against the row before this runs. With
-    // the guard filtering by the caller's own organization, the operator's
-    // update would match zero rows and surface as an optimistic-lock failure
-    // — a wrong answer to a permitted act. The tenant that owns the row is
-    // still pinned by `id`, which is unique platform-wide.
+    document: Pick<Document, 'id' | 'organizationId' | 'documentClass' | 'objectKey' | 'version'>,
+    input: { deletedAt: Date; deletedBy: string; reason: string },
+  ): Promise<Document> {
+    // Platform operators may act across organizations. Pin both queries to
+    // the authorized row's tenant and sealed object, even for those callers.
+    const { id, organizationId, documentClass, objectKey, version } = document;
+    const identity = { id, organizationId, documentClass, objectKey };
     return runUnscoped(
       'a deletion the caller was already authorized for is applied to its row',
       async () => {
         const changed = await tx.document.updateMany({
-          where: { id: documentId, status: 'REGISTERED', version: input.expectedVersion },
+          where: { ...identity, status: 'REGISTERED', version },
           data: {
             status: 'DELETED',
             deletedAt: input.deletedAt,
@@ -220,11 +215,11 @@ export class DocumentRepository {
           },
         });
 
-        if (changed.count === 0) {
-          throw RastaError.optimisticLockFailed('Document', documentId);
+        if (changed.count !== 1) {
+          throw RastaError.optimisticLockFailed('Document', id);
         }
 
-        return tx.document.findUniqueOrThrow({ where: { id: documentId } });
+        return tx.document.findUniqueOrThrow({ where: identity });
       },
     );
   }
