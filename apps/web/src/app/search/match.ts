@@ -1,6 +1,6 @@
 import { normalizePersianText, toLatinDigits, withoutBidiControls } from '@/lib/format';
 
-export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product' | 'order';
+export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product' | 'order' | 'supplierOrder';
 
 export interface SearchEntry {
   readonly id: string;
@@ -14,6 +14,10 @@ export interface SearchEntry {
 
 export const MAX_SEARCH_LENGTH = 100;
 const MIN_FUZZY_LENGTH = 4;
+
+export function isMarketplaceRecord(group: SearchEntry['group']): boolean {
+  return group === 'product' || group === 'order' || group === 'supplierOrder';
+}
 
 function normalize(value: string): string {
   return toLatinDigits(
@@ -73,7 +77,7 @@ export function searchEntries(entries: readonly SearchEntry[], input: string): S
     const fields = [identifier, ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize)];
     const words = [title, ...fields].join(' ');
     // A single edit can identify a different SKU or order. Only tolerate typos in their titles.
-    const fuzzyField = entry.group === 'product' || entry.group === 'order' ? title : words;
+    const fuzzyField = isMarketplaceRecord(entry.group) ? title : words;
     let score = matchWords(parts, words, fuzzyField);
     if (identifier && identifier.replaceAll(' ', '') === compactQuery) score += 120;
     else if (title === query) score += 100;

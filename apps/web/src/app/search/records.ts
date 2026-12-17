@@ -4,7 +4,9 @@ import { searchProducts } from '@/server/marketplace';
 import { fetchOrders } from '@/server/orders';
 import { pageHref } from '@/server/page-context';
 import { canPlaceOrder } from '@/server/place-order';
+import { hasSellerRole } from '@/server/portal-nav';
 import { fetchProjects } from '@/server/projects';
+import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
 
@@ -13,6 +15,7 @@ import type { RecordSearchGroup, SearchEntry } from './match';
 export const SEARCH_RECORDS_PER_SOURCE = 20;
 const SEARCH_SOURCE_DEADLINE_MS = 1200;
 const BUYER_QUERY = { role: 'BUYER' } as const;
+const SUPPLIER_QUERY = { role: 'SUPPLIER' } as const;
 
 export interface SearchRecordCoverage {
   readonly group: RecordSearchGroup;
@@ -97,13 +100,28 @@ export function readOperationalSearchSources(
       href: '/marketplace/' + encodeURIComponent(id),
     })));
   }
-  // Suppliers also have the orders link. Only request the buyer's first page for buyers.
-  if (visibleLinks.has('/orders') && canPlaceOrder(sessionRoles(session) ?? [])) {
-    reads.push(readSource('order', 'سفارش‌های خرید', '/orders', fetchOrders(session, BUYER_QUERY), ({ id }) => ({
-      title: 'سفارش خرید',
-      identifier: id,
-      href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
-    })));
+  if (visibleLinks.has('/orders')) {
+    const roles = sessionRoles(session) ?? [];
+    if (canPlaceOrder(roles)) {
+      reads.push(readSource('order', 'سفارش‌های خرید', '/orders', fetchOrders(session, BUYER_QUERY), ({ id }) => ({
+        title: 'سفارش خرید',
+        identifier: id,
+        href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
+      })));
+    }
+    if (!roles.includes(OVERSIGHT_ROLE) && hasSellerRole(roles)) {
+      reads.push(readSource(
+        'supplierOrder',
+        'سفارش‌های دریافتی',
+        pageHref(session, '/orders', SUPPLIER_QUERY),
+        fetchOrders(session, SUPPLIER_QUERY),
+        ({ id }) => ({
+          title: 'سفارش دریافتی',
+          identifier: id,
+          href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
+        }),
+      ));
+    }
   }
   if (visibleLinks.has('/assets')) {
     reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
