@@ -365,22 +365,35 @@ export class ReturnRepository {
     return runUnscoped(
       'a party reconciles the dispatch of a request locked above, on inventory’s answer',
       async () => {
-        await tx.returnDispatchRelease.create({
+        const expected = {
+          id: data.id,
+          organizationId: locked.organizationId,
+          returnRequestId: locked.id,
+          reservationId: locked.dispatchReservationId,
+          reservedAt: locked.dispatchReservedAt,
+          reservedBy: locked.dispatchReservedBy,
+          reservedCorrelationId: locked.dispatchReservedCorrelationId,
+          withdrawnAt: data.withdrawnAt,
+          releasedAt: data.at,
+          releasedBy: data.by,
+          releasedCorrelationId: data.correlationId,
+          commandKeyHash: data.commandKeyHash,
+        };
+        // Keep the insert independent of the dates used for verification and the audit event.
+        const saved = await tx.returnDispatchRelease.create({
           data: {
-            id: data.id,
-            organizationId: locked.organizationId,
-            returnRequestId: locked.id,
-            reservationId: locked.dispatchReservationId,
-            reservedAt: locked.dispatchReservedAt,
-            reservedBy: locked.dispatchReservedBy,
-            reservedCorrelationId: locked.dispatchReservedCorrelationId,
-            withdrawnAt: data.withdrawnAt,
-            releasedAt: data.at,
-            releasedBy: data.by,
-            releasedCorrelationId: data.correlationId,
-            commandKeyHash: data.commandKeyHash,
+            ...expected,
+            reservedAt: new Date(expected.reservedAt),
+            withdrawnAt: new Date(expected.withdrawnAt),
+            releasedAt: new Date(expected.releasedAt),
           },
         });
+        if (!isDeepStrictEqual(saved, expected)) {
+          throw new RastaError(
+            ERROR_CODES.INTERNAL_ERROR,
+            'Return dispatch release could not be verified',
+          );
+        }
         const { count } = await tx.returnRequest.updateMany({
           where: {
             id: locked.id,
