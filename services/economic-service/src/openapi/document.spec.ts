@@ -1,6 +1,11 @@
-import { enrichOpenApiDocument } from './document';
+import { VersioningType, type Type } from '@nestjs/common';
+import { MODULE_METADATA } from '@nestjs/common/constants';
+import { NestFactory } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { documentationModuleFor } from '@rasta/nest-common';
+import { enrichOpenApiDocument, publishOperationSecurity } from './document';
+import { AppModule } from '../app.module';
 import { INVALID_CURSOR_MESSAGE } from '../shared/cursor';
-import type { OpenAPIObject } from '@nestjs/swagger';
 
 /**
  * The published contract, assembled.
@@ -13,7 +18,8 @@ import type { OpenAPIObject } from '@nestjs/swagger';
  * every generated client.
  *
  * `api-operability.int-spec.ts` proves the document generates against the real
- * application. This file covers the shapes that application does not produce:
+ * application. Alongside the generated reward history contract, this file
+ * covers the shapes that application does not produce:
  * a document with no paths, an operation that is not one, a route that already
  * carries parameters, and the fallbacks for a route nobody registered.
  */
@@ -228,6 +234,17 @@ describe('enrichOpenApiDocument', () => {
     );
   });
 
+  it.each([
+    ['/v1/rewards/me', {}],
+    ['/v1/rewards/me', { '200': {}, '201': {}, '400': {} }],
+    ['/v1/transactions', { '400': {} }],
+  ] as const)('refuses to infer a success for GET %s with responses %j', (path, responses) => {
+    const document = emptyDocument();
+    document.paths = { [path]: { get: { responses } } } as never;
+
+    expect(() => enrichOpenApiDocument(document)).toThrow('exactly one is needed');
+  });
+
   it('declares an optional integer Retry-After on an idempotent route’s 409, and only there', () => {
     // docs/06 § 6.8: the in-flight CONFLICT carries it. A route with no
     // Idempotency-Key has no in-flight state, so its 409 must not promise one.
@@ -315,11 +332,50 @@ describe('enrichOpenApiDocument', () => {
     expect(unprocessable('/v1/settlements')).not.toContain('BUSINESS_LINE_REQUIRED');
   });
 
+  it('publishes reward history pagination, invalid queries and access errors together', async () => {
+    const controllers = Reflect.getMetadata(MODULE_METADATA.CONTROLLERS, AppModule) as Type[];
+    const app = await NestFactory.create(documentationModuleFor(controllers), { logger: false });
+    try {
+      app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+      const built = SwaggerModule.createDocument(
+        app,
+        new DocumentBuilder().addBearerAuth().build(),
+      );
+      const document = publishOperationSecurity(enrichOpenApiDocument(built), app);
+      const operation = document.paths['/v1/rewards/me']!.get!;
+
+      expect(operation.security).toEqual([{ bearer: [] }]);
+      expect(operation.parameters).toEqual(
+        expect.arrayContaining(
+          ['limit', 'cursor', 'triggerEvent'].map((name) =>
+            expect.objectContaining({ name, in: 'query', required: false }),
+          ),
+        ),
+      );
+      expect(operation.description).toContain('nextCursor');
+      expect(Object.keys(operation.responses).sort()).toEqual(['200', '400', '401', '403', '500']);
+      expect(operation.responses['200']).toMatchObject({
+        content: { 'application/json': {} },
+      });
+      expect(operation.responses['400']).toMatchObject({
+        description: expect.stringContaining('VALIDATION_FAILED'),
+      });
+      for (const status of ['400', '401', '403']) {
+        expect(operation.responses[status]).toMatchObject({
+          content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each([
     '/v1/transactions',
     '/v1/settlements',
     '/v1/ledger/accounts/{id}/entries',
     '/v1/commissions',
+    '/v1/rewards/me',
     '/v1/payment-intents',
   ])('publishes the out-of-scope cursor refusal on %s', (path) => {
     // Every cursor-paginated list resolves its cursor in its own scope and
