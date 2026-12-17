@@ -19,6 +19,7 @@ import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import {
   assertMirrorSource,
   decideMirror,
+  mirrorLineEvidence,
   mirrorStepOf,
   type MirrorRules,
   type MirrorStep,
@@ -117,8 +118,8 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *     (`MAX_RETRIES_EXCEEDED`) to be replayed once that predecessor is. Nothing is parked here.
  *
  * A marker for an event whose step was not applied is a contradiction and is refused, rolled back
- * with this delivery, rather than silently "repaired". The history row's key is the event's id,
- * hashed, so even a lost marker cannot record a step twice.
+ * with this delivery. History is unique per request version even if a marker is lost.
+ * Dispatch and receipt keys commit to line evidence; the marker and outbox retain event identity.
  */
 export class ReturnMirrorConsumer {
   private consumer?: Subscription;
@@ -210,7 +211,19 @@ export class ReturnMirrorConsumer {
     ) {
       throw unverifiedMirror();
     }
-    const decision = decideMirror(envelope, step, { ...locked, lines: before.lines }, this.rules);
+    let priorLineHash: string | null = null;
+    if (locked.status === 'IN_TRANSIT' && step.to === 'RECEIVED') {
+      priorLineHash = await this.repository.mirrorLineHash(tx, locked, 'IN_TRANSIT');
+    } else if (locked.status === 'INSPECTED' && step.to === 'RESOLVED') {
+      priorLineHash = await this.repository.mirrorLineHash(tx, locked, 'RECEIVED');
+    }
+    const decision = decideMirror(
+      envelope,
+      step,
+      { ...locked, lines: before.lines },
+      this.rules,
+      priorLineHash,
+    );
     const marked = await this.isMarked(tx, envelope.eventId);
 
     if (decision === 'STALE') return marked ? 'duplicate' : 'stale';
@@ -276,11 +289,9 @@ export class ReturnMirrorConsumer {
       version,
       actorId: actorOf(step),
       correlationId: envelope.correlationId,
-      commandKeyHash: commandKeyHash(
-        'EVENT rasta.inventory.v1',
-        step.payload.returnShipmentId,
-        envelope.eventId,
-      ),
+      commandKeyHash:
+        mirrorLineEvidence(step) ??
+        commandKeyHash('EVENT rasta.inventory.v1', step.payload.returnShipmentId, envelope.eventId),
       occurredAt: at,
     });
 

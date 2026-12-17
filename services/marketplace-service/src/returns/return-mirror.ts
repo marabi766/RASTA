@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   DLQ_REASONS,
   INVENTORY_RETURN_EVENTS,
@@ -198,6 +199,59 @@ export function assertMirrorSource(
   }
 }
 
+// The append-only history command key commits to the shipment facts needed by the next
+// check. Keep this encoding stable across deployments. Line order is not significant.
+function lineHash(
+  payload: MirrorStep['payload'],
+  status: 'IN_TRANSIT' | 'RECEIVED',
+  lines: ([string, string, number] | [string, number])[],
+): string {
+  lines.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'return-mirror.lines.v1',
+        status,
+        payload.buyerOrganizationId,
+        payload.organizationId,
+        payload.orderId,
+        payload.returnRequestId,
+        payload.returnShipmentId,
+        payload.destinationWarehouseId,
+        lines,
+      ]),
+    )
+    .digest('hex');
+}
+
+function dispatchHash(
+  payload: ReturnShipmentDispatchedPayload | ReturnShipmentReceivedPayload,
+): string {
+  return lineHash(
+    payload,
+    'IN_TRANSIT',
+    payload.lines.map((line) => [line.orderLineId, line.productId, line.expectedQuantity]),
+  );
+}
+
+export function mirrorLineEvidence(step: MirrorStep): string | null {
+  switch (step.to) {
+    case 'IN_TRANSIT':
+      return dispatchHash(step.payload);
+    case 'RECEIVED':
+      // The full line set was checked against dispatch. Zero receipts have no disposition.
+      return lineHash(
+        step.payload,
+        'RECEIVED',
+        step.payload.lines
+          .filter((line) => line.receivedQuantity > 0)
+          .map((line) => [line.orderLineId, line.receivedQuantity]),
+      );
+    default:
+      return null;
+  }
+}
+
 /**
  * Checks a step against the request it names (Q-133 (2)): it exists, its parties are the
  * event's, it was authorized and not withdrawn, the shipment is the one already on it, and —
@@ -212,6 +266,7 @@ export function decideMirror(
   step: MirrorStep,
   request: MirroredRequest | null,
   rules: MirrorRules,
+  priorLineHash: string | null = null,
 ): MirrorDecision {
   const payload = step.payload;
   assertMirrorSource(envelope, step, request);
@@ -234,7 +289,7 @@ export function decideMirror(
   if (step.seq <= reached) return 'STALE';
   if (step.seq > reached + 1) return 'AHEAD';
 
-  assertLinesOfRequest(envelope, step, request, rules);
+  assertLinesOfRequest(envelope, step, request, rules, priorLineHash);
   return 'APPLY';
 }
 
@@ -243,6 +298,7 @@ function assertLinesOfRequest(
   step: MirrorStep,
   request: MirroredRequest,
   rules: MirrorRules,
+  priorLineHash: string | null,
 ): void {
   const requested = new Map(request.lines.map((line) => [line.orderLineId, line]));
   const notOfRequest = (orderLineId: string) =>
@@ -280,6 +336,13 @@ function assertLinesOfRequest(
           );
         }
       }
+      if (step.to === 'RECEIVED' && dispatchHash(step.payload) !== priorLineHash) {
+        throw refuse(
+          DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+          envelope,
+          'receipt lines differ from dispatch',
+        );
+      }
       if (step.eventName === 'RETURN_SHIPMENT_DISPATCHED' && !rules.partialDispatchAllowed) {
         const shipped = new Set(step.payload.lines.map((line) => line.orderLineId));
         const missing = request.lines.find((line) => !shipped.has(line.orderLineId));
@@ -299,13 +362,18 @@ function assertLinesOfRequest(
     case 'RETURN_SHIPMENT_RESOLVED': {
       const units = new Map<string, number>();
       for (const row of step.payload.dispositions) {
-        if (!requested.has(row.orderLineId)) throw notOfRequest(row.orderLineId);
-        units.set(row.orderLineId, (units.get(row.orderLineId) ?? 0) + row.quantity);
+        const own = requested.get(row.orderLineId);
+        if (!own) throw notOfRequest(row.orderLineId);
+        const quantity = (units.get(row.orderLineId) ?? 0) + row.quantity;
+        if (quantity > own.quantity) throw exceeds(row.orderLineId, 'disposition quantity');
+        units.set(row.orderLineId, quantity);
       }
-      for (const [orderLineId, quantity] of units) {
-        if (quantity > requested.get(orderLineId)!.quantity) {
-          throw exceeds(orderLineId, 'disposition quantity');
-        }
+      if (lineHash(step.payload, 'RECEIVED', [...units]) !== priorLineHash) {
+        throw refuse(
+          DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+          envelope,
+          'disposition totals differ from receipt lines',
+        );
       }
       return;
     }

@@ -60,6 +60,7 @@ interface Fixture {
   productId: string;
   requestId: string;
   shipmentId: string;
+  warehouseId: string;
 }
 
 type Step = 'DISPATCHED' | 'RECEIVED' | 'INSPECTED' | 'RESOLVED';
@@ -117,7 +118,7 @@ function event(
       returnRequestId: f.requestId,
       orderId: f.orderId,
       buyerOrganizationId: f.buyer,
-      destinationWarehouseId: `WHS_${ulid()}`,
+      destinationWarehouseId: f.warehouseId,
       trackingEventId: `RTK_${ulid()}`,
       returnShipmentVersion: SEQ[step],
       ...own[step],
@@ -229,19 +230,22 @@ describe('return mirror (RUN-005 PR 3)', () => {
       productId: line.productId,
       requestId: requested.id,
       shipmentId: `RSP_${ulid()}`,
+      warehouseId: `WHS_${ulid()}`,
     };
   }
 
   function stored(f: Fixture) {
     return runUnscoped('the suite reads the request it drove', () =>
-      prisma.client.returnRequest.findUniqueOrThrow({ where: { id: f.requestId } }),
+      prisma.client.returnRequest.findUniqueOrThrow({
+        where: { id: f.requestId, organizationId: f.buyer },
+      }),
     );
   }
 
   function history(f: Fixture) {
     return runUnscoped('the suite reads the request history it drove', () =>
       prisma.client.returnStatusHistory.findMany({
-        where: { returnRequestId: f.requestId },
+        where: { organizationId: f.buyer, returnRequestId: f.requestId },
         orderBy: { version: 'asc' },
       }),
     );
@@ -342,6 +346,41 @@ describe('return mirror (RUN-005 PR 3)', () => {
         ],
       });
       for (const source of steps) expect(await marked(source.eventId)).toBe(true);
+    });
+
+    it('keeps a short receipt inspected across rejected redelivery until the outcomes balance', async () => {
+      const f = await authorizedReturn();
+      await deliver(event(f, 'DISPATCHED'));
+      await deliver(
+        event(f, 'RECEIVED', {
+          lines: [
+            {
+              orderLineId: f.lineId,
+              productId: f.productId,
+              expectedQuantity: 2,
+              receivedQuantity: 1,
+            },
+          ],
+        }),
+      );
+      await deliver(event(f, 'INSPECTED'));
+      const invalid = event(f, 'RESOLVED');
+      await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+      await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+      expect(await stored(f)).toMatchObject({ status: 'INSPECTED', version: 5 });
+      expect(await history(f)).toHaveLength(5);
+      expect(await published(f)).toHaveLength(5);
+      const corrected = event(
+        f,
+        'RESOLVED',
+        {
+          dispositions: [{ orderLineId: f.lineId, disposition: 'RESTOCK', quantity: 1 }],
+        },
+        { eventId: invalid.eventId },
+      );
+      await deliver(corrected);
+      expect(await marked(corrected.eventId)).toBe(true);
+      expect(await published(f)).toHaveLength(6);
     });
 
     it('resolves a return of which nothing arrived with no outcome (Q-133 (4))', async () => {
@@ -784,6 +823,7 @@ describeWithKafka('return mirror over Kafka', () => {
       productId: line.productId,
       requestId: requested.id,
       shipmentId: `RSP_${ulid()}`,
+      warehouseId: `WHS_${ulid()}`,
     };
   }
 
