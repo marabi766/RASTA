@@ -1,6 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { amountMinorSchema, ID_PREFIXES, legacyParse, seedIdSchema } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  assetIdSchema,
+  ID_PREFIXES,
+  legacyParse,
+  seedIdSchema,
+} from '@rasta/contracts';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { EnvValidationError } from '@rasta/config';
 import {
@@ -43,7 +49,7 @@ import { renderableDate } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
-import { actingOrganizationId } from './session-organization';
+import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -231,7 +237,7 @@ function insuranceEnabled(): boolean {
   }
 }
 
-export async function fetchInsuranceQuotes(
+async function readInsuranceQuotes(
   session: WebSession,
   assetId: string,
   renewal?: InsurancePolicySummary,
@@ -244,6 +250,92 @@ export async function fetchInsuranceQuotes(
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes${query}`,
     insuranceComparisonSchemaFor(() => new Date(), renewal),
   );
+}
+
+const REVIEW_PURPOSE = 'new-policy-fixture-review';
+const reviewSelection = z.object({
+  assetId: assetIdSchema,
+  sample: z.enum(['sampleA', 'sampleB']),
+  terms: z.string(),
+});
+type Sample = z.infer<typeof reviewSelection>['sample'];
+
+export interface InsuranceReviewForm {
+  readonly assetId: string;
+  readonly csrfToken: string;
+  readonly tokens: Partial<Record<Sample, string>>;
+}
+
+export type InsuranceQuoteRead = ReadResult<InsuranceComparison> & {
+  readonly review?: InsuranceReviewForm;
+};
+
+// Both inputs are parsed by the same strict contract. Bind only the chosen offer
+// and its window, keeping raw amounts out of the signed form value.
+function termsDigest(data: InsuranceComparison, sample: Sample): string {
+  return createHash('sha256')
+    .update(JSON.stringify([data.window, data.offers[sample]]))
+    .digest('base64url');
+}
+
+export async function fetchInsuranceQuotes(
+  session: WebSession,
+  assetId: string,
+  renewal?: InsurancePolicySummary,
+): Promise<InsuranceQuoteRead | undefined> {
+  const result = await readInsuranceQuotes(session, assetId, renewal);
+  if (
+    renewal ||
+    result?.kind !== 'OK' ||
+    !assetIdSchema.safeParse(assetId).success ||
+    !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+  )
+    return result;
+
+  const tokens: InsuranceReviewForm['tokens'] = {};
+  for (const sample of reviewSelection.shape.sample.options) {
+    if (result.data.offers[sample].status !== 'AVAILABLE') continue;
+    tokens[sample] = signPayload(
+      session,
+      REVIEW_PURPOSE,
+      { assetId, sample, terms: termsDigest(result.data, sample) },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    );
+  }
+  if (!Object.keys(tokens).length) return result;
+  return { ...result, review: { assetId, csrfToken: session.csrfToken, tokens } };
+}
+
+export type InsuranceReviewResult =
+  | { kind: 'CHANGED' | 'UNAVAILABLE' }
+  | {
+      kind: 'REVIEWED';
+      sample: Sample;
+      window: InsuranceComparison['window'];
+      offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
+    };
+
+export async function reviewInsuranceQuote(
+  session: WebSession,
+  assetId: string,
+  token: unknown,
+): Promise<InsuranceReviewResult> {
+  const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
+  if (
+    !selection ||
+    selection.assetId !== assetId ||
+    !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+  ) {
+    return { kind: 'UNAVAILABLE' };
+  }
+  // Only the fresh, tenant-scoped GET can authorize disclosure. No issuance or purchase.
+  const result = await readInsuranceQuotes(session, selection.assetId);
+  if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
+  const { sample } = selection;
+  const offer = result.data.offers[sample];
+  if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
+  if (termsDigest(result.data, sample) !== selection.terms) return { kind: 'CHANGED' };
+  return { kind: 'REVIEWED', sample, window: result.data.window, offer };
 }
 
 export async function fetchInsurancePolicies(

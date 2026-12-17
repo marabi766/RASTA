@@ -26,6 +26,14 @@ import type { WebSession } from './session';
 import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
 import { actingAccessToken } from '@/test/session-token';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { submitInsuranceReview } from '@/app/assets/[id]/insurance-actions';
+import { currentSession } from './current-session';
+
+jest.mock('./current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
@@ -974,6 +982,174 @@ describe('reading', () => {
       status: 'ACTIVE',
       daysUntilExpiry: 1,
     } as const;
+
+    describe('new-policy review', () => {
+      const manager = {
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId, ['FLEET_MANAGER']),
+      };
+      const selected = {
+        ...comparison.offers.sampleA,
+        premiumMinor: '9223372036854775807',
+        deductibleMinor: '35000',
+      };
+      const both = { ...comparison, offers: { ...comparison.offers, sampleB: selected } };
+      const submit = (form: FormData, id = ASSET) =>
+        submitInsuranceReview(id, { kind: 'IDLE' }, form);
+
+      beforeEach(() => {
+        jest.mocked(currentSession).mockResolvedValue(manager);
+      });
+
+      async function selection(): Promise<FormData> {
+        const page = await withFetch(answering(both).impl, () =>
+          fetchInsuranceQuotes(manager, ASSET),
+        );
+        const token = page?.review?.tokens.sampleB;
+        if (!token) throw new Error('Missing selection');
+        const form = new FormData();
+        form.set(CSRF_FIELD, manager.csrfToken);
+        form.set(BASELINE_FIELD, token);
+        return form;
+      }
+
+      it('offers only available new-policy choices to an admitted role', async () => {
+        const { impl } = answering(comparison);
+        await withFetch(impl, async () => {
+          expect((await fetchInsuranceQuotes(manager, ASSET))?.review).toEqual({
+            assetId: ASSET,
+            csrfToken: manager.csrfToken,
+            tokens: { sampleA: expect.any(String) },
+          });
+          expect((await fetchInsuranceQuotes(SESSION, ASSET))?.review).toBeUndefined();
+          expect(
+            (
+              await fetchInsuranceQuotes(manager, ASSET, {
+                ...renewal,
+                validTo: comparison.window.validFrom,
+              })
+            )?.review,
+          ).toBeUndefined();
+        });
+      });
+
+      it('rereads only through the pinned GET on every selection and returns just the chosen terms', async () => {
+        const form = await selection();
+        form.set('premiumMinor', '1');
+        form.set('sample', 'sampleA');
+        const gateway = answering({
+          ...both,
+          offers: { sampleA: comparison.offers.sampleB, sampleB: selected },
+        });
+        const calls: RequestInit[] = [];
+        await withFetch(
+          async (url, init) => {
+            calls.push(init ?? {});
+            return gateway.impl(url, init);
+          },
+          async () => {
+            const expected = {
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: comparison.window,
+              offer: selected,
+            };
+            expect(await submit(form)).toEqual(expected);
+            expect(await submit(form)).toEqual(expected);
+          },
+        );
+        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes`;
+        expect(gateway.urls).toEqual([url, url]);
+        for (const call of calls) {
+          expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(call.body).toBeUndefined();
+          const headers = new Headers(call.headers);
+          expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+          expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+        }
+      });
+
+      it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
+        'withholds a quote changed by one rial %j',
+        async (change) => {
+          const form = await selection();
+          const { impl } = answering({
+            ...both,
+            offers: { ...both.offers, sampleB: { ...selected, ...change } },
+          });
+          expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'CHANGED' });
+        },
+      );
+
+      it('withholds even a valid new window after UTC midnight', async () => {
+        const form = await selection();
+        jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+        const window = {
+          ...both.window,
+          validFrom: '2027-01-12T00:00:00Z',
+          validTo: '2028-01-12T00:00:00Z',
+        };
+        expect(await withFetch(answering({ ...both, window }).impl, () => submit(form))).toEqual({
+          kind: 'CHANGED',
+        });
+      });
+
+      it.each([
+        [200, comparison],
+        [200, { ...both, source: 'LIVE' }],
+        [403, both],
+        [404, both],
+        [503, both],
+      ] as const)(
+        'discloses nothing on unavailable, malformed or inaccessible offers (%i)',
+        async (status, data) => {
+          const form = await selection();
+          const { impl, urls } = answering(data, status);
+          expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'UNAVAILABLE' });
+          expect(urls).toHaveLength(1);
+        },
+      );
+
+      it('rejects missing, wrong or ambiguous CSRF before contacting the gateway', async () => {
+        const form = await selection();
+        const { impl, urls } = answering(both);
+        await withFetch(impl, async () => {
+          for (const values of [[], ['wrong'], [manager.csrfToken, 'wrong']]) {
+            form.delete(CSRF_FIELD);
+            for (const value of values) form.append(CSRF_FIELD, value);
+            expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+          }
+        });
+        expect(urls).toEqual([]);
+      });
+
+      it('rejects foreign assets, changed authority, tampering and ambiguous choices before any read', async () => {
+        const form = await selection();
+        const { impl, urls } = answering(both);
+        await withFetch(impl, async () => {
+          expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual({
+            kind: 'UNAVAILABLE',
+          });
+          for (const session of [
+            SESSION,
+            { ...manager, subject: 'USR_2' },
+            {
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            },
+          ]) {
+            jest.mocked(currentSession).mockResolvedValueOnce(session);
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+          }
+          form.append(BASELINE_FIELD, 'forged');
+          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+          form.set(BASELINE_FIELD, 'forged');
+          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+        });
+        expect(urls).toEqual([]);
+      });
+    });
 
     it.each([
       ['2027-01-11T20:30:00Z', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
