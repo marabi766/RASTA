@@ -282,6 +282,9 @@ export class ShipmentService {
     return this.runner.run(name, command.fence, null, async (tx, at) => {
       const locked = await this.shipments.lock(tx, acting.organizationId, id);
       if (!locked) throw await this.notMovable(tx, acting.organizationId, id);
+      if (locked.id !== id || locked.organizationId !== acting.organizationId) {
+        throw RastaError.notFound('Shipment', id);
+      }
       if (!canMove(locked.status, to)) {
         throw refusal(
           'shipment',
@@ -298,8 +301,31 @@ export class ShipmentService {
       // Never before what it follows: a command whose transaction began before the previous
       // move committed (it then waited on the row) still records its step after that one.
       const when = new Date(Math.max(at.getTime(), locked.updatedAt.getTime()));
-      const moved = await this.shipments.advance(tx, locked, to, acting.userId, when);
+      // Keep the locked facts separate from the compare-and-set input. Both tracking and the
+      // outbox must describe the same shipment and lifecycle step, even without expectedVersion.
+      const { organizationId, status, version } = locked;
+      if (version !== SHIPMENT_VERSION_OF[status]) {
+        throw RastaError.internal('Invalid locked shipment version');
+      }
+      const moved = await this.shipments.advance(
+        tx,
+        { id, organizationId, status, version },
+        to,
+        acting.userId,
+        when,
+      );
       if (!moved) throw RastaError.optimisticLockFailed('Shipment', id);
+      if (
+        moved.id !== id ||
+        moved.organizationId !== organizationId ||
+        moved.originWarehouseId !== locked.originWarehouseId ||
+        moved.consigneeOrganizationId !== locked.consigneeOrganizationId ||
+        moved.orderReference !== locked.orderReference ||
+        moved.status !== to ||
+        moved.version !== version + 1
+      ) {
+        throw RastaError.internal('Shipment transition could not be verified');
+      }
 
       const tracked = await this.shipments.insertTrackingEvent(tx, {
         id: newId(ID_PREFIX.trackingEvent),
