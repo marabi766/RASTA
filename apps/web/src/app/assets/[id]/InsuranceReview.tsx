@@ -107,14 +107,32 @@ function reviewMessage(state: InsuranceReviewState): string | null {
   }
 }
 
-export function InsuranceReview({
-  review,
-  samples,
-  requireSelection,
-}: {
+type ReviewProps = {
   review: InsuranceReviewForm;
   samples: Labels;
   requireSelection: boolean;
+};
+
+export function InsuranceReview(props: ReviewProps): ReactElement {
+  const [picked, select] = useState<keyof Labels>();
+  // Discard the action result on every switch, even when returning to the original offer.
+  return <OfferReview key={picked} {...props} picked={picked} select={select} />;
+}
+
+// Keep arrow-key navigation on the chosen radio across the remount. Skip the initial default.
+function focusPickedRadio(input: HTMLInputElement | null): void {
+  input?.focus({ preventScroll: true });
+}
+
+function OfferReview({
+  review,
+  samples,
+  requireSelection,
+  picked,
+  select,
+}: ReviewProps & {
+  picked: keyof Labels | undefined;
+  select: (id: keyof Labels) => void;
 }): ReactElement {
   const [state, action, pending] = useActionState(
     submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
@@ -126,7 +144,7 @@ export function InsuranceReview({
   const choices = SAMPLES.filter(
     (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
   );
-  const [selected, select] = useState(requireSelection ? undefined : choices[0]);
+  const selected = picked ?? (requireSelection ? undefined : choices[0]);
   const chooseOffer = renewal || requireSelection;
   const groupId = useId();
   return (
@@ -154,6 +172,7 @@ export function InsuranceReview({
                     type="radio"
                     name={groupId}
                     aria-label={samples[id]}
+                    ref={picked === id ? focusPickedRadio : null}
                     checked={selected === id}
                     onChange={() => select(id)}
                   />
