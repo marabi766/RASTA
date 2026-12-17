@@ -14,7 +14,12 @@ import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { aggregationCancelledTotal, demandCommandsTotal } from '../observability/metrics';
 import { AggregationSettingService } from '../setting/setting.service';
 import { DemandRepository } from './demand.repository';
-import { closingInstant, INITIAL_DEMAND_STATE, type WindowOutcome } from './demand.state-machine';
+import {
+  closingInstant,
+  INITIAL_AGGREGATION_STATE,
+  INITIAL_DEMAND_STATE,
+  type WindowOutcome,
+} from './demand.state-machine';
 import { countWindowEnded, WindowEnd } from './window-end';
 import {
   MAX_QUANTITY,
@@ -37,6 +42,25 @@ const SUBMISSION_VERSION = 1;
 const submissionResponse = demandViewSchema.extend({
   id: prefixedIdSchema(ID_PREFIX.demandRequest),
 });
+
+/** Only the initial product lookup can select an ID. Opens and extensions already know it. */
+function submissionWindow(
+  window: DemandAggregation,
+  acting: Acting,
+  productId: string,
+  expectedId?: string,
+): DemandAggregation {
+  if (
+    window.organizationId !== acting.organizationId ||
+    window.productId !== productId ||
+    window.status !== INITIAL_AGGREGATION_STATE ||
+    !window.id ||
+    (expectedId !== undefined && window.id !== expectedId)
+  ) {
+    throw RastaError.internal('Inconsistent demand aggregation window');
+  }
+  return window;
+}
 
 function inconsistentReplay(): RastaError {
   return RastaError.internal('Demand response is inconsistent');
@@ -92,10 +116,12 @@ export class DemandService {
 
       if (now.getTime() >= window.closesAt.getTime()) {
         // The window ended before this demand: end it here, then join what follows it.
+        const endingId = window.id;
         const { outcome } = await this.windowEnd.end(tx, window, now);
         done.ended = outcome;
         if (outcome.to === 'OPEN') {
-          window = await this.repository.aggregationAfter(tx, window);
+          const extended = await this.repository.aggregationAfter(tx, window);
+          window = submissionWindow(extended, acting, dto.productId, endingId);
         } else {
           window = await this.openWindowAt(tx, acting, dto.productId, now);
           opened = true;
@@ -497,13 +523,10 @@ export class DemandService {
   ): Promise<{ window: DemandAggregation; opened: boolean }> {
     for (let attempt = 0; attempt < WINDOW_ATTEMPTS; attempt += 1) {
       const open = await this.repository.lockOpenWindow(tx, acting.organizationId, productId);
-      if (open) return { window: open, opened: false };
+      if (open) return { window: submissionWindow(open, acting, productId), opened: false };
       const openedAt = await this.clock.now(tx);
-      const id = newId(ID_PREFIX.aggregation);
-      if (await this.openWindowRow(tx, acting, productId, id, openedAt)) {
-        const window = await this.repository.lockWindow(tx, acting.organizationId, id);
-        if (window) return { window, opened: true };
-      }
+      const window = await this.tryOpenWindow(tx, acting, productId, openedAt);
+      if (window) return { window, opened: true };
     }
     throw new RastaError('CONFLICT', 'The window for this product changed meanwhile; retry', {
       retryAfterSeconds: 1,
@@ -517,10 +540,7 @@ export class DemandService {
     productId: string,
     at: Date,
   ): Promise<DemandAggregation> {
-    const id = newId(ID_PREFIX.aggregation);
-    const window = (await this.openWindowRow(tx, acting, productId, id, at))
-      ? await this.repository.lockWindow(tx, acting.organizationId, id)
-      : null;
+    const window = await this.tryOpenWindow(tx, acting, productId, at);
     if (!window) {
       throw new RastaError('CONFLICT', 'The window for this product changed meanwhile; retry', {
         retryAfterSeconds: 1,
@@ -529,17 +549,17 @@ export class DemandService {
     return window;
   }
 
-  private async openWindowRow(
+  private async tryOpenWindow(
     tx: ExtendedPrismaClient,
     acting: Acting,
     productId: string,
-    id: string,
     openedAt: Date,
-  ): Promise<boolean> {
+  ): Promise<DemandAggregation | null> {
+    const id = newId(ID_PREFIX.aggregation);
     // The organization's setting in force, read in this transaction, or the environment defaults
     // (plan PR 3): the window keeps it whatever is recorded later.
     const snapshot = await this.settings.snapshotFor(tx, acting.organizationId);
-    return this.repository.openWindow(tx, {
+    const inserted = await this.repository.openWindow(tx, {
       id,
       organizationId: acting.organizationId,
       productId,
@@ -547,5 +567,9 @@ export class DemandService {
       closesAt: closingInstant(openedAt, snapshot.windowHours),
       snapshot,
     });
+    if (!inserted) return null;
+    const window = await this.repository.lockWindow(tx, acting.organizationId, id);
+    if (!window) throw RastaError.internal('Missing demand aggregation window');
+    return submissionWindow(window, acting, productId, id);
   }
 }

@@ -29,6 +29,7 @@ import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
 import { aggregationViewSchema } from './dto';
 import { toAggregationView, toDemandView } from './views';
+import { WindowEnd } from './window-end';
 
 const buyer: RequestContext = {
   requestId: 'req-1',
@@ -158,6 +159,7 @@ async function startApp(
       { provide: PrismaService, useValue: {} },
       { provide: DatabaseClock, useValue: {} },
       { provide: EventPublisher, useValue: {} },
+      { provide: WindowEnd, useValue: { end: jest.fn() } },
       AggregationSettingService,
       {
         provide: AggregationSettingRepository,
@@ -536,6 +538,169 @@ function completedStore(body: object, id: string | undefined, status: number, vi
 
   return { store, existing, transaction, duplicate, idempotencyKey, retained, client };
 }
+
+describe.each(['join', 'open', 'extend', 'rollover'] as const)(
+  'submission under lock: %s',
+  (path) => {
+    const key = 'test-submission-key';
+    const nextClosesAt = new Date('2026-01-03T00:00:00Z');
+    const opens = path === 'open' || path === 'rollover';
+    const ends = path === 'extend' || path === 'rollover';
+    const open = {
+      ...issued,
+      productId: submit.productId,
+      status: 'OPEN',
+      closedAt: null,
+      rfqId: null,
+      totalQuantity: path === 'extend' ? 2n : issued.totalQuantity,
+    };
+
+    async function setup(mismatch?: Partial<DemandAggregation> | null) {
+      const state = completedStore(submit, undefined, 201, toDemandView(demand));
+      const app = await startApp(procurementOnly, buyer, { store: state.store });
+      jest.mocked(app.get(AggregationSettingRepository).current).mockResolvedValue({
+        ...recordedSetting,
+        windowHours: open.windowHours,
+        shortfallPolicy: open.shortfallPolicy,
+      });
+      // A bad initial lock must be rejected even before processing a due window.
+      const now = ends || (path === 'join' && mismatch) ? open.closesAt : open.openedAt;
+      const repo = Object.assign(jest.mocked(app.get(DemandRepository)), {
+        lockOpenWindow: jest
+          .fn()
+          .mockResolvedValue(
+            path === 'open' ? null : path === 'join' ? { ...open, ...mismatch } : open,
+          ),
+        openWindow: jest.fn().mockResolvedValue(true),
+        lockWindow: jest.fn(async (_tx: unknown, organizationId: string, id: string) =>
+          mismatch === null
+            ? null
+            : {
+                ...open,
+                organizationId,
+                id,
+                openedAt: now,
+                closesAt: ends ? nextClosesAt : open.closesAt,
+                demandCount: 0,
+                totalQuantity: 0n,
+                ...mismatch,
+              },
+        ),
+        aggregationAfter: jest.fn().mockResolvedValue({
+          ...open,
+          closesAt: nextClosesAt,
+          extensionCount: 1,
+          ...mismatch,
+        }),
+        insertDemand: jest.fn(
+          async (_tx: unknown, row: Parameters<DemandRepository['insertDemand']>[1]) => ({
+            ...demand,
+            ...row,
+          }),
+        ),
+        join: jest.fn(),
+      });
+      const end = jest.mocked(app.get(WindowEnd).end).mockResolvedValue({
+        outcome:
+          path === 'extend'
+            ? { command: 'extend', to: 'OPEN', windows: 1 }
+            : { command: 'reachThreshold', to: 'READY' },
+        pending: false,
+      });
+      const enqueue = jest.fn();
+      state.client.$queryRaw.mockResolvedValue([{ held: 1 }]);
+      Object.assign(app.get(PrismaService), { transaction: state.transaction });
+      Object.assign(app.get(EventPublisher), { enqueue });
+      Object.assign(app.get(DatabaseClock), { now: jest.fn().mockResolvedValue(now) });
+      const send = () =>
+        request(app.getHttpServer()).post(requests).set('Idempotency-Key', key).send(submit);
+      return { ...state, app, repo, end, enqueue, send, now };
+    }
+
+    it.each([
+      ['foreign organization', { organizationId: 'ORG-B' }],
+      ['wrong product', { productId: 'PRD_other' }],
+      ['closed window', { status: 'READY' }],
+      ['invalid window ID', { id: path === 'join' ? '' : 'AGG_other' }],
+      ...(opens ? [['missing inserted window', null] as const] : []),
+    ] as const)('rejects %s without completing the claim', async (_label, mismatch) => {
+      const { app, repo, end, enqueue, send, idempotencyKey } = await setup(mismatch);
+      try {
+        const response = await send().expect(500);
+        expect(response.body.code).toBe('INTERNAL_ERROR');
+        for (const value of ['ORG-B', 'PRD_other', 'AGG_other', open.id, submit.note])
+          expect(response.text).not.toContain(value);
+        expect(end).toHaveBeenCalledTimes(ends ? 1 : 0);
+        expect(repo.lockWindow).toHaveBeenCalledTimes(opens ? 1 : 0);
+        expect(repo.aggregationAfter).toHaveBeenCalledTimes(path === 'extend' ? 1 : 0);
+        for (const effect of [repo.insertDemand, repo.join, enqueue, idempotencyKey.updateMany])
+          expect(effect).not.toHaveBeenCalled();
+        expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+          where: {
+            organizationId: buyer.organizationId,
+            endpoint: SUBMIT_DEMAND_ENDPOINT,
+            key,
+            state: 'IN_PROGRESS',
+            claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+          },
+        });
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('joins the intended window and completes the receipt once', async () => {
+      const { app, client, repo, end, enqueue, send, now, idempotencyKey } = await setup();
+      try {
+        const response = await send().expect(201);
+        expect(repo.lockOpenWindow).toHaveBeenCalledWith(
+          client,
+          buyer.organizationId,
+          submit.productId,
+        );
+        expect(end).toHaveBeenCalledTimes(ends ? 1 : 0);
+        expect(repo.openWindow).toHaveBeenCalledTimes(opens ? 1 : 0);
+        const aggregationId = opens ? repo.openWindow.mock.calls[0]![1].id : open.id;
+        if (opens)
+          expect(repo.lockWindow).toHaveBeenCalledWith(client, buyer.organizationId, aggregationId);
+        if (path === 'extend') expect(repo.aggregationAfter).toHaveBeenCalledWith(client, open);
+        const scope = {
+          organizationId: buyer.organizationId,
+          productId: submit.productId,
+          aggregationId,
+        };
+        expect(response.body).toMatchObject(scope);
+        expect(repo.insertDemand).toHaveBeenCalledTimes(1);
+        expect(repo.join).toHaveBeenCalledTimes(1);
+        expect(repo.join).toHaveBeenCalledWith(
+          client,
+          expect.objectContaining({ id: aggregationId, status: 'OPEN' }),
+          submit.quantity,
+          now,
+        );
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue).toHaveBeenCalledWith(
+          client,
+          expect.objectContaining({
+            eventName: 'DEMAND_SUBMITTED',
+            payload: expect.objectContaining({
+              ...scope,
+              aggregationOpened: opens,
+              closesAt: (ends ? nextClosesAt : open.closesAt).toISOString(),
+            }),
+          }),
+        );
+        expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+        expect(idempotencyKey.updateMany.mock.calls[0]![0].data).toMatchObject({
+          state: 'COMPLETED',
+          responseBody: response.body,
+        });
+      } finally {
+        await app.close();
+      }
+    });
+  },
+);
 
 describe('withdrawal under lock', () => {
   const url = `${requests}/${demand.id}/withdraw`;
