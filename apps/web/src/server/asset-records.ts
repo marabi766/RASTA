@@ -362,6 +362,7 @@ async function readInsuranceQuotes(
 }
 
 const REVIEW_PURPOSE = 'insurance-fixture-review';
+const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
 type SampleAmounts = z.infer<typeof sampleAmounts>;
 
@@ -377,6 +378,16 @@ const reviewSelection = z.object({
   original: sampleAmounts.optional(),
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
+const simulationSelection = reviewSelection
+  .pick({ assetId: true, sample: true, terms: true })
+  .extend({ submissionId: z.uuidv4() });
+const simulationReceipt = z.union([
+  z.strictObject({
+    status: z.literal('SIMULATED'),
+    reference: z.templateLiteral(['SIM-', z.uuidv4()]),
+  }),
+  z.strictObject({ status: z.literal('UNVERIFIED') }),
+]);
 
 // Only these fields from the scoped policy list belong in the client comparison.
 function currentTerms(
@@ -506,14 +517,21 @@ export async function fetchInsuranceQuotes(
   };
 }
 
-export type InsuranceReviewResult =
+type ReviewFailure =
   | { kind: 'UNAVAILABLE' }
   | {
       kind: 'CHANGED';
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
-    }
+    };
+
+export type InsuranceSimulationResult =
+  ReviewFailure | { kind: 'SIMULATED' | 'UNVERIFIED' } | { kind: 'RETRY'; confirmation: string };
+
+export type InsuranceReviewResult =
+  | ReviewFailure
   | {
       kind: 'REVIEWED';
+      confirmation?: string;
       sample: Sample;
       window: InsuranceComparison['window'];
       offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
@@ -563,7 +581,60 @@ export async function reviewInsuranceQuote(
     }
     return { kind: 'CHANGED' };
   }
-  return { kind: 'REVIEWED', sample, window: result.data.window, offer };
+  const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
+  if (renewal) return reviewed;
+  return {
+    ...reviewed,
+    confirmation: signPayload(
+      session,
+      SIMULATION_PURPOSE,
+      { assetId, sample, terms: selection.terms, submissionId: randomUUID() },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    ),
+  };
+}
+
+export async function confirmInsuranceSimulation(
+  session: WebSession,
+  assetId: string,
+  token: unknown,
+): Promise<InsuranceSimulationResult | undefined> {
+  if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
+    return undefined;
+  const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  if (!selection || selection.assetId !== assetId) return undefined;
+
+  // Rebuild the command from a scoped read. The signed digest also covers overlap.
+  const quotes = await readInsuranceQuotes(session, assetId);
+  if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+  const retry = { kind: 'RETRY' as const, confirmation: token };
+  if (quotes.kind !== 'OK') return retry;
+  const { sample, terms, submissionId } = selection;
+  const offer = quotes.data.offers[sample];
+  if (offer.status !== 'AVAILABLE' || termsDigest(quotes.data, sample) !== terms)
+    return { kind: 'CHANGED' };
+
+  const result = await writeThroughGateway(session, {
+    path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
+    body: { selection: { kind: 'REVIEWED', sample, window: quotes.data.window, offer } },
+    submissionId,
+    schema: simulationReceipt,
+    mapping: { paths: {} },
+  });
+  switch (result.kind) {
+    case 'CREATED':
+      return { kind: result.data.status };
+    case 'FORBIDDEN':
+    case 'NOT_FOUND':
+      return undefined;
+    case 'INVALID':
+      return { kind: 'UNAVAILABLE' };
+    case 'UNAVAILABLE':
+      return result.replayWindowClosed ? { kind: 'UNAVAILABLE' } : retry;
+    case 'IN_PROGRESS':
+    case 'UNKNOWN_OUTCOME':
+      return retry;
+  }
 }
 
 export async function fetchInsurancePolicies(
