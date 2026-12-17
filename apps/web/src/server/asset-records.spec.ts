@@ -333,7 +333,15 @@ describe('sending', () => {
     validTo: '2027-09-19T20:30:00.000Z',
     result: 'PASSED' as const,
   };
-  const CREATED = { id: 'INS_01J', policyNumber: 'POL-1' };
+  const POLICY_RECEIPT = {
+    ...POLICY_BODY,
+    id: 'INS_01J',
+    status: 'ACTIVE',
+    premiumMinor: null,
+    insuredValueMinor: null,
+    daysUntilExpiry: 362,
+  };
+  const INSPECTION_RECEIPT = { id: 'INSP_01J' };
 
   it.each([
     [
@@ -341,19 +349,25 @@ describe('sending', () => {
       'insurance-policies',
       (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl),
       POLICY_BODY,
+      POLICY_RECEIPT,
     ],
     [
       'an inspection',
       'inspections',
       (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abc', impl),
       INSPECTION_BODY,
+      INSPECTION_RECEIPT,
     ],
   ])(
     '%s: a POST to its own path, under the submission id as the key, with the token',
-    async (_what, path, call, body) => {
-      const { impl, calls } = recording(201, CREATED);
+    async (_what, path, call, body, receipt) => {
+      const { impl, calls } = recording(201, receipt);
 
-      expect(await call(impl)).toMatchObject({ kind: 'CREATED', data: { id: 'INS_01J' } });
+      expect(await call(impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: receipt.id },
+        correlationId: expect.any(String),
+      });
 
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
@@ -366,16 +380,79 @@ describe('sending', () => {
     },
   );
 
-  it('sends the same key and body for the same submission every time, which is what makes a replay a replay', async () => {
-    const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
-    expect(calls[1]!.headers['idempotency-key']).toBe(calls[0]!.headers['idempotency-key']);
-    expect(calls[1]!.body).toEqual(calls[0]!.body);
+  it.each([
+    ['id only', { id: POLICY_RECEIPT.id }],
+    ['inspection', INSPECTION_RECEIPT],
+    ['blank id', { ...POLICY_RECEIPT, id: ' ' }],
+    ['missing premium', { ...POLICY_RECEIPT, premiumMinor: undefined }],
+    ['missing insured value', { ...POLICY_RECEIPT, insuredValueMinor: undefined }],
+    ['unexpected zero premium', { ...POLICY_RECEIPT, premiumMinor: '0' }],
+    ['unexpected insured value', { ...POLICY_RECEIPT, insuredValueMinor: '1' }],
+    ['inactive policy', { ...POLICY_RECEIPT, status: 'CANCELLED' }],
+    ['another number', { ...POLICY_RECEIPT, policyNumber: 'pol-1' }],
+    ['another insurer', { ...POLICY_RECEIPT, insurerName: 'بیمه دیگر' }],
+    ['another coverage', { ...POLICY_RECEIPT, coverage: 'LIABILITY' }],
+    ['another start', { ...POLICY_RECEIPT, validFrom: '2026-09-30T20:30:00.001Z' }],
+    ['another end', { ...POLICY_RECEIPT, validTo: '2027-09-30T20:30:00.001Z' }],
+    ['another asset', { ...POLICY_RECEIPT, assetId: 'AST_OTHER' }],
+    ['another tenant', { ...POLICY_RECEIPT, organizationId: 'ORG_OTHER' }],
+  ])('leaves a 201 with %s unresolved without exposing the receipt', async (_what, receipt) => {
+    const { impl } = recording(201, receipt);
+    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([null, 0, '00', '1'])(
+    'rejects %p in place of a zero rial premium',
+    async (premiumMinor) => {
+      const body = { ...POLICY_BODY, premiumMinor: '0' };
+      const { impl } = recording(201, { ...POLICY_RECEIPT, premiumMinor });
+      expect(await recordInsurancePolicy(SESSION, ASSET, body, 'sub_abc', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('confirms only the matching canonical receipt on a same-key retry of the original body', async () => {
+    const body = {
+      ...POLICY_BODY,
+      policyNumber: 'Ｐ-\u0643\u0640\u064a   ۱\u0662',
+      insurerName: 'بیمه ۳',
+      premiumMinor: '0',
+      insuredValueMinor: '9007199254740993',
+    };
+    const receipt = {
+      ...POLICY_RECEIPT,
+      ...body,
+      policyNumber: 'P-کی 12',
+      insurerName: 'بیمه 3',
+    };
+    const first = recording(201, { ...receipt, insuredValueMinor: '9007199254740992' });
+    const retry = recording(201, receipt);
+    const send = (impl: typeof fetch) =>
+      recordInsurancePolicy(SESSION, ASSET, body, 'sub_same', impl);
+
+    expect(await send(first.impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+    expect(await send(retry.impl)).toEqual({
+      kind: 'CREATED',
+      data: { id: receipt.id },
+      correlationId: expect.any(String),
+    });
+    for (const { calls } of [first, retry]) {
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.headers['idempotency-key']).toBe('sub_same');
+      expect(calls[0]!.body).toEqual(body);
+    }
   });
 
   it('encodes the asset id into the path, so an id with a slash cannot address another endpoint', async () => {
-    const { impl, calls } = recording(201, CREATED);
+    const { impl, calls } = recording(201, POLICY_RECEIPT);
     await recordInsurancePolicy(SESSION, '../../drivers/x', POLICY_BODY, 's', impl);
     expect(calls[0]!.url).toBe(
       'http://gateway.test:3000/v1/assets/..%2F..%2Fdrivers%2Fx/insurance-policies',

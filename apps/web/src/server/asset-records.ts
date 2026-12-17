@@ -21,8 +21,10 @@ import {
   IRR,
   MoneyInputError,
   moneyInputMessage,
+  normalizePersianLetters,
   normalizePersianText,
   parseMoneyInput,
+  toLatinDigits,
   toPersianDigits,
 } from '@/lib/format';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
@@ -559,6 +561,40 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 const answerSchema = z.object({ id: z.string().min(1) });
 export type WrittenRecord = z.infer<typeof answerSchema>;
 
+/** Mirror asset-service's canonicalIdentifier for the two parts of the policy key. */
+function canonicalPolicyText(text: string): string {
+  const letters = normalizePersianLetters(text.normalize('NFKC'));
+  return toLatinDigits(letters)
+    .replace(/\u0640/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function policyReceiptSchema(
+  session: WebSession,
+  assetId: string,
+  body: RecordPolicyBody,
+): z.ZodType<WrittenRecord> {
+  // Compare the stored values without changing the original, replayable request.
+  // Unlike the read view, a receipt must explicitly account for both amounts.
+  return z
+    .object({
+      id: z.string().regex(/^\S+$/u),
+      status: z.literal('ACTIVE'),
+      policyNumber: z.literal(canonicalPolicyText(body.policyNumber)),
+      insurerName: z.literal(canonicalPolicyText(body.insurerName)),
+      coverage: z.literal(body.coverage),
+      validFrom: z.literal(body.validFrom),
+      validTo: z.literal(body.validTo),
+      premiumMinor: z.literal(body.premiumMinor ?? null),
+      insuredValueMinor: z.literal(body.insuredValueMinor ?? null),
+      // InsurancePolicyView omits scope. Reject a contradictory echo if present.
+      assetId: z.literal(assetId).optional(),
+      organizationId: z.literal(session.organizationId).optional(),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 function post<F extends string>(
   session: WebSession,
   assetId: string,
@@ -566,6 +602,7 @@ function post<F extends string>(
   body: object,
   submissionId: string,
   mapping: FieldMapping<F>,
+  schema: z.ZodType<WrittenRecord>,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenRecord, F>> {
   return writeThroughGateway(session, {
@@ -575,7 +612,7 @@ function post<F extends string>(
     // The bound submission id is the `Idempotency-Key`: asset-service stores the
     // answer under it, so a second send is the first one's response.
     submissionId,
-    schema: answerSchema,
+    schema,
     mapping,
     fetchImpl,
   });
@@ -587,7 +624,7 @@ export const recordInsurancePolicy = (
   body: RecordPolicyBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
+): Promise<WriteResult<WrittenRecord, RecordPolicyField>> =>
   post(
     session,
     assetId,
@@ -595,6 +632,7 @@ export const recordInsurancePolicy = (
     body,
     submissionId,
     RECORD_POLICY_FIELD_MAPPING,
+    policyReceiptSchema(session, assetId, body),
     fetchImpl,
   );
 
@@ -604,7 +642,7 @@ export const recordInspection = (
   body: RecordInspectionBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
+): Promise<WriteResult<WrittenRecord, RecordInspectionField>> =>
   post(
     session,
     assetId,
@@ -612,5 +650,6 @@ export const recordInspection = (
     body,
     submissionId,
     RECORD_INSPECTION_FIELD_MAPPING,
+    answerSchema,
     fetchImpl,
   );
