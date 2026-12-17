@@ -40,6 +40,8 @@ describe('insurance claims', () => {
   let assetA: string;
   let assetA2: string;
   let assetB: string;
+  let retryAssetB: string;
+  let retryPolicyB: string;
   let policyA: string;
   let policyA2: string;
   let policyB: string;
@@ -113,6 +115,9 @@ describe('insurance claims', () => {
     policyA = await policy(org.a, assetA);
     policyA2 = await policy(org.a, assetA2);
     policyB = await policy(org.b, assetB);
+    // Keep the receipt replay fixture independent of the exact tenant listing below.
+    retryAssetB = await machine(org.b, 'لودر ب-۲');
+    retryPolicyB = await policy(org.b, retryAssetB);
   });
 
   afterAll(async () => {
@@ -123,11 +128,11 @@ describe('insurance claims', () => {
         select: { id: true },
       }),
     );
-    const assetIds = [assetA, assetA2, assetB];
+    const assetIds = [assetA, assetA2, assetB, retryAssetB];
 
     await prisma.client.$executeRawUnsafe(
       `DELETE FROM outbox_message WHERE aggregate_id = ANY($1::text[])`,
-      [...claimIds.map((c) => c.id), policyA, policyA2, policyB, ...assetIds],
+      [...claimIds.map((c) => c.id), policyA, policyA2, policyB, retryPolicyB, ...assetIds],
     );
     for (const table of [
       'idempotency_key',
@@ -175,7 +180,7 @@ describe('insurance claims', () => {
       const [first, second] = await Promise.all([retry(), retry()]);
       expect(second).toEqual(first);
       expect(await retry()).toEqual(first);
-      expect((await file(org.b, assetB, policyB)).id).not.toBe(first.id);
+      expect((await file(org.b, retryAssetB, retryPolicyB)).id).not.toBe(first.id);
       const detail = await asActor({ ...fleetManager(org.a), userId }, () =>
         claims.getClaim(assetA, first.id),
       );
