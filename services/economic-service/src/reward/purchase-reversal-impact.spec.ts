@@ -7,13 +7,15 @@ const principal = createSystemContext({
   callerService: 'economic-service',
   correlationId: 'test-reversal-review',
 });
-const first = { id: 'test-first', userId: 'test-b', points: 2_147_483_647 };
-const second = { id: 'test-second', userId: 'test-a', points: 7 };
+const first = { id: 'test-first', userId: 'test-b', ruleId: 'test-rule-b', points: 2_147_483_647 };
+const second = { id: 'test-second', userId: 'test-a', ruleId: 'test-rule-a', points: 7 };
+const awaitingGrants = [{ userId: first.userId, ruleId: second.ruleId }];
 const evidence = {
   status: 'SETTLED',
   cases: ['PROPOSED', 'REJECTED'],
   fullyReversed: false,
-  grants: [first, second, first, { ...first, id: 'test-third' }],
+  grants: [first, second, first, { ...first, id: 'test-third', ruleId: 'test-rule-c' }],
+  evaluation: { userId: first.userId, ruleIds: [first.ruleId, second.ruleId, second.ruleId] },
 };
 const members = [
   { userId: 'test-a', points: 7n },
@@ -36,25 +38,45 @@ describe('internal purchase reversal impact', () => {
   });
 
   it.each([
-    [evidence, { status: 'PENDING', members }],
+    [evidence, { status: 'PENDING', members, awaitingGrants }],
+    [
+      { ...evidence, evaluation: null },
+      { status: 'PENDING', members, awaitingGrants: [] },
+    ],
+    [
+      { ...evidence, grants: [first, { ...second, userId: first.userId }] },
+      {
+        status: 'PENDING',
+        members: [{ userId: first.userId, points: 2_147_483_654n }],
+        awaitingGrants: [],
+      },
+    ],
     [
       { ...evidence, cases: ['REJECTED'] },
-      { status: 'REJECTED', members: [] },
+      { status: 'REJECTED', members: [], awaitingGrants: [] },
     ],
     [
       { ...evidence, grants: [] },
-      { status: 'PENDING', members: [] },
+      {
+        status: 'PENDING',
+        members: [],
+        awaitingGrants: [{ userId: first.userId, ruleId: first.ruleId }, ...awaitingGrants],
+      },
     ],
     [
       { ...evidence, status: 'PARTIALLY_REVERSED', cases: ['OPEN', 'APPLIED'] },
-      { status: 'PARTIALLY_APPLIED', members },
+      { status: 'PARTIALLY_APPLIED', members, awaitingGrants },
     ],
     [
       { ...evidence, status: 'REVERSED', cases: ['APPLIED', 'REJECTED'], fullyReversed: true },
-      { status: 'APPLIED', members },
+      { status: 'APPLIED', members, awaitingGrants },
     ],
     [{ ...evidence, status: 'REVERSED', cases: ['APPLIED'] }, null],
     [{ ...evidence, grants: [first, { ...first, userId: second.userId }] }, null],
+    [{ ...evidence, grants: [first, { ...first, ruleId: second.ruleId }] }, null],
+    [{ ...evidence, grants: [{ ...first, ruleId: '' }] }, null],
+    [{ ...evidence, evaluation: { userId: ' ', ruleIds: [first.ruleId] } }, null],
+    [{ ...evidence, evaluation: { userId: first.userId, ruleIds: [''] } }, null],
     [{ ...evidence, grants: [first, { ...first, points: 1 }] }, null],
     [{ ...evidence, grants: [{ ...first, id: '' }] }, null],
     [{ ...evidence, grants: [{ ...first, userId: ' ' }] }, null],

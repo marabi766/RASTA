@@ -66,6 +66,7 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE settlement_creation_quarantine ON COMMIT DROP AS TABLE public.settlement_creation_quarantine WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
@@ -184,6 +185,87 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
+  it('tracks only the unposted sibling for this buyer, order and subject across replay', async () => {
+    await check('REVERSED', async (tx) => {
+      await applied(tx, gross, 1n);
+      const otherGrant = id('RWD');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+        VALUES ('waiting', NULL, 'ORDER_COMPLETED', 'POINTS'),
+               ('usage', ${buyer}, 'USAGE_RECORDED', 'POINTS')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['local', 'waiting', 'waiting', 'foreign', 'cash', 'credit', 'usage'], 'member-a'),
+               (${foreign}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['waiting'], 'foreign-member'),
+               (${buyer}, 'ORDER_COMPLETED', ${id('ORD')}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['waiting'], 'other-order'),
+               (${buyer}, 'USAGE_RECORDED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['usage'], 'other-trigger')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES ('wrong-tenant', ${foreign}, 'waiting', 'ORDER_COMPLETED', ${order}, 7, false, 0, NULL, 'IRR', 'member-a'),
+               ('wrong-order', ${buyer}, 'waiting', 'ORDER_COMPLETED', ${id('ORD')}, 7, false, 0, NULL, 'IRR', 'member-a'),
+               (${otherGrant}, ${buyer}, 'waiting', 'ORDER_COMPLETED', ${order}, 7, false, 0, NULL, 'IRR', 'member-b')
+      `;
+      const before = await writes(tx);
+      const outstanding = {
+        status: 'APPLIED',
+        members,
+        awaitingGrants: [{ userId: 'member-a', ruleId: 'waiting' }],
+      };
+      await expect(impact(tx)).resolves.toStrictEqual(outstanding);
+      await expect(impact(tx)).resolves.toStrictEqual(outstanding);
+      await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toStrictEqual({
+        status: 'APPLIED',
+        rewardIds: [...rewardIds, otherGrant].sort(),
+      });
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'waiting', 'ORDER_COMPLETED', ${order}, 4, false, 0, NULL, 'IRR', 'member-a')
+      `;
+      const after = await writes(tx);
+      const posted = {
+        status: 'APPLIED',
+        members: [{ userId: 'member-a', points: 12n }, members[1]],
+        awaitingGrants: [],
+      };
+      await expect(impact(tx)).resolves.toStrictEqual(posted);
+      await expect(impact(tx)).resolves.toStrictEqual(posted);
+      expect(await writes(tx)).toBe(after);
+    });
+  });
+
+  it('does not disclose a NO_RULE subject even with stray rule IDs', async () => {
+    await check('SETTLED', async (tx) => {
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'NO_RULE',
+                ARRAY['local'], 'no-rule-member')
+      `;
+      const before = await writes(tx);
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'PENDING',
+        members: [members[0]],
+        awaitingGrants: [],
+      });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('reveals no members for rejection and counts each pending grant once for the buyer', async () => {
     await check('SETTLED', async (tx) => {
       await seedMemberAndReplay(tx);
@@ -193,7 +275,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED')
       `;
       const rejected = await writes(tx);
-      await expect(impact(tx)).resolves.toStrictEqual({ status: 'REJECTED', members: [] });
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'REJECTED',
+        members: [],
+        awaitingGrants: [],
+      });
       expect(await writes(tx)).toBe(rejected);
       await tx.$executeRaw`
         INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
@@ -201,7 +287,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                (${buyer}, ${transaction}, ${settlement}, 'PROPOSED')
       `;
       const pending = await writes(tx);
-      await expect(impact(tx)).resolves.toStrictEqual({ status: 'PENDING', members });
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'PENDING',
+        members,
+        awaitingGrants: [],
+      });
       await expect(impact(tx, foreign)).resolves.toBeNull();
       expect(await writes(tx)).toBe(pending);
     });
@@ -214,6 +304,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await expect(impact(tx)).resolves.toStrictEqual({
         status: 'PARTIALLY_APPLIED',
         members: [members[0]],
+        awaitingGrants: [],
       });
       expect(await writes(tx)).toBe(before);
       await tx.$executeRaw`
@@ -231,8 +322,16 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await expect(impact(tx)).resolves.toBeNull();
       await applied(tx, 1n, 0n);
       const before = await writes(tx);
-      await expect(impact(tx)).resolves.toStrictEqual({ status: 'APPLIED', members });
-      await expect(impact(tx)).resolves.toStrictEqual({ status: 'APPLIED', members });
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'APPLIED',
+        members,
+        awaitingGrants: [],
+      });
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'APPLIED',
+        members,
+        awaitingGrants: [],
+      });
       expect(await writes(tx)).toBe(before);
     });
   });
