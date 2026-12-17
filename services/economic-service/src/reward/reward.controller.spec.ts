@@ -196,7 +196,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
         (!where.payload || payload.causationId === where.payload.equals),
     ),
   );
-  // Only the transaction client can read standing, so a root-client read fails the test.
+  // Only the transaction client can combine grants and balance for standing.
   const tx = {
     ...snapshot,
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
@@ -208,6 +208,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   };
   const db = {
     ...snapshot,
+    reward: { findFirst: jest.fn().mockResolvedValue(null) },
     $transaction: jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx)),
   };
   const storage = jest.fn(() => db);
@@ -298,6 +299,7 @@ describe('reward module selection', () => {
     const responses = [
       await admin.get(root + '/me'),
       await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
+      await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
       await admin.get(root + '/me/participation'),
       await admin.get(root + '/me/recognition'),
       await admin.get(root + '/rules'),
@@ -687,6 +689,62 @@ describe('reward module selection', () => {
       sourceReference: 'ORD_private',
     };
     const grantId = purchase.id;
+    const lookupPath = purchasePath + '/lookup';
+    const orderId = 'ORD_' + '1'.repeat(26);
+
+    it('resolves only the exact owned purchase to an opaque grant without reading money', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue } = harness;
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      const anchor = { ...purchase, sourceReference: orderId };
+      db.reward.findFirst.mockResolvedValueOnce(anchor);
+      expect((await lookup()).body).toEqual({ ...owner, grantId });
+      expect(db.reward.findFirst).toHaveBeenCalledWith({
+        where: { ...owner, triggerEvent: purchase.triggerEvent, sourceReference: orderId },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true,
+          organizationId: true,
+          userId: true,
+          triggerEvent: true,
+          sourceReference: true,
+        },
+      });
+      for (const row of [
+        null,
+        { ...anchor, userId: 'peer' },
+        { ...anchor, organizationId: tenantB },
+        { ...anchor, triggerEvent: grant.triggerEvent },
+        { ...anchor, sourceReference: orderId + '0' },
+      ]) {
+        db.reward.findFirst.mockResolvedValueOnce(row);
+        expect((await lookup()).body).toEqual({ ...owner, grantId: null });
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid order IDs, scope overrides and unauthorized lookups before storage', async () => {
+      harness = await start(profile('rewards'));
+      const { app, api, db } = harness;
+      await request(app.getHttpServer()).post(lookupPath).send({ orderId }).expect(401);
+      await api('auditor').post(lookupPath).send({ orderId }).expect(403);
+      await api('driver')
+        .post(lookupPath)
+        .set('x-organization-id', tenantB)
+        .send({ orderId })
+        .expect(403);
+      for (const body of [
+        {},
+        { orderId: grantId },
+        { orderId: orderId.slice(1) },
+        { orderId: [orderId] },
+        { orderId, ...owner },
+      ]) {
+        await api('driver').post(lookupPath).send(body).expect(400);
+      }
+      expect(db.reward.findFirst).not.toHaveBeenCalled();
+    });
 
     it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {
       harness = await start(profile('rewards'));

@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expectNotDisclosed } from '@rasta/testing';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type * as CredentialFetchModule from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
@@ -8,7 +9,9 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref } from '@/server/page-context';
 import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
+import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
+import { findPurchasePoints } from './actions';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -485,6 +488,145 @@ function detailToken(html: string): string {
 }
 
 const grantDates = { grantedFrom: '2026-03-01', grantedThrough: '2026-03-01' };
+
+describe('exact purchase lookup', () => {
+  const orderId = 'ORD_' + '1'.repeat(26);
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+
+  function formFor(id: string, session = member()): FormData {
+    const form = new FormData();
+    form.set(CSRF_FIELD, session.csrfToken);
+    form.set(SUBMISSION_FIELD, mintSubmissionId(session));
+    form.set('orderId', id);
+    return form;
+  }
+
+  async function submit(form: FormData): Promise<URL> {
+    try {
+      await findPurchasePoints(form);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('/rewards?')) {
+        return new URL(error.message, 'http://portal.test');
+      }
+      throw error;
+    }
+    throw new Error('Expected rewards redirect');
+  }
+
+  it('uses the rendered form to open all grants outside the current page and dates without exposing the order', async () => {
+    answer({
+      balance,
+      rewards: [{ ...purchaseGrant, grantedAt: olderGrant.grantedAt }],
+      purchaseSummary: singlePurchase,
+    });
+    const html = await render({ ...query, ...grantDates });
+    expect(html).toContain('جست‌وجوی امتیاز خرید');
+    expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"/);
+    const form = new FormData();
+    const markup =
+      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
+    for (const [, name, value] of markup.matchAll(/name="(csrf|submission)" value="([^"]+)"/g)) {
+      if (name && value) form.set(name, value);
+    }
+    form.set('orderId', orderId);
+    const grants = [
+      { ...owner, id: rewardId(101), points: 1, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
+      {
+        ...owner,
+        id: rewardId(1),
+        points: 47,
+        grantedAt: olderGrant.grantedAt,
+        triggerEvent: 'ORDER_COMPLETED',
+      },
+    ];
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: rewardId(101) }));
+    const url = await submit(form);
+    const request = gateway.mock.calls[0];
+    expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup');
+    expect(request?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ orderId }) });
+    const headers = new Headers(request?.[1].headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+    const detail = url.searchParams.get('detail');
+    if (!detail) throw new Error('Missing signed purchase detail');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, detail });
+    expectNotDisclosed(url.href, [orderId, rewardId(101)]);
+    expect(Buffer.from(detail.split('.')[0] ?? '', 'base64url').toString()).not.toContain(orderId);
+    answer({ ...owner, totalPoints: balance.totalPoints, grossPoints: 48, grants });
+    const page = await render(Object.fromEntries(url.searchParams));
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      rewardsUrl + '/purchase?grantId=' + rewardId(101),
+    );
+    expect(page).toContain('dir="rtl"');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(page, [orderId, rewardId(101), balance.lifetimeCreditMinor, 'IRR']);
+  });
+
+  it('shows identical misses for absent and foreign orders and refuses malformed replies', async () => {
+    const missing = pageHref(member(), '/rewards#recent-grants', {
+      history: 'purchases',
+      lookup: 'missing',
+    });
+    for (const id of [orderId, 'ORD_' + '2'.repeat(26)]) {
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
+      const url = await submit(formFor(id));
+      expect(url.pathname + url.search + url.hash).toBe(missing);
+      answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+      const page = await render(Object.fromEntries(url.searchParams));
+      expect(page).toContain('برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.');
+      expectNotDisclosed(page, [id, balance.lifetimeCreditMinor]);
+    }
+    const valid = { ...owner, grantId: rewardId(1) };
+    for (const reply of [
+      { ...valid, userId: 'USR-B' },
+      { ...valid, organizationId: 'ORG-B' },
+      { ...valid, grantId: orderId },
+      { ...valid, sourceReference: orderId },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(reply));
+      const url = await submit(formFor(orderId));
+      expect(url.searchParams.get('lookup')).toBe('unavailable');
+      expect(url.searchParams.has('detail')).toBe(false);
+    }
+  });
+
+  it('rejects incomplete IDs, duplicate fields, stale forms, bad CSRF and auditors before dispatch', async () => {
+    for (const id of ['', orderId.slice(0, -1), ' ' + orderId, rewardId(1)]) {
+      expect((await submit(formFor(id))).searchParams.get('lookup')).toBe('invalid');
+    }
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD, 'orderId']) {
+      const form = formFor(orderId);
+      form.append(field, orderId);
+      expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+    }
+    const forged = formFor(orderId);
+    forged.set(CSRF_FIELD, 'forged');
+    expect((await submit(forged)).searchParams.get('lookup')).toBe('stale');
+    const otherMember = {
+      ...member(['DRIVER'], { sub: 'another', rasta_uid: 'USR-B' }),
+      subject: 'another',
+    };
+    const otherTenant = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    for (const stale of [otherMember, otherTenant]) {
+      expect((await submit(formFor(orderId, stale))).searchParams.get('lookup')).toBe('stale');
+    }
+    const auditor = member(['AUDITOR', 'DRIVER']);
+    jest.mocked(currentSession).mockResolvedValue(auditor);
+    expect((await submit(formFor(orderId, auditor))).searchParams.get('lookup')).toBe(
+      'unavailable',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
 
 it('keeps Tehran grant dates and totals across pages and full purchase detail, resetting the cursor on edits', async () => {
   const session = member();

@@ -2,6 +2,7 @@ import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
@@ -18,6 +19,7 @@ import {
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
 import { actingScope, sessionOrganization } from '@/server/session-organization';
+import { mintSubmissionId } from '@/server/submission';
 import {
   AppShell,
   Button,
@@ -30,8 +32,16 @@ import {
   Section,
   TopBar,
 } from '@/ui';
+import { findPurchasePoints } from './actions';
 
 export const dynamic = 'force-dynamic';
+
+const lookupMessages = new Map([
+  ['invalid', 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.'],
+  ['missing', 'برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.'],
+  ['stale', 'فرم جست‌وجو معتبر نیست. دوباره تلاش کنید.'],
+  ['unavailable', 'جست‌وجوی امتیاز خرید انجام نشد. کمی بعد دوباره تلاش کنید.'],
+]);
 
 const activity = {
   USAGE_RECORDED: 'ثبت کارکرد',
@@ -268,6 +278,7 @@ export default async function RewardsPage({
   const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
   const purchases = params.history === PURCHASE_HISTORY;
   const detail = params.detail !== undefined;
+  const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   // Empty native date controls represent open ends. Keep repeated parameters
   // intact for validation before using any date in a link or form.
   const range = {
@@ -419,6 +430,31 @@ export default async function RewardsPage({
                       </ButtonLink>
                     )}
                   </div>
+                </form>
+              )}
+              {purchases && !detail && (
+                <form action={findPurchasePoints} className="mb-4 space-y-2">
+                  <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+                  <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
+                  <Label htmlFor="orderId">شناسهٔ سفارش</Label>
+                  <p id="order-hint" className="text-sm text-content-muted">
+                    شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر
+                    می‌گیرد.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      id="orderId"
+                      name="orderId"
+                      dir="ltr"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-describedby="order-hint"
+                      className={controlClassName}
+                    />
+                    <Button type="submit">جست‌وجوی امتیاز خرید</Button>
+                  </div>
+                  {lookupMessage && <p role="alert">{lookupMessage}</p>}
                 </form>
               )}
               {detail && (grantedFrom || grantedThrough) && (

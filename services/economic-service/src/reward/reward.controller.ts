@@ -11,7 +11,9 @@ import {
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBody,
   ApiForbiddenResponse,
+  ApiOkResponse,
   ApiOperation,
   ApiQuery,
   ApiTags,
@@ -25,6 +27,7 @@ import {
   assertOwnRewardStanding,
   assertVisibleRewardRules,
   type PurchaseDetail,
+  type PurchaseLookup,
   type PurchaseSummary,
   RewardService,
 } from './reward.service';
@@ -47,6 +50,7 @@ import {
   myParticipationQuerySchema,
   myRecognitionQuerySchema,
   myPurchaseQuerySchema,
+  purchaseLookupSchema,
   myRewardsQuerySchema,
   updateRewardRuleSchema,
   type CreateParticipationRuleDto,
@@ -55,6 +59,7 @@ import {
   type MyRecognitionQuery,
   type ListRewardRulesQuery,
   type MyPurchaseQuery,
+  type PurchaseLookupDto,
   type MyRewardsQuery,
   type RewardBalanceView,
   type RewardRuleApiView,
@@ -161,6 +166,45 @@ export class RewardController {
       rewards: result.rewards.map(toRewardView),
       ...(result.hasMore ? { nextCursor: result.rewards.at(-1)?.id } : {}),
     };
+  }
+
+  @Post('me/purchase/lookup')
+  @HttpCode(200)
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
+  @ApiOperation({
+    summary: 'Find an owned purchase grant by exact order ID',
+    description:
+      'Read only. POST keeps the order reference out of URLs. Returns null grantId for any order outside the caller’s purchase history.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['orderId'],
+      properties: {
+        orderId: { type: 'string', description: 'ORD_ followed by a 26-character ULID' },
+      },
+    },
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      required: ['organizationId', 'userId', 'grantId'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        grantId: { type: 'string', nullable: true },
+      },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'Invalid order identifier or unexpected fields.' })
+  async lookupPurchase(
+    @Body(zodPipe(purchaseLookupSchema)) body: PurchaseLookupDto,
+  ): Promise<PurchaseLookup> {
+    this.assertAccess();
+    const result = await this.rewards.lookupPurchase(body.orderId);
+    assertOwnRewardRows([result]);
+    return result;
   }
 
   @Get('me/purchase')

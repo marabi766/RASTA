@@ -86,6 +86,10 @@ it('counts every purchase grant but each member order once across cursor pages',
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
     const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start);
     const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start);
+    const peerOnly = order();
+    const foreignOnly = order();
+    await seed(peer, 101, peerOnly);
+    await seed(foreign, 103, foreignOnly);
     await asActor(member, () =>
       prisma.client.rewardBalance.create({ data: { ...member, totalPoints: 72 } }),
     );
@@ -145,6 +149,16 @@ it('counts every purchase grant but each member order once across cursor pages',
       .flatMap((page) => page.rewards)
       .filter((row) => row.sourceReference === sharedOrder);
     expect(siblings).toHaveLength(2);
+    const lookup = (orderId: string) => asActor(member, () => rewards.lookupPurchase(orderId));
+    for (const orderId of [order(), peerOnly, foreignOnly]) {
+      expect(await lookup(orderId)).toEqual({ ...member, grantId: null });
+    }
+    const { grantId } = await lookup(sharedOrder);
+    expect(grantId).toBe(siblings[0]?.id);
+    if (!grantId) throw new Error('Expected an owned purchase grant');
+    const purchase = await asActor(member, () => rewards.myPurchase(grantId));
+    expect(purchase.grants.map((row) => row.points)).toEqual([11, 7]);
+    expect(purchase).toMatchObject({ ...member, grossPoints: 18, totalPoints: 72 });
     for (const { id } of siblings) {
       const detail = await asActor(member, () => rewards.myPurchase(id));
       expect(detail.grants.map((row) => row.id)).toEqual(siblings.map((row) => row.id));

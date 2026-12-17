@@ -258,6 +258,11 @@ export const myPurchaseQuerySchema = z
   .strict();
 export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
 
+export const purchaseLookupSchema = z
+  .object({ orderId: prefixedIdSchema(ID_PREFIXES.order) })
+  .strict();
+export type PurchaseLookupDto = z.infer<typeof purchaseLookupSchema>;
+
 export type MyRewardsQuery = z.infer<typeof myRewardsQuerySchema>;
 
 // ---------------------------------------------------------------------------

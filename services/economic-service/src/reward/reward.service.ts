@@ -46,6 +46,14 @@ interface RewardStanding {
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
+export type PurchaseLookup = RewardOwner & { grantId: string | null };
+const purchaseIdentity = {
+  id: true,
+  organizationId: true,
+  userId: true,
+  triggerEvent: true,
+  sourceReference: true,
+} as const;
 
 export interface PurchaseDetail extends RewardOwner {
   totalPoints: number;
@@ -1038,22 +1046,32 @@ export class RewardService {
     return rewardReader();
   }
 
+  // One owned grant opens the existing detail read, independent of list filters or cursors.
+  async lookupPurchase(orderId: string): Promise<PurchaseLookup> {
+    const scope = this.standingReader();
+    const anchor = await this.prisma.client.reward.findFirst({
+      where: { ...scope, triggerEvent: PURCHASE_TRIGGER, sourceReference: orderId },
+      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      select: purchaseIdentity,
+    });
+    const matches =
+      anchor &&
+      anchor.organizationId === scope.organizationId &&
+      anchor.userId === scope.userId &&
+      anchor.triggerEvent === PURCHASE_TRIGGER &&
+      anchor.sourceReference === orderId;
+    return { ...scope, grantId: matches ? anchor.id : null };
+  }
+
   // Resolve the private order from an owned grant, never from a caller-supplied source.
   async myPurchase(grantId: string): Promise<PurchaseDetail> {
     const scope = this.standingReader();
     const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
-    const identity = {
-      id: true,
-      organizationId: true,
-      userId: true,
-      triggerEvent: true,
-      sourceReference: true,
-    } as const;
     return this.prisma.client.$transaction(
       async (tx) => {
         const anchor = await tx.reward.findFirst({
           where: { ...history, id: grantId },
-          select: identity,
+          select: purchaseIdentity,
         });
         if (
           !anchor ||
@@ -1072,7 +1090,7 @@ export class RewardService {
         const rows = await tx.reward.findMany({
           where: { ...history, sourceReference: anchor.sourceReference },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          select: { ...identity, points: true, grantedAt: true },
+          select: { ...purchaseIdentity, points: true, grantedAt: true },
         });
         const balance = await tx.rewardBalance.findUnique({
           where: { organizationId_userId: scope },
