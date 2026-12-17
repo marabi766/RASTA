@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { AssetRepository } from '../src/asset/asset.repository';
+import { AssetService } from '../src/asset/asset.service';
+import { hashRequest } from '../src/asset/idempotency';
+import { createInsuranceService } from '../src/insurance/insurance.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
 import { FixtureInsuranceComparison } from '../src/insurance/insurance-quotes';
-import { asActor, newPrisma, tenants } from './helpers';
+import { asActor, id, newPrisma, tenants } from './helpers';
 
 const comparison = new FixtureInsuranceComparison().compare(new Date('2028-02-28T12:00:00Z'));
 const insurance = { compareQuotes: async () => comparison };
@@ -14,12 +18,155 @@ const selection = {
 };
 const timeoutMs = 100;
 
+function saleReplica(client: ReturnType<typeof newPrisma>) {
+  const repository = new AssetRepository(client);
+  const service = createInsuranceService(repository, new AssetService(repository), {
+    EXPIRY_WARNING_DAYS: 30,
+    RASTA_PROVINCE_PROFILE: { provinceId: 'sample', modules: ['insurance'] },
+  });
+  const provider = new FixtureNewSaleProvider();
+  return {
+    service,
+    adapter: new NewSaleIssuanceAdapter(
+      service,
+      provider,
+      timeoutMs,
+      new NewSaleAttemptStore(client),
+    ),
+    simulate: jest.spyOn(provider, 'simulate'),
+    lookup: jest.spyOn(provider, 'lookup'),
+  };
+}
+
 describe('durable fixture issuance', () => {
   const first = newPrisma();
   const second = newPrisma();
   const restarted = newPrisma();
   afterAll(async () => {
     await Promise.all([first.stop(), second.stop(), restarted.stop()]);
+  });
+
+  it('binds the authorized second quote to one durable simulation without issuing a policy', async () => {
+    const org = tenants();
+    const actor = { organizationId: org.a, userId: id('USR'), roles: ['FLEET_MANAGER'] };
+    const where = { organizationId: org.a };
+    const assetId = id('AST');
+    const live = saleReplica(first);
+    await asActor(actor, () =>
+      first.client.asset.create({
+        data: {
+          ...where,
+          id: assetId,
+          name: 'لودر آزمون',
+          type: 'LOADER',
+          status: 'ACTIVE',
+          createdBy: actor.userId,
+          updatedBy: actor.userId,
+        },
+      }),
+    );
+
+    // Keep review and first dispatch on the same UTC day without freezing database I/O.
+    jest.useFakeTimers({
+      now: new Date('2028-02-28T12:00:00Z'),
+      doNotFake: [
+        'hrtime',
+        'performance',
+        'nextTick',
+        'queueMicrotask',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+      ],
+    });
+    try {
+      const { window, offers } = await asActor(actor, () => live.service.compareQuotes(assetId));
+      const offer = offers.sampleB;
+      if (offer.status !== 'AVAILABLE' || offers.sampleA.status !== 'AVAILABLE') {
+        throw new Error('Expected two available fixture quotes');
+      }
+      const reviewed = { kind: 'REVIEWED', sample: 'sampleB', window, offer };
+      const command = { assetId, idempotencyKey: randomUUID(), selection: reviewed };
+      const changes = [
+        { sample: 'sampleA' },
+        { offer: { ...offer, premiumMinor: offers.sampleA.premiumMinor } },
+        { offer: { ...offer, deductibleMinor: offers.sampleA.deductibleMinor } },
+        { window: new FixtureInsuranceComparison().compare(new Date(window.validFrom)).window },
+      ];
+      await asActor(actor, async () => {
+        for (const change of changes) {
+          await expect(
+            live.adapter.issue({ ...command, selection: { ...reviewed, ...change } }),
+          ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+        }
+        await expect(first.client.idempotencyKey.count({ where })).resolves.toBe(0);
+      });
+      expect(live.simulate).not.toHaveBeenCalled();
+
+      const result = await asActor(actor, () => live.adapter.issue(command));
+      const key = hashRequest({ ...where, key: command.idempotencyKey });
+      const requestHash = hashRequest({
+        scope: key,
+        userId: actor.userId,
+        assetId,
+        selection: reviewed,
+      });
+      expect(live.simulate.mock.calls).toEqual([[requestHash]]);
+      expect(result).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+      expect(live.lookup).not.toHaveBeenCalled();
+
+      // The next day's quote has changed. Only the exact original review can replay.
+      jest.setSystemTime(new Date(window.validFrom));
+      const cold = saleReplica(restarted);
+      for (const operation of ['issue', 'status'] as const) {
+        const replay = () => cold.adapter[operation](command);
+        await expect(asActor({ ...actor, roles: ['DRIVER'] }, replay)).rejects.toMatchObject({
+          status: 403,
+        });
+        await expect(asActor({ ...actor, organizationId: org.b }, replay)).rejects.toMatchObject({
+          status: 404,
+        });
+        await expect(asActor(actor, replay)).resolves.toEqual(result);
+      }
+      await asActor(actor, async () => {
+        for (const change of changes) {
+          await expect(
+            cold.adapter.issue({ ...command, selection: { ...reviewed, ...change } }),
+          ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+        }
+        await expect(
+          restarted.client.idempotencyKey.findMany({
+            where,
+            select: {
+              endpoint: true,
+              key: true,
+              requestHash: true,
+              state: true,
+              responseBody: true,
+            },
+          }),
+        ).resolves.toEqual([
+          {
+            endpoint: 'insurance:new-sale:fixture:v1',
+            key,
+            requestHash,
+            state: 'COMPLETED',
+            responseBody: result,
+          },
+        ]);
+        await expect(restarted.client.insurancePolicy.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.insuranceClaim.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
+      });
+      expect(cold.simulate).not.toHaveBeenCalled();
+      expect(cold.lookup).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   function setup() {
