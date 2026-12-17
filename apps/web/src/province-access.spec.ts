@@ -540,8 +540,10 @@ it('preserves an unresolved demand across a restart that disables retries and re
   if (prior.kind !== 'PENDING') throw new Error('expected a held demand');
   const token = enabled.releaseToken(session, scope, prior.request);
   const disabled = await boot('parts');
-  await expect(disabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toMatchObject({
-    kind: 'NOT_CHECKED',
+  // Revoking the aggregation grant refuses the retry before reserving storage.
+  await expect(disabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toEqual({
+    kind: 'REFUSED',
+    reason: 'SUBMISSION',
   });
   expect(await disabled.readUnresolved(session, scope)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await disabled.releaseUnresolved(session, scope, token)).toBe('UNAVAILABLE');
