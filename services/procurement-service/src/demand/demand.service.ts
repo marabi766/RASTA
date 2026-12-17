@@ -579,7 +579,7 @@ export class DemandService {
   async getAggregation(id: string): Promise<AggregationView> {
     const acting = this.access.assertBuyer();
     const aggregation = await this.repository.findAggregation(id);
-    if (!aggregation) throw RastaError.notFound('DemandAggregation', id);
+    if (!aggregation || aggregation.id !== id) throw RastaError.notFound('DemandAggregation', id);
     assertOwnedBy(aggregation, acting, 'DemandAggregation');
     return toAggregationView(aggregation, this.env.RASTA_PROVINCE_PROFILE);
   }
