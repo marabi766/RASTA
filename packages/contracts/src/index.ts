@@ -31,6 +31,7 @@ export {
 } from './common/insurance-policy-receipt';
 export {
   orderReviewReceiptMessage,
+  orderReviewReceiptProof,
   orderReviewReceiptSchema,
   type OrderReviewReceipt,
 } from './common/order-review-receipt';

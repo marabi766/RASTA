@@ -4,6 +4,7 @@ import {
   isWithin,
   legacyParse,
   orderReviewReceiptMessage,
+  orderReviewReceiptProof,
   orderReviewReceiptSchema,
 } from '@rasta/contracts';
 
@@ -465,10 +466,17 @@ function reviewConfirmation(
   const buyer = actingOrganizationId(session);
   return orderReviewReceiptSchema
     .refine((review) => {
-      if (buyer === null || review.rating !== body.rating) return false;
-      const expected = createHmac('sha256', session.accessToken)
-        .update(orderReviewReceiptMessage(buyer, orderId, submissionId, body, review))
-        .digest('base64url');
+      if (buyer === null) return false;
+      const message = orderReviewReceiptMessage(
+        session.subject,
+        buyer,
+        orderId,
+        submissionId,
+        body,
+        review,
+      );
+      if (!message) return false;
+      const expected = orderReviewReceiptProof(createHmac, session.accessToken, message);
       const actual = Buffer.from(review.receiptProof);
       return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
     })

@@ -1,5 +1,5 @@
-import { createHmac, randomBytes } from 'node:crypto';
-import { orderReviewReceiptMessage } from '@rasta/contracts';
+import { randomBytes } from 'node:crypto';
+import * as vector from '../../../../packages/contracts/testing/order-review.json';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { OrderController } from './order.controller';
 import {
@@ -176,13 +176,19 @@ function setup() {
  * Runs `fn` as a caller acting for `organizationId`, as the guard would set it
  * — by default the organization's one user, or `userId` when a test needs two.
  */
-function as<T>(organizationId: string, fn: () => Promise<T>, userId?: string): Promise<T> {
+function as<T>(
+  organizationId: string,
+  fn: () => Promise<T>,
+  userId?: string,
+  subject = vector.claims.sub,
+): Promise<T> {
   const context = {
     requestId: `req-${organizationId}`,
     correlationId: `corr-${organizationId}`,
     organizationId,
     organizationIds: [organizationId],
     authType: 'USER',
+    subject,
     roles: ['PROCUREMENT_USER'],
     userId: userId ?? `USR-${organizationId}`,
     startedAt: 0,
@@ -352,35 +358,49 @@ describe('OrderController — a replay never reaches an order it did not run on'
 });
 
 describe('review completion', () => {
-  const body = { rating: 4, qualityRating: 3, comment: 'تحویل به‌موقع' };
+  const { body, claims, order, key, id } = vector;
 
   it('rechecks the buyer and issues a new proof after refresh without another write', async () => {
     const { controller, orders, ran, table } = setup();
-    const first = await as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer));
-    const token = randomBytes(32).toString('hex');
-    const replay = await as(BUYER_ORG, () =>
-      controller.review(OWN_ORDER, body, KEY, { authorization: `Bearer ${token}` }),
-    );
-    expect(orders.assertReplayVisible).toHaveBeenCalledWith(OWN_ORDER, 'review');
-    expect(replay).toEqual({
-      id: REVIEW_ID,
-      rating: body.rating,
-      receiptProof: createHmac('sha256', token)
-        .update(orderReviewReceiptMessage(BUYER_ORG, OWN_ORDER, KEY, body, first))
-        .digest('base64url'),
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const submit = (version: string, subject = claims.sub) =>
+      as(
+        claims.org_id,
+        () =>
+          controller.review(order, body, key, {
+            authorization: 'Bearer fixture.' + payload + '.' + version,
+          }),
+        undefined,
+        subject,
+      );
+    const result = { id, rating: body.rating };
+    await expect(submit('first')).resolves.toEqual({ ...result, receiptProof: vector.first });
+    const row = [...table.rows.values()][0]!;
+    expect(row.responseBody).toEqual({ ...result, binding: vector.binding });
+    row.responseBody = JSON.parse(JSON.stringify(row.responseBody)) as unknown;
+    await expect(submit('refreshed')).resolves.toEqual({
+      ...result,
+      receiptProof: vector.refreshed,
     });
-    expect(first.receiptProof).not.toEqual(replay.receiptProof);
-    expect([...table.rows.values()][0]!.responseBody).toEqual({
-      id: REVIEW_ID,
-      rating: body.rating,
-      binding: expect.stringMatching(/^[a-f0-9]{64}$/),
+    expect(orders.assertReplayVisible).toHaveBeenCalledWith(order, 'review');
+    await expect(submit('refreshed', 'other-subject')).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
     });
     const refusal = new Error('Forbidden');
     orders.assertReplayVisible.mockRejectedValueOnce(refusal);
-    await expect(as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer))).rejects.toBe(
-      refusal,
-    );
+    await expect(submit('refreshed')).rejects.toBe(refusal);
+    row.responseBody = { ...result, binding: vector.legacyBinding };
+    await expect(submit('refreshed')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(ran).toHaveLength(1);
+  });
+
+  it('requires a verified subject before claiming a key', async () => {
+    const { controller, ran, table } = setup();
+    await expect(
+      as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer), undefined, ''),
+    ).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(ran).toHaveLength(0);
+    expect(table.rows.size).toBe(0);
   });
 
   it('requires a bearer before claiming a key', async () => {

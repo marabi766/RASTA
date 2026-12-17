@@ -3,6 +3,7 @@ import { orderPlacementMessage } from '@rasta/contracts';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 import * as placement from '../../../packages/contracts/testing/order-placement.json';
+import * as vector from '../../../packages/contracts/testing/order-review.json';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -259,13 +260,13 @@ describe('signed offer terms', () => {
 });
 
 describe('parts review confirmation', () => {
-  const body = { rating: 4, qualityRating: 3, comment: 'تحویل به‌موقع' };
-  const id = 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  const { body, id } = vector;
   const order = receipt.id;
 
   // Independent wire fixture so a field dropped on both sides still fails.
   function signed(
     change: Partial<{
+      subject: string;
       org: string;
       target: string;
       key: string;
@@ -277,6 +278,7 @@ describe('parts review confirmation', () => {
     }> = {},
   ) {
     const values = {
+      subject: session.subject,
       org: buyer,
       target: order,
       key: submission,
@@ -289,7 +291,8 @@ describe('parts review confirmation', () => {
     const proof = createHmac('sha256', token)
       .update(
         JSON.stringify([
-          'rasta:order-review:v1',
+          'rasta:order-review:v2',
+          values.subject,
           org,
           target,
           key,
@@ -302,6 +305,49 @@ describe('parts review confirmation', () => {
       .digest('base64url');
     return { id: reviewId, rating, receiptProof: proof };
   }
+
+  it.each([
+    ['first', vector.first, 'CREATED'],
+    ['refreshed', vector.refreshed, 'CREATED'],
+    ['refreshed', vector.first, 'UNKNOWN_OUTCOME'],
+  ] as const)(
+    'checks the marketplace receipt with %s credentials (%s)',
+    async (version, receiptProof, kind) => {
+      const { issueOrderCommand } = await import('@/server/orders');
+      const payload = Buffer.from(JSON.stringify(vector.claims)).toString('base64url');
+      const accessToken = `fixture.${payload}.${version}`;
+      const result = await issueOrderCommand(
+        { ...session, accessToken },
+        vector.order,
+        { command: 'REVIEW', body },
+        vector.key,
+        gateway({ id, rating: body.rating, receiptProof }),
+      );
+      expect(result).toEqual({
+        kind,
+        ...(kind === 'CREATED' ? { data: { id } } : {}),
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it.each([
+    ['rating', { ...body, rating: 5 }],
+    ['quality', { ...body, qualityRating: 4 }],
+    ['comment', { ...body, comment: 'نظر دیگر' }],
+    ['removed fields', { rating: body.rating }],
+    ['new field', { ...body, note: 'متن' }],
+  ] as const)('rejects a changed submission under the original proof (%s)', async (_, changed) => {
+    const { issueOrderCommand } = await import('@/server/orders');
+    const result = await issueOrderCommand(
+      session,
+      order,
+      { command: 'REVIEW', body: changed },
+      submission,
+      gateway(signed()),
+    );
+    expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  });
 
   it('confirms only the review id on a matching retry under the pinned buyer', async () => {
     const { issueOrderCommand } = await import('@/server/orders');
@@ -331,7 +377,17 @@ describe('parts review confirmation', () => {
     const rating = 5;
     const receiptProof = createHmac('sha256', session.accessToken)
       .update(
-        JSON.stringify(['rasta:order-review:v1', buyer, order, submission, id, rating, null, null]),
+        JSON.stringify([
+          'rasta:order-review:v2',
+          session.subject,
+          buyer,
+          order,
+          submission,
+          id,
+          rating,
+          null,
+          null,
+        ]),
       )
       .digest('base64url');
     const result = await issueOrderCommand(
@@ -345,6 +401,7 @@ describe('parts review confirmation', () => {
   });
 
   it.each([
+    ['subject', signed({ subject: 'other-buyer' })],
     ['buyer', signed({ org: 'ORG-OTHER' })],
     ['order', signed({ target: 'ORD_2' })],
     ['submission', signed({ key: 'sub_BBBBBBBBBBBBBBBBBBBB' })],
@@ -355,6 +412,9 @@ describe('parts review confirmation', () => {
     ['empty id', signed({ reviewId: '' })],
     ['unrelated id', signed({ reviewId: order })],
     ['changed id', { ...signed(), id: 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAX' }],
+    ['changed rating', { ...signed(), rating: 5 }],
+    ['unrecognized proof', { id, rating: body.rating, reviewProof: signed().receiptProof }],
+    ['ambiguous proof', { ...signed(), reviewProof: signed().receiptProof }],
     ['missing proof', { id, rating: body.rating }],
     ['short proof', { ...signed(), receiptProof: 'x' }],
     ['extra field', { ...signed(), comment: body.comment }],
