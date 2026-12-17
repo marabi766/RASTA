@@ -149,6 +149,7 @@ function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolic
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
+  private readonly newSaleProvider = new FixtureNewSaleProvider();
 
   constructor(
     private readonly repository: AssetRepository,
@@ -236,23 +237,27 @@ export class InsuranceService {
     assetId: string,
     idempotencyKey: string,
     selection: InsuranceSimulationBody['selection'],
+    operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' = 'NEW_SALE_SIMULATION',
   ): Promise<Simulation> {
-    // Keep the fixture's reply map request-local. Only the durable store decides
-    // whether to dispatch or replay, including across service replicas.
     const adapter = new NewSaleIssuanceAdapter(
       this,
-      new FixtureNewSaleProvider(),
+      this.newSaleProvider,
       IN_FLIGHT_WAIT_MS,
       new NewSaleAttemptStore(this.repository),
     );
     const { userId, organizationId, requestId, correlationId } = getContext();
     let result: Simulation | undefined;
     try {
-      result = await adapter.issue({ assetId, idempotencyKey, selection });
+      const command = { assetId, idempotencyKey, selection };
+      result =
+        operation === 'NEW_SALE_STATUS'
+          ? await adapter.status(command)
+          : await adapter.issue(command);
       return result;
     } finally {
       this.logger.log({
         action: 'insurance.new-sale.simulation',
+        operation,
         userId,
         organizationId,
         assetId,

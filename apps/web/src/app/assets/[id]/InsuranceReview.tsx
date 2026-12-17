@@ -2,6 +2,7 @@
 
 import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -223,7 +224,12 @@ function OfferReview({
     state.kind === 'SIMULATED' &&
     choices.includes(state.sample) &&
     (!chooseOffer || state.sample === selected);
-  const confirmation = (reviewed || state.kind === 'RETRY') && state.confirmation;
+  const checking =
+    !renewal &&
+    (state.kind === 'UNVERIFIED' || (state.kind === 'RETRY' && !state.retryConfirmation));
+  const confirmation =
+    (reviewed || state.kind === 'RETRY' || (state.kind === 'UNVERIFIED' && !renewal)) &&
+    state.confirmation;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -279,7 +285,7 @@ function OfferReview({
       </div>
       <div aria-live="polite">
         {pending ? (
-          <p>در حال بررسی دوبارهٔ پیشنهاد…</p>
+          <p>{checking ? 'در حال بررسی وضعیت شبیه‌سازی…' : 'در حال بررسی دوبارهٔ پیشنهاد…'}</p>
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
@@ -315,17 +321,24 @@ function OfferReview({
         {!pending && confirmation && (
           <form action={action} className="mt-3 flex flex-col gap-2">
             <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
-            <input type="hidden" name={SUBMISSION_FIELD} value={confirmation} />
+            <input
+              type="hidden"
+              name={checking ? NEW_SALE_STATUS_FIELD : SUBMISSION_FIELD}
+              value={confirmation}
+            />
             <p className="text-sm text-content-muted">
-              این تأیید فقط برای شبیه‌سازی است و به پرداخت، صدور بیمه‌نامه یا ایجاد پوشش منجر
-              نمی‌شود.
+              {checking
+                ? 'فقط وضعیت همین درخواست بررسی می‌شود. درخواست شبیه‌سازی دوباره ارسال نمی‌شود.'
+                : 'این تأیید فقط برای شبیه‌سازی است و به پرداخت، صدور بیمه‌نامه یا ایجاد پوشش منجر نمی‌شود.'}
             </p>
             <Button type="submit">
-              {state.kind === 'RETRY'
-                ? 'تلاش دوباره برای همان شبیه‌سازی'
-                : renewal
-                  ? 'تأیید شبیه‌سازی تمدید'
-                  : 'تأیید شبیه‌سازی پیشنهاد'}
+              {checking
+                ? 'بررسی وضعیت شبیه‌سازی'
+                : state.kind === 'RETRY'
+                  ? 'تلاش دوباره برای همان شبیه‌سازی'
+                  : renewal
+                    ? 'تأیید شبیه‌سازی تمدید'
+                    : 'تأیید شبیه‌سازی پیشنهاد'}
             </Button>
           </form>
         )}

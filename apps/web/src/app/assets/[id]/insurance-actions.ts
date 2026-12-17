@@ -1,6 +1,7 @@
 'use server';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import {
   confirmInsuranceSimulation,
@@ -37,10 +38,18 @@ export async function submitInsuranceReview(
 
   const selections = form.getAll(BASELINE_FIELD);
   const confirmations = form.getAll(SUBMISSION_FIELD);
-  if (selections.length + confirmations.length !== 1) return { kind: 'UNAVAILABLE' };
-  const result = confirmations.length
-    ? await confirmInsuranceSimulation(session, assetId, renewalPolicyId, confirmations[0])
-    : await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
+  const checks = form.getAll(NEW_SALE_STATUS_FIELD);
+  if (selections.length + confirmations.length + checks.length !== 1)
+    return { kind: 'UNAVAILABLE' };
+  const result = selections.length
+    ? await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0])
+    : await confirmInsuranceSimulation(
+        session,
+        assetId,
+        renewalPolicyId,
+        checks[0] ?? confirmations[0],
+        checks.length ? 'NEW_SALE_STATUS' : 'CONFIRM',
+      );
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;
 
