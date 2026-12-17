@@ -24,7 +24,7 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentProvider, RefundRequest, RefundResult } from './provider';
-import { hasRefundReference, refundResultSchema } from './refund-evidence';
+import { hasRefundReference, matchesRefundAttempt, refundResultSchema } from './refund-evidence';
 import {
   assertTopUpCreator,
   captureEvidence,
@@ -609,13 +609,14 @@ export class PaymentService {
     if (!hasRefundReference(providerReference)) {
       throw refundUnresolved(paymentIntentId, REFUND_UNKNOWN);
     }
+    const { simulated } = this.provider;
     const result = refundResultSchema.safeParse(
       await this.provider.refund({ ...request, providerReference }),
     );
     if (
       !result.success ||
-      result.data.providerReference !== providerReference ||
-      result.data.simulated !== this.provider.simulated
+      this.provider.simulated !== simulated ||
+      !matchesRefundAttempt(result.data, { ...request, providerReference, simulated })
     ) {
       throw refundUnresolved(paymentIntentId, REFUND_UNKNOWN);
     }

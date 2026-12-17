@@ -78,9 +78,8 @@ export interface RefundRequest {
   reason: string;
 }
 
-export interface RefundResult {
+export interface RefundResult extends RefundStatusQuery {
   outcome: 'REFUNDED' | 'FAILED';
-  providerReference: string;
   failureCode?: string;
   simulated: boolean;
 }
@@ -91,7 +90,9 @@ export type ProviderPaymentStatus =
 /**
  * Which refund attempt the reconciler is asking about (ADR-064 step B2).
  *
- * An attempt is a (reference, idempotency key) pair: `<key>:refund` for an
+ * Both refund and status evidence must identify the original payment intent,
+ * capture reference and exact attempt key, with the same simulated flag.
+ * The key is `<key>:refund` for an
  * operator refund, `<key>:uncredited` for the refund of a capture the ledger
  * could not credit. Two keys of one reference are two attempts.
  */
@@ -102,20 +103,21 @@ export interface RefundStatusQuery {
 }
 
 /**
- * The provider's own record of one refund attempt.
+ * The provider's own record of one refund attempt. Only a non-authoritative
+ * UNKNOWN can omit the identity. Never reconstruct missing evidence from a query.
  *
  * `NOT_FOUND` means the provider never received the attempt. It is acted on
  * **only** when `authoritative` is true **and** the provider declares
  * {@link PaymentProvider.authoritativeAbsence}; otherwise it is no better than
  * `UNKNOWN`. Never assume.
  */
-export interface RefundStatusResult {
+export type RefundStatusResult = {
   refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN';
   authoritative: boolean;
   /** For `DECLINED`: a code, never a message (S-09). */
   failureCode?: string;
   simulated: boolean;
-}
+} & (RefundStatusQuery | { refund: 'UNKNOWN'; authoritative: false });
 
 /**
  * The interface ADR-024 specifies, with one addition: `getRefundStatus`

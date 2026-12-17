@@ -94,10 +94,72 @@ function fixture(kind: ClaimedTask['kind']) {
       expect(effect).not.toHaveBeenCalled();
     }
   };
-  return { intent, ask, reconcile, unchanged, payments, paymentIntent, tasks, finish, ledger };
+  const attempt = {
+    paymentIntentId: intent.id,
+    providerReference: intent.providerReference,
+    idempotencyKey: held ? 'sample-key:refund' : 'sample-key:uncredited',
+  };
+  return {
+    intent,
+    attempt,
+    provider,
+    ask,
+    reconcile,
+    unchanged,
+    payments,
+    paymentIntent,
+    tasks,
+    finish,
+    ledger,
+  };
 }
 
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (kind) => {
+  it('applies the mock provider’s stored refund for this exact attempt', async () => {
+    const f = fixture(kind);
+    await f.provider.refund({
+      ...f.attempt,
+      amountMinor: f.intent.amountMinor,
+      currency: f.intent.currency,
+      reason: 'sample refund',
+    });
+    const held = kind === 'REFUND';
+    await expect(f.reconcile()).resolves.toBe(held ? 'resolved_refunded' : 'resolved_uncredited');
+    expect(f.payments.recordRefund).toHaveBeenCalledTimes(Number(held));
+    expect(f.payments.recordFailure).toHaveBeenCalledTimes(Number(!held));
+    expect(f.payments.returnDeclinedHold).not.toHaveBeenCalled();
+    expect(f.tasks.recordOutcome).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ attemptKey: f.attempt.idempotencyKey, outcome: 'REFUNDED' }),
+    );
+    expect(f.finish).toHaveBeenCalledTimes(1);
+    expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { organizationId: 'other-organization' },
+    { providerReference: 'new' },
+    { idempotencyKey: 'new' },
+    { simulated: false },
+    { provider: 'other' },
+  ])('checks the locked capture again after lookup %#', async (drift) => {
+    const f = fixture(kind);
+    f.ask.mockImplementationOnce(async () => {
+      Object.assign(f.intent, drift);
+      return { ...f.attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
+    });
+    await expect(f.reconcile()).resolves.toBe('retried');
+    f.unchanged();
+  });
+
+  it.each(['REFUNDED', 'DECLINED'] as const)('rejects unidentified %s evidence', async (refund) => {
+    const f = fixture(kind);
+    const reply = { refund, authoritative: true, simulated: true };
+    f.ask.mockResolvedValueOnce(reply as Awaited<ReturnType<typeof f.provider.getRefundStatus>>);
+    await expect(f.reconcile()).resolves.toBe('retried');
+    f.unchanged();
+  });
+
   it.each([{ provider: 'another' }, { simulated: false }, { providerReference: ' ' }])(
     'does not query an unverified capture %#',
     async (drift) => {
@@ -110,6 +172,14 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
   );
 
   it.each([
+    { refund: 'REFUNDED', authoritative: true, simulated: true, paymentIntentId: 'other' },
+    { refund: 'DECLINED', authoritative: true, simulated: true, providerReference: 'other' },
+    {
+      refund: 'DECLINED',
+      authoritative: true,
+      simulated: true,
+      idempotencyKey: kind === 'REFUND' ? 'sample-key:uncredited' : 'sample-key:refund',
+    },
     { refund: 'DECLINED', authoritative: false, simulated: true },
     { refund: 'DECLINED', authoritative: true, simulated: true, failureCode: 'ALREADY_REFUNDED' },
     { refund: 'REFUNDED', authoritative: true, simulated: false },
@@ -117,7 +187,8 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
   ] as const)('leaves the attempt open until a verified refusal arrives %#', async (reply) => {
     const f = fixture(kind);
     const held = kind === 'REFUND';
-    f.ask.mockResolvedValueOnce(reply).mockResolvedValueOnce({
+    f.ask.mockResolvedValueOnce({ ...f.attempt, ...reply }).mockResolvedValueOnce({
+      ...f.attempt,
       refund: 'DECLINED',
       authoritative: true,
       simulated: true,
@@ -139,7 +210,7 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
     expect(f.paymentIntent.update).toHaveBeenCalledTimes(Number(!held));
     if (!held)
       expect(f.paymentIntent.update).toHaveBeenCalledWith({
-        where: { id: f.intent.id },
+        where: { id: f.intent.id, organizationId: f.intent.organizationId },
         data: { failureReason: 'CAPTURED_NOT_CREDITED' },
       });
     expect(f.tasks.recordOutcome).toHaveBeenCalledWith(

@@ -14,6 +14,7 @@ import type { PaymentReconciliationRepository } from './payment-reconciliation.r
 import { topUpRequestHash } from './payment-replay';
 import { PaymentController } from './payment.controller';
 import { CAPTURED_NOT_CREDITED, REFUNDED_NOT_REVERSED, PaymentService } from './payment.service';
+import { MockPaymentProvider } from './mock.provider';
 import type { PaymentProvider } from './provider';
 
 const organizationId = 'ORG_1';
@@ -622,6 +623,8 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   });
   f.provider.refund.mockResolvedValue({
     outcome,
+    paymentIntentId: f.intent.id,
+    idempotencyKey: key + ':refund',
     providerReference: f.intent.providerReference,
     simulated: true,
   });
@@ -673,6 +676,10 @@ function strandedCapture(reply: unknown) {
 }
 
 describe('immediate refund evidence', () => {
+  const identity = (suffix: 'refund' | 'uncredited') => ({
+    paymentIntentId: 'sample-intent',
+    idempotencyKey: key + ':' + suffix,
+  });
   const declined = {
     outcome: 'FAILED',
     providerReference: 'sample-reference',
@@ -682,6 +689,12 @@ describe('immediate refund evidence', () => {
   const refunded = { outcome: 'REFUNDED', providerReference: 'sample-reference', simulated: true };
   it.each([
     null,
+    { ...declined, paymentIntentId: undefined },
+    { ...declined, idempotencyKey: 'other' },
+    { ...declined, simulated: undefined },
+    { ...refunded, idempotencyKey: undefined },
+    { ...refunded, paymentIntentId: 'other' },
+    { ...refunded, simulated: undefined },
     { ...declined, failureCode: 'ALREADY_REFUNDED' },
     { ...declined, failureCode: 'PROVIDER_UNAVAILABLE' },
     { ...declined, failureCode: 'ISSUER_TIMEOUT' },
@@ -698,7 +711,7 @@ describe('immediate refund evidence', () => {
     { ...refunded, simulated: false },
   ])('keeps the hold and blocks uncredited recovery for an invalid reply %#', async (reply) => {
     const f = refundRetry('FAILED');
-    f.provider.refund.mockResolvedValueOnce(reply);
+    f.provider.refund.mockResolvedValueOnce(reply && { ...identity('refund'), ...reply });
     await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
     expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
     expect(f.place).toHaveBeenCalledTimes(1);
@@ -714,7 +727,7 @@ describe('immediate refund evidence', () => {
       }),
     );
 
-    const g = strandedCapture(reply);
+    const g = strandedCapture(reply && { ...identity('uncredited'), ...reply });
     await expect(g.compensate()).rejects.toBe(g.cause);
     expect(g.intent.failureReason).toBe('CAPTURED_REFUND_UNKNOWN');
     expect(g.reconciliation.recordOutcome).not.toHaveBeenCalled();
@@ -730,6 +743,42 @@ describe('immediate refund evidence', () => {
     expect(g.provider.refund).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the hold when the provider switches money mode during the call', async () => {
+    const f = refundRetry('REFUNDED');
+    f.provider.refund.mockImplementationOnce(async () => {
+      f.provider.simulated = false;
+      return { ...identity('refund'), ...refunded, simulated: false };
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
+    expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+  });
+
+  it('accepts genuine mock refunds only for the requested path', async () => {
+    const f = refundRetry('REFUNDED');
+    const provider = new MockPaymentProvider();
+    f.provider.refund.mockImplementation(provider.refund.bind(provider));
+    await expect(f.request()).resolves.toMatchObject({
+      reversalJournalId: 'sample-reversal',
+      simulated: true,
+    });
+    f.once();
+    expect(f.provider.refund).toHaveBeenCalledWith(expect.objectContaining(identity('refund')));
+
+    const g = strandedCapture(null);
+    const other = new MockPaymentProvider();
+    g.provider.refund.mockImplementation(other.refund.bind(other));
+    await expect(g.compensate()).resolves.toMatchObject({
+      status: 'FAILED',
+      failureReason: 'CAPTURE_NOT_CREDITED',
+    });
+    expect(g.provider.refund).toHaveBeenCalledWith(expect.objectContaining(identity('uncredited')));
+    expect(g.credit).not.toHaveBeenCalled();
+    expect(g.reconciliation.open).not.toHaveBeenCalled();
+  });
+
   it('does not send a refund without a capture reference', async () => {
     const f = refundRetry('REFUNDED');
     f.intent.providerReference = '';
@@ -741,7 +790,7 @@ describe('immediate refund evidence', () => {
   });
 
   it('credits once on same-key recovery after a confirmed refusal', async () => {
-    const f = strandedCapture(declined);
+    const f = strandedCapture({ ...identity('uncredited'), ...declined });
     await expect(f.compensate()).rejects.toBe(f.cause);
     expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);
     expect(f.reconciliation.recordOutcome).toHaveBeenCalledWith(

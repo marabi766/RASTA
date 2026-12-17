@@ -72,11 +72,27 @@ class SilentlyRefusingProvider implements PaymentProvider {
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
-  async refund({ providerReference }: RefundRequest): Promise<RefundResult> {
+  async refund({
+    paymentIntentId,
+    providerReference,
+    idempotencyKey,
+  }: RefundRequest): Promise<RefundResult> {
     if (this.refuse === 'refund') {
-      return { outcome: 'FAILED', providerReference, simulated: true };
+      return {
+        outcome: 'FAILED',
+        paymentIntentId,
+        providerReference,
+        idempotencyKey,
+        simulated: true,
+      };
     }
-    return { outcome: 'REFUNDED', providerReference, simulated: true };
+    return {
+      outcome: 'REFUNDED',
+      paymentIntentId,
+      providerReference,
+      idempotencyKey,
+      simulated: true,
+    };
   }
 
   async getStatus(): Promise<ProviderPaymentStatus> {
@@ -104,8 +120,18 @@ class LiveProvider implements PaymentProvider {
   async capture(request: CaptureRequest): Promise<CaptureResult> {
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: false };
   }
-  async refund(): Promise<RefundResult> {
-    return { outcome: 'REFUNDED', providerReference: 'live', simulated: false };
+  async refund({
+    paymentIntentId,
+    providerReference,
+    idempotencyKey,
+  }: RefundRequest): Promise<RefundResult> {
+    return {
+      outcome: 'REFUNDED',
+      paymentIntentId,
+      providerReference,
+      idempotencyKey,
+      simulated: false,
+    };
   }
   async getStatus(): Promise<ProviderPaymentStatus> {
     return 'UNKNOWN';

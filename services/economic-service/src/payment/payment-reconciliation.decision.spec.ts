@@ -1,6 +1,7 @@
 import { MockPaymentProvider } from './mock.provider';
 import {
   backoffSeconds,
+  decideOperatorReconciliation,
   decideReconciliation,
   needsProviderAnswer,
   shouldEscalate,
@@ -16,12 +17,19 @@ import {
  * vouch for are all "ask again later", never "declined".
  */
 describe('decideReconciliation', () => {
+  const expected = {
+    paymentIntentId: 'sample-intent',
+    providerReference: 'sample-reference',
+    idempotencyKey: 'first',
+    simulated: true,
+  };
   const refund = (overrides: Partial<DecisionInput>): DecisionInput => ({
     kind: 'REFUND',
     intentStatus: 'CAPTURED',
     marker: 'REFUND_UNKNOWN',
     walletStatus: 'ACTIVE',
     refundHoldActive: true,
+    expected,
     answer: null,
     ...overrides,
   });
@@ -31,13 +39,21 @@ describe('decideReconciliation', () => {
     marker: 'CAPTURED_REFUND_UNKNOWN',
     walletStatus: 'ACTIVE',
     refundHoldActive: false,
+    expected,
     answer: null,
     ...overrides,
   });
   const said = (refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN', authoritative = true) =>
-    ({ refund, authoritative, simulated: true }) as const;
+    ({ ...expected, refund, authoritative }) as const;
 
   it.each([
+    { refund: 'REFUNDED', authoritative: true, simulated: true },
+    { refund: 'DECLINED', authoritative: true, simulated: true },
+    { refund: 'NOT_FOUND', authoritative: true, simulated: true },
+    { ...said('REFUNDED'), paymentIntentId: 'other' },
+    { ...said('DECLINED'), providerReference: 'other' },
+    { ...said('NOT_FOUND'), idempotencyKey: 'other' },
+    { ...said('DECLINED'), simulated: false },
     said('REFUNDED', false),
     said('DECLINED', false),
     { ...said('DECLINED'), authoritative: 'true' },
@@ -53,6 +69,17 @@ describe('decideReconciliation', () => {
     const answer = reply as DecisionInput['answer'];
     expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
     expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('keeps approved operator evidence separate from an unverified provider absence', () => {
+    const answer = said('NOT_FOUND', false);
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideOperatorReconciliation(refund({ answer }), 'NOT_REACHED').action).toBe(
+      'RETURN_HOLD',
+    );
+    expect(decideOperatorReconciliation(uncredited({ answer }), 'NOT_REACHED').action).toBe(
+      'MARK_CREDITABLE',
+    );
   });
 
   it('distinguishes the mock’s duplicate refusal from the original confirmed refund', async () => {

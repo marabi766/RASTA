@@ -15,7 +15,12 @@ import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
 import type { PaymentProvider } from './provider';
 import { matchesPaymentProvider } from './payment-replay';
-import { hasRefundReference, refundStatusSchema } from './refund-evidence';
+import {
+  hasRefundReference,
+  matchesRefundAttempt,
+  refundStatusSchema,
+  type RefundAttempt,
+} from './refund-evidence';
 import {
   CAPTURED_NOT_CREDITED,
   PaymentService,
@@ -29,11 +34,13 @@ import {
 } from './payment-reconciliation.repository';
 import {
   backoffSeconds,
+  decideOperatorReconciliation,
   decideReconciliation,
   established,
   needsProviderAnswer,
   shouldEscalate,
   type ProviderRefundAnswer,
+  type RefundOutcome,
   type Verdict,
 } from './payment-reconciliation.decision';
 
@@ -77,11 +84,14 @@ export interface Resolver {
   /** Why the reversal is recorded, for its journal. */
   because: string;
   operator?: {
-    resolutionId: string;
-    proposedBy: string;
-    approvedBy: string;
-    evidenceReference: string;
-    fourEyes: boolean;
+    outcome: RefundOutcome;
+    evidence: {
+      resolutionId: string;
+      proposedBy: string;
+      approvedBy: string;
+      evidenceReference: string;
+      fourEyes: boolean;
+    };
   };
 }
 
@@ -135,7 +145,7 @@ export class PaymentReconciler {
 
   private async attempt(task: ClaimedTask): Promise<ReconcileResult> {
     const intent = await this.prisma.client.paymentIntent.findUnique({
-      where: { id: task.paymentIntentId },
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
     });
     if (!intent || intent.organizationId !== task.organizationId) {
       // The composite foreign key makes this unreachable; never guess past it.
@@ -217,11 +227,12 @@ export class PaymentReconciler {
       ) {
         return null;
       }
+      const expected = refundAttempt(intent, providerReference, task.kind);
       const said = await workerOperation(() =>
         this.provider.getRefundStatus({
-          paymentIntentId: intent.id,
+          paymentIntentId: expected.paymentIntentId,
           providerReference,
-          idempotencyKey: attemptKeyOf(intent, task.kind),
+          idempotencyKey: expected.idempotencyKey,
         }),
       );
       // "Never received" is evidence only from a provider that declares it
@@ -229,11 +240,11 @@ export class PaymentReconciler {
       // its memory is one process's. Its NOT_FOUND is taken as unknown.
       const parsed = refundStatusSchema.safeParse(said);
       const answer =
-        parsed.success && parsed.data.simulated === this.provider.simulated
+        parsed.success && matchesRefundAttempt(parsed.data, expected)
           ? parsed.data
           : {
               refund: 'UNKNOWN' as const,
-              authoritative: false,
+              authoritative: false as const,
               simulated: this.provider.simulated,
             };
       if (answer.refund === 'NOT_FOUND' && this.provider.authoritativeAbsence !== true) {
@@ -285,8 +296,13 @@ export class PaymentReconciler {
   ): Promise<Verdict> {
     const status = await this.payments.lockIntent(tx, task.paymentIntentId, task.organizationId);
     if (status === undefined) throw RastaError.notFound('PaymentIntent', task.paymentIntentId);
-    const row = await tx.paymentIntent.findUniqueOrThrow({ where: { id: task.paymentIntentId } });
-    const [wallet] = await this.walletRepository.lock(tx, [row.walletId]);
+    const row = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
+    });
+    if (row.id !== task.paymentIntentId || row.organizationId !== task.organizationId) {
+      return { action: 'RETRY', outcome: 'PROVIDER_OUTCOME_UNKNOWN' };
+    }
+    const [wallet] = await this.walletRepository.lock(tx, [row.walletId], task.organizationId);
     if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
     if (!(await ownership.verify(tx))) throw new LeaseLost();
 
@@ -296,14 +312,21 @@ export class PaymentReconciler {
       reference: row.id,
       referenceType: REFUND_HOLD_REFERENCE_TYPE,
     });
-    const verdict = decideReconciliation({
+    if (!matchesPaymentProvider(row, this.provider) || !hasRefundReference(row.providerReference)) {
+      return { action: 'RETRY', outcome: 'PROVIDER_OUTCOME_UNKNOWN' };
+    }
+    // The intent may have changed while the provider was being asked.
+    const expected = refundAttempt(row, row.providerReference, task.kind);
+    const state = {
       kind: task.kind,
       intentStatus: row.status,
       marker: row.failureReason,
       walletStatus: wallet.status,
       refundHoldActive: hold !== null,
-      answer,
-    });
+    };
+    const verdict = resolver.operator
+      ? decideOperatorReconciliation(state, resolver.operator.outcome)
+      : decideReconciliation({ ...state, answer, expected });
 
     switch (verdict.action) {
       case 'RECORD_REFUNDED':
@@ -329,7 +352,7 @@ export class PaymentReconciler {
         break;
       case 'MARK_CREDITABLE':
         await tx.paymentIntent.update({
-          where: { id: row.id },
+          where: { id: row.id, organizationId: task.organizationId },
           data: { failureReason: CAPTURED_NOT_CREDITED },
         });
         break;
@@ -343,7 +366,8 @@ export class PaymentReconciler {
 
     // The provider's answer this effect rests on, kept with it (#1017 r3). An
     // operator's resolution is not the provider's: it is its own record.
-    const answered = resolver.operator ? null : established(answer);
+    const answered = resolver.operator ? null : established(answer, expected);
+    const outcome = resolver.operator?.outcome ?? answered;
     if (answered) {
       await this.tasks.recordOutcome(tx, {
         organizationId: row.organizationId,
@@ -368,7 +392,7 @@ export class PaymentReconciler {
         walletId: row.walletId,
         kind: task.kind,
         marker: markerOf(row.failureReason),
-        providerRefund: providerRefundOf(answer),
+        providerRefund: outcome === 'NOT_REACHED' ? 'NOT_FOUND' : outcome,
         resolution: verdict.resolution,
         resolvedBy: resolver.actor,
         attempts: task.attempts,
@@ -377,7 +401,7 @@ export class PaymentReconciler {
         provider: this.provider.name,
         simulated: this.provider.simulated,
         resolvedAt: new Date().toISOString(),
-        ...(resolver.operator ?? {}),
+        ...(resolver.operator?.evidence ?? {}),
       },
     });
     return verdict;
@@ -499,6 +523,19 @@ const MARKERS = new Set([
   'CAPTURED_REFUND_UNKNOWN',
 ]);
 
+function refundAttempt(
+  intent: PaymentIntent,
+  providerReference: string,
+  kind: AppliedTask['kind'],
+): RefundAttempt {
+  return {
+    paymentIntentId: intent.id,
+    providerReference,
+    idempotencyKey: attemptKeyOf(intent, kind),
+    simulated: intent.simulated,
+  };
+}
+
 /** The key a refund attempt is asked with, at the provider and in its recorded answer. */
 function attemptKeyOf(intent: PaymentIntent, kind: AppliedTask['kind']): string {
   return `${intent.idempotencyKey}:${kind === 'REFUND' ? 'refund' : 'uncredited'}`;
@@ -517,12 +554,4 @@ function markerOf(
   return failureReason !== null && MARKERS.has(failureReason)
     ? (failureReason as ReturnType<typeof markerOf>)
     : null;
-}
-
-/** The provider answer a resolution rests on, or null when nobody was asked. */
-function providerRefundOf(
-  answer: ProviderRefundAnswer,
-): 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | null {
-  if (answer === null || answer === 'UNREACHABLE' || answer.refund === 'UNKNOWN') return null;
-  return answer.refund;
 }

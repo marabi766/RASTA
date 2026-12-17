@@ -1,4 +1,26 @@
 import { z } from 'zod';
+import type { RefundStatusQuery } from './provider';
+
+export type RefundAttempt = RefundStatusQuery & { simulated: boolean };
+
+const identifier = z.string().refine(hasRefundReference);
+const attempt = {
+  paymentIntentId: identifier,
+  providerReference: identifier,
+  idempotencyKey: identifier,
+  simulated: z.boolean(),
+};
+
+// A provider can attest only to the same intent, capture, attempt and money mode.
+export function matchesRefundAttempt(reply: RefundAttempt, expected: RefundAttempt): boolean {
+  return (
+    !!expected &&
+    reply.paymentIntentId === expected.paymentIntentId &&
+    reply.providerReference === expected.providerReference &&
+    reply.idempotencyKey === expected.idempotencyKey &&
+    reply.simulated === expected.simulated
+  );
+}
 
 // A refusal may omit its optional code. If supplied, only a definite
 // refusal is evidence the funds stayed put. ALREADY_REFUNDED, timeouts
@@ -10,8 +32,7 @@ const declineCode = z
 export const refundResultSchema = z
   .object({
     outcome: z.enum(['REFUNDED', 'FAILED']),
-    providerReference: z.string().min(1),
-    simulated: z.boolean(),
+    ...attempt,
     failureCode: declineCode,
   })
   .strict()
@@ -20,8 +41,8 @@ export const refundResultSchema = z
 export const refundStatusSchema = z
   .object({
     refund: z.enum(['REFUNDED', 'DECLINED', 'NOT_FOUND', 'UNKNOWN']),
+    ...attempt,
     authoritative: z.boolean(),
-    simulated: z.boolean(),
     failureCode: declineCode,
   })
   .strict()

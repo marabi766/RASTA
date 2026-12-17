@@ -29,7 +29,7 @@ class AbsenceVouchingProvider extends MockPaymentProvider {
   override async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     const answer = await super.getRefundStatus(query);
     return answer.refund === 'UNKNOWN'
-      ? { refund: 'NOT_FOUND', authoritative: true, simulated: true }
+      ? { ...query, refund: 'NOT_FOUND', authoritative: true, simulated: true }
       : answer;
   }
 }
@@ -289,12 +289,16 @@ describe('the refund outcome events (real database)', () => {
     it('announces one of each when a declined refund later succeeds', async () => {
       const organizationId = `${org.a}-DECLINE-THEN-OK`;
       const made = await topUp(organizationId, 1_100n);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: `mock_${made.intentId}`,
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest
+        .spyOn(provider, 'refund')
+        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+          outcome: 'FAILED' as const,
+          paymentIntentId,
+          providerReference,
+          idempotencyKey,
+          failureCode: 'NOT_PERMITTED',
+          simulated: true,
+        }));
 
       await expect(refundBy(organizationId, made.intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
@@ -507,6 +511,7 @@ describe('the refund outcome events (real database)', () => {
       jest.spyOn(provider, 'getRefundStatus').mockImplementation(async (query) =>
         query.paymentIntentId === made.intentId
           ? {
+              ...query,
               refund: 'DECLINED',
               authoritative: true,
               failureCode: 'NOT_PERMITTED',

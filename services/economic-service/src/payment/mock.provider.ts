@@ -162,8 +162,14 @@ export class MockPaymentProvider implements PaymentProvider {
 
     const dedupeKey = `${request.providerReference}\u0000${request.idempotencyKey}`;
     const replayed = this.refunds.get(dedupeKey);
-    if (replayed) return replayed;
+    if (replayed) {
+      if (replayed.paymentIntentId !== request.paymentIntentId)
+        throw new Error('Refund attempt mismatch');
+      return { ...replayed };
+    }
 
+    const { paymentIntentId, providerReference, idempotencyKey } = request;
+    const attempt = { paymentIntentId, providerReference, idempotencyKey };
     if (directive(request.providerReference, 'hang-refund')) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
@@ -174,14 +180,14 @@ export class MockPaymentProvider implements PaymentProvider {
     if (failure) {
       result = {
         outcome: 'FAILED',
-        providerReference: request.providerReference,
+        ...attempt,
         failureCode: failure,
         simulated: true,
       };
     } else if (this.states.get(request.providerReference) === 'REFUNDED') {
       result = {
         outcome: 'FAILED',
-        providerReference: request.providerReference,
+        ...attempt,
         failureCode: ALREADY_REFUNDED,
         simulated: true,
       };
@@ -189,11 +195,11 @@ export class MockPaymentProvider implements PaymentProvider {
       this.states.set(request.providerReference, 'REFUNDED');
       result = {
         outcome: 'REFUNDED',
-        providerReference: request.providerReference,
+        ...attempt,
         simulated: true,
       };
     }
-    this.refunds.set(dedupeKey, result);
+    this.refunds.set(dedupeKey, { ...result });
     if (directive(request.providerReference, 'lose-refund')) {
       throw new Error('simulated lost provider response');
     }
@@ -210,12 +216,12 @@ export class MockPaymentProvider implements PaymentProvider {
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     await this.delay();
     const known = this.refunds.get(`${query.providerReference}\u0000${query.idempotencyKey}`);
-    if (known?.outcome === 'REFUNDED') {
-      return { refund: 'REFUNDED', authoritative: true, simulated: true };
-    }
-    if (known) {
+    if (known && known.paymentIntentId === query.paymentIntentId) {
       return {
-        refund: 'DECLINED',
+        paymentIntentId: known.paymentIntentId,
+        providerReference: known.providerReference,
+        idempotencyKey: known.idempotencyKey,
+        refund: known.outcome === 'REFUNDED' ? 'REFUNDED' : 'DECLINED',
         authoritative: true,
         ...(known.failureCode ? { failureCode: known.failureCode } : {}),
         simulated: true,

@@ -34,14 +34,14 @@ import {
   type PaymentReconciliationKind,
 } from './payment-reconciliation.repository';
 import {
-  decideReconciliation,
+  decideOperatorReconciliation,
   needsProviderAnswer,
-  type ProviderRefundAnswer,
+  type RefundOutcome,
   type Verdict,
 } from './payment-reconciliation.decision';
 
 /** What the provider did with the refund attempt, as the operator's evidence shows it. */
-export type OperatorProviderOutcome = 'REFUNDED' | 'DECLINED' | 'NOT_REACHED';
+export type OperatorProviderOutcome = RefundOutcome;
 
 export interface ProposeResolution {
   providerOutcome: OperatorProviderOutcome;
@@ -502,14 +502,16 @@ export class PaymentReconciliationOperator {
         referenceType: REFUND_HOLD_REFERENCE_TYPE,
       });
       refuseUnlessEffect(
-        decideReconciliation({
-          kind: task.kind,
-          intentStatus: intent.status,
-          marker: intent.failureReason,
-          walletStatus: wallet.status,
-          refundHoldActive: hold !== null,
-          answer: answerOf(input.providerOutcome),
-        }),
+        decideOperatorReconciliation(
+          {
+            kind: task.kind,
+            intentStatus: intent.status,
+            marker: intent.failureReason,
+            walletStatus: wallet.status,
+            refundHoldActive: hold !== null,
+          },
+          input.providerOutcome,
+        ),
       );
       const pending = await this.pendingOf(tx, task.id);
       if (pending) throw RastaError.alreadyExists('PaymentReconciliationResolution', pending.id);
@@ -660,16 +662,19 @@ export class PaymentReconciliationOperator {
           attempts: task.attempts,
         },
         this.tasks.operatorOwnershipOf(task),
-        answerOf(proposed.providerOutcome),
+        null,
         {
           actor: actor.userId,
           because: `approved operator resolution ${proposed.id} (evidence ${proposed.evidenceReference})`,
           operator: {
-            resolutionId: proposed.id,
-            proposedBy: proposed.proposedBy,
-            approvedBy: actor.userId,
-            evidenceReference: proposed.evidenceReference,
-            fourEyes: proposed.fourEyes,
+            outcome: proposed.providerOutcome,
+            evidence: {
+              resolutionId: proposed.id,
+              proposedBy: proposed.proposedBy,
+              approvedBy: actor.userId,
+              evidenceReference: proposed.evidenceReference,
+              fourEyes: proposed.fourEyes,
+            },
           },
         },
       );
@@ -863,17 +868,6 @@ export class PaymentReconciliationOperator {
       outcome: verdict.action === 'RECORD_REFUNDED' ? 'REFUNDED' : 'FAILED',
     });
   }
-}
-
-/**
- * The operator's outcome in the form the decision table takes. Authoritative
- * by construction: the evidence — not the provider port — vouches for it, and
- * a second person has checked it. That is why `NOT_REACHED` may return a hold
- * here although the simulated provider's own NOT_FOUND never does.
- */
-function answerOf(outcome: OperatorProviderOutcome): ProviderRefundAnswer {
-  const refund = outcome === 'NOT_REACHED' ? 'NOT_FOUND' : outcome;
-  return { refund, authoritative: true, simulated: false };
 }
 
 /** Only an outcome that moves the intent on may be proposed or approved. */

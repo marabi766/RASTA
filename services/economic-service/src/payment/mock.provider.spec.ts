@@ -351,8 +351,25 @@ describe('getRefundStatus', () => {
     await mock.refund(refundOf('PAY_RS_DONE', reference));
 
     expect(await mock.getRefundStatus(query('PAY_RS_DONE', reference))).toEqual({
+      ...query('PAY_RS_DONE', reference),
       refund: 'REFUNDED',
       authoritative: true,
+      simulated: true,
+    });
+  });
+
+  it('does not rebind stored evidence to another intent on replay or status lookup', async () => {
+    const mock = new MockPaymentProvider();
+    const reference = await captured(mock, 'PAY_RS_BOUND');
+    const original = refundOf('PAY_RS_BOUND', reference);
+    const result = await mock.refund(original);
+    const crossed = { ...original, paymentIntentId: 'PAY_RS_OTHER' };
+    result.paymentIntentId = crossed.paymentIntentId;
+    await expect(mock.refund(crossed)).rejects.toThrow('Refund attempt mismatch');
+    expect(await mock.refund(original)).toMatchObject(query(original.paymentIntentId, reference));
+    expect(await mock.getRefundStatus(crossed)).toEqual({
+      refund: 'UNKNOWN',
+      authoritative: false,
       simulated: true,
     });
   });
@@ -363,6 +380,7 @@ describe('getRefundStatus', () => {
     await mock.refund(refundOf('PAY_RS_NO', reference));
 
     expect(await mock.getRefundStatus(query('PAY_RS_NO', reference))).toEqual({
+      ...query('PAY_RS_NO', reference),
       refund: 'DECLINED',
       authoritative: true,
       failureCode: 'NOT_PERMITTED',
@@ -412,6 +430,7 @@ describe('getRefundStatus', () => {
         'simulated lost provider response',
       );
       expect(await mock.getRefundStatus(query('PAY_RS_LOSE', reference))).toEqual({
+        ...query('PAY_RS_LOSE', reference),
         refund: 'REFUNDED',
         authoritative: true,
         simulated: true,
