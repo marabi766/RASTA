@@ -98,7 +98,6 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
 
   async resolve(query: RecipientQuery): Promise<RecipientResolution> {
     const merged = new Map<string, RecipientCandidate>();
-    let truncated = false;
 
     // Minted once per resolution and reused across roles and pages: the same
     // target, the same organization, and a TTL far longer than the call. The
@@ -111,29 +110,42 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
     });
 
     for (const role of query.roles) {
+      const seenCursors = new Set<string>();
       let cursor: string | undefined;
       for (let page = 0; page < MAX_PAGES_PER_ROLE; page += 1) {
         const result = await this.fetchPage(sender, role, cursor, query.correlationId);
+        const nextCursor = result.hasMore ? result.nextCursor : undefined;
+        if (result.hasMore && (!nextCursor?.trim() || seenCursors.has(nextCursor))) {
+          throw new RecipientResolutionError(
+            RESOLUTION_FAILURE_REASONS.MALFORMED_RESPONSE,
+            'identity-service returned a missing or repeated continuation cursor',
+          );
+        }
 
         for (const user of result.items) {
           // Verify both filters before a row can claim a user's address or
           // count toward the limit, even if identity ignored the query.
           if (user.status !== 'ACTIVE' || !user.roles.includes(role)) continue;
           if (merged.has(user.id)) continue;
-          if (merged.size >= query.limit) {
-            truncated = true;
-            break;
-          }
+          if (merged.size >= query.limit)
+            return { recipients: [...merged.values()], truncated: true };
           merged.set(user.id, { userId: user.id, role, email: user.email ?? null });
         }
 
-        if (truncated || !result.hasMore || !result.nextCursor) break;
-        cursor = result.nextCursor;
+        if (!nextCursor) break;
+        // Only an extra eligible user proves truncation. An unfinished scan must retry.
+        if (page + 1 === MAX_PAGES_PER_ROLE) {
+          throw new RecipientResolutionError(
+            RESOLUTION_FAILURE_REASONS.MALFORMED_RESPONSE,
+            'identity-service still indicated more users at the page limit',
+          );
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
-      if (truncated) break;
     }
 
-    return { recipients: [...merged.values()], truncated };
+    return { recipients: [...merged.values()], truncated: false };
   }
 
   private async fetchPage(
