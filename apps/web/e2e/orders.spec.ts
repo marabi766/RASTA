@@ -469,25 +469,52 @@ test.describe('direct parts order through receipt', () => {
     lines: z.tuple([z.object({ offerId: z.literal('OFR_SEED_HOSE_D1'), quantity: z.literal(1) })]),
   });
 
-  async function openReceiptQueue(page: Page): Promise<void> {
+  const queues = {
+    SUPPLIER: {
+      shortcut: 'سفارش‌های آمادهٔ ارسال',
+      href: /^\/orders\?role=SUPPLIER&status=CONFIRMED&ctx=[A-Za-z0-9_-]+$/,
+      side: 'سفارش‌هایی که به ما داده شده',
+      filter: 'پذیرفته‌شده توسط فروشنده',
+    },
+    BUYER: {
+      shortcut: 'سفارش‌های در انتظار تأیید دریافت',
+      href: /^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/,
+      side: 'سفارش‌هایی که ثبت کرده‌ایم',
+      filter: 'در انتظار تأیید دریافت از سوی خریدار',
+    },
+  } as const;
+  const detailPath = `/orders/${id}`;
+
+  async function visitHomeQueue(
+    page: Page,
+    role: keyof typeof queues,
+    action: 'open-order' | 'verify-empty',
+  ): Promise<void> {
+    const queue = queues[role];
     await page.goto('/');
     const main = page.getByRole('main');
-    const shortcut = main.getByRole('link', {
-      name: 'سفارش‌های در انتظار تأیید دریافت',
-      exact: true,
-    });
-    await expect(shortcut).toHaveAttribute(
-      'href',
-      /^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/,
-    );
+    const shortcut = main.getByRole('link', { name: queue.shortcut, exact: true });
+    await expect(shortcut).toHaveAttribute('href', queue.href);
     await shortcut.click();
     await expect(
       main.getByRole('navigation', { name: 'سمت سفارش' })
-        .getByRole('link', { name: 'سفارش‌هایی که ثبت کرده‌ایم' }),
+        .getByRole('link', { name: queue.side, exact: true }),
     ).toHaveAttribute('aria-current', 'page');
     await expect(
-      main.getByRole('link', { name: 'در انتظار تأیید دریافت از سوی خریدار', exact: true }),
+      main.getByRole('link', { name: queue.filter, exact: true }),
     ).toHaveAttribute('aria-current', 'true');
+    const order = main.locator(`a[id="order-${id}"]`);
+    if (action === 'verify-empty') {
+      await expect(main.getByText('سفارشی با این وضعیت پیدا نشد', { exact: true })).toBeVisible();
+      await expect(order).toHaveCount(0);
+      return;
+    }
+    // The title link carries the queue filters and the same organization tag.
+    const target = detailPath + new URL(page.url()).search;
+    await expect(order).toContainText(id);
+    await expect(order).toHaveAttribute('href', target);
+    await order.click();
+    await expect(page).toHaveURL(target);
   }
 
   async function checkControls(
@@ -559,19 +586,17 @@ test.describe('direct parts order through receipt', () => {
       const supplier = await installLiveSession(supplierContext, 'orgAdmin');
       expect(supplier.organizationId).toBe('ORG-DEH-0001');
       const supplierPage = await supplierContext.newPage();
-      const detailPath = `/orders/${id}`;
-      const buyerMain = buyerPage.getByRole('main');
-      const queuedOrder = buyerMain.locator(`a[href="${detailPath}"]`);
 
       for (const { from, command, path, success, to, milestone } of steps) {
         const receipt = command === 'CONFIRM_RECEIPT';
-        await supplierPage.goto(detailPath);
+        if (command === 'FULFILL') {
+          await visitHomeQueue(supplierPage, 'SUPPLIER', 'open-order');
+        } else {
+          await supplierPage.goto(detailPath);
+        }
         await checkControls(supplierPage, from, receipt ? [] : [command]);
         if (receipt) {
-          await openReceiptQueue(buyerPage);
-          await expect(queuedOrder).toContainText(id);
-          await queuedOrder.click();
-          await expect(buyerPage).toHaveURL(detailPath);
+          await visitHomeQueue(buyerPage, 'BUYER', 'open-order');
         } else {
           await buyerPage.goto(detailPath);
         }
@@ -620,6 +645,9 @@ test.describe('direct parts order through receipt', () => {
         const replay = await request.post(url, { headers: headers(actor.accessToken, key), data });
         expect(replay.status()).toBe(200);
         expect(snapshot.parse(await replay.json())).toEqual(snapshot.parse(persisted));
+        if (command === 'FULFILL') {
+          await visitHomeQueue(supplierPage, 'SUPPLIER', 'verify-empty');
+        }
         expect(await readOrder()).toEqual(persisted);
         before = persisted;
       }
@@ -628,9 +656,7 @@ test.describe('direct parts order through receipt', () => {
       await checkControls(buyerPage, 'RECEIPT_CONFIRMED', ['RAISE_DISPUTE']);
       await supplierPage.goto(detailPath);
       await checkControls(supplierPage, 'RECEIPT_CONFIRMED', []);
-      await openReceiptQueue(buyerPage);
-      await expect(buyerMain.getByText('سفارشی با این وضعیت پیدا نشد', { exact: true })).toBeVisible();
-      await expect(queuedOrder).toHaveCount(0);
+      await visitHomeQueue(buyerPage, 'BUYER', 'verify-empty');
     } finally {
       await supplierContext.close();
     }

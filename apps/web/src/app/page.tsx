@@ -45,8 +45,9 @@ const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '
 const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
+const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SELLER_OFFERS,
+  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES, SELLER_OFFERS,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
@@ -66,6 +67,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
+  [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
   [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
@@ -139,6 +141,10 @@ export default async function HomePage() {
       queues.set(SUPPLIER_CONFIRMATIONS, {
         href: pageHref(session, '/orders', { role: 'SUPPLIER', status: 'FUNDS_HELD' }),
         label: 'سفارش‌های در انتظار تأیید فروشنده',
+      });
+      queues.set(SUPPLIER_DISPATCHES, {
+        href: pageHref(session, '/orders', { role: 'SUPPLIER', status: 'CONFIRMED' }),
+        label: 'سفارش‌های آمادهٔ ارسال',
       });
     }
   }
