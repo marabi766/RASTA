@@ -47,7 +47,8 @@ interface RewardStanding {
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
-export type PurchaseLookup = RewardOwner & { grantId: string | null };
+export type PurchaseLookup = RewardOwner &
+  ({ grantId: string } | { grantId: null; evaluation?: 'NO_RULE' | 'EVALUATED' });
 const purchaseIdentity = {
   id: true,
   organizationId: true,
@@ -1092,18 +1093,54 @@ export class RewardService {
   // One owned grant opens the existing detail read, independent of list filters or cursors.
   async lookupPurchase(orderId: string): Promise<PurchaseLookup> {
     const scope = this.standingReader();
-    const anchor = await this.prisma.client.reward.findFirst({
-      where: { ...scope, triggerEvent: PURCHASE_TRIGGER, sourceReference: orderId },
-      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-      select: purchaseIdentity,
-    });
-    const matches =
-      anchor &&
-      anchor.organizationId === scope.organizationId &&
-      anchor.userId === scope.userId &&
-      anchor.triggerEvent === PURCHASE_TRIGGER &&
-      anchor.sourceReference === orderId;
-    return { ...scope, grantId: matches ? anchor.id : null };
+    const source = {
+      organizationId: scope.organizationId,
+      triggerEvent: PURCHASE_TRIGGER,
+      sourceReference: orderId,
+    };
+    const missing = { ...scope, grantId: null };
+    // A grant can post during lookup. Resolve both answers from the same snapshot.
+    return this.prisma.client.$transaction(
+      async (tx): Promise<PurchaseLookup> => {
+        const anchor = await tx.reward.findFirst({
+          where: { ...source, userId: scope.userId },
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          select: purchaseIdentity,
+        });
+        if (anchor) {
+          const matches =
+            anchor.organizationId === scope.organizationId &&
+            anchor.userId === scope.userId &&
+            anchor.triggerEvent === PURCHASE_TRIGGER &&
+            anchor.sourceReference === orderId;
+          return matches ? { ...scope, grantId: anchor.id } : missing;
+        }
+
+        const evaluation = await tx.rewardSourceEvaluation.findFirst({
+          where: { ...source, subjectUserId: scope.userId, origin: 'EVENT' },
+          select: {
+            organizationId: true,
+            subjectUserId: true,
+            triggerEvent: true,
+            sourceReference: true,
+            origin: true,
+            outcome: true,
+          },
+        });
+        if (
+          !evaluation ||
+          evaluation.organizationId !== scope.organizationId ||
+          evaluation.subjectUserId !== scope.userId ||
+          evaluation.triggerEvent !== PURCHASE_TRIGGER ||
+          evaluation.sourceReference !== orderId ||
+          evaluation.origin !== 'EVENT' ||
+          (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED')
+        )
+          return missing;
+        return { ...missing, evaluation: evaluation.outcome };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 
   // Resolve the private order from an owned grant, never from a caller-supplied source.

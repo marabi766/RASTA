@@ -199,6 +199,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   // Only the transaction client can combine grants and balance for standing.
   const tx = {
     ...snapshot,
+    rewardSourceEvaluation: { findFirst: jest.fn().mockResolvedValue(null) },
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
     reward: {
@@ -208,7 +209,6 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   };
   const db = {
     ...snapshot,
-    reward: { findFirst: jest.fn().mockResolvedValue(null) },
     $transaction: jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx)),
   };
   const storage = jest.fn(() => db);
@@ -697,9 +697,13 @@ describe('reward module selection', () => {
       const { api, db, tx, enqueue } = harness;
       const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
       const anchor = { ...purchase, sourceReference: orderId };
-      db.reward.findFirst.mockResolvedValueOnce(anchor);
+      tx.reward.findFirst.mockResolvedValueOnce(anchor);
       expect((await lookup()).body).toEqual({ ...owner, grantId });
-      expect(db.reward.findFirst).toHaveBeenCalledWith({
+      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
+      expect(tx.reward.findFirst).toHaveBeenCalledWith({
         where: { ...owner, triggerEvent: purchase.triggerEvent, sourceReference: orderId },
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
         select: {
@@ -717,7 +721,56 @@ describe('reward module selection', () => {
         { ...anchor, triggerEvent: grant.triggerEvent },
         { ...anchor, sourceReference: orderId + '0' },
       ]) {
-        db.reward.findFirst.mockResolvedValueOnce(row);
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        expect((await lookup()).body).toEqual({ ...owner, grantId: null });
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('reports only an owned order evaluation without counting reserved points', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      const where = {
+        organizationId: owner.organizationId,
+        subjectUserId: owner.userId,
+        triggerEvent: purchase.triggerEvent,
+        sourceReference: orderId,
+        origin: 'EVENT',
+      };
+      for (const outcome of ['NO_RULE', 'EVALUATED']) {
+        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
+          ...where,
+          outcome,
+          ruleIds: ['private'],
+          points: 15,
+        });
+        expect((await lookup()).body).toEqual({ ...owner, grantId: null, evaluation: outcome });
+      }
+      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledWith({
+        where,
+        select: {
+          organizationId: true,
+          subjectUserId: true,
+          triggerEvent: true,
+          sourceReference: true,
+          origin: true,
+          outcome: true,
+        },
+      });
+      const row = { ...where, outcome: 'EVALUATED' };
+      for (const other of [
+        null,
+        { ...row, subjectUserId: 'peer' },
+        { ...row, subjectUserId: null },
+        { ...row, organizationId: tenantB },
+        { ...row, triggerEvent: grant.triggerEvent },
+        { ...row, sourceReference: orderId + '0' },
+        { ...row, origin: 'BACKFILL' },
+        { ...row, outcome: 'NO_SUBJECT' },
+      ]) {
+        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce(other);
         expect((await lookup()).body).toEqual({ ...owner, grantId: null });
       }
       expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
@@ -726,7 +779,7 @@ describe('reward module selection', () => {
 
     it('rejects invalid order IDs, scope overrides and unauthorized lookups before storage', async () => {
       harness = await start(profile('rewards'));
-      const { app, api, db } = harness;
+      const { app, api, tx } = harness;
       await request(app.getHttpServer()).post(lookupPath).send({ orderId }).expect(401);
       await api('auditor').post(lookupPath).send({ orderId }).expect(403);
       await api('driver')
@@ -743,7 +796,8 @@ describe('reward module selection', () => {
       ]) {
         await api('driver').post(lookupPath).send(body).expect(400);
       }
-      expect(db.reward.findFirst).not.toHaveBeenCalled();
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
     });
 
     it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {

@@ -53,6 +53,10 @@ const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
 const purchaseLink = z.object({ grantId: grantCursor });
 const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
+const evaluationPurpose = 'reward-purchase-evaluation';
+const evaluationSeconds = 5 * 60;
+const purchaseEvaluation = z.enum(['NO_RULE', 'EVALUATED']);
+const evaluationNotice = z.object({ evaluation: purchaseEvaluation }).strict();
 
 function purchaseToken(session: WebSession, grantId: string): string {
   return signPayload(session, purchasePurpose, { grantId }, purchaseLinkSeconds);
@@ -126,10 +130,20 @@ function rewardOwner(session: WebSession): {
   };
 }
 
+export function readPurchaseEvaluation(
+  session: WebSession,
+  token: unknown,
+): z.infer<typeof purchaseEvaluation> | undefined {
+  if (!token || !rewardOwner(session)) return undefined;
+  return verifyPayload(session, evaluationPurpose, token, evaluationNotice)?.evaluation;
+}
+
 export async function lookupPurchase(
   session: WebSession,
   orderId: unknown,
-): Promise<{ detail: string } | { lookup: 'invalid' | 'missing' | 'unavailable' }> {
+): Promise<
+  { detail: string } | { evaluation: string } | { lookup: 'invalid' | 'missing' | 'unavailable' }
+> {
   const owner = rewardOwner(session);
   if (!owner) return { lookup: 'unavailable' };
   const parsed = purchaseOrderId.safeParse(orderId);
@@ -140,12 +154,18 @@ export async function lookupPurchase(
     path: '/v1/rewards/me/purchase/lookup',
     idempotency: 'NONE',
     body: { orderId: parsed.data },
-    schema: z.object({ ...owner, grantId: grantCursor.nullable() }).strict(),
+    schema: z.union([
+      z.object({ ...owner, grantId: grantCursor }).strict(),
+      z.object({ ...owner, grantId: z.null(), evaluation: purchaseEvaluation.optional() }).strict(),
+    ]),
     mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
   });
   if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
-  if (reply.data.grantId === null) return { lookup: 'missing' };
-  return { detail: purchaseToken(session, reply.data.grantId) };
+  if (reply.data.grantId !== null) return { detail: purchaseToken(session, reply.data.grantId) };
+  const { evaluation } = reply.data;
+  if (!evaluation) return { lookup: 'missing' };
+  // Carry only the outcome across the redirect, separate from links to posted grants.
+  return { evaluation: signPayload(session, evaluationPurpose, { evaluation }, evaluationSeconds) };
 }
 
 const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
