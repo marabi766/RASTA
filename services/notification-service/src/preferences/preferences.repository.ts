@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { Prisma } from '../generated/prisma';
 import type { NotificationActor } from '../access/access';
@@ -201,12 +202,13 @@ export class PreferencesRepository {
 
       if (JSON.stringify(before) === JSON.stringify(next)) return;
 
-      await tx.notificationPreference.deleteMany({
-        where,
-      });
+      const deleted = await tx.notificationPreference.deleteMany({ where });
+      if (deleted.count !== before.length) {
+        throw RastaError.internal('Unexpected preference deletion count');
+      }
 
       if (preferences.length > 0) {
-        await tx.notificationPreference.createMany({
+        const inserted = await tx.notificationPreference.createMany({
           data: preferences.map((preference) => ({
             id: newId('preference'),
             organizationId: actor.organizationId,
@@ -218,6 +220,9 @@ export class PreferencesRepository {
             updatedBy: actor.userId,
           })),
         });
+        if (inserted.count !== next.length) {
+          throw RastaError.internal('Unexpected preference insertion count');
+        }
       }
 
       await this.events.enqueue(tx, {
