@@ -153,6 +153,29 @@ const RENEWAL_REASON: Record<
   OVERLAP: 'دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد.',
 };
 
+function RenewalLink({
+  policy,
+  quoteLinks,
+  now,
+}: {
+  policy: InsurancePolicySummary;
+  quoteLinks: AssetRecordsProps['quoteLinks'];
+  now: Date;
+}): ReactNode {
+  if (!quoteLinks || !canPreviewRenewal(policy, now)) return null;
+  return (
+    <a
+      className="self-start text-sm font-medium underline underline-offset-4"
+      aria-label={`بررسی پیشنهادهای تمدید آزمایشی برای بیمه‌نامهٔ ${policy.policyNumber}`}
+      href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
+        renewalPolicyId: policy.id,
+      })}
+    >
+      بررسی پیشنهادهای تمدید آزمایشی
+    </a>
+  );
+}
+
 function PolicyList({
   policies,
   now,
@@ -236,15 +259,8 @@ function PolicyList({
                 <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
               ) : null}
             </dl>
-            {quoteLinks && policy.id !== rejectedRenewalId && canPreviewRenewal(policy, now) ? (
-              <a
-                className="self-start text-sm font-medium underline underline-offset-4"
-                href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
-                  renewalPolicyId: policy.id,
-                })}
-              >
-                بررسی پیشنهادهای تمدید آزمایشی
-              </a>
+            {policy.id !== rejectedRenewalId ? (
+              <RenewalLink policy={policy} quoteLinks={quoteLinks} now={now} />
             ) : null}
           </li>
         );
@@ -340,6 +356,58 @@ function NewSaleDifferences({ offers }: { offers: InsuranceComparison['offers'] 
   );
 }
 
+function NewSaleOverlap({
+  period,
+  policies,
+  quoteLinks,
+  now,
+}: Pick<AssetRecordsProps, 'policies' | 'quoteLinks' | 'now'> & {
+  period: InsuranceComparison['window'];
+}): ReactNode {
+  // The quote flags overlap without naming records. The visible history can span
+  // ownership changes, so describe date matches only, using half-open periods.
+  const start = Date.parse(period.validFrom);
+  const end = Date.parse(period.validTo);
+  const matches =
+    policies?.kind === 'OK'
+      ? policies.data.filter((policy) => {
+          if (policy.status !== 'ACTIVE' || policy.coverage !== period.coverage) return false;
+          const from = Date.parse(policy.validFrom);
+          const to = Date.parse(policy.validTo);
+          return from < to && from < end && start < to;
+        })
+      : [];
+
+  return (
+    <Alert tone="warning">
+      <p>
+        دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از انتخاب
+        پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
+      </p>
+      {matches.length > 0 && (
+        <div dir="rtl" className="mt-2">
+          <p className="font-medium">بیمه‌نامه‌های دارای هم‌پوشانی زمانی در سوابق قابل مشاهده</p>
+          <ul className="mt-2 flex flex-col gap-3">
+            {matches.map((policy) => (
+              <li key={policy.id} className="flex flex-col gap-1">
+                <span>
+                  <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
+                  <Identifier>{policy.policyNumber}</Identifier>
+                </span>
+                <span>
+                  از <Identifier>{formatJalaliDateTime(policy.validFrom)}</Identifier> تا{' '}
+                  <Identifier>{formatJalaliDateTime(policy.validTo)}</Identifier> به وقت تهران
+                </span>
+                <RenewalLink policy={policy} quoteLinks={quoteLinks} now={now} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Alert>
+  );
+}
+
 function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -428,10 +496,12 @@ export function AssetRecords({
           insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success ? (
             <>
               {renewal === undefined && quotes.data.coverageOverlap ? (
-                <Alert tone="warning">
-                  دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از
-                  انتخاب پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
-                </Alert>
+                <NewSaleOverlap
+                  period={quotes.data.window}
+                  policies={policies}
+                  quoteLinks={quoteLinks}
+                  now={now}
+                />
               ) : null}
               {renewal && Date.parse(renewal.validTo) < Date.parse(quotes.data.window.validFrom) ? (
                 <Alert tone="info">
