@@ -13,11 +13,9 @@ import test from 'node:test';
 import { credentialFetch } from './credential-fetch.mjs';
 
 const workspace = realpathSync(join(import.meta.dirname, '..'));
-assert.ok(
-  process.env.RASTA_PROVINCE_SMOKE_ROOT,
-  'Set RASTA_PROVINCE_SMOKE_ROOT to a trusted bundle',
-);
-const runtime = realpathSync(join(process.env.RASTA_PROVINCE_SMOKE_ROOT, 'runtime'));
+const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
+// Supply the separately pinned parts bundle alongside the original purchasing bundle.
+const partsRoot = 'RASTA_PROVINCE_PARTS_SMOKE_ROOT';
 const preload = readFileSync(
   join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
 ).toString('base64');
@@ -33,12 +31,16 @@ const services = [
   'procurement',
   'supplier',
 ];
-const apps = ['web', 'api-gateway', ...services.map((name) => name + '-service')];
-const profile = JSON.stringify({ provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'] });
+const procurementApi = ['demand-requests', 'aggregations', 'rfqs'];
+const procurementPages = [
+  '/procurement/demands',
+  '/procurement/discovery',
+  '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
+];
 const host = '127.0.0.1';
 const secret = () => randomBytes(32).toString('hex');
 
-function settings(app, port, dbPort) {
+function settings(app, port, dbPort, profile) {
   const address = host + ':' + port;
   const url = 'http://' + address;
   const redis = 'redis://' + address;
@@ -71,7 +73,6 @@ function settings(app, port, dbPort) {
       REDIS_URL: redis,
       GATEWAY_REVOCATION_LIST: 'off',
       KEYCLOAK_ATTRIBUTE_PROPAGATION_SECONDS: '10',
-      ...Object.fromEntries(services.map((name) => [name.toUpperCase() + '_SERVICE_URL', url])),
     };
   const name = app.replace(/-service$/, '');
   const owner = 'rasta_' + name;
@@ -130,7 +131,9 @@ async function gatewayFixture(t, env) {
   const org = randomUUID();
   const requests = [];
   const ports = [env.SMOKE_PORTS];
-  for (const name of ['OIDC_JWKS_URI', 'MARKETPLACE_SERVICE_URL', 'PROCUREMENT_SERVICE_URL']) {
+  // Keep a recording endpoint even for excluded procurement. A stray dispatch must fail.
+  const upstreams = services.map((name) => name.toUpperCase() + '_SERVICE_URL');
+  for (const name of ['OIDC_JWKS_URI', ...upstreams]) {
     const server = httpServer((request, response) => {
       response.setHeader('content-type', 'application/json');
       if (name === 'OIDC_JWKS_URI' && request.url === '/') {
@@ -177,7 +180,7 @@ async function gatewayFixture(t, env) {
   return { requests, headers: { authorization: 'Bearer ' + token } };
 }
 
-async function probe(app, port, gateway, webOrigin) {
+async function probe(app, port, gateway, webOrigin, partsOnly) {
   const get = (path, headers) => {
     const url = 'http://' + host + ':' + port + path;
     const signal = AbortSignal.timeout(5000);
@@ -187,14 +190,9 @@ async function probe(app, port, gateway, webOrigin) {
       : credentialFetch(url, { headers, signal });
   };
   if (app === 'api-gateway') {
-    for (const path of [
-      'orders',
-      'demand-requests',
-      'aggregations',
-      'rfqs',
-      'warehouses',
-      'rewards',
-    ]) {
+    const disabled = ['warehouses', 'rewards', ...(partsOnly ? procurementApi : [])];
+    const enabled = ['orders', ...(partsOnly ? [] : procurementApi)];
+    for (const path of [...enabled, ...disabled]) {
       const response = await get('/v1/' + path);
       assert.equal(response.status, 401, path);
       await response.body?.cancel();
@@ -207,13 +205,13 @@ async function probe(app, port, gateway, webOrigin) {
     assert.equal(foreign.status, 403);
     assert.equal((await foreign.json()).code, 'TENANT_MISMATCH');
     assert.equal(gateway.requests.length, 0);
-    for (const path of ['warehouses', 'rewards']) {
+    for (const path of disabled) {
       const response = await get('/v1/' + path, gateway.headers);
       assert.equal(response.status, 403, path);
       assert.equal((await response.json()).code, 'FORBIDDEN');
       assert.equal(gateway.requests.length, 0);
     }
-    for (const path of ['orders', 'demand-requests', 'aggregations', 'rfqs']) {
+    for (const path of enabled) {
       const response = await get('/v1/' + path, gateway.headers);
       await response.body?.cancel();
       assert.equal(response.status, 503, path);
@@ -227,12 +225,7 @@ async function probe(app, port, gateway, webOrigin) {
   assert.equal(app, 'web');
   // The preload binds an ephemeral internal port distinct from WEB_PUBLIC_ORIGIN.
   const login = new URL('/login', webOrigin);
-  for (const path of [
-    '/orders',
-    '/procurement/demands',
-    '/procurement/discovery',
-    '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
-  ]) {
+  for (const path of ['/orders', ...(partsOnly ? [] : procurementPages)]) {
     const response = await get(path);
     assert.equal(response.status, 307, path);
     const location = new URL(response.headers.get('location'), webOrigin);
@@ -241,21 +234,22 @@ async function probe(app, port, gateway, webOrigin) {
     assert.equal(location.href, login.href, path);
     await response.body?.cancel();
   }
-  for (const path of ['/inventory', '/rewards']) {
+  for (const path of ['/inventory', '/rewards', ...(partsOnly ? procurementPages : [])]) {
     const response = await get(path);
     assert.equal(response.status, 404, path);
-    assert.match(response.headers.get('cache-control'), /no-store/);
+    assert.equal(response.headers.has('location'), false, path);
+    assert.match(response.headers.get('cache-control'), /(?:^|,)\s*no-store\s*(?:,|$)/i, path);
     const html = await response.text();
     assert.match(html, /dir="rtl"/);
     assert.match(html, /صفحه پیدا نشد/);
   }
 }
 
-async function boot(t, app, port, db) {
+async function boot(t, app, port, db, { runtime, profile, partsOnly }) {
   const cwd = realpathSync(join(runtime, app));
   assert.equal(cwd, join(runtime, app));
   checkDependencies(app, cwd);
-  const env = settings(app, port, db.port);
+  const env = settings(app, port, db.port, profile);
   const initialConnections = db.connections;
   const gateway = app === 'api-gateway' ? await gatewayFixture(t, env) : undefined;
   // Prisma detects the host OpenSSL ABI before loading its packaged native engine.
@@ -313,7 +307,7 @@ async function boot(t, app, port, db) {
           !app.endsWith('-service'),
           'Service accepted traffic without database verification',
         );
-        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN);
+        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN, partsOnly);
         listening = true;
         child.kill('SIGTERM');
       }
@@ -331,6 +325,7 @@ async function boot(t, app, port, db) {
   }
   if (!app.endsWith('-service')) {
     assert.ok(listening, 'HTTP probes did not run');
+    if (gateway) assert.deepEqual(gateway.requests, [], 'Unexpected late dispatch');
     assert.equal(child.exitCode, 0);
     return;
   }
@@ -347,13 +342,20 @@ async function boot(t, app, port, db) {
   t.diagnostic('Database unavailable as designed. Service readiness untested.');
 }
 
-test('relocated production province deployment', async (t) => {
+async function smoke(t, rootVariable, modules) {
+  const root = process.env[rootVariable];
+  assert.ok(root?.trim(), `Set ${rootVariable} to a trusted bundle`);
+  const runtime = realpathSync(join(root, 'runtime'));
   assert.ok(
     !runtime.startsWith(workspace + sep) ||
       (process.env.RASTA_SMOKE_ALLOW_LOCAL_BUILD === '1' &&
         runtime.startsWith(join(workspace, 'build') + sep)),
     'Use a bundle outside the workspace',
   );
+  const partsOnly = !modules.includes('procurement');
+  const profile = JSON.stringify({ provinceId: 'sample', modules });
+  const selected = services.filter((name) => !partsOnly || name !== 'procurement');
+  const apps = ['web', 'api-gateway', ...selected.map((name) => name + '-service')];
   assert.deepEqual(readdirSync(runtime).sort(), [...apps].sort());
   const db = { connections: 0, port: 0 };
   const database = createServer((socket) => {
@@ -369,5 +371,16 @@ test('relocated production province deployment', async (t) => {
   await once(unavailable, 'listening');
   t.after(() => unavailable.close());
   for (const app of apps)
-    await t.test(app, (child) => boot(child, app, unavailable.address().port, db));
-});
+    await t.test(app, (child) =>
+      boot(child, app, unavailable.address().port, db, { runtime, profile, partsOnly }),
+    );
+}
+
+test('relocated production province deployment with full purchasing', (t) =>
+  smoke(t, fullRoot, ['parts', 'procurement', 'rfq']));
+
+test(
+  'relocated production province deployment with parts only',
+  { skip: process.env[partsRoot] === undefined && `Set ${partsRoot} for parts-only coverage` },
+  (t) => smoke(t, partsRoot, ['parts']),
+);
