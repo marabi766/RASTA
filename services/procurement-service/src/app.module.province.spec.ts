@@ -77,9 +77,10 @@ const upkeepIntervalMs = 30_000;
 const identityUrl = 'http://identity.test';
 const buyerId = 'ORG-A';
 const bidderId = 'ORG-B';
+const unrelatedId = 'ORG-C';
 const firstBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' });
 const secondBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U2' });
-const rfqId = 'R1';
+const rfqId = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
 const buyerList = '/v1/rfqs?side=BUYER';
 const emptyBuyerList = buyerList + '&status=CLOSED';
 const criterion: Criterion = {
@@ -138,7 +139,7 @@ it('scopes the bidder fixture to the request tenant and selected RFQs', async ()
 // ADR-070 §5. Return identity facts only. The buyer service decides whether to disclose a page.
 function liveMemberships(): { organizations: Set<string>; readonly reads: number } {
   // An unrelated membership must neither cause a conflict nor suffice after buyer revocation.
-  const organizations = new Set([buyerId, 'ORG-C']);
+  const organizations = new Set([buyerId, unrelatedId]);
   let reads = 0;
   jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     reads++;
@@ -446,7 +447,7 @@ it('boots without the RFQ service or opening dependencies when only procurement 
     expect.objectContaining({ code: 'FORBIDDEN' }),
   );
   const response = await client({ app }, firstBuyer)
-    .openQuotations('RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA', { expectedVersion: 1 })
+    .openQuotations(rfqId, { expectedVersion: 1 })
     .expect(403);
   expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
   expect(identity.reads).toBe(0);
@@ -799,7 +800,7 @@ it.each([
     );
     running = app;
     expect(resolveRegistration).toHaveBeenCalledTimes(Number(enabled));
-    const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
+    const id = rfqId;
     const quotationId = 'QUO_PRIVATE_SYNTHETIC_1';
     const body = { quotationId, kind: 'QUALIFICATION', qualified: true };
     const opening = { expectedVersion: 1 };
@@ -942,10 +943,10 @@ it.each(deployments)('starts workers for $modules', async ({ modules, demands, r
     expect(repository.claimDue).not.toHaveBeenCalled();
     return;
   }
-  expect(repository.lockRfq).toHaveBeenCalledWith({}, 'ORG-A', 'R1');
+  expect(repository.lockRfq).toHaveBeenCalledWith({}, 'ORG-A', rfqId);
   expect(repository.moveRfq).toHaveBeenCalledWith(
     {},
-    expect.objectContaining({ id: 'R1' }),
+    expect.objectContaining({ id: rfqId }),
     'CLOSED',
     { closedAt: now, updatedAt: now, closedBy: null },
   );
@@ -954,11 +955,11 @@ it.each(deployments)('starts workers for $modules', async ({ modules, demands, r
     expect.objectContaining({
       eventName: 'RFQ_CLOSED',
       organizationId: 'ORG-A',
-      aggregateId: 'R1',
+      aggregateId: rfqId,
       payload: expect.objectContaining({ trigger: 'SWEEPER', quotationCount: 0, rfqVersion: 2 }),
     }),
   );
-  expect(repository.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: 'R1' }), 'F1');
+  expect(repository.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: rfqId }), 'F1');
 });
 
 it.each(['resolved', 'rejected'])(
@@ -1105,7 +1106,7 @@ it.each(deployments)(
     for (const [path, status] of [
       ['/v1/aggregation-settings', demandStatus],
       ['/v1/aggregations/A1/rfq', rfqStatus],
-      ['/v1/rfqs/R1/quotations/mine/withdraw', rfqStatus],
+      [`/v1/rfqs/${rfqId}/quotations/mine/withdraw`, rfqStatus],
     ] as const) {
       const response = await api.post(path).set('Authorization', bearer).expect(status);
       if (status === 403) expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
@@ -1120,7 +1121,7 @@ it.each(deployments)(
       ['/v1/aggregations', demands, listAggregations],
       [emptyBuyerList, rfqs, repository.listRfqs],
     ] as const) {
-      // The user bids on R1, which is outside the filtered page.
+      // The user bids on the RFQ, which is outside the filtered page.
       if (path === emptyBuyerList) identity.organizations.add(bidderId);
       const response = await api
         .get(path)
@@ -1169,10 +1170,53 @@ describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }
     ]) {
       expect(app.get(token)).toBeInstanceOf(token);
     }
-    await assertProtectedRoutes(app, 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA');
+    await assertProtectedRoutes(app, rfqId);
     expect(repository.lockRfq).not.toHaveBeenCalled();
     expect(repository.moveRfq).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('conceals quotations and evaluation when the same buyer switches organizations', async () => {
+    const identity = liveMemberships();
+    const { app, repository, enqueue } = await bootProfile(modules);
+    running = app;
+    const receipts = jest
+      .spyOn(app.get(QuotationRepository), 'receiptSnapshot')
+      .mockResolvedValue(null);
+    const other = client(
+      { app },
+      actor(unrelatedId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' }),
+    );
+    const version = { expectedVersion: 1 };
+    const qualification = {
+      kind: 'QUALIFICATION',
+      quotationId: 'QOT_01JBBBBBBBBBBBBBBBBBBBBBBB',
+      qualified: true,
+    };
+    const denied = [
+      await other.openQuotations(rfqId, version).expect(404),
+      await other.quotations(rfqId).expect(404),
+      await other.evaluation(rfqId).expect(404),
+      await other.recordEvaluation(rfqId, qualification).expect(404),
+      await other.evaluate(rfqId, version).expect(404),
+    ];
+    for (const response of denied) {
+      expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
+      for (const value of [buyerId, bidderId, criterion.label, qualification.quotationId]) {
+        expect(response.text).not.toContain(value);
+      }
+    }
+    expect(repository.findRfq.mock.calls).toEqual(denied.map(() => [rfqId]));
+    expect(receipts).toHaveBeenCalledTimes(1);
+    expect(receipts).toHaveBeenCalledWith(expect.anything(), unrelatedId, rfqId, false);
+    expect(identity.reads).toBe(0);
+    expect(repository.bidderIds).not.toHaveBeenCalled();
+    expect(repository.lockRfq).not.toHaveBeenCalled();
+    expect(repository.moveRfq).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+
+    const owned = await client({ app }, firstBuyer).rfq(rfqId).expect(200);
+    expect(owned.body).toMatchObject({ id: rfqId, organizationId: buyerId });
   });
 });
 
