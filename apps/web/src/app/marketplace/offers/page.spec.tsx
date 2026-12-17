@@ -197,6 +197,22 @@ it.each([
   expect(fetch).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
 });
 
+it('shows restored stock above the declaration ceiling alongside other offers', async () => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(
+      response({
+        items: [draft, { ...published, availableQuantity: 10_000_001 }],
+        nextCursor: null,
+      }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage();
+  expect(html).toContain(draft.id);
+  expect(html).toContain('۱۰٬۰۰۰٬۰۰۱');
+  expect(html).toContain('۱۰۰۰۰۰۰۱');
+});
+
 it.each([
   { supplierOrganizationId: 'ORG_B' },
   { id: published.id },
@@ -209,8 +225,10 @@ it.each([
   { revision: 'invalid' },
   { availableQuantity: -1 },
   { availableQuantity: 1.5 },
+  { availableQuantity: 2_147_483_648 },
   { minimumQuantity: undefined },
   { minimumQuantity: 0 },
+  { minimumQuantity: 10_000_001 },
   { leadTimeDays: undefined },
   { leadTimeDays: 366 },
   { status: 'UNKNOWN' },
@@ -494,6 +512,48 @@ describe('seller writes', () => {
       expectedVersion: 1,
     });
   });
+
+  it.each([
+    [10_000_001, '۱۰۰۰۰۰۰۱'],
+    [2_147_483_647, '۲۱۴۷۴۸۳۶۴۷'],
+  ] as const)(
+    'retries a price change without redeclaring %i restored units',
+    async (availableQuantity, displayed) => {
+      const offer = { ...published, availableQuantity };
+      const unitPriceMinor = '9007199254740995';
+      const form = formFor(offer);
+      form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+      form.set('availableQuantity', displayed);
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({}, 503))
+        .mockResolvedValueOnce(
+          response({ ...offer, unitPriceMinor, version: 2, revision: nextRevision }),
+        );
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+      await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(2);
+      for (const [, init] of calls.mock.calls) {
+        expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+        expect(JSON.parse(String(init?.body))).toEqual({
+          unitPriceMinor,
+          expectedRevision: offer.revision,
+          expectedVersion: offer.version,
+        });
+      }
+    },
+  );
+
+  it.each([null, { ...published, availableQuantity: 10_000_001 }])(
+    'refuses a new above-limit declaration before dispatch (case %#)',
+    async (offer) => {
+      const form = formFor(offer);
+      form.set('availableQuantity', '۱۰۰۰۰۰۰۲');
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it('replays the original stock revision and key after an uncertain edit', async () => {
     const calls = jest
