@@ -1,4 +1,4 @@
-import { ArrowUpLeft, LayoutGrid, ShieldCheck, UserRound } from 'lucide-react';
+import { ArrowUpLeft, ClipboardCheck, LayoutGrid, ShieldCheck, UserRound } from 'lucide-react';
 import { redirect } from 'next/navigation';
 import {
   Alert,
@@ -11,6 +11,7 @@ import {
   TopBar,
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
+import { pageHref } from '@/server/page-context';
 import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
@@ -41,8 +42,9 @@ import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const HOME_SHORTCUT_LIMIT = 6;
+const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', SELLER_OFFERS,
+  '/marketplace', '/orders', SUPPLIER_CONFIRMATIONS, SELLER_OFFERS,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
@@ -60,6 +62,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
+  [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
@@ -120,10 +123,19 @@ export default async function HomePage() {
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
-  // Give sellers an extra slot so both confidential RFQ shortcuts remain reachable.
-  const shortcutLimit = HOME_SHORTCUT_LIMIT + (visibleDestinations.has(SELLER_OFFERS) ? 1 : 0);
+  const seller = visibleDestinations.has(SELLER_OFFERS);
+  const supplierQueue = actingOrganization && seller && visibleDestinations.has('/orders')
+    ? {
+        href: pageHref(session, '/orders', { role: 'SUPPLIER', status: 'FUNDS_HELD' }),
+        label: 'سفارش‌های در انتظار تأیید فروشنده',
+      }
+    : undefined;
+  // Keep both confidential RFQ shortcuts reachable alongside seller tools.
+  const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + (supplierQueue ? 1 : 0);
   const shortcuts = workOrder.flatMap(href => {
-    const item = navigation.find(entry => (entry.destination ?? entry.href) === href);
+    const item = href === SUPPLIER_CONFIRMATIONS
+      ? supplierQueue
+      : navigation.find(entry => (entry.destination ?? entry.href) === href);
     if (!item) return [];
     const label = href === '/marketplace' ? 'بازارگاه قطعات'
       : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
@@ -204,7 +216,7 @@ export default async function HomePage() {
           <h2 id="home-shortcuts" className="text-lg font-bold text-content">دسترسی سریع</h2>
           <ul className={styles.shortcutGrid}>
             {shortcuts.map(({ href, label, destination }) => {
-              const Icon = portalNavAppearance(destination)?.icon;
+              const Icon = destination === SUPPLIER_CONFIRMATIONS ? ClipboardCheck : portalNavAppearance(destination)?.icon;
               const descriptionId = `shortcut-${destination.replace(/^\//, '').replace(/[^a-z0-9-]/g, '-')}`;
               return (
                 <li key={href}>

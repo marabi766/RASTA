@@ -71,6 +71,7 @@ function session(roles: string[], global: string[] = []): WebSession {
 const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
 const selling = [...purchase, offers];
+const confirmationQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const supplier = '/procurement/discovery?view=supplier';
@@ -113,7 +114,8 @@ it.each([
   { modules: ['parts', 'procurement', 'rfq'], links: [...selling, ...grouped, buyer, supplier] },
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-  const { entries } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
+  const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
+  expect(home.querySelectorAll(confirmationQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
   expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 2 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
     modules.includes('parts') ? 1 : 0,
@@ -121,6 +123,72 @@ it.each([
   expect(searchEntries(entries, 'خرید تجمیعی')).toHaveLength(
     modules.includes('procurement') ? 2 : 0,
   );
+});
+
+it('opens the home supplier queue only in the organization that issued the link', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const actor = {
+    ...session(['SUPPLIER']),
+    accessToken: actingAccessToken('ORG-B', [], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:SUPPLIER', 'ORG-B:PROCUREMENT_USER'],
+    }),
+  };
+  const { home } = await portal(actor, selling);
+  const link = home.querySelector(confirmationQueue);
+  expect(link?.getAttribute('aria-label')).toBe('سفارش‌های در انتظار تأیید فروشنده');
+  const href = link?.getAttribute('href') ?? '';
+  expect(href).toMatch(/^\/orders\?role=SUPPLIER&status=FUNDS_HELD&ctx=[A-Za-z0-9_-]+$/);
+  expect(href).not.toContain(actor.organizationId);
+  const target = new URL(href, 'http://portal.test');
+  const { callGateway } = await import('@/server/gateway');
+  expect(callGateway).not.toHaveBeenCalled();
+  const { ORDERS_PER_PAGE } = await import('@/server/orders');
+  const { default: OrdersPage } = await import('./orders/page');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const order = {
+    id: 'ORD_HELD',
+    status: 'FUNDS_HELD',
+    buyerOrganizationId: 'ORG-OTHER',
+    supplierOrganizationId: actor.organizationId,
+    createdAt: '2026-09-19T08:00:00.000Z',
+    totalAmountMinor: '50000',
+    currency: 'IRR',
+    lines: [{
+      offerId: 'OFR_TEST', productId: 'PRD_TEST', productName: 'فیلتر روغن', quantity: 1,
+      unitPriceMinor: '50000', lineTotalMinor: '50000', currency: 'IRR',
+    }],
+  };
+  async function follow(active: WebSession, query: string): Promise<HTMLElement> {
+    mockSession = active;
+    const gateway = jest.mocked(callGateway).mockClear();
+    gateway
+      .mockResolvedValueOnce({ data: { items: [order], nextCursor: null }, correlationId: 'orders' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+    const page = await OrdersPage({
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+    const reads = gateway.mock.calls.map(([request]) => request);
+    expect(reads.map(({ path }) => path)).toEqual([
+      `/v1/orders?${query}`,
+      '/v1/wallets/provider/disclosure',
+    ]);
+    for (const { credential } of reads) expect(credential.organizationId).toBe(active.organizationId);
+    const { children } = page.props as { children: React.ReactNode };
+    const queue = document.createElement('div');
+    queue.innerHTML = renderToStaticMarkup(children);
+    return queue;
+  }
+
+  const queue = await follow(actor, `role=SUPPLIER&limit=${ORDERS_PER_PAGE}&status=FUNDS_HELD`);
+  expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe('در انتظار تأیید فروشنده');
+  expect(queue.textContent).toContain(order.id);
+  const switched = { ...actor, organizationId: 'ORG-B' };
+  const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
+  expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
+  expect(other.textContent).not.toContain(order.id);
+  expect(other.textContent).not.toContain('۵۰٬۰۰۰');
+  expect((await portal(switched, purchase)).home.querySelector(confirmationQueue)).toBeNull();
 });
 
 it('takes a supplier to its own offer editor with the provider disclosure', async () => {
@@ -215,9 +283,10 @@ it.each([
     links: [],
   },
   { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
-])('hides seller offers across portal surfaces for $reason', async ({ actor, modules, links }) => {
+])('hides seller offers and the home supplier queue for $reason', async ({ actor, modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-  await portal(actor, links);
+  const { home } = await portal(actor, links);
+  expect(home.querySelector(confirmationQueue)).toBeNull();
 });
 
 it.each([
