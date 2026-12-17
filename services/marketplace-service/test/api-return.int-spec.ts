@@ -1,6 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import { ReturnRepository } from '../src/returns/return.repository';
 import {
   apiKey,
   apiTenant,
@@ -166,6 +167,44 @@ describe('return request API', () => {
       expect(events.map((event) => event.eventName)).toEqual(['RETURN_REQUESTED']);
       // The buyer's free text is the supplier's to read, never an event's.
       expect(JSON.stringify(events[0]?.payload)).not.toContain('مطابقت');
+    });
+
+    it('rolls back a changed reread and allows the same key to file and replay once', async () => {
+      const { orderId, lineId } = await completedOrder(1);
+      const command = apiKey('ret-reread');
+      const file = () => ask(orderId, lineId, 1, buyer(buyerOrg), command);
+      const repository = harness.app.get(ReturnRepository);
+      const read = repository.findWithLines.bind(repository);
+      let failedId: string | undefined;
+      const spy = jest.spyOn(repository, 'findWithLines').mockImplementationOnce(async (id, tx) => {
+        const row = await read(id, tx);
+        if (!row || row.lines.length !== 1) return row;
+        failedId = id;
+        return {
+          ...row,
+          lines: row.lines.map((line) => ({ ...line, quantity: line.quantity + 1 })),
+        };
+      });
+      try {
+        await file().expect(500);
+      } finally {
+        spy.mockRestore();
+      }
+
+      if (!failedId) throw new Error('Did not exercise the changed return line');
+      const id = failedId;
+      await asActor({ organizationId: buyerOrg }, async () => {
+        const db = harness.prisma.client;
+        const where = { organizationId: buyerOrg, returnRequestId: id };
+        expect(await db.returnRequest.count({ where: { organizationId: buyerOrg, id } })).toBe(0);
+        expect(await db.returnLine.count({ where })).toBe(0);
+        expect(await db.returnStatusHistory.count({ where })).toBe(0);
+      });
+      expect(await eventsOf(buyerOrg, id)).toHaveLength(0);
+      const first = await file().expect(201);
+      const replay = await file().expect(201);
+      expect(replay.body).toEqual(first.body);
+      expect(await eventsOf(buyerOrg, first.body.id)).toHaveLength(1);
     });
 
     it('answers a retry of the same key with the same request and files nothing twice', async () => {

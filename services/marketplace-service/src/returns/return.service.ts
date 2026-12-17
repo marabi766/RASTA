@@ -44,6 +44,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** One request per (buyer, command key): the database backstop of the creation key. */
 const REQUEST_COMMAND_INDEX = 'ux_return_request_command';
 
+/** The database orders lines by generated id, independently of the buyer's submission order. */
+function byLineId(row: ReturnRequestRow): ReturnRequestRow {
+  return { ...row, lines: row.lines.toSorted((a, b) => a.id.localeCompare(b.id)) };
+}
+
 /** Whether a unique violation is the creation key's, by index name or by its column. */
 function isRequestCommandIndex(target: string | undefined): boolean {
   return (
@@ -92,7 +97,7 @@ export class ReturnService {
     order: OrderParties | null,
     orderId: string,
   ): asserts order is OrderParties {
-    if (!order) throw RastaError.notFound('Order', orderId);
+    if (!order || order.id !== orderId) throw RastaError.notFound('Order', orderId);
     assertOrderVisible(order);
     RETURN_AUTHORISATION.request(order);
   }
@@ -181,7 +186,7 @@ export class ReturnService {
       });
 
       const id = newId(ID_PREFIX.returnRequest);
-      await this.repository.insertRequest(tx, {
+      const request: Omit<ReturnRequestRow, 'lines'> = {
         id,
         organizationId: order.organizationId,
         supplierOrganizationId: order.supplierOrganizationId,
@@ -194,17 +199,36 @@ export class ReturnService {
         requestedBy: actor,
         requestedCorrelationId: context.correlationId,
         updatedAt: at,
-      });
-      for (const line of lines) {
-        await this.repository.insertLine(tx, {
-          id: newId(ID_PREFIX.returnLine),
-          organizationId: order.organizationId,
-          returnRequestId: id,
-          orderLineId: line.id,
-          productId: line.productId,
-          quantity: line.quantity,
-          createdAt: at,
-        });
+        authorizedAt: null,
+        authorizedBy: null,
+        rejectedAt: null,
+        rejectedBy: null,
+        cancelledAt: null,
+        cancelledBy: null,
+        cancelledFrom: null,
+        returnShipmentId: null,
+        inTransitAt: null,
+        receivedAt: null,
+        inspectedAt: null,
+        inspectionReportDocumentId: null,
+        resolvedAt: null,
+        dispatchReservationId: null,
+        dispatchReservedAt: null,
+        dispatchReservedBy: null,
+        dispatchReservedCorrelationId: null,
+      };
+      await this.repository.insertRequest(tx, { ...request });
+      const filedLines = lines.map((line) => ({
+        id: newId(ID_PREFIX.returnLine),
+        organizationId: order.organizationId,
+        returnRequestId: id,
+        orderLineId: line.id,
+        productId: line.productId,
+        quantity: line.quantity,
+        createdAt: at,
+      }));
+      for (const line of filedLines) {
+        await this.repository.insertLine(tx, { ...line });
       }
       await this.repository.insertHistory(tx, {
         id: newId(ID_PREFIX.returnHistory),
@@ -219,7 +243,16 @@ export class ReturnService {
         occurredAt: at,
       });
       const row = await this.repository.findWithLines(id, tx);
-      if (!row) throw new Error(`Return request ${id} vanished inside its own transaction`);
+      // Bind the event and private receipt to these exact writes before either leaves the service.
+      if (
+        !row ||
+        !Array.isArray(row.lines) ||
+        !row.lines.every((line) => typeof line?.id === 'string') ||
+        !isDeepStrictEqual(byLineId(row), byLineId({ ...request, lines: filedLines }))
+      ) {
+        throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Filed return could not be verified');
+      }
+      const view = toReturnView(row);
 
       await this.events.enqueue(tx, {
         eventName: MARKETPLACE_EVENTS.RETURN_REQUESTED,
@@ -234,7 +267,6 @@ export class ReturnService {
       });
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to: 'REQUESTED' });
 
-      const view = toReturnView(row);
       await record?.(tx, view);
       return view;
     });
