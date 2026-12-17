@@ -503,22 +503,25 @@ describe('createObligation: what the row says of earlier sends (D-144)', () => {
       ['another transaction', { id: 'TXN_OTHER' }],
       ['another supplier', { counterpartyOrganizationId: 'ORG_OTHER' }],
       ['another amount', { grossAmountMinor: '999', netAmountMinor: '999' }],
-    ] as const)('answered but the owner reports %s: the record stays open', async (_name, other) => {
-      const record = freshRecord();
-      const { activities, readObligation, sent } = activity(
-        freshRow(),
-        () => heldObligation('TXN'),
-        1,
-        record,
-      );
-      readObligation.mockResolvedValueOnce({ ...heldObligation('TXN'), ...other });
-      await expect(activities.createObligation(INPUT.orderId, PROPOSED)).rejects.toMatchObject({
-        type: 'RECONCILIATION_READ_FAILED',
-        nonRetryable: false,
-      });
-      expect(sent).toHaveLength(1);
-      expect(record).toMatchObject({ open: true, generation: 1, openedAtClaims: [1] });
-    });
+    ] as const)(
+      'answered but the owner reports %s: the record stays open',
+      async (_name, other) => {
+        const record = freshRecord();
+        const { activities, readObligation, sent } = activity(
+          freshRow(),
+          () => heldObligation('TXN'),
+          1,
+          record,
+        );
+        readObligation.mockResolvedValueOnce({ ...heldObligation('TXN'), ...other });
+        await expect(activities.createObligation(INPUT.orderId, PROPOSED)).rejects.toMatchObject({
+          type: 'RECONCILIATION_READ_FAILED',
+          nonRetryable: false,
+        });
+        expect(sent).toHaveLength(1);
+        expect(record).toMatchObject({ open: true, generation: 1, openedAtClaims: [1] });
+      },
+    );
 
     it('answered without a send (the id already on the order): an earlier open record is confirmed', async () => {
       const row = freshRow({ economicTransactionId: 'TXN', claims: 1 });
