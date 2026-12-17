@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
@@ -292,18 +293,28 @@ export async function writeOpeningProof(
       throw RastaError.upstreamUnavailable('rfq-key-provider');
     throw error;
   }
-  await tx.idempotencyKey.create({
+  const expected = {
+    ...scope(payload, proposal),
+    claimToken: fact.eventId,
+    requestHash,
+    state: COMPLETED,
+    responseStatus: ACKNOWLEDGED,
+    responseBody,
+    createdAt: fact.at,
+    expiresAt: PERMANENT,
+  } satisfies IdempotencyKey;
+  // Keep the intended proof independent of the mutable dates and nested JSON sent to Prisma.
+  const inserted = await tx.idempotencyKey.create({
     data: {
-      ...scope(payload, proposal),
-      claimToken: fact.eventId,
-      requestHash,
-      state: COMPLETED,
-      responseStatus: ACKNOWLEDGED,
-      responseBody,
-      createdAt: fact.at,
-      expiresAt: PERMANENT,
+      ...expected,
+      responseBody:
+        typeof responseBody === 'string' ? responseBody : reviewProof.parse(responseBody),
+      createdAt: new Date(fact.at),
+      expiresAt: new Date(PERMANENT),
     },
   });
+  if (!isDeepStrictEqual(inserted, expected))
+    throw RastaError.internal('Persisted RFQ opening proof is inconsistent');
 }
 
 export async function readOpeningProof(
