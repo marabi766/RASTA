@@ -74,11 +74,66 @@ describe('RfqEvidenceService.chainOf', () => {
     receipt: String(seq).padStart(64, '0'),
   });
 
+  const where = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_1' };
+  const row = (seq: number) => ({ ...where, ...link(seq) });
+
+  function setupRepository(findFirst: jest.Mock, findMany: jest.Mock) {
+    const tx = { rfqReceiptPending: { findFirst }, rfqReceiptLink: { findMany } };
+    const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
+    const repository = new RfqEvidenceRepository({
+      client: { $transaction },
+    } as unknown as PrismaService);
+    const service = new RfqEvidenceService(repository, {
+      profile: parseProvinceProfile({
+        provinceId: 'test-province',
+        modules: ['procurement', 'rfq'],
+      }),
+    });
+    const read = (scope = where) =>
+      runWithContext(context({ organizationId: scope.organizationId }), () =>
+        service.chainOf(scope.rfqId),
+      );
+    return { read, $transaction, repository };
+  }
+
+  it.each([
+    ['another buyer', { organizationId: 'ORG_OTHER' }],
+    ['a sibling RFQ', { rfqId: 'RFQ_2' }],
+  ])('withholds the entire chain when a middle receipt belongs to %s', async (_label, foreign) => {
+    const findMany = jest.fn().mockResolvedValue([row(1), { ...row(2), ...foreign }, row(3)]);
+    const { read } = setupRepository(jest.fn().mockResolvedValue(null), findMany);
+
+    await expect(read()).rejects.toMatchObject({
+      status: 503,
+      code: 'UPSTREAM_UNAVAILABLE',
+      message: 'A required service is temporarily unavailable',
+    });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where,
+        select: expect.objectContaining({ organizationId: true, rfqId: true }),
+      }),
+    );
+  });
+
+  it('keeps the scope fields private and returns every valid receipt in order', async () => {
+    const findMany = jest.fn().mockResolvedValue([row(1), row(2)]);
+    const { read, repository } = setupRepository(jest.fn().mockResolvedValue(null), findMany);
+    const links = [link(1), link(2)];
+
+    expect(await repository.chainOf(where.organizationId, where.rfqId)).toStrictEqual(links);
+    expect(await read()).toStrictEqual({
+      rfqId: where.rfqId,
+      genesis: genesisReceipt(where.rfqId),
+      head: link(2).receipt,
+      links: links.map((entry) => ({ ...entry, receivedAt: entry.receivedAt.toISOString() })),
+    });
+  });
+
   it.each([0, 1])(
     'withholds a prefix of length %i until the pending receipt drains',
     async (size) => {
-      const where = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_1' };
-      const links = [link(1), link(2), link(3)];
+      const links = [row(1), row(2), row(3)];
       const matches = (scope: typeof where): boolean =>
         scope.organizationId === where.organizationId && scope.rfqId === where.rfqId;
       let held = true;
@@ -88,21 +143,7 @@ describe('RfqEvidenceService.chainOf', () => {
       const findMany = jest.fn(({ where: scope }: { where: typeof where }) =>
         matches(scope) ? links.slice(0, held ? size : links.length) : [],
       );
-      const tx = { rfqReceiptPending: { findFirst }, rfqReceiptLink: { findMany } };
-      const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
-      const repository = new RfqEvidenceRepository({
-        client: { $transaction },
-      } as unknown as PrismaService);
-      const service = new RfqEvidenceService(repository, {
-        profile: parseProvinceProfile({
-          provinceId: 'test-province',
-          modules: ['procurement', 'rfq'],
-        }),
-      });
-      const read = (scope = where) =>
-        runWithContext(context({ organizationId: scope.organizationId }), () =>
-          service.chainOf(scope.rfqId),
-        );
+      const { read, $transaction } = setupRepository(findFirst, findMany);
 
       await expect(read()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
       expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({ where }));
