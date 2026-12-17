@@ -1,16 +1,34 @@
 import { notFound, redirect } from 'next/navigation';
 
-import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { PENDING_UNCHECKED_MESSAGE, isDemandStatus } from '@/lib/demand-commands';
+import {
+  Alert,
+  AppShell,
+  Button,
+  ButtonLink,
+  Field,
+  PageHeader,
+  TopBar,
+  controlClassName,
+} from '@/ui';
+import {
+  PENDING_UNCHECKED_MESSAGE,
+  PRODUCT_ID_PATTERN,
+  isDemandStatus,
+} from '@/lib/demand-commands';
+import { toPersianDigits } from '@/lib/format';
+import type { InContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-replay';
 import { fetchDemands, type DemandListQuery } from '@/server/demands';
+import { catalogueQuery, MAX_CATALOGUE_QUERY, searchCatalogueChoices } from '@/server/marketplace';
+import type { WebSession } from '@/server/session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { aggregationSettingAccess } from '@/server/rfq-discovery-policy';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { readUnresolved, releaseToken } from '@/server/unresolved-request';
+import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
@@ -32,6 +50,79 @@ function one(value: string | string[] | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+// Only a fresh submission may choose a new product. Keep the GET separate so the
+// demand's note, quantity, CSRF token and replay credentials never enter a URL.
+async function newDemand(
+  session: WebSession,
+  list: InContext<DemandListQuery>,
+  raw: string | string[] | undefined,
+): Promise<React.JSX.Element> {
+  const query = catalogueQuery.safeParse(raw);
+  const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
+  const products =
+    result?.kind === 'OK' ? result.data.items.filter(({ id }) => PRODUCT_ID_PATTERN.test(id)) : [];
+  return (
+    <>
+      <form
+        method="get"
+        action="/procurement/demands"
+        aria-label="جست‌وجوی کالا"
+        className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
+      >
+        <ContextField context={list.context} />
+        {list.status && <input type="hidden" name="status" value={list.status} />}
+        {list.cursor && <input type="hidden" name="cursor" value={list.cursor} />}
+        <Field key={query.data} label="نام یا کد کالا" required>
+          {(control) => (
+            <input
+              {...control}
+              type="search"
+              dir="auto"
+              name="q"
+              required
+              maxLength={MAX_CATALOGUE_QUERY}
+              defaultValue={query.data ?? ''}
+              className={controlClassName}
+            />
+          )}
+        </Field>
+        <Button type="submit">جست‌وجو در بازار</Button>
+      </form>
+      {raw !== undefined && !query.success && (
+        <Alert tone="warning">
+          نام یا کد کالا را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
+        </Alert>
+      )}
+      {result && result.kind !== 'OK' && (
+        <Alert tone="warning">
+          {result.kind === 'FORBIDDEN'
+            ? 'به فهرست بازار دسترسی ندارید.'
+            : 'دریافت فهرست بازار ممکن نشد.'}{' '}
+          می‌توانید شناسه کالا را دستی وارد کنید.
+        </Alert>
+      )}
+      {result?.kind === 'OK' && !products.length && (
+        <Alert tone="info">
+          کالایی برای ثبت نیاز پیدا نشد. نام دیگری را جست‌وجو کنید یا شناسه کالا را وارد کنید.
+        </Alert>
+      )}
+      {products.length > 0 && (
+        <div>
+          <ButtonLink href={demandsHref(list)} tone="secondary">
+            ورود دستی شناسه کالا
+          </ButtonLink>
+        </div>
+      )}
+      <DemandForm
+        key={query.data}
+        csrfToken={session.csrfToken}
+        submission={mintDemandSubmission(session)}
+        products={products}
+      />
+    </>
+  );
 }
 
 export default async function DemandsPage({
@@ -126,10 +217,7 @@ export default async function DemandsPage({
                   ) : null}
                 </>
               ) : (
-                <DemandForm
-                  csrfToken={session.csrfToken}
-                  submission={mintDemandSubmission(session)}
-                />
+                await newDemand(session, { ...query, context }, params.q)
               )}
             </div>
           }

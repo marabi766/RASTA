@@ -1,8 +1,9 @@
 'use client';
 
-import { useActionState, useEffect, useState } from 'react';
+import { useActionState, useEffect, useId, useState } from 'react';
 
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import type { CatalogueChoice } from '@/server/marketplace';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { IN_PROGRESS_WRITE_MESSAGE } from '@/lib/in-progress-write';
@@ -53,16 +54,19 @@ function valuesOf(state: DemandFormState): DemandFormValues {
 export function DemandForm({
   csrfToken,
   submission,
+  products = [],
 }: {
   csrfToken: string;
+  products?: readonly CatalogueChoice[];
   /**
    * Minted for this render and bound to this session — or, while a submission
    * is unresolved, that submission's own key and stamp from the server's record,
    * so a retry is the same request (`server/demand-replay.ts`).
    */
   submission: { readonly id: string; readonly replay: string };
-}) {
+}): React.JSX.Element {
   const [state, action, pending] = useActionState(submitDemandRequest, IDLE_DEMAND_FORM);
+  const choiceId = useId();
 
   const values = valuesOf(state);
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
@@ -75,6 +79,7 @@ export function DemandForm({
   // are disabled (so they post nothing) and the sent values travel hidden.
   const locked = state.kind === 'IN_PROGRESS';
   const closed = state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED';
+  const choosing = products.length > 0 && !locked && !closed && state.kind !== 'HELD';
 
   return (
     <form action={action} className="flex flex-col gap-4">
@@ -90,25 +95,66 @@ export function DemandForm({
           ))
         : null}
 
+      {choosing && (
+        <fieldset disabled={pending} className="grid min-w-0 gap-2">
+          <legend className="mb-2 font-medium">
+            کالای مورد نیاز را با بررسی کد و واحد آن انتخاب کنید
+          </legend>
+          {errors.productId && <Alert tone="warning">{errors.productId}</Alert>}
+          {products.map((product) => (
+            <label
+              key={product.id}
+              htmlFor={`${choiceId}-option-${product.id}`}
+              className="flex items-center gap-3 rounded-lg border border-border p-3 has-checked:bg-surface-sunken"
+            >
+              <input
+                id={`${choiceId}-option-${product.id}`}
+                type="radio"
+                aria-labelledby={`${choiceId}-text-${product.id}`}
+                name="productId"
+                value={product.id}
+                required
+                defaultChecked={values.productId === product.id}
+              />
+              <span
+                id={`${choiceId}-text-${product.id}`}
+                className="grid min-w-0 gap-1 wrap-anywhere"
+              >
+                <span>
+                  نام <IsolatedText>{product.name}</IsolatedText>
+                </span>
+                <span className="text-sm text-content-muted">
+                  کد <Identifier>{product.sku}</Identifier> ·{' '}
+                  <IsolatedText>{product.category}</IsolatedText> · واحد{' '}
+                  <IsolatedText>{product.unit}</IsolatedText> · شناسه{' '}
+                  <Identifier>{product.id}</Identifier>
+                </span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field
-          label="شناسه کالا"
-          required
-          error={errors.productId}
-          hint="شناسه کالا در بازار، به شکل PRD_…"
-        >
-          {(control) => (
-            <input
-              {...control}
-              name="productId"
-              defaultValue={values.productId}
-              dir="ltr"
-              autoComplete="off"
-              className={controlClassName}
-              disabled={locked}
-            />
-          )}
-        </Field>
+        {!choosing && (
+          <Field
+            label="شناسه کالا"
+            required
+            error={errors.productId}
+            hint="شناسه کالا در بازار، به شکل PRD_…"
+          >
+            {(control) => (
+              <input
+                {...control}
+                name="productId"
+                defaultValue={values.productId}
+                dir="ltr"
+                autoComplete="off"
+                className={controlClassName}
+                disabled={locked}
+              />
+            )}
+          </Field>
+        )}
 
         <Field label="مقدار" required error={errors.quantity} hint="عدد صحیح، به واحد پایه کالا.">
           {(control) => (
