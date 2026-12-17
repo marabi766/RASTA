@@ -208,13 +208,14 @@ const internalTokens = (env: AssetEnv): InternalTokenService =>
       // Q-128: document-service's deletion of a file an insurance claim holds a
       // reference to. Its own group and topic; the reference is marked, never removed.
       provide: DocumentRemovalConsumer,
-      inject: [ENV, LOGGER, AssetRepository, AssetService, DOCUMENT_LOOKUP],
+      inject: [ENV, LOGGER, AssetRepository, AssetService, DOCUMENT_LOOKUP, InsuranceService],
       useFactory: (
         env: AssetEnv,
         logger: Logger,
         repository: AssetRepository,
         assets: AssetService,
         lookup: DocumentLookup,
+        insurance: InsuranceService,
       ) =>
         new DocumentRemovalConsumer(
           (handler) =>
@@ -236,6 +237,7 @@ const internalTokens = (env: AssetEnv): InternalTokenService =>
           repository,
           assets,
           lookup,
+          insurance.insuranceEnabled,
         ),
     },
 

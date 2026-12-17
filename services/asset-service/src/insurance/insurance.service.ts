@@ -143,7 +143,7 @@ export class InsuranceService {
     return parsed.data;
   }
 
-  private get insuranceEnabled(): boolean {
+  get insuranceEnabled(): boolean {
     return this.profile?.modules.includes('insurance') === true;
   }
 
