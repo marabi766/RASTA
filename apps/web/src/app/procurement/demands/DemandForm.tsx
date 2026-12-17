@@ -54,9 +54,11 @@ function valuesOf(state: DemandFormState): DemandFormValues {
 export function DemandForm({
   csrfToken,
   submission,
+  aggregationProductId,
   products = [],
 }: {
   csrfToken: string;
+  aggregationProductId?: string;
   products?: readonly CatalogueChoice[];
   /**
    * Minted for this render and bound to this session — or, while a submission
@@ -140,13 +142,20 @@ export function DemandForm({
             label="شناسه کالا"
             required
             error={errors.productId}
-            hint="شناسه کالا در بازار، به شکل PRD_…"
+            hint={
+              aggregationProductId
+                ? 'کالای خرید تجمیعی انتخاب‌شده. پنجرهٔ تجمیع هنگام ثبت نیاز تعیین می‌شود.'
+                : 'شناسه کالا در بازار، به شکل PRD_…'
+            }
           >
             {(control) => (
               <input
                 {...control}
                 name="productId"
-                defaultValue={values.productId}
+                readOnly={aggregationProductId !== undefined}
+                defaultValue={
+                  locked ? values.productId : (aggregationProductId ?? values.productId)
+                }
                 dir="ltr"
                 autoComplete="off"
                 className={controlClassName}
