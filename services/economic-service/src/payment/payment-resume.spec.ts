@@ -1,4 +1,4 @@
-import { platformId, topUpJournal } from '../../test/payment-journal.fixture';
+import { platformId, refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import type { EconomicEnv } from '../config/env';
@@ -98,8 +98,20 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
         ),
     },
     journal: {
-      findMany: jest.fn(),
-      findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
+      findMany: jest
+        .fn()
+        .mockImplementation(async () =>
+          intent.transactionId
+            ? [
+                topUpJournal(
+                  organizationId,
+                  wallet.ledgerAccountId,
+                  intent.transactionId,
+                  'sample-journal',
+                ),
+              ]
+            : [],
+        ),
     },
   };
   const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
@@ -160,7 +172,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
       }),
     });
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
-    expect(tx.journal.findFirst).not.toHaveBeenCalled();
+    expect(tx.journal.findMany).not.toHaveBeenCalled();
     expect(lock).not.toHaveBeenCalled();
     expect(tx.paymentIntent.update).not.toHaveBeenCalled();
     expect(tx.transaction.create).not.toHaveBeenCalled();
@@ -278,7 +290,8 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
 
   it.each(['transaction', 'journal'] as const)('requires matching %s evidence', async (source) => {
     const f = retry(claim, 'CAPTURED');
-    f.tx[source].findFirst.mockResolvedValue(null);
+    if (source === 'journal') f.tx.journal.findMany.mockResolvedValue([]);
+    else f.tx.transaction.findFirst.mockResolvedValue(null);
     await rejected(f);
   });
 
@@ -297,7 +310,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: f.intent.id },
       select: { id: true },
     });
-    expect(f.tx.journal.findFirst).not.toHaveBeenCalled();
+    expect(f.tx.journal.findMany).not.toHaveBeenCalled();
   });
 
   it.each([null, '', 'UNKNOWN', CAPTURED_NOT_CREDITED, 'REFUND_UNKNOWN', 'private text'])(
@@ -311,7 +324,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
 
   it('does not save a recovery reply if the credit journal cannot be proved', async () => {
     const f = retry(claim, 'AUTHORIZED');
-    f.tx.journal.findFirst.mockResolvedValue(null);
+    f.tx.journal.findMany.mockResolvedValue([]);
     await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -360,24 +373,16 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       },
       select: { id: true },
     });
-    expect(f.tx.journal.findFirst).toHaveBeenCalledWith({
-      where: {
-        organizationId,
-        transactionId: f.intent.transactionId,
-        journalType: 'WALLET_TOP_UP',
-        reversesId: null,
-        entries: {
-          some: {
-            organizationId,
-            accountId: f.wallet.ledgerAccountId,
-            direction: 'CREDIT',
-            amountMinor: 2500n,
-            currency: 'IRR',
-          },
+    expect(f.tx.journal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId,
+          transactionId: f.intent.transactionId,
+          journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] },
         },
-      },
-      select: { id: true },
-    });
+        take: 3,
+      }),
+    );
     await expect(f.request()).resolves.toStrictEqual(result);
     expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
@@ -554,13 +559,16 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     balances: before,
   });
   f.provider.refund.mockResolvedValue({ outcome, providerReference: 'sample-reference' });
-  const reversal = { id: 'sample-reversal' };
+  const reversal = refundJournal(
+    source,
+    'sample-reversal',
+    'Refund of payment sample-intent: sample refund',
+  );
   f.ledger.reverse.mockResolvedValue(reversal);
-  f.tx.journal.findMany.mockImplementation(async () => [
-    { ...source, reversedBy: f.intent.status === 'REFUNDED' ? reversal : null },
-  ]);
-  f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
-    where.journalType === 'REVERSAL' ? reversal : { id: 'sample-journal' },
+  f.tx.journal.findMany.mockImplementation(async () =>
+    f.ledger.reverse.mock.calls.length
+      ? [{ ...source, reversedBy: { id: reversal.id } }, reversal]
+      : [source],
   );
   const request = (actor = creator, reason = 'sample refund') =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
@@ -646,6 +654,46 @@ const corruptSources = [
   },
 ];
 
+it.each(corruptSources)('rejects $defect when recovering a captured payment', async ({ rows }) => {
+  const f = retry('purged', 'CAPTURED');
+  f.tx.journal.findMany.mockResolvedValue(rows);
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  expect(f.provider.capture).not.toHaveBeenCalled();
+});
+
+it('keeps a confirmed refund unresolved when the posted clearing credit is wrong', async () => {
+  const f = refundRetry('REFUNDED');
+  const reversal = refundJournal(
+    source,
+    'sample-reversal',
+    'Refund of payment sample-intent: sample refund',
+  );
+  const [clearing, wallet] = reversal.entries;
+  f.tx.journal.findMany
+    .mockResolvedValueOnce([source])
+    .mockResolvedValueOnce([source])
+    .mockResolvedValue([
+      { ...source, reversedBy: { id: reversal.id } },
+      { ...reversal, entries: [{ ...clearing, accountId: 'other' }, wallet] },
+    ]);
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.ledger.reverse).toHaveBeenCalledTimes(1);
+  expect(f.intent.status).toBe('CAPTURED');
+  expect(f.intent.failureReason).toBe(REFUNDED_NOT_REVERSED);
+  expect(f.keys.updateMany).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.ledger.enqueue).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({
+      organizationId,
+      eventName: ECONOMIC_EVENTS.PAYMENT_REFUND_UNRECONCILED,
+    }),
+  );
+});
+
 function expectNoRecording(f: ReturnType<typeof refundRetry>): void {
   expect(f.release).not.toHaveBeenCalled();
   expect(f.ledger.reverse).not.toHaveBeenCalled();
@@ -659,8 +707,12 @@ it.each(corruptSources)('blocks $defect before a hold or provider dispatch', asy
   await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   expect(f.tx.journal.findMany).toHaveBeenCalledWith(
     expect.objectContaining({
-      where: { organizationId, transactionId: source.transactionId, journalType: 'WALLET_TOP_UP' },
-      take: 2,
+      where: {
+        organizationId,
+        transactionId: source.transactionId,
+        journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] },
+      },
+      take: 3,
     }),
   );
   expect(f.place).not.toHaveBeenCalled();
@@ -753,23 +805,23 @@ it('replays only the original refund snapshot after later wallet activity', asyn
   const { request, once, keys, row, wallet, tx, ledger } = refundRetry('REFUNDED');
   tx.journal.findMany.mockResolvedValueOnce([{ ...source, entries: [debit, credit] }]);
   const first = await request();
-  expect(tx.journal.findFirst).not.toHaveBeenCalled();
+  expect(tx.journal.findMany).toHaveBeenCalledTimes(3);
   expect(ledger.reverse).toHaveBeenCalledWith(
     tx,
     source.id,
     expect.any(String),
     expect.any(String),
   );
-  for (const phase of [1, 2]) {
+  for (const phase of [1, 2, 3]) {
     expect(tx.journal.findMany).toHaveBeenNthCalledWith(
       phase,
       expect.objectContaining({
         where: {
           organizationId,
           transactionId: source.transactionId,
-          journalType: 'WALLET_TOP_UP',
+          journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] },
         },
-        take: 2,
+        take: 3,
         select: expect.objectContaining({
           _count: { select: { entries: true } },
           entries: expect.objectContaining({

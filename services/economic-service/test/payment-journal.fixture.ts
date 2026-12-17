@@ -60,3 +60,22 @@ export function topUpJournal(
     entries: [credit, debit] as const,
   };
 }
+
+export function refundJournal(
+  source: TopUpJournal,
+  id: string,
+  reversalReason: string,
+): TopUpJournal {
+  const [credit, debit] = source.entries;
+  return {
+    ...source,
+    id,
+    journalType: 'REVERSAL',
+    reversesId: source.id,
+    reversalReason,
+    entries: [
+      { ...debit, direction: 'CREDIT' },
+      { ...credit, direction: 'DEBIT' },
+    ],
+  };
+}

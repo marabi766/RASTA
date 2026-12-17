@@ -185,7 +185,8 @@ async function settledTopUp(db: ExtendedPrismaClient, intent: PaymentIntent): Pr
 }
 
 const TOP_UP_LEGS = 2;
-const DETECT_DUPLICATE = 2;
+const REFUNDED_JOURNALS = 2;
+const DETECT_DUPLICATE = REFUNDED_JOURNALS + 1;
 
 export interface RefundSource {
   transactionId: string;
@@ -198,21 +199,14 @@ export interface RefundSource {
 
 // A reversal copies every leg. Count all legs, even ones outside the two
 // permitted owners, and never filter a malformed duplicate out of the search.
-export async function refundSource(
+function paymentJournals(
   db: ExtendedPrismaClient,
-  wallet: PaymentWallet & Pick<Wallet, 'ledgerAccountId'>,
-  intent: PaymentIntent,
-  provider: ProviderIdentity,
+  organizationId: string,
+  transactionId: string,
   platformId: string,
-  status: 'CAPTURED' | 'REFUNDED',
-): Promise<RefundSource> {
-  const { organizationId, amountMinor, currency } = intent;
-  if (organizationId !== getOrganizationId() || intent.status !== status || !platformId)
-    throw invalid();
-  terms(wallet, intent, provider);
-  const transactionId = await settledTopUp(db, intent);
-  const journals = await db.journal.findMany({
-    where: { organizationId, transactionId, journalType: 'WALLET_TOP_UP' },
+) {
+  return db.journal.findMany({
+    where: { organizationId, transactionId, journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] } },
     take: DETECT_DUPLICATE,
     select: {
       id: true,
@@ -239,36 +233,46 @@ export async function refundSource(
       },
     },
   });
-  const [journal] = journals;
+}
+
+type PaymentJournal = Awaited<ReturnType<typeof paymentJournals>>[number];
+
+function clearingAccount(
+  journal: PaymentJournal,
+  intent: PaymentIntent,
+  walletAccountId: string,
+  platformId: string,
+): string {
+  const { organizationId, currency, amountMinor } = intent;
   if (
-    journals.length !== 1 ||
-    !journal?.id ||
+    !journal.id ||
     journal.organizationId !== organizationId ||
-    journal.transactionId !== transactionId ||
-    journal.journalType !== 'WALLET_TOP_UP' ||
-    journal.reversesId !== null ||
-    journal.reversalReason !== null ||
-    (status === 'CAPTURED' ? journal.reversedBy !== null : !journal.reversedBy?.id) ||
+    journal.transactionId !== intent.transactionId ||
     journal._count.entries !== TOP_UP_LEGS ||
     journal.entries.length !== TOP_UP_LEGS
   )
     throw invalid();
 
-  const credit = journal.entries.find((entry) => entry.direction === 'CREDIT');
-  const debit = journal.entries.find((entry) => entry.direction === 'DEBIT');
+  const reversing = journal.journalType === 'REVERSAL';
+  const walletLeg = journal.entries.find(
+    (entry) => entry.direction === (reversing ? 'DEBIT' : 'CREDIT'),
+  );
+  const clearingLeg = journal.entries.find(
+    (entry) => entry.direction === (reversing ? 'CREDIT' : 'DEBIT'),
+  );
   if (
-    !credit ||
-    !debit ||
-    !credit.accountId ||
-    !debit.accountId ||
-    credit.accountId === debit.accountId ||
-    credit.organizationId !== organizationId ||
-    credit.accountId !== wallet.ledgerAccountId ||
-    credit.account.purpose !== 'WALLET' ||
-    credit.account.accountType !== PURPOSE_TYPE.WALLET ||
-    debit.organizationId !== platformId ||
-    debit.account.purpose !== 'PAYMENT_CLEARING' ||
-    debit.account.accountType !== PURPOSE_TYPE.PAYMENT_CLEARING ||
+    !walletLeg ||
+    !clearingLeg ||
+    !walletLeg.accountId ||
+    !clearingLeg.accountId ||
+    walletLeg.accountId === clearingLeg.accountId ||
+    walletLeg.organizationId !== organizationId ||
+    walletLeg.accountId !== walletAccountId ||
+    walletLeg.account.purpose !== 'WALLET' ||
+    walletLeg.account.accountType !== PURPOSE_TYPE.WALLET ||
+    clearingLeg.organizationId !== platformId ||
+    clearingLeg.account.purpose !== 'PAYMENT_CLEARING' ||
+    clearingLeg.account.accountType !== PURPOSE_TYPE.PAYMENT_CLEARING ||
     journal.entries.some(
       (entry) =>
         entry.account.organizationId !== entry.organizationId ||
@@ -278,41 +282,116 @@ export async function refundSource(
     )
   )
     throw invalid();
-  return {
-    transactionId,
-    journalId: journal.id,
-    walletAccountId: credit.accountId,
-    clearingAccountId: debit.accountId,
-    amountMinor,
-    currency,
-  };
+  return clearingLeg.accountId;
 }
 
-// Follow only owned records. No identifier from the stored body selects a row.
+interface PaymentEvidence extends RefundSource {
+  reversalJournalId: string | null;
+}
+
+// Read both headers together, without using ids or balances from the receipt.
+// Holds and releases on the same transaction have their own journal types.
+async function journalEvidence(
+  db: ExtendedPrismaClient,
+  intent: PaymentIntent,
+  transactionId: string,
+  walletAccountId: string,
+  platformId: string,
+  refunded: boolean,
+  reason?: string,
+): Promise<PaymentEvidence> {
+  const journals = await paymentJournals(db, intent.organizationId, transactionId, platformId);
+  const original = journals.find((journal) => journal.journalType === 'WALLET_TOP_UP');
+  if (
+    journals.length !== (refunded ? REFUNDED_JOURNALS : 1) ||
+    !original ||
+    original.reversesId !== null ||
+    original.reversalReason !== null
+  )
+    throw invalid();
+  const clearingAccountId = clearingAccount(original, intent, walletAccountId, platformId);
+  const source = {
+    transactionId,
+    journalId: original.id,
+    walletAccountId,
+    clearingAccountId,
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
+  };
+  if (!refunded) {
+    if (original.reversedBy !== null) throw invalid();
+    return { ...source, reversalJournalId: null };
+  }
+
+  const reversal = journals.find((journal) => journal.journalType === 'REVERSAL');
+  const prefix = refundReason(intent.id, '');
+  if (
+    !reversal ||
+    reversal.id === original.id ||
+    original.reversedBy?.id !== reversal.id ||
+    reversal.reversesId !== original.id ||
+    reversal.reversedBy !== null ||
+    !reversal.reversalReason?.startsWith(prefix) ||
+    !reversal.reversalReason.slice(prefix.length).trim() ||
+    (reason !== undefined && reversal.reversalReason !== refundReason(intent.id, reason)) ||
+    clearingAccount(reversal, intent, walletAccountId, platformId) !== clearingAccountId
+  )
+    throw invalid();
+  return { ...source, reversalJournalId: reversal.id };
+}
+
 export async function captureEvidence(
   db: ExtendedPrismaClient,
-  wallet: Pick<Wallet, 'ledgerAccountId'>,
+  wallet: PaymentWallet & Pick<Wallet, 'ledgerAccountId'>,
   intent: PaymentIntent,
-): Promise<{
-  transactionId: string;
-  journalId: string;
-  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
-}> {
-  const { organizationId, amountMinor, currency } = intent;
+  provider: ProviderIdentity,
+  platformId: string,
+  status: 'CAPTURED' | 'REFUNDED',
+  reason?: string,
+): Promise<PaymentEvidence> {
+  if (
+    intent.organizationId !== getOrganizationId() ||
+    intent.status !== status ||
+    !platformId ||
+    (status === 'REFUNDED' && !intent.refundedAt)
+  )
+    throw invalid();
+  terms(wallet, intent, provider);
   const transactionId = await settledTopUp(db, intent);
-  const leg = { organizationId, accountId: wallet.ledgerAccountId, amountMinor, currency };
-  const journal = await db.journal.findFirst({
-    where: {
-      organizationId,
-      transactionId,
-      journalType: 'WALLET_TOP_UP',
-      reversesId: null,
-      entries: { some: { ...leg, direction: 'CREDIT' } },
-    },
-    select: { id: true },
-  });
-  if (!journal) throw invalid();
-  return { transactionId, journalId: journal.id, leg };
+  return journalEvidence(
+    db,
+    intent,
+    transactionId,
+    wallet.ledgerAccountId,
+    platformId,
+    status === 'REFUNDED',
+    reason,
+  );
+}
+
+export async function assertPostedRefund(
+  db: ExtendedPrismaClient,
+  intent: PaymentIntent,
+  source: RefundSource,
+  platformId: string,
+  reversalId: string,
+  reason: string,
+): Promise<void> {
+  const posted = await journalEvidence(
+    db,
+    intent,
+    source.transactionId,
+    source.walletAccountId,
+    platformId,
+    true,
+    reason,
+  );
+  if (
+    posted.journalId !== source.journalId ||
+    posted.clearingAccountId !== source.clearingAccountId ||
+    posted.reversalJournalId !== reversalId
+  )
+    throw invalid();
 }
 
 export async function replayTopUp(
@@ -320,6 +399,7 @@ export async function replayTopUp(
   wallet: Wallet,
   dto: TopUpDto,
   provider: ProviderIdentity,
+  platformId: string,
 ): Promise<PaymentReplay<TopUpResult>> {
   const { idempotencyKey } = dto;
   const intent = await db.paymentIntent.findUnique({
@@ -344,7 +424,14 @@ export async function replayTopUp(
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
   const payment = terms(wallet, intent, provider);
-  const { transactionId, journalId } = await captureEvidence(db, wallet, intent);
+  const { transactionId, journalId } = await captureEvidence(
+    db,
+    wallet,
+    intent,
+    provider,
+    platformId,
+    intent.status,
+  );
   return (body, verified) => ({
     ...payment,
     status: 'CAPTURED',
@@ -367,36 +454,20 @@ export async function replayRefund(
   // Terminal refusals are projected separately by the store and have no reversal.
   if (!hasResponse) return undefined;
   if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
-  const { transactionId, journalId } = await refundSource(
+  const { reversalJournalId } = await captureEvidence(
     db,
     wallet,
     intent,
     provider,
     platformId,
     'REFUNDED',
+    reason,
   );
-  const leg = {
-    organizationId: intent.organizationId,
-    accountId: wallet.ledgerAccountId,
-    amountMinor: intent.amountMinor,
-    currency: intent.currency,
-  };
-  const reversal = await db.journal.findFirst({
-    where: {
-      organizationId: intent.organizationId,
-      transactionId,
-      journalType: 'REVERSAL',
-      reversesId: journalId,
-      reversalReason: refundReason(intent.id, reason),
-      entries: { some: { ...leg, direction: 'DEBIT' } },
-    },
-    select: { id: true },
-  });
-  if (!reversal) throw invalid();
+  if (!reversalJournalId) throw invalid();
   const { refundedAt } = intent;
   return (body, verified) => ({
     ...payment,
-    reversalJournalId: reversal.id,
+    reversalJournalId,
     refundedAt,
     balances: balances(body, verified),
   });

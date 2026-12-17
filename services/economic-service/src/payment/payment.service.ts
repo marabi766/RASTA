@@ -31,7 +31,7 @@ import {
   matchesPaymentProvider,
   topUpRequestHash,
   refundReason,
-  refundSource,
+  assertPostedRefund,
   type RefundSource,
   replayTopUp,
   replayRefund,
@@ -468,7 +468,13 @@ export class PaymentService {
 
   async topUpReplay(walletId: string, dto: TopUpDto): Promise<PaymentReplay<TopUpResult>> {
     const wallet = await this.ownWallet(walletId);
-    return replayTopUp(this.prisma.client, wallet, dto, this.provider);
+    return replayTopUp(
+      this.prisma.client,
+      wallet,
+      dto,
+      this.provider,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+    );
   }
 
   async refundReplay(
@@ -505,7 +511,14 @@ export class PaymentService {
       );
     }
     const wallet = await this.lockCaptureWallet(tx, target);
-    const { transactionId, journalId } = await captureEvidence(tx, wallet, intent);
+    const { transactionId, journalId } = await captureEvidence(
+      tx,
+      wallet,
+      intent,
+      this.provider,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+      'CAPTURED',
+    );
     return {
       paymentIntentId: intent.id,
       transactionId,
@@ -802,7 +815,14 @@ export class PaymentService {
         });
 
         this.assertCaptureTarget(updated, target);
-        const evidence = await captureEvidence(tx, locked, updated);
+        const evidence = await captureEvidence(
+          tx,
+          locked,
+          updated,
+          this.provider,
+          this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+          'CAPTURED',
+        );
         if (
           updated.status !== 'CAPTURED' ||
           evidence.transactionId !== transactionId ||
@@ -1037,7 +1057,7 @@ export class PaymentService {
       // wallet is active again. Returning a declined refund's hold, above,
       // moves money back *into* the wallet and is still allowed.
       if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(intentId, wallet);
-      const source = await refundSource(
+      const source = await captureEvidence(
         tx,
         wallet,
         row,
@@ -1222,7 +1242,7 @@ export class PaymentService {
     if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(row.id, wallet);
     // The provider call ran outside the locks. Re-prove the source even on
     // reconciliation, which has no in-memory snapshot from the request.
-    const source = await refundSource(
+    const source = await captureEvidence(
       tx,
       wallet,
       row,
@@ -1262,12 +1282,20 @@ export class PaymentService {
       refundReason(row.id, reason),
       actor,
     );
+    await assertPostedRefund(
+      tx,
+      row,
+      source,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+      reversal.id,
+      reason,
+    );
 
     const balances = await this.walletRepository.recomputeFromLedger(tx, wallet);
 
     const refundedAt = new Date();
     await tx.paymentIntent.update({
-      where: { id: row.id },
+      where: { id: row.id, organizationId: row.organizationId },
       // Resolved: the marker does not outlive the refund it described.
       data: { status: 'REFUNDED', refundedAt, failureReason: null },
     });
