@@ -6,6 +6,7 @@ import { confirmsReview } from './opening-proof';
 import type { RfqChain } from './rfq-evidence.client';
 import { ERROR_CODES, type ErrorCode } from '@rasta/contracts';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { compareActors, currentActor, getContext, RastaError } from '@rasta/nest-common';
 import { ProcurementAccess, assertOwnedBy } from '../access/access';
@@ -452,7 +453,16 @@ export class RfqOpeningService {
         }
         if (!evidence) integrityFailure();
         verifyEnvelopes(this.keys, locked, current, audit);
+        // Opening may change only these three fields of the locked RFQ.
+        const expected = {
+          ...locked,
+          status: 'EVALUATING',
+          version: locked.version + 1,
+          updatedAt: now,
+        };
         const moved = await this.repository.moveRfq(tx, locked, 'EVALUATING', { updatedAt: now });
+        if (!isDeepStrictEqual(moved, expected))
+          throw RastaError.internal('Persisted RFQ opening is inconsistent');
         const confirmation = {
           actorId: actor.userId,
           quotationCount: current.filter((row) => row.status === 'SUBMITTED').length,

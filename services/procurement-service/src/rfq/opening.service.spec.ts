@@ -6,7 +6,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
-import type { IdempotencyKey } from '../generated/prisma';
+import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import { recordWithdrawal, withdrawalScope } from '../quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../quotation/sealing';
 import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../shared/idempotency';
@@ -94,16 +94,25 @@ function fixture(forge = false) {
   const rfq = {
     id,
     organizationId,
+    aggregationId: 'AGG_' + '5'.repeat(26),
+    productId: 'PRD_' + '6'.repeat(26),
+    procurementNature: 'INQUIRY',
+    totalQuantity: 10,
+    invitationCount: 1,
     criteriaCount: issued.length,
     criteriaDigest: criteriaDigest(issued),
     status: 'CLOSED',
     closedAt,
+    closedBy: null,
     issuedAt: receivedAt,
+    issuedBy: first,
+    issuedCorrelationId: 'sample-issue',
     quotationClosingAt: closedAt,
     updatedAt: closedAt,
     cancelledAt: null as Date | null,
     version: 2,
     keyId,
+    publicKeyPem: pair.publicKeyPem,
     kekId: wrapped.kekId,
     wrapNonce: wrapped.nonce,
     wrapTag: wrapped.tag,
@@ -215,13 +224,13 @@ function fixture(forge = false) {
     quotation: { findMany: jest.fn().mockResolvedValue([row]) },
     quotationReceipt: { findMany: jest.fn().mockResolvedValue(local) },
   };
-  const lockRfq = jest.fn().mockResolvedValue(rfq);
+  const lockRfq = jest.fn((): typeof rfq => ({ ...rfq, wrapTag: Buffer.from(rfq.wrapTag) }));
   const moveRfq = jest
     .fn()
     .mockImplementation((_tx, _rfq, _status, { updatedAt }: { updatedAt: Date }) =>
       Object.assign(rfq, {
         status: 'EVALUATING',
-        updatedAt,
+        updatedAt: new Date(updatedAt),
         version: rfq.version + 1,
       }),
     );
@@ -235,6 +244,10 @@ function fixture(forge = false) {
   );
   const targets = new Map<string, string>();
   const saved = new Map<string, OpeningResult>();
+  const complete = jest.fn(async (key: string, value: OpeningResult, target?: string) => {
+    if (target) targets.set(key, target);
+    return value;
+  });
   const execute = async (
     _endpoint: string,
     { key }: IdempotentRequest,
@@ -246,10 +259,7 @@ function fixture(forge = false) {
     if (saved.has(key)) return { result: await guard.project(saved.get(key), targets.get(key)) };
     const result = await work({
       hold: jest.fn(),
-      complete: async (_tx, value, target) => {
-        if (target) targets.set(key, target);
-        return value;
-      },
+      complete: (_tx, value, target) => complete(key, value, target),
     });
     saved.set(key, result);
     return { result };
@@ -358,6 +368,7 @@ function fixture(forge = false) {
     repository,
     call,
     accessKey,
+    complete,
     propose,
     withdraw,
     sign,
@@ -623,6 +634,59 @@ describe('RFQ opening', () => {
       expect(f.enqueue).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each<[string, Partial<Rfq>]>([
+    ['RFQ', { id: 'RFQ_' + '7'.repeat(26) }],
+    ['tenant', { organizationId: supplier }],
+    ['aggregation', { aggregationId: 'AGG_' + '8'.repeat(26) }],
+    ['product', { productId: 'PRD_' + '9'.repeat(26) }],
+    ['nature', { procurementNature: 'RFP' }],
+    ['quantity', { totalQuantity: 11 }],
+    ['invitation count', { invitationCount: 2 }],
+    ['criteria count', { criteriaCount: issued.length + 1 }],
+    ['criteria digest', { criteriaDigest: 'a'.repeat(64) }],
+    ['deadline', { quotationClosingAt: receivedAt }],
+    ['issue time', { issuedAt: closedAt }],
+    ['issuer', { issuedBy: second }],
+    ['issue correlation', { issuedCorrelationId: 'sample-other' }],
+    ['close time', { closedAt: null }],
+    ['closer', { closedBy: second }],
+    ['key ID', { keyId: 'RFK_2' }],
+    ['public key', { publicKeyPem: 'sample-other' }],
+    ['KEK', { kekId: 'v2' }],
+    ['nonce', { wrapNonce: Buffer.alloc(12) }],
+    ['tag', { wrapTag: Buffer.alloc(16) }],
+    ['wrapped key', { wrappedPrivateKey: Buffer.alloc(1) }],
+    ['cancellation', { cancelledAt: openingTime }],
+    ['state', { status: 'CLOSED' }],
+    ['stale version', { version: 2 }],
+    ['skipped version', { version: 4 }],
+    ['transaction time', { updatedAt: new Date(atOffset(1)) }],
+    ['invalid timestamp', { updatedAt: new Date(NaN) }],
+  ])('rejects a mismatched opening reload before confirmation: %s', async (_field, change) => {
+    const f = fixture();
+    const proposal = await f.propose();
+    f.moveRfq.mockResolvedValueOnce({
+      ...f.rfq,
+      status: 'EVALUATING',
+      version: f.rfq.version + 1,
+      updatedAt: new Date(openingTime),
+      ...change,
+    });
+    f.enqueue.mockClear();
+    f.complete.mockClear();
+    await expect(f.call(second, proposal)).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Persisted RFQ opening is inconsistent',
+    });
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.tx.idempotencyKey.createMany).not.toHaveBeenCalled();
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.saved.has('confirm-key')).toBe(false);
+  });
 
   it('refuses opening confirmation if qualification evidence is incomplete', async () => {
     const f = fixture();
@@ -1189,6 +1253,10 @@ describe('RFQ opening', () => {
     expect(await f.call(second, proposal)).toEqual(result);
     expect(f.unwrap).toHaveBeenCalledTimes(1);
     expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.complete).toHaveBeenCalledTimes(2);
+    expect(f.complete).toHaveBeenLastCalledWith('confirm-key', result, proposal.salt);
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(2);
+    expect(f.tx.idempotencyKey.createMany).toHaveBeenCalledTimes(1);
     expect(f.enqueue).toHaveBeenCalledTimes(2);
     expect(f.enqueue).toHaveBeenLastCalledWith(
       f.tx,
