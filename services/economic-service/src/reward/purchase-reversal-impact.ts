@@ -7,6 +7,34 @@ type PurchaseReversalImpact = {
   members: MemberImpact[];
   awaitingGrants: { userId: string; ruleId: string }[];
 };
+type PurchaseReversalSummary = {
+  status: PurchaseReversalStatus;
+  matchedGrossPoints: bigint;
+  affectedMemberCount: number;
+  outstandingFrozenGrantCount: number;
+};
+
+/**
+ * Internal order review from one authorized snapshot. Count only members with
+ * matched grants. Even after partial application, gross points are the original
+ * grant values, with no allocation, debit or valuation of outstanding rules.
+ */
+export async function readPurchaseReversalSummary(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+): Promise<PurchaseReversalSummary | null> {
+  const impact = await readPurchaseReversalImpact(db, organizationId, orderId, settlementId);
+  if (!impact) return null;
+
+  return {
+    status: impact.status,
+    matchedGrossPoints: impact.members.reduce((total, member) => total + member.points, 0n),
+    affectedMemberCount: impact.members.length,
+    outstandingFrozenGrantCount: impact.awaitingGrants.length,
+  };
+}
 
 /**
  * Internal review only. Points are the face value of the matched grants, never

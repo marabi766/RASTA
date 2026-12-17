@@ -1,5 +1,8 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { readPurchaseReversalImpact } from './purchase-reversal-impact';
+import {
+  readPurchaseReversalImpact,
+  readPurchaseReversalSummary,
+} from './purchase-reversal-impact';
 
 const buyer = 'test-buyer';
 const principal = createSystemContext({
@@ -34,6 +37,9 @@ describe('internal purchase reversal impact', () => {
     const read = (): ReturnType<typeof readPurchaseReversalImpact> =>
       readPurchaseReversalImpact(db, buyer, 'test-order', 'test-settlement');
     await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
+    const summary = (): ReturnType<typeof readPurchaseReversalSummary> =>
+      readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement');
+    await expect(caller ? runWithContext(caller, summary) : summary()).resolves.toBeNull();
     expect(db.$queryRaw).not.toHaveBeenCalled();
   });
 
@@ -89,5 +95,39 @@ describe('internal purchase reversal impact', () => {
       ),
     ).resolves.toStrictEqual(expected);
     expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('internal order reversal summary', () => {
+  it.each([
+    [evidence, 4_294_967_301n, 2, 1],
+    [{ ...evidence, grants: [] }, 0n, 0, 2],
+    [{ ...evidence, evaluation: null }, 4_294_967_301n, 2, 0],
+  ] as const)(
+    'returns only totals from a single snapshot (case %#)',
+    async (row, points, count, waiting) => {
+      const db = { $queryRaw: jest.fn().mockResolvedValue([row]) };
+      await expect(
+        runWithContext(principal, () =>
+          readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement'),
+        ),
+      ).resolves.toStrictEqual({
+        status: 'PENDING',
+        matchedGrossPoints: points,
+        affectedMemberCount: count,
+        outstandingFrozenGrantCount: waiting,
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refuses a conflicting replay instead of reporting a zero total', async () => {
+    const conflict = { ...evidence, grants: [first, { ...first, points: 1 }] };
+    const db = { $queryRaw: jest.fn().mockResolvedValue([conflict]) };
+    await expect(
+      runWithContext(principal, () =>
+        readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement'),
+      ),
+    ).resolves.toBeNull();
   });
 });
