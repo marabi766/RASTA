@@ -3,7 +3,7 @@ import type { ProvinceProfileInput } from '../config/province-profile';
 import type { AccountPurpose } from '../generated/prisma';
 import { isPlatformPurpose } from '../ledger/accounts';
 import { SettlementController } from '../settlement/settlement.controller';
-import { SettlementService } from '../settlement/settlement.service';
+import { SettlementService, type SettlementRow } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { toTransactionDetailView } from '../shared/views';
 import { createTransactionSchema } from './dto';
@@ -1134,8 +1134,9 @@ describe('settlement receipt', () => {
     setup.expectNoEffects();
   });
 
-  it('binds a fresh response and retries without another journal or reward', async () => {
-    const { setup, transaction, journal, settlement, commission, replay } = receipt();
+  function freshSettlement() {
+    const fixture = receipt();
+    const { setup, transaction, journal, commission } = fixture;
     const { wallets, walletRepository, ledger, commissions, claim, tx } = setup;
     const recipient = { id: 'WAL_2', organizationId: payee };
     wallets.resolveCounterpartyWallet.mockResolvedValue(recipient);
@@ -1152,6 +1153,10 @@ describe('settlement receipt', () => {
       organizationId: ledger.ownerOf(purpose, org),
     }));
     ledger.post.mockResolvedValue({ id: journal.id });
+    tx.settlement.create.mockImplementation(({ data }: { data: SettlementRow }) => ({
+      ...data,
+      settledAt: new Date(data.settledAt),
+    }));
     setup.repository.transition.mockResolvedValue(1);
     claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'claim-token' });
     Object.assign(transaction, {
@@ -1162,6 +1167,90 @@ describe('settlement receipt', () => {
       commission: null,
       settledAt: null,
     });
+    return fixture;
+  }
+
+  it('refuses a different transaction under lock before posting', async () => {
+    const { setup } = freshSettlement();
+    setup.repository.lockForUpdate.mockResolvedValueOnce({ ...setup.row, id: 'TX_2' });
+    await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(setup.repository.lockForUpdate).toHaveBeenCalledWith(setup.tx, id);
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    ['missing row', null],
+    ['id', { id: 'STL_OTHER' }],
+    ['transaction', { transactionId: 'TX_2' }],
+    ['journal', { journalId: 'JRN_2' }],
+    ['owner', { organizationId: 'ORG-OTHER' }],
+    ['payer', { payerOrganizationId: payee }],
+    ['payee', { payeeOrganizationId: payer }],
+    ['acting organization', { actingOrganizationId: 'ORG-OTHER' }],
+    ['legacy acting organization', { actingOrganizationId: null }],
+    ['actor', { settledBy: 'USR_OTHER' }],
+    ['currency', { currency: 'USD' }],
+    ['gross', { grossAmountMinor: 1001n }],
+    ['commission', { commissionAmountMinor: 101n }],
+    ['net', { netAmountMinor: 899n }],
+    ['balanced but repriced', { commissionAmountMinor: 101n, netAmountMinor: 899n }],
+    ['missing timestamp', { settledAt: null }],
+    ['malformed timestamp', { settledAt: 'invalid' }],
+    ['invalid date', { settledAt: new Date(NaN) }],
+  ] as const)(
+    'rejects inconsistent settlement creation (%s) before completion',
+    async (_, patch) => {
+      const { setup } = freshSettlement();
+      const { tx, repository, ledger, grantFor } = setup;
+      tx.settlement.create.mockImplementationOnce(({ data }: { data: SettlementRow }) =>
+        patch === null ? null : { ...data, ...patch },
+      );
+      await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Inconsistent settlement evidence',
+      });
+      expect(tx.settlement.create).toHaveBeenCalledTimes(1);
+      expect(repository.transition).not.toHaveBeenCalled();
+      expect(ledger.enqueue).not.toHaveBeenCalled();
+      expect(tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(grantFor).not.toHaveBeenCalled();
+      expect(setup.release).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects a timestamp changed in place by one millisecond', async () => {
+    const { setup } = freshSettlement();
+    setup.tx.settlement.create.mockImplementationOnce(({ data }: { data: SettlementRow }) => {
+      data.settledAt.setTime(data.settledAt.getTime() + 1);
+      return data;
+    });
+    await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(setup.repository.transition).not.toHaveBeenCalled();
+    expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('records delegated authority separately from the payer on creation', async () => {
+    const { setup } = freshSettlement();
+    setup.hierarchy.withinVersion.mockResolvedValue({ hierarchyVersion: 1 });
+    await runWithContext(union, setup.settle);
+    expect(setup.tx.settlement.create.mock.calls[0]![0].data).toMatchObject({
+      organizationId: payer,
+      payerOrganizationId: payer,
+      payeeOrganizationId: payee,
+      actingOrganizationId: union.organizationId,
+      settledBy: union.userId,
+    });
+    expect(setup.repository.transition).toHaveBeenCalledTimes(1);
+    expect(setup.ledger.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds a fresh response and retries without another journal or reward', async () => {
+    const { setup, transaction, journal, settlement, commission, replay } = freshSettlement();
+    const { tx, ledger } = setup;
     const first = await runWithContext(saga, setup.settle);
     const { responseBody, claimToken } = tx.idempotencyKey.updateMany.mock.calls[0]![0].data;
     expect(claimToken).toMatch(/^claim-token:/);
@@ -1187,6 +1276,27 @@ describe('settlement receipt', () => {
       code: 'INTERNAL_ERROR',
     });
     expect(ledger.post).toHaveBeenCalledTimes(1);
+    expect(tx.settlement.create).toHaveBeenCalledTimes(1);
+    expect(setup.repository.transition).toHaveBeenCalledTimes(1);
+    expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+    expect(ledger.enqueue).toHaveBeenCalledWith(tx, {
+      eventName: 'SETTLEMENT_COMPLETED',
+      aggregateId: settlement.id,
+      organizationId: payer,
+      payload: {
+        settlementId: settlement.id,
+        transactionId: id,
+        organizationId: payer,
+        payerOrganizationId: payer,
+        payeeOrganizationId: payee,
+        journalId: journal.id,
+        grossAmountMinor: '1000',
+        commissionAmountMinor: '100',
+        netAmountMinor: '900',
+        currency: 'IRR',
+        settledAt: settlement.settledAt.toISOString(),
+      },
+    });
     expect(setup.grantFor).toHaveBeenCalledTimes(1);
     expect(tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     expect(setup.release).not.toHaveBeenCalled();
