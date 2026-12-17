@@ -29,7 +29,7 @@ const operations = Object.keys(proofs) as Operation[];
 type Row = Record<string, unknown>;
 
 // Exercise the controllers, claim, transactional completion, replay and HTTP projection together.
-// Only the persistence adapter and the underlying return transition are simulated.
+// Simulate persistence, domain operations, replay permissions and saga dispatch.
 function harness(op: Operation | 'PLACE', changes: Row = {}) {
   const org =
     op === 'PLACE'
@@ -140,6 +140,8 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
 // Model the parts controller's spread. Its own proof is opaque to the core signer.
 const returnProof = 'a'.repeat(64);
 const decorate = (value: object): object => ({ ...value, returnProof });
+const placementProof = 'b'.repeat(64);
+const copyPlacement = (value: object): object => ({ ...value, placementProof });
 
 it.each(operations)(
   'preserves both proofs for %s on creation and authorized replay',
@@ -176,17 +178,20 @@ it('refuses to sign a changed controller copy', async () => {
   ).rejects.toThrow('Invalid write completion');
 });
 
-it('rejects an unused completion copied from a previous request even on an authorized retry', async () => {
-  const { invoke } = harness('AUTHORIZE');
-  let captured: object = {};
-  await expect(
-    invoke(undefined, (value) => {
-      captured = decorate(value);
-      throw new Error('interrupted');
-    }),
-  ).rejects.toThrow('interrupted');
-  await expect(invoke(undefined, () => captured)).rejects.toThrow('Invalid write completion');
-});
+it.each(['AUTHORIZE', 'PLACE'] as const)(
+  'rejects an unused %s completion from a previous request even on an authorized retry',
+  async (op) => {
+    const { invoke } = harness(op);
+    let captured: object = {};
+    await expect(
+      invoke(undefined, (value) => {
+        captured = op === 'PLACE' ? copyPlacement(value) : decorate(value);
+        throw new Error('interrupted');
+      }),
+    ).rejects.toThrow('interrupted');
+    await expect(invoke(undefined, () => captured)).rejects.toThrow('Invalid write completion');
+  },
+);
 
 it.each(operations)(
   'binds %s once and rechecks access before signing a genuine replay',
@@ -264,24 +269,66 @@ it.each(['REQUEST', 'CANCEL'] as const)(
   },
 );
 
-it('signs the placement on first delivery and authorized replay without storing a bearer or proof', async () => {
-  const { invoke, work, view, stored, guard, idempotencyKey } = harness('PLACE');
-  const expected = { ...view, receiptProof: placement.proof };
-  await expect(invoke()).resolves.toEqual(expected);
+it('signs the direct placement and refuses replay under a different organization', async () => {
+  const { invoke, work } = harness('PLACE');
+  await expect(invoke()).resolves.toStrictEqual({
+    ...placement.view,
+    receiptProof: placement.proof,
+  });
+  await expect(invoke(undefined, copyPlacement, undefined, 'ORG-OTHER')).rejects.toThrow();
+  expect(work).toHaveBeenCalledTimes(1);
+});
+
+it('signs the copied placement on first delivery and authorized replay without storing either proof', async () => {
+  const { invoke, refreshed, work, view, stored, guard, idempotencyKey } = harness('PLACE');
+  const expected = { ...view, placementProof, receiptProof: placement.proof };
+  await expect(invoke(undefined, copyPlacement)).resolves.toStrictEqual(expected);
   expect(stored().responseBody).toEqual({
     ...view,
     binding: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
-  await expect(invoke()).resolves.toEqual(expected);
-  await expect(invoke('refreshed')).resolves.toMatchObject({
-    receiptProof: expect.not.stringMatching(placement.proof),
+  await expect(invoke(undefined, copyPlacement)).resolves.toStrictEqual(expected);
+  await expect(invoke(refreshed, copyPlacement)).resolves.toStrictEqual({
+    ...expected,
+    receiptProof: placement.refreshedProof,
+  });
+  await expect(invoke(refreshed, copyPlacement, 'other-actor')).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
   });
   guard.mockRejectedValueOnce(new Error('access revoked'));
-  await expect(invoke()).rejects.toThrow('access revoked');
+  await expect(invoke(refreshed, copyPlacement)).rejects.toThrow('access revoked');
   expect(guard).toHaveBeenCalledWith(view.id, 'place');
   expect(guard).toHaveBeenCalledTimes(3);
   expect(work).toHaveBeenCalledTimes(1);
   expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+});
+
+it('refuses repriced copies and recovers the original placement on same-key retry', async () => {
+  const { invoke, work } = harness('PLACE');
+  const totalAmountMinor = '27021597764222982';
+  await expect(
+    invoke(undefined, (value) => ({
+      ...copyPlacement(value),
+      totalAmountMinor,
+      lines: [
+        {
+          ...placement.view.lines[0],
+          unitPriceMinor: '9007199254740994',
+          lineTotalMinor: totalAmountMinor,
+        },
+      ],
+    })),
+  ).rejects.toThrow('Invalid write completion');
+  await expect(invoke()).resolves.toStrictEqual({
+    ...placement.view,
+    receiptProof: placement.proof,
+  });
+  expect(work).toHaveBeenCalledTimes(1);
+});
+
+it('does not allow return metadata on a placement copy', async () => {
+  const { invoke } = harness('PLACE');
+  await expect(invoke(undefined, decorate)).rejects.toThrow('Invalid write completion');
 });
 
 it.each([

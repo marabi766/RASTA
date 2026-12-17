@@ -14,34 +14,34 @@ import {
 import { getContext, getOrganizationId, RastaError, type RequestContext } from '@rasta/nest-common';
 import { map, type Observable } from 'rxjs';
 
-// Only a verified completion is eligible for signing. Neither the stored digest
-// nor the credential is a serializable property of the returned view.
-const placements = new WeakMap<object, string>();
-
 // An enumerable symbol survives the parts controller's object spread, but never JSON.
 // Only the opaque handle travels with the view. A copy cannot change the confirmed
 // response, move to another authenticated request or authorize a second emission.
-const returnHandle = Symbol('return completion');
-const returns = new WeakMap<
+const completionHandle = Symbol('write completion');
+const completions = new WeakMap<
   object,
-  { request: RequestContext; binding: string; snapshot: string }
+  {
+    request: RequestContext;
+    binding: string;
+    snapshot: string;
+    controllerProof: 'placementProof' | 'returnProof';
+  }
 >();
 
-function consumeReturn(value: object & { [returnHandle]: unknown }): {
+function consumeCompletion(value: object & { [completionHandle]: unknown }): {
   binding: string;
   view: object;
 } {
-  const { [returnHandle]: handle, ...view } = value;
+  const { [completionHandle]: handle, ...view } = value;
   if (!handle || typeof handle !== 'object') throw RastaError.internal('Invalid write completion');
-  const evidence = returns.get(handle);
-  returns.delete(handle);
+  const evidence = completions.get(handle);
+  completions.delete(handle);
+  if (!evidence || evidence.request !== getContext()) {
+    throw RastaError.internal('Invalid write completion');
+  }
   const original = { ...view };
-  Reflect.deleteProperty(original, 'returnProof');
-  if (
-    !evidence ||
-    evidence.request !== getContext() ||
-    evidence.snapshot !== JSON.stringify(original)
-  ) {
+  Reflect.deleteProperty(original, evidence.controllerProof);
+  if (evidence.snapshot !== JSON.stringify(original)) {
     throw RastaError.internal('Invalid write completion');
   }
   return { binding: evidence.binding, view };
@@ -95,13 +95,14 @@ export class WriteCompletion {
     }
     const result = { ...view };
     if ('binding' in result) Reflect.deleteProperty(result, 'binding');
-    if (this.endpoint === ORDER_PLACEMENT) {
-      placements.set(result, binding);
-      return result;
-    }
     const handle = Object.freeze({});
-    returns.set(handle, { request: getContext(), binding, snapshot: JSON.stringify(result) });
-    return Object.assign(result, { [returnHandle]: handle });
+    completions.set(handle, {
+      request: getContext(),
+      binding,
+      snapshot: JSON.stringify(result),
+      controllerProof: this.endpoint === ORDER_PLACEMENT ? 'placementProof' : 'returnProof',
+    });
+    return Object.assign(result, { [completionHandle]: handle });
   }
 
   replay<T>(stored: T, status: number): T {
@@ -118,12 +119,8 @@ export class ReturnReceiptInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     return next.handle().pipe(
       map((value: unknown) => {
-        if (!value || typeof value !== 'object') return value;
-        const { binding, view } =
-          returnHandle in value
-            ? consumeReturn(value)
-            : { binding: placements.get(value), view: value };
-        if (!binding) return value;
+        if (!value || typeof value !== 'object' || !(completionHandle in value)) return value;
+        const { binding, view } = consumeCompletion(value);
         const { headers } = context
           .switchToHttp()
           .getRequest<{ headers: { authorization?: string } }>();

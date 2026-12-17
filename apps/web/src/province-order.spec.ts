@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { orderPlacementMessage } from '@rasta/contracts';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { z } from 'zod';
 
 import * as placement from '../../../packages/contracts/testing/order-placement.json';
 import * as vector from '../../../packages/contracts/testing/order-review.json';
@@ -128,17 +129,53 @@ it.each([
   expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
 });
 
-it('confirms the same order on a genuine retry but refuses proof from another credential', async () => {
-  const { placeOrder } = await import('@/server/place-order');
-  const send = gateway(receipt);
-  const retry = () => placeOrder(session, request, submission, send);
-  const first = await retry();
-  expect(first).toMatchObject({ kind: 'CREATED', data: { id: receipt.id } });
-  expect(await retry()).toMatchObject({ kind: 'CREATED', data: { id: receipt.id } });
-  const accessToken = actingAccessToken(buyer, ['PROCUREMENT_USER'], { jti: 'refreshed' });
-  expect(await placeOrder({ ...session, accessToken }, request, submission, send)).toMatchObject({
-    kind: 'UNKNOWN_OUTCOME',
+it('passes both placement proofs to the parts verifier after gateway verification', async () => {
+  const { writeThroughGateway } = await import('@/server/write');
+  const placementProof = 'b'.repeat(64);
+  const result = await writeThroughGateway(session, {
+    path: '/v1/orders',
+    body: placement.body,
+    submissionId: placement.key,
+    schema: z.object({
+      placementProof: z.literal(placementProof),
+      receiptProof: z.literal(placement.proof),
+    }),
+    mapping: { paths: {} },
+    fetchImpl: gateway({ ...placement.view, placementProof, receiptProof: placement.proof }),
   });
+  expect(result).toMatchObject({
+    kind: 'CREATED',
+    data: { placementProof, receiptProof: placement.proof },
+  });
+});
+
+it('requires a current receipt for the same order even with a parts proof and refreshed bearer', async () => {
+  const { placeOrder } = await import('@/server/place-order');
+  const { DrawnPlacement, stampPlacementTerms } = await import('@/server/gateway-order-terms');
+  const drawn = DrawnPlacement.verify(session, stampPlacementTerms(session, offer), requested);
+  if (!drawn) throw new Error('Rejected genuine offer');
+  const refreshed = {
+    ...session,
+    accessToken: session.accessToken.replace(/signature$/, 'refreshed'),
+  };
+  const placementProof = 'b'.repeat(64);
+  const submit = (actor: WebSession, receiptProof?: string) =>
+    placeOrder(
+      actor,
+      drawn,
+      placement.key,
+      gateway({ ...placement.view, placementProof, receiptProof }),
+    );
+  const expected = { kind: 'CREATED', data: { id: receipt.id }, correlationId: expect.any(String) };
+  await expect(submit(session, placement.proof)).resolves.toEqual(expected);
+  await expect(submit(session, placement.proof)).resolves.toEqual(expected);
+  await expect(submit(refreshed, placement.refreshedProof)).resolves.toEqual(expected);
+  for (const proof of [undefined, placement.proof, placementProof]) {
+    await expect(submit(refreshed, proof)).resolves.toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  }
 });
 
 it.each([204, 201])('refuses HTTP %i with an empty body', async (status) => {
@@ -242,7 +279,7 @@ describe('signed offer terms', () => {
         });
         expect(JSON.parse(String(send.mock.calls[attempt]![1]!.body))).toEqual(request);
       }
-      const changed = { ...receipt, ...change };
+      const changed = { ...receipt, placementProof: 'b'.repeat(64), ...change };
       const message = orderPlacementMessage(buyer, submission, request, 201, changed);
       if (!message) throw new Error('Expected a valid service response');
       const binding = createHash('sha256').update(message).digest('hex');
