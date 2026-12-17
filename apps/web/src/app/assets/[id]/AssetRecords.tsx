@@ -197,6 +197,34 @@ function renewalLink(
   );
 }
 
+function PolicyView({
+  value,
+  label,
+  count,
+}: {
+  value: 'all' | 'ready' | 'mismatch' | 'unavailable';
+  label: string;
+  count: number;
+}): ReactNode {
+  const id = `policies-${value}`;
+  return (
+    <label htmlFor={id} className="flex min-h-11 cursor-pointer items-center gap-2">
+      <input
+        id={id}
+        type="radio"
+        name="policy-view"
+        value={value}
+        aria-labelledby={`${id}-label`}
+        className={value}
+        defaultChecked={value === 'all'}
+      />
+      <span id={`${id}-label`}>
+        {label} ({fa(count)})
+      </span>
+    </label>
+  );
+}
+
 function PolicyList({
   policies,
   now,
@@ -221,19 +249,33 @@ function PolicyList({
   // Count exactly the links this snapshot can offer, including a late rejection.
   const rows = policies.map((policy) => ({
     policy,
+    mismatch: policy.verification?.result === 'MISMATCH',
+    unavailable: policy.verification?.result === 'UNAVAILABLE',
     link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now),
   }));
   const readyCount = rows.filter(({ link }) => link !== null).length;
+  // A missing legacy result says nothing about fixture availability.
+  const hasVerification = policies.some((policy) => policy.verification !== undefined);
+  const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
+  const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
   const list = (
     <ul
       className={`flex flex-col gap-4 ${
         readyCount === 0
-          ? 'peer-has-[.renewals:checked]:hidden'
-          : 'peer-has-[.renewals:checked]:[&>li[data-renewal-ready=false]]:hidden'
+          ? 'peer-has-[.ready:checked]:hidden'
+          : 'peer-has-[.ready:checked]:[&>li[data-renewal-ready=false]]:hidden'
+      } ${
+        mismatchCount === 0
+          ? 'peer-has-[.mismatch:checked]:hidden'
+          : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
+      } ${
+        unavailableCount === 0
+          ? 'peer-has-[.unavailable:checked]:hidden'
+          : 'peer-has-[.unavailable:checked]:[&>li[data-unavailable=false]]:hidden'
       }`}
       data-testid="policy-list"
     >
-      {rows.map(({ policy, link }) => {
+      {rows.map(({ policy, link, mismatch, unavailable }) => {
         const window =
           policy.status === 'ACTIVE'
             ? validityWindowOf(policy.validFrom, policy.validTo, now)
@@ -259,6 +301,8 @@ function PolicyList({
           <li
             key={policy.id}
             data-policy-number={policy.policyNumber}
+            data-mismatch={hasVerification ? mismatch : undefined}
+            data-unavailable={hasVerification ? unavailable : undefined}
             data-renewal-ready={quoteLinks ? link !== null : undefined}
             data-window={window}
             className="flex flex-col gap-3 rounded-lg border border-border p-4"
@@ -336,40 +380,43 @@ function PolicyList({
       })}
     </ul>
   );
-  if (!quoteLinks) return list;
+  if (!quoteLinks && !hasVerification) return list;
+  const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
   return (
     <>
       <fieldset dir="rtl" className="peer flex flex-wrap gap-x-5 gap-y-2 text-sm text-content">
         <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
-        <label htmlFor="policies-all" className="flex min-h-11 cursor-pointer items-center gap-2">
-          <input
-            id="policies-all"
-            type="radio"
-            name="policy-view"
-            value="all"
-            aria-labelledby="policies-all-label"
-            defaultChecked
-          />
-          <span id="policies-all-label">همهٔ بیمه‌نامه‌ها ({fa(rows.length)})</span>
-        </label>
-        <label htmlFor="policies-ready" className="flex min-h-11 cursor-pointer items-center gap-2">
-          <input
-            id="policies-ready"
-            type="radio"
-            name="policy-view"
-            value="ready"
-            aria-labelledby="policies-ready-label"
-            className="renewals"
-          />
-          <span id="policies-ready-label">آمادهٔ بررسی تمدید آزمایشی ({fa(readyCount)})</span>
-        </label>
+        <PolicyView value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
+        {quoteLinks ? (
+          <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={readyCount} />
+        ) : null}
+        {hasVerification ? (
+          <>
+            <PolicyView value="mismatch" label="مغایرت با نمونه" count={mismatchCount} />
+            <PolicyView
+              value="unavailable"
+              label="اطلاعات نمونه در دسترس نیست"
+              count={unavailableCount}
+            />
+          </>
+        ) : null}
       </fieldset>
-      {readyCount === 0 ? (
-        <div className="hidden peer-has-[.renewals:checked]:block">
+      {quoteLinks && readyCount === 0 ? (
+        <div className="hidden peer-has-[.ready:checked]:block">
           <EmptyState
             title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"
-            description="برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید."
+            description={resetHint}
           />
+        </div>
+      ) : null}
+      {hasVerification && mismatchCount === 0 ? (
+        <div className="hidden peer-has-[.mismatch:checked]:block">
+          <EmptyState title="مغایرتی با نمونه گزارش نشده است" description={resetHint} />
+        </div>
+      ) : null}
+      {hasVerification && unavailableCount === 0 ? (
+        <div className="hidden peer-has-[.unavailable:checked]:block">
+          <EmptyState title="موردی از نبود اطلاعات نمونه گزارش نشده است" description={resetHint} />
         </div>
       ) : null}
       {list}
