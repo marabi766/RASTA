@@ -13,10 +13,12 @@ import {
 import { IRR, formatJalaliDateLong, formatMoney, toPersianDigits } from '@/lib/format';
 import {
   BRANCH_STATUSES,
+  COMMAND_LABELS,
   ORDER_LIST_ROLES,
   ORDER_LIST_ROLE_LABELS,
   ORDER_SPINE,
   orderStatusLabel,
+  type OrderCommand,
   type OrderListRole,
 } from '@/lib/order-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
@@ -133,11 +135,34 @@ function StatusFilters({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.E
   );
 }
 
-function OrderRow({ order, demoMode }: { order: Order; demoMode: DemoMode }): React.JSX.Element {
+const SHORTCUT_SIDE: Partial<Record<OrderCommand, OrderListRole>> = {
+  CONFIRM: 'SUPPLIER',
+  FULFILL: 'SUPPLIER',
+  CONFIRM_RECEIPT: 'BUYER',
+};
+
+function OrderRow({
+  order,
+  role,
+  demoMode,
+}: {
+  order: Order;
+  role: OrderListRole;
+  demoMode: DemoMode;
+}): React.JSX.Element {
+  const encodedId = encodeURIComponent(order.id);
+  const detailHref = `/orders/${encodedId}`;
+  const titleId = `order-${encodedId}`;
+  const offered = order.availableActions.filter((command) =>
+    mayOffer(demoMode, MONEY_EFFECTS.order[command]),
+  );
+  const shortcuts = offered.filter((command) => SHORTCUT_SIDE[command] === role);
+  const others = offered.filter((command) => SHORTCUT_SIDE[command] === undefined);
+
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link href={`/orders/${encodeURIComponent(order.id)}`} className="font-medium underline">
+        <Link id={titleId} href={detailHref} className="font-medium underline">
           سفارش <Identifier>{order.id}</Identifier>
         </Link>
         <StatusBadge status={order.status} label={orderStatusLabel(order.status)} />
@@ -152,12 +177,25 @@ function OrderRow({ order, demoMode }: { order: Order; demoMode: DemoMode }): Re
         {toPersianDigits(String(order.lines.length))} قلم · ثبت در{' '}
         {formatJalaliDateLong(order.createdAt)}
       </p>
-      {order.availableActions.some((command) =>
-        mayOffer(demoMode, MONEY_EFFECTS.order[command]),
-      ) ? (
-        // A cue, not the actions: they are taken on the order's own page,
-        // where the stepper says what each one does.
-        <p className="mt-2 text-sm font-medium">اقدامی از سوی شما لازم است</p>
+      {shortcuts.length > 0 ? (
+        // Full navigation lets the detail route recheck actions and disclosure before rendering a form.
+        <div className="mt-3 flex flex-wrap gap-2">
+          {shortcuts.map((command) => (
+            <ButtonLink
+              key={command}
+              tone="secondary"
+              href={`${detailHref}#command-${command}`}
+              aria-describedby={titleId}
+            >
+              {COMMAND_LABELS[command]}
+            </ButtonLink>
+          ))}
+        </div>
+      ) : null}
+      {others.length > 0 ? (
+        <p className="mt-2 text-sm">
+          در جزئیات سفارش: {others.map((command) => COMMAND_LABELS[command]).join('، ')}
+        </p>
       ) : null}
     </li>
   );
@@ -241,7 +279,7 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((order) => (
-            <OrderRow key={order.id} order={order} demoMode={demoMode} />
+            <OrderRow key={order.id} order={order} role={query.role} demoMode={demoMode} />
           ))}
         </ul>
       )}
