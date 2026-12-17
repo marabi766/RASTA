@@ -1403,11 +1403,59 @@ describe('READY aggregation cancellation', () => {
 });
 
 describe('organization aggregation settings', () => {
-  const writer = member('ORG-A', 'ORGANIZATION_ADMIN');
+  function admin(organizationId: string, subject = 'user', userId = 'USR_1'): WebSession {
+    return {
+      ...member(organizationId, 'ORGANIZATION_ADMIN'),
+      subject,
+      accessToken: actingAccessToken(organizationId, ['ORGANIZATION_ADMIN'], {
+        sub: subject,
+        rasta_uid: userId,
+      }),
+    };
+  }
+  const writer = admin('ORG-A');
   const current = { ...windowRecord.setting, recordedAt: rfq.issuedAt };
   const defaults = { ...current, settingVersion: null, recordedAt: null };
   const changes = { windowHours: 48, minQuantity: 0, shortfallPolicy: 'CLOSE' };
   const saved = { ...changes, settingVersion: 8, recordedAt: rfq.quotationClosingAt };
+  const binding = {
+    userId: 'USR_1',
+    subject: writer.subject,
+    organizationId: 'ORG-A',
+    expectedCurrentVersion: current.settingVersion as number | null,
+  };
+  function signedSetting(
+    view: Omit<typeof saved, 'recordedAt'> & { recordedAt: string | null },
+    submissionId: string,
+    command = binding,
+    credential = writer.accessToken,
+  ) {
+    const key = createHmac('sha256', credential).update('aggregation-setting-receipt:v1').digest();
+    const tuple = [
+      command.userId,
+      command.subject,
+      command.organizationId,
+      submissionId,
+      command.expectedCurrentVersion,
+      view.windowHours,
+      view.minQuantity,
+      view.shortfallPolicy,
+      view.settingVersion,
+      view.recordedAt,
+    ];
+    return {
+      ...view,
+      receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
+    };
+  }
+  function answerSetting(receipt: (key: string) => unknown): void {
+    gateway.mockImplementationOnce(async (_url: unknown, init: RequestInit) => {
+      const key = new Headers(init.headers).get('idempotency-key');
+      if (!key) throw new Error('Missing idempotency key');
+      return Response.json(receipt(key), { status: 201 });
+    });
+  }
+
   const page = () => SettingsPage().then(renderToStaticMarkup);
   const grant = 'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES';
   const original = process.env[grant];
@@ -1422,12 +1470,15 @@ describe('organization aggregation settings', () => {
     else process.env[grant] = original;
   });
 
-  async function edit(setting: typeof current | typeof defaults = current): Promise<FormData> {
+  async function edit(
+    setting: typeof current | typeof defaults = current,
+    caller = writer,
+  ): Promise<FormData> {
     answer(setting);
-    const result = await fetchAggregationSettings(writer);
+    const result = await fetchAggregationSettings(caller);
     if (result.kind !== 'OK' || !result.data.baseline) throw new Error('Missing version stamp');
     const form = new FormData();
-    form.set(CSRF_FIELD, writer.csrfToken);
+    form.set(CSRF_FIELD, caller.csrfToken);
     form.set(BASELINE_FIELD, result.data.baseline);
     form.set('windowHours', '۴۸');
     form.set('minQuantity', '٠');
@@ -1501,7 +1552,8 @@ describe('organization aggregation settings', () => {
     const form = await edit();
     for (const user of [
       buyer,
-      member('ORG-B', 'ORGANIZATION_ADMIN'),
+      member('ORG-A', 'ORGANIZATION_ADMIN'),
+      admin('ORG-B'),
       { ...writer, subject: 'another-user' },
     ]) {
       session.mockResolvedValueOnce(user);
@@ -1558,7 +1610,12 @@ describe('organization aggregation settings', () => {
     form.set('expectedCurrentVersion', '9');
     const limits = { windowHours: 8760, minQuantity: 2147483647, shortfallPolicy: 'REFER' };
     for (const [name, value] of Object.entries(limits)) form.set(name, String(value));
-    answer({ ...limits, settingVersion: 1, recordedAt: rfq.issuedAt }, 201);
+    answerSetting((key) =>
+      signedSetting({ ...limits, settingVersion: 1, recordedAt: rfq.issuedAt }, key, {
+        ...binding,
+        expectedCurrentVersion: null,
+      }),
+    );
     expect(await submitAggregationSetting(null, form)).toEqual({ kind: 'CONFIRMED', version: 1 });
     const [url, init] = gateway.mock.calls[1]!;
     expect(String(url)).toBe('http://gateway.test:3000/v1/aggregation-settings');
@@ -1621,7 +1678,7 @@ describe('organization aggregation settings', () => {
     session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
     expect(await submitAggregationSetting(previous, form)).toMatchObject({ kind: 'UNCONFIRMED' });
     expect(gateway).toHaveBeenCalledTimes(2);
-    answer(saved, 201);
+    answerSetting((key) => signedSetting(saved, key));
     expect(await submitAggregationSetting(previous, form)).toEqual({
       kind: 'CONFIRMED',
       version: 8,
@@ -1647,6 +1704,92 @@ describe('organization aggregation settings', () => {
     expect(gateway).toHaveBeenCalledTimes(4);
   });
 
+  it('matches the service setting receipt vector', () => {
+    const view = {
+      windowHours: 12,
+      minQuantity: 20,
+      shortfallPolicy: 'CLOSE',
+      settingVersion: 4,
+      recordedAt: '2026-01-02T00:00:00.000Z',
+    };
+    expect(
+      signedSetting(
+        view,
+        'sub-key-0001',
+        { ...binding, expectedCurrentVersion: 3 },
+        'test-credential',
+      ).receiptTag,
+    ).toBe('1089053ea5f10ef10b2ad118b1cc508377b1fec48637ec062c9750ec6a909799');
+  });
+
+  it('keeps an untagged setting unconfirmed until a genuine retry under refreshed credentials', async () => {
+    const form = await edit();
+    answer(saved, 201);
+    const first = await submitAggregationSetting(null, form);
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', digest: expect.any(String) });
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Missing unresolved send');
+    const key = new Headers(gateway.mock.calls[1]![1].headers).get('idempotency-key')!;
+    const renewed = { ...writer, accessToken: writer.accessToken + '2' };
+    session.mockResolvedValue(renewed);
+    answer(signedSetting(saved, key), 201);
+    expect(await submitAggregationSetting(first, form)).toEqual(first);
+    answer(signedSetting(saved, key, binding, renewed.accessToken), 201);
+    expect(await submitAggregationSetting(first, form)).toEqual({ kind: 'CONFIRMED', version: 8 });
+    for (const [, init] of gateway.mock.calls.slice(2)) {
+      expect(new Headers(init.headers).get('idempotency-key')).toBe(key);
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer ' + renewed.accessToken);
+    }
+    expect(gateway).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects one valid response reused across submissions, organizations and writers', async () => {
+    const form = await edit();
+    answerSetting((key) => signedSetting(saved, key));
+    expect(await submitAggregationSetting(null, form)).toEqual({ kind: 'CONFIRMED', version: 8 });
+    const key = new Headers(gateway.mock.calls[1]![1].headers).get('idempotency-key')!;
+    const receipt = signedSetting(saved, key);
+    for (const caller of [writer, admin('ORG-B'), admin('ORG-A', 'other', 'USR_2')]) {
+      session.mockResolvedValue(caller);
+      const next = await edit(current, caller);
+      answer(receipt, 201);
+      expect(await submitAggregationSetting(null, next)).toMatchObject({
+        kind: 'UNCONFIRMED',
+        digest: expect.any(String),
+      });
+    }
+    expect(gateway).toHaveBeenCalledTimes(8);
+  });
+
+  it.each([
+    { userId: 'USR_2' },
+    { subject: 'other' },
+    { organizationId: 'ORG-B' },
+    { expectedCurrentVersion: null },
+  ])(
+    'refuses a receipt bound to a different %j under the same credential and key',
+    async (override) => {
+      const form = await edit();
+      answerSetting((key) => signedSetting(saved, key, { ...binding, ...override }));
+      expect(await submitAggregationSetting(null, form)).toMatchObject({
+        kind: 'UNCONFIRMED',
+        digest: expect.any(String),
+      });
+    },
+  );
+
+  it.each([
+    { recordedAt: rfq.issuedAt },
+    { receiptTag: 'bad' },
+    { receiptTag: '0'.repeat(64) },
+    { recordedBy: 'private-marker' },
+  ])('withholds confirmation after receipt tampering %j', async (override) => {
+    const form = await edit();
+    answerSetting((key) => ({ ...signedSetting(saved, key), ...override }));
+    const result = await submitAggregationSetting(null, form);
+    expect(result).toMatchObject({ kind: 'UNCONFIRMED', digest: expect.any(String) });
+    expect(JSON.stringify(result)).not.toContain('private-marker');
+  });
+
   it.each([
     { settingVersion: 9 },
     { windowHours: 72 },
@@ -1656,7 +1799,7 @@ describe('organization aggregation settings', () => {
     { organizationId: 'ORG-B' },
   ])('never confirms a mismatched receipt %j', async (override) => {
     const form = await edit();
-    answer({ ...saved, ...override }, 201);
+    answerSetting((key) => signedSetting({ ...saved, ...override }, key));
     expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
   });
 });
