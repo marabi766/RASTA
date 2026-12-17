@@ -80,18 +80,36 @@ export class ShipmentService {
       // Recheck inside the transaction after any wait for the claim (ADR-056 § 2).
       const warehouse = await this.requireOrigin(acting.organizationId, dto.originWarehouseId, tx);
 
+      const id = newId(ID_PREFIX.shipment);
+      const orderReference = dto.orderReference ?? null;
       const shipment = await this.shipments.insert(tx, {
-        id: newId(ID_PREFIX.shipment),
+        id,
         organizationId: acting.organizationId,
         originWarehouseId: warehouse.id,
         consigneeOrganizationId: dto.consigneeOrganizationId,
-        orderReference: dto.orderReference ?? null,
+        orderReference,
         legCount: dto.legs.length,
         commandKeyHash: command.keyHash,
         actor: acting.userId,
         correlationId,
         at,
       });
+      if (
+        !shipment ||
+        shipment.id !== id ||
+        shipment.organizationId !== acting.organizationId ||
+        shipment.originWarehouseId !== warehouse.id ||
+        shipment.consigneeOrganizationId !== dto.consigneeOrganizationId ||
+        shipment.orderReference !== orderReference ||
+        shipment.legCount !== dto.legs.length ||
+        shipment.commandKeyHash !== command.keyHash ||
+        shipment.createdBy !== acting.userId ||
+        shipment.status !== 'CREATED' ||
+        shipment.version !== SHIPMENT_VERSION_OF.CREATED
+      ) {
+        throw RastaError.internal('Shipment creation could not be verified');
+      }
+
       const legs = [];
       for (const [index, leg] of dto.legs.entries()) {
         legs.push(

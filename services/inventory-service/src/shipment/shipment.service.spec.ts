@@ -5,7 +5,8 @@ import { validateInventoryPayload } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
-import type { ShipmentView } from './dto';
+import type { WarehouseRepository } from '../warehouse/warehouse.repository';
+import type { CreateShipmentDto, ShipmentView } from './dto';
 import type { ShipmentRepository, ShipmentRow } from './shipment.repository';
 import { ShipmentService } from './shipment.service';
 
@@ -56,6 +57,13 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
   };
   const lock = jest.fn().mockResolvedValue(locked);
   const advance = jest.fn().mockResolvedValue(advanced);
+  const p = setupService({ lock, advance }, 'sample-move');
+  const invoke = (expectedVersion?: number): Promise<ShipmentView> =>
+    runWithContext(p.context, () => p.service[method](ID, { expectedVersion }, p.command));
+  return { ...p, invoke, lock, advance, locked, advanced };
+}
+
+function setupService(repository: Partial<ShipmentRepository>, keyHash: string) {
   const insertTrackingEvent = jest.fn(async (_tx: ExtendedPrismaClient, input: { id: string }) => ({
     id: input.id,
   }));
@@ -70,7 +78,7 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
     },
   );
   const complete = jest.fn(async (_tx: ExtendedPrismaClient, view: ShipmentView) => view);
-  const command = { keyHash: 'sample-move', fence: { hold: jest.fn(), complete } };
+  const command = { keyHash, fence: { hold: jest.fn(), complete } };
   const tx = {
     $queryRaw: jest.fn(),
     $queryRawUnsafe: jest.fn().mockResolvedValue([{ now: AT }]),
@@ -85,9 +93,12 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
     INVENTORY_LOCK_TIMEOUT_MS: 1000,
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts', 'inventory'] }),
   };
+  const find = jest
+    .fn()
+    .mockResolvedValue({ organizationId: OWNER, id: CREATED.originWarehouseId });
   const service = new ShipmentService(
-    { lock, advance, insertTrackingEvent, legsOf } as unknown as ShipmentRepository,
-    {} as never,
+    { ...repository, insertTrackingEvent, legsOf } as unknown as ShipmentRepository,
+    { find } as unknown as WarehouseRepository,
     new InventoryAccess(env as InventoryEnv),
     { enqueue } as unknown as EventPublisher,
     new CommandRunner(prisma, {} as never, env as InventoryEnv),
@@ -104,8 +115,6 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
     userId: USER,
     platformUserId: true,
   } as RequestContext;
-  const invoke = (expectedVersion?: number): Promise<ShipmentView> =>
-    runWithContext(context, () => service[method](ID, { expectedVersion }, command));
   function expectNoEffects(): void {
     expect(insertTrackingEvent).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
@@ -113,11 +122,9 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
     expect(complete).not.toHaveBeenCalled();
   }
   return {
-    invoke,
-    lock,
-    advance,
-    locked,
-    advanced,
+    service,
+    context,
+    command,
     expectNoEffects,
     insertTrackingEvent,
     enqueue,
@@ -125,6 +132,130 @@ function setup({ method, to, version }: (typeof transitions)[number]) {
     tx,
   };
 }
+
+describe('ShipmentService.create', () => {
+  const dto: CreateShipmentDto = {
+    originWarehouseId: CREATED.originWarehouseId,
+    consigneeOrganizationId: CREATED.consigneeOrganizationId,
+    orderReference: `ORD_${ULID}`,
+    legs: [{ carrierName: 'Sample' }, { carrierName: 'Second' }],
+  };
+
+  function setupCreate(patch: Partial<ShipmentRow> = {}) {
+    const insert = jest.fn(
+      async (_tx: ExtendedPrismaClient, input: Parameters<ShipmentRepository['insert']>[1]) => ({
+        ...CREATED,
+        id: input.id,
+        organizationId: input.organizationId,
+        originWarehouseId: input.originWarehouseId,
+        consigneeOrganizationId: input.consigneeOrganizationId,
+        orderReference: input.orderReference,
+        legCount: input.legCount,
+        commandKeyHash: input.commandKeyHash,
+        createdBy: input.actor,
+        createdAt: AT,
+        updatedAt: AT,
+        ...patch,
+      }),
+    );
+    const insertLeg = jest.fn(
+      async (_tx: ExtendedPrismaClient, input: Parameters<ShipmentRepository['insertLeg']>[1]) =>
+        input,
+    );
+    const p = setupService({ insert, insertLeg }, CREATED.commandKeyHash);
+    const invoke = (request = dto): Promise<ShipmentView> =>
+      runWithContext(p.context, () => p.service.create(request, p.command));
+    return { ...p, insert, insertLeg, invoke };
+  }
+
+  it('rejects a missing insert result before writing any leg', async () => {
+    const insert = jest.fn().mockResolvedValue(undefined);
+    const insertLeg = jest.fn();
+    const p = setupService({ insert, insertLeg }, CREATED.commandKeyHash);
+    await expect(
+      runWithContext(p.context, () => p.service.create(dto, p.command)),
+    ).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(insertLeg).not.toHaveBeenCalled();
+    p.expectNoEffects();
+  });
+
+  it.each<Partial<ShipmentRow>>([
+    { id: 'SHP_other' },
+    { organizationId: 'ORG_2' },
+    { originWarehouseId: 'WHS_other' },
+    { consigneeOrganizationId: 'ORG-OTHER' },
+    { orderReference: null },
+    { legCount: 1 },
+    { commandKeyHash: 'sample-other' },
+    { createdBy: 'USR_2' },
+    { status: 'DISPATCHED' },
+    { version: 2 },
+  ])('rejects a mismatched insert %j before writing any leg', async (patch) => {
+    const p = setupCreate(patch);
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(p.insert).toHaveBeenCalledTimes(1);
+    expect(p.insertLeg).not.toHaveBeenCalled();
+    p.expectNoEffects();
+  });
+
+  it.each([dto.orderReference, undefined])(
+    'tracks and enqueues once for order %s',
+    async (orderReference) => {
+      const p = setupCreate();
+      const view = await p.invoke({ ...dto, orderReference });
+      expect(p.insert).toHaveBeenCalledTimes(1);
+      const id = p.insert.mock.calls[0]?.[1].id;
+      expect(id).toMatch(/^SHP_/);
+      expect(view).toMatchObject({ id, organizationId: OWNER, status: 'CREATED', version: 1 });
+      expect(p.insertLeg).toHaveBeenCalledTimes(dto.legs.length);
+      for (const [index, leg] of dto.legs.entries()) {
+        expect(p.insertLeg).toHaveBeenNthCalledWith(
+          index + 1,
+          p.tx,
+          expect.objectContaining({
+            ...leg,
+            shipmentId: id,
+            organizationId: OWNER,
+            sequence: index + 1,
+          }),
+        );
+      }
+      expect(p.insertTrackingEvent).toHaveBeenCalledTimes(1);
+      const tracking = p.insertTrackingEvent.mock.calls[0]?.[1];
+      expect(tracking).toMatchObject({
+        shipmentId: id,
+        organizationId: OWNER,
+        type: 'CREATED',
+        shipmentVersion: 1,
+        commandKeyHash: CREATED.commandKeyHash,
+        actor: USER,
+      });
+      expect(p.enqueue).toHaveBeenCalledTimes(1);
+      expect(p.enqueue).toHaveBeenCalledWith(p.tx, {
+        eventName: 'SHIPMENT_CREATED',
+        aggregateId: id,
+        organizationId: OWNER,
+        occurredAt: AT,
+        payload: {
+          shipmentId: id,
+          organizationId: OWNER,
+          originWarehouseId: dto.originWarehouseId,
+          consigneeOrganizationId: dto.consigneeOrganizationId,
+          orderReference: orderReference ?? null,
+          shipmentVersion: 1,
+          legCount: dto.legs.length,
+          trackingEventId: tracking?.id,
+          createdBy: USER,
+          createdAt: AT.toISOString(),
+        },
+      });
+      expect(p.complete).toHaveBeenCalledWith(p.tx, view);
+    },
+  );
+});
 
 describe.each(transitions)('ShipmentService.$method', (transition) => {
   const { to, version, event } = transition;
