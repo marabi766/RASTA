@@ -135,6 +135,16 @@ const grant = {
   currency: 'IRR',
 };
 const secondGrant = { ...grant, id: 'private-grant-2' };
+const purchaseGrant = {
+  ...grant,
+  id: 'private-purchase-grant',
+  triggerEvent: 'ORDER_COMPLETED',
+  sourceReference: 'private-order-reference',
+  points: 1200,
+  monetised: false,
+  journalId: null,
+  creditAmountMinor: '0',
+};
 const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
 const recentWindow = Array.from({ length: 25 }, (_, index) => ({
   ...grant,
@@ -282,6 +292,37 @@ it('reads only the active user’s rewards, participation and recognition with u
   expect(html).toContain(grant.grantedAt);
   expect(html).not.toContain('نمایش تا ۱۰۰ مورد اخیر');
   expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+});
+
+it('shows purchase points alongside activity grants and keeps the exact cumulative balance', async () => {
+  const repair = { ...secondGrant, triggerEvent: maintenance.triggerEvent };
+  answer({ balance, rewards: [grant, purchaseGrant, repair] });
+  expect(await fetchMyRewards(member())).toStrictEqual({
+    kind: 'OK',
+    data: {
+      balance: 1234,
+      rewards: [
+        { points: 15, grantedAt: asOf, triggerEvent: 'USAGE_RECORDED' },
+        { points: 1200, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
+        { points: 15, grantedAt: asOf, triggerEvent: 'MAINTENANCE_COMPLETED' },
+      ],
+    },
+  });
+  const html = await render();
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html).toContain('ثبت کارکرد');
+  expect(html).toContain('امتیاز خرید');
+  expect(html).toContain('۱٬۲۰۰ امتیاز');
+  expect(html).toContain('تکمیل تعمیر و نگهداری');
+  expectNotDisclosed(html, [
+    purchaseGrant.sourceReference,
+    'private-',
+    'ORDER_COMPLETED',
+    balance.lifetimeCreditMinor,
+    grant.creditAmountMinor,
+    '۹۹۰۰۰',
+    'IRR',
+  ]);
 });
 
 it.each([
@@ -528,6 +569,9 @@ it('resets missing, stale, repeated or unsupported history choices in the active
 });
 
 it.each([
+  { balance, rewards: [grant, { ...purchaseGrant, userId: 'USR-B' }] },
+  { balance, rewards: [grant, { ...purchaseGrant, organizationId: 'ORG-B' }] },
+  { balance: { ...balance, totalPoints: 1214 }, rewards: [grant, purchaseGrant] },
   { balance: { ...balance, totalPoints: 5 }, rewards: [grant, secondGrant] },
   { balance: { ...balance, totalPoints: 29 }, rewards: [grant, secondGrant] },
   { balance, rewards: [grant, grant] },
@@ -552,7 +596,9 @@ it.each([
   answer(data);
   const html = await render();
   expect(html).toContain('دریافت امتیازها ممکن نشد');
-  expect(html).not.toMatch(/مجموع امتیازهای من|ثبت کارکرد|private-|در این فهرست امتیازی/);
+  expect(html).not.toMatch(
+    /مجموع امتیازهای من|ثبت کارکرد|امتیاز خرید|private-|در این فهرست امتیازی/,
+  );
 });
 
 it('uses the switched organization even when the token default still points to the old one', async () => {
@@ -702,6 +748,13 @@ it('shows a measured zero even without a balance, and no score for NO_RULE', asy
 });
 
 it.each([
+  {
+    ...scored,
+    rule: { ...scored.rule, contributions: [{ ...usage, triggerEvent: 'ORDER_COMPLETED' }] },
+    breakdown: [{ ...capped, triggerEvent: 'ORDER_COMPLETED' }],
+    score: capped.contribution,
+    recentFacts: [{ ...scored.recentFacts[0], triggerEvent: 'ORDER_COMPLETED' }],
+  },
   { ...scored, userId: 'USR-B' },
   { ...noRule, userId: 'USR-B' },
   { ...scored, organizationId: 'ORG-B' },
