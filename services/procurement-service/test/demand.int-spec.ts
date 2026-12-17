@@ -333,7 +333,14 @@ describe('demand requests', () => {
     );
     expect([withdrawn.status, withdrawnAgain.status]).toEqual([200, 200]);
     expect(withdrawnAgain.body).toEqual(withdrawn.body);
-    expect(withdrawn.body).not.toHaveProperty('receiptTag');
+    expect(withdrawn.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    const detail = await client(api, token).demand(first.body.id).expect(200);
+    expect(detail.body).not.toHaveProperty('receiptTag');
+    const crossedWithdrawal = await client(api, buyer(a))
+      .withdraw(first.body.id, 1, 'not needed any more', wk)
+      .expect(409);
+    expect(crossedWithdrawal.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(crossedWithdrawal.body).not.toHaveProperty('receiptTag');
     const afterWithdrawal = await client(api, token).submit({ productId, quantity: 2 }, k);
     expect(afterWithdrawal.status).toBe(201);
     expect(afterWithdrawal.body).toEqual(first.body);

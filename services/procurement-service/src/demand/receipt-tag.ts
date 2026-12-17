@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { currentActor, RastaError } from '@rasta/nest-common';
-import type { AuthenticatedDemandReceipt, DemandView } from './dto';
+import type { AuthenticatedDemandReceipt, DemandView, WithdrawDemandDto } from './dto';
 
 // Capture the verified caller before claiming the key. Only the response gets a
 // tag, so a replay after token refresh can authenticate the original snapshot.
@@ -8,11 +8,13 @@ export function demandReceiptSigner(
   authorization: string | string[] | undefined,
   organizationId: string,
   submissionId: string,
+  withdrawal?: WithdrawDemandDto & { id: string },
 ): (view: DemandView) => AuthenticatedDemandReceipt {
   const { userId, subject } = currentActor({ requirePlatformUserId: true });
   const token = typeof authorization === 'string' && /^Bearer +([^ ]+)$/i.exec(authorization)?.[1];
   if (!token || !subject) throw RastaError.forbidden('A buyer credential is required');
-  const key = createHmac('sha256', token).update('demand-submission-receipt:v1').digest();
+  const purpose = withdrawal ? 'demand-withdrawal-receipt:v1' : 'demand-submission-receipt:v1';
+  const key = createHmac('sha256', token).update(purpose).digest();
 
   return (view) => {
     if (view.organizationId !== organizationId) {
@@ -24,6 +26,7 @@ export function demandReceiptSigner(
       subject,
       organizationId,
       submissionId,
+      ...(withdrawal ? [withdrawal.id, withdrawal.expectedVersion, withdrawal.reason] : []),
       view.id,
       view.productId,
       view.quantity,

@@ -9,7 +9,12 @@ import {
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
-import { canUseDemands, provenUnwritten, submitDemand } from './demand-commands';
+import {
+  canUseDemands,
+  matchesDemandReceipt,
+  provenUnwritten,
+  submitDemand,
+} from './demand-commands';
 import { demandReplayWindowSeconds, demandStampTerms, mintDemandSubmission } from './demand-replay';
 import {
   DEMAND_LIST_MAX_PAGES,
@@ -374,6 +379,25 @@ describe('the submission', () => {
     receiptTag: '1ea4b62fd2e283b2e8692172dc8e3efc3a16ad4cbd3ad9451d4abc0f2e25a5ec',
   };
   const refreshed = { ...pinned, accessToken: pinned.accessToken + '2' };
+
+  it('verifies the procurement withdrawal vector only for the precise command and result', () => {
+    const command = { id: created.id, expectedVersion: 1, reason: 'نیاز برطرف شده است' };
+    const result = {
+      ...created,
+      status: 'WITHDRAWN' as const,
+      withdrawnAt: '2026-11-01T08:05:00.000Z',
+      withdrawReason: command.reason,
+      version: 2,
+      receiptTag: 'd47984bcbcd9026b35021d9826e9f34a584b8464918e2f8032029d10902a9894',
+    };
+    const verify = (change: Partial<typeof command>): boolean =>
+      matchesDemandReceipt(pinned, 'sub-key-0001', result, { ...command, ...change });
+    expect(verify({})).toBe(true);
+    expect(verify({ id: 'DMD_other' })).toBe(false);
+    expect(verify({ expectedVersion: 2 })).toBe(false);
+    expect(verify({ reason: 'another reason' })).toBe(false);
+    expect(matchesDemandReceipt(pinned, 'sub-key-0001', result)).toBe(false);
+  });
 
   it('posts the body with the submission id as the Idempotency-Key', async () => {
     const { impl, seen } = gateway({ status: 201, body: receipt });

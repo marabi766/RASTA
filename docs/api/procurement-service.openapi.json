@@ -653,6 +653,11 @@
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (demand-withdrawal-receipt:v1) binding the buyer, organization, Idempotency-Key, demand ID, expectedVersion, reason and withdrawal snapshot. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -666,7 +671,8 @@
                     "submittedAt",
                     "withdrawnAt",
                     "withdrawReason",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }

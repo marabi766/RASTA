@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { createHmac } from 'node:crypto';
 import { redirect } from 'next/navigation';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -46,7 +47,10 @@ const buyer: WebSession = {
   subject: 'user-1',
   username: 'buyer',
   organizationId: 'ORG-BUYER',
-  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER']),
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+    sub: 'user-1',
+    rasta_uid: 'USR_1',
+  }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'test-refresh',
   csrfToken: 'csrf-token-for-this-session',
@@ -93,6 +97,42 @@ const withdrawn = {
   version: demand.version + 1,
 };
 
+function signedWithdrawal(
+  init: RequestInit | undefined,
+  change: object = {},
+  binding: { actor?: string; subject?: string; organizationId?: string } = {},
+): typeof withdrawn & { receiptTag: string } {
+  const headers = new Headers(init?.headers);
+  const token = headers.get('authorization')?.slice('Bearer '.length);
+  const submissionId = headers.get('idempotency-key');
+  if (!token || !submissionId) throw new Error('Missing withdrawal headers');
+  const view = { ...withdrawn, ...change };
+  const key = createHmac('sha256', token).update('demand-withdrawal-receipt:v1').digest();
+  const tuple = [
+    binding.actor ?? 'USR_1',
+    binding.subject ?? buyer.subject,
+    binding.organizationId ?? demand.organizationId,
+    submissionId,
+    demand.id,
+    demand.version,
+    reason,
+    view.id,
+    view.productId,
+    view.quantity,
+    view.note,
+    view.aggregationId,
+    view.status,
+    view.submittedAt,
+    view.withdrawnAt,
+    view.withdrawReason,
+    view.version,
+  ];
+  return {
+    ...view,
+    receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
+  };
+}
+
 const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
 beforeEach(() => {
   jest.clearAllMocks();
@@ -136,7 +176,7 @@ it('posts the rendered version twice under one key and reads fresh totals after 
         if (!init || !key) throw new Error('Missing withdrawal request or idempotency key');
         posts.push(init);
         stored.add(key);
-        return Response.json(withdrawn);
+        return Response.json(signedWithdrawal(init));
       }
       default:
         throw new Error('unexpected path');
@@ -404,9 +444,88 @@ it.each([
   { status: 'SUBMITTED' },
   { withdrawReason: 'other' },
 ])('never confirms a mismatched success response (%#)', async (change) => {
-  gateway.mockResolvedValue(Response.json({ ...withdrawn, ...change }));
+  gateway.mockImplementation(async (_url, init) => Response.json(signedWithdrawal(init, change)));
   expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
   expect(redirect).not.toHaveBeenCalled();
+});
+
+it.each([
+  { receiptTag: undefined },
+  { receiptTag: 'bad' },
+  { receiptTag: '0'.repeat(64) },
+  { note: 'private altered note' },
+  { withdrawnAt: new Date(now + 1).toISOString() },
+])('does not disclose or confirm an unverified result on either attempt (%#)', async (change) => {
+  const data = form();
+  gateway.mockImplementation(async (_url, init) =>
+    Response.json({ ...signedWithdrawal(init), ...change }),
+  );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const state = await submitDemandWithdrawal(null, data);
+    const headers = new Headers(gateway.mock.calls[attempt]?.[1]?.headers);
+    expect(state).toStrictEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: headers.get('x-correlation-id'),
+      submissionId: headers.get('idempotency-key'),
+    });
+  }
+  expect(redirect).not.toHaveBeenCalled();
+});
+
+it.each([{ actor: 'USR_2' }, { subject: 'user-2' }, { organizationId: 'ORG-OTHER' }])(
+  'rejects a proof for a different buyer or tenant even with matching headers (%#)',
+  async (binding) => {
+    gateway.mockImplementation(async (_url, init) =>
+      Response.json(signedWithdrawal(init, {}, binding)),
+    );
+    expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(redirect).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects a copied receipt for another submission or buyer in the same organization', async () => {
+  let original: ReturnType<typeof signedWithdrawal> | undefined;
+  gateway.mockImplementation(async (_url, init) => {
+    original ??= signedWithdrawal(init);
+    return Response.json(original);
+  });
+  await expect(submitDemandWithdrawal(null, form())).rejects.toThrow('redirect');
+  expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+  const other = {
+    ...buyer,
+    subject: 'user-2',
+    accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+      sub: 'user-2',
+      rasta_uid: 'USR_2',
+    }),
+  };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const fields = mintWithdrawal(other, demand, windowRecord);
+  if (!fields) throw new Error('Expected another buyer baseline');
+  expect(await submitDemandWithdrawal(null, form(fields.baseline))).toMatchObject({
+    kind: 'UNCONFIRMED',
+  });
+  const keys = gateway.mock.calls.map(([, init]) =>
+    new Headers(init?.headers).get('idempotency-key'),
+  );
+  expect(new Set(keys).size).toBe(3);
+  expect(redirect).toHaveBeenCalledTimes(1);
+});
+
+it('requires a new proof after refresh and accepts the authenticated same-key retry', async () => {
+  const data = form();
+  gateway.mockImplementation(async (_url, init) => Response.json(signedWithdrawal(init)));
+  await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+  const first = gateway.mock.calls[0]![1];
+  jest.mocked(currentSession).mockResolvedValue({ ...buyer, accessToken: buyer.accessToken + '2' });
+  gateway.mockResolvedValueOnce(Response.json(signedWithdrawal(first)));
+  expect(await submitDemandWithdrawal(null, data)).toMatchObject({ kind: 'UNCONFIRMED' });
+  await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+  const keys = gateway.mock.calls.map(([, init]) =>
+    new Headers(init?.headers).get('idempotency-key'),
+  );
+  expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+  expect(redirect).toHaveBeenCalledTimes(2);
 });
 
 describe('withdrawal timestamps on the first response and same-key replay', () => {
@@ -444,7 +563,9 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
   it('accepts a timely receipt on a same-key replay after a fixed cutoff', async () => {
     const data = signedForm(fixedWindow);
     const withdrawnAt = fixedWindow.closesAt.replace('5Z', '4Z');
-    gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+    gateway.mockImplementation(async (_url, init) =>
+      Response.json(signedWithdrawal(init, { ...receipt, withdrawnAt })),
+    );
     const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(withdrawnAt));
     await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
     clock.mockReturnValue(afterClosing);
@@ -455,7 +576,9 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
   it('allows extension when other demands can leave and create a shortfall', async () => {
     const data = signedForm({ ...windowRecord, totalQuantity: windowRecord.setting.minQuantity });
     const withdrawnAt = new Date(afterClosing).toISOString();
-    gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+    gateway.mockImplementation(async (_url, init) =>
+      Response.json(signedWithdrawal(init, { ...receipt, withdrawnAt })),
+    );
     jest.spyOn(Date, 'now').mockReturnValue(afterClosing);
     await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
     await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
@@ -496,7 +619,9 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     data: FormData,
     change: { submittedAt?: string | undefined; withdrawnAt?: string | undefined },
   ): Promise<void> {
-    gateway.mockImplementation(async () => Response.json({ ...receipt, ...change }));
+    gateway.mockImplementation(async (_url, init) =>
+      Response.json(signedWithdrawal(init, { ...receipt, ...change })),
+    );
     for (let attempt = 0; attempt < 2; attempt++) {
       const state = await submitDemandWithdrawal(null, data);
       const headers = new Headers(gateway.mock.calls[attempt]?.[1]?.headers);
@@ -514,7 +639,9 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     'confirms withdrawal at %s',
     async (withdrawnAt) => {
       const data = signedForm();
-      gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+      gateway.mockImplementation(async (_url, init) =>
+        Response.json(signedWithdrawal(init, { ...receipt, withdrawnAt })),
+      );
       for (let attempt = 0; attempt < 2; attempt++) {
         await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
       }

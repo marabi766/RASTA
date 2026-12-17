@@ -1,5 +1,9 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
-import { authenticatedDemandReceiptSchema, type DemandView } from './dto';
+import {
+  authenticatedDemandReceiptSchema,
+  authenticatedWithdrawalReceiptSchema,
+  type DemandView,
+} from './dto';
 import { demandReceiptSigner } from './receipt-tag';
 
 const buyer: RequestContext = {
@@ -40,7 +44,32 @@ const claims = encode({
 const authorization = `Bearer ${encode({ alg: 'none' })}.${claims}.signature`;
 const submissionId = 'sub-key-0001';
 
-describe('demand submission receipt', () => {
+describe('demand receipts', () => {
+  it('binds the withdrawal command and result to the buyer and key', () => {
+    const command = { id: snapshot.id, expectedVersion: 1, reason: 'نیاز برطرف شده است' };
+    const result = {
+      ...snapshot,
+      status: 'WITHDRAWN' as const,
+      withdrawnAt: '2026-11-01T08:05:00.000Z',
+      withdrawReason: command.reason,
+      version: 2,
+      receiptTag: 'd47984bcbcd9026b35021d9826e9f34a584b8464918e2f8032029d10902a9894',
+    };
+    runWithContext(buyer, () => {
+      const sign = demandReceiptSigner(
+        authorization,
+        snapshot.organizationId,
+        submissionId,
+        command,
+      );
+      const { receiptTag, ...view } = result;
+      expect(authenticatedWithdrawalReceiptSchema.parse(sign(view))).toStrictEqual({
+        ...view,
+        receiptTag,
+      });
+    });
+  });
+
   it('authenticates the original snapshot under the current credential without changing storage', () => {
     runWithContext(buyer, () => {
       const sign = demandReceiptSigner(authorization, snapshot.organizationId, submissionId);

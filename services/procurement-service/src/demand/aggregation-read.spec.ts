@@ -364,7 +364,11 @@ it.each([
         () => api.get(`${path}/${issued.id}`),
         () => api.get(settings),
         () => api.post(requests).set('Authorization', authorization).send(submit),
-        () => api.post(`${requests}/${demand.id}/withdraw`).send(reason),
+        () =>
+          api
+            .post(`${requests}/${demand.id}/withdraw`)
+            .set('Authorization', authorization)
+            .send(reason),
         () => api.post(`${path}/${issued.id}/cancel`).send(reason),
         () => api.post(settings).send(setting),
       ];
@@ -870,8 +874,12 @@ describe('withdrawal under lock', () => {
     Object.assign(app.get(DatabaseClock), {
       now: jest.fn().mockResolvedValue(withdrawn.withdrawnAt),
     });
-    const send = () =>
-      request(app.getHttpServer()).post(url).set('Idempotency-Key', key).send(reason);
+    const send = (credential = authorization) =>
+      request(app.getHttpServer())
+        .post(url)
+        .set('Authorization', credential)
+        .set('Idempotency-Key', key)
+        .send(reason);
     return { ...state, app, repo, enqueue, send };
   }
 
@@ -1007,17 +1015,22 @@ describe('withdrawal under lock', () => {
     const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
     try {
       const view = toDemandView(withdrawn);
-      await send().expect(200, view);
+      const first = await send().expect(200);
+      expect(first.body).toStrictEqual({ ...view, receiptTag });
       const receipt = idempotencyKey.updateMany.mock.calls[0]![0].data;
       expect(receipt).toMatchObject({
         state: 'COMPLETED',
         responseBody: view,
         responseStatus: 200,
       });
+      expect(receipt.responseBody).toStrictEqual(view);
       repo.findDemand.mockResolvedValue(withdrawn);
       idempotencyKey.create.mockRejectedValue(duplicate);
       idempotencyKey.findFirst.mockResolvedValue({ ...retained, ...receipt });
-      await send().expect(200, view);
+      await send().expect(200, first.body);
+      const refreshed = await send(authorization + '2').expect(200);
+      expect(refreshed.body).toStrictEqual({ ...view, receiptTag });
+      expect(refreshed.body.receiptTag).not.toBe(first.body.receiptTag);
       expect(repo.lockWindow).toHaveBeenCalledWith(client, buyer.organizationId, open.id);
       expect(repo.lockDemand).toHaveBeenCalledWith(client, buyer.organizationId, demand.id);
       expect(repo.withdraw).toHaveBeenCalledWith(client, demand, {
@@ -1376,7 +1389,9 @@ it.each([
       demands.findDemand.mockResolvedValue(withdrawn);
       demands.findAggregation.mockResolvedValue(cancelled);
       const replay = await send(existing, body).expect(status);
-      expect(replay.body).toStrictEqual(url === requests ? { ...view, receiptTag } : view);
+      expect(replay.body).toStrictEqual(
+        url === requests || id === demand.id ? { ...view, receiptTag } : view,
+      );
       const conflict = await send(existing, changed).expect(409);
       expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 

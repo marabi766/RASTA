@@ -12,6 +12,7 @@ import {
   type DemandField,
 } from '@/lib/demand-commands';
 
+import type { DemandRecord } from './demands';
 import type { WebServerEnv } from './env';
 import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
@@ -97,6 +98,8 @@ export function provenUnwritten(status: number, code: string | undefined): boole
 // A replay returns the original creation snapshot, even after a later withdrawal.
 // Only a matching snapshot may release the submission key.
 const AGGREGATION_PREFIX = 'AGG_';
+export const demandReceiptTag = z.string().regex(/^[0-9a-f]{64}$/);
+
 const creationSchema = z.strictObject({
   id: prefixedIdSchema(ID_PREFIXES.demandRequest),
   organizationId: z.string(),
@@ -112,26 +115,28 @@ const creationSchema = z.strictObject({
   withdrawnAt: z.null(),
   withdrawReason: z.null(),
   version: z.literal(1),
-  receiptTag: z.string().regex(/^[0-9a-f]{64}$/),
+  receiptTag: demandReceiptTag,
 });
 
 // Mirror procurement's demand/receipt-tag.ts. A replay uses the current bearer
 // and the original submission key, even when the buyer has refreshed the token.
-function matchesReceipt(
+export function matchesDemandReceipt(
   session: WebSession,
   submissionId: string,
-  view: z.infer<typeof creationSchema>,
+  view: DemandRecord & { receiptTag: string },
+  withdrawal?: { id: string; expectedVersion: number; reason: string },
 ): boolean {
   const actor = tokenPerson(session.accessToken);
   if (!actor?.platformUser || !actor.actorId || !session.subject) return false;
   const key = createHmac('sha256', session.accessToken)
-    .update('demand-submission-receipt:v1')
+    .update(withdrawal ? 'demand-withdrawal-receipt:v1' : 'demand-submission-receipt:v1')
     .digest();
   const tuple = [
     actor.actorId,
     session.subject,
     view.organizationId,
     submissionId,
+    ...(withdrawal ? [withdrawal.id, withdrawal.expectedVersion, withdrawal.reason] : []),
     view.id,
     view.productId,
     view.quantity,
@@ -169,7 +174,7 @@ export const submitDemand = (
           view.productId === body.productId &&
           view.quantity === body.quantity &&
           view.note === (body.note ?? null) &&
-          matchesReceipt(session, submissionId, view),
+          matchesDemandReceipt(session, submissionId, view),
       )
       .transform(({ id }) => ({ id })),
     mapping: DEMAND_FIELD_MAPPING,

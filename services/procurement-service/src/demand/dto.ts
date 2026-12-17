@@ -143,6 +143,12 @@ export const authenticatedDemandReceiptSchema = demandViewSchema.extend({
 });
 export type AuthenticatedDemandReceipt = z.infer<typeof authenticatedDemandReceiptSchema>;
 
+export const authenticatedWithdrawalReceiptSchema = demandViewSchema.extend({
+  receiptTag: authenticatedDemandReceiptSchema.shape.receiptTag.describe(
+    'HMAC-SHA256 (demand-withdrawal-receipt:v1) binding the buyer, organization, Idempotency-Key, demand ID, expectedVersion, reason and withdrawal snapshot. Regenerated with the request credential on replay.',
+  ),
+});
+
 /** The settings a window opened with — never the configuration of today (docs/08 § 8.9). */
 export const settingSnapshotSchema = z
   .object({

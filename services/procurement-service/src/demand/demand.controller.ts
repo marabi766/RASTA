@@ -156,19 +156,21 @@ export class DemandController {
     @Param('id') id: string,
     @Body(zodPipe(withdrawDemandSchema)) dto: WithdrawDemandDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<DemandView> {
-    this.access.assertBuyer();
+  ): Promise<AuthenticatedDemandReceipt> {
+    const { organizationId } = this.access.assertBuyer();
     const key = idempotentRequest(headers);
+    const command = { id, ...dto };
+    const sign = demandReceiptSigner(headers['authorization'], organizationId, key.key, command);
     await this.demands.assertDemandVisible(id);
     const { result } = await this.idempotency.execute<DemandView>(
       WITHDRAW_DEMAND_ENDPOINT,
       key,
-      { id, ...dto },
+      command,
       200,
       (fence) => this.demands.withdraw(id, dto, fence),
       { project: (stored) => this.demands.replayWithdrawal(id, dto, stored) },
     );
-    return result;
+    return sign(result);
   }
 }
 

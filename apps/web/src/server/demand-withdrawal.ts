@@ -7,7 +7,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 
 import { verifyCsrf } from './csrf';
-import { demandReasonSchema } from './demand-commands';
+import { demandReasonSchema, demandReceiptTag, matchesDemandReceipt } from './demand-commands';
 import { demandReplayWindowSeconds } from './demand-replay';
 import type { AggregationRecord, DemandRecord } from './demands';
 import { utcInstant } from './instant';
@@ -144,27 +144,33 @@ export async function withdrawDemand(
   // Let procurement check the window and version under lock. A preflight read
   // would reject a legitimate replay after the first withdrawal committed.
   const { id, expectedVersion, submissionId, submittedAt, withdrawalCutoff } = baseline;
+  const body = { expectedVersion, reason: reason.data };
   const result = await writeThroughGateway(session, {
     path: `/v1/demand-requests/${id}/withdraw`,
-    body: { expectedVersion, reason: reason.data },
+    body,
     submissionId,
     replayDeadline,
-    schema: z.object({
-      id: z.literal(id),
-      organizationId: z.literal(organizationId),
-      aggregationId: z.literal(baseline.aggregationId),
-      productId: z.literal(baseline.productId),
-      quantity: z.literal(baseline.quantity),
-      status: z.literal('WITHDRAWN'),
-      version: z.literal(expectedVersion + 1),
-      withdrawReason: z.literal(reason.data),
-      submittedAt: z.literal(submittedAt),
-      withdrawnAt: utcInstant.refine(
-        (at) =>
-          compareRfqInstants(at, submittedAt) >= 0 &&
-          (withdrawalCutoff === null || compareRfqInstants(at, withdrawalCutoff) < 0),
-      ),
-    }),
+    schema: z
+      .strictObject({
+        id: z.literal(id),
+        organizationId: z.literal(organizationId),
+        aggregationId: z.literal(baseline.aggregationId),
+        productId: z.literal(baseline.productId),
+        quantity: z.literal(baseline.quantity),
+        note: z.string().nullable(),
+        receiptTag: demandReceiptTag,
+        status: z.literal('WITHDRAWN'),
+        version: z.literal(expectedVersion + 1),
+        withdrawReason: z.literal(reason.data),
+        submittedAt: z.literal(submittedAt),
+        withdrawnAt: utcInstant.refine(
+          (at) =>
+            compareRfqInstants(at, submittedAt) >= 0 &&
+            (withdrawalCutoff === null || compareRfqInstants(at, withdrawalCutoff) < 0),
+        ),
+      })
+      .refine((view) => matchesDemandReceipt(session, submissionId, view, { id, ...body }))
+      .transform(({ id }) => ({ id })),
     mapping: {
       paths: {},
       byCode: {
