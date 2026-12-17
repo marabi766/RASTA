@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import { ZodError } from 'zod';
 import {
   WorkerBoundary,
   workerOperation,
@@ -19,7 +20,7 @@ import { NOTIFICATION_EVENTS } from '../events/published';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ScrubbedLogger } from '../logging/scrub';
 import { SERVICE_NAME } from '../config/env';
-import { jitteredDelaySeconds } from '../resolution/backoff';
+import { jitteredDelaySeconds, nextResolutionAt } from '../resolution/backoff';
 import {
   notificationDeliveriesTotal,
   notificationMailAttemptsTotal,
@@ -221,9 +222,19 @@ export class MailWorker implements OnApplicationShutdown {
       template = await this.loadTemplate(delivery);
     } catch (error) {
       this.boundary.assertActive();
-      // No published version under this key and version, in the recipient's
-      // locale or the fallback. Permanent: a retry reads the same table.
-      this.logger.error(`Delivery ${delivery.id} has no template: ${describe(error)}`);
+      // Only a confirmed miss or invalid stored variables condemn the pinned
+      // version. A failed read spends no send attempt, even on the last rung.
+      if (!(error instanceof EmailRenderError || error instanceof ZodError)) {
+        const retryAt = nextResolutionAt(delivery.attemptCount, this.options.backoffMaxSeconds);
+        const released = await this.repository.releaseUntil(delivery, retryAt, null);
+        this.logger.warn(
+          `Delivery ${delivery.id} template lookup unavailable; ` +
+            (released ? `retry at ${retryAt.toISOString()}` : 'lease lost before deferral'),
+        );
+        return;
+      }
+
+      this.logger.error(`Delivery ${delivery.id} template is missing or malformed`);
       await this.fail(delivery, now, MAIL_ERROR_CLASSES.TEMPLATE_MISSING, 'PERMANENT_FAILURE');
       return;
     }
@@ -352,10 +363,12 @@ export class MailWorker implements OnApplicationShutdown {
     );
     if (found) return found;
 
-    const fallback = await workerOperation(() =>
-      this.readTemplate(delivery.templateKey, delivery.templateVersion, FALLBACK_LOCALE),
-    );
-    if (fallback) return fallback;
+    if (delivery.locale !== FALLBACK_LOCALE) {
+      const fallback = await workerOperation(() =>
+        this.readTemplate(delivery.templateKey, delivery.templateVersion, FALLBACK_LOCALE),
+      );
+      if (fallback) return fallback;
+    }
 
     throw new EmailRenderError(
       delivery.templateKey,

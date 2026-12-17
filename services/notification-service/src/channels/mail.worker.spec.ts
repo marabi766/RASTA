@@ -8,6 +8,8 @@ import type {
 import type { EventPublisher } from '../events/publisher';
 import type { MailChannel, MailSendResult } from './mail.channel.port';
 import type { EmailTemplate } from './email-render';
+import { templateReader, type TemplateReader } from './template.reader';
+import type { PrismaService } from '../prisma/prisma.service';
 import type { ScrubbedLogger } from '../logging/scrub';
 
 /**
@@ -149,13 +151,13 @@ const options = {
 function worker(
   repo: ReturnType<typeof fakeRepository>,
   mail: ReturnType<typeof fakeMail>,
-  template: EmailTemplate | null = TEMPLATE,
+  readTemplate: TemplateReader = async () => TEMPLATE,
 ): MailWorker {
   return new MailWorker(
     repo.repository,
     mail.channel,
     repo.publisher,
-    async () => template,
+    readTemplate,
     options,
     silent(),
   );
@@ -256,6 +258,86 @@ describe('which failures are worth another attempt', () => {
   });
 });
 
+describe('template lookup outages', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each(['primary', 'fallback'])(
+    'defers a %s read failure without spending the last attempt, then sends once',
+    async (lookup) => {
+      jest.useFakeTimers();
+      const repo = fakeRepository();
+      const mail = fakeMail({ outcome: 'SENT' });
+      const claimed = delivery({ locale: 'en-US', attemptCount: 5, maxAttempts: 6 });
+      const locales = lookup === 'primary' ? [claimed.locale] : [claimed.locale, TEMPLATE.locale];
+      const read = jest.fn<ReturnType<TemplateReader>, Parameters<TemplateReader>>();
+      if (lookup === 'fallback') read.mockResolvedValueOnce(null);
+      read.mockRejectedValueOnce(new Error('database unavailable'));
+      if (lookup === 'fallback') read.mockResolvedValueOnce(null);
+      read.mockResolvedValueOnce(
+        lookup === 'primary' ? { ...TEMPLATE, locale: claimed.locale } : TEMPLATE,
+      );
+      const current = worker(repo, mail, read);
+      const reads = locales.map((locale) => [claimed.templateKey, claimed.templateVersion, locale]);
+
+      await current.sendOne(claimed);
+
+      expect(read.mock.calls).toEqual(reads);
+      expect(mail.sent).toHaveLength(0);
+      expect(repo.settled).toHaveLength(0);
+      expect(repo.published).toHaveLength(0);
+      expect(repo.released).toHaveLength(1);
+      const retryAt = repo.released[0]!.at;
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, retryAt, null);
+      expect(retryAt.getTime()).toBeGreaterThan(Date.now());
+      expect(retryAt.getTime() - Date.now()).toBeLessThanOrEqual(options.backoffMaxSeconds * 1000);
+
+      jest.setSystemTime(retryAt);
+      await current.sendOne({ ...claimed, claimToken: 'token-reclaimed' });
+
+      expect(read.mock.calls).toEqual([...reads, ...reads]);
+      expect(repo.released).toHaveLength(1);
+      expect(mail.sent).toHaveLength(1);
+      expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS', nextAttemptAt: null }]);
+      expect(repo.published).toMatchObject([
+        {
+          eventName: 'NOTIFICATION_SENT',
+          payload: { deliveryId: claimed.id, organizationId: claimed.organizationId, attemptNo: 6 },
+        },
+      ]);
+    },
+  );
+
+  it('leaves a lost lease alone and keeps the database error out of logs', async () => {
+    const repo = fakeRepository();
+    const mail = fakeMail({ outcome: 'SENT' });
+    const logger = { ...silent(), warn: jest.fn(), error: jest.fn() };
+    const read = async (): Promise<never> => {
+      throw new Error('private database detail');
+    };
+    jest.mocked(repo.repository.releaseUntil).mockResolvedValueOnce(false);
+    const current = new MailWorker(
+      repo.repository,
+      mail.channel,
+      repo.publisher,
+      read,
+      options,
+      logger,
+    );
+
+    await current.sendOne(delivery());
+
+    expect(repo.repository.releaseUntil).toHaveBeenCalledTimes(1);
+    expect(mail.sent).toHaveLength(0);
+    expect(repo.settled).toHaveLength(0);
+    expect(repo.published).toHaveLength(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('lease lost'));
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
+  });
+});
+
 describe('what is refused before a socket is opened', () => {
   it('fails permanently when the template cannot render', async () => {
     const repo = fakeRepository();
@@ -269,14 +351,57 @@ describe('what is refused before a socket is opened', () => {
     expect(repo.settled[0]!.errorClass).toBe(MAIL_ERROR_CLASSES.RENDER_FAILED);
   });
 
-  it('fails permanently when no published version exists', async () => {
+  it.each([
+    { locale: 'en-US', expected: ['en-US', TEMPLATE.locale] },
+    { locale: TEMPLATE.locale, expected: [TEMPLATE.locale] },
+  ])(
+    'fails permanently when no published version exists for $locale',
+    async ({ locale, expected }) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({ outcome: 'SENT' });
+
+      const read = jest.fn(async () => null);
+      await worker(repo, mail, read).sendOne(delivery({ locale }));
+
+      expect(read.mock.calls).toEqual(
+        expected.map((value) => [TEMPLATE.key, TEMPLATE.version, value]),
+      );
+      expect(mail.sent).toHaveLength(0);
+      expect(repo.released).toHaveLength(0);
+      expect(repo.settled).toMatchObject([
+        {
+          outcome: 'PERMANENT_FAILURE',
+          errorClass: MAIL_ERROR_CLASSES.TEMPLATE_MISSING,
+          nextAttemptAt: null,
+        },
+      ]);
+      expect(repo.published).toMatchObject([
+        { eventName: 'NOTIFICATION_FAILED', payload: { finalStatus: 'FAILED' } },
+      ]);
+    },
+  );
+
+  it('rejects malformed stored variables permanently without trying another locale', async () => {
     const repo = fakeRepository();
     const mail = fakeMail({ outcome: 'SENT' });
+    const findUnique = jest.fn(async () => ({
+      subjectTemplate: TEMPLATE.subject,
+      bodyTemplate: TEMPLATE.body,
+      requiredVariables: [{ name: 'assetId', format: 'INVALID' }],
+    }));
+    const read = templateReader({
+      client: { notificationTemplateVersion: { findUnique } },
+    } as unknown as PrismaService);
 
-    await worker(repo, mail, null).sendOne(delivery());
+    await worker(repo, mail, read).sendOne(delivery({ locale: 'en-US' }));
 
+    expect(findUnique).toHaveBeenCalledTimes(1);
     expect(mail.sent).toHaveLength(0);
-    expect(repo.settled[0]!.errorClass).toBe(MAIL_ERROR_CLASSES.TEMPLATE_MISSING);
+    expect(repo.released).toHaveLength(0);
+    expect(repo.settled).toMatchObject([
+      { outcome: 'PERMANENT_FAILURE', errorClass: MAIL_ERROR_CLASSES.TEMPLATE_MISSING },
+    ]);
+    expect(repo.published).toMatchObject([{ eventName: 'NOTIFICATION_FAILED' }]);
   });
 
   it('fails permanently when the snapshot has no address', async () => {
