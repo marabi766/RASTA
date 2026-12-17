@@ -4,6 +4,7 @@ import {
   Header,
   Headers,
   HttpCode,
+  Optional,
   Param,
   Patch,
   Post,
@@ -30,6 +31,7 @@ import {
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
+import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
 import { ProvinceAssetInterceptor } from './province-asset.interceptor';
 import {
@@ -44,11 +46,12 @@ import {
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
 import { simulationSchema, type Simulation } from '../insurance/new-sale-attempt-store';
+import { insuranceSimulationQuerySchema } from '../insurance/new-sale-issuance';
 import {
-  insuranceSimulationBodySchema,
-  insuranceSimulationQuerySchema,
-  type InsuranceSimulationBody,
-} from '../insurance/new-sale-issuance';
+  InsuranceSimulations,
+  simulationRequestSchema,
+  type SimulationRequest,
+} from '../insurance/renewal-issuance';
 import { ClaimService, type ClaimReceipt } from '../insurance/claim.service';
 import {
   activateAssetSchema,
@@ -151,12 +154,17 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
 @UseInterceptors(ProvinceAssetInterceptor)
 @Controller({ path: 'assets', version: '1' })
 export class AssetController {
+  private readonly simulations: InsuranceSimulations;
+
   constructor(
     private readonly assets: AssetService,
     private readonly insurance: InsuranceService,
     private readonly claims: ClaimService,
     private readonly idempotency: IdempotencyStore,
-  ) {}
+    @Optional() repository?: AssetRepository,
+  ) {
+    this.simulations = new InsuranceSimulations(insurance, repository);
+  }
 
   // ---- Reads --------------------------------------------------------------
 
@@ -219,9 +227,9 @@ export class AssetController {
   @Header('Cache-Control', 'private, no-store')
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   @ApiOperation({
-    summary: 'Simulate a reviewed new-sale offer using fixtures only',
+    summary: 'Simulate a reviewed offer or check renewal status using fixtures only',
     description:
-      'Submit the exact window and available offer from insurance-quotes. Stale selections return 422. Retry with the same Idempotency-Key to recover the receipt. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy or collects payment.',
+      'Submit the exact window and available offer from insurance-quotes. Send selection alone for a new sale. For renewal include renewalPolicyId, ownershipGeneration and operation RENEWAL_SIMULATION. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy or collects payment.',
   })
   @ApiOkResponse({
     schema: simulationSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
@@ -229,10 +237,10 @@ export class AssetController {
   simulateInsurance(
     @Param('id', zodPipe(assetIdSchema)) id: string,
     @Headers('idempotency-key') key: string | undefined,
-    @ValidatedBody(insuranceSimulationBodySchema) body: InsuranceSimulationBody,
+    @ValidatedBody(simulationRequestSchema) body: SimulationRequest,
     @ValidatedQuery(insuranceSimulationQuerySchema) _query: Record<string, never>,
   ): Promise<Simulation> {
-    return this.insurance.simulateNewSale(id, requiredIdempotencyKey(key), body.selection);
+    return this.simulations.run(id, requiredIdempotencyKey(key), body);
   }
 
   @Get(':id/insurance-policies')
