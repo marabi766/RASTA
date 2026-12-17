@@ -8,12 +8,16 @@ import {
   type ProvinceProfile,
 } from '@rasta/config';
 import { apiErrorSchema, ERROR_CODES } from '@rasta/contracts';
-import { RastaError } from '@rasta/nest-common';
+import { getContext, RastaError } from '@rasta/nest-common';
 import type { Request } from 'express';
+import { z } from 'zod';
 import type { ProxyResponse } from './proxy.service';
 
 type AssetProjection = (response: ProxyResponse) => ProxyResponse;
 const ASSET_LIST = /^\/v1\/+assets\/*$/i;
+const dossierIdentity = z.object({
+  asset: z.object({ id: z.string().min(1), organizationId: z.string().min(1) }),
+});
 const refusalEnvelope = apiErrorSchema.pick({
   message: true,
   correlationId: true,
@@ -33,14 +37,57 @@ function restrictedHeaders(response: ProxyResponse): Record<string, string> {
   return headers;
 }
 
+function privateAssetRead(request: Request, project?: (body: unknown) => unknown): AssetProjection {
+  // Neither the owner nor Express may reuse a representation from another
+  // tenant or a previous deployment profile.
+  delete request.headers['if-none-match'];
+  delete request.headers['if-modified-since'];
+  return (response) => {
+    if (response.status === HttpStatus.NOT_MODIFIED) throw RastaError.upstreamUnavailable('asset');
+    const headers = restrictedHeaders(response);
+    if (request.method === 'HEAD') return { ...response, headers, body: undefined };
+    if (!project || response.status >= HttpStatus.BAD_REQUEST) return { ...response, headers };
+    const projected = project(response.body);
+    if (!projected) throw RastaError.upstreamUnavailable('asset');
+    return { ...response, headers, body: projected };
+  };
+}
+
+function dossierProjection(request: Request, insurance: boolean): AssetProjection {
+  const { organizationId } = getContext();
+  // Route matching folds case, while the asset ID must match the owner's
+  // decoded path parameter exactly.
+  let assetId: string;
+  try {
+    assetId = decodeURIComponent(request.path.split('/').filter(Boolean)[2] ?? '');
+  } catch {
+    throw RastaError.validation([{ path: 'id', message: 'Invalid asset ID', code: 'invalid_id' }]);
+  }
+  return privateAssetRead(request, (body) => {
+    const identity = dossierIdentity.safeParse(body);
+    if (
+      !identity.success ||
+      identity.data.asset.organizationId !== organizationId ||
+      identity.data.asset.id !== assetId
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return insurance ? body : restrictedAssetDossier(body);
+  });
+}
+
 /** Shared asset routes stay available even when insurance is disabled. */
 export function assetProjection(
   request: Request,
   profile: ProvinceProfile,
   query: string,
 ): AssetProjection | undefined {
-  if (profile.modules.includes('insurance')) return undefined;
   const operation = provinceAssetOperation(request.path);
+  const insurance = profile.modules.includes('insurance');
+  const read = request.method === 'GET' || request.method === 'HEAD';
+  if (read && operation === 'dossier') return dossierProjection(request, insurance);
+  if (read && operation === 'insurance-quotes') return privateAssetRead(request);
+  if (insurance) return undefined;
   const body: unknown = request.body;
   if (
     operation === 'documents' &&
@@ -76,30 +123,15 @@ export function assetProjection(
       };
     };
   }
-  if (request.method !== 'GET' && request.method !== 'HEAD') return undefined;
+  if (!read) return undefined;
   // The owner matches inspections OR active policies. Even membership and
   // cursors disclose policy expiry, so response projection would be too late.
   if (ASSET_LIST.test(request.path) && new URLSearchParams(query).has('expiringWithinDays')) {
     throw RastaError.forbidden('This operation is disabled for this deployment');
   }
-  if (operation !== 'dossier' && operation !== 'timeline') return undefined;
-  if (
-    operation === 'timeline' &&
-    new URLSearchParams(query).getAll('category').includes('INSURANCE')
-  ) {
+  if (operation !== 'timeline') return undefined;
+  if (new URLSearchParams(query).getAll('category').includes('INSURANCE')) {
     throw RastaError.forbidden('This operation is disabled for this deployment');
   }
-  const project = operation === 'dossier' ? restrictedAssetDossier : restrictedAssetTimeline;
-
-  // Neither the owner nor Express may reuse a cached unrestricted representation.
-  delete request.headers['if-none-match'];
-  delete request.headers['if-modified-since'];
-  return (response) => {
-    if (response.status >= 400) return response;
-    const headers = restrictedHeaders(response);
-    if (request.method === 'HEAD') return { ...response, headers, body: undefined };
-    const projected = project(response.body);
-    if (!projected) throw RastaError.upstreamUnavailable('asset');
-    return { ...response, headers, body: projected };
-  };
+  return privateAssetRead(request, restrictedAssetTimeline);
 }

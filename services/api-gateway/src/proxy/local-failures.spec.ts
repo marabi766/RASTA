@@ -434,8 +434,26 @@ describe('provincial module selection over HTTP', () => {
       await api.get(path).set('x-test-caller', 'ANON').expect(401);
       await api.get(path).set(headers).set('x-organization-id', 'ORG_C').expect(403);
       expect(received).toHaveLength(0);
-      await api.get(path).set(headers).set('x-organization-id', 'ORG_A').expect(200, quotes);
-      await api.head(path).set(headers).set('x-organization-id', 'ORG_A').expect(200);
+      const ownerHeaders = {
+        ...headers,
+        'x-organization-id': 'ORG_A',
+        'if-none-match': '*',
+        'if-modified-since': 'Thu, 01 Jan 1970 00:00:00 GMT',
+      };
+      await api
+        .get(path)
+        .set(ownerHeaders)
+        .expect(200, quotes)
+        .expect('Cache-Control', 'private, no-store');
+      await api
+        .head(path)
+        .set(ownerHeaders)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      for (const call of received) {
+        expect(call.headers['if-none-match']).toBeUndefined();
+        expect(call.headers['if-modified-since']).toBeUndefined();
+      }
       await api
         .get(path)
         .set(headers)

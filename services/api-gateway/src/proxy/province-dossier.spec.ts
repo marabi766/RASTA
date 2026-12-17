@@ -202,6 +202,11 @@ describe.each(tenants)('asset views for %s', (tenant) => {
         .get('/v1/assets/' + other + '_asset/dossier')
         .set('x-organization-id', String(other))
         .expect(404, { code: 'NOT_FOUND' });
+      await api.head('/v1/assets/' + other + '_asset/dossier').expect(404);
+      await api
+        .head(path + 'dossier')
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
       const response = await api.get(path + 'DoSsIeR/').expect(200);
       expect(response.body).toEqual(
         enabled
@@ -221,6 +226,58 @@ describe.each(tenants)('asset views for %s', (tenant) => {
       });
     },
   );
+  it.each([true, false])(
+    'rejects unconfirmed dossier ownership with insurance=%s',
+    async (enabled) => {
+      const { api, forward } = gateway(enabled, tenant);
+      const other = String(tenants.find((id) => id !== tenant));
+      const { id } = dossier(tenant).asset;
+      for (const asset of [
+        { id, organizationId: other },
+        { id: id.toLowerCase(), organizationId: tenant },
+        { id },
+        { organizationId: tenant },
+      ]) {
+        forward.mockResolvedValueOnce({
+          status: 200,
+          headers: {},
+          body: { ...dossier(other), asset },
+        });
+        await api
+          .get(path + 'dossier')
+          .set('x-organization-id', other)
+          .expect(503, { code: 'UPSTREAM_UNAVAILABLE' });
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'binds the decoded dossier ID exactly once with insurance=%s',
+    async (enabled) => {
+      const { api, forward } = gateway(enabled, tenant);
+      const asset = { id: 'A/B%2Fc', organizationId: tenant };
+      forward.mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        body: { ...dossier(tenant), asset },
+      });
+      const response = await api
+        .get('/v1/assets/A%2FB%252Fc/dossier')
+        .set('If-None-Match', '*')
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(response.body.asset).toEqual(asset);
+    },
+  );
+
+  it('refuses malformed IDs before dispatch and unsolicited cache reuse', async () => {
+    const { api, forward } = gateway(true, tenant);
+    await api.get('/v1/assets/%FF/dossier').expect(400);
+    expect(forward).not.toHaveBeenCalled();
+    forward.mockResolvedValueOnce({ status: 304, headers: {}, body: undefined });
+    await api.get(path + 'dossier').expect(503, { code: 'UPSTREAM_UNAVAILABLE' });
+  });
+
   it('cannot revalidate an unrestricted representation or select hidden events', async () => {
     const { api, forward } = gateway(false, tenant);
     const response = await api
