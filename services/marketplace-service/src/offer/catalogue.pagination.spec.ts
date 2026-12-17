@@ -73,6 +73,22 @@ function fixture(count: number) {
 }
 
 describe('supplier offer pages', () => {
+  it('applies literal product search in the tenant query including anchor and lookahead', async () => {
+    const { findMany, list } = fixture(2);
+    await list({ q: '  A%_\\B  ', status: 'DRAFT', cursor: offer(2).id, limit: '1' });
+    const match = { contains: 'A\\%\\_\\\\B', mode: 'insensitive' };
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: 'ORG_A',
+        status: 'DRAFT',
+        product: { OR: [{ name: match }, { sku: match }] },
+        id: { lte: offer(2).id },
+      },
+      orderBy: { id: 'desc' },
+      take: 3,
+    });
+  });
+
   it.each(['DRAFT', 'PUBLISHED', 'WITHDRAWN'])(
     'paginates only the active seller’s %s offers across mixed inventory',
     async (status) => {
@@ -227,6 +243,11 @@ describe('supplier offer pages', () => {
     { status: ['DRAFT', 'PUBLISHED'] },
     { status: 'SUSPENDED' },
     { status: '' },
+    { q: '   ' },
+    { q: ['one', 'two'] },
+    { q: 'AB\u202eCD' },
+    { q: 'AB\u0000CD' },
+    { q: 'x'.repeat(201) },
     { limit: '0' },
     { limit: '101' },
     { limit: '1.2' },

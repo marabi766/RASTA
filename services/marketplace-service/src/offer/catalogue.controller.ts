@@ -170,7 +170,8 @@ export class OfferController {
     summary: 'List the caller’s own offers',
     description:
       'Offers in the calling organization, descending by ID. Omit status for all states. ' +
-      'Pass nextCursor as cursor with the same status, or restart if the anchor no longer matches. ' +
+      'Optional q (1–200 trimmed characters) matches a literal substring of product name or SKU, ignoring case. ' +
+      'Pass nextCursor as cursor with the same status and q. Restart when either filter changes. ' +
       'A null nextCursor ends the list.',
   })
   async listOwn(
