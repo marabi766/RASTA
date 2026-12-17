@@ -1,11 +1,14 @@
-import { receiptLink } from '../../test/receipt-link';
 import { isDeepStrictEqual } from 'node:util';
 import { runWithContext } from '@rasta/nest-common';
+import { generateSealingKeyPair } from '@rasta/sealing';
+import { criterionRows, issuedCriteria } from '../../test/issued-criteria';
+import { receiptLink } from '../../test/receipt-link';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
-import type { Quotation } from '../generated/prisma';
+import type { Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { MAX_CRITERIA } from '../rfq/dto';
+import type { QuotationReceiptView } from './dto';
 import { QuotationRepository } from './quotation.repository';
 import { QuotationService } from './quotation.service';
 import { QUOTATION_SEALING } from './sealing';
@@ -91,6 +94,175 @@ const mismatches = [
   { contentCommitment: 'e'.repeat(64) },
   { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
 ];
+
+describe('QuotationRepository.insertReceipt', () => {
+  const supplier = first.supplierOrganizationId;
+  const eligibleAsOf = new Date(receivedAt.getTime() - 1);
+  const env = {
+    RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
+    PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
+    PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 1000,
+    PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 0,
+    PROCUREMENT_QUOTATION_MAX_REVISIONS: 5,
+  } as ProcurementEnv;
+  let publicKeyPem: string;
+  beforeAll(async () => {
+    ({ publicKeyPem } = await generateSealingKeyPair());
+  }, 60000);
+
+  function revise(difference: Partial<QuotationReceipt> | null) {
+    const rfq = {
+      ...issuedCriteria,
+      id: first.rfqId,
+      organizationId: first.organizationId,
+      status: 'PUBLISHED',
+      totalQuantity: 1,
+      issuedAt: submittedAt,
+      quotationClosingAt: withdrawnAt,
+      keyId: first.keyId,
+      publicKeyPem,
+    };
+    const criteria = criterionRows(rfq);
+    const predecessor = linkFor(first);
+    const saved = { ...first };
+    const links = receiptStore(predecessor);
+    const create = jest.fn(({ data }: { data: QuotationReceipt }) => {
+      // The later read would confirm the intended receipt even if create returned a different row.
+      links.findFirst.mockImplementation(receiptStore(predecessor, data).findFirst);
+      return difference === null
+        ? null
+        : {
+            ...data,
+            receivedAt: new Date(data.receivedAt),
+            eligibleAsOf: new Date(data.eligibleAsOf),
+            ...difference,
+          };
+    });
+    const tx = {
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValueOnce([rfq])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce(criteria)
+        .mockResolvedValueOnce([{ id: rfq.id }]),
+      $executeRaw: jest.fn(),
+      quotation: {
+        findFirst: jest.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(saved),
+        updateMany: ({ data }: { data: Partial<Quotation> }) => {
+          Object.assign(saved, data);
+          return { count: 1 };
+        },
+      },
+      quotationReceipt: { ...links, findMany: async () => [predecessor], create },
+    };
+    const enqueue = jest.fn();
+    const fence = {
+      hold: jest.fn(),
+      complete: jest.fn(async (_tx: unknown, view: QuotationReceiptView) => view),
+    };
+    const service = new QuotationService(
+      ...([
+        { transaction: (work: (t: object) => Promise<unknown>) => work(tx) },
+        new QuotationRepository(),
+        { invitedRecord: async () => ({ rfq, criteria }) },
+        new ProcurementAccess(env),
+        { enqueue },
+        { now: () => receivedAt },
+        {
+          fetchStanding: async () => ({
+            organizationId: supplier,
+            asOf: eligibleAsOf.toISOString(),
+            goodsSupplyApprovedAt: submittedAt.toISOString(),
+            contractingApprovedAt: null,
+            suspensions: [],
+          }),
+        },
+        {},
+        env,
+      ] as unknown as ConstructorParameters<typeof QuotationService>),
+    );
+    const command = runWithContext(
+      {
+        requestId: 'req-sample',
+        correlationId: 'corr-sample',
+        authType: 'USER',
+        roles: ['SUPPLIER'],
+        startedAt: 0,
+        organizationId: supplier,
+        organizationIds: [supplier],
+        userId: first.submittedBy,
+        platformUserId: true,
+      },
+      () =>
+        service.put(
+          rfq.id,
+          {
+            expectedRevision: first.revision,
+            content: {
+              unitPriceMinor: '1',
+              answers: criteria.map(({ code }) => ({ criterionCode: code, answer: 'yes' })),
+            },
+          },
+          fence,
+        ),
+    );
+    return { command, create, enqueue, fence, saved, tx };
+  }
+
+  it.each([
+    null,
+    ...mismatches,
+    { previousReceipt: QUOTATION_SEALING.genesisReceipt(first.rfqId) },
+    { receivedAt: undefined },
+    { eligibleAsOf: undefined },
+    { eligibleAsOf: receivedAt },
+    { eligibleAsOf: new Date(NaN) },
+  ])('aborts before publication and claim completion on %o', async (difference) => {
+    const { command, create, enqueue, fence } = revise(difference);
+    await expect(command).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Quotation receipt is inconsistent',
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('publishes and completes once for an exact insert with distinct Date instances', async () => {
+    const { command, create, enqueue, fence, saved, tx } = revise({});
+    const view = await command;
+    const previousReceipt = linkFor(first).receipt;
+    const { organizationId, rfqId, id: quotationId, ciphertextSha256, contentCommitment } = saved;
+    const seal = { revision: 2, receivedAt, ciphertextSha256, contentCommitment };
+    const receipt = QUOTATION_SEALING.nextReceipt(rfqId, previousReceipt, {
+      entryId: quotationId,
+      ...seal,
+    });
+    expect(create).toHaveBeenCalledWith({
+      data: {
+        organizationId,
+        rfqId,
+        quotationId,
+        seq: 2,
+        ...seal,
+        previousReceipt,
+        receipt,
+        eligibleAsOf,
+      },
+    });
+    expect(view).toMatchObject({ revision: 2, receipt });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        eventName: 'QUOTATION_REVISED',
+        payload: expect.objectContaining({ receipt, previousReceipt }),
+      }),
+    );
+    expect(fence.complete).toHaveBeenCalledTimes(1);
+    expect(fence.complete).toHaveBeenCalledWith(tx, view);
+  });
+});
 
 describe('immediate predecessor of a quotation receipt', () => {
   const repository = new QuotationRepository();

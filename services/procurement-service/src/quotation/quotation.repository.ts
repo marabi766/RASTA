@@ -346,23 +346,35 @@ export class QuotationRepository {
     return { seq: last.seq + 1, previousReceipt: last.receipt };
   }
 
-  async insertReceipt(
-    tx: ExtendedPrismaClient,
-    input: {
-      organizationId: string;
-      rfqId: string;
-      seq: number;
-      quotationId: string;
-      revision: number;
-      receivedAt: Date;
-      ciphertextSha256: string;
-      contentCommitment: string;
-      previousReceipt: string;
-      receipt: string;
-      eligibleAsOf: Date;
-    },
-  ): Promise<void> {
-    await runUnscoped(CHAIN, () => tx.quotationReceipt.create({ data: input }));
+  async insertReceipt(tx: ExtendedPrismaClient, input: QuotationReceipt): Promise<void> {
+    // Neither the receipt digest nor the supplier's later read covers eligibleAsOf.
+    const saved = await runUnscoped(CHAIN, () =>
+      tx.quotationReceipt.create({
+        data: {
+          ...input,
+          receivedAt: new Date(input.receivedAt),
+          eligibleAsOf: new Date(input.eligibleAsOf),
+        },
+      }),
+    );
+    if (
+      !saved ||
+      saved.organizationId !== input.organizationId ||
+      saved.rfqId !== input.rfqId ||
+      saved.quotationId !== input.quotationId ||
+      saved.revision !== input.revision ||
+      saved.seq !== input.seq ||
+      saved.previousReceipt !== input.previousReceipt ||
+      saved.ciphertextSha256 !== input.ciphertextSha256 ||
+      saved.contentCommitment !== input.contentCommitment ||
+      saved.receipt !== input.receipt ||
+      !(saved.receivedAt instanceof Date) ||
+      saved.receivedAt.getTime() !== input.receivedAt.getTime() ||
+      !(saved.eligibleAsOf instanceof Date) ||
+      saved.eligibleAsOf.getTime() !== input.eligibleAsOf.getTime()
+    ) {
+      throw RastaError.internal('Quotation receipt is inconsistent');
+    }
   }
 
   /** Older links are immutable. Use only the buyer and owned quotation from receiptSnapshot. */
