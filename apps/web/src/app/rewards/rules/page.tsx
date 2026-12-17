@@ -1,22 +1,30 @@
+import { TZDate } from '@date-fns/tz';
+import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import {
+  DISPLAY_TIME_ZONE,
   formatGregorianUtc,
   formatJalaliDateTime,
   groupDigits,
   toPersianDigits,
 } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { pageHref, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
 import { fetchParticipationRules, fetchRewardRules } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
+import { localDateTimeToIso } from '@/server/usage';
 import {
   AppShell,
+  Button,
   ButtonLink,
+  controlClassName,
   EmptyState,
   ErrorState,
+  JalaliDateInput,
   PageHeader,
   Section,
   StatusBadge,
@@ -33,6 +41,7 @@ const triggers = {
 const periods = { DAY: 'روزانه', WEEK: 'هفتگی', MONTH: 'ماهانه' };
 const orderTrigger = 'ORDER_COMPLETED';
 const rulesPath = '/rewards/rules';
+const noCoverage = 'در زمان انتخابی هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست';
 const validityLabels = {
   INACTIVE: 'غیرفعال',
   SCHEDULED: 'زمان‌بندی‌شده',
@@ -58,10 +67,79 @@ function points(value: number): string {
   return `${digits(value)} امتیاز`;
 }
 
-function instant(value: string): React.JSX.Element {
+function previewTime(raw: string | string[]): { local: string; utc: string } | null {
+  if (typeof raw !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw))
+    return null;
+  const utc = localDateTimeToIso(raw);
+  // Reject normalized clocks, including nonexistent local times during a daylight-saving jump.
+  if (!utc || !new TZDate(utc, DISPLAY_TIME_ZONE).toISOString().startsWith(raw)) return null;
+  return { local: raw, utc };
+}
+
+function OrderPreviewForm({
+  context,
+  local,
+  invalid,
+  resetHref,
+}: {
+  context: string;
+  local: string | undefined;
+  invalid: boolean;
+  resetHref: string;
+}): React.JSX.Element {
+  return (
+    <form method="get" action={rulesPath} className="mb-4 space-y-3">
+      <input type="hidden" name={CONTEXT_PARAM} value={context} />
+      <input type="hidden" name="trigger" value={orderTrigger} />
+      <input type="hidden" name="validity" value="EFFECTIVE" />
+      <div className="max-w-sm space-y-1">
+        <Label htmlFor="asOf">زمان تکمیل سفارش به وقت تهران</Label>
+        <JalaliDateInput
+          id="asOf"
+          name="asOf"
+          type="datetime-local"
+          step={1}
+          required
+          dir="ltr"
+          defaultValue={local}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? 'preview-error' : undefined}
+          className={controlClassName}
+        />
+        {invalid && (
+          <p id="preview-error" role="alert" className="text-sm text-danger">
+            تاریخ و ساعت معتبر وارد کنید.
+          </p>
+        )}
+      </div>
+      <p className="text-sm text-content-muted">
+        پیش‌نمایش بر اساس وضعیت فعلی قواعد است. لحظهٔ آغاز در بازه حساب می‌شود و لحظهٔ پایان خارج از
+        بازه است. شرایط سفارش و سقف امتیاز هر فرد بررسی نمی‌شود.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit">پیش‌نمایش قواعد معتبر</Button>
+        {(local || invalid) && (
+          <ButtonLink href={resetHref} tone="quiet">
+            بازگشت به زمان فعلی
+          </ButtonLink>
+        )}
+      </div>
+    </form>
+  );
+}
+
+function instant(value: string, precise = false): React.JSX.Element {
+  let label = formatJalaliDateTime(value);
+  if (precise) {
+    // Two rule boundaries can fall in the same displayed minute.
+    const time = new TZDate(value, DISPLAY_TIME_ZONE);
+    const seconds = String(time.getSeconds()).padStart(2, '0');
+    const millis = time.getMilliseconds();
+    label += toPersianDigits(`:${seconds}${millis ? '.' + String(millis).padStart(3, '0') : ''}`);
+  }
   return (
     <time dir="ltr" dateTime={value} title={formatGregorianUtc(value)}>
-      {formatJalaliDateTime(value)}
+      {label}
     </time>
   );
 }
@@ -103,21 +181,25 @@ export default async function RewardRulesPage({
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
-  const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger });
+  const preview = ordersOnly && params.asOf !== undefined ? previewTime(params.asOf) : undefined;
+  const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger, asOf: preview?.local });
   const effectiveHref = pageHref(session, rulesPath, {
     trigger: orderTrigger,
     validity: 'EFFECTIVE',
+    asOf: preview?.local,
   });
   const { title, emptyTitle, retryHref } = effectiveOnly
     ? {
         title: 'قواعد معتبر پاداش تکمیل سفارش',
-        emptyTitle: 'در این فهرست اکنون هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست',
+        emptyTitle: preview
+          ? noCoverage
+          : 'در این فهرست اکنون هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست',
         retryHref: effectiveHref,
       }
     : ordersOnly
       ? {
           title: 'قواعد پاداش تکمیل سفارش',
-          emptyTitle: 'در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد',
+          emptyTitle: preview ? noCoverage : 'در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد',
           retryHref: ordersHref,
         }
       : {
@@ -125,14 +207,18 @@ export default async function RewardRulesPage({
           emptyTitle: 'قاعده‌ای برای نمایش در بخش پاداش وجود ندارد',
           retryHref: rulesPath,
         };
-  const asOf = new Date();
+  const asOf = preview?.utc ?? new Date().toISOString();
+  const timestamp = Date.parse(asOf);
   const rules =
-    result.kind === 'OK'
+    result.kind === 'OK' && preview !== null
       ? result.data.items
           .filter((rule) => !ordersOnly || rule.triggerEvent === orderTrigger)
-          .map((rule) => ({ rule, validity: ruleValidity(rule, asOf.getTime()) }))
-          .filter(({ validity }) => !effectiveOnly || validity === 'EFFECTIVE')
+          .map((rule) => ({ rule, validity: ruleValidity(rule, timestamp) }))
       : [];
+  const effective = rules.filter(({ validity }) => validity === 'EFFECTIVE');
+  const visible = effectiveOnly ? effective : rules;
+  const platformCount = effective.filter(({ rule }) => rule.platform).length;
+  const organizationCount = effective.length - platformCount;
 
   return (
     <AppShell
@@ -160,16 +246,25 @@ export default async function RewardRulesPage({
           title={title}
           description={
             <>
-              وضعیت اعتبار در {instant(asOf.toISOString())} به وقت تهران. سقف هر قاعده برای هر فرد
-              بر اساس زمان جهانی (UTC) محاسبه می‌شود.
+              {preview !== null && (
+                <>
+                  {preview ? 'پیش‌نمایش اعتبار' : 'وضعیت اعتبار'} در {instant(asOf, !!preview)} به
+                  وقت تهران.{' '}
+                </>
+              )}
+              سقف هر قاعده برای هر فرد بر اساس زمان جهانی (UTC) محاسبه می‌شود.
             </>
           }
           actions={
             (result.kind === 'OK' || ordersOnly) && (
               <div className="flex flex-wrap gap-2">
-                {ordersOnly && (
+                {ordersOnly && preview !== null && (
                   <ButtonLink href={effectiveOnly ? ordersHref : effectiveHref} tone="secondary">
-                    {effectiveOnly ? 'نمایش همهٔ قواعد تکمیل سفارش' : 'فقط قواعد معتبر در این لحظه'}
+                    {effectiveOnly
+                      ? 'نمایش همهٔ قواعد تکمیل سفارش'
+                      : preview
+                        ? 'فقط قواعد معتبر در زمان انتخابی'
+                        : 'فقط قواعد معتبر در این لحظه'}
                   </ButtonLink>
                 )}
                 <ButtonLink href={ordersOnly ? rulesPath : ordersHref} tone="secondary">
@@ -179,17 +274,35 @@ export default async function RewardRulesPage({
             )
           }
         >
+          {ordersOnly && (
+            <OrderPreviewForm
+              context={pageContext(session)}
+              local={preview?.local}
+              invalid={preview === null}
+              resetHref={pageHref(session, rulesPath, { trigger: orderTrigger })}
+            />
+          )}
+          {preview && visible.length > 0 && (
+            <p className="font-medium">
+              {effective.length === 0
+                ? noCoverage
+                : `قواعد معتبر در زمان انتخابی شامل ${digits(platformCount)} قاعدهٔ سراسری و ${digits(organizationCount)} قاعدهٔ ویژهٔ این سازمان است.`}
+              {platformCount > 0 &&
+                organizationCount > 0 &&
+                ' قواعد سراسری و سازمانی هم‌پوشانی دارند.'}
+            </p>
+          )}
           {result.kind !== 'OK' ? (
             <RulesError
               title="دریافت قواعد پاداش ممکن نشد"
               correlationId={result.correlationId}
               retryHref={retryHref}
             />
-          ) : rules.length === 0 ? (
+          ) : preview === null ? null : visible.length === 0 ? (
             <EmptyState title={emptyTitle} />
           ) : (
             <ul className="divide-y divide-border">
-              {rules.map(({ rule, validity }, index) => (
+              {visible.map(({ rule, validity }, index) => (
                 <li key={index} className="space-y-3 py-4">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="font-bold">{triggers[rule.triggerEvent]}</h3>
@@ -211,11 +324,13 @@ export default async function RewardRulesPage({
                     </div>
                     <div>
                       <dt className="text-sm text-content-muted">آغاز اعتبار</dt>
-                      <dd>{instant(rule.validFrom)}</dd>
+                      <dd>{instant(rule.validFrom, !!preview)}</dd>
                     </div>
                     <div>
                       <dt className="text-sm text-content-muted">پایان اعتبار</dt>
-                      <dd>{rule.validTo ? instant(rule.validTo) : 'بدون تاریخ پایان'}</dd>
+                      <dd>
+                        {rule.validTo ? instant(rule.validTo, !!preview) : 'بدون تاریخ پایان'}
+                      </dd>
                     </div>
                   </dl>
                 </li>

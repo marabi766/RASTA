@@ -125,6 +125,9 @@ async function render(params: Record<string, string | string[]> = {}): Promise<s
 describe('completed-order reward terms', () => {
   const now = '2026-05-01T10:00:00.000Z';
   const order = { ...own, triggerEvent: 'ORDER_COMPLETED', status: 'ACTIVE' };
+  const asOf = '2026-06-01T13:30';
+  const nextStart = '2026-06-01T10:00:00.001Z';
+  const scheduled = { ...order, validFrom: nextStart, validTo: null, points: 15 };
   const filter = (): Record<string, string> => ({
     trigger: order.triggerEvent,
     ctx: pageContext(member()),
@@ -138,6 +141,98 @@ describe('completed-order reward terms', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('previews both scopes at the Tehran start instant using only the two existing reads', async () => {
+    const items = [
+      platform,
+      order,
+      scheduled,
+      { ...order, status: 'INACTIVE', validTo: null },
+      { ...platform, triggerEvent: order.triggerEvent, validFrom: order.validTo, points: 11 },
+      {
+        ...order,
+        validTo: nextStart,
+        points: 12,
+        condition: { note: 'private-text' },
+        creditPerPointMinor: '980007',
+      },
+    ];
+    grants.mockResolvedValueOnce(Response.json({ items }));
+    const html = await render({ ...effective(), asOf });
+    const form = html.match(/<form[^>]*action="\/rewards\/rules"[^>]*>.*?<\/form>/su)?.[0];
+    expect(form).toContain('method="get"');
+    expect(form).toContain(`name="ctx" value="${filter().ctx}"`);
+    expect(form).toContain('name="trigger" value="ORDER_COMPLETED"');
+    expect(form).toContain('name="validity" value="EFFECTIVE"');
+    expect(form).toContain('name="asOf"');
+    expect(form).toContain(`value="${asOf}"`);
+    expect(form).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
+    expect(html).toContain(`پیش‌نمایش اعتبار در <time dir="ltr" dateTime="${order.validTo}"`);
+    expect(html).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۰.۰۰۱');
+    expect(html).toContain('۱ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
+    expect(html).toContain('هم‌پوشانی دارند');
+    expect(html).toContain('دریافت امتیاز را تضمین نمی‌کند');
+    expect(html.match(/(?<=<dd>)[۰-۹]+ امتیاز/gu)).toEqual(['۱۱ امتیاز', '۱۲ امتیاز']);
+    expect(html).not.toMatch(/private-|980007|۹۸۰۰۰۷|ریال|پرداخت/);
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual([versionsUrl, rulesUrl]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+  });
+
+  it('shows the gap at the exclusive end and retains the time when inspecting all order rules', async () => {
+    grants.mockImplementation(async () => Response.json({ items: [order, scheduled, platform] }));
+    const gap = 'در زمان انتخابی هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست';
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain(gap);
+    expect(html).not.toMatch(/۳۷ امتیاز|۱۵ امتیاز|هم‌پوشانی/);
+    const all = await render({ ...filter(), asOf });
+    expect(all).toContain(gap);
+    expect(all.match(/(?:معتبر|زمان‌بندی‌شده|منقضی|غیرفعال)(?=<\/span>)/gu)).toEqual([
+      'منقضی',
+      'زمان‌بندی‌شده',
+    ]);
+    expect(all).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    const later = await render({ ...effective(), asOf: asOf + ':01' });
+    expect(later).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۱');
+    expect(later).toContain('۰ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
+    expect(later).toContain('۱۵ امتیاز');
+    expect(later).not.toMatch(/۳۷ امتیاز|هم‌پوشانی/);
+  });
+
+  it.each([
+    { invalid: 'private-input' },
+    { invalid: '2026-02-29T13:30' },
+    { invalid: '2026-06-01T13:60' },
+    { invalid: '2021-03-22T00:10' },
+    { invalid: [asOf, asOf] },
+  ])(
+    'rejects invalid or repeated preview times without showing a current result (#$#)',
+    async ({ invalid }) => {
+      grants.mockResolvedValueOnce(Response.json({ items: [order] }));
+      const html = await render({ ...effective(), asOf: invalid });
+      expect(html).toContain('تاریخ و ساعت معتبر وارد کنید');
+      expect(html).not.toMatch(/private-input|۳۷ امتیاز|هیچ قاعده‌ای|پیش‌نمایش اعتبار|asOf=/);
+    },
+  );
+
+  it('keeps the preview on retry without reporting a gap for a rejected response', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [order, { ...own, organizationId: 'ORG-B' }] }),
+    );
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    expect(html).not.toMatch(/هیچ قاعده‌ای|۳۷ امتیاز|هم‌پوشانی/);
   });
 
   it.each([
@@ -255,7 +350,7 @@ describe('completed-order reward terms', () => {
     expect(rejected).not.toMatch(/۳۷ امتیاز|هفتگی|قاعده‌ای برای تکمیل سفارش وجود ندارد/);
   });
 
-  it('drops the previous organization’s filter on switch and reads only the new scope', async () => {
+  it('drops the previous organization’s preview on switch and reads only the new scope', async () => {
     const switched = {
       ...member([], {
         org_ids: ['ORG-A', 'ORG-B'],
@@ -265,10 +360,12 @@ describe('completed-order reward terms', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(switched);
     grants.mockResolvedValueOnce(Response.json({ items: [{ ...own, organizationId: 'ORG-B' }] }));
-    const html = await render(effective());
+    const html = await render({ ...effective(), asOf });
     expect(html).toContain('تکمیل تعمیر و نگهداری');
     expect(html).not.toContain(filter().ctx);
-    expect(html).not.toContain('validity=');
+    expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار/);
+    expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
+    expect(gateway).toHaveBeenCalledTimes(2);
     for (const [, init] of gateway.mock.calls)
       expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
   });
