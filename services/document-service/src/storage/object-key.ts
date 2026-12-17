@@ -42,6 +42,10 @@ export function buildObjectKey(organizationId: string, documentClass: DocumentCl
  * long that credential's TTL runs.
  */
 export const KEY_ROOT_SEALED = 'documents-sealed';
+const MAX_KEY_LENGTH = 512;
+// A 128-bit ULID has only three significant bits in its first base32 digit.
+const SEALED_SUFFIX = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const ORGANIZATION_SEGMENT = /^[A-Za-z0-9_-]+$/;
 
 /**
  * A fresh, unguessable key for the bytes `finalize` just inspected.
@@ -54,6 +58,24 @@ export const KEY_ROOT_SEALED = 'documents-sealed';
  */
 export function buildSealedObjectKey(organizationId: string, documentClass: DocumentClass): string {
   return `${KEY_ROOT_SEALED}/${organizationId}/${documentClass}/${ulid()}`;
+}
+
+/** Bind storage access to the authorized row, including for platform operators. */
+export function matchesSealedObjectKey(
+  objectKey: string,
+  organizationId: string,
+  documentClass: DocumentClass,
+): boolean {
+  if (objectKey.length > MAX_KEY_LENGTH) return false;
+  const segments = objectKey.split('/');
+  return (
+    segments.length === 4 &&
+    segments[0] === KEY_ROOT_SEALED &&
+    segments[1] === organizationId &&
+    ORGANIZATION_SEGMENT.test(organizationId) &&
+    segments[2] === documentClass &&
+    SEALED_SUFFIX.test(segments[3] ?? '')
+  );
 }
 
 /**
@@ -77,7 +99,7 @@ export function keyBelongsTo(objectKey: string, organizationId: string): boolean
  * worth acting on.
  */
 export function isWellFormedKey(objectKey: string): boolean {
-  if (objectKey.length === 0 || objectKey.length > 512) return false;
+  if (objectKey.length === 0 || objectKey.length > MAX_KEY_LENGTH) return false;
   if (objectKey.includes('..') || objectKey.includes('\\')) return false;
   if (objectKey.startsWith('/') || objectKey.endsWith('/')) return false;
 

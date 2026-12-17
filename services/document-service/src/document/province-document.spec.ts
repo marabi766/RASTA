@@ -2,8 +2,10 @@ import { parseProvinceProfile } from '@rasta/config';
 import { runWithContext } from '@rasta/nest-common';
 import type { DocumentEnv } from '../config/env';
 import { DOCUMENT_CLASSES, type DocumentClass } from '../content/policy';
+import { DOCUMENT_EVENTS } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
+import { buildObjectKey, buildSealedObjectKey, KEY_ROOT_SEALED } from '../storage/object-key';
 import type { ObjectStorage } from '../storage/storage.port';
 import { DocumentRepository } from './document.repository';
 import { DocumentService } from './document.service';
@@ -22,7 +24,8 @@ const policy = {
   filename: 'policy.pdf',
   contentType: 'application/pdf',
   sizeBytes: 512,
-  objectKey: 'private-key',
+  objectKey: buildSealedObjectKey('org-a', 'INSURANCE_POLICY'),
+  version: 1,
   status: 'REGISTERED',
   scanState: 'CLEAN',
   createdAt: new Date(0),
@@ -31,6 +34,7 @@ const contract = {
   ...policy,
   id: 'DOC_1',
   documentClass: 'CONTRACT',
+  objectKey: buildSealedObjectKey(policy.organizationId, 'CONTRACT'),
   filename: 'contract.pdf',
 } as const;
 const intent = {
@@ -63,6 +67,8 @@ function setup(profile = parts) {
   const document = {
     findUnique: jest.fn().mockResolvedValue(policy),
     findMany: jest.fn().mockResolvedValue([]),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    findUniqueOrThrow: jest.fn(),
   };
   const uploadIntent = {
     findUnique: jest.fn().mockResolvedValue(intent),
@@ -98,6 +104,7 @@ function setup(profile = parts) {
   function expectNoEffects(): void {
     for (const operation of Object.values(storage)) expect(operation).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
+    expect(document.updateMany).not.toHaveBeenCalled();
     expect(uploadIntent.updateMany).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   }
@@ -235,9 +242,78 @@ describe('provincial document selection', () => {
     asUser(async () => {
       const { service, expectNoEffects } = setup(insurance);
       await expect(service.get(policy.id)).rejects.toMatchObject({ status: 403 });
+      await expect(service.createDownloadUrl(policy.id)).rejects.toMatchObject({ status: 403 });
+      await expect(service.remove(policy.id, deletion)).rejects.toMatchObject({ status: 403 });
       await expect(service.list(page)).rejects.toMatchObject({ status: 403 });
       expectNoEffects();
     }, 'AUDITOR'));
+
+  const sealedPrefix = `${KEY_ROOT_SEALED}/${contract.organizationId}/${contract.documentClass}/`;
+  it.each([
+    ['foreign organization', buildSealedObjectKey('org-ab', contract.documentClass)],
+    ['wrong class', buildSealedObjectKey(contract.organizationId, 'STATEMENT')],
+    ['staging', buildObjectKey(contract.organizationId, contract.documentClass)],
+    ['empty suffix', sealedPrefix],
+    ['invalid ULID', `${sealedPrefix}not-a-ulid`],
+    ['overflowing ULID', `${sealedPrefix}8${'0'.repeat(25)}`],
+    ['invalid alphabet', `${sealedPrefix}0${'O'.repeat(25)}`],
+    ['extra segment', `${contract.objectKey}/extra`],
+    ['traversal', `${sealedPrefix}../${contract.objectKey}`],
+  ])('refuses a %s key on an authorized CLEAN row before any effects', (_, objectKey) =>
+    asUser(async () => {
+      const { service, document, expectNoEffects } = setup();
+      document.findUnique.mockResolvedValue({ ...contract, objectKey });
+      await expect(service.createDownloadUrl(contract.id)).rejects.toMatchObject({ status: 404 });
+      await expect(service.remove(contract.id, deletion)).rejects.toMatchObject({ status: 404 });
+      expectNoEffects();
+    }),
+  );
+
+  it('rejects a platform operator’s own key on a different organization’s row', () =>
+    asUser(async () => {
+      const { service, document, expectNoEffects } = setup();
+      document.findUnique.mockResolvedValue({ ...contract, organizationId: 'org-b' });
+      await expect(service.createDownloadUrl(contract.id)).rejects.toMatchObject({ status: 404 });
+      await expect(service.remove(contract.id, deletion)).rejects.toMatchObject({ status: 404 });
+      expectNoEffects();
+    }, 'SYSTEM_ADMIN'));
+
+  it.each([
+    ['ORGANIZATION_ADMIN', contract.organizationId],
+    ['SYSTEM_ADMIN', 'org-b'],
+  ])('uses the authorized row key and deletes only once for %s', (role, organizationId) =>
+    asUser(async () => {
+      const { service, document, storage, enqueue } = setup();
+      const objectKey = buildSealedObjectKey(organizationId, contract.documentClass);
+      const row = { ...contract, organizationId, objectKey };
+      const deleted = { ...row, status: 'DELETED', deletionReason: deletion.reason };
+      document.findUnique.mockResolvedValue(row);
+      document.findUniqueOrThrow.mockResolvedValue(deleted);
+
+      await service.createDownloadUrl(row.id);
+      expect(storage.createDownloadUrl).toHaveBeenCalledWith(
+        expect.objectContaining({ objectKey }),
+      );
+      const result = await service.remove(row.id, deletion);
+      expect(result).toMatchObject({ status: 'DELETED', deletionReason: deletion.reason });
+      expect(result).not.toHaveProperty('objectKey');
+      document.findUnique.mockResolvedValue(deleted);
+      await expect(service.remove(row.id, deletion)).resolves.toEqual(result);
+      expect(document.updateMany).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ document }),
+        expect.objectContaining({
+          eventName: DOCUMENT_EVENTS.DOCUMENT_DELETED,
+          aggregateId: row.id,
+          organizationId,
+          payload: expect.objectContaining({ deletedBy: 'user-a', reason: deletion.reason }),
+        }),
+      );
+      expect(storage.remove).toHaveBeenCalledTimes(1);
+      expect(storage.remove).toHaveBeenCalledWith(objectKey);
+    }, role),
+  );
 
   it.each([
     { row: owned, profile: parts, request: asset },
