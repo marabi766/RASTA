@@ -1,6 +1,6 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FolderKanban, LayoutGrid, Search, Truck } from 'lucide-react';
+import { Archive, ArrowLeft, Building2, FolderKanban, LayoutGrid, Package, Search, Truck } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -13,6 +13,7 @@ import type { SearchRecordCoverage } from './records';
 const GROUPS = [
   { id: 'module', title: 'بخش‌ها', Icon: LayoutGrid },
   { id: 'organization', title: 'سازمان‌ها', Icon: Building2 },
+  { id: 'product', title: 'کالاها و خدمات', Icon: Package },
   { id: 'asset', title: 'ماشین‌آلات', Icon: Truck },
   { id: 'project', title: 'پروژه‌ها', Icon: FolderKanban },
   { id: 'warehouse', title: 'انبارها', Icon: Archive },
@@ -52,7 +53,9 @@ export function SearchPanel({
             maxLength={MAX_SEARCH_LENGTH}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="مثلاً نام یک ماشین، پروژه یا سازمان"
+            placeholder={loaded.some(({ group }) => group === 'product')
+              ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'
+              : 'مثلاً نام یک ماشین، پروژه یا سازمان'}
             className="w-full rounded-xl border border-border-strong bg-surface-raised py-3 ps-12 pe-4 text-base text-content placeholder:text-content-muted"
           />
         </label>
@@ -74,9 +77,11 @@ export function SearchPanel({
           <ul className="flex flex-wrap gap-x-4 gap-y-1">
             {loaded.map(({ group, label, href, count, limited }) => (
               <li key={group}>
-                <Link href={href} className="font-medium text-accent-on-surface underline underline-offset-4">
-                  {label}
-                </Link>
+                {results.some((entry) => entry.group === 'module' && entry.href === href) ? label : (
+                  <Link href={href} className="font-medium text-accent-on-surface underline underline-offset-4">
+                    {label}
+                  </Link>
+                )}
                 {' · '}{toPersianDigits(String(count))} رکورد{limited ? ' از فهرست' : ''}
               </li>
             ))}
@@ -99,6 +104,7 @@ export function SearchPanel({
                   <li key={entry.id} className="min-w-0">
                     <Link
                       href={entry.href}
+                      prefetch={entry.group === 'product' ? false : null}
                       className="flex h-full min-h-16 items-center gap-3 rounded-xl border border-border px-4 py-3 hover:border-border-strong hover:bg-surface-sunken"
                     >
                       <Icon className="size-5 shrink-0 text-accent-on-surface" aria-hidden="true" />

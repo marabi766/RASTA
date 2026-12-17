@@ -1,5 +1,6 @@
 import { fetchAssets, type ReadResult } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
+import { searchProducts } from '@/server/marketplace';
 import { pageHref } from '@/server/page-context';
 import { fetchProjects } from '@/server/projects';
 import type { WebSession } from '@/server/session';
@@ -21,7 +22,7 @@ export interface SearchRecordCoverage {
 
 interface SourcePage<T> {
   readonly items: readonly T[];
-  readonly hasMore: boolean;
+  readonly hasMore?: boolean;
 }
 
 interface SourceResult {
@@ -47,7 +48,7 @@ export async function readWithinSearchDeadline<T>(request: Promise<T>): Promise<
   }
 }
 
-async function readSource<T>(
+async function readSource<T extends { readonly id: string }>(
   group: RecordSearchGroup,
   label: string,
   href: string,
@@ -62,7 +63,7 @@ async function readSource<T>(
 
   const entries = result.data.items.slice(0, SEARCH_RECORDS_PER_SOURCE).map((item): SearchEntry => {
     const entry = toEntry(item);
-    return { ...entry, id: group + ':' + entry.identifier, group };
+    return { ...entry, id: group + ':' + item.id, group };
   });
   return {
     entries,
@@ -72,7 +73,7 @@ async function readSource<T>(
       href,
       state: 'READY',
       count: entries.length,
-      limited: result.data.hasMore || result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
+      limited: result.data.hasMore === true || result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
     },
   };
 }
@@ -84,6 +85,13 @@ export function readOperationalSearchSources(
 ): Promise<SourceResult>[] {
   if (actingOrganizationId(session) === null) return [];
   const reads: Promise<SourceResult>[] = [];
+  if (visibleLinks.has('/marketplace')) {
+    reads.push(readSource('product', 'کالاها و خدمات', '/marketplace', searchProducts(session), ({ id, name, sku }) => ({
+      title: name,
+      identifier: sku,
+      href: '/marketplace/' + encodeURIComponent(id),
+    })));
+  }
   if (visibleLinks.has('/assets')) {
     reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
       title: name,
