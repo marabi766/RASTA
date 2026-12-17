@@ -15,6 +15,7 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  readPurchaseEvaluation,
   rewardsEnabled,
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
@@ -287,6 +288,10 @@ export default async function RewardsPage({
   const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
+  const evaluation =
+    purchases && !detail && params.lookup === undefined
+      ? readPurchaseEvaluation(session, params.evaluation)
+      : undefined;
   // Empty native date controls represent open ends. Keep repeated parameters
   // intact for validation before using any date in a link or form.
   const range = {
@@ -470,6 +475,16 @@ export default async function RewardsPage({
                     <Button type="submit">جست‌وجوی امتیاز خرید</Button>
                   </div>
                   {lookupMessage && <p role="alert">{lookupMessage}</p>}
+                  {evaluation === 'NO_RULE' && (
+                    <p role="status">
+                      هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.
+                    </p>
+                  )}
+                  {evaluation === 'EVALUATED' && (
+                    <p role="status">
+                      این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.
+                    </p>
+                  )}
                 </form>
               )}
               {detail && (grantedFrom || grantedThrough) && (

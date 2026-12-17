@@ -174,9 +174,9 @@ export class RewardController {
   @HttpCode(200)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiOperation({
-    summary: 'Find an owned purchase grant by exact order ID',
+    summary: 'Find an owned purchase grant or evaluation by exact order ID',
     description:
-      'Read only. POST keeps the order reference out of URLs. Returns null grantId for any order outside the caller’s purchase history.',
+      'Read only. POST keeps the order reference out of URLs. Absent and foreign orders both return null grantId without an evaluation.',
   })
   @ApiBody({
     schema: {
@@ -196,6 +196,12 @@ export class RewardController {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
         grantId: { type: 'string', nullable: true },
+        evaluation: {
+          type: 'string',
+          enum: ['NO_RULE', 'EVALUATED'],
+          description:
+            'Only for an owned evaluation with no posted grant. NO_RULE means no rule applied. EVALUATED does not imply earned points.',
+        },
       },
     },
   })

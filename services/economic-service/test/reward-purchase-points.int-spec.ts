@@ -11,7 +11,7 @@ import {
 } from '../src/reward/purchase-points';
 import { previewPurchasePoints } from '../src/reward/purchase-preview';
 import { purchaseSettlementReader } from '../src/reward/purchase-settlement';
-import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants } from './helpers';
+import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, wire } from './helpers';
 
 const { a: buyer, b: supplier, c: foreign } = tenants();
 const orderId = id('ORD');
@@ -742,6 +742,22 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       { source_reference: keys[winner], outcome: 'EVALUATED', rule_ids: ['monthly'] },
       { source_reference: keys[1 - winner], outcome: 'NO_RULE', rule_ids: [] },
     ]);
+    const { rewards } = wire(service);
+    const member = { organizationId: buyer, userId: ITEST_ACTOR };
+    for (const key of keys) {
+      const lookup = () => rewards.lookupPurchase(key);
+      expect(await asActor(member, lookup)).toEqual({
+        ...member,
+        grantId: null,
+        evaluation: key === keys[winner] ? 'EVALUATED' : 'NO_RULE',
+      });
+      for (const actor of [
+        { ...member, organizationId: foreign },
+        { ...member, userId: 'USR-OTHER' },
+      ]) {
+        expect(await asActor(actor, lookup)).toEqual({ ...actor, grantId: null });
+      }
+    }
     expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
   });
 

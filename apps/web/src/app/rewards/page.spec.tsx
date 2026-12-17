@@ -566,6 +566,38 @@ describe('exact purchase lookup', () => {
     expectNotDisclosed(page, [orderId, rewardId(101), balance.lifetimeCreditMinor, 'IRR']);
   });
 
+  it.each([
+    ['NO_RULE', 'هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.'],
+    ['EVALUATED', 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'],
+  ])(
+    'shows %s only to the searching session without adding points or links',
+    async (evaluation, message) => {
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null, evaluation }));
+      const url = await submit(formFor(orderId));
+      const token = url.searchParams.get('evaluation');
+      if (!token) throw new Error('Missing evaluation notice');
+      expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, evaluation: token });
+      const body = Buffer.from(token.split('.')[0] ?? '', 'base64url').toString();
+      expect(JSON.parse(body)).toEqual({ evaluation, exp: expect.any(Number) });
+      answer({
+        balance,
+        purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+        rewards: [],
+      });
+      const page = await render({ ...query, evaluation: token });
+      expect(page).toContain('dir="rtl"');
+      expect(page).toContain('<p role="status">' + message + '</p>');
+      expect(page).not.toContain('detail=');
+      expect(page).not.toContain('برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.');
+      expect(page.match(/>۰<\/dd>/g)).toHaveLength(2);
+      expect(page).toContain('>۱٬۲۳۴</dd>');
+      expectNotDisclosed(page, [orderId, balance.lifetimeCreditMinor, 'IRR']);
+      expect(await render({ ...query, evaluation: token + 'x' })).not.toContain(message);
+      jest.mocked(currentSession).mockResolvedValue({ ...member(), csrfToken: 'new-session' });
+      expect(await render({ ...query, evaluation: token })).not.toContain(message);
+    },
+  );
+
   it('shows identical misses for absent and foreign orders and refuses malformed replies', async () => {
     const missing = pageHref(member(), '/rewards#recent-grants', {
       history: 'purchases',
@@ -586,11 +618,17 @@ describe('exact purchase lookup', () => {
       { ...valid, organizationId: 'ORG-B' },
       { ...valid, grantId: orderId },
       { ...valid, sourceReference: orderId },
+      { ...valid, evaluation: 'NO_RULE' },
+      { ...owner, grantId: null, evaluation: 'NO_SUBJECT' },
+      { ...owner, grantId: null, evaluation: 'EVALUATED', points: 15 },
+      { ...owner, grantId: null, evaluation: 'NO_RULE', userId: 'USR-B' },
+      { ...owner, grantId: null, evaluation: 'EVALUATED', organizationId: 'ORG-B' },
     ]) {
       gateway.mockResolvedValueOnce(Response.json(reply));
       const url = await submit(formFor(orderId));
       expect(url.searchParams.get('lookup')).toBe('unavailable');
       expect(url.searchParams.has('detail')).toBe(false);
+      expect(url.searchParams.has('evaluation')).toBe(false);
     }
   });
 
