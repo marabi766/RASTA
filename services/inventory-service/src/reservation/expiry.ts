@@ -154,6 +154,7 @@ export class ReservationExpiry {
     candidates: readonly ReservationRow[],
   ): Promise<ExpiryBatch> {
     assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertExpiryCandidates(item, candidates);
     const size = this.env.INVENTORY_RESERVATION_EXPIRY_BATCH_SIZE;
     // Candidates were locked before at; no reservation lock may wait after the clock sample.
     const due = candidates.filter((reservation) => isDue(reservation, at));
@@ -226,6 +227,9 @@ export class ReservationExpiry {
             skipLocked: true,
           });
           if (!item) return null;
+          if (item.organizationId !== organizationId || item.id !== stockItemId) {
+            throw RastaError.notFound('StockItem', stockItemId);
+          }
           const candidates = await this.lockCandidates(tx, item);
           const at = await databaseClock(tx);
           return this.expireDue(tx, item, at, correlationId, path, candidates);
@@ -252,6 +256,23 @@ export class ReservationExpiry {
         );
       }
     }
+  }
+}
+
+/** Check the entire locked set, including the backlog probe, before the first transition. */
+function assertExpiryCandidates(item: StockItemRow, candidates: readonly ReservationRow[]): void {
+  const seen = new Set<string>();
+  for (const row of candidates) {
+    if (
+      row.organizationId !== item.organizationId ||
+      row.holderOrganizationId !== item.organizationId ||
+      row.stockItemId !== item.id ||
+      row.warehouseId !== item.warehouseId ||
+      seen.has(row.id)
+    ) {
+      throw RastaError.notFound('StockReservation');
+    }
+    seen.add(row.id);
   }
 }
 
