@@ -1,10 +1,21 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { RastaError, runWithContext } from '@rasta/nest-common';
+import { Test } from '@nestjs/testing';
+import { expectNotDisclosed } from '@rasta/testing';
+import { PolicyRepository } from '../policy/policy.repository';
+import { PurchaseOrderPolicies } from '../policy/policy.service';
+import { OpeningMemberships } from '../rfq/opening-memberships.client';
+import { RfqQualificationService } from '../rfq/qualification.service';
+import { RfqEvidenceClient } from '../rfq/rfq-evidence.client';
+import { RfqRepository } from '../rfq/rfq.repository';
+import { DatabaseClock } from '../shared/clock';
+import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
+import { approvalPreviewSchema } from './approval-preview';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import { IdempotencyStore, idempotentRequest } from '../shared/idempotency';
-import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
+import { type ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { criteriaDigest, type Criterion } from '../rfq/dto';
 import { readQualification, recordQualification } from '../rfq/qualification-record';
 import { initializeScoring, inspectEvaluation, recordScoring } from '../rfq/scoring-record';
@@ -1008,6 +1019,117 @@ describe('internal buyer approval terms', () => {
       );
     return { ...f, preview, inspect, policy, active, snapshot, lock };
   }
+
+  async function buyerPreviewFixture() {
+    const f = await previewFixture();
+    // Qualification and scoring have already written their own receipts.
+    jest.mocked(f.writer.idempotencyKey.create).mockClear();
+    const { deps, active, lock, snapshot } = f;
+    const policies = new PurchaseOrderPolicies(deps.access, { withinVersion: jest.fn() }, deps.env);
+    const insert = jest.fn();
+    Object.assign(f.writer, { $executeRaw: insert });
+    const module = await Test.createTestingModule({
+      providers: [
+        RfqQualificationService,
+        { provide: ProcurementAccess, useValue: deps.access },
+        { provide: RfqRepository, useValue: deps.repository },
+        { provide: PrismaService, useValue: deps.prisma },
+        { provide: OpeningMemberships, useValue: deps.memberships },
+        { provide: SUPPLIER_STANDING, useValue: deps.standing },
+        { provide: RFQ_KEY_PROVIDER, useValue: deps.keys },
+        { provide: DatabaseClock, useValue: deps.clock },
+        { provide: EventPublisher, useValue: deps.publisher },
+        { provide: IdempotencyStore, useValue: {} },
+        { provide: ENV, useValue: deps.env },
+        { provide: RfqEvidenceClient, useValue: deps.evidence },
+        { provide: PolicyRepository, useValue: { active, lock } },
+        {
+          provide: PurchaseOrderPolicies,
+          useValue: {
+            snapshot: (record: unknown) =>
+              record === null ? policies.snapshot(null) : snapshot(record),
+          },
+        },
+      ],
+    }).compile();
+    const service = module.get(RfqQualificationService);
+    const readPreview = (context: Partial<typeof buyer> = {}) =>
+      runWithContext({ ...buyer, ...context }, () => service.previewApproval(rfqId, choice));
+    return { ...f, readPreview, insert };
+  }
+
+  it('discloses only immutable reviewed terms and applicable authorities, with a read audit only', async () => {
+    const f = await buyerPreviewFixture();
+    const view = await f.readPreview();
+    expect(view).toEqual({
+      rfqId,
+      rfqVersion: rfq.version,
+      quotationId: first.id,
+      revision: first.revision,
+      supplierOrganizationId: first.supplierOrganizationId,
+      quantity: 37,
+      unitPriceMinor,
+      amountMinor,
+      steps: [2, 4].map((stepOrder) => ({
+        stepOrder,
+        authorityOrganizationId: organizationId,
+        role: 'ORGANIZATION_ADMIN',
+        label: 'بررسی سفارش',
+      })),
+    });
+    expect(approvalPreviewSchema.parse(view)).toEqual(view);
+    expect([view, view.steps, ...view.steps].every(Object.isFrozen)).toBe(true);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    const audit = f.enqueue.mock.calls[0]![1].payload;
+    expect(audit).toMatchObject({ outcome: 'READ' });
+    expectNotDisclosed(audit, [unitPriceMinor, amountMinor, 'پاسخ محرمانه']);
+    expect(f.insert).not.toHaveBeenCalled();
+    const writes = jest.mocked(f.writer.idempotencyKey.create).mock.calls;
+    expect(writes).toHaveLength(1);
+    expect(writes[0]![0].data).toMatchObject({
+      organizationId,
+      endpoint: `internal:quotation_access_log:v1:${rfqId}`,
+      responseBody: { action: 'READ_BUYER_QUOTATIONS', outcome: 'READ' },
+    });
+    expectNotDisclosed(writes, [unitPriceMinor, amountMinor, 'پاسخ محرمانه']);
+
+    f.lockRfq.mockResolvedValueOnce({ ...rfq, version: rfq.version + 1 });
+    await expect(f.readPreview()).rejects.toMatchObject({
+      status: 409,
+      details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }],
+    });
+    expect(f.insert).not.toHaveBeenCalled();
+  });
+
+  it('hides foreign selections and refuses mixed supplier authority before any price read', async () => {
+    const f = await buyerPreviewFixture();
+    const foreign = first.supplierOrganizationId;
+    await expect(
+      f.readPreview({ organizationId: foreign, organizationIds: [foreign] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.readPreview({ roles: [...buyer.roles, 'SUPPLIER'] })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(f.active).not.toHaveBeenCalled();
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+    expect(f.insert).not.toHaveBeenCalled();
+  });
+
+  it('withholds the preview when the active policy disappears under lock', async () => {
+    const f = await buyerPreviewFixture();
+    f.active
+      .mockResolvedValueOnce({
+        view: { id: f.policy.policyId },
+        policyVersion: f.policy.policyVersion,
+      })
+      .mockResolvedValueOnce(null);
+    await expect(f.readPreview()).rejects.toMatchObject({
+      status: 422,
+      details: [{ code: 'APPROVAL_POLICY_REQUIRED' }],
+    });
+    expect(f.lock).toHaveBeenCalledWith(f.writer, organizationId, null);
+    expect(f.insert).not.toHaveBeenCalled();
+  });
 
   async function openingFixture() {
     const f = await previewFixture();

@@ -386,14 +386,14 @@ type RequestDependencies = ApprovalDependencies & {
 };
 
 /** ADR-070 §6. Internal inspection only, with no request, decision or issuance. */
-export async function withBuyerApprovalRequestPreview(
+export async function withBuyerApprovalRequestPreview<T>(
   deps: RequestDependencies,
   rfqId: string,
   command: unknown,
-  inspect: (preview: ApprovalRequestPreview) => Promise<void>,
-): Promise<void> {
+  inspect: (preview: ApprovalRequestPreview) => Promise<T>,
+): Promise<T> {
   const selection = await prepareSelection(deps, rfqId, command);
-  await withLockedRequest(deps, selection, (_tx, preview) => inspect(preview));
+  return withLockedRequest(deps, selection, (_tx, preview) => inspect(preview));
 }
 
 async function withLockedRequest<T>(

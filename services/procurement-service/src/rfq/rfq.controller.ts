@@ -2,15 +2,24 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   HttpCode,
+  Optional,
   Param,
   Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import {
+  ApiBody,
+  ApiOkResponse,
+  ApiResponse,
+  ApiHeader,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+import { RastaError, RequirePlatformUserId, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -26,6 +35,14 @@ import {
   type ListRfqsQuery,
   type RfqView,
 } from './dto';
+import {
+  approvalPreviewSchema,
+  type ApprovalPreview,
+  type PreviewSelection,
+} from '../purchase-order/approval-preview';
+import { selectionSchema } from '../purchase-order/selection';
+import { openingId } from './opening.dto';
+import { RfqQualificationService } from './qualification.service';
 import { RfqEnabledGuard } from './rfq-enabled.guard';
 import { RfqService } from './rfq.service';
 
@@ -135,7 +152,9 @@ export class AggregationRfqController {
   }
 }
 
-/** The RFQ API (ADR-070 § 3, § 10; plan PR 6): reads for both sides, the buyer's close and cancel. */
+const previewError = { $ref: '#/components/schemas/ApiError' };
+
+/** The RFQ API (ADR-070 §§3,6,10). */
 @ApiTags('rfqs')
 @UseGuards(RfqEnabledGuard)
 @Controller({ path: 'rfqs', version: '1' })
@@ -143,7 +162,47 @@ export class RfqController {
   constructor(
     private readonly rfqs: RfqService,
     private readonly idempotency: IdempotencyStore,
+    // The disabled profile registers this controller without evaluation providers.
+    @Optional() private readonly qualification?: RfqQualificationService,
   ) {}
+
+  // Read via POST to keep the selection rationale out of URLs. Never replay a price.
+  @RequirePlatformUserId()
+  @Post(':id/purchase-order/approval-preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    operationId: 'previewPurchaseOrderApproval',
+    summary: 'Preview an evaluated quotation and the required approval steps',
+    description:
+      'Buyer issuers with quotation opening and read authority only. Each read rechecks the selection and active policy. Prices are decimal strings in rials. No approval request or purchase order is created.',
+  })
+  @ApiBody({ schema: toJsonSchema(selectionSchema) })
+  @ApiOkResponse({ schema: toJsonSchema(approvalPreviewSchema) })
+  @ApiResponse({
+    status: 400,
+    schema: previewError,
+    description: 'Invalid selection or RFQ identifier',
+  })
+  @ApiResponse({
+    status: 409,
+    schema: previewError,
+    description: 'RFQ, selection or policy changed',
+  })
+  @ApiResponse({
+    status: 422,
+    schema: previewError,
+    description: 'Selection or approval policy unavailable',
+  })
+  @ApiResponse({ status: 503, schema: previewError, description: 'Verification unavailable' })
+  @ApiResponse({ status: 504, schema: previewError, description: 'Verification timed out' })
+  previewApproval(
+    @Param('id', zodPipe(openingId)) id: string,
+    @Body(zodPipe(selectionSchema)) selection: PreviewSelection,
+  ): Promise<ApprovalPreview> {
+    if (!this.qualification) throw RastaError.forbidden('RFQ is disabled');
+    return this.qualification.previewApproval(id, selection);
+  }
 
   @Get()
   @ApiOperation({

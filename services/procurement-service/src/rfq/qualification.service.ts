@@ -9,6 +9,15 @@ import { MAX_INVITEES_LIMIT, type ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
 import type { Rfq, Quotation } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { PolicyRepository } from '../policy/policy.repository';
+import { PurchaseOrderPolicies } from '../policy/policy.service';
+import {
+  approvalPreview,
+  type ApprovalPreview,
+  type PreviewSelection,
+} from '../purchase-order/approval-preview';
+import { withBuyerApprovalRequestPreview } from '../purchase-order/selection-command';
+import { RfqEvidenceClient, type RfqEvidenceSource } from './rfq-evidence.client';
 import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore, type IdempotentRequest } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
@@ -74,7 +83,32 @@ export class RfqQualificationService {
     private readonly publisher: EventPublisher,
     private readonly store: IdempotencyStore,
     @Inject(ENV) private readonly env: ProcurementEnv,
+    @Inject(RfqEvidenceClient) private readonly evidence: RfqEvidenceSource,
+    private readonly policyRepository: PolicyRepository,
+    private readonly policies: PurchaseOrderPolicies,
   ) {}
+
+  previewApproval(id: string, selection: PreviewSelection): Promise<ApprovalPreview> {
+    return withBuyerApprovalRequestPreview(
+      {
+        access: this.access,
+        repository: this.repository,
+        prisma: this.prisma,
+        memberships: this.memberships,
+        standing: this.standing,
+        keys: this.keys,
+        clock: this.clock,
+        publisher: this.publisher,
+        env: this.env,
+        evidence: this.evidence,
+        policyRepository: this.policyRepository,
+        policies: this.policies,
+      },
+      id,
+      selection,
+      async (preview) => approvalPreview(preview),
+    );
+  }
 
   async matrix(id: string): Promise<EvaluationMatrix> {
     this.access.assertProcurementEnabled();
