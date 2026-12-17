@@ -151,9 +151,12 @@ export class InsuranceService {
     claim?: PolicyClaim,
   ): Promise<InsurancePolicyView> {
     const asset = await this.assertAssetExists(assetId);
+    if (asset.organizationId !== getOrganizationId()) throw RastaError.notFound('Asset', assetId);
 
     const validFrom = new Date(dto.validFrom);
     const validTo = new Date(dto.validTo);
+    const premiumMinor = policyAmount(dto.premiumMinor);
+    const insuredValueMinor = policyAmount(dto.insuredValueMinor);
 
     const assertNotExpired = (): void => {
       if (validTo <= new Date()) {
@@ -197,10 +200,10 @@ export class InsuranceService {
             policyNumber: dto.policyNumber,
             insurerName: dto.insurerName,
             coverage: dto.coverage,
-            premiumMinor: policyAmount(dto.premiumMinor),
-            insuredValueMinor: policyAmount(dto.insuredValueMinor),
-            validFrom,
-            validTo,
+            premiumMinor,
+            insuredValueMinor,
+            validFrom: new Date(validFrom),
+            validTo: new Date(validTo),
             documentId: documentId ?? null,
             status: 'ACTIVE',
             // Read under the lock just taken: this owner's generation, which
@@ -216,6 +219,31 @@ export class InsuranceService {
         // A negative premium or insured value (L7-36): the API's 400, not a 500.
         throw negativeAmountRefusal(error) ?? error;
       }
+
+      // The receipt proof cannot attest to the insert, its document or the
+      // locked generation. Reject a different row before either projection.
+      if (
+        !row ||
+        row.id !== policyId ||
+        row.organizationId !== asset.organizationId ||
+        row.assetId !== assetId ||
+        row.ownershipGeneration !== ownershipGeneration ||
+        row.documentId !== (documentId ?? null) ||
+        row.status !== 'ACTIVE' ||
+        row.deletedAt !== null ||
+        row.policyNumber !== dto.policyNumber ||
+        row.insurerName !== dto.insurerName ||
+        row.coverage !== dto.coverage ||
+        row.premiumMinor !== premiumMinor ||
+        row.insuredValueMinor !== insuredValueMinor ||
+        !(row.validFrom instanceof Date) ||
+        row.validFrom.getTime() !== validFrom.getTime() ||
+        !(row.validTo instanceof Date) ||
+        row.validTo.getTime() !== validTo.getTime()
+      ) {
+        throw RastaError.internal('Insurance policy insert could not be verified');
+      }
+      const view = toPolicyView(row);
 
       await this.repository.enqueueEvent(tx, {
         aggregateType: 'InsurancePolicy',
@@ -243,20 +271,19 @@ export class InsuranceService {
         category: 'INSURANCE',
         title: 'ثبت بیمه‌نامه',
         description: `${dto.insurerName} — تا ${validTo.toISOString().slice(0, 10)}`,
-        amountMinor: policyAmount(dto.premiumMinor),
+        amountMinor: premiumMinor,
         detail: { coverage: dto.coverage, policyNumber: dto.policyNumber },
         occurredAt: validFrom,
       });
 
-      const view = toPolicyView(row);
       if (!claim) return view;
       const receipt = this.verifyPolicyReceipt(assetId, claim.key, dto, {
         ...view,
         receiptProof: insurancePolicyReceiptProof(
-          row.organizationId,
-          row.assetId,
+          asset.organizationId,
+          assetId,
           claim.key,
-          row.id,
+          policyId,
         ),
       });
       return claim.fence.complete(tx, receipt);

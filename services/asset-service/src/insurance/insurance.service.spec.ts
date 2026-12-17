@@ -57,6 +57,7 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
     insurancePolicy: {
       create: jest.fn((args: { data: Record<string, unknown> }) => ({
         ...args.data,
+        deletedAt: null,
         premiumMinor: args.data.premiumMinor ?? null,
         insuredValueMinor: args.data.insuredValueMinor ?? null,
       })),
@@ -354,6 +355,70 @@ describe('InsuranceService', () => {
     });
 
     it.each([
+      ['generated ID', { id: 'INS_OTHER' }],
+      ['organization', { organizationId: 'ORG_OTHER' }],
+      ['asset', { assetId: 'AST_OTHER' }],
+      ['locked generation', { ownershipGeneration: 1 }],
+      ['verified document', { documentId: 'DOC_OTHER' }],
+      ['missing document', { documentId: null }],
+      ['status', { status: 'EXPIRED' }],
+      ['soft deletion', { deletedAt: new Date(terms.validFrom) }],
+      ['policy number', { policyNumber: 'POL-2' }],
+      ['insurer', { insurerName: 'بیمه دیگر' }],
+      ['coverage', { coverage: 'LIABILITY' }],
+      ['premium by one rial', { premiumMinor: 9007199254740992n }],
+      ['non-bigint premium', { premiumMinor: '9007199254740993' }],
+      ['insured value by one rial', { insuredValueMinor: 1n }],
+      ['zero insured value removed', { insuredValueMinor: null }],
+      ['inception', { validFrom: new Date('2099-01-01T00:00:00.001Z') }],
+      ['missing inception', { validFrom: undefined }],
+      ['expiry', { validTo: new Date('2099-12-31T00:00:00.001Z') }],
+    ] as const)(
+      'aborts a policy insert with mismatched %s before any effects',
+      async (_, change) => {
+        const { h, send, save, release, key } = policyReplay({
+          ...terms,
+          documentId: registered.id,
+        });
+        h.findDocument.mockResolvedValueOnce(registered);
+        h.createPolicy.mockImplementationOnce(({ data }) => ({
+          ...data,
+          deletedAt: null,
+          ...change,
+        }));
+
+        const refusal = {
+          code: 'INTERNAL_ERROR',
+          message: 'Insurance policy insert could not be verified',
+        };
+        await expect(send()).rejects.toMatchObject(refusal);
+        expect(h.createPolicy).toHaveBeenCalledTimes(1);
+        await expect(jest.mocked(h.transaction).mock.results[0]!.value).rejects.toMatchObject(
+          refusal,
+        );
+        expect(h.enqueued).toHaveLength(0);
+        expect(h.appended).toHaveLength(0);
+        expect(save).not.toHaveBeenCalled();
+        expect(release).toHaveBeenCalledTimes(1);
+        expect(release).toHaveBeenCalledWith(RECORD_POLICY_ENDPOINT, key, 'test-claim');
+      },
+    );
+
+    it('rejects an unsolicited document even on an internal policy insert without a claim', async () => {
+      const h = harness();
+      h.createPolicy.mockImplementationOnce(({ data }) => ({
+        ...data,
+        deletedAt: null,
+        documentId: 'DOC_OTHER',
+      }));
+      await expect(run(() => h.service.recordPolicy(ASSET_ID, POLICY))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(h.enqueued).toHaveLength(0);
+      expect(h.appended).toHaveLength(0);
+    });
+
+    it.each([
       ['policy ID', { id: 'INS_OTHER' }],
       ['policy number', { policyNumber: 'POL-2' }],
       ['insurer', { insurerName: 'بیمه دیگر' }],
@@ -376,17 +441,44 @@ describe('InsuranceService', () => {
       expect(h.appended).toHaveLength(1);
     });
 
-    it('replays the exact stored rials and UTC dates for a validated request', async () => {
-      const { claim, send } = policyReplay(terms);
+    it('replays the exact inserted policy after a rolled-back attempt with the same key', async () => {
+      const { h, claim, send, save, release } = policyReplay({
+        ...terms,
+        documentId: registered.id,
+      });
+      h.findDocument.mockResolvedValue(registered);
+      h.createPolicy.mockImplementationOnce(({ data }) => ({
+        ...data,
+        deletedAt: null,
+        id: 'INS_OTHER',
+        ownershipGeneration: 1,
+      }));
+      await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-retry' });
       const first = await send();
+      const inserted = h.createPolicy.mock.calls[1]![0].data;
       expect(first).toMatchObject({
+        id: inserted.id,
         premiumMinor: '9007199254740993',
         insuredValueMinor: '0',
         validFrom: '2099-01-01T00:00:00.000Z',
         validTo: '2099-12-31T00:00:00.000Z',
       });
-      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: first });
+      expect(h.enqueued[0]?.payload).toMatchObject({
+        policyId: first.id,
+        ownershipGeneration: inserted.ownershipGeneration,
+      });
+      expect(h.appended[0]).toMatchObject({
+        sourceEventId: first.id,
+        amountMinor: 9007199254740993n,
+      });
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: save.mock.calls[0]![5] });
       await expect(send()).resolves.toEqual(first);
+      expect(h.createPolicy).toHaveBeenCalledTimes(2);
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.appended).toHaveLength(1);
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledTimes(1);
     });
 
     it('stores the proof once and rechecks visibility and scope on every replay', async () => {
@@ -478,6 +570,15 @@ describe('InsuranceService', () => {
         },
       );
       expect(h.findDocument).not.toHaveBeenCalled();
+    });
+
+    it('refuses another tenant’s asset before document lookup or policy writes', async () => {
+      const { h, send, key, save, release } = policyReplay(withDocument);
+      await expect(send(ASSET_ID, key, 'ORG_OTHER')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(h.findDocument).not.toHaveBeenCalled();
+      expect(h.transaction).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledWith(RECORD_POLICY_ENDPOINT, key, 'test-claim');
     });
   });
 
