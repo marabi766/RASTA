@@ -1,10 +1,6 @@
 import { PrismaService } from './prisma/prisma.service';
 import 'reflect-metadata';
-import {
-  VersioningType,
-  type FactoryProvider as NestFactoryProvider,
-  type INestApplication,
-} from '@nestjs/common';
+import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
   OutboxPurgeScheduler,
@@ -32,7 +28,7 @@ import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
 import { RewardService } from './reward/reward.service';
 import type { TransactionRowLike } from './shared/views';
-import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
+import { ENV, LOGGER } from './tokens';
 import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
@@ -227,44 +223,33 @@ async function checkOrderAccess(
 describe('province order access and worker lifecycle', () => {
   afterEach(() => jest.restoreAllMocks());
 
-  // No current provincial profile selects these producers. Inject synthetic
-  // owner settings after validation to exercise partial and full worker sets.
+  // Legacy source URLs must never activate provincial subscriptions.
   const maintenance = { MAINTENANCE_SERVICE_URL: 'http://maintenance.invalid' };
   const contract = { CONTRACT_SERVICE_URL: 'http://contract.invalid' };
   const fleet = { FLEET_SERVICE_URL: 'http://fleet.invalid' };
-  const approval = {
-    groupId: 'economic-service.settlement-authority',
-    topics: ['rasta.maintenance.v1'],
-  };
-  const statement = {
-    groupId: 'economic-service.statement-settlement',
-    topics: ['rasta.contract.v1'],
-  };
 
   it.each([
-    { profile: provinceJson('parts'), owners: {}, groups: [] },
-    { profile: provinceJson('procurement'), owners: {}, groups: [] },
-    { profile: provinceJson('procurement', 'rfq'), owners: {}, groups: [] },
-    { profile: provinceJson('inventory'), owners: {}, groups: [] },
-    { profile: provinceJson('rewards'), owners: {}, groups: [] },
-    { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
-    { profile: TEST_PROVINCE, owners: {}, groups: [] },
-    { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
-    { profile: TEST_PROVINCE, owners: contract, groups: [statement] },
-    { profile: TEST_PROVINCE, owners: fleet, groups: [] },
+    { profile: provinceJson('parts'), owners: {} },
+    { profile: provinceJson('procurement'), owners: {} },
+    { profile: provinceJson('procurement', 'rfq'), owners: {} },
+    { profile: provinceJson('inventory'), owners: {} },
+    { profile: provinceJson('rewards'), owners: {} },
+    { profile: PURCHASING_PROVINCE, owners: {} },
+    { profile: TEST_PROVINCE, owners: {} },
+    { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet } },
+    { profile: TEST_PROVINCE, owners: contract },
+    { profile: TEST_PROVINCE, owners: fleet },
     {
       profile: TEST_PROVINCE,
       owners: maintenance,
-      groups: [approval],
     },
     {
       profile: TEST_PROVINCE,
       owners: { ...maintenance, ...contract, ...fleet },
-      groups: [approval, statement],
     },
   ])(
-    'checks order access and drains selected groups for $profile with $owners',
-    async ({ profile, owners, groups }) => {
+    'checks order access without inbound workers for $profile with $owners',
+    async ({ profile, owners }) => {
       const env = {
         ...loadEconomicEnv({
           ...ECONOMIC_TEST_SOURCE,
@@ -274,16 +259,6 @@ describe('province order access and worker lifecycle', () => {
         }),
         ...owners,
       };
-      const providers: NestFactoryProvider[] = Reflect.getMetadata('providers', AppModule);
-      const tokens = new Set<unknown>([
-        SOURCE_FACTS,
-        SettlementAuthorityConsumer,
-        StatementSettlementConsumer,
-        RewardTriggerConsumer,
-        OutboxShutdown,
-      ]);
-      const factories = providers.filter((p) => tokens.has(p.provide));
-      expect(factories).toHaveLength(tokens.size);
       const reads = { findMany: jest.fn(), findUnique: jest.fn() };
       const peers = [
         OutboxRelay,
@@ -304,7 +279,6 @@ describe('province order access and worker lifecycle', () => {
       }));
       const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
       const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
-      // Resolve the consumers' real service graph. Only the account write needs a stand-in.
       const ensureAccounts = jest
         .spyOn(LedgerService.prototype, 'ensurePlatformAccounts')
         .mockResolvedValue(undefined);
@@ -322,14 +296,14 @@ describe('province order access and worker lifecycle', () => {
         await app.init();
         expect(ensureAccounts).toHaveBeenCalledTimes(1);
         expect(ensureAccounts.mock.contexts[0]).toBe(module.get(LedgerService));
-        expect(start).toHaveBeenCalledTimes(groups.length);
-        for (const group of groups) {
-          expect(start.mock.contexts).toContainEqual(
-            expect.objectContaining({ options: expect.objectContaining(group) }),
-          );
+        expect(start).not.toHaveBeenCalled();
+        for (const token of [
+          RewardTriggerConsumer,
+          SettlementAuthorityConsumer,
+          StatementSettlementConsumer,
+        ]) {
+          expect(() => module.get(token)).toThrow(/could not find/i);
         }
-        expect(module.get(RewardTriggerConsumer)).toBeNull();
-        if (!Object.keys(owners).length) expect(module.get(SOURCE_FACTS)).toBeNull();
         const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
         await checkOrderAccess(app, env, reads, parts);
       } finally {
@@ -338,11 +312,7 @@ describe('province order access and worker lifecycle', () => {
       const deadline = peers[0]?.useValue.stop.mock.calls[0]?.[0] as OutboxStopOptions;
       expect(deadline.deadlineAt).toEqual(expect.any(Number));
       for (const peer of peers) expect(peer.useValue.stop.mock.calls).toEqual([[deadline]]);
-      expect(stop).toHaveBeenCalledTimes(groups.length);
-      for (const started of start.mock.contexts) {
-        expect(stop.mock.contexts.filter((worker) => worker === started)).toHaveLength(1);
-      }
-      for (const call of stop.mock.calls) expect(call).toEqual([deadline]);
+      expect(stop).not.toHaveBeenCalled();
     },
   );
 });
