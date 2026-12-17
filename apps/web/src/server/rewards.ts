@@ -171,3 +171,92 @@ export async function fetchMyParticipation(
     });
   return readFromGateway(session, '/v1/rewards/me/participation', schema);
 }
+
+// ADR-047. Compare only against the recognition snapshot. The other two reads
+// can straddle a grant or a change to the participation window.
+const maxLevels = 50;
+const maxBadges = 100;
+const maxRecognitionName = 80;
+const recognitionValue = count.max(maxTotalPoints);
+const held = z.object({
+  name: z.string().trim().min(1).max(maxRecognitionName),
+  threshold: recognitionValue,
+});
+const badge = held.extend({ code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/) });
+const participationBasis = z.literal('PARTICIPATION_SCORE');
+const pointsBasis = z.literal('REWARD_POINTS_CUMULATIVE');
+const version = z.int().positive();
+const noRecognition = z.object({
+  status: z.literal('NO_RULE'),
+  rule: z.null(),
+  basis: z.null(),
+  level: z.null(),
+  badges: z.tuple([]),
+});
+const noBasis = noRecognition.extend({
+  status: z.literal('NO_BASIS'),
+  rule: z.object({ version, basis: participationBasis }),
+  basis: z.object({
+    kind: participationBasis,
+    value: z.null(),
+    participationRuleVersion: z.null(),
+  }),
+});
+const evaluated = z
+  .object({
+    status: z.literal('EVALUATED'),
+    rule: z.object({ version, basis: z.union([participationBasis, pointsBasis]) }),
+    basis: z.discriminatedUnion('kind', [
+      z.object({
+        kind: participationBasis,
+        value: recognitionValue,
+        participationRuleVersion: version,
+      }),
+      z.object({ kind: pointsBasis, value: recognitionValue, participationRuleVersion: z.null() }),
+    ]),
+    level: held.extend({ rank: z.int().positive().max(maxLevels) }).nullable(),
+    badges: z.array(badge).max(maxBadges),
+  })
+  .refine(
+    ({ rule, basis, level, badges }) =>
+      rule.basis === basis.kind &&
+      (!level || level.threshold <= basis.value) &&
+      badges.every((item) => item.threshold <= basis.value) &&
+      new Set(badges.map((item) => item.code)).size === badges.length,
+  );
+
+type MyRecognition =
+  | { status: 'NO_RULE' }
+  | { status: 'NO_BASIS' }
+  | {
+      status: 'EVALUATED';
+      asOf: string;
+      version: number;
+      basis: z.infer<typeof evaluated>['basis'];
+      level: z.infer<typeof held> | null;
+      badges: z.infer<typeof held>[];
+    };
+
+export async function fetchMyRecognition(session: WebSession): Promise<ReadResult<MyRecognition>> {
+  const owner = rewardOwner(session);
+  if (!owner) return { kind: 'FORBIDDEN' };
+  const schema = z
+    .object({ ...owner, asOf: utcInstant })
+    .and(z.discriminatedUnion('status', [noRecognition, noBasis, evaluated]));
+  const result = await readFromGateway(session, '/v1/rewards/me/recognition', schema);
+  if (result.kind !== 'OK') return result;
+  if (result.data.status !== 'EVALUATED')
+    return { kind: 'OK', data: { status: result.data.status } };
+  const { status, asOf, rule, basis, level, badges } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      status,
+      asOf,
+      version: rule.version,
+      basis,
+      level: level && { name: level.name, threshold: level.threshold },
+      badges: badges.map(({ name, threshold }) => ({ name, threshold })),
+    },
+  };
+}

@@ -3,7 +3,12 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { fetchMyParticipation, fetchMyRewards, rewardsEnabled } from '@/server/rewards';
+import {
+  fetchMyParticipation,
+  fetchMyRecognition,
+  fetchMyRewards,
+  rewardsEnabled,
+} from '@/server/rewards';
 import { actingScope } from '@/server/session-organization';
 import { AppShell, ButtonLink, EmptyState, ErrorState, PageHeader, Section, TopBar } from '@/ui';
 
@@ -79,13 +84,81 @@ function ParticipationDetails({
   );
 }
 
+function RecognitionDetails({
+  result,
+}: {
+  result: Awaited<ReturnType<typeof fetchMyRecognition>>;
+}): React.JSX.Element {
+  if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
+    return <p>سطح و نشان‌ها در دسترس نیستند.</p>;
+  if (result.kind !== 'OK')
+    return (
+      <div className="space-y-3">
+        <ErrorState title="دریافت سطح و نشان‌ها ممکن نشد" correlationId={result.correlationId} />
+        <ButtonLink href="/rewards" tone="quiet">
+          تلاش دوباره
+        </ButtonLink>
+      </div>
+    );
+  if (result.data.status === 'NO_RULE')
+    return <EmptyState title="برای سطح و نشان‌ها قاعده‌ای تعریف نشده است" />;
+  if (result.data.status === 'NO_BASIS')
+    return (
+      <EmptyState title="برای تعیین سطح و نشان‌ها به شاخص مشارکت نیاز است و قاعدهٔ آن هنوز تعریف نشده است" />
+    );
+
+  const { asOf, basis, version, level, badges } = result.data;
+  return (
+    <div className="space-y-3">
+      <p>
+        مبنای ارزیابی،{' '}
+        {basis.kind === 'PARTICIPATION_SCORE' ? 'شاخص مشارکت' : 'مجموع امتیازهای پاداش'} با مقدار{' '}
+        <strong className="tabular-nums">{points(basis.value)}</strong>
+      </p>
+      {level && (
+        <p className="break-words">
+          سطح فعلی شما{' '}
+          <strong>
+            <bdi>{level.name}</bdi>
+          </strong>{' '}
+          (حد نصاب {points(level.threshold)})
+        </p>
+      )}
+      {badges.length > 0 && (
+        <ul className="divide-y divide-border" aria-label="نشان‌های من">
+          {badges.map(({ name, threshold }, index) => (
+            <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
+              <strong className="break-words min-w-0">
+                <bdi>{name}</bdi>
+              </strong>
+              <span className="text-content-muted">حد نصاب {points(threshold)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!level && !badges.length && <p>در این ارزیابی سطح یا نشانی ندارید.</p>}
+      <p className="text-sm text-content-muted">
+        نسخهٔ قاعدهٔ سطح و نشان‌ها {points(version)}
+        {basis.participationRuleVersion !== null &&
+          `، نسخهٔ قاعدهٔ مشارکت ${points(basis.participationRuleVersion)}`}
+        {' · '}
+        <time dir="ltr" dateTime={asOf}>
+          {formatJalaliDateTime(asOf)}
+        </time>{' '}
+        به وقت تهران
+      </p>
+    </div>
+  );
+}
+
 export default async function RewardsPage(): Promise<React.JSX.Element> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards');
-  const [result, participation] = await Promise.all([
+  const [result, participation, recognition] = await Promise.all([
     fetchMyRewards(session),
     fetchMyParticipation(session),
+    fetchMyRecognition(session),
   ]);
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
@@ -121,6 +194,9 @@ export default async function RewardsPage(): Promise<React.JSX.Element> {
               description="این شاخص جدا از امتیازهای پاداش است و قابل خرج یا تبدیل به اعتبار نیست."
             >
               <ParticipationDetails result={participation} />
+            </Section>
+            <Section headingId="recognition" title="سطح و نشان‌های من">
+              <RecognitionDetails result={recognition} />
             </Section>
             <Section headingId="recent-grants" title="امتیازهای اخیر">
               {result.data.rewards.length === 0 ? (
