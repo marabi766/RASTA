@@ -14,10 +14,11 @@ import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
 import {
   isMockReference,
-  MOCK_DIRECTIVE_CODES,
   mockAuthorizationTerms,
-  UNSUPPORTED,
+  mockCaptureFailureCode,
+  mockRefundTerms,
 } from './mock.provider';
+import { REFUND_MARKERS } from './payment-reconciliation.decision';
 import type { RefundResultView, TopUpResult } from './payment.service';
 import type { PaymentProvider } from './provider';
 
@@ -150,16 +151,70 @@ function terms(wallet: PaymentWallet, intent: PaymentIntent, provider: ProviderI
   };
 }
 
-// Only terminal declines (including legacy DECLINED) and compensated captures
-// may be disclosed. Recovery and refund markers also live in failureReason.
-const TERMINAL_FAILURE_REASONS: ReadonlySet<string> = new Set([
-  ...MOCK_DIRECTIVE_CODES,
-  UNSUPPORTED,
-  'DECLINED',
-  'CAPTURE_DECLINED',
-  'CAPTURE_NOT_CREDITED',
-  WALLET_BALANCE_LIMIT,
-]);
+// A matching journal proves a posting, but the original instrument also
+// determines whether the mock could have reached that stage at all.
+export function assertTopUpOutcome(
+  intent: PaymentIntent,
+  authorization: ReturnType<typeof mockAuthorizationTerms>,
+): void {
+  if (!intent.id) throw invalid();
+  const { status, failureReason, providerReference } = intent;
+  if (status !== 'REFUNDED' && intent.refundedAt !== null) throw invalid();
+  if (status === 'CREATED') {
+    if (providerReference !== null || failureReason !== null) throw invalid();
+    return;
+  }
+
+  // A declined authorization never persisted a reference. Every later
+  // stage retains the exact one issued for this intent and instrument.
+  if (authorization.failureCode !== undefined) {
+    if (
+      status !== 'FAILED' ||
+      providerReference !== null ||
+      failureReason !== authorization.failureCode
+    )
+      throw invalid();
+    return;
+  }
+  if (providerReference !== authorization.providerReference) throw invalid();
+  if (status === 'AUTHORIZED' && failureReason === null) return;
+
+  const decline = mockCaptureFailureCode(providerReference);
+  if (decline !== undefined) {
+    if (status !== 'FAILED' || failureReason !== decline) throw invalid();
+    return;
+  }
+
+  const refund = mockRefundTerms(providerReference);
+  const canReturnFunds = !refund.hangs && refund.failureCode === undefined;
+  const canDeclineRefund =
+    !refund.hangs && (!refund.losesReply || refund.failureCode !== undefined);
+  switch (status) {
+    case 'FAILED':
+      // A successful capture can fail locally only after compensation.
+      if (
+        !canReturnFunds ||
+        (failureReason !== 'CAPTURE_NOT_CREDITED' && failureReason !== WALLET_BALANCE_LIMIT)
+      )
+        throw invalid();
+      return;
+    case 'REFUNDED':
+      if (!canReturnFunds || failureReason !== null) throw invalid();
+      return;
+    case 'CAPTURED':
+      if (failureReason !== null && !REFUND_MARKERS.has(failureReason)) throw invalid();
+      if (failureReason === 'REFUNDED_NOT_REVERSED' && !canReturnFunds) throw invalid();
+      if (failureReason === 'REFUND_DECLINED_RELEASE_PENDING' && !canDeclineRefund) throw invalid();
+      return;
+    case 'AUTHORIZED':
+      // Recovery can credit only after a definitive refund decline.
+      if (failureReason === 'CAPTURED_REFUND_UNKNOWN') return;
+      if (failureReason !== 'CAPTURED_NOT_CREDITED' || !canDeclineRefund) throw invalid();
+      return;
+    default:
+      throw invalid();
+  }
+}
 
 export async function failedTopUpView(
   db: ExtendedPrismaClient,
@@ -169,12 +224,7 @@ export async function failedTopUpView(
 ): Promise<TopUpResult> {
   const payment = terms(wallet, intent, provider);
   const { failureReason } = intent;
-  if (
-    intent.status !== 'FAILED' ||
-    intent.transactionId !== null ||
-    failureReason === null ||
-    !TERMINAL_FAILURE_REASONS.has(failureReason)
-  ) {
+  if (intent.status !== 'FAILED' || intent.transactionId !== null || failureReason === null) {
     throw invalid();
   }
   // Even a malformed transaction naming this intent contradicts a decline.
@@ -376,6 +426,7 @@ export async function replayTopUp(
   ) {
     throw invalid();
   }
+  assertTopUpOutcome(intent, mockAuthorizationTerms(intent.id, dto.instrument));
   if (intent.status === 'FAILED') {
     const failure = await failedTopUpView(db, wallet, intent, provider);
     return () => failure;
@@ -383,13 +434,6 @@ export async function replayTopUp(
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
   const payment = terms(wallet, intent, provider);
-  // The original instrument is available here, so even a valid suffix from
-  // a different authorization must not authenticate this capture.
-  if (
-    !intent.id ||
-    intent.providerReference !== mockAuthorizationTerms(intent.id, dto.instrument).providerReference
-  )
-    throw invalid();
   const { transactionId, journalId } = await captureEvidence(db, wallet, intent, ledger);
   return (body, verified) => ({
     ...payment,

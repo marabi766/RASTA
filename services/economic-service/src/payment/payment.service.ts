@@ -36,6 +36,7 @@ import type { PaymentProvider, RefundRequest } from './provider';
 import { matchesRefundAttempt, simulatedRefund } from './refund-evidence';
 import {
   assertTopUpCreator,
+  assertTopUpOutcome,
   captureEvidence,
   failedTopUpView,
   matchesPaymentWallet,
@@ -47,6 +48,7 @@ import {
   replayRefund,
   type PaymentReplay,
 } from './payment-replay';
+import { REFUND_MARKERS } from './payment-reconciliation.decision';
 import type { TopUpDto } from './dto';
 import {
   TerminalRefusalError,
@@ -198,7 +200,7 @@ export class PaymentService {
     const terms = mockAuthorizationTerms(intentId, dto.instrument);
     const target: CaptureTarget = {
       intentId,
-      providerReference: terms.providerReference,
+      ...terms,
       organizationId,
       walletId,
       ledgerAccountId: wallet.ledgerAccountId,
@@ -467,12 +469,11 @@ export class PaymentService {
       intent.idempotencyKey !== target.idempotencyKey ||
       intent.amountMinor !== target.amountMinor ||
       intent.currency !== target.currency ||
-      !matchesSimulatedProvider(intent, this.provider) ||
-      ((intent.status === 'AUTHORIZED' || intent.status === 'CAPTURED') &&
-        intent.providerReference !== target.providerReference)
+      !matchesSimulatedProvider(intent, this.provider)
     ) {
       throw RastaError.internal('Inconsistent payment replay');
     }
+    assertTopUpOutcome(intent, target);
   }
 
   private async lockCaptureIntent(
@@ -579,7 +580,7 @@ export class PaymentService {
     intent: PaymentIntent,
     target: CaptureTarget,
   ): Promise<TopUpResult> {
-    if (intent.failureReason && UNFINISHED_REFUND.has(intent.failureReason)) {
+    if (intent.failureReason && REFUND_MARKERS.has(intent.failureReason)) {
       throw topUpUnresolved(intent.id, intent.status, intent.failureReason);
     }
     const wallet = await this.lockCaptureWallet(tx, target);
@@ -1782,14 +1783,6 @@ function topUpUnresolved(
   });
 }
 
-/** The markers under which a CAPTURED intent's refund has not finished. */
-const UNFINISHED_REFUND: ReadonlySet<string> = new Set([
-  REFUND_REQUESTED,
-  REFUND_UNKNOWN,
-  REFUNDED_NOT_REVERSED,
-  REFUND_DECLINED_RELEASE_PENDING,
-]);
-
 /** What the log says when each unresolved refund marker is recorded. */
 const UNRESOLVED_REFUND_LOG: Record<string, (intentId: string, reason: string) => string> = {
   [REFUND_UNKNOWN]: (id) =>
@@ -1919,8 +1912,7 @@ function topUpTransactionOf(intent: PaymentIntent): string {
 }
 
 /** The intent a capture is written for. */
-interface CaptureTarget {
-  providerReference: string;
+interface CaptureTarget extends ReturnType<typeof mockAuthorizationTerms> {
   recovering: boolean;
   requestHash: string;
   idempotencyKey: string;

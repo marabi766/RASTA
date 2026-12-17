@@ -7,7 +7,7 @@ import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import { MockPaymentProvider } from './mock.provider';
+import { mockAuthorizationTerms, MockPaymentProvider } from './mock.provider';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
@@ -161,9 +161,9 @@ const payment = {
   simulated: true,
   provider: 'mock',
 };
-// Synthetic v1 protocol vectors shared with the web wallet tests.
+// Synthetic v1 protocol vectors. The capture is shared with the web wallet tests.
 const captureProof = '2d243ad524325ed4b7a0f37e5085c880478ee58afe878edf01eeaf05b55dd61e';
-const declineProof = 'e3231d9cd655a154eeb06cc22d9b52f75bf581d7f4dc97fe13197ea93079d20a';
+const declineProof = 'bd62852d52e1aac291b2410183c0dfbbb68afc30d8781bfe5eb383edf2c810f3';
 const balances = {
   ledgerBalanceMinor: '3100',
   pendingBalanceMinor: '100',
@@ -197,6 +197,7 @@ const intent = {
   idempotencyKey: key,
   transactionId: topUp.transactionId,
   status: 'REFUNDED',
+  failureReason: null,
   refundedAt: new Date(refundedAt),
   requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument: null }),
 };
@@ -541,8 +542,12 @@ it('preserves the capture while a refund is unresolved', async () => {
   await expect(f.request()).resolves.toStrictEqual({ ...topUp, receiptProof: captureProof });
 });
 
-function retainedFailure(failureReason: string | null, provider = payment.provider) {
-  const f = retained('topUp');
+function retainedFailure(
+  failureReason: string | null,
+  instrument = 'fail:',
+  provider = payment.provider,
+) {
+  const f = retained('topUp', instrument);
   const failed = {
     ...payment,
     provider,
@@ -555,7 +560,10 @@ function retainedFailure(failureReason: string | null, provider = payment.provid
   f.paymentIntent.findUnique.mockResolvedValue({
     ...intent,
     ...failed,
-    providerReference: null,
+    providerReference: instrument.startsWith('fail:')
+      ? null
+      : mockAuthorizationTerms(intent.id, instrument).providerReference,
+    requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
     id: intent.id,
     amountMinor: 2500n,
     refundedAt: null,
@@ -567,36 +575,69 @@ function retainedFailure(failureReason: string | null, provider = payment.provid
 it.each(['legacy', 'store'] as const)(
   'rejects a %s decline matching a substituted intent provider',
   async (kind) => {
-    const f = retainedFailure('DECLINED', 'other');
+    const f = retainedFailure('PROVIDER_DECLINED', 'fail:', 'other');
     f[kind](f.failed);
     await f.rejected();
     expect(f.transaction.findFirst).not.toHaveBeenCalled();
   },
 );
 
-it.each([null, '', 'UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'REFUND_REQUESTED', 'private text'])(
-  'refuses a receipt matching an invalid failure reason %#',
-  async (reason) => {
-    const f = retainedFailure(reason);
-    f.store({ ...f.failed, failureReason: reason ?? 'UNKNOWN' });
+it.each([
+  null,
+  '',
+  'UNKNOWN',
+  'DECLINED',
+  'CAPTURE_DECLINED',
+  'CAPTURED_REFUND_UNKNOWN',
+  'REFUND_REQUESTED',
+  'private text',
+])('refuses a receipt matching an invalid failure reason %#', async (reason) => {
+  const f = retainedFailure(reason);
+  f.store({ ...f.failed, failureReason: reason ?? 'UNKNOWN' });
+  await f.rejected();
+});
+
+it.each([
+  ['PROVIDER_DECLINED', 'sample'],
+  ['CAPTURE_NOT_CREDITED', 'fail-refund:NOT_PERMITTED'],
+  ['WALLET_BALANCE_LIMIT', 'hang-refund:ISSUER_TIMEOUT'],
+])('rejects a matching receipt for an impossible %s on %s', async (reason, instrument) => {
+  const f = retainedFailure(reason, instrument);
+  f.store(f.failed);
+  await f.rejected();
+});
+
+it.each(['fail:INSUFFICIENT_FUNDS', 'fail-capture:ISSUER_TIMEOUT', 'fail-refund:NOT_PERMITTED'])(
+  'rejects refunded evidence inconsistent with %s',
+  async (instrument) => {
+    const f = retained('topUp', instrument);
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...intent,
+      providerReference: mockAuthorizationTerms(intent.id, instrument).providerReference,
+      requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
+    });
     await f.rejected();
   },
 );
 
-it.each(['PROVIDER_DECLINED', 'CAPTURE_DECLINED', 'WALLET_BALANCE_LIMIT', 'CAPTURE_NOT_CREDITED'])(
-  'replays the terminal failure %s without disclosing balances',
-  async (reason) => {
-    const f = retainedFailure(reason);
-    f.store(f.failed);
-    await expect(f.request()).resolves.toStrictEqual({
-      ...f.failed,
-      receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
-    });
-  },
-);
+it.each([
+  ['PROVIDER_DECLINED', 'fail:'],
+  ['ISSUER_TIMEOUT', 'fail-capture:ISSUER_TIMEOUT'],
+  ['WALLET_BALANCE_LIMIT', 'sample'],
+  ['CAPTURE_NOT_CREDITED', 'lose-refund:ISSUER_TIMEOUT'],
+  ['UNSUPPORTED_DIRECTIVE', 'fail:private'],
+  ['NOT_PERMITTED', 'fail:NOT_PERMITTED,fail-capture:ISSUER_TIMEOUT'],
+])('replays the terminal failure %s without disclosing balances', async (reason, instrument) => {
+  const f = retainedFailure(reason, instrument);
+  f.store(f.failed);
+  await expect(f.request()).resolves.toStrictEqual({
+    ...f.failed,
+    receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+});
 
 it('replays only the recorded failure without inventing a capture', async () => {
-  const f = retainedFailure('DECLINED');
+  const f = retainedFailure('PROVIDER_DECLINED');
   const { failed } = f;
   f.legacy({ ...failed, providerReference: 'private' });
   await expect(f.request()).resolves.toStrictEqual({ ...failed, receiptProof: declineProof });

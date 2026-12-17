@@ -56,7 +56,7 @@ export type Verdict =
     };
 
 const UNKNOWN_REFUND = new Set(['REFUND_REQUESTED', 'REFUND_UNKNOWN']);
-const REFUND_MARKERS = new Set([
+export const REFUND_MARKERS: ReadonlySet<string> = new Set([
   'REFUND_REQUESTED',
   'REFUND_UNKNOWN',
   'REFUNDED_NOT_REVERSED',

@@ -61,11 +61,10 @@ const defaultTerms = { amountMinor: 2500n, currency: 'IRR' };
 // Only the intent survives between requests. A purged claim accepts the insert
 // immediately. An expired one collides first, then the real store reclaims it.
 function retry(claim: 'expired' | 'purged', status: (typeof states)[number], terms = defaultTerms) {
+  const originalInstrument = status === 'FAILED' ? 'fail:INSUFFICIENT_FUNDS' : undefined;
   const intent = {
     id: 'sample-intent',
-    ...(status === 'AUTHORIZED' || status === 'CAPTURED'
-      ? { providerReference: 'mock_sample-intent' }
-      : {}),
+    providerReference: status === 'CREATED' || status === 'FAILED' ? null : 'mock_sample-intent',
     organizationId,
     walletId,
     idempotencyKey: key,
@@ -75,7 +74,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
     ...terms,
     provider: 'mock',
     simulated: true,
-    requestHash: topUpRequestHash(walletId, terms.amountMinor, terms.currency),
+    requestHash: topUpRequestHash(walletId, terms.amountMinor, terms.currency, originalInstrument),
     status,
     refundedAt: null,
     transactionId: status === 'CAPTURED' ? 'sample-transaction' : null,
@@ -178,7 +177,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
   const request = (
     actor = creator,
     amountMinor = '2500',
-    instrument?: string,
+    instrument: string | undefined = originalInstrument,
     bearer = 'sample-access',
   ) =>
     runWithContext(actor, async () =>
@@ -217,6 +216,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
     prisma,
     env,
     request,
+    originalInstrument,
     refused,
     reconciliation,
     lockIntent: jest.spyOn(payments, 'lockIntent'),
@@ -233,6 +233,65 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number], ter
     store,
   };
 }
+
+describe.each(['fail:INSUFFICIENT_FUNDS', 'fail-capture:INSUFFICIENT_FUNDS'])(
+  'durable top-up with %s',
+  (instrument) => {
+    const reference = mockAuthorizationTerms('sample-intent', instrument).providerReference;
+    const issued = instrument.startsWith('fail:') ? null : reference;
+    it.each([
+      ['CAPTURED', null, reference],
+      ['AUTHORIZED', CAPTURED_NOT_CREDITED, reference],
+      ['FAILED', 'ISSUER_TIMEOUT', issued],
+      ['FAILED', 'INSUFFICIENT_FUNDS', 'mock_other-intent'],
+      ['FAILED', 'INSUFFICIENT_FUNDS', issued === null ? reference : null],
+      ['FAILED', 'CAPTURE_NOT_CREDITED', reference],
+    ] as const)(
+      'rejects contradictory %s / %s / %s',
+      async (status, failureReason, providerReference) => {
+        const f = retry('purged', status);
+        f.intent.requestHash = topUpRequestHash(walletId, 2500n, 'IRR', instrument);
+        f.intent.failureReason = failureReason;
+        f.intent.providerReference = providerReference;
+        const dto = { amountMinor: '2500', instrument, idempotencyKey: key };
+        await expect(
+          runWithContext(creator, () => f.payments.topUpReplay(walletId, dto)),
+        ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        await expect(f.request(creator, '2500', instrument)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+        });
+        expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+        expect(f.tx.transaction.create).not.toHaveBeenCalled();
+        expect(f.credit).not.toHaveBeenCalled();
+        expect(f.ledger.enqueue).not.toHaveBeenCalled();
+        expect(f.provider.authorize).not.toHaveBeenCalled();
+        expect(f.provider.capture).not.toHaveBeenCalled();
+        expect(f.provider.refund).not.toHaveBeenCalled();
+      },
+    );
+  },
+);
+
+it.each([
+  ['AUTHORIZED', CAPTURED_NOT_CREDITED, 'hang-refund:'],
+  ['AUTHORIZED', CAPTURED_NOT_CREDITED, 'lose-refund:'],
+  ['AUTHORIZED', 'ISSUER_TIMEOUT', 'sample'],
+  ['CAPTURED', 'ISSUER_TIMEOUT', 'sample'],
+  ['CAPTURED', 'REFUNDED_NOT_REVERSED', 'fail-refund:NOT_PERMITTED'],
+  ['CAPTURED', 'REFUND_DECLINED_RELEASE_PENDING', 'lose-refund:'],
+] as const)('rejects %s marker %s inconsistent with %s', async (status, marker, instrument) => {
+  const f = retry('purged', status);
+  f.intent.requestHash = topUpRequestHash(walletId, 2500n, 'IRR', instrument);
+  f.intent.providerReference = mockAuthorizationTerms(f.intent.id, instrument).providerReference;
+  f.intent.failureReason = marker;
+  await expect(f.request(creator, '2500', instrument)).rejects.toMatchObject({
+    code: 'INTERNAL_ERROR',
+  });
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  expect(f.lockIntent).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+});
 
 describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
   it.each([
@@ -289,7 +348,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     'rejects a substituted 999 on %s with the original hash for 10',
     async (status) => {
       const f = retry(claim, status);
-      f.intent.requestHash = topUpRequestHash(walletId, 10n, 'IRR');
+      f.intent.requestHash = topUpRequestHash(walletId, 10n, 'IRR', f.originalInstrument);
       f.intent.amountMinor = 999n;
       await rejected(f, '10');
       expect(f.lockIntent).not.toHaveBeenCalled();
@@ -340,7 +399,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     },
   );
 
-  it.each(['AUTHORIZED', 'CAPTURED'] as const)(
+  it.each(['AUTHORIZED', 'CAPTURED', 'FAILED'] as const)(
     'rechecks the exact %s reference under lock',
     async (status) => {
       const f = retry(claim, status);
@@ -439,14 +498,19 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     expect(f.tx.journal.findMany).not.toHaveBeenCalled();
   });
 
-  it.each([null, '', 'UNKNOWN', CAPTURED_NOT_CREDITED, 'REFUND_UNKNOWN', 'private text'])(
-    'refuses a nonterminal or invalid reason under lock %#',
-    async (failureReason) => {
-      const f = retry(claim, 'FAILED');
-      f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({ ...f.intent, failureReason });
-      await rejected(f);
-    },
-  );
+  it.each([
+    null,
+    '',
+    'UNKNOWN',
+    'ISSUER_TIMEOUT',
+    CAPTURED_NOT_CREDITED,
+    'REFUND_UNKNOWN',
+    'private text',
+  ])('refuses a nonterminal or invalid reason under lock %#', async (failureReason) => {
+    const f = retry(claim, 'FAILED');
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({ ...f.intent, failureReason });
+    await rejected(f);
+  });
 
   it('does not save a recovery reply if the credit journal cannot be proved', async () => {
     const f = retry(claim, 'AUTHORIZED');
@@ -767,7 +831,7 @@ function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean, su
   if (authorized) {
     expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}${suffix}` });
   } else {
-    expect(f.intent).not.toHaveProperty('providerReference');
+    expect(f.intent.providerReference).toBeNull();
     expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
   }
   expect(f.tx.paymentIntent.create).toHaveBeenCalledTimes(1);
@@ -934,9 +998,16 @@ it.each([
     ...(reason ? { failureReason: reason } : {}),
   });
   expect(f.intent.failureReason).toBe(reason);
+  if (reason) {
+    retainClaim(f.tx.idempotencyKey);
+    await expect(f.request(creator, '2500', instrument)).resolves.toStrictEqual(result);
+    await expect(f.request(creator, '2500', instrument)).resolves.toStrictEqual(result);
+    expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+    expect(f.provider.capture).toHaveBeenCalledTimes(instrument?.startsWith('fail:') ? 0 : 1);
+  }
   expect(f.ledger.enqueue.mock.calls.map(([, event]) => event.eventName)).toEqual(events);
   expect(f.credit).toHaveBeenCalledTimes(reason ? 0 : 1);
-  expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(reason ? 2 : 1);
 });
 
 it.each([
@@ -963,7 +1034,7 @@ it.each([
       ...(reason ? { failureReason: reason } : {}),
     });
     expect(f.intent.failureReason).toBe(reason);
-    if (reason) expect(f.intent).not.toHaveProperty('providerReference');
+    if (reason) expect(f.intent.providerReference).toBeNull();
     else expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}${suffix}` });
     expect(f.provider.capture).toHaveBeenCalledTimes(reason ? 0 : 1);
     expect(f.credit).toHaveBeenCalledTimes(reason ? 0 : 1);
@@ -1243,7 +1314,13 @@ it('keeps a balance race unresolved until a declined refund permits one successf
 it('closes a returned capture without credit on explicit simulated success', async () => {
   const f = uncreditedCapture({ ...simulated, outcome: 'REFUNDED' });
   const receipt = await f.request();
-  expect(receipt).toMatchObject({ status: 'FAILED' });
+  expect(receipt).toMatchObject({
+    status: 'FAILED',
+    failureReason: 'CAPTURE_NOT_CREDITED',
+    balances: null,
+  });
+  retainClaim(f.tx.idempotencyKey);
+  await expect(f.request()).resolves.toEqual(receipt);
   await expect(f.request()).resolves.toEqual(receipt);
   expect(f.provider.refund).toHaveBeenCalledTimes(1);
   expect(f.intent.status).toBe('FAILED');
