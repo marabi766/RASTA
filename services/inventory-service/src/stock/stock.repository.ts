@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { Prisma, type StockMovement, type StockMovementType } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
@@ -141,11 +142,13 @@ export class StockRepository {
    */
   async move(
     tx: ExtendedPrismaClient,
-    item: Pick<StockItemRow, 'organizationId' | 'id'>,
+    item: StockItemRow,
     deltas: { onHand: number; reserved: number },
     actor: string,
     at: Date,
   ): Promise<StockItemRow> {
+    const expectedOnHand = item.onHandQuantity + deltas.onHand;
+    const expectedReserved = item.reservedQuantity + deltas.reserved;
     const rows = await tx.$queryRaw<StockItemRow[]>`
       UPDATE "stock_item"
          SET "on_hand_quantity" = "on_hand_quantity" + ${deltas.onHand}::integer,
@@ -156,7 +159,20 @@ export class StockRepository {
        WHERE "organization_id" = ${item.organizationId} AND "id" = ${item.id}
        RETURNING ${ITEM_COLUMNS}`;
     const row = rows[0];
-    if (!row) throw new Error('move: the locked stock item vanished');
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.organizationId !== item.organizationId ||
+      row.id !== item.id ||
+      row.warehouseId !== item.warehouseId ||
+      row.productId !== item.productId ||
+      row.onHandQuantity !== expectedOnHand ||
+      row.reservedQuantity !== expectedReserved ||
+      row.availableQuantity !== expectedOnHand - expectedReserved ||
+      row.version !== item.version + 1
+    ) {
+      throw RastaError.internal('Stock balance update could not be verified');
+    }
     return row;
   }
 
