@@ -191,6 +191,7 @@ export function ChooseOffer({
  */
 
 export interface PlaceOrderFormProps {
+  readonly initialQuantity?: string;
   readonly offers: readonly Offer[];
   readonly product?: { readonly name: string; readonly sku: string; readonly unit: string };
   readonly supplierNames?: Readonly<Record<string, string>>;
@@ -275,6 +276,7 @@ function pendingFrom(form: FormData): Omit<UnresolvedOrder, 'savedAt'> | null {
 }
 
 function OrderForm({
+  initialQuantity = '',
   offers,
   offerStamps,
   product,
@@ -376,7 +378,11 @@ function OrderForm({
   }
 
   const kept = state.kind === 'INVALID' || state.kind === 'NOT_FOUND';
-  const values: PlaceOrderFormValues = kept ? state.values : EMPTY_PLACE_ORDER_FORM;
+  const freshValues =
+    state.kind === 'IDLE'
+      ? { ...EMPTY_PLACE_ORDER_FORM, quantity: initialQuantity }
+      : EMPTY_PLACE_ORDER_FORM;
+  const values: PlaceOrderFormValues = kept ? state.values : freshValues;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const currentSubmissionId = kept ? state.submissionId : submissionId;
 

@@ -139,7 +139,7 @@ function Lines({ order, comparisonContext }: { order: Order; comparisonContext: 
                     href={contextHref(
                       comparisonContext,
                       `/marketplace/${encodeURIComponent(line.productId)}`,
-                      { sort: 'PRICE_ASC' },
+                      { sort: 'PRICE_ASC', quantity: String(line.quantity) },
                     )}
                     referrerPolicy="no-referrer"
                   >
@@ -399,8 +399,8 @@ export function OrderDetailScreen({
         <OrderAmountNotice mode={demoMode} />
         {comparisonContext ? (
           <p className="my-2 text-sm text-content-muted">
-            قیمت و موجودی ممکن است تغییر کرده باشد. برای خرید دوباره، پیشنهادهای فعلی را مقایسه کنید
-            و تعداد را دوباره وارد کنید.
+            قیمت و موجودی ممکن است تغییر کرده باشد. پیشنهادهای فعلی را با تعداد همین ردیف مقایسه
+            کنید. پیش از ثبت سفارش تازه می‌توانید تعداد را تغییر دهید.
           </p>
         ) : null}
         <Lines order={order} comparisonContext={comparisonContext} />

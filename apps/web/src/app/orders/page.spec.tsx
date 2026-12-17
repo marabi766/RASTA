@@ -279,13 +279,13 @@ describe('order detail organization context', () => {
 
 describe('comparing again from a completed purchase', () => {
   const purchase = row('BUYER', 'COMPLETED');
-  const first = { ...purchase.lines[0], quantity: 3, lineTotalMinor: '150000' };
+  const first = { ...purchase.lines[0], quantity: 5, lineTotalMinor: '250000' };
   const second = { ...purchase.lines[0], productId: 'PRD_SECOND', offerId: 'OFR_SECOND' };
   const order = {
     ...purchase,
     supplierOrganizationId: 'ORG-SELLER',
     lines: [first, second],
-    totalAmountMinor: '200000',
+    totalAmountMinor: '300000',
   };
   const repriced: Offer = {
     id: first.offerId,
@@ -293,17 +293,33 @@ describe('comparing again from a completed purchase', () => {
     supplierOrganizationId: order.supplierOrganizationId,
     unitPriceMinor: '73000',
     currency: 'IRR',
-    availableQuantity: 2,
+    availableQuantity: 4,
     leadTimeDays: 5,
     minimumQuantity: 1,
     version: 7,
     supplierQualification: 'QUALIFIED',
   };
 
-  async function compare(url: string, items: Offer[], active = session): Promise<void> {
+  const fresh: Offer = {
+    ...repriced,
+    id: 'OFR_FRESH',
+    supplierOrganizationId: 'ORG-FRESH',
+    unitPriceMinor: '81000',
+    availableQuantity: 6,
+  };
+
+  function firstLink(): string {
+    return href(screen.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی.*PRD_TEST/ }));
+  }
+
+  async function compare(
+    url: string,
+    items: Offer[],
+    overrides: Record<string, string | string[] | undefined> = {},
+  ): Promise<void> {
     const target = new URL(url, 'http://portal.test');
     const productId = target.pathname.slice('/marketplace/'.length);
-    jest.mocked(currentSession).mockResolvedValue(active);
+    const query = { ...Object.fromEntries(target.searchParams), ...overrides };
     const gateway = jest.mocked(callGateway).mockClear();
     const product = {
       id: productId,
@@ -318,28 +334,28 @@ describe('comparing again from a completed purchase', () => {
       .mockResolvedValueOnce({ data: { items }, correlationId: 'offers' })
       .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
     if (items.length) {
-      const seller = {
-        id: 'SUP_TEST',
-        organizationId: order.supplierOrganizationId,
+      const sellers = items.map(({ supplierOrganizationId }, index) => ({
+        id: `SUP_${index}`,
+        organizationId: supplierOrganizationId,
         displayName: 'بازرگانی البرز',
         status: 'ACTIVE',
         capabilities: ['GOODS_SUPPLY'],
         qualifiedFor: ['GOODS_SUPPLY'],
         registeredAt: '2026-08-01T08:00:00.000Z',
-      };
+      }));
       gateway.mockResolvedValueOnce({
-        data: { items: [seller], nextCursor: null, hasMore: false },
+        data: { items: sellers, nextCursor: null, hasMore: false },
         correlationId: 'directory',
       });
     }
     const page = await ProductOffersPage({
       params: Promise.resolve({ productId }),
-      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      searchParams: Promise.resolve(query),
     });
     cleanup();
     render(<>{(page.props as { children: ReactNode }).children}</>);
     const path = `/v1/products/${productId}`;
-    const sort = active.organizationId === session.organizationId ? '?sort=PRICE_ASC' : '';
+    const sort = query[CONTEXT_PARAM] ? '?sort=PRICE_ASC' : '';
     expect(gateway.mock.calls.slice(0, 2).map(([request]) => request.path)).toEqual([
       path,
       `${path}/offers${sort}`,
@@ -347,8 +363,8 @@ describe('comparing again from a completed purchase', () => {
     for (const [request] of gateway.mock.calls) {
       expect(request.method ?? 'GET').toBe('GET');
       expect(credentialHeaders(request.credential)).toEqual({
-        authorization: `Bearer ${active.accessToken}`,
-        'x-organization-id': active.organizationId,
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': session.organizationId,
       });
     }
     expect(submitPlaceOrder).not.toHaveBeenCalled();
@@ -359,21 +375,32 @@ describe('comparing again from a completed purchase', () => {
     await followShortcut(`/orders/${order.id}`, { ...order, availableActions: ['REVIEW'] });
   });
 
-  it('uses only each product and the bound sort, then requires a new selection at the current price', async () => {
-    const links = order.lines.map(({ productId, offerId }) => {
+  it('compares the completed line quantity against fresh stock and requires a new selection', async () => {
+    const links = order.lines.map(({ productId, offerId, quantity }) => {
       const row = within(screen.getByRole('row', { name: (name) => name.includes(offerId) }));
       const link = row.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ });
       expect(link).toHaveAccessibleName(expect.stringContaining(productId));
       expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
       expect(href(link)).toBe(
-        pageHref(session, `/marketplace/${productId}`, { sort: 'PRICE_ASC' }),
+        pageHref(session, `/marketplace/${productId}`, {
+          sort: 'PRICE_ASC',
+          quantity: String(quantity),
+        }),
       );
       return href(link);
     });
     const review = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت نظر' });
     const previous = new FormData(review).get(SUBMISSION_FIELD);
     expect(isBoundSubmissionId(previous, session)).toBe(true);
-    await compare(links[0], [repriced]);
+    await compare(links[0], [repriced, fresh]);
+    expect(screen.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('5');
+    const [short, eligible] = within(screen.getByRole('table')).getAllByRole('row').slice(1);
+    expect(short).toHaveTextContent('موجودی کافی نیست');
+    expect(short).not.toHaveTextContent('جمع برآوردی');
+    expect(within(short).getByRole('button')).toBeDisabled();
+    const total = formatMoney(405000n);
+    expect(eligible).toHaveTextContent(`جمع برآوردی: ${total}`);
+    expect(screen.getAllByText(/جمع برآوردی:/)).toHaveLength(1);
     const form = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت سفارش' });
     const fields = new FormData(form);
     expect(fields.get(CSRF_FIELD)).toBe(session.csrfToken);
@@ -386,26 +413,64 @@ describe('comparing again from a completed purchase', () => {
       matchesPlacementTerms(session, stamp!, { ...repriced, unitPriceMinor: first.unitPriceMinor }),
     ).toBe(false);
     expect(within(form).getByRole('combobox')).toHaveValue('');
-    expect(within(form).getByRole('textbox')).toHaveValue('');
+    expect(within(form).getByRole('textbox')).toHaveValue('5');
     const submit = within(form).getByRole('button', { name: 'ثبت سفارش' });
     expect(submit).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: /انتخاب پیشنهاد/ }));
-    expect(form).toHaveTextContent(formatMoney(repriced.unitPriceMinor));
+    fireEvent.click(within(eligible).getByRole('button'));
+    expect(within(form).getByRole('combobox')).toHaveValue(fresh.id);
+    expect(form).toHaveTextContent(total);
+    const selected = drawnOffer(session, fields.get(offerStampField(fresh.id)), fresh.id);
+    expect(matchesPlacementTerms(session, selected!, fresh)).toBe(true);
     expect(form).not.toHaveTextContent(formatMoney(first.unitPriceMinor));
+    expect(submit).toBeEnabled();
+    fireEvent.change(screen.getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+      target: { value: '۷' },
+    });
+    expect(within(form).getByRole('textbox')).toHaveValue('۷');
+    expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
     expect(submit).toBeDisabled();
     expect(submitPlaceOrder).not.toHaveBeenCalled();
   });
 
-  it.each(['ORG_A', 'ORG_B'])(
-    'offers no checkout for a withdrawn line under %s',
-    async (organizationId) => {
-      const link = screen.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی.*PRD_SECOND/ });
-      await compare(href(link), [], { ...session, organizationId });
-      expect(screen.getByText('هیچ پیشنهادی منتشر نشده')).toBeVisible();
-      expect(screen.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
-      expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
-    },
-  );
+  it.each(
+    ['0', '-1', '1.5', '1e2', '1000001', '05', ' 5 ', ['5', '6']].map((quantity) => ({ quantity })),
+  )('ignores malformed quantity $quantity', async ({ quantity }) => {
+    await compare(firstLink(), [fresh], { quantity });
+    expect(screen.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('');
+    expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  });
+
+  it('does not prefill a bare product page from unbound query values', async () => {
+    await compare(firstLink(), [fresh], { [CONTEXT_PARAM]: undefined, quantity: '5' });
+    expect(screen.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('');
+    expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+  });
+
+  it('rejects a stale organization before looking up the product or preparing checkout', async () => {
+    const target = new URL(firstLink(), 'http://portal.test');
+    jest.mocked(currentSession).mockResolvedValue({ ...session, organizationId: 'ORG_B' });
+    const gateway = jest.mocked(callGateway).mockClear();
+    const page = await ProductOffersPage({
+      params: Promise.resolve({ productId: first.productId }),
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+    cleanup();
+    render(<>{(page.props as { children: ReactNode }).children}</>);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(screen.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  });
+
+  it('offers no checkout for a withdrawn line', async () => {
+    const link = screen.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی.*PRD_SECOND/ });
+    await compare(href(link), []);
+    expect(screen.getByText('هیچ پیشنهادی منتشر نشده')).toBeVisible();
+    expect(screen.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+  });
 });
 
 it.each([

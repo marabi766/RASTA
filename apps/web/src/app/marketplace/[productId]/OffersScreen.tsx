@@ -77,6 +77,7 @@ export interface OffersScreenProps {
    * left out of the choice. Absent, the screen only compares.
    */
   readonly ordering?: {
+    readonly initialQuantity?: string;
     readonly csrfToken: string;
     readonly mintSubmissionId: () => string;
     /** Signs the version of an offer as this page draws it (`server/offer-stamp.ts`, D-156). */
@@ -281,6 +282,7 @@ function OrderSection({
         />
       ) : (
         <PlaceOrderForm
+          initialQuantity={ordering.initialQuantity}
           offers={orderable}
           product={{ name: product.name, sku: product.sku, unit: product.unit }}
           supplierNames={Object.fromEntries(
