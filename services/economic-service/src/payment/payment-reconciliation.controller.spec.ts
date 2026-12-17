@@ -63,6 +63,9 @@ function fixture(
     ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES: true,
   } as EconomicEnv;
   const lockIntent = jest.fn().mockResolvedValue(undefined);
+  const lockWallet = jest
+    .fn()
+    .mockResolvedValue([{ id: 'wallet', organizationId, status: 'ACTIVE', currency: 'IRR' }]);
   const operator = new PaymentReconciliationOperator(
     prisma,
     { lockIntent } as unknown as PaymentService,
@@ -73,9 +76,7 @@ function fixture(
       operatorOwnershipOf: jest.fn(),
     } as unknown as PaymentReconciliationRepository,
     {
-      lock: jest
-        .fn()
-        .mockResolvedValue([{ id: 'wallet', organizationId, status: 'ACTIVE', currency: 'IRR' }]),
+      lock: lockWallet,
       findActiveHold: jest.fn().mockResolvedValue({}),
     } as unknown as WalletRepository,
     { enqueue } as unknown as LedgerService,
@@ -138,6 +139,7 @@ function fixture(
     readIntent,
     readResolution,
     lockIntent,
+    lockWallet,
     claim,
     release,
     expectNoStoreAccess,
@@ -238,9 +240,9 @@ it.each([{ provider: 'foreign' }, { simulated: false }, { currency: 'USD' }])(
 
 // Exercise the actual operator, transaction answer and receipt digest. Only
 // persistence, claim acquisition and effect dependencies are test doubles.
-async function committed(route: (typeof routes)[number], fourEyes = true) {
+function readyCommand(route: (typeof routes)[number], fourEyes = true) {
   const test = fixture(route, 'fresh');
-  const { client, readResolution, claim, request } = test;
+  const { client, readResolution } = test;
   test.env.ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES = fourEyes;
   const now = new Date('2026-01-01T00:00:00.000Z');
   const task = {
@@ -293,7 +295,45 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
   audit.create.mockImplementation(({ data }: { data: object }) => Object.assign(requeueRow, data));
   audit.findFirst.mockResolvedValue(requeueRow);
   const record: Record<string, unknown> = route === 'requeue' ? requeueRow : proposal;
+  return { ...test, task, record };
+}
 
+describe.each(routes)('%s reconciliation intent lock', (route) => {
+  it.each([
+    { field: 'id', row: { ...capturedIntent, id: 'other-intent' }, locked: 'CAPTURED' },
+    {
+      field: 'organization',
+      row: { ...capturedIntent, organizationId: 'other-org' },
+      locked: 'CAPTURED',
+    },
+    { field: 'status', row: capturedIntent, locked: 'AUTHORIZED' },
+  ])('refuses a mismatched $field before any effect', async ({ row, locked }) => {
+    const f = readyCommand(route);
+    const { client } = f;
+    f.lockIntent.mockResolvedValue(locked);
+    client.paymentIntent.findFirstOrThrow.mockResolvedValue(row);
+
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.lockIntent).toHaveBeenCalledWith(client, id, organizationId);
+    expect(client.paymentIntent.findFirstOrThrow).toHaveBeenCalledWith({
+      where: { id, organizationId },
+    });
+    expect(f.lockWallet).not.toHaveBeenCalled();
+    expect(f.lockOpenTask).not.toHaveBeenCalled();
+    expect(f.requeue).not.toHaveBeenCalled();
+    expect(client.paymentReconciliationRequeue.create).not.toHaveBeenCalled();
+    expect(client.paymentReconciliationResolution.create).not.toHaveBeenCalled();
+    expect(client.paymentReconciliationResolution.updateMany).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(client.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+async function committed(route: (typeof routes)[number], fourEyes = true) {
+  const test = readyCommand(route, fourEyes);
+  const { client, claim, request } = test;
   const original = await request();
   const { data } = client.idempotencyKey.updateMany.mock.calls[0][0] as {
     data: { responseStatus: number; responseBody: Record<string, unknown>; claimToken: string };
@@ -305,7 +345,7 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
     receipt: data.claimToken,
   };
   claim.mockResolvedValue(replay);
-  return { ...test, original, replay, task, record };
+  return { ...test, original, replay };
 }
 
 describe.each(routes)('%s reconciliation receipts', (route) => {
