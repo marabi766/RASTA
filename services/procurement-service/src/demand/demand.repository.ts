@@ -395,12 +395,14 @@ export class DemandRepository {
          AND status = ${window.status} AND demands_to_follow = ${window.demandsToFollow}`;
     if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
     if (remaining === 0) {
-      const left = await tx.$queryRaw<{ left: boolean }[]>`
+      const rows = await tx.$queryRaw<unknown>`
         SELECT EXISTS (SELECT 1 FROM demand_request
                         WHERE organization_id = ${window.organizationId}
                           AND aggregation_id = ${window.id} AND status = 'SUBMITTED') AS left`;
-      if (left[0]?.left) {
-        throw new Error(`window ${window.id} has followed in full but still holds a live demand`);
+      if (!isDeepStrictEqual(rows, [{ left: false }])) {
+        throw RastaError.internal(
+          'Could not confirm absence of submitted demands after final batch',
+        );
       }
     }
   }
