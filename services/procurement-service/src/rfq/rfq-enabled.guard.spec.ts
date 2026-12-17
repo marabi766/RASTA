@@ -735,7 +735,7 @@ it.each(['missing withdrawal proof', 'corrupt submission digest'])(
 );
 
 it('returns only receipt metadata to the invited supplier and conceals a revoked invitation', async () => {
-  const { app, keys, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
+  const { app, keys, receiptSnapshot, enqueue, tx } = await start(profile('procurement', 'rfq'));
   try {
     const { snapshot, stored } = quotationReplay(mine, {}, keys);
     receiptSnapshot.mockResolvedValueOnce(snapshot);
@@ -749,11 +749,27 @@ it('returns only receipt metadata to the invited supplier and conceals a revoked
         stored,
       ),
     );
-    expect(enqueue.mock.calls[0][1].payload.outcome).toBe('READ');
+    const access = {
+      rfqId,
+      organizationId: buyer,
+      action: 'READ_OWN_RECEIPT',
+      outcome: 'READ',
+      accessedAt: rfq.issuedAt.toISOString(),
+    };
+    expect(enqueue.mock.calls[0][1].payload).toStrictEqual(access);
+    expect(tx.idempotencyKey.create.mock.calls[0][0].data.responseBody).toStrictEqual({
+      ...access,
+      accessorType: 'USER',
+      accessorOrganizationId: supplier,
+      accessorId: testUserId,
+      correlationId: expect.any(String),
+      refusalCode: null,
+    });
     receiptSnapshot.mockResolvedValueOnce(null);
     await client.get(mine).expect(404);
     await api(app, otherSupplier).get(mine).expect(404);
     expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
   } finally {
     await app.close();
   }
@@ -1752,9 +1768,10 @@ it.each([
     try {
       const { stored, snapshot } = quotationReplay(path, body, keys);
       receiptSnapshot.mockResolvedValueOnce(snapshot);
+      const retainedBody = { ...stored };
       const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
         app,
-        stored,
+        retainedBody,
         200,
         (requester) => keys.requestDigest(requester, canonicalize({ id: rfqId, ...body })),
       );
@@ -1768,7 +1785,9 @@ it.each([
         stored,
         { id: retained, body },
       );
-      await send(retained).expect(200, expected);
+      const replay = await send(retained).expect(200);
+      expect(replay.body).toStrictEqual(expected);
+      expect(retainedBody).toStrictEqual(stored);
       expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), supplier, rfqId, true);
       const reused = await send(conflict).expect(409);
       expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
