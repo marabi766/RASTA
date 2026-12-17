@@ -431,14 +431,41 @@ function uniquePolicy(
   return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
+// Prior owners' policies can also be past validTo. Require the service's explicit decision.
+export function canCompareAfterExpiry(policy: InsurancePolicySummary, now: Date): boolean {
+  return (
+    policy.coverage === 'THIRD_PARTY' &&
+    policy.renewalEligible === false &&
+    policy.renewalUnavailableReason === 'EXPIRED' &&
+    policyId.safeParse(policy.id).success &&
+    (policy.status === 'EXPIRED' ||
+      (policy.status === 'ACTIVE' &&
+        validityWindowOf(policy.validFrom, policy.validTo, now) === 'EXPIRED'))
+  );
+}
+
+/** Display only. Resolve against this asset's fresh list, never a URL amount or a renewal. */
+export function expiredPremiumBaseline(
+  policies: ReadResult<InsurancePolicySummary[]>,
+  id: string,
+  now: Date,
+): { policyNumber: string; premiumMinor: string } | undefined {
+  const policy = uniquePolicy(policies, id);
+  if (!policy || !canCompareAfterExpiry(policy, now) || policy.premiumMinor === null)
+    return undefined;
+  return { policyNumber: policy.policyNumber, premiumMinor: policy.premiumMinor };
+}
+
 /** A distinct URL forces a document GET and a new selection even at the same anchor. */
 export function freshInsuranceComparisonHref(
   context: string,
   assetId: string,
-  renewalPolicyId: string | null,
+  selection: string | null | { expiredPolicyId: string },
 ): string {
   return contextHref(context, `/assets/${encodeURIComponent(assetId)}#insurance-quotes`, {
-    renewalPolicyId,
+    ...(selection !== null && typeof selection === 'object'
+      ? { expiredPolicyId: selection.expiredPolicyId }
+      : { renewalPolicyId: selection }),
     recompare: randomUUID(),
   });
 }
@@ -447,10 +474,22 @@ export function freshInsuranceComparisonHref(
 export function insuranceComparisonTarget(
   page: PageParamsResult,
   policies: ReadResult<InsurancePolicySummary[]>,
-): { renewal: InsurancePolicySummary | null | undefined; requireSelection: boolean } | undefined {
+):
+  | {
+      renewal: InsurancePolicySummary | null | undefined;
+      requireSelection: boolean;
+      expiredPolicyId?: string;
+    }
+  | undefined {
   if (page.kind === 'rejected') return undefined;
-  const { renewalPolicyId, recompare } = page.params;
+  const { renewalPolicyId, expiredPolicyId, recompare } = page.params;
   if (recompare !== undefined && !z.string().uuid().safeParse(recompare).success) return undefined;
+  if (expiredPolicyId !== undefined) {
+    const parsed = policyId.safeParse(expiredPolicyId);
+    if (page.kind !== 'valid' || renewalPolicyId !== undefined || !recompare || !parsed.success)
+      return undefined;
+    return { renewal: undefined, requireSelection: true, expiredPolicyId: parsed.data };
+  }
   return {
     renewal: renewalPolicyId === undefined ? undefined : uniquePolicy(policies, renewalPolicyId),
     requireSelection: recompare !== undefined,
