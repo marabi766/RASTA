@@ -1995,12 +1995,57 @@ describe('provisional buyer evaluation', () => {
         return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)]
           .map(([, row]) => row!)
           .filter((row) => row.includes('رتبه نهایی'))
-          .map((row) => [
-            row.match(/QOT-\d+/)![0],
-            row.match(/رتبه نهایی<\/dt><dd>([^<]+)/)![1]!,
-            row.match(/([۰-۹٬]+) ریال/)![1]!,
-          ]);
+          .map((row) => {
+            const facts = new Map(
+              Array.from(
+                row.matchAll(/<dt\b[^>]*>(.*?)<\/dt><dd>(.*?)<\/dd>/gs),
+                ([, label, value]) => [label, value!.replace(/<[^>]*>/g, '')] as const,
+              ),
+            );
+            return [
+              facts.get('شناسه پیشنهاد')!,
+              facts.get('رتبه نهایی')!,
+              facts.get('امتیاز وزنی کل')!,
+              facts.get('مبلغ کل برای مقدار درخواستی')!,
+              facts.get('اختلاف با کمترین مبلغ کل')!,
+            ];
+          });
       }
+
+      it('matches full-demand totals to two distinct scores up to the exact rial limit', async () => {
+        const request = { ...frozen, totalQuantity: 7 };
+        const ranked = {
+          ...matrix,
+          rows: [
+            { ...first, tied: false },
+            { ...third, rank: 2 },
+          ],
+        };
+        answer(request);
+        answer(ranked);
+        const ranks = await detail(query());
+        expect(ranks).not.toMatch(privateData);
+        expect(ranks).not.toContain('مبلغ کل برای مقدار درخواستی');
+        expect(gateway).toHaveBeenCalledTimes(2);
+
+        answer(request);
+        answer(ranked);
+        answer({
+          ...review,
+          count: 2,
+          items: [
+            bid('QOT-3', 'ORG-D', '1317624576693539400'),
+            bid('QOT-1', 'ORG-B', '1317624576693539401'),
+          ],
+        });
+        const html = await detail(compare());
+        expect(rankedAmounts(html)).toEqual([
+          ['QOT-1', '۱', '۹٫۲۹', '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال', '۷ ریال'],
+          ['QOT-3', '۲', '۰', '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۰ ریال', '۰ ریال'],
+        ]);
+        expect(html).not.toMatch(/ORG-[BD]|private-|۱٬۳۱۷٬۶۲۴|131762457669353940/);
+        expect(gateway).toHaveBeenCalledTimes(5);
+      });
 
       it('keeps shuffled price ties separate from score ties and ignores a cheaper unranked bid', async () => {
         answer(frozen);
@@ -2020,11 +2065,17 @@ describe('provisional buyer evaluation', () => {
         });
         const html = await detail(Object.fromEntries(params));
         expect(rankedAmounts(html)).toEqual([
-          ['QOT-1', '۱ (مشترک)', '۰'],
-          ['QOT-2', '۱ (مشترک)', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۱۹٬۶۴۶'],
-          ['QOT-3', '۳', '۰'],
+          ['QOT-1', '۱ (مشترک)', '۹٫۲۹', '۳٬۳۳۳ ریال', '۰ ریال'],
+          [
+            'QOT-2',
+            '۱ (مشترک)',
+            '۹٫۲۹',
+            '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال',
+            '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۱۹٬۶۴۶ ریال',
+          ],
+          ['QOT-3', '۳', '۰', '۳٬۳۳۳ ریال', '۰ ریال'],
         ]);
-        expect(html.match(/ریال/g)).toHaveLength(3);
+        expect(html.match(/ریال/g)).toHaveLength(6);
         expect(html).toContain('انتخاب برنده با خریدار است');
         expect(html).not.toMatch(/ORG-[BCDE]|private-|QOT-4|۱٬۱۱۱|۹٬۰۰۷|\/award|\/purchase-order/);
         expect(revealLinks(html)).toHaveLength(3);
@@ -2050,9 +2101,9 @@ describe('provisional buyer evaluation', () => {
           ],
         });
         expect(rankedAmounts(await detail(compare()))).toEqual([
-          ['QOT-1', '۱ (مشترک)', '۶'],
-          ['QOT-2', '۱ (مشترک)', '۳'],
-          ['QOT-3', '۳', '۰'],
+          ['QOT-1', '۱ (مشترک)', '۹٫۲۹', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۸۲ ریال', '۶ ریال'],
+          ['QOT-2', '۱ (مشترک)', '۹٫۲۹', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال', '۳ ریال'],
+          ['QOT-3', '۳', '۰', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۶ ریال', '۰ ریال'],
         ]);
       });
 
@@ -2067,7 +2118,7 @@ describe('provisional buyer evaluation', () => {
           200,
         ],
       ] as const)(
-        'withholds all differences when the review is %s',
+        'withholds all totals and differences when the review is %s',
         async (_label, payload, status) => {
           answer(frozen);
           answer(matrix);
@@ -2077,6 +2128,7 @@ describe('provisional buyer evaluation', () => {
             /مقایسه مبلغ پیشنهادها در دسترس نیست|خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد/,
           );
           expect(html).not.toMatch(privateData);
+          expect(html).not.toContain('مبلغ کل برای مقدار درخواستی');
           expect(html).not.toContain('اختلاف با کمترین مبلغ کل');
           expect(gateway).toHaveBeenCalledTimes(3);
         },
