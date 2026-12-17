@@ -146,6 +146,11 @@ describe('province profile at the last gateway check before forwarding', () => {
   it.each([
     ['procurement', 'GET', '/v1/rfqs'],
     ['procurement', 'GET', '/v1/rfqs/R1'],
+    ['procurement', 'GET', '/v1/rfqs/R1/quotations'],
+    ['procurement', 'POST', '/v1/rfqs/R1/open-quotations'],
+    ['procurement', 'GET', '/v1/rfqs/R1/evaluation'],
+    ['procurement', 'POST', '/v1/rfqs/R1/evaluations'],
+    ['procurement', 'POST', '/v1/rfqs/R1/evaluate'],
     ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
     ['procurement', 'POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
     ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
@@ -214,6 +219,9 @@ describe('province profile at the last gateway check before forwarding', () => {
     ['POST', '/v1/aggregations/A1/rfq'],
     ['POST', '/v1/rfqs/R1/close'],
     ['POST', '/v1/rfqs/R1/cancel'],
+    ['POST', '/v1/rfqs/R1/open-quotations'],
+    ['POST', '/v1/rfqs/R1/evaluations'],
+    ['POST', '/v1/rfqs/R1/evaluate'],
     ['PUT', '/v1/rfqs/R1/quotations/mine'],
     ['POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
   ] as const)('requires a key for %s %s', async (method, path) => {
@@ -243,9 +251,11 @@ describe('province profile at the last gateway check before forwarding', () => {
     const confidential = harness(['procurement', 'rfq']);
     await confidential.call('POST', '/v1/aggregations/A1/rfq');
     await confidential.call('GET', '/v1/rfqs/R1', {});
+    await confidential.call('GET', '/v1/rfqs/R1/quotations', {});
+    await confidential.call('GET', '/v1/rfqs/R1/evaluation', {});
     await expect(confidential.call('POST', '/v1/orders')).rejects.toMatchObject({
       code: 'FORBIDDEN',
     });
-    expect(confidential.forward).toHaveBeenCalledTimes(2);
+    expect(confidential.forward).toHaveBeenCalledTimes(4);
   });
 });
