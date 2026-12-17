@@ -41,6 +41,7 @@ const buyer: RequestContext = {
   organizationId: 'ORG-A',
   organizationIds: ['ORG-A'],
   userId: 'USR_1',
+  subject: 'user-1',
   platformUserId: true,
 };
 
@@ -71,6 +72,8 @@ const mixed = JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq
 const path = '/v1/aggregations';
 
 const requests = '/v1/demand-requests';
+const authorization = 'Bearer synthetic-buyer-credential';
+const receiptTag = expect.stringMatching(/^[0-9a-f]{64}$/);
 const settings = '/v1/aggregation-settings';
 const submit = {
   productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3',
@@ -359,7 +362,7 @@ it.each([
         () => api.get(path),
         () => api.get(`${path}/${issued.id}`),
         () => api.get(settings),
-        () => api.post(requests).send(submit),
+        () => api.post(requests).set('Authorization', authorization).send(submit),
         () => api.post(`${requests}/${demand.id}/withdraw`).send(reason),
         () => api.post(`${path}/${issued.id}/cancel`).send(reason),
         () => api.post(settings).send(setting),
@@ -401,6 +404,7 @@ it.each([
       const api = request(app.getHttpServer());
       const response = await api
         .post(requests)
+        .set('Authorization', authorization)
         .set('Idempotency-Key', 'test-key')
         .send(submit)
         .expect(status);
@@ -614,7 +618,11 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       Object.assign(app.get(EventPublisher), { enqueue });
       Object.assign(app.get(DatabaseClock), { now: jest.fn().mockResolvedValue(now) });
       const send = () =>
-        request(app.getHttpServer()).post(requests).set('Idempotency-Key', key).send(submit);
+        request(app.getHttpServer())
+          .post(requests)
+          .set('Authorization', authorization)
+          .set('Idempotency-Key', key)
+          .send(submit);
       return { ...state, app, repo, end, enqueue, send, now };
     }
 
@@ -670,8 +678,10 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
           productId: submit.productId,
           aggregationId,
         };
-        expect(response.body).toMatchObject(scope);
         expect(repo.insertDemand).toHaveBeenCalledTimes(1);
+        const snapshot = toDemandView({ ...demand, ...repo.insertDemand.mock.calls[0]![1] });
+        expect(snapshot).toMatchObject(scope);
+        expect(response.body).toStrictEqual({ ...snapshot, receiptTag });
         expect(repo.join).toHaveBeenCalledTimes(1);
         expect(repo.join).toHaveBeenCalledWith(
           client,
@@ -692,10 +702,9 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
           }),
         );
         expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
-        expect(idempotencyKey.updateMany.mock.calls[0]![0].data).toMatchObject({
-          state: 'COMPLETED',
-          responseBody: response.body,
-        });
+        const stored = idempotencyKey.updateMany.mock.calls[0]![0].data;
+        expect(stored.state).toBe('COMPLETED');
+        expect(stored.responseBody).toStrictEqual(snapshot);
       } finally {
         await app.close();
       }
@@ -978,7 +987,12 @@ it('binds identical submissions in successive windows to their own claims across
   const app = await startApp(procurementOnly, buyer, { store });
   try {
     const api = request(app.getHttpServer());
-    const send = (key: string) => api.post(requests).set('Idempotency-Key', key).send(submit);
+    const send = (key: string) =>
+      api
+        .post(requests)
+        .set('Authorization', authorization)
+        .set('Idempotency-Key', key)
+        .send(submit);
     const repo = jest.mocked(app.get(DemandRepository));
     const enqueue = jest.fn();
     const join = jest.fn();
@@ -1014,6 +1028,9 @@ it('binds identical submissions in successive windows to their own claims across
 
     const submitOnce = async (key: string) => {
       const response = await send(key).expect(201);
+      const row = { ...demand, ...insertDemand.mock.lastCall![1] };
+      const snapshot = toDemandView(row);
+      expect(response.body).toStrictEqual({ ...snapshot, receiptTag });
       const lease = idempotencyKey.create.mock.lastCall![0].data.claimToken;
       const scope = { organizationId: buyer.organizationId, endpoint: SUBMIT_DEMAND_ENDPOINT, key };
       expect(idempotencyKey.updateMany).toHaveBeenLastCalledWith({
@@ -1021,12 +1038,11 @@ it('binds identical submissions in successive windows to their own claims across
         data: expect.objectContaining({
           state: 'COMPLETED',
           claimToken: expect.any(String),
-          responseBody: response.body,
+          responseBody: snapshot,
         }),
       });
       const claim = { ...retained, ...idempotencyKey.updateMany.mock.lastCall![0].data };
-      const row = { ...demand, ...insertDemand.mock.lastCall![1] };
-      return { key, lease, claim, row };
+      return { key, lease, claim, row, receipt: response.body };
     };
     const first = await submitOnce('first-window');
     const second = await submitOnce('second-window');
@@ -1053,10 +1069,10 @@ it('binds identical submissions in successive windows to their own claims across
         expect(denied.text).not.toContain(value);
     }
     expect(repo.findDemand).not.toHaveBeenCalled();
-    for (const { key, claim, row } of [first, second]) {
+    for (const { key, claim, receipt } of [first, second]) {
       idempotencyKey.findFirst.mockResolvedValueOnce(claim);
       const replay = await send(key).expect(201);
-      expect(replay.body).toStrictEqual(toDemandView(row));
+      expect(replay.body).toStrictEqual(receipt);
     }
     for (const effect of [insertDemand, join, enqueue, idempotencyKey.updateMany])
       expect(effect).toHaveBeenCalledTimes(2);
@@ -1093,13 +1109,13 @@ it.each([
     try {
       const api = request(app.getHttpServer());
       const send = (key: string, dto: object) =>
-        api.post(url).set('Idempotency-Key', key).send(dto);
+        api.post(url).set('Authorization', authorization).set('Idempotency-Key', key).send(dto);
       const demands = jest.mocked(app.get(DemandRepository));
       // A retry of submission must still return its original snapshot after withdrawal.
       demands.findDemand.mockResolvedValue(withdrawn);
       demands.findAggregation.mockResolvedValue(cancelled);
       const replay = await send(existing, body).expect(status);
-      expect(replay.body).toStrictEqual(view);
+      expect(replay.body).toStrictEqual(url === requests ? { ...view, receiptTag } : view);
       const conflict = await send(existing, changed).expect(409);
       expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 
@@ -1277,7 +1293,12 @@ it.each(commands)(
     const app = await startApp(enabled, { ...buyer, roles, path: url }, { grants, store });
     try {
       const api = request(app.getHttpServer());
-      const send = () => api.post(url).set('Idempotency-Key', existing).send(body);
+      const send = () =>
+        api
+          .post(url)
+          .set('Authorization', authorization)
+          .set('Idempotency-Key', existing)
+          .send(body);
       const repo = jest.mocked(app.get(DemandRepository));
       repo.findDemand.mockResolvedValue(withdrawn);
       repo.findAggregation.mockResolvedValue(cancelled);
