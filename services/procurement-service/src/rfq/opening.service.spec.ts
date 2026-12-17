@@ -1168,7 +1168,7 @@ describe('RFQ opening', () => {
             [
               {
                 where: { organizationId, rfqId: id },
-                select: { supplierOrganizationId: true },
+                select: { organizationId: true, rfqId: true, supplierOrganizationId: true },
               },
             ],
           ]);

@@ -1,3 +1,4 @@
+import type { Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { RfqRepository } from './rfq.repository';
 
@@ -46,6 +47,55 @@ describe('RfqRepository.lockRfq', () => {
     const f = fixture([...rows]);
     await expect(f.lock()).rejects.toMatchObject({ status: 500, code: 'INTERNAL_ERROR' });
     expect(f.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe('RfqRepository.bidderIds', () => {
+  const secondId = 'RFQ_SECOND';
+  const batch = { organizationId, ids: [id, secondId] };
+  const bid = { organizationId, rfqId: id, supplierOrganizationId: 'ORG_SUPPLIER' };
+
+  function bidders(rows: (typeof bid)[]) {
+    const findMany = jest.fn().mockResolvedValue(rows);
+    const client = { quotation: { findMany } } as unknown as ExtendedPrismaClient;
+    const repository = new RfqRepository({ client } as PrismaService);
+    return { repository, findMany };
+  }
+
+  describe.each([
+    ['single', scope as Rfq, id],
+    ['batch', batch, { in: [id, secondId] }],
+  ] as const)('%s read', (_, request, rfqId) => {
+    it('returns an empty set for no bids and selects only scoped identities', async () => {
+      const { repository, findMany } = bidders([]);
+      await expect(repository.bidderIds(request)).resolves.toEqual(new Set());
+      expect(findMany).toHaveBeenCalledWith({
+        where: { organizationId, rfqId },
+        select: { organizationId: true, rfqId: true, supplierOrganizationId: true },
+      });
+    });
+
+    it.each([
+      ['foreign buyer', { ...bid, organizationId: 'ORG_OTHER' }],
+      ['unrequested RFQ', { ...bid, rfqId: 'RFQ_OTHER' }],
+    ] as const)('rejects %s even after a valid bid from the same supplier', async (_, row) => {
+      const { repository } = bidders([bid, row]);
+      await expect(repository.bidderIds(request)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+      });
+    });
+  });
+
+  it('deduplicates suppliers across requested RFQs without losing other bidders', async () => {
+    const { repository } = bidders([
+      bid,
+      { ...bid, rfqId: secondId },
+      { ...bid, rfqId: secondId, supplierOrganizationId: 'ORG_SECOND_SUPPLIER' },
+    ]);
+    await expect(repository.bidderIds(batch)).resolves.toEqual(
+      new Set([bid.supplierOrganizationId, 'ORG_SECOND_SUPPLIER']),
+    );
   });
 });
 

@@ -332,15 +332,21 @@ export class RfqRepository {
     return after;
   }
 
-  /** ADR-070 § 5 includes withdrawn bids. Only organization ids are needed for this check. */
+  /** ADR-070 § 5 includes withdrawn bids. Verify every bid's scope before deduplicating suppliers. */
   async bidderIds(
     rfq: Rfq | { organizationId: string; ids: string[] },
     tx: ExtendedPrismaClient = this.prisma.client,
   ): Promise<Set<string>> {
+    const { organizationId } = rfq;
+    const requestedIds = new Set('ids' in rfq ? rfq.ids : [rfq.id]);
     const rows = await tx.quotation.findMany({
-      where: { organizationId: rfq.organizationId, rfqId: 'ids' in rfq ? { in: rfq.ids } : rfq.id },
-      select: { supplierOrganizationId: true },
+      where: { organizationId, rfqId: 'ids' in rfq ? { in: rfq.ids } : rfq.id },
+      select: { organizationId: true, rfqId: true, supplierOrganizationId: true },
     });
+    for (const row of rows) {
+      if (row.organizationId !== organizationId || !requestedIds.has(row.rfqId))
+        throw RastaError.internal('RFQ bidder scope is inconsistent');
+    }
     return new Set(rows.map((row) => row.supplierOrganizationId));
   }
 
