@@ -65,7 +65,13 @@ function fixture(command: Command, offset: number, revision = 2) {
   const reloaded: Partial<Quotation> = { ...own };
   const tx = {
     $executeRaw: jest.fn(),
-    $queryRaw: jest.fn().mockResolvedValue([{ id: rfq.id }]),
+    $queryRaw: jest.fn().mockResolvedValue([
+      {
+        organizationId: rfq.organizationId,
+        rfqId: rfq.id,
+        supplierOrganizationId: supplier,
+      },
+    ]),
     idempotencyKey: {
       create: jest.fn(
         async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => ({
