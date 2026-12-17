@@ -347,18 +347,17 @@ export class AuditRepository {
     projection: OrganizationProjection | null = null,
     reconciliation: PaymentReconciliationEvidence | null = null,
   ): Promise<IngestOutcome> {
+    const marker = { eventId: record.sourceEventId, consumerName };
+    const markerLookup = {
+      where: { eventId_consumerName: marker },
+      select: { eventId: true },
+    } as const;
+
     try {
       return await this.prisma.client.$transaction(async (tx) => {
-        // Checked inside the transaction, not before it. A check outside would
-        // be a race: two workers rebalancing onto the same partition could both
-        // see "not processed" and both proceed, and only the unique index would
-        // stop them.
-        const already = await tx.processedEvent.findUnique({
-          where: {
-            eventId_consumerName: { eventId: record.sourceEventId, consumerName },
-          },
-          select: { eventId: true },
-        });
+        // Avoid locking the chain on ordinary redelivery. Concurrent deliveries
+        // can both miss here, so the unique indexes still arbitrate the race.
+        const already = await tx.processedEvent.findUnique(markerLookup);
         if (already) return 'DUPLICATE';
 
         const key = chainKeyOf(record.organizationId, record.occurredAt);
@@ -527,9 +526,7 @@ export class AuditRepository {
              AND chain_month = ${key.chainMonth}::date
         `;
 
-        await tx.processedEvent.create({
-          data: { eventId: record.sourceEventId, consumerName },
-        });
+        await tx.processedEvent.create({ data: marker });
 
         if (record.organizationId !== null) {
           await tx.organizationRef.upsert({
@@ -574,12 +571,11 @@ export class AuditRepository {
         return 'WRITTEN';
       }, INGEST_TRANSACTION);
     } catch (error) {
-      // P2002 is the unique index doing its job: the same event arriving on the
-      // same topic twice, close enough together that both transactions passed
-      // the check above. The row that exists is the row we would have written,
-      // so this is a duplicate, not a failure.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-        return 'DUPLICATE';
+        // Any unique constraint in the transaction can fail. After rollback,
+        // only a committed marker for this delivery proves another writer won.
+        const committed = await this.prisma.client.processedEvent.findUnique(markerLookup);
+        if (committed) return 'DUPLICATE';
       }
       throw error;
     }
