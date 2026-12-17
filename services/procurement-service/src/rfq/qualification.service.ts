@@ -180,14 +180,24 @@ export class RfqQualificationService {
                 rfqId: id,
                 correlationId,
               });
+            // Replay verifies the original opening, even if the move updates the locked row in place.
+            const openedAt = new Date(locked.updatedAt);
+            const expected = {
+              ...locked,
+              status: 'EVALUATED',
+              version: locked.version + 1,
+              updatedAt: new Date(now),
+            };
             const moved = await this.repository.moveRfq(tx, locked, 'EVALUATED', {
               updatedAt: now,
             });
+            if (!isDeepStrictEqual(moved, expected))
+              throw RastaError.internal('Persisted RFQ evaluation is inconsistent');
             const matrixDigest = await freezeEvaluation(
               tx,
               this.keys,
               moved,
-              locked.updatedAt,
+              openedAt,
               actorId,
               matrix.rows,
             );
