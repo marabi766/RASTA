@@ -1,4 +1,6 @@
+import { runWithContext } from '@rasta/nest-common';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
+import { purchaseSettlementReader } from './purchase-settlement';
 import type { RewardRuleView } from './rule-engine';
 
 const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
@@ -115,6 +117,65 @@ function fixture() {
 const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' };
 const unavailable = { eligible: false, reason: 'UPSTREAM_UNAVAILABLE' };
 const noRule = { eligible: false, reason: 'NO_ELIGIBLE_RULE' };
+
+describe('purchase settlement reader', () => {
+  const context = {
+    organizationId: buyer,
+    organizationIds: [buyer],
+    userId: placedBy,
+    roles: [],
+    authType: 'USER' as const,
+    correlationId: event.correlationId,
+    requestId: 'test-request',
+    startedAt: at.getTime(),
+  };
+  const row = {
+    ...amounts,
+    id: settlementId,
+    transactionId,
+    payerOrganizationId: buyer,
+    payeeOrganizationId: supplier,
+    sourceType: transaction.sourceType,
+    sourceReference: orderId,
+    transactionType: transaction.transactionType,
+    businessLine: transaction.businessLine,
+    status: transaction.status,
+  };
+
+  it('refuses another buyer before querying', async () => {
+    const $queryRaw = jest.fn();
+    const read = purchaseSettlementReader({ $queryRaw });
+    await expect(runWithContext(context, () => read(supplier, orderId))).resolves.toBeNull();
+    expect($queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('requires a single matching row and preserves both exact money views', async () => {
+    const $queryRaw = jest
+      .fn()
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([row, row])
+      .mockResolvedValueOnce([]);
+    const read = purchaseSettlementReader({ $queryRaw });
+    await runWithContext(context, async () => {
+      await expect(read(buyer, orderId)).resolves.toStrictEqual(settlement);
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+    });
+  });
+
+  it('keeps database errors retryable without exposing them or reading caps', async () => {
+    const { reader } = fixture();
+    const settlement = purchaseSettlementReader({
+      $queryRaw: jest.fn().mockRejectedValue(new Error('private')),
+    });
+    await expect(
+      runWithContext(context, () =>
+        decidePurchasePoints(event, profile, { ...reader, settlement }, after),
+      ),
+    ).resolves.toStrictEqual(unavailable);
+    expect(reader.snapshot).not.toHaveBeenCalled();
+  });
+});
 
 describe('purchase points preview', () => {
   it('uses the owner subject, historical rules and exact capped points without disclosing money', async () => {
