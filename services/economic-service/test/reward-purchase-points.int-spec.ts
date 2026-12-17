@@ -120,13 +120,19 @@ async function seed(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
   change: Seed,
 ): Promise<void> {
-  const transactionId = change.transaction ?? ownerOrder.economicTransactionId;
-  const settlementId = change.settlement ?? ownerOrder.economicSettlementId;
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_creation_quarantine ON COMMIT DROP AS TABLE public.settlement_creation_quarantine WITH NO DATA`;
+  await insertEvidence(tx, change);
+}
 
+async function insertEvidence(
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  change: Seed,
+): Promise<void> {
+  const transactionId = change.transaction ?? ownerOrder.economicTransactionId;
+  const settlementId = change.settlement ?? ownerOrder.economicSettlementId;
   const transactionGross = change.transactionGross ?? gross;
   const settlementGross = change.settlementGross ?? gross;
   const commission = change.commission ?? 1n;
@@ -177,14 +183,13 @@ async function seed(
 
 async function seedMonthlyRule(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
-  { sharedEvaluations = false, points = 15, cap = 20 } = {},
+  { sharedEvaluations = false, publicGrants = false, points = 15, cap = 20 } = {},
 ): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
   if (!sharedEvaluations)
     await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
   await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type, points,
@@ -195,6 +200,8 @@ async function seedMonthlyRule(
     INSERT INTO pg_temp.reward_rule_status_history (id, rule_id, status, effective_at)
     VALUES (1, 'monthly', 'ACTIVE', ${at})
   `;
+  if (publicGrants) return;
+  await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
   // The same user's purchases in another tenant must not consume this cap.
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)
@@ -420,6 +427,120 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
       });
       expect(snapshot).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('migrated purchase reservation details (PostgreSQL)', () => {
+  const service = new PrismaService(ownerDatabaseUrl());
+  afterAll(async () => {
+    await service.stop();
+  });
+
+  it('reserves an immutable 15 + 5 under cap 20 without granting points on purchase or replay', async () => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const second = {
+      ...ownerOrder,
+      id: id('ORD'),
+      economicTransactionId: id('TXN'),
+      economicSettlementId: id('STL'),
+    };
+    const replay = {
+      ...event,
+      eventId: id('EVT'),
+      aggregateId: second.id,
+      payload: { ...event.payload, orderId: second.id, settlementId: second.economicSettlementId },
+    };
+    const order = jest.fn(async (tenant: string, key: string) =>
+      tenant === buyer ? [ownerOrder, second].find((record) => record.id === key) : null,
+    );
+
+    // The migrated detail rows cannot be deleted for cleanup. Keep every call on
+    // one real transaction and accept only our own rollback after all assertions.
+    const rollback = new Error('rollback migrated reservation fixture');
+    await expect(
+      runWithContext(caller, () =>
+        service.transaction(async (tx) => {
+          await seed(tx, {});
+          await insertEvidence(tx, {
+            reference: second.id,
+            transaction: second.economicTransactionId,
+            settlement: second.economicSettlementId,
+          });
+          await seedMonthlyRule(tx, { sharedEvaluations: true, publicGrants: true });
+          const db = {
+            transaction<T>(run: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+              return run(tx);
+            },
+          };
+          const reserve = (claim: typeof event): Promise<PurchasePointsDecision> =>
+            reservePurchasePoints(claim, { db, marketplace: { order }, profile }, at);
+          const full = { ruleId: 'monthly', points: 15, periodKey: '2026-03' };
+          const clipped = { ...full, points: 5 };
+          await expect(reserve(event)).resolves.toMatchObject({
+            eligible: true,
+            userId: ITEST_ACTOR,
+            candidates: [full],
+          });
+          await expect(reserve(replay)).resolves.toMatchObject({
+            eligible: true,
+            userId: ITEST_ACTOR,
+            candidates: [clipped],
+          });
+          await expect(reserve(replay)).resolves.toEqual({
+            eligible: false,
+            reason: 'ALREADY_EVALUATED',
+          });
+          expect(order.mock.calls).toEqual([
+            [buyer, orderId],
+            [buyer, second.id],
+            [buyer, second.id],
+          ]);
+
+          const details = (): Promise<unknown[]> => tx.$queryRaw`
+            SELECT source_reference AS source, rule_id AS "ruleId", points, period_key AS "periodKey"
+              FROM public.reward_purchase_reservation_detail
+             WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
+             ORDER BY points DESC
+          `;
+          const expected = [
+            { source: orderId, ...full },
+            { source: second.id, ...clipped },
+          ];
+          expect(await details()).toEqual(expected);
+          const immutable = { code: 'P2010', meta: { code: '23001' } };
+          await tx.$executeRaw`SAVEPOINT immutable_detail`;
+          await expect(tx.$executeRaw`
+            UPDATE public.reward_purchase_reservation_detail SET points = 15
+             WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
+               AND source_reference = ${second.id} AND rule_id = ${clipped.ruleId}
+          `).rejects.toMatchObject(immutable);
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT immutable_detail`;
+          await expect(tx.$executeRaw`
+            DELETE FROM public.reward_purchase_reservation_detail
+             WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
+               AND source_reference = ${second.id} AND rule_id = ${clipped.ruleId}
+          `).rejects.toMatchObject(immutable);
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT immutable_detail`;
+          expect(await details()).toEqual(expected);
+          expect(
+            await tx.$queryRaw`
+            SELECT 1 FROM public.reward WHERE organization_id = ${buyer}
+          `,
+          ).toEqual([]);
+          expect(
+            await tx.$queryRaw`
+            SELECT user_id, total_points::bigint AS points, lifetime_credit_minor AS credit
+              FROM public.reward_balance WHERE organization_id = ${buyer}
+          `,
+          ).toEqual([{ user_id: ITEST_ACTOR, points: 0n, credit: 0n }]);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
   });
 });
 
