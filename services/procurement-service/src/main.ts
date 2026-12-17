@@ -48,8 +48,6 @@ import { buildProcurementOpenApiDocument } from './openapi/document';
 import { useProcurementBodyParser } from './shared/body-parser';
 
 async function bootstrap(): Promise<void> {
-  // Validate the entire profile before opening even the preflight connection.
-  const root = AppModule.forRoot(env);
   // D-045: refuse to start as anything but the runtime role before Nest builds a single
   // provider. Nest runs every provider's onModuleInit before AppModule's, and a consumer
   // starts in its own — gated only there, it could take and commit work under an owner
@@ -60,6 +58,8 @@ async function bootstrap(): Promise<void> {
     { service: SERVICE_NAME, runtimeVariable: 'DATABASE_URL_PROCUREMENT' },
   );
 
+  // The runtime profile is validated by loadProcurementRuntimeEnv before bootstrap.
+  const root = AppModule.forRoot(env);
   const app = await NestFactory.create<NestExpressApplication>(root, {
     // Nest's own logger is replaced by pino at the module level; this keeps
     // bootstrap noise out of the structured stream.
