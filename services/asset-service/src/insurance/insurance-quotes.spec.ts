@@ -19,6 +19,11 @@ import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import {
+  countsForCurrentOwner,
+  DEFAULT_TRANSFER_INSURANCE_POLICY,
+  type TransferInsurancePolicy,
+} from './ownership';
 import { FixtureInsuranceComparison } from './insurance-quotes';
 
 const now = new Date('2028-02-28T23:59:59.999Z');
@@ -103,6 +108,10 @@ const policy = {
   id: 'INS_01J00000000000000000000000',
   organizationId: 'ORG_A',
   assetId,
+  policyNumber: 'SAMPLE-1',
+  insurerName: 'نمونه',
+  premiumMinor: null,
+  insuredValueMinor: null,
   deletedAt: null,
   status: 'ACTIVE',
   ownershipGeneration: 2,
@@ -113,15 +122,23 @@ const policy = {
 const renewal = path + '?renewalPolicyId=' + policy.id;
 const enabled = '{"provinceId":"sample","modules":["insurance"]}';
 const findFirst = jest.fn();
-function service(profile: string | undefined): InsuranceService {
+const findMany = jest.fn();
+function service(
+  profile: string | undefined,
+  warningDays = 30,
+  transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
+): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
   return createInsuranceService(
-    { client: { asset: { findFirst } } } as unknown as AssetRepository,
+    {
+      findById: findFirst,
+      client: { asset: { findFirst }, insurancePolicy: { findMany } },
+    } as unknown as AssetRepository,
     {
       policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
-        generation === row.ownershipGeneration,
+        countsForCurrentOwner(row, generation, transfer),
     } as unknown as AssetService,
-    { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: selection },
+    { EXPIRY_WARNING_DAYS: warningDays, RASTA_PROVINCE_PROFILE: selection },
   );
 }
 
@@ -138,6 +155,7 @@ describe('GET insurance-quotes', () => {
         {
           provide: InsuranceService,
           useValue: {
+            listPolicies: (id: string) => insurance.listPolicies(id),
             compareQuotes: (id: string, policyId?: string) => insurance.compareQuotes(id, policyId),
           },
         },
@@ -242,7 +260,10 @@ describe('GET insurance-quotes', () => {
 
   describe('renewal comparison', () => {
     function withPolicies(...policies: unknown[]): void {
+      findMany.mockResolvedValue(policies);
       findFirst.mockResolvedValue({
+        id: assetId,
+        deletedAt: null,
         organizationId: actor.organizationId,
         status: 'ACTIVE',
         ownershipGeneration: 2,
@@ -258,7 +279,54 @@ describe('GET insurance-quotes', () => {
       jest.useRealTimers();
     });
 
+    async function expectEligibility(renewalEligible: boolean): Promise<void> {
+      const response = await request(app.getHttpServer())
+        .get(`/v1/assets/${assetId}/insurance-policies`)
+        .expect(200);
+      expect(response.body[0]).toMatchObject({ id: policy.id, renewalEligible });
+      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|offers/);
+      expect(compare).not.toHaveBeenCalled();
+    }
+
+    it('uses the configured warning period down to the millisecond', async () => {
+      insurance = service(enabled, 1);
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(422);
+      jest.setSystemTime(new Date('2028-02-29T00:00:00Z'));
+      await expectEligibility(true);
+      await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+
+    it('keeps history visible and follows the configured transfer rule', async () => {
+      withPolicies({ ...policy, ownershipGeneration: 1 });
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(404);
+      insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+      await expectEligibility(true);
+      await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+
+    it('does not offer comparisons to a read-only driver', async () => {
+      context = { ...actor, roles: ['DRIVER'] };
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(403);
+    });
+
+    it('does not offer renewals on retired assets', async () => {
+      findFirst.mockResolvedValue({
+        id: assetId,
+        deletedAt: null,
+        organizationId: actor.organizationId,
+        status: 'DECOMMISSIONED',
+        ownershipGeneration: 2,
+        policies: [policy],
+      });
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(404);
+    });
+
     it('repeats a private, read-only sample without disclosing policy data', async () => {
+      await expectEligibility(true);
       const first = await request(app.getHttpServer())
         .get(renewal)
         .expect(200)
@@ -310,6 +378,7 @@ describe('GET insurance-quotes', () => {
       { validTo: new Date('2028-03-30T00:00:00Z') },
     ])('rejects invalid or out-of-period policies before comparing %#', async (override) => {
       withPolicies({ ...policy, ...override });
+      await expectEligibility(false);
       await request(app.getHttpServer()).get(renewal).expect(422);
       expect(compare).not.toHaveBeenCalled();
     });
@@ -320,6 +389,7 @@ describe('GET insurance-quotes', () => {
       ['2028-03-29T23:59:59.999Z', '2028-03-30T00:00:00.000Z'],
     ])('includes both warning boundaries and never rounds back at %s', async (expiry, start) => {
       withPolicies({ ...policy, validFrom: now, validTo: new Date(expiry) });
+      await expectEligibility(true);
       const response = await request(app.getHttpServer()).get(renewal).expect(200);
       expect(insuranceComparisonSchema.parse(response.body).window.validFrom).toBe(start);
     });
@@ -334,6 +404,7 @@ describe('GET insurance-quotes', () => {
       'refuses duplicate coverage beginning at %s',
       async (validFrom) => {
         withPolicies(policy, { ...next, validFrom });
+        await expectEligibility(false);
         await request(app.getHttpServer()).get(renewal).expect(422);
         expect(compare).not.toHaveBeenCalled();
       },
@@ -346,7 +417,9 @@ describe('GET insurance-quotes', () => {
         { ...next, validFrom: new Date('2029-03-01T00:00:00Z') },
         { ...next, status: 'CANCELLED' },
         { ...next, coverage: 'COMPREHENSIVE' },
+        { ...next, ownershipGeneration: 1 },
       );
+      await expectEligibility(true);
       await request(app.getHttpServer()).get(renewal).expect(200);
     });
   });

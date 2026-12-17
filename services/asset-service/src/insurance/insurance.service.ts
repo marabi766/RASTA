@@ -2,7 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
-import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
+import type {
+  InsuranceComparison,
+  InsuranceWindow,
+} from '@rasta/contracts/dist/common/insurance-quotes';
 import {
   INSURANCE_QUOTE_ROLES,
   FixtureInsuranceComparison,
@@ -68,6 +71,18 @@ const recordedPolicySchema = insurancePolicyCompletionSchema.extend({
 });
 export type RecordedPolicy = z.infer<typeof recordedPolicySchema>;
 
+interface RenewalPolicy {
+  id: string;
+  ownershipGeneration: number;
+  coverage: string;
+  status: string;
+  validFrom: Date;
+  validTo: Date;
+}
+
+type RenewalDecision =
+  { eligible: true; window: InsuranceWindow } | { eligible: false; message: string };
+
 interface WarningCandidate {
   kind: 'policy' | 'inspection';
   id: string;
@@ -114,6 +129,11 @@ export class InsuranceService {
   // Check before consulting the key and again after waiting for another writer.
   // Fresh writes still take the ownership lock inside the fenced transaction.
   async checkRecordAccess(assetId: string): Promise<{ organizationId: string }> {
+    const { organizationId } = await this.ownedAsset(assetId);
+    return { organizationId };
+  }
+
+  private async ownedAsset(assetId: string) {
     const organizationId = getOrganizationId();
     const asset = await this.repository.findById(assetId);
     if (
@@ -124,7 +144,7 @@ export class InsuranceService {
     ) {
       throw RastaError.notFound('Asset', assetId);
     }
-    return { organizationId };
+    return asset;
   }
 
   async replayPolicy(
@@ -155,13 +175,29 @@ export class InsuranceService {
     if (!this.insuranceEnabled) throw RastaError.forbidden('Insurance unavailable');
   }
 
-  async compareQuotes(assetId: string, renewalPolicyId?: string): Promise<InsuranceComparison> {
-    this.assertInsuranceEnabled();
+  private comparisonAccess(): { organizationId: string; quotes: FixtureInsuranceComparison } {
     const { authType, userId, organizationId, roles } = getContext();
     if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
       throw RastaError.forbidden('Insurance comparison unavailable');
     }
     assertRolesAdmitted(roles, { required: INSURANCE_QUOTE_ROLES });
+    return { organizationId, quotes: this.quotes };
+  }
+
+  private canCompare(): boolean {
+    try {
+      this.comparisonAccess();
+      return true;
+    } catch (error) {
+      // Policy history remains readable by callers without the comparison role.
+      if (error instanceof RastaError && error.status === 403) return false;
+      throw error;
+    }
+  }
+
+  async compareQuotes(assetId: string, renewalPolicyId?: string): Promise<InsuranceComparison> {
+    this.assertInsuranceEnabled();
+    const { organizationId, quotes } = this.comparisonAccess();
     const asset = await this.repository.client.asset.findFirst({
       where: { id: assetId, organizationId, deletedAt: null },
       select: {
@@ -199,17 +235,27 @@ export class InsuranceService {
       throw RastaError.notFound('Asset', assetId);
     }
     const now = new Date();
-    if (renewalPolicyId === undefined) return this.quotes.compare(now);
+    if (renewalPolicyId === undefined) return quotes.compare(now);
 
     const policies = asset.policies.filter(
       (row) =>
-        row.organizationId === organizationId &&
-        row.assetId === assetId &&
-        row.deletedAt === null &&
-        this.assets.policyCountsForCurrentOwner(asset.ownershipGeneration, row),
+        row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
     );
     const policy = policies.find((row) => row.id === renewalPolicyId);
-    if (!policy) throw RastaError.notFound('Asset', assetId);
+    const decision =
+      policy && this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
+    if (!decision) throw RastaError.notFound('Asset', assetId);
+    if (!decision.eligible) throw RastaError.businessRule(decision.message);
+    return quotes.compareWindow(decision.window);
+  }
+
+  private renewalDecision(
+    generation: number,
+    policy: RenewalPolicy,
+    policies: readonly RenewalPolicy[],
+    now: Date,
+  ): RenewalDecision | undefined {
+    if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
     // Use the configured warning period for renewal previews. Policy intervals are [from, to).
     if (
       policy.status !== 'ACTIVE' ||
@@ -217,7 +263,7 @@ export class InsuranceService {
       !(policy.validFrom <= now && now < policy.validTo) ||
       daysUntil(policy.validTo, now.getTime()) > this.expiryWarningDays
     ) {
-      throw RastaError.businessRule('Policy is not eligible for a renewal comparison.');
+      return { eligible: false, message: 'Policy is not eligible for a renewal comparison.' };
     }
 
     const window = fixtureWindow(policy.validTo);
@@ -230,17 +276,20 @@ export class InsuranceService {
           row.status === 'ACTIVE' &&
           row.coverage === window.coverage &&
           row.validFrom < end &&
-          start < row.validTo,
+          start < row.validTo &&
+          this.assets.policyCountsForCurrentOwner(generation, row),
       )
     ) {
-      throw RastaError.businessRule('An existing policy overlaps the renewal window.');
+      return { eligible: false, message: 'An existing policy overlaps the renewal window.' };
     }
-    return this.quotes.compareWindow(window);
+    return { eligible: true, window };
   }
 
-  async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
+  async listPolicies(
+    assetId: string,
+  ): Promise<Array<InsurancePolicyView & { renewalEligible: boolean }>> {
     this.assertInsuranceEnabled();
-    const { organizationId } = await this.checkRecordAccess(assetId);
+    const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
 
     const rows = await this.repository.client.insurancePolicy.findMany({
       where: { assetId, organizationId, deletedAt: null },
@@ -259,7 +308,13 @@ export class InsuranceService {
         throw RastaError.notFound('Asset', assetId);
       }
     }
-    return rows.map((row) => toPolicyView(row));
+    const now = new Date();
+    const canCompare = status !== 'DECOMMISSIONED' && this.canCompare();
+    return rows.map((row) => ({
+      ...toPolicyView(row, now.getTime()),
+      renewalEligible:
+        canCompare && this.renewalDecision(ownershipGeneration, row, rows, now)?.eligible === true,
+    }));
   }
 
   private verifiedPolicy(dto: CreatePolicyDto, stored: unknown): RecordedPolicy {
