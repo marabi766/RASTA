@@ -1,5 +1,6 @@
-import { runWithContext } from '@rasta/nest-common';
+import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
+import { previewPurchasePoints } from './purchase-preview';
 import { purchaseSettlementReader } from './purchase-settlement';
 import type { RewardRuleView } from './rule-engine';
 
@@ -118,7 +119,7 @@ const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' };
 const unavailable = { eligible: false, reason: 'UPSTREAM_UNAVAILABLE' };
 const noRule = { eligible: false, reason: 'NO_ELIGIBLE_RULE' };
 
-describe('purchase settlement reader', () => {
+describe('purchase settlement reader and composed preview', () => {
   const context = {
     organizationId: buyer,
     organizationIds: [buyer],
@@ -141,6 +142,135 @@ describe('purchase settlement reader', () => {
     businessLine: transaction.businessLine,
     status: transaction.status,
   };
+
+  function previewFixture(callerService = 'economic-service') {
+    const marketplace = {
+      order: jest.fn(async (tenant: string, id: string) => {
+        const principal = getContext();
+        return principal.authType === 'SERVICE' &&
+          principal.callerService === 'economic-service' &&
+          principal.organizationId === tenant &&
+          tenant === buyer &&
+          id === orderId
+          ? order
+          : null;
+      }),
+    };
+    const db = {
+      $queryRaw: jest.fn(),
+      $executeRaw: jest.fn(),
+      reward: { create: jest.fn() },
+      rewardSourceEvaluation: { create: jest.fn() },
+    };
+    const snapshot = {
+      ...rule,
+      historyId: 1n,
+      effectiveAt: at,
+      cutoverAt: at,
+      evaluated: false,
+      used: 0n,
+    };
+    function expectReadsOnly(count: number): void {
+      expect(db.$queryRaw).toHaveBeenCalledTimes(count);
+      for (const [parts] of db.$queryRaw.mock.calls) {
+        expect(parts.join(' ')).not.toMatch(/\b(INSERT|UPDATE|DELETE|MERGE|CALL|TRUNCATE)\b/i);
+      }
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(db.reward.create).not.toHaveBeenCalled();
+      expect(db.rewardSourceEvaluation.create).not.toHaveBeenCalled();
+    }
+    return {
+      marketplace,
+      query: db.$queryRaw,
+      snapshot,
+      expectReadsOnly,
+      preview: (organizationId = buyer, claim = event) =>
+        runWithContext(
+          createSystemContext({
+            organizationId,
+            callerService,
+            correlationId: event.correlationId,
+          }),
+          () => previewPurchasePoints(claim, { db, marketplace, profile }, after),
+        ),
+    };
+  }
+
+  it.each([
+    [0n, 15],
+    [13n, 7],
+    [20n, 0],
+  ] as const)('previews with %s points already used and no writes', async (used, points) => {
+    const { preview, marketplace, query, snapshot, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...snapshot, used }]);
+    await expect(preview()).resolves.toStrictEqual(
+      points
+        ? {
+            eligible: true,
+            source: {
+              organizationId: buyer,
+              triggerEvent: event.eventName,
+              sourceReference: orderId,
+            },
+            userId: placedBy,
+            candidates: [{ ruleId: rule.id, points, periodKey: '2026-03' }],
+          }
+        : noRule,
+    );
+    expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+    expect(query.mock.calls[0]).toEqual(expect.arrayContaining([buyer, orderId]));
+    expect(query.mock.calls[1]).toEqual(expect.arrayContaining([buyer, orderId, placedBy, at]));
+    expectReadsOnly(2);
+  });
+
+  it('refuses another tenant before contacting either owner', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture();
+    await expect(preview(supplier)).resolves.toStrictEqual(unconfirmed);
+    expect(marketplace.order).not.toHaveBeenCalled();
+    expectReadsOnly(0);
+  });
+
+  it('stops when the owner denies a different service in the same tenant', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture('other-service');
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+    expectReadsOnly(0);
+  });
+
+  it('stops at the owner on a return or an unavailable response', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture();
+    marketplace.order
+      .mockResolvedValueOnce({ ...order, returnClear: false })
+      .mockRejectedValueOnce(new Error('private owner response'));
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    await expect(preview()).resolves.toStrictEqual(unavailable);
+    expectReadsOnly(0);
+  });
+
+  it('requests quarantine exclusion and stops before caps on a filtered settlement', async () => {
+    const { preview, query, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([]);
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    expect(query.mock.calls[0]?.[0].join(' ')).toMatch(
+      /NOT EXISTS\s*\(\s*SELECT 1 FROM settlement_creation_quarantine q\s+WHERE q.transaction_id = t.id\s*\)/i,
+    );
+    expectReadsOnly(1);
+  });
+
+  it('checks the order again under a new event ID and refuses a prior evaluation', async () => {
+    const { preview, query, snapshot, marketplace, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([row]).mockResolvedValueOnce([snapshot]);
+    await expect(preview()).resolves.toMatchObject({ eligible: true });
+    query
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([{ cutoverAt: at, evaluated: true, id: null }]);
+    await expect(preview(buyer, { ...event, eventId: 'redelivery' })).resolves.toStrictEqual({
+      eligible: false,
+      reason: 'ALREADY_EVALUATED',
+    });
+    expect(marketplace.order).toHaveBeenCalledTimes(2);
+    expectReadsOnly(4);
+  });
 
   it('refuses another buyer before querying', async () => {
     const $queryRaw = jest.fn();

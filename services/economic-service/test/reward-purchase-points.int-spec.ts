@@ -1,5 +1,7 @@
+import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { decidePurchasePoints, type PurchasePointsReader } from '../src/reward/purchase-points';
+import { previewPurchasePoints } from '../src/reward/purchase-preview';
 import { purchaseSettlementReader } from '../src/reward/purchase-settlement';
 import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants } from './helpers';
 
@@ -34,6 +36,25 @@ const event = {
   },
 };
 
+const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
+const ownerOrder = {
+  id: orderId,
+  buyerOrganizationId: buyer,
+  supplierOrganizationId: supplier,
+  placedBy: ITEST_ACTOR,
+  totalAmountMinor: gross.toString(),
+  currency: 'IRR',
+  economicTransactionId: transactionId,
+  economicSettlementId: settlementId,
+  status: 'COMPLETED',
+  confirmedAt: completedAt,
+  receiptConfirmedAt: completedAt,
+  completedAt,
+  cancelledAt: null,
+  openDisputeId: null,
+  returnClear: true,
+};
+
 function preview(tx: Prisma.TransactionClient) {
   const snapshot = jest.fn().mockResolvedValue({
     cutoverAt: at,
@@ -58,23 +79,10 @@ function preview(tx: Prisma.TransactionClient) {
     pointsInPeriod: () => 0,
   });
   const reader: PurchasePointsReader = {
-    order: async () => ({
-      ...event.payload,
-      id: orderId,
-      placedBy: ITEST_ACTOR,
-      economicTransactionId: transactionId,
-      economicSettlementId: settlementId,
-      status: 'COMPLETED',
-      confirmedAt: completedAt,
-      receiptConfirmedAt: completedAt,
-      cancelledAt: null,
-      openDisputeId: null,
-      returnClear: true,
-    }),
+    order: async () => ownerOrder,
     settlement: purchaseSettlementReader(tx),
     snapshot,
   };
-  const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
   return { reader, snapshot, decide: () => decidePurchasePoints(event, profile, reader, at) };
 }
 
@@ -153,10 +161,116 @@ async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
   }
 }
 
+async function seedMonthlyRule(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
+  await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type, points,
+      period_cap, period_type, valid_from, status)
+    VALUES ('monthly', ${buyer}, 'ORDER_COMPLETED', 'POINTS', 15, 20, 'MONTH', ${at}, 'ACTIVE')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward_rule_status_history (id, rule_id, status, effective_at)
+    VALUES (1, 'monthly', 'ACTIVE', ${at})
+  `;
+  // The same user's purchases in another tenant must not consume this cap.
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)
+    VALUES (${foreign}, ${ITEST_ACTOR}, 'monthly', 20, '2026-03')
+  `;
+}
+
+async function writes(tx: Prisma.TransactionClient): Promise<bigint> {
+  const [row] = await tx.$queryRaw<{ count: bigint }[]>`
+    SELECT COALESCE(SUM(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint AS count
+      FROM pg_stat_xact_user_tables
+  `;
+  return row!.count;
+}
+
 describe('purchase points settlement evidence (PostgreSQL)', () => {
   // The runtime role cannot create temporary tables.
   const db = new PrismaClient({ datasources: { db: { url: ownerDatabaseUrl() } } });
   afterAll(async () => db.$disconnect());
+
+  it.each([
+    ['eligible', null],
+    ['capped', 'NO_ELIGIBLE_RULE'],
+    ['returned', 'SOURCE_UNCONFIRMED'],
+    ['quarantined', 'SOURCE_UNCONFIRMED'],
+    ['replayed', 'ALREADY_EVALUATED'],
+  ])('composes a read-only preview for a %s purchase', async (scenario, reason) => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const order = jest.fn(async (tenant: string, key: string) => {
+      const principal = getContext();
+      if (
+        principal.authType !== 'SERVICE' ||
+        principal.callerService !== 'economic-service' ||
+        principal.organizationId !== tenant ||
+        tenant !== buyer ||
+        key !== orderId
+      )
+        return null;
+      return { ...ownerOrder, returnClear: scenario !== 'returned' };
+    });
+    await runWithContext(caller, () =>
+      db.$transaction(async (tx) => {
+        await seed(
+          tx,
+          scenario === 'quarantined'
+            ? {
+                quarantine: { table: 'settlement', rowId: settlementId, reason: 'JOURNAL_MISSING' },
+              }
+            : {},
+        );
+        await seedMonthlyRule(tx);
+        if (scenario === 'capped') {
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)
+            VALUES (${buyer}, ${ITEST_ACTOR}, 'monthly', 20, '2026-03')
+          `;
+        }
+        if (scenario === 'replayed') {
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.reward_source_evaluation
+              (organization_id, trigger_event, source_reference, origin, event_id, outcome)
+            VALUES (${buyer}, 'ORDER_COMPLETED', ${orderId}, 'EVENT', ${id('EVT')}, 'NO_RULE')
+          `;
+        }
+
+        const before = await writes(tx);
+        const result = await previewPurchasePoints(
+          event,
+          { db: tx, marketplace: { order }, profile },
+          at,
+        );
+        expect(await writes(tx)).toBe(before);
+        expect(order).toHaveBeenCalledWith(buyer, orderId);
+        expect(result).toStrictEqual(
+          reason
+            ? { eligible: false, reason }
+            : {
+                eligible: true,
+                source: {
+                  organizationId: buyer,
+                  triggerEvent: event.eventName,
+                  sourceReference: orderId,
+                },
+                userId: ITEST_ACTOR,
+                candidates: [{ ruleId: 'monthly', points: 15, periodKey: '2026-03' }],
+              },
+        );
+      }),
+    );
+  });
 
   function withEvidence(
     change: Seed,
