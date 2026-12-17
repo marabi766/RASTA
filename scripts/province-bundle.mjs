@@ -22,7 +22,8 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
-const REQUIRED_APP_PATHS = {
+const REQUIRED_AUTH_PATHS = ['/login/page', '/auth/login/route', '/auth/callback/route'];
+const REQUIRED_MODULE_PATHS = {
   parts: '/orders/page',
   procurement: '/procurement/demands/page',
 };
@@ -52,12 +53,13 @@ function verifyAppPaths(server, modules) {
   /** @type {unknown} */
   const paths = JSON.parse(readFileSync(file, 'utf8'));
   if (!paths || typeof paths !== 'object' || Array.isArray(paths)) throw new Error();
-  const entries = Object.entries(paths);
-  if (!entries.length) throw new Error();
-  for (const [module, route] of Object.entries(REQUIRED_APP_PATHS)) {
+  for (const route of REQUIRED_AUTH_PATHS) {
+    if (!Object.hasOwn(paths, route)) throw new Error();
+  }
+  for (const [module, route] of Object.entries(REQUIRED_MODULE_PATHS)) {
     if (modules.includes(module) && !Object.hasOwn(paths, route)) throw new Error();
   }
-  for (const [route, target] of entries) {
+  for (const [route, target] of Object.entries(paths)) {
     // Next emits relative paths with forward slashes. The copy filter forbids links in .next.
     if (
       !route.startsWith('/') ||
