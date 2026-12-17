@@ -22,6 +22,7 @@ export {
   assetIdSchema,
 } from './common/identifiers';
 export type { IdPrefix, OrganizationId, UserId, AssetId } from './common/identifiers';
+export { topUpReceiptMessage } from './common/top-up-receipt';
 
 export {
   DISPLAY_TEXT_PATTERN,

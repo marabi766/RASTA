@@ -25,6 +25,7 @@
 import { isValidElement, type ReactElement } from 'react';
 
 import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
+import { signedTopUp } from '@/test/top-up-receipt';
 import legacyDecline from '../../../../packages/testing/fixtures/legacy-top-up-decline.json';
 
 Object.assign(process.env, {
@@ -219,11 +220,21 @@ beforeEach(() => {
       const key = headers.get('idempotency-key');
       if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
         return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
-      if (key === failedReceipt?.key) return json(failedReceipt.status ?? 201, failedReceipt.body);
+      const signed = (body: Record<string, unknown>) =>
+        json(201, signedTopUp(body, bearer, organization, walletId, key));
+      if (key === failedReceipt?.key) {
+        const { status = 201, body } = failedReceipt;
+        return status === 201 ? signed(body) : json(status, body);
+      }
       const entries = credits.get(walletId) ?? new Map<string, bigint>();
       if (!entries.has(key)) entries.set(key, BigInt(TOP_UP_MINOR));
       credits.set(walletId, entries);
-      return json(201, {
+      return signed({
+        balances: {
+          ledgerBalanceMinor: TOP_UP_MINOR,
+          pendingBalanceMinor: '0',
+          availableBalanceMinor: TOP_UP_MINOR,
+        },
         paymentIntentId: 'PAY_00000000000000000000000001',
         transactionId: 'TXN_00000000000000000000000002',
         journalId:
@@ -466,6 +477,9 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   ])('holds ambiguous %j across reload and blocks retries from either tab', (changes) =>
     expectHeldAcrossTabs(201, { ...legacyDecline, ...changes }),
   );
+
+  it('holds an unresolved capture on 422 across reload and both tabs', () =>
+    expectHeldAcrossTabs(422, { code: 'BUSINESS_RULE_VIOLATION', message: 'unresolved' }));
 
   it('holds an unresolved active replay after an internal error across reload and both tabs', () =>
     expectHeldAcrossTabs(500, { code: 'INTERNAL_ERROR', message: 'Internal error' }));

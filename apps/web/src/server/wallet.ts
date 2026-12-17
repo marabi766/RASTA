@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   ID_PREFIXES,
   MAX_AMOUNT_MINOR,
@@ -6,6 +7,7 @@ import {
   prefixedIdSchema,
   seedIdSchema,
   signedAmountMinorSchema,
+  topUpReceiptMessage,
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
@@ -251,6 +253,7 @@ export function fetchPaymentProvider(
 // Only a capture from the enabled MVP provider confirms this write. A contradictory
 // 2xx must stay unresolved, even if the credit has already been posted.
 const topUpReceipt = providerSchema.extend({
+  receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: boundedPositiveMinor,
   currency: z.literal(IRR.code),
@@ -285,7 +288,7 @@ const topUpResultSchema = z.discriminatedUnion('status', [
     transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
     journalId: prefixedIdSchema(ID_PREFIXES.journal),
     failureReason: z.null().prefault(null),
-    balances: balancesSchema.optional(),
+    balances: balancesSchema,
   }),
   topUpReceipt.extend({
     status: z.literal('FAILED'),
@@ -296,7 +299,12 @@ const topUpResultSchema = z.discriminatedUnion('status', [
   }),
 ]);
 
-export type TopUpResult = z.infer<typeof topUpResultSchema>;
+function publicReceipt({ receiptProof, ...receipt }: z.infer<typeof topUpResultSchema>) {
+  void receiptProof;
+  return receipt;
+}
+
+export type TopUpResult = ReturnType<typeof publicReceipt>;
 type TopUpOutcome =
   | WriteResult<Extract<TopUpResult, { status: 'CAPTURED' }>, TopUpFormField>
   | { readonly kind: 'DECLINED'; readonly correlationId: string };
@@ -368,14 +376,27 @@ export async function topUpWallet(
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema.refine(
-      (receipt) =>
-        receipt.amountMinor === amountMinor &&
-        (receipt.organizationId === undefined || receipt.organizationId === organizationId) &&
-        (receipt.walletId === undefined || receipt.walletId === walletId) &&
-        (receipt.submissionId === undefined || receipt.submissionId === submissionId) &&
-        (receipt.idempotencyKey === undefined || receipt.idempotencyKey === submissionId),
-    ),
+    unresolvedOn422: true,
+    schema: topUpResultSchema
+      .refine(
+        (receipt) =>
+          organizationId !== null &&
+          receipt.amountMinor === amountMinor &&
+          (receipt.organizationId === undefined || receipt.organizationId === organizationId) &&
+          (receipt.walletId === undefined || receipt.walletId === walletId) &&
+          (receipt.submissionId === undefined || receipt.submissionId === submissionId) &&
+          (receipt.idempotencyKey === undefined || receipt.idempotencyKey === submissionId) &&
+          timingSafeEqual(
+            Buffer.from(receipt.receiptProof),
+            Buffer.from(
+              createHmac('sha256', session.accessToken)
+                .update(topUpReceiptMessage(organizationId, walletId, submissionId, receipt))
+                .digest('base64url'),
+            ),
+          ),
+        { when: ({ issues }) => issues.length === 0 },
+      )
+      .transform(publicReceipt),
     mapping: TOP_UP_FIELD_MAPPING,
     fetchImpl,
   });

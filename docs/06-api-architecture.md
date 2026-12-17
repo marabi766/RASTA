@@ -1193,6 +1193,14 @@ POST   /v1/payment-intents/{id}/reconciliation/resolutions/{rid}/approve        
 POST   /v1/payment-intents/{id}/reconciliation/resolutions/{rid}/reject         رد نفر دوم   [K] (حل‌کننده، نه پیشنهاددهنده، نه سازنده)
 ```
 
+در پاسخ شارژ کیف پول، هر دو نتیجهٔ `CAPTURED` و `FAILED` دارای `receiptProof` هستند.
+سرویس پس از بررسی رسید، حتی در تکرار درخواست، با توکن حامل همان درخواست روی خروجی
+`topUpReceiptMessage` شامل سازمان فعال، کیف پول، کلید تکرار و داده‌های عمومی رسید،
+`HMAC-SHA256` می‌سازد و آن را با `base64url` بدون padding می‌فرستد. این کد فقط برای تطبیق
+پاسخ با درخواست بین دو دارندهٔ توکن است و برای شخص ثالث اعتبار مستقل ندارد.
+توکن و کد در رسید ذخیره نمی‌شوند. وب در صورت نبود یا عدم تطابق کد یا دریافت پاسخ ۴۲۲ شارژ،
+نتیجه را نامشخص نگه می‌دارد تا پیگیری با همان کلید انجام شود.
+
 «حل‌کننده» یعنی کاربر انسانی با یکی از نقش‌های `ECONOMIC_PAYMENT_RECONCILIATION_RESOLVER_ROLES` (پیش‌فرض
 `SYSTEM_ADMIN`، Q-82)؛ جداسازی وظایف با `ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES` (پیش‌فرض روشن).
 

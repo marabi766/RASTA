@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+import { topUpReceiptMessage } from '@rasta/contracts';
 import { platformId, refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
@@ -152,8 +154,10 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   );
   const store = new IdempotencyStore(prisma, env);
   const controller = new WalletController(wallets, payments, store);
-  const request = (actor = creator, amountMinor = '2500') =>
-    runWithContext(actor, async () => controller.topUp(walletId, key, { amountMinor }));
+  const request = (actor = creator, amountMinor = '2500', authorization = 'Bearer test-first') =>
+    runWithContext(actor, async () =>
+      controller.topUp(walletId, key, { amountMinor }, authorization),
+    );
   const refused = async (actor = creator, amountMinor = '2500'): Promise<void> => {
     await expect(request(actor, amountMinor)).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
@@ -456,12 +460,40 @@ it.each([{ name: 'other' }, { simulated: false }])(
   },
 );
 
+it.each(['AUTHORIZED', 'FAILED'] as const)(
+  'rebinds the verified %s result after credential refresh',
+  async (status) => {
+    const f = retry('purged', status);
+    const row = retainClaim(f.tx.idempotencyKey);
+    const { receiptProof, ...receipt } = await f.request();
+    const proof = (token: string) =>
+      createHmac('sha256', token)
+        .update(topUpReceiptMessage(organizationId, walletId, key, receipt))
+        .digest('base64url');
+    expect(receiptProof).toBe(proof('test-first'));
+    const replay = await f.request(creator, '2500', 'Bearer test-next');
+    expect(replay).toStrictEqual({ ...receipt, receiptProof: proof('test-next') });
+    expect(replay.receiptProof).not.toBe(receiptProof);
+    expect(row.responseBody).toStrictEqual(receipt);
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.credit).toHaveBeenCalledTimes(status === 'AUTHORIZED' ? 1 : 0);
+  },
+);
+
+it('rejects a missing bearer before claiming or crediting a top-up', async () => {
+  const f = retry('purged', 'AUTHORIZED');
+  await expect(f.request(creator, '2500', '')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+});
+
 it('rechecks a genuine decline on every active replay without replacing the receipt', async () => {
   const f = retry('purged', 'FAILED');
   const keys = f.tx.idempotencyKey;
   retainClaim(keys);
   const first = await f.request();
   expect(first).toStrictEqual({
+    receiptProof: expect.any(String),
     paymentIntentId: f.intent.id,
     amountMinor: '2500',
     currency: 'IRR',

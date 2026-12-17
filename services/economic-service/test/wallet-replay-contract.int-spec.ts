@@ -16,6 +16,12 @@ import { WalletService } from '../src/wallet/wallet.service';
 const organizationId = 'ORG-DEH-0001';
 const walletId = 'WLT_00000000000000000000000001';
 const key = 'legacy-decline-replay';
+const authorization = 'Bearer synthetic-replay-credential';
+// Fixed wire vector. The stored legacy response remains unchanged.
+const signedDecline = {
+  ...legacyDecline,
+  receiptProof: 'YXQcmO6_a3P__d4BG1XNydRF_B7L9Dqmi8p8_phHPnw',
+};
 const context: RequestContext = {
   organizationId,
   organizationIds: [organizationId],
@@ -155,7 +161,7 @@ async function setup(age: Age) {
 
   const controller = moduleRef.get(WalletController);
   const submit = (actor = context, request = body): Promise<unknown> =>
-    runWithContext(actor, () => controller.topUp(walletId, key, request));
+    runWithContext(actor, () => controller.topUp(walletId, key, request, authorization));
   return { moduleRef, submit, provider, wallet, intent, tx, lock, credit, ...table };
 }
 
@@ -179,8 +185,8 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
 
   it('returns the exact decline twice with no new payment or credit', async () => {
     const { submit, tx, intent, lock, idempotencyKey, original, current } = fixture;
-    await expect(submit()).resolves.toStrictEqual(legacyDecline);
-    await expect(submit()).resolves.toStrictEqual(legacyDecline);
+    await expect(submit()).resolves.toStrictEqual(signedDecline);
+    await expect(submit()).resolves.toStrictEqual(signedDecline);
     expect(idempotencyKey.findUnique).toHaveBeenCalledWith({
       where: { organizationId_endpoint_key: scope },
     });
@@ -257,7 +263,7 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
     });
 
     it('verifies the recovered receipt even if the altered intent and body agree', async () => {
-      await expect(fixture.submit()).resolves.toStrictEqual(legacyDecline);
+      await expect(fixture.submit()).resolves.toStrictEqual(signedDecline);
       const saved = fixture.current();
       if (!saved) throw new Error('Missing recovered response');
       fixture.intent.failureReason = 'CAPTURE_DECLINED';

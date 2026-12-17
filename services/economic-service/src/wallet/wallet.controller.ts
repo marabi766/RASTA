@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -10,6 +11,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { topUpReceiptMessage } from '@rasta/contracts';
 import { AllowService, RastaError, Roles, getOrganizationId, zodPipe } from '@rasta/nest-common';
 import { WalletService } from './wallet.service';
 import { type PaymentReplay, verifiedPaymentView } from '../payment/payment-replay';
@@ -165,7 +167,8 @@ export class WalletController {
     description:
       '**No real money moves.** The provider is a deterministic simulation (ADR-024); the ' +
       'response says so on every call. Requires an `Idempotency-Key`: a retry returns the ' +
-      'first response and does not charge again. The wallet is credited only on capture, ' +
+      'first result with a fresh `receiptProof` bound to the current bearer, organization, ' +
+      'wallet and key. It does not charge again. The wallet is credited only on capture, ' +
       'never on authorisation, so a failed capture leaves no balance to claw back. ' +
       'A replayed response is the **historical** one: a top-up captured and since refunded, ' +
       'or whose refund is unfinished, still replays `CAPTURED`. A historical balance without ' +
@@ -179,14 +182,22 @@ export class WalletController {
       canonicalBodyPipe(topUpSchema.omit({ idempotencyKey: true }).partial({ instrument: true })),
     )
     body: Omit<TopUpDto, 'idempotencyKey'>,
-  ): Promise<ReturnType<typeof toTopUpView>> {
+    @Headers('authorization') authorization: string | undefined,
+  ): Promise<ReturnType<typeof toTopUpView> & { receiptProof: string }> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    // The guard has authenticated this bearer and resolved the acting tenant.
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated();
+    const organizationId = getOrganizationId();
     // A key conflict can disclose prior use before the replay guard runs.
     await this.payments.ownWallet(id);
     const command = { ...body, idempotencyKey: key };
 
-    return this.idempotency.run<ReturnType<typeof toTopUpView>, PaymentReplay<TopUpResult>>(
+    const receipt = await this.idempotency.run<
+      ReturnType<typeof toTopUpView>,
+      PaymentReplay<TopUpResult>
+    >(
       'POST /v1/wallets/:id/top-up',
       key,
       targeted(id, body),
@@ -204,6 +215,12 @@ export class WalletController {
           ),
       },
     );
+    // Re-bind only the verified public result. A retry may use a refreshed
+    // credential and must never persist that credential or its proof.
+    const receiptProof = createHmac('sha256', token)
+      .update(topUpReceiptMessage(organizationId, id, key, receipt))
+      .digest('base64url');
+    return { ...receipt, receiptProof };
   }
 }
 

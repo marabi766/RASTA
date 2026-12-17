@@ -13,6 +13,7 @@ import {
 } from './wallet';
 import { EMPTY_TOP_UP_FORM } from '@/lib/wallet-fields';
 import type { WebSession } from './session';
+import { signedTopUp } from '@/test/top-up-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -226,7 +227,14 @@ describe('escrow holds', () => {
 describe('wallet top-up', () => {
   const request = { amountMinor: '50000' };
   const submissionId = 'sub_00000000000000000000000001';
+  const balances = {
+    ledgerBalanceMinor: '50100',
+    pendingBalanceMinor: '30',
+    availableBalanceMinor: '50070',
+  };
+
   const receipt = {
+    balances,
     paymentIntentId: 'PAY_00000000000000000000000001',
     transactionId: 'TXN_00000000000000000000000002',
     journalId: 'JRN_00000000000000000000000003',
@@ -245,22 +253,75 @@ describe('wallet top-up', () => {
     balances: null,
     failureReason: 'CAPTURE_DECLINED',
   };
-  const balances = {
-    ledgerBalanceMinor: '50100',
-    pendingBalanceMinor: '30',
-    availableBalanceMinor: '50070',
-  };
+
+  const sign = (body: Record<string, unknown>, token = ACCESS_TOKEN_VALUE) =>
+    signedTopUp(body, token, WALLET.organizationId, WALLET.id, submissionId);
+  const refreshed = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN'], { jti: 'refresh' });
+
+  it.each([receipt, decline])(
+    'rejects equal-amount swaps and tampering for $status',
+    async (body) => {
+      const signed = sign(body);
+      for (const swapped of [
+        signedTopUp(body, ACCESS_TOKEN_VALUE, 'ORG_2', WALLET.id, submissionId),
+        signedTopUp(body, ACCESS_TOKEN_VALUE, WALLET.organizationId, 'WLT_2', submissionId),
+        signedTopUp(body, ACCESS_TOKEN_VALUE, WALLET.organizationId, WALLET.id, 'sub_other'),
+        body,
+        { ...signed, receiptProof: 'invalid' },
+        { ...signed, paymentIntentId: 'PAY_00000000000000000000000009' },
+        { ...signed, receiptProof: sign(body === receipt ? decline : receipt).receiptProof },
+        body === receipt
+          ? {
+              ...signed,
+              balances: {
+                ...balances,
+                ledgerBalanceMinor: '50101',
+                availableBalanceMinor: '50071',
+              },
+            }
+          : { ...signed, failureReason: 'DECLINED' },
+      ]) {
+        const result = await topUpWallet(
+          SESSION,
+          WALLET.id,
+          request,
+          submissionId,
+          answering(swapped, 201).impl,
+        );
+        expect(result.kind).toBe('UNKNOWN_OUTCOME');
+      }
+    },
+  );
+
+  it.each([receipt, decline])(
+    'requires a fresh proof on an authenticated $status retry',
+    async (body) => {
+      const session = { ...SESSION, accessToken: refreshed };
+      const retry = (token: string) =>
+        topUpWallet(
+          session,
+          WALLET.id,
+          request,
+          submissionId,
+          answering(sign(body, token), 201).impl,
+        );
+      expect((await retry(ACCESS_TOKEN_VALUE)).kind).toBe('UNKNOWN_OUTCOME');
+      const result = await retry(refreshed);
+      expect(result.kind).toBe(body === receipt ? 'CREATED' : 'DECLINED');
+      expect(result).not.toHaveProperty('data.receiptProof');
+    },
+  );
 
   it('accepts a reconciled capture bound to this wallet and submission', async () => {
     const { impl } = answering(
-      {
+      sign({
         ...receipt,
         balances,
         organizationId: WALLET.organizationId,
         walletId: WALLET.id,
         submissionId,
         idempotencyKey: submissionId,
-      },
+      }),
       201,
     );
     expect(await topUpWallet(SESSION, WALLET.id, request, submissionId, impl)).toMatchObject({
@@ -281,7 +342,7 @@ describe('wallet top-up', () => {
     'WALLET_BALANCE_LIMIT',
     'CAPTURE_NOT_CREDITED',
   ])('returns only the terminal decline and tracking code for %s', async (failureReason) => {
-    const { impl } = answering({ ...decline, failureReason }, 201);
+    const { impl } = answering(sign({ ...decline, failureReason }), 201);
     expect(await topUpWallet(SESSION, WALLET.id, request, submissionId, impl)).toEqual({
       kind: 'DECLINED',
       correlationId: expect.any(String),
@@ -311,7 +372,7 @@ describe('wallet top-up', () => {
     { simulated: false },
     { provider: 'unrecognized' },
   ])('keeps an unverifiable failure unresolved %j', async (changes) => {
-    const { impl } = answering({ ...decline, ...changes }, 201);
+    const { impl } = answering(sign({ ...decline, ...changes }), 201);
     const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
     expect(result.kind).toBe('UNKNOWN_OUTCOME');
   });
@@ -323,7 +384,7 @@ describe('wallet top-up', () => {
     { idempotencyKey: 'sub_other' },
   ])('rejects a conflicting binding on either terminal response %j', async (changes) => {
     for (const outcome of [receipt, decline]) {
-      const { impl } = answering({ ...outcome, ...changes }, 201);
+      const { impl } = answering(sign({ ...outcome, ...changes }), 201);
       const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
       expect(result.kind).toBe('UNKNOWN_OUTCOME');
     }
@@ -337,7 +398,7 @@ describe('wallet top-up', () => {
   });
 
   it('accepts a matching capture when the service omits failureReason', async () => {
-    const { impl } = answering({ ...receipt, failureReason: undefined }, 201);
+    const { impl } = answering(sign({ ...receipt, failureReason: undefined }), 201);
     const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
     expect(result).toMatchObject({ kind: 'CREATED', data: receipt });
   });
@@ -355,15 +416,15 @@ describe('wallet top-up', () => {
     { balances: { ...balances, availableBalanceMinor: '999' } },
     { balances: { ...balances, availableBalanceMinor: '1.50' } },
   ])('leaves a contradictory receipt unconfirmed %j', async (changes) => {
-    const { impl } = answering({ ...receipt, ...changes }, 201);
+    const { impl } = answering(sign({ ...receipt, ...changes }), 201);
     const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
     expect(result.kind).toBe('UNKNOWN_OUTCOME');
   });
 
-  it.each(['paymentIntentId', 'transactionId', 'journalId', 'currency', 'simulated'])(
+  it.each(['paymentIntentId', 'transactionId', 'journalId', 'currency', 'simulated', 'balances'])(
     'keeps the outcome unknown for a 201 receipt missing %s',
     async (field) => {
-      const { impl, urls } = answering({ ...receipt, [field]: undefined }, 201);
+      const { impl, urls } = answering(sign({ ...receipt, [field]: undefined }), 201);
       const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
       expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/wallets/${WALLET.id}/top-up`]);
       expect(result.kind).toBe('UNKNOWN_OUTCOME');

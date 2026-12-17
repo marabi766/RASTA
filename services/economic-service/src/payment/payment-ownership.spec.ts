@@ -70,9 +70,13 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   const request = (): Promise<unknown> =>
     runWithContext(context, async () => {
       if (route === 'topUp') {
-        return new WalletController(wallets, payments, store).topUp(id, key, {
-          amountMinor: '2500',
-        });
+        const { receiptProof, ...view } = await new WalletController(
+          wallets,
+          payments,
+          store,
+        ).topUp(id, key, { amountMinor: '2500' }, 'Bearer test-credential');
+        expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        return view;
       }
       return new PaymentController(payments, store).refund(id, key, { reason: 'sample refund' });
     });
