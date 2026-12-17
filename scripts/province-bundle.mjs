@@ -64,16 +64,16 @@ function verifyAppPaths(server, modules) {
   /** @type {unknown} */
   const paths = JSON.parse(readFileSync(file, 'utf8'));
   if (!paths || typeof paths !== 'object' || Array.isArray(paths)) throw new Error();
-  for (const route of REQUIRED_AUTH_PATHS) {
-    if (!Object.hasOwn(paths, route)) throw new Error();
-  }
+  const entries = new Map(Object.entries(paths));
+  const required = [...REQUIRED_AUTH_PATHS];
   for (const [module, routes] of Object.entries(REQUIRED_MODULE_PATHS)) {
-    if (!modules.includes(module)) continue;
-    for (const route of routes) {
-      if (!Object.hasOwn(paths, route)) throw new Error();
-    }
+    if (modules.includes(module)) required.push(...routes);
   }
-  for (const [route, target] of Object.entries(paths)) {
+  // The pin covers the manifest bytes even when two existing entries are swapped.
+  for (const route of required) {
+    if (entries.get(route) !== `app${route}.js`) throw new Error();
+  }
+  for (const [route, target] of entries) {
     // Next emits relative paths with forward slashes. The copy filter forbids links in .next.
     if (
       !route.startsWith('/') ||

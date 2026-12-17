@@ -22,6 +22,7 @@ const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
 const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
+const loginPage = 'app/login/page.js';
 const ordersPage = 'app/orders/page.js';
 const demandsPage = 'app/procurement/demands/page.js';
 const routeCode = 'throw Error("must not load route");';
@@ -30,7 +31,7 @@ const routeCode = 'throw Error("must not load route");';
 function appPathsFor(modules) {
   /** @type {Record<string, string>} */
   const paths = {
-    '/login/page': 'app/login/page.js',
+    '/login/page': loginPage,
     '/auth/login/route': 'app/auth/login/route.js',
     '/auth/callback/route': 'app/auth/callback/route.js',
     '/auth/session/route': 'app/auth/session/route.js',
@@ -596,6 +597,22 @@ const invalidAppPaths = [
   ['null', 'null'],
   ['array', JSON.stringify([ordersPage])],
   ['empty object', '{}'],
+  [
+    'swapped login and orders pages',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/login/page': ordersPage,
+      '/orders/page': loginPage,
+    }),
+  ],
+  ['demands page aliases orders page', withDemandsTarget(ordersPage)],
+  [
+    'session handler aliases logout handler',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/auth/session/route': 'app/auth/logout/route.js',
+    }),
+  ],
   [
     'invalid route key',
     JSON.stringify({ ...appPathsFor(['parts', 'procurement']), '': ordersPage }),
