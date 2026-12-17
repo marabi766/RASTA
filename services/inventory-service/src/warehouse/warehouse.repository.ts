@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
@@ -15,6 +16,9 @@ export interface WarehouseRow {
   updatedAt: Date;
   version: number;
 }
+
+const INITIAL_STATUS = 'ACTIVE';
+const INITIAL_VERSION = 1;
 
 const COLUMNS = Prisma.sql`
   "id", "organization_id" AS "organizationId", "name",
@@ -49,10 +53,23 @@ export class WarehouseRepository {
       INSERT INTO "warehouse" ("id", "organization_id", "name", "location", "status",
                                "created_at", "created_by", "created_correlation_id",
                                "updated_at", "version")
-      VALUES (${input.id}, ${input.organizationId}, ${input.name}, ${point}, 'ACTIVE',
-              ${input.at}, ${input.actor}, ${input.correlationId}, ${input.at}, 1)
+      VALUES (${input.id}, ${input.organizationId}, ${input.name}, ${point}, ${INITIAL_STATUS},
+              ${input.at}, ${input.actor}, ${input.correlationId}, ${input.at}, ${INITIAL_VERSION}::integer)
       RETURNING ${COLUMNS}`;
-    return rows[0] as WarehouseRow;
+    const row = rows[0];
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.id !== input.id ||
+      row.organizationId !== input.organizationId ||
+      row.name !== input.name ||
+      row.createdBy !== input.actor ||
+      row.status !== INITIAL_STATUS ||
+      row.version !== INITIAL_VERSION
+    ) {
+      throw RastaError.internal('Warehouse creation could not be verified');
+    }
+    return row;
   }
 
   async find(
