@@ -15,6 +15,7 @@ import {
   Handshake,
   House,
   Mail,
+  PackagePlus,
   Shield,
   ShoppingCart,
   Store,
@@ -81,6 +82,7 @@ export const DEMANDS_NAV_ITEM: SidebarItem = {
 };
 
 export const SELLER_OFFERS = '/marketplace/offers';
+export const SELLER_NEW_PRODUCT = '/marketplace/products/new';
 export const AGGREGATIONS = '/procurement/discovery';
 export const BUYER_RFQS = 'buyer-rfqs';
 export const INCOMING_SHIPMENTS = 'incoming-shipments';
@@ -136,7 +138,10 @@ export function portalNavFor(options: {
   const items = [
     ...before,
     ...(options.canManageSellerOffers
-      ? [{ href: SELLER_OFFERS, label: 'پیشنهادهای فروش سازمان' }]
+      ? [
+          { href: SELLER_OFFERS, label: 'پیشنهادهای فروش سازمان' },
+          { href: SELLER_NEW_PRODUCT, label: 'ثبت کالا یا خدمت جدید' },
+        ]
       : []),
     ...(options.canReadProjects ? [PROJECTS_ITEM] : []),
     ...(options.canReadTenders ? [TENDERS_ITEM] : []),
@@ -213,6 +218,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/returns': { icon: Undo2, group: PROCUREMENT_GROUP },
   '/marketplace': { icon: Store, group: PROCUREMENT_GROUP },
   [SELLER_OFFERS]: { icon: Tags, group: PROCUREMENT_GROUP },
+  [SELLER_NEW_PRODUCT]: { icon: PackagePlus, group: PROCUREMENT_GROUP },
   '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
   [INCOMING_SHIPMENTS]: { icon: Truck, group: PROCUREMENT_GROUP },
   '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },

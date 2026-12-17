@@ -3,6 +3,7 @@ import { canReadFleetInsights } from '@/server/fleet-insights';
 import { hasSellerRole, portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { globalRealmRoles } from '@/server/realm-roles';
+import { canRegisterProduct } from '@/server/seller-products';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
 
@@ -13,6 +14,7 @@ import {
   PLATFORM_ADMIN_NAV_ITEM,
   PLATFORM_ORGANIZATIONS_NAV_ITEM,
   PORTAL_HELP_NAV_ITEM,
+  SELLER_NEW_PRODUCT,
   WORK_REPORT_NAV_ITEM,
   type PortalItem,
   portalNavAppearance,
@@ -29,6 +31,7 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
     if (href === '/') return true;
     if (isAuditor) return false;
     if (!hasOrganization) return href === '/organizations' && isSystemAdmin;
+    if (href === SELLER_NEW_PRODUCT) return canRegisterProduct(session);
     if (href === '/orders' || href === '/marketplace') return canUseMarketplace;
     if (href === '/wallet' || href === '/settlements') {
       return process.env.WEB_ECONOMIC_NAV_AVAILABLE !== 'false';

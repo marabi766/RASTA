@@ -20,6 +20,7 @@ jest.mock('@/server/current-session', () => ({ currentSession: async () => mockS
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
 }));
 jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
@@ -70,7 +71,8 @@ function session(roles: string[], global: string[] = []): WebSession {
 
 const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
-const selling = [...purchase, offers];
+const registration = '/marketplace/products/new';
+const selling = [...purchase, offers, registration];
 const confirmationQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
@@ -86,6 +88,11 @@ async function portal(
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { default: HomePage } = await import('./page');
   const { loadSearchCatalog } = await import('./search/catalog');
+  const { portalNavForSession } = await import('@/server/portal-nav');
+  const sellerLinks = (href: string): boolean => href === offers || href === registration;
+  expect(portalNavForSession(actor).map(({ href }) => href).filter(sellerLinks)).toEqual(
+    expected.filter(sellerLinks),
+  );
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
   const links = (selector: string): string[] =>
@@ -96,8 +103,11 @@ async function portal(
   const hrefs = entries.map(({ href }) => href).filter(journey);
   expect(hrefs.map((href) => href.split('&ctx=')[0]).sort()).toEqual([...expected].sort());
   expect(links('nav a').sort()).toEqual([...hrefs].sort());
+  // Registration belongs in navigation and search, outside the curated home shortcuts.
   expect(links('[aria-labelledby="home-shortcuts"] a')).toEqual(
-    expected.map((path) => hrefs.find((href) => href.split('&ctx=')[0] === path)),
+    expected
+      .filter((path) => path !== registration)
+      .map((path) => hrefs.find((href) => href.split('&ctx=')[0] === path)),
   );
   for (const href of hrefs) {
     if (href.includes('?')) expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
@@ -296,16 +306,131 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
   expect(field('baseline')).toBeTruthy();
 });
 
+it('takes a seller from registration to the confirmed product in its own offer editor', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const [actor, switched] = switchingSessions('SUPPLIER');
+  const { home, entries } = await portal(actor, selling);
+  const title = 'ثبت کالا یا خدمت جدید';
+  const link = home.querySelector<HTMLAnchorElement>(`nav a[href="${registration}"]`);
+  if (!link) throw new Error('Missing product registration link');
+  expect(link.textContent).toContain(title);
+  expect(searchEntries(entries, title).map(({ href }) => href)).toEqual([registration]);
+
+  const { default: NewProductPage } = await import('./marketplace/products/new/page');
+  const { submitSellerProduct } = await import('./marketplace/products/new/actions');
+  const { default: SellerOffersPage } = await import('./marketplace/offers/page');
+  const { callGateway, callGatewayWrite } = await import('@/server/gateway');
+  const { pageContext } = await import('@/server/page-context');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const render = async (path: string): Promise<HTMLElement> => {
+    const url = new URL(path, 'http://portal.test');
+    const Page = url.pathname === registration ? NewProductPage : SellerOffersPage;
+    const page = await Page({
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+    const container = document.createElement('div');
+    container.innerHTML = renderToStaticMarkup(
+      (page.props as { children: React.ReactNode }).children,
+    );
+    return container;
+  };
+  const start = await render(link.href);
+  const form = start.querySelector('input[name="sku"]')?.closest('form');
+  if (!form) throw new Error('Missing product registration form');
+  const kind = form.querySelector<HTMLSelectElement>('select[name="kind"]');
+  if (!kind) throw new Error('Missing product type');
+  kind.value = 'GOOD';
+  const submission = new FormData(form);
+  expect(submission.get('csrf')).toBe(actor.csrfToken);
+  expect(submission.get('submission')).toBeTruthy();
+  const fields = { sku: 'PAD-72', name: 'لنت جلو', category: 'ترمز', unit: 'جفت' };
+  for (const [key, value] of Object.entries(fields)) submission.set(key, value);
+  expect(submission.getAll('kind')).toEqual(['GOOD']);
+  const product = {
+    ...fields,
+    kind: 'GOOD',
+    id: 'PRD_01J00000000000000000000000',
+    status: 'ACTIVE',
+    description: null,
+  };
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce({ data: product, correlationId: 'create' });
+  const redirect = await submitSellerProduct({ kind: 'IDLE' }, submission).catch(
+    (error: Error & { digest: string }) => {
+      expect(error.message).toBe('NEXT_REDIRECT');
+      return error.digest.split(';')[2];
+    },
+  );
+  if (typeof redirect !== 'string') throw new Error(`Missing redirect for ${redirect.kind}`);
+  expect(new URL(redirect, 'http://portal.test').pathname).toBe(registration);
+  expect(callGatewayWrite).toHaveBeenCalledWith(
+    expect.objectContaining({
+      method: 'POST',
+      path: '/v1/products',
+      body: { ...fields, kind: 'GOOD' },
+      credential: expect.objectContaining({ organizationId: actor.organizationId }),
+      idempotencyKey: submission.get('submission'),
+    }),
+  );
+  const list = { data: { items: [], nextCursor: null }, correlationId: 'list' };
+  const disclosure = { data: { simulated: true }, correlationId: 'disclosure' };
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce({ data: product, correlationId: 'confirm' })
+    .mockResolvedValueOnce(list)
+    .mockResolvedValueOnce(disclosure)
+    .mockResolvedValueOnce({ data: { items: [] }, correlationId: 'search' })
+    .mockResolvedValueOnce({ data: product, correlationId: 'exact' });
+  const confirmation = await render(redirect);
+  const href = confirmation.querySelector('a[href^="/marketplace/offers?"]')?.getAttribute('href');
+  if (!href) throw new Error('Missing offer link');
+  const url = new URL(href, 'http://portal.test');
+  expect(Object.fromEntries(url.searchParams)).toEqual({ q: product.id, ctx: pageContext(actor) });
+  const editor = await render(href);
+  expect(editor.querySelector<HTMLInputElement>('input[name="productId"]')?.value).toBe(product.id);
+  expect(editor.textContent).toContain('حالت نمایشی');
+  expect(jest.mocked(callGateway).mock.calls.map(([{ path }]) => path)).toEqual([
+    `/v1/products/${product.id}`,
+    '/v1/offers',
+    '/v1/wallets/provider/disclosure',
+    `/v1/products?q=${product.id}`,
+    `/v1/products/${product.id}`,
+  ]);
+  for (const [{ credential }] of jest.mocked(callGateway).mock.calls) {
+    expect(credential.organizationId).toBe(actor.organizationId);
+  }
+  mockSession = switched;
+  jest.mocked(callGateway).mockClear();
+  await expect(submitSellerProduct({ kind: 'IDLE' }, submission)).resolves.toEqual({
+    kind: 'STALE',
+  });
+  expect((await render(redirect)).textContent).not.toContain(product.id);
+  jest.mocked(callGateway).mockResolvedValueOnce(list).mockResolvedValueOnce(disclosure);
+  const other = await render(href);
+  expect(other.querySelector<HTMLInputElement>('input[name="q"]')?.value).toBe('');
+  expect(other.querySelector('input[name="productId"]')).toBeNull();
+  expect(
+    jest
+      .mocked(callGateway)
+      .mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]),
+  ).toEqual([
+    ['/v1/offers', switched.organizationId],
+    ['/v1/wallets/provider/disclosure', switched.organizationId],
+  ]);
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
 it('matches seller form eligibility for tenant and platform administrators', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const { portalNavForSession } = await import('@/server/portal-nav');
   const { mintSellerForm } = await import('@/server/seller-offers');
-  const linked = (actor: WebSession): boolean =>
-    portalNavForSession(actor).some(({ href }) => href === offers);
+  const linked = (actor: WebSession): string[] =>
+    portalNavForSession(actor)
+      .map(({ href }) => href)
+      .filter((href) => href === offers || href === registration);
   const admin = session(['PROCUREMENT_USER'], ['SYSTEM_ADMIN']);
   for (const actor of [session(['ORGANIZATION_ADMIN']), session(['UNION_ADMIN']), admin]) {
     expect(mintSellerForm(actor).submissionId).toBeTruthy();
-    expect(linked(actor)).toBe(true);
+    expect(linked(actor)).toEqual([offers, registration]);
   }
   for (const actor of [
     { ...admin, organizationId: null },
@@ -313,7 +438,7 @@ it('matches seller form eligibility for tenant and platform administrators', asy
     session(['PROCUREMENT_USER']),
   ]) {
     expect(() => mintSellerForm(actor)).toThrow('Invalid seller scope');
-    expect(linked(actor)).toBe(false);
+    expect(linked(actor)).toEqual([]);
   }
 });
 
@@ -324,6 +449,7 @@ it.each([
     modules: ['parts'],
     links: purchase,
   },
+  { reason: 'auditor', actor: session(['AUDITOR']), modules: ['parts'], links: [] },
   {
     reason: 'mixed auditor',
     actor: session(['SUPPLIER', 'AUDITOR']),
@@ -337,11 +463,14 @@ it.each([
     links: [],
   },
   { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
-])('hides seller offers and the home supplier queue for $reason', async ({ actor, modules, links }) => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-  const { home } = await portal(actor, links);
-  expect(home.querySelector(confirmationQueue)).toBeNull();
-});
+])(
+  'hides seller tools and the home supplier queue for $reason',
+  async ({ actor, modules, links }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+    const { home } = await portal(actor, links);
+    expect(home.querySelector(confirmationQueue)).toBeNull();
+  },
+);
 
 it.each([
   { modules: ['procurement'], reader: 'PROCUREMENT_USER', visible: false },
@@ -554,12 +683,14 @@ function traverse(direction: 'back' | 'forward'): Promise<void> {
   });
 }
 
-function switchingSessions(): readonly [WebSession, WebSession] {
+function switchingSessions(
+  secondRole: 'PROCUREMENT_USER' | 'SUPPLIER' = 'PROCUREMENT_USER',
+): readonly [WebSession, WebSession] {
   const a = {
     ...session(['SUPPLIER']),
     accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], {
       org_ids: ['ORG-A', 'ORG-B'],
-      org_roles: ['ORG-A:SUPPLIER', 'ORG-B:PROCUREMENT_USER'],
+      org_roles: ['ORG-A:SUPPLIER', `ORG-B:${secondRole}`],
     }),
   };
   return [a, { ...a, organizationId: 'ORG-B' }];
