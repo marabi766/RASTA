@@ -143,7 +143,7 @@ beforeEach(() => {
   redirect.mockClear();
 });
 
-describe('HTTP 201 top-up receipts', () => {
+describe('top-up gateway responses', () => {
   const { topUpWallet: post } =
     jest.requireActual<typeof import('@/server/wallet')>('@/server/wallet');
 
@@ -151,13 +151,59 @@ describe('HTTP 201 top-up receipts', () => {
     const keys: string[] = [];
     const send: typeof fetch = async (_url, init) => {
       keys.push(new Headers(init?.headers).get('idempotency-key') ?? '');
-      return Response.json(receipts.shift(), { status: 201 });
+      const receipt = receipts.shift();
+      return receipt instanceof Response ? receipt : Response.json(receipt, { status: 201 });
     };
     topUpWallet.mockImplementation((...args: Parameters<typeof post>) =>
       post(args[0], args[1], args[2], args[3], send),
     );
     return keys;
   }
+
+  it('holds an unresolved 422 across reloads and blocks another charge under a new key', async () => {
+    const keys = gateway(
+      Response.json(
+        {
+          code: 'BUSINESS_RULE_VIOLATION',
+          message: 'private service message',
+          details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED', message: 'private detail' }],
+        },
+        { status: 422 },
+      ),
+    );
+    const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
+    const submissionId = form.get(SUBMISSION_FIELD);
+    const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      ...saved,
+    });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
+    const other = formData({ amountMinor: '2000' });
+    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
+      kind: 'HELD',
+      ...saved,
+    });
+    expect(keys).toEqual([submissionId]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('keeps an ordinary 422 refusal editable', async () => {
+    gateway(
+      Response.json(
+        { code: 'BUSINESS_RULE_VIOLATION', message: 'A top-up must be positive' },
+        { status: 422 },
+      ),
+    );
+    const form = formData({ amountMinor: CAPTURED.amountMinor });
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
+      kind: 'INVALID',
+      message: 'مبلغ باید بیشتر از صفر باشد',
+    });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'IDLE' });
+  });
 
   it.each([CAPTURED, DECLINED])('settles fresh and replayed $status receipts', async (receipt) => {
     const keys = gateway(receipt, receipt);

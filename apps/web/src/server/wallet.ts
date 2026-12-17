@@ -321,7 +321,11 @@ export function parseTopUpForm(values: TopUpFormValues): ParsedTopUpForm {
   }
 }
 
-export function topUpWallet(
+// The shared writer maps 422 details to local text. Keep this closed code
+// private to the adapter so the form retains the signed submission and amount.
+const TOP_UP_UNRESOLVED = 'TOP_UP_UNRESOLVED';
+
+export async function topUpWallet(
   session: WebSession,
   walletId: string,
   request: TopUpRequest,
@@ -329,12 +333,23 @@ export function topUpWallet(
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<TopUpResult, TopUpFormField>> {
   const { amountMinor } = request;
-  return writeThroughGateway(session, {
+  const result = await writeThroughGateway(session, {
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
     schema: topUpResultSchema.refine((receipt) => receipt.amountMinor === amountMinor),
-    mapping: TOP_UP_FIELD_MAPPING,
+    mapping: {
+      ...TOP_UP_FIELD_MAPPING,
+      byDetailCode: { [TOP_UP_UNRESOLVED]: TOP_UP_UNRESOLVED },
+    },
     fetchImpl,
   });
+  if (
+    result.kind === 'INVALID' &&
+    (result.message?.includes(TOP_UP_UNRESOLVED) ||
+      result.fieldErrors.amountMinor === TOP_UP_UNRESOLVED)
+  ) {
+    return { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
+  }
+  return result;
 }
