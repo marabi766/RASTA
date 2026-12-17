@@ -21,6 +21,7 @@ import {
   RECEIPT_NOTE_REFUSAL,
   issueOrderCommand,
   type Order,
+  type OrderDetail,
   type OrderPage,
   type ReadResult,
 } from '@/server/orders';
@@ -227,6 +228,95 @@ describe('one order, two viewers', () => {
 
     renderDetail({ ...atFundsHeld, availableActions: ['RAISE_DISPUTE', 'CANCEL'] });
     expect(formsOffered()).not.toContain('command-CONFIRM');
+  });
+});
+
+describe('recorded times on the buyer’s order', () => {
+  const dispatched: OrderDetail = { ...ORDER, trackingReference: 'TRACK-SAMPLE' };
+  const received = {
+    ...dispatched,
+    status: 'RECEIPT_CONFIRMED',
+    receiptConfirmedAt: '2026-09-22T09:05:00.000Z',
+  };
+  const completed = {
+    ...received,
+    status: 'COMPLETED',
+    completedAt: '2026-09-22T21:40:00.000Z',
+  };
+  const summary = () => within(screen.getByRole('region', { name: 'وضعیت سفارش' }));
+
+  it('keeps tracking, receipt and completion distinct as the same order progresses', () => {
+    const { rerender } = renderDetail(dispatched, true);
+    const dispatch = '۱۴۰۵/۰۶/۳۰ ۱۱:۳۰';
+    const receipt = '۱۴۰۵/۰۶/۳۱ ۱۲:۳۵';
+    const completion = '۱۴۰۵/۰۷/۰۱ ۰۱:۱۰';
+
+    function expectTimes(...expected: string[]): void {
+      expect(summary().getByText('TRACK-SAMPLE')).toBeVisible();
+      expect(
+        summary()
+          .getAllByRole('term')
+          .map((term) => term.textContent),
+      ).toEqual(['ثبت ارسال یا تحویل توسط فروشنده', 'تأیید دریافت توسط خریدار', 'تکمیل سفارش']);
+      expect(
+        summary()
+          .getAllByRole('definition')
+          .map((dd) => dd.textContent),
+      ).toEqual(expected);
+      expect(formsOffered()).toEqual([]);
+    }
+
+    expectTimes(dispatch, 'نامشخص', 'نامشخص');
+    expect(summary().getByText(dispatch)).toHaveAttribute('datetime', dispatched.fulfilledAt);
+    expect(summary().getByText(/این کد به‌معنای تأیید دریافت نیست/)).toBeVisible();
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('تحویل');
+    expect(screen.queryByText(/دریافت تأیید شد|تسویه شد|پرداخت شد/)).toBeNull();
+
+    rerender(detail(received, true));
+    expectTimes(dispatch, receipt, 'نامشخص');
+    expect(summary().getByText(receipt)).toHaveAttribute('datetime', received.receiptConfirmedAt);
+    expect(screen.getByText(/تأیید دریافت به‌معنای تسویه نیست/)).toBeVisible();
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('تأیید دریافت');
+    expect(summary().getByText('تسویه')).toHaveTextContent('پیش رو');
+    expect(screen.queryByText(/تسویه شد|پرداخت شد|سفارش تکمیل شده/)).toBeNull();
+
+    rerender(detail(completed, true));
+    expectTimes(dispatch, receipt, completion);
+    expect(summary().getByText(completion)).toHaveAttribute('datetime', completed.completedAt);
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('پایان');
+    expect(screen.queryByText(/تسویه شد|پرداخت شد/)).toBeNull();
+
+    rerender(detail(completed, false));
+    expect(summary().queryByRole('definition')).toBeNull();
+    expect(summary().queryByText(completion)).toBeNull();
+  });
+
+  it('does not fill gaps from status, neighbouring times or the creation date', () => {
+    renderDetail(
+      { ...ORDER, status: 'COMPLETED', fulfilledAt: null, completedAt: completed.completedAt },
+      true,
+    );
+    expect(summary().getAllByText('نامشخص')).toHaveLength(2);
+    expect(summary().getByText('۱۴۰۵/۰۷/۰۱ ۰۱:۱۰')).toBeVisible();
+    expect(summary().queryByText(/کد رهگیری/)).toBeNull();
+  });
+
+  it('rejects invalid instants as both display values and evidence on a disputed order', () => {
+    renderDetail(
+      {
+        ...ORDER,
+        status: 'DISPUTED',
+        fulfilledAt: '2026-02-30T10:00:00Z',
+        receiptConfirmedAt: '2026-09-22T09:05:00',
+        completedAt: 'invalid-private-text',
+      },
+      true,
+    );
+    expect(summary().getAllByText('نامشخص')).toHaveLength(3);
+    expect(document.body.innerHTML).not.toContain('invalid-private-text');
+    for (const step of ['تحویل', 'تأیید دریافت', 'تسویه', 'پایان']) {
+      expect(summary().getByText(step)).toHaveTextContent('به آن نرسید');
+    }
   });
 });
 
