@@ -755,6 +755,7 @@ const confirmationSchema = returnRequestSchema
     buyerOrganizationId: z.string().regex(/^\S+$/),
     supplierOrganizationId: z.string().regex(/^\S+$/),
     lines: z.array(returnLineSchema).min(1),
+    returnProof: z.string(),
   })
   .refine((request) => request.buyerOrganizationId !== request.supplierOrganizationId);
 
@@ -792,6 +793,22 @@ function unconfirmedUnlessDefinite(result: WriteResult<ReturnAnswer, string>): R
     : result;
 }
 
+function verifiedReceipt(
+  session: WebSession,
+  caller: ReturnCaller,
+  submissionId: string,
+  returnProof: string,
+  endpoint: string,
+  fields: readonly unknown[],
+): boolean {
+  const actorId = tokenPerson(session.accessToken)?.actorId;
+  if (!actorId || !caller.organizationId || !/^[0-9a-f]{64}$/.test(returnProof)) return false;
+  const expected = createHmac('sha256', submissionId)
+    .update(JSON.stringify([endpoint, caller.organizationId, 'USER', actorId, null, ...fields]))
+    .digest();
+  return timingSafeEqual(expected, Buffer.from(returnProof, 'hex'));
+}
+
 const REQUEST_ENDPOINT = 'POST /v1/orders/:id/returns';
 
 /** `POST /v1/orders/:orderId/returns` — the body exactly as `createReturnSchema` takes it. */
@@ -804,7 +821,6 @@ export async function issueReturnRequest(
 ): Promise<ReturnWriteResult> {
   const caller = returnCallerOf(session);
   const schema = confirmationSchema
-    .safeExtend({ returnProof: z.string() })
     .refine(
       (request) =>
         request.status === 'REQUESTED' &&
@@ -816,28 +832,16 @@ export async function issueReturnRequest(
     .refine(({ supplierOrganizationId, id, returnProof }) => {
       // Reconstruct the marketplace proof from this session and the submitted terms.
       // Sort a projection so the original body remains identical on retry.
-      const actorId = tokenPerson(session.accessToken)?.actorId;
-      if (!actorId || !/^[0-9a-f]{64}$/.test(returnProof)) return false;
       const lines = body.lines
         .map(({ orderLineId, quantity }): [string, number] => [orderLineId, quantity])
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      const expected = createHmac('sha256', submissionId)
-        .update(
-          JSON.stringify([
-            REQUEST_ENDPOINT,
-            caller.organizationId,
-            'USER',
-            actorId,
-            null,
-            orderId,
-            id,
-            supplierOrganizationId,
-            body.reason,
-            lines,
-          ]),
-        )
-        .digest();
-      return timingSafeEqual(expected, Buffer.from(returnProof, 'hex'));
+      return verifiedReceipt(session, caller, submissionId, returnProof, REQUEST_ENDPOINT, [
+        orderId,
+        id,
+        supplierOrganizationId,
+        body.reason,
+        lines,
+      ]);
     })
     .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
@@ -888,7 +892,25 @@ export async function issueReturnCommand(
         request.status === CONFIRMED_STATUS[command] &&
         (command === 'CANCEL'
           ? mayWithdraw(caller, request) && request.cancelledFrom === body.expectedStatus
-          : mayDecide(caller, request)),
+          : mayDecide(caller, request) && request.cancelledFrom === null),
+    )
+    .refine((request) =>
+      verifiedReceipt(
+        session,
+        caller,
+        submissionId,
+        request.returnProof,
+        `POST /v1/returns/:id/${path}`,
+        [
+          returnId,
+          command,
+          command === 'CANCEL' ? body.expectedStatus : 'REQUESTED',
+          request.status,
+          request.orderId,
+          request.buyerOrganizationId,
+          request.supplierOrganizationId,
+        ],
+      ),
     )
     .transform(publicAnswer);
   return unconfirmedUnlessDefinite(

@@ -20,6 +20,7 @@ import {
   RETURN_ID,
   STRANGER,
   SUPPLIER,
+  commandProof,
 } from '@/test/return-fixtures';
 
 import type * as ReturnActions from './return-actions';
@@ -62,7 +63,7 @@ const SUPPLIER_SESSION = {
   subject: 'user-1',
   username: 'supplier',
   organizationId: SUPPLIER,
-  accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER']),
+  accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER'], { sub: 'user-1' }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
@@ -107,6 +108,16 @@ function json(status: number, body: unknown): Response {
   });
 }
 
+const COMMAND_SNAPSHOTS = { AUTHORIZE: AUTHORIZED, REJECT: REJECTED, CANCEL: WITHDRAWN } as const;
+
+function commandAnswer(command: keyof typeof COMMAND_SNAPSHOTS, key = sent.at(-1)!.key!): Response {
+  const snapshot = COMMAND_SNAPSHOTS[command];
+  return json(200, {
+    ...snapshot,
+    returnProof: commandProof(key, session.subject, command, snapshot.status),
+  });
+}
+
 function problem(status: number, code: string, message = 'An English sentence never shown') {
   return json(status, { code, message, correlationId: `corr-${sent.length}` });
 }
@@ -133,7 +144,7 @@ beforeEach(() => {
   useSession(SUPPLIER_SESSION);
   missingSessionReason.mockResolvedValue('NO_SESSION');
   redirect.mockClear();
-  answer = () => json(200, AUTHORIZED);
+  answer = () => commandAnswer('AUTHORIZE');
   reads = [];
   current = () => json(200, REQUESTED);
   jest.spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init: RequestInit) => {
@@ -194,6 +205,29 @@ describe('the order of checks — nothing is sent until every one passes', () =>
 });
 
 describe('mismatched confirmations', () => {
+  it.each([
+    { target: AUTHORIZE, actor: SUPPLIER_SESSION },
+    { target: { command: 'REJECT', returnId: RETURN_ID } as const, actor: SUPPLIER_SESSION },
+    { target: CANCEL, actor: BUYER_SESSION },
+  ] as const)(
+    'withholds $target.command success until a verified retry',
+    async ({ target, actor }) => {
+      useSession(actor);
+      const data = form({}, target);
+      const key = data.get(SUBMISSION_FIELD);
+      answer = () => commandAnswer(target.command, 'sub_OTHEROTHER');
+      const first = await decide(data);
+      expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: key });
+      answer = () => json(200, COMMAND_SNAPSHOTS[target.command]);
+      const again = await decide(data, first);
+      expect(again).toEqual({ ...first, retryUnknown: true });
+      expect(redirect).not.toHaveBeenCalled();
+      answer = () => commandAnswer(target.command);
+      await expect(decide(data, again)).rejects.toThrow('NEXT_REDIRECT');
+      expect(sent.map((post) => post.key)).toEqual([key, key, key]);
+    },
+  );
+
   it.each([
     { target: CANCEL, actor: BUYER_SESSION, submit: decide },
     { target: AUTHORIZE, actor: SUPPLIER_SESSION, submit: decide },
@@ -300,7 +334,7 @@ describe('a withdrawal, re-read before it is sent', () => {
   });
 
   it('a REQUESTED one is read, then withdrawn, then confirmed', async () => {
-    answer = () => json(200, WITHDRAWN);
+    answer = () => commandAnswer('CANCEL');
     await expect(decide(form({}, CANCEL))).rejects.toThrow('NEXT_REDIRECT');
     expect(reads).toEqual([REQUEST_URL]);
     expect(sent).toEqual([
@@ -373,7 +407,7 @@ describe('a withdrawal, re-read before it is sent', () => {
     const first = (await decide(data)) as UnconfirmedReturn;
     expect(first.kind).toBe('UNCONFIRMED');
     current = () => json(200, WITHDRAWN);
-    answer = () => json(200, WITHDRAWN);
+    answer = () => commandAnswer('CANCEL');
     await expect(decide(data, first)).rejects.toThrow('NEXT_REDIRECT');
     expect(sent).toHaveLength(2);
     expect(sent[1]!.key).toBe(sent[0]!.key);

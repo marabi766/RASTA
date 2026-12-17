@@ -18,6 +18,7 @@ import {
   STRANGER,
   SUPPLIER,
   accessToken,
+  commandProof,
 } from '@/test/return-fixtures';
 
 import {
@@ -334,6 +335,70 @@ describe('through the gateway', () => {
   describe('mismatched confirmations', () => {
     const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
     it.each([
+      ['AUTHORIZE', supplier, AUTHORIZED],
+      ['REJECT', supplier, REJECTED],
+      ['CANCEL', buyer, withdrawn],
+    ] as const)(
+      'only confirms %s for the original key, actor, parties and command',
+      async (command, actor, snapshot) => {
+        const returnProof = commandProof(submission, 'USR_TEST', command, snapshot.status);
+        const receipt = { ...snapshot, returnProof };
+        answer = () => json(200, receipt);
+        const confirmed = {
+          kind: 'CREATED',
+          data: { id: RETURN_ID, status: snapshot.status },
+          correlationId: expect.any(String),
+        };
+        expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(confirmed);
+        expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_OTHEROTHER')).toEqual(
+          unknown,
+        );
+        const other = {
+          ...actor,
+          accessToken: actingAccessToken(actor.organizationId, ['ORGANIZATION_ADMIN'], {
+            sub: SESSION.subject,
+            rasta_uid: 'USR_OTHER',
+          }),
+        };
+        expect(await issueReturnCommand(other, RETURN_ID, command, submission)).toEqual(unknown);
+        expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(confirmed);
+
+        const party = command === 'CANCEL' ? 'buyerOrganizationId' : 'supplierOrganizationId';
+        answer = () => json(200, { ...receipt, [party]: STRANGER });
+        expect(await issueReturnCommand(switched, RETURN_ID, command, submission)).toEqual(unknown);
+        answer = () => json(200, { ...receipt, id: 'RET_OTHER' });
+        expect(await issueReturnCommand(actor, 'RET_OTHER', command, submission)).toEqual(unknown);
+        for (const reply of [
+          snapshot,
+          { ...receipt, returnProof: 'malformed' },
+          { ...receipt, orderId: 'ORD_OTHER' },
+          {
+            ...receipt,
+            returnProof: commandProof(
+              submission,
+              'USR_TEST',
+              command,
+              snapshot.status,
+              'AUTHORIZED',
+            ),
+          },
+          {
+            ...receipt,
+            returnProof: commandProof(
+              submission,
+              'USR_TEST',
+              command === 'AUTHORIZE' ? 'REJECT' : 'AUTHORIZE',
+              snapshot.status,
+            ),
+          },
+        ]) {
+          answer = () => json(200, reply);
+          expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(unknown);
+        }
+      },
+    );
+
+    it.each([
       ['CANCEL', buyer, { ...withdrawn, id: 'RET_OTHER' }],
       ['CANCEL', buyer, REJECTED],
       ['CANCEL', supplier, withdrawn],
@@ -351,7 +416,11 @@ describe('through the gateway', () => {
       ['REJECT', switched, REJECTED],
       ['REJECT', supplier, { id: RETURN_ID, status: 'REJECTED' }],
     ] as const)('leaves %s unconfirmed (case %#)', async (command, actor, reply) => {
-      answer = () => json(200, reply);
+      answer = () =>
+        json(200, {
+          ...reply,
+          returnProof: commandProof(submission, 'USR_TEST', command, reply.status),
+        });
       expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_KEYKEYKEYKEY')).toEqual(
         unknown,
       );
@@ -472,13 +541,21 @@ describe('through the gateway', () => {
   });
 
   it('decides with one word and withdraws naming the status it saw', async () => {
-    answer = () => json(200, REJECTED);
+    answer = () =>
+      json(200, {
+        ...REJECTED,
+        returnProof: commandProof(submission, 'USR_TEST', 'REJECT', 'REJECTED'),
+      });
     expect(await issueReturnCommand(supplier, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY')).toEqual({
       kind: 'CREATED',
       data: { id: RETURN_ID, status: 'REJECTED' },
       correlationId: expect.any(String),
     });
-    answer = () => json(200, withdrawn);
+    answer = () =>
+      json(200, {
+        ...withdrawn,
+        returnProof: commandProof(submission, 'USR_TEST', 'CANCEL', 'CANCELLED'),
+      });
     expect(await issueReturnCommand(buyer, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY')).toEqual({
       kind: 'CREATED',
       data: { id: RETURN_ID, status: 'CANCELLED' },
