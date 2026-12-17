@@ -262,12 +262,16 @@ export class NotificationRepository {
                                  THEN EXCLUDED."intent_id" ELSE "notification_dedupe"."intent_id" END,
           "expires_at"    = CASE WHEN "notification_dedupe"."expires_at" <= now()
                                  THEN EXCLUDED."expires_at" ELSE "notification_dedupe"."expires_at" END
+        WHERE "notification_dedupe"."organization_id" = EXCLUDED."organization_id"
         RETURNING ("intent_id" = ${intent.id}) AS "fresh", "seen_count"
       `;
 
       const decision = decided[0];
       if (!decision) {
-        throw new Error('The dedupe upsert returned no row, which ON CONFLICT DO UPDATE cannot do');
+        // A cross-tenant collision skips the update and RETURNING. Roll back the event marker too.
+        throw RastaError.internal(
+          'Notification dedupe window did not match the incoming organization',
+        );
       }
       if (!decision.fresh) {
         return { kind: 'DEDUPED', seenCount: decision.seen_count };
