@@ -380,14 +380,32 @@ export class RfqService {
         ]);
       }
 
+      // Empty after trimming is no text at all.
+      const cancelReason = dto.reason || null;
       const cancelled = await this.repository.moveRfq(tx, rfq, 'CANCELLED', {
         cancelledAt: now,
         cancelledBy: userId,
         cancelReasonCode: dto.reasonCode,
-        // Empty after trimming is no text at all.
-        cancelReason: dto.reason || null,
+        cancelReason,
         updatedAt: now,
       });
+      // Check the read-back before it can scope buyer reads or attest the cancellation.
+      if (
+        !cancelled ||
+        cancelled.id !== rfq.id ||
+        cancelled.organizationId !== rfq.organizationId ||
+        cancelled.aggregationId !== rfq.aggregationId ||
+        cancelled.status !== 'CANCELLED' ||
+        cancelled.version !== rfq.version + 1 ||
+        cancelled.cancelledBy !== userId ||
+        !(cancelled.cancelledAt instanceof Date) ||
+        cancelled.cancelledAt.getTime() !== now.getTime() ||
+        cancelled.cancelReasonCode !== dto.reasonCode ||
+        cancelled.cancelReason !== cancelReason
+      ) {
+        throw RastaError.internal('Persisted RFQ cancellation is inconsistent');
+      }
+
       await this.publisher.enqueue(tx, {
         eventName: 'RFQ_CANCELLED',
         aggregateId: rfq.id,
