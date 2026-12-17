@@ -19,6 +19,7 @@ import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
 import { OfferForm } from './OfferForm';
 import {
+  isLowStock,
   listSellerOffers,
   mintSellerForm,
   OFFER_SAVED,
@@ -26,6 +27,7 @@ import {
   parseSellerOfferQuery,
   type SellerOffer,
   type SellerProduct,
+  type StockWorklist,
 } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
 import {
@@ -49,7 +51,8 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-const STATUS_LABELS: Record<SellerOffer['status'], string> = {
+const STATUS_LABELS: Record<SellerOffer['status'] | StockWorklist['status'], string> = {
+  LOW_STOCK: 'کمبود موجودی',
   DRAFT: 'پیش‌نویس',
   PUBLISHED: 'منتشرشده',
   SUSPENDED: 'تعلیق‌شده',
@@ -60,8 +63,9 @@ function sellerForm(
   session: WebSession,
   offer: SellerOffer | null,
   products?: readonly CatalogueChoice[],
+  worklist?: StockWorklist,
 ): ReactElement {
-  const form = mintSellerForm(session, offer);
+  const form = mintSellerForm(session, offer, worklist);
   return (
     <OfferForm
       key={form.submissionId}
@@ -167,10 +171,12 @@ function OffersTable({
   session,
   offers,
   products,
+  worklist,
 }: {
   session: WebSession;
   offers: readonly SellerOffer[];
   products: readonly SellerProduct[] | undefined;
+  worklist: StockWorklist | undefined;
 }): ReactElement {
   const productsById = new Map(products?.map((product) => [product.id, product]));
   return (
@@ -208,6 +214,12 @@ function OffersTable({
               <td className="whitespace-nowrap p-3">{formatMoney(offer.unitPriceMinor)}</td>
               <td className="p-3">
                 {toPersianDigits(groupDigits(String(offer.availableQuantity)))}
+                {isLowStock(offer) && (
+                  <span className="block text-xs text-content-muted">
+                    کمتر از حداقل سفارش (
+                    {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
+                  </span>
+                )}
               </td>
               <td className="p-3 align-top">
                 {(offer.status === 'DRAFT' || offer.status === 'PUBLISHED') && (
@@ -215,7 +227,9 @@ function OffersTable({
                     <summary className="cursor-pointer text-accent-on-surface">
                       ویرایش پیشنهاد
                     </summary>
-                    <div className="min-w-60">{sellerForm(session, offer)}</div>
+                    <div className="min-w-60">
+                      {sellerForm(session, offer, undefined, worklist)}
+                    </div>
                   </details>
                 )}
               </td>
@@ -369,9 +383,11 @@ export default async function SellerOffersPage({
                   ? 'به پایان فهرست رسیدید'
                   : offerQ
                     ? 'پیشنهادی با این عبارت پیدا نشد'
-                    : status
-                      ? 'پیشنهادی با این وضعیت پیدا نشد'
-                      : 'هنوز پیشنهادی ثبت نشده است'
+                    : status === 'LOW_STOCK'
+                      ? 'هیچ پیشنهاد منتشرشده‌ای کمبود موجودی ندارد'
+                      : status
+                        ? 'پیشنهادی با این وضعیت پیدا نشد'
+                        : 'هنوز پیشنهادی ثبت نشده است'
               }
               description={
                 showFirst
@@ -393,6 +409,7 @@ export default async function SellerOffersPage({
                 session={session}
                 offers={result.data.items}
                 products={result.data.products}
+                worklist={status === 'LOW_STOCK' ? { status, offerQ } : undefined}
               />
             </>
           ))}

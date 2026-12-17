@@ -366,6 +366,40 @@ it.each([
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it('keeps the published low-stock worklist and product search across pages', async () => {
+  const query = { status: 'LOW_STOCK', offerQ: 'OIL' };
+  const next = { ...published, id: 'OFR_2', availableQuantity: 2 };
+  const calls = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [published], nextCursor: published.id }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [next], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const first = await renderPage(session, boundQuery(session, query));
+  expect(first.html).toContain(published.id);
+  expect(first.html).toContain('کمتر از حداقل سفارش (۳)');
+  expect(linkParams(first.html, 'کمبود موجودی')).toEqual(boundQuery(session, query));
+  const later = await renderPage(session, linkParams(first.html, 'صفحهٔ بعد'));
+  expect(later.html).toContain(next.id);
+  expect(linkParams(later.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, query));
+  expect(String(calls.mock.calls[2]?.[0])).toBe(
+    'http://gateway.test/v1/offers?status=LOW_STOCK&q=OIL&cursor=OFR_PUBLIC',
+  );
+});
+
+it.each([
+  { ...published, id: 'OFR_EQUAL', availableQuantity: published.minimumQuantity },
+  { ...published, id: 'OFR_ABOVE', availableQuantity: published.minimumQuantity + 1 },
+  { ...draft, availableQuantity: 0 },
+  { ...published, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_B' },
+])('rejects a mixed low-stock page containing $id', async (row) => {
+  jest.mocked(fetch).mockResolvedValueOnce(response({ items: [published, row], nextCursor: null }));
+  const { html } = await renderPage(session, boundQuery(session, { status: 'LOW_STOCK' }));
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/OFR_|PRD_|<table/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it('clears a blank search without losing the draft filter', async () => {
   jest
     .mocked(fetch)
