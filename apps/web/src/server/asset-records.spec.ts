@@ -1322,7 +1322,8 @@ describe('reading', () => {
   };
 
   it('reads the policies of this asset and keeps only what a screen renders', async () => {
-    const { impl, urls } = answering([{ ...POLICY, renewalEligible: true }]);
+    const verification = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED' };
+    const { impl, urls } = answering([{ ...POLICY, renewalEligible: true, verification }]);
     const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
 
     expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
@@ -1330,7 +1331,22 @@ describe('reading', () => {
     if (result?.kind !== 'OK') return;
     expect(result.data).toHaveLength(1);
     expect(result.data[0]?.renewalEligible).toBe(true);
+    expect(result.data[0]?.verification).toEqual(verification);
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
+  });
+
+  it.each([
+    { source: 'LIVE' },
+    { live: 'CONFIRMED' },
+    { result: 'VALID' },
+    { raw: 'private-test-marker' },
+  ])('rejects unsupported or over-disclosing verification #%#', async (override) => {
+    const verification = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED', ...override };
+    const { impl } = answering([{ ...POLICY, verification }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
   });
 
   it('rejects a non-boolean renewal decision', async () => {

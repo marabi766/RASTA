@@ -126,6 +126,15 @@ function comparisonPath(assetId: string): string {
   return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
 }
 
+const FIXTURE_RESULT: Record<
+  NonNullable<InsurancePolicySummary['verification']>['result'],
+  string
+> = {
+  MATCH: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+  MISMATCH: 'شمارهٔ بیمه‌نامه، بیمه‌گر یا نوع پوشش با نمونه مغایرت دارد.',
+  UNAVAILABLE: 'اطلاعات نمونه در دسترس نیست.',
+};
+
 function PolicyList({
   policies,
   now,
@@ -162,6 +171,7 @@ function PolicyList({
             className="flex flex-col gap-3 rounded-lg border border-border p-4"
           >
             <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm text-content-muted">وضعیت بر اساس سوابق</span>
               <StatusBadge status={badge.status} label={badge.label} />
               <span className="font-medium text-content">{policy.insurerName}</span>
               <Identifier>{policy.policyNumber}</Identifier>
@@ -176,6 +186,12 @@ function PolicyList({
                   </span>
                 ) : null}
               </Pair>
+              <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
+              {policy.verification ? (
+                <Pair term="مقایسهٔ شبیه‌سازی‌شده">
+                  {FIXTURE_RESULT[policy.verification.result]}
+                </Pair>
+              ) : null}
               {policy.premiumMinor !== null ? (
                 <Pair term="حق بیمه">{formatMoney(policy.premiumMinor)}</Pair>
               ) : null}

@@ -205,11 +205,13 @@ export class AssetController {
   }
 
   @Get(':id/insurance-policies')
+  @Header('Cache-Control', 'private, no-store')
   @ApiOperation({
     summary: 'Insurance policies on this asset',
-    description: 'Returns 403 unless insurance is enabled in the province profile.',
+    description:
+      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only policy number, insurer and coverage are compared. Recorded status is independent.',
   })
-  policies(@Param('id') id: string) {
+  policies(@Param('id') id: string): ReturnType<InsuranceService['listPolicies']> {
     return this.insurance.listPolicies(id);
   }
 

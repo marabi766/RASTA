@@ -56,12 +56,36 @@ describe('the policies', () => {
     expect(within(list).getByText('POL-1405-77')).toBeInTheDocument();
     expect(within(list).getByText('جامع (بدنه)')).toBeInTheDocument();
     expect(within(list).getByText('معتبر')).toBeInTheDocument();
+    expect(within(list).getByText('تأیید نشده است')).toBeInTheDocument();
+    expect(within(list).queryByText('مقایسهٔ شبیه‌سازی‌شده')).not.toBeInTheDocument();
     // Solar Hijri, Persian digits.
     expect(list.textContent).toMatch(/۱۴۰۵/);
     expect(list.textContent).toMatch(/۲۶۴ روز مانده/);
     expect(list.textContent).toMatch(/حق بیمه/);
     expect(list.textContent).toMatch(/سرمایهٔ بیمه/);
   });
+
+  it.each([
+    ['MATCH', 'CANCELLED', 'لغوشده', /با نمونه مطابقت دارند/],
+    ['MISMATCH', 'ACTIVE', 'معتبر', /با نمونه مغایرت دارد/],
+    ['UNAVAILABLE', 'ACTIVE', 'معتبر', /اطلاعات نمونه در دسترس نیست/],
+  ] as const)(
+    'separates simulated %s from recorded validity and live confirmation',
+    (result, status, badge, message) => {
+      const row = policy({
+        status,
+        verification: { source: 'FIXTURE', result, live: 'UNCONFIRMED' },
+      });
+      render(<AssetRecords policies={ok([row])} inspections={ok([])} now={NOW} />);
+      const list = within(screen.getByTestId('policy-list'));
+      expect(list.getByText('وضعیت بر اساس سوابق')).toBeInTheDocument();
+      expect(list.getByText(badge)).toBeInTheDocument();
+      expect(list.getByText('استعلام زنده از بیمه‌گر')).toBeInTheDocument();
+      expect(list.getByText('تأیید نشده است')).toBeInTheDocument();
+      expect(list.getByText('مقایسهٔ شبیه‌سازی‌شده')).toBeInTheDocument();
+      expect(list.getByText(message)).toBeInTheDocument();
+    },
+  );
 
   it.each([
     ['current', '2027-01-10T08:00:00.000Z', 'CURRENT', 'معتبر'],
