@@ -828,7 +828,7 @@ describe('reward module selection', () => {
       );
       const read = () => api('driver').get(root + '/me');
       const first = await read().query({ triggerEvent, limit: 1 }).expect(200);
-      expect(tx.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([
+      expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([
         owner.organizationId,
         owner.userId,
         triggerEvent,
@@ -901,6 +901,115 @@ describe('reward module selection', () => {
         const response = await read().expect(403);
         expectNotDisclosed(response.body, [tenantB, 'USR_admin', '87123', grant.triggerEvent]);
       }
+    });
+
+    it('applies Tehran grant days to the cursor, lookahead and totals, independent of balance', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const cursor = rewardId(2);
+      const query = {
+        triggerEvent,
+        grantedFrom: '2026-01-01',
+        grantedThrough: '2026-01-01',
+        cursor,
+        limit: 1,
+      };
+      const gte = new Date('2025-12-31T20:30:00Z');
+      const lt = new Date('2026-01-01T20:30:00Z');
+      const history = { ...owner, triggerEvent, grantedAt: { gte, lt } };
+      const anchor = { ...grant, triggerEvent, id: cursor, grantedAt: new Date(lt.getTime() - 1) };
+      const read = () =>
+        api('driver')
+          .get(root + '/me')
+          .query(query);
+      for (const grantedAt of [new Date(gte.getTime() - 1), lt]) {
+        tx.reward.findFirst.mockResolvedValueOnce({ ...anchor, grantedAt });
+        await read().expect(400);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      tx.reward.findFirst.mockResolvedValue(anchor);
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints: 99,
+      });
+      tx.$queryRaw.mockResolvedValue([{ ...owner, triggerEvent, grossPoints: 6n, orderCount: 1n }]);
+      const first = { ...anchor, id: rewardId(1), grantedAt: gte };
+      tx.reward.findMany.mockResolvedValueOnce([first]);
+      const result = await read().expect(200);
+      expect(result.body).toMatchObject({
+        balance: { totalPoints: 99 },
+        purchaseSummary: { grossPoints: 6, orderCount: 1 },
+        rewards: [{ grantedAt: gte.toISOString() }],
+      });
+      expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { ...history, id: cursor } }),
+      );
+      expect(tx.reward.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ ...history, OR: expect.any(Array) }),
+          take: 2,
+        }),
+      );
+      const sql = tx.$queryRaw.mock.calls.at(-1)?.[0];
+      expect(sql.values).toEqual([owner.organizationId, owner.userId, triggerEvent, gte, lt]);
+      expect(sql.sql).toMatch(/AND granted_at >= \?\s+AND granted_at < \?/);
+      tx.reward.findMany.mockResolvedValueOnce([first, { ...anchor, grantedAt: lt }]);
+      await read().expect(403);
+    });
+
+    it('handles open bounds at the skipped Tehran midnight in March 2021', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      tx.rewardBalance.findUnique.mockResolvedValue(null);
+      tx.reward.findMany.mockResolvedValue([]);
+      tx.$queryRaw.mockResolvedValue([]);
+      const triggerEvent = 'ORDER_COMPLETED';
+      for (const [field, key, instant] of [
+        ['grantedFrom', 'gte', '2021-03-21T20:30:00Z'],
+        ['grantedThrough', 'lt', '2021-03-22T19:30:00Z'],
+      ] as const) {
+        await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent, [field]: '2021-03-22' })
+          .expect(200);
+        expect(tx.reward.findMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: { ...owner, triggerEvent, grantedAt: { [key]: new Date(instant) } },
+          }),
+        );
+        expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([
+          owner.organizationId,
+          owner.userId,
+          triggerEvent,
+          new Date(instant),
+        ]);
+      }
+    });
+
+    it('rejects malformed, reversed and non-purchase grant dates before reading history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const grantedFrom = '2026-02-01';
+      for (const query of [
+        { grantedFrom },
+        { triggerEvent, grantedFrom, grantedThrough: '2026-01-31' },
+        { triggerEvent, grantedFrom: [grantedFrom, grantedFrom] },
+        ...['', '2026-02-29', '0000-01-01', at.toISOString()].map((grantedThrough) => ({
+          triggerEvent,
+          grantedThrough,
+        })),
+      ])
+        await api('driver')
+          .get(root + '/me')
+          .query(query)
+          .expect(400);
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
     });
 
     it('rejects invalid filters and anchors outside the caller’s purchase history', async () => {

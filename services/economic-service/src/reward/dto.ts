@@ -228,16 +228,30 @@ export const listRewardRulesQuerySchema = z
 
 export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 
+const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
+
 export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
     triggerEvent: z.literal('ORDER_COMPLETED').optional(),
+    grantedFrom: grantDay.optional(),
+    grantedThrough: grantDay.optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
     cursor: prefixedIdSchema(ID_PREFIXES.reward)
       .optional()
       .describe(cursorQueryParameter.description ?? 'Last reward ID on the previous page.'),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ triggerEvent, grantedFrom, grantedThrough }) =>
+      triggerEvent !== undefined || (!grantedFrom && !grantedThrough),
+    { message: 'Grant dates require purchase history' },
+  )
+  .refine(
+    ({ grantedFrom, grantedThrough }) =>
+      !grantedFrom || !grantedThrough || grantedFrom <= grantedThrough,
+    { path: ['grantedThrough'], message: 'End date precedes start date' },
+  );
 
 export const myPurchaseQuerySchema = z
   .object({ grantId: prefixedIdSchema(ID_PREFIXES.reward) })

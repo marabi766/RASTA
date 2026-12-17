@@ -64,20 +64,47 @@ export interface PurchaseSummary<Points = number> extends RewardOwner {
   orderCount: Points;
 }
 
+type GrantBounds = { gte?: Date; lt?: Date };
+const tehranDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' });
+const DAY_MS = 86_400_000;
+
+// UTC midnight lies inside the same Tehran day. Find its first instant or
+// the first instant after it, including historical days with a skipped midnight.
+function grantBoundary(day: string, edge: 'start' | 'end'): Date {
+  const midnight = Date.parse(day);
+  const target = tehranDay.format(midnight);
+  let low = edge === 'start' ? midnight - DAY_MS : midnight;
+  let high = low + DAY_MS;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    const sameDay = tehranDay.format(mid) === target;
+    if (edge === 'start' ? sameDay : !sameDay) high = mid;
+    else low = mid + 1;
+  }
+  return new Date(low);
+}
+
+function inGrantRange(at: Date, bounds: GrantBounds): boolean {
+  return (!bounds.gte || at >= bounds.gte) && (!bounds.lt || at < bounds.lt);
+}
+
 // Each matching rule can grant points for the same order. Only the order count
 // is distinct. The cursor and balance adjustments never narrow this aggregate.
 async function purchaseTotals(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
+  bounds: GrantBounds,
 ): Promise<PurchaseSummary> {
-  const rows = await tx.$queryRaw<PurchaseSummary<bigint>[]>`
+  const rows = await tx.$queryRaw<PurchaseSummary<bigint>[]>(Prisma.sql`
     SELECT organization_id AS "organizationId", user_id AS "userId", trigger_event AS "triggerEvent",
            SUM(points) AS "grossPoints", COUNT(DISTINCT source_reference) AS "orderCount"
       FROM reward
      WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
        AND trigger_event = ${PURCHASE_TRIGGER}
+       ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
+       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}
      GROUP BY organization_id, user_id, trigger_event
-  `;
+  `);
   if (rows.length > 1) throw RastaError.forbidden();
   const [row] = rows;
   if (!row) return { ...owner, triggerEvent: PURCHASE_TRIGGER, grossPoints: 0, orderCount: 0 };
@@ -1054,9 +1081,17 @@ export class RewardService {
     limit: number,
     cursor?: string,
     triggerEvent?: MyRewardsQuery['triggerEvent'],
+    range: Pick<MyRewardsQuery, 'grantedFrom' | 'grantedThrough'> = {},
   ): Promise<RewardStanding> {
     const scope = this.standingReader();
-    const history = triggerEvent === undefined ? scope : { ...scope, triggerEvent };
+    const bounds: GrantBounds = {};
+    if (range.grantedFrom) bounds.gte = grantBoundary(range.grantedFrom, 'start');
+    if (range.grantedThrough) bounds.lt = grantBoundary(range.grantedThrough, 'end');
+    const history = {
+      ...scope,
+      ...(triggerEvent ? { triggerEvent } : {}),
+      ...(bounds.gte || bounds.lt ? { grantedAt: bounds } : {}),
+    };
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {
@@ -1076,6 +1111,7 @@ export class RewardService {
             row.id !== id ||
             row.organizationId !== scope.organizationId ||
             row.userId !== scope.userId ||
+            !inGrantRange(row.grantedAt, bounds) ||
             (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
           ) {
             return null;
@@ -1100,10 +1136,12 @@ export class RewardService {
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
           take: limit + 1,
         });
+        if (rewards.some((row) => !inGrantRange(row.grantedAt, bounds)))
+          throw RastaError.forbidden();
         const standing = {
           balance: balance === null ? null : { ...balance, level },
           ...(triggerEvent === PURCHASE_TRIGGER
-            ? { purchaseSummary: await purchaseTotals(tx, scope) }
+            ? { purchaseSummary: await purchaseTotals(tx, scope, bounds) }
             : {}),
           rewards,
           hasMore: rewards.length > limit,
