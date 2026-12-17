@@ -5,7 +5,7 @@
 /**
  * PR 405 review 2, F2: a URL's query is one organization's state. The class,
  * closed at one boundary (`server/page-context.ts`) and kept closed by the
- * guards below: no page reads its query but through `pageParams`, which hands
+ * guards below: pages use `pageParams` or `pageParamsWithContext`, which hand
  * over nothing unless the URL was drawn for the organization the session acts
  * for; and every URL the portal draws with a query is bound to it.
  */
@@ -22,8 +22,10 @@ Object.assign(process.env, {
 });
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { pageContext, pageHref, pageParams } =
+const { pageContext, pageHref, pageParams, pageParamsWithContext, releaseTokenOf } =
   require('./page-context') as typeof import('./page-context');
+const { RELEASE_QUERY } =
+  require('@/lib/release-messages') as typeof import('@/lib/release-messages');
 const { CONTEXT_PARAM, contextHref, withContext } =
   require('@/lib/page-context') as typeof import('@/lib/page-context');
 const { actingAccessToken } =
@@ -63,9 +65,39 @@ describe('the boundary', () => {
     });
   });
 
+  it('distinguishes a bare path from a valid tag alone even with identical empty params', async () => {
+    expect(await pageParamsWithContext(inA, {})).toEqual({ kind: 'bare', params: {} });
+    expect(await pageParamsWithContext(inA, { [CONTEXT_PARAM]: pageContext(inA) })).toEqual({
+      kind: 'valid',
+      params: {},
+    });
+  });
+
+  it('keeps the release token private to the validated params object', async () => {
+    const query = {
+      ...drawnInA,
+      [CONTEXT_PARAM]: pageContext(inA),
+      [RELEASE_QUERY]: ['sample-first', 'sample-second'],
+    };
+    const result = await pageParamsWithContext(inA, Promise.resolve(query));
+    expect(result).toEqual({
+      kind: 'valid',
+      params: { cursor: 'DRV_ZZZZ', warehouse: 'WHS_1', flash: 'token' },
+    });
+    expect(releaseTokenOf(result.params)).toBe('sample-first');
+    expect(releaseTokenOf({ ...result.params })).toBeUndefined();
+  });
+
+  it('discards all untagged query state without reporting a stale tag', async () => {
+    const query = { cursor: 'DRV_ZZZZ', [RELEASE_QUERY]: 'sample-outcome' };
+    const result = await pageParamsWithContext(inB, query);
+    expect(result).toEqual({ kind: 'bare', params: {} });
+    expect(releaseTokenOf(result.params)).toBeUndefined();
+    expect(await pageParams(inB, query)).toEqual({});
+  });
+
   it.each([
     ['drawn for another organization', () => pageContext(inA)],
-    ['with no tag', () => undefined],
     ['with a tag that is not one', () => 'x'.repeat(16)],
     // R3: the tag's length in characters, not in bytes — never a page error.
     ['with a non-ASCII tag of the same length', () => 'é'.repeat(16)],
@@ -79,10 +111,14 @@ describe('the boundary', () => {
     ['with a tag that is empty', () => ''],
     ['with a tag holding a NUL', () => `${pageContext(inB).slice(0, 15)}\0`],
     ['with the tag twice', () => [pageContext(inB), pageContext(inB)]],
+    ['with both organizations’ tags', () => [pageContext(inB), pageContext(inA)]],
   ])(
     'hands it nothing for a URL %s: every cursor, filter and confirmation reset before any read',
     async (_label, tag) => {
-      const query = { ...drawnInA, [CONTEXT_PARAM]: tag() };
+      const query = { ...drawnInA, [CONTEXT_PARAM]: tag(), [RELEASE_QUERY]: 'sample-outcome' };
+      const result = await pageParamsWithContext(inB, Promise.resolve(query));
+      expect(result).toEqual({ kind: 'rejected', params: {} });
+      expect(releaseTokenOf(result.params)).toBeUndefined();
       expect(await pageParams(inB, Promise.resolve(query))).toEqual({});
     },
   );
@@ -98,6 +134,7 @@ describe('the boundary', () => {
   it('refuses a session whose organization cannot be told — before anything is read', async () => {
     const untold = { ...inA, accessToken: actingAccessToken(A, []) };
     expect(() => pageContext(untold)).toThrow();
+    await expect(pageParamsWithContext(untold, {})).rejects.toThrow();
     await expect(pageParams(untold, Promise.resolve({}))).rejects.toThrow();
   });
 
@@ -139,13 +176,14 @@ describe('no page reads its query but through the boundary', () => {
   const UNBOUND = new Set(['app/login/page.tsx', 'app/account/recovery/page.tsx']);
   const pages = files.filter(({ file }) => file.endsWith('page.tsx') && !UNBOUND.has(file));
 
-  it('every page with a query reads it with `pageParams(session, searchParams)` and nothing else', () => {
+  it('every page with a query hands it to a page context helper exactly once', () => {
     const readers = pages.filter(({ text }) => /\bsearchParams\b/.test(text));
     expect(readers.length).toBeGreaterThanOrEqual(27);
     for (const { file, text } of readers) {
       const uses = text.match(/\bsearchParams\b/g)?.length ?? 0;
       // The prop itself (destructured, typed) and the one hand-over.
-      const handed = text.match(/pageParams\(session, searchParams\)/g)?.length ?? 0;
+      const handed =
+        text.match(/\bpageParams(?:WithContext)?\(session, searchParams\)/g)?.length ?? 0;
       expect({ file, handed }).toEqual({ file, handed: 1 });
       expect({
         file,
