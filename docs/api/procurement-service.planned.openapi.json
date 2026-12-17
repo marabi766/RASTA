@@ -924,11 +924,19 @@
         },
         "responses": {
           "201": {
-            "description": "The policy",
+            "description": "Draft receipt. An authorized replay returns the original receipt even after submission. Use the scoped GET for the current policy.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Policy"
+                  "$ref": "#/components/schemas/PolicyCommandReceipt"
+                },
+                "examples": {
+                  "firstExecution": {
+                    "value": { "id": "POP_00000000000000000000000001", "version": 1 }
+                  },
+                  "identicalReplay": {
+                    "value": { "id": "POP_00000000000000000000000001", "version": 1 }
+                  }
                 }
               }
             }
@@ -1070,11 +1078,19 @@
         },
         "responses": {
           "200": {
-            "description": "The policy",
+            "description": "Submission receipt. An authorized replay returns the original receipt. Submission does not grant approval. Use the scoped GET for the current policy.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Policy"
+                  "$ref": "#/components/schemas/PolicyCommandReceipt"
+                },
+                "examples": {
+                  "firstExecution": {
+                    "value": { "id": "POP_00000000000000000000000001", "version": 2 }
+                  },
+                  "identicalReplay": {
+                    "value": { "id": "POP_00000000000000000000000001", "version": 2 }
+                  }
                 }
               }
             }
@@ -2581,6 +2597,22 @@
                 }
               }
             }
+          }
+        }
+      },
+      "PolicyCommandReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "version"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^POP_[0-9A-HJKMNP-TV-Z]{26}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Row version produced by this command, distinct from the policy sequence."
           }
         }
       },
