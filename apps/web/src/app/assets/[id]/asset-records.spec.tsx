@@ -427,7 +427,7 @@ describe('fixture comparison', () => {
   const styles = document.createElement('style');
   beforeAll(async () => {
     const result = await postcss([tailwind({ optimize: true })]).process(
-      '@tailwind utilities source(none); @source "./AssetRecords.tsx";',
+      '@tailwind utilities source(none); @source "./AssetRecords.tsx"; @source "./AssetRecordsPolicyLookup.tsx";',
       { from: __filename },
     );
     // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
@@ -460,6 +460,118 @@ describe('fixture comparison', () => {
 
     const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
     const matched = another(1, { verification: { ...fixture, result: 'MATCH' } });
+
+    describe('exact policy number lookup', () => {
+      const later = another(2, {
+        policyNumber: 'POL-007',
+        insurerName: 'بیمهٔ نمونه الف',
+        validTo: '2027-01-11T08:00:00Z',
+        verification: { ...fixture, result: 'MISMATCH', mismatchedFields: ['insurerName'] },
+      });
+      const sooner = another(3, {
+        policyNumber: later.policyNumber,
+        insurerName: 'بیمهٔ نمونه ب',
+        verification: { ...fixture, result: 'UNAVAILABLE' },
+      });
+      const longer = another(4, {
+        policyNumber: 'POL-0070',
+        verification: later.verification,
+      });
+      const history = ok([later, longer, sooner]);
+      const section = () => within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const input = (): HTMLElement =>
+        section().getByRole('searchbox', { name: 'جست‌وجوی شمارهٔ کامل بیمه‌نامه' });
+      const search = (value: string): void => {
+        fireEvent.change(input(), { target: { value } });
+      };
+
+      it('keeps duplicate insurers distinct in history and in expiry order without submitting the number', () => {
+        render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
+        expect(input()).not.toHaveAttribute('name');
+        expect(input().closest('form')).toBeNull();
+        const url = window.location.href;
+        search('  POL-۰۰۷ ');
+        expect(
+          section()
+            .getAllByRole('listitem')
+            .map((row) => row.textContent),
+        ).toEqual([
+          expect.stringContaining(later.insurerName),
+          expect.stringContaining(sooner.insurerName),
+        ]);
+        fireEvent.click(section().getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' }));
+        search('POL-007');
+        const cards = section().getAllByRole('listitem');
+        expect(cards).toHaveLength(2);
+        [sooner, later].forEach((item, index) => {
+          const card = within(cards[index]!);
+          expect(card.getByText(item.insurerName)).toBeVisible();
+          expect(card.getByText('شخص ثالث')).toBeVisible();
+          expect(card.getByText(formatJalaliDateTime(item.validTo))).toBeVisible();
+          expect(card.getByRole('link')).toHaveAttribute(
+            'href',
+            `/assets/AST-TEST?renewalPolicyId=${item.id}&ctx=pinned#insurance-quotes`,
+          );
+        });
+        expect(window.location.href).toBe(url);
+      });
+
+      it('keeps verification filters through absent matches and clearing', () => {
+        render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
+        const mismatch = section().getByRole('radio', { name: 'مغایرت با نمونه (۲)' });
+        fireEvent.click(mismatch);
+        for (const value of ['POL-00', 'pol-007', 'POL007', 'POL-7', 'missing']) {
+          search(value);
+          expect(section().getByRole('status')).toHaveTextContent(
+            'بیمه‌نامه‌ای با این شماره پیدا نشد',
+          );
+          expect(section().queryByRole('listitem')).toBeNull();
+          expect(section().queryByRole('link')).toBeNull();
+        }
+        search(later.policyNumber);
+        expect(mismatch).toBeChecked();
+        expect(mismatch).toHaveAccessibleName('مغایرت با نمونه (۱)');
+        expect(section().getByRole('listitem')).toHaveTextContent(later.insurerName);
+        fireEvent.click(section().getByRole('button', { name: 'پاک کردن جست‌وجو' }));
+        expect(input()).toHaveValue('');
+        expect(input()).toHaveFocus();
+        expect(mismatch).toBeChecked();
+        expect(section().getAllByRole('listitem')).toHaveLength(2);
+        fireEvent.click(section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }));
+        search(sooner.policyNumber);
+        expect(section().getByRole('listitem')).toHaveTextContent(sooner.insurerName);
+      });
+
+      it('resets the query when the asset or pinned context changes', () => {
+        const props = { ...renewalProps, policies: history, renewal: undefined };
+        const { rerender } = render(<AssetRecords {...props} />);
+        for (const links of [
+          { ...quoteLinks, assetId: 'AST-OTHER' },
+          { assetId: 'AST-OTHER', context: 'other' },
+        ]) {
+          search(longer.policyNumber);
+          rerender(<AssetRecords {...props} quoteLinks={links} />);
+          expect(input()).toHaveValue('');
+          expect(section().getAllByRole('listitem')).toHaveLength(3);
+        }
+      });
+
+      it('resets read-only histories without exposing actions or withheld amounts', () => {
+        const props = { inspections: ok([]), now: NOW };
+        const hiddenAmounts = { premiumMinor: null, insuredValueMinor: null };
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([renewal, another(5, hiddenAmounts)])} />,
+        );
+        search('POL-TEST-5');
+        expect(section().getByRole('listitem')).toHaveAttribute('data-policy-number', 'POL-TEST-5');
+        expect(section().queryByRole('link')).toBeNull();
+        expect(section().queryByText('حق بیمه')).toBeNull();
+        expect(section().queryByText('سرمایهٔ بیمه')).toBeNull();
+        rerender(<AssetRecords {...props} policies={ok([another(6, {})])} />);
+        expect(input()).toHaveValue('');
+        expect(section().getByRole('listitem')).toHaveAttribute('data-policy-number', 'POL-TEST-6');
+      });
+    });
 
     it('separates fixture issues while preserving explanations, history and renewal eligibility', () => {
       const mismatch = another(2, {

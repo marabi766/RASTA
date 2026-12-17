@@ -33,6 +33,7 @@ import {
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
+import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import { InsuranceReview } from './InsuranceReview';
 
 /**
@@ -218,34 +219,6 @@ function renewalLink(
   );
 }
 
-function PolicyView({
-  value,
-  label,
-  count,
-}: {
-  value: 'all' | 'ready' | 'mismatch' | 'unavailable';
-  label: string;
-  count: number;
-}): ReactNode {
-  const id = `policies-${value}`;
-  return (
-    <label htmlFor={id} className="flex min-h-11 cursor-pointer items-center gap-2">
-      <input
-        id={id}
-        type="radio"
-        name="policy-view"
-        value={value}
-        aria-labelledby={`${id}-label`}
-        className={value}
-        defaultChecked={value === 'all'}
-      />
-      <span id={`${id}-label`}>
-        {label} ({fa(count)})
-      </span>
-    </label>
-  );
-}
-
 function PolicyList({
   policies,
   now,
@@ -284,192 +257,119 @@ function PolicyList({
     });
   // A missing legacy result says nothing about fixture availability.
   const hasVerification = policies.some((policy) => policy.verification !== undefined);
-  const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
-  const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
-  const policyItems = (items: typeof rows, view: 'history' | 'ready'): ReactNode => (
-    <>
-      {items.map(({ policy, link, mismatch, unavailable }) => {
-        const window =
-          policy.status === 'ACTIVE'
-            ? validityWindowOf(policy.validFrom, policy.validTo, now)
-            : policy.status;
-        const badge =
-          window === 'CANCELLED' ? { status: 'CANCELLED', label: 'لغوشده' } : WINDOW_BADGE[window];
-        const reason =
-          window === 'EXPIRED' && policy.renewalOpensAt
-            ? 'EXPIRED'
-            : policy.renewalUnavailableReason;
-        const blockers =
-          showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
-        // Historical owners' records can also be past validTo. Require the service decision.
-        const newSaleHref =
-          quoteLinks &&
-          window === 'EXPIRED' &&
-          policy.coverage === 'THIRD_PARTY' &&
-          policy.renewalEligible === false &&
-          policy.renewalUnavailableReason === 'EXPIRED'
-            ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)
-            : undefined;
-        return (
-          <li
-            key={policy.id}
-            data-policy-number={policy.policyNumber}
-            data-mismatch={hasVerification ? mismatch : undefined}
-            data-unavailable={hasVerification ? unavailable : undefined}
-            data-renewal-ready={quoteLinks ? link !== null : undefined}
-            data-window={window}
-            className="flex flex-col gap-3 rounded-lg border border-border p-4"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm text-content-muted">وضعیت بر اساس سوابق</span>
-              <StatusBadge status={badge.status} label={badge.label} />
-              <span className="font-medium text-content">{policy.insurerName}</span>
-              <Identifier>{policy.policyNumber}</Identifier>
-            </div>
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
-              {view === 'ready' ? (
-                <>
-                  <Pair term="زمان باقی‌مانده از پوشش">
-                    <strong>{remainingCoverage(policy.validTo, now)}</strong>
-                  </Pair>
-                  <Pair term="دورهٔ بیمه‌نامه">
-                    <PolicyPeriod policy={policy} />
-                  </Pair>
-                </>
-              ) : (
+  const policyItems = (items: typeof rows, view: 'history' | 'ready') =>
+    items.map(({ policy, link, mismatch, unavailable }) => {
+      const window =
+        policy.status === 'ACTIVE'
+          ? validityWindowOf(policy.validFrom, policy.validTo, now)
+          : policy.status;
+      const badge =
+        window === 'CANCELLED' ? { status: 'CANCELLED', label: 'لغوشده' } : WINDOW_BADGE[window];
+      const reason =
+        window === 'EXPIRED' && policy.renewalOpensAt ? 'EXPIRED' : policy.renewalUnavailableReason;
+      const blockers =
+        showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
+      // Historical owners' records can also be past validTo. Require the service decision.
+      const newSaleHref =
+        quoteLinks &&
+        window === 'EXPIRED' &&
+        policy.coverage === 'THIRD_PARTY' &&
+        policy.renewalEligible === false &&
+        policy.renewalUnavailableReason === 'EXPIRED'
+          ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)
+          : undefined;
+      const item = (
+        <li
+          data-policy-number={policy.policyNumber}
+          data-mismatch={hasVerification ? mismatch : undefined}
+          data-unavailable={hasVerification ? unavailable : undefined}
+          data-renewal-ready={quoteLinks ? link !== null : undefined}
+          data-window={window}
+          className="flex flex-col gap-3 rounded-lg border border-border p-4"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-content-muted">وضعیت بر اساس سوابق</span>
+            <StatusBadge status={badge.status} label={badge.label} />
+            <span className="font-medium text-content">{policy.insurerName}</span>
+            <Identifier>{policy.policyNumber}</Identifier>
+          </div>
+          <dl className="grid gap-3 sm:grid-cols-2">
+            <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
+            {view === 'ready' ? (
+              <>
+                <Pair term="زمان باقی‌مانده از پوشش">
+                  <strong>{remainingCoverage(policy.validTo, now)}</strong>
+                </Pair>
                 <Pair term="دورهٔ بیمه‌نامه">
-                  {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
-                  {window === 'CURRENT' ? (
-                    <span className="block text-content-muted">
-                      {daysWording(policy.daysUntilExpiry)}
-                    </span>
-                  ) : null}
+                  <PolicyPeriod policy={policy} />
                 </Pair>
-              )}
-              <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
-              {policy.verification ? (
-                <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
-              ) : null}
-              {showRenewalDetails && reason ? (
-                <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">
-                  {RENEWAL_REASON[reason]}
-                </Pair>
-              ) : null}
-              {blockers.length > 0 ? (
-                <Pair term="بیمه‌نامه‌های مانع تمدید">
-                  <ul
-                    dir="rtl"
-                    aria-label="بیمه‌نامه‌های مانع تمدید"
-                    className="flex flex-col gap-2"
-                  >
-                    {blockers.map((blocker) => (
-                      <li key={blocker.id} className="flex flex-col gap-1">
-                        <span>
-                          شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
-                        </span>
-                        <PolicyPeriod policy={blocker} />
-                      </li>
-                    ))}
-                  </ul>
-                </Pair>
-              ) : null}
-              {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
-                <Pair term="آغاز بازهٔ بررسی تمدید">
-                  <time dateTime={policy.renewalOpensAt}>
-                    <Identifier>{formatJalaliDateTime(policy.renewalOpensAt)}</Identifier>
-                  </time>{' '}
-                  به وقت تهران
-                </Pair>
-              ) : null}
-              {policy.premiumMinor !== null ? (
-                <Pair term="حق بیمه">{formatMoney(policy.premiumMinor)}</Pair>
-              ) : null}
-              {policy.insuredValueMinor !== null ? (
-                <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
-              ) : null}
-            </dl>
-            {link}
-            {newSaleHref ? (
-              <a
-                className="self-start text-sm font-medium underline underline-offset-4"
-                aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
-                href={newSaleHref}
-              >
-                مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
-              </a>
+              </>
+            ) : (
+              <Pair term="دورهٔ بیمه‌نامه">
+                {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
+                {window === 'CURRENT' ? (
+                  <span className="block text-content-muted">
+                    {daysWording(policy.daysUntilExpiry)}
+                  </span>
+                ) : null}
+              </Pair>
+            )}
+            <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
+            {policy.verification ? (
+              <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
             ) : null}
-          </li>
-        );
-      })}
-    </>
-  );
-  const list = (
-    <ul
-      className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden ${
-        mismatchCount === 0
-          ? 'peer-has-[.mismatch:checked]:hidden'
-          : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
-      } ${
-        unavailableCount === 0
-          ? 'peer-has-[.unavailable:checked]:hidden'
-          : 'peer-has-[.unavailable:checked]:[&>li[data-unavailable=false]]:hidden'
-      }`}
-      data-testid="policy-list"
-    >
-      {policyItems(rows, 'history')}
-    </ul>
-  );
-  if (!quoteLinks && !hasVerification) return list;
-  const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
+            {showRenewalDetails && reason ? (
+              <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">{RENEWAL_REASON[reason]}</Pair>
+            ) : null}
+            {blockers.length > 0 ? (
+              <Pair term="بیمه‌نامه‌های مانع تمدید">
+                <ul dir="rtl" aria-label="بیمه‌نامه‌های مانع تمدید" className="flex flex-col gap-2">
+                  {blockers.map((blocker) => (
+                    <li key={blocker.id} className="flex flex-col gap-1">
+                      <span>
+                        شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
+                      </span>
+                      <PolicyPeriod policy={blocker} />
+                    </li>
+                  ))}
+                </ul>
+              </Pair>
+            ) : null}
+            {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
+              <Pair term="آغاز بازهٔ بررسی تمدید">
+                <time dateTime={policy.renewalOpensAt}>
+                  <Identifier>{formatJalaliDateTime(policy.renewalOpensAt)}</Identifier>
+                </time>{' '}
+                به وقت تهران
+              </Pair>
+            ) : null}
+            {policy.premiumMinor !== null ? (
+              <Pair term="حق بیمه">{formatMoney(policy.premiumMinor)}</Pair>
+            ) : null}
+            {policy.insuredValueMinor !== null ? (
+              <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
+            ) : null}
+          </dl>
+          {link}
+          {newSaleHref ? (
+            <a
+              className="self-start text-sm font-medium underline underline-offset-4"
+              aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
+              href={newSaleHref}
+            >
+              مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
+            </a>
+          ) : null}
+        </li>
+      );
+      return { id: policy.id, number: policy.policyNumber, mismatch, unavailable, item };
+    });
   return (
-    <>
-      <fieldset dir="rtl" className="peer flex flex-wrap gap-x-5 gap-y-2 text-sm text-content">
-        <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
-        <PolicyView value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
-        {quoteLinks ? (
-          <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={ready.length} />
-        ) : null}
-        {hasVerification ? (
-          <>
-            <PolicyView value="mismatch" label="مغایرت با نمونه" count={mismatchCount} />
-            <PolicyView
-              value="unavailable"
-              label="اطلاعات نمونه در دسترس نیست"
-              count={unavailableCount}
-            />
-          </>
-        ) : null}
-      </fieldset>
-      {ready.length > 0 ? (
-        <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
-          <h3 className="mb-3 font-medium text-content" id="renewal-order">
-            تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا
-          </h3>
-          <ol aria-labelledby="renewal-order" className="flex flex-col gap-4">
-            {policyItems(ready, 'ready')}
-          </ol>
-        </div>
-      ) : quoteLinks ? (
-        <div className="hidden peer-has-[.ready:checked]:block">
-          <EmptyState
-            title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"
-            description={resetHint}
-          />
-        </div>
-      ) : null}
-      {hasVerification && mismatchCount === 0 ? (
-        <div className="hidden peer-has-[.mismatch:checked]:block">
-          <EmptyState title="مغایرتی با نمونه گزارش نشده است" description={resetHint} />
-        </div>
-      ) : null}
-      {hasVerification && unavailableCount === 0 ? (
-        <div className="hidden peer-has-[.unavailable:checked]:block">
-          <EmptyState title="موردی از نبود اطلاعات نمونه گزارش نشده است" description={resetHint} />
-        </div>
-      ) : null}
-      {list}
-    </>
+    <AssetRecordsPolicyLookup
+      history={policyItems(rows, 'history')}
+      renewals={quoteLinks ? policyItems(ready, 'ready') : null}
+      hasVerification={hasVerification}
+    />
   );
 }
 
@@ -660,6 +560,11 @@ export function AssetRecords({
         >
           {policies.kind === 'OK' ? (
             <PolicyList
+              key={
+                quoteLinks
+                  ? JSON.stringify([quoteLinks.context, quoteLinks.assetId])
+                  : policies.data[0]?.id
+              }
               policies={policies.data}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
