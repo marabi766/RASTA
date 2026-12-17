@@ -359,6 +359,30 @@ describe('audit route with the user authentication guard', () => {
 });
 
 describe('provincial module selection over HTTP', () => {
+  it('keeps seller eligibility internal while forwarding public supplier reads', async () => {
+    const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+    const api = request(`http://127.0.0.1:${port}`);
+    for (const target of [
+      '/v1/suppliers/order-eligibility',
+      '/v1/suppliers/ORDER-ELIGIBILITY/?organizationId=ORG_B',
+      '/v1/suppliers/%6Frder%2Deligibility',
+      '/v1/suppliers/order-eligibility/ORG_A',
+    ]) {
+      for (const caller of ['A', 'B', 'ANON']) {
+        await api
+          .get(target)
+          .set('x-test-caller', caller)
+          .expect(404)
+          .expect(({ body }) => expect(body.code).toBe('NOT_FOUND'));
+        await api.head(target).set('x-test-caller', caller).expect(404);
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    await api.get('/v1/suppliers/qualified').set('x-test-caller', 'A').expect(200);
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_A']);
+  });
+
   describe('asset quotes with insurance enabled upstream', () => {
     const path = '/v1/assets/A1/insurance-quotes';
     const quotes = [{ id: 'Q1' }];

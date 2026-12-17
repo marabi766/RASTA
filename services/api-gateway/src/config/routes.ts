@@ -286,6 +286,18 @@ export function resolveRoute(path: string): RouteRule | undefined {
   const segment = path.replace(/^\/+/, '').split('/')[0];
   if (!segment) return undefined;
 
+  // Only marketplace can derive the seller from locked offers. Never forward a
+  // caller-selected eligibility lookup under the public suppliers prefix.
+  if (segment === 'suppliers') {
+    try {
+      if (/^\/*suppliers\/+order-eligibility(?:\/|$)/i.test(decodeURIComponent(path))) {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
   return ROUTES.find((route) => route.prefix === segment);
 }
 
