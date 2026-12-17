@@ -1,5 +1,11 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { isWithin, legacyParse } from '@rasta/contracts';
+import {
+  isWithin,
+  legacyParse,
+  orderReviewReceiptMessage,
+  orderReviewReceiptSchema,
+} from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { normalizePersianText, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -17,7 +23,7 @@ import {
 } from '@/lib/order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import type { WebSession } from './session';
@@ -450,6 +456,25 @@ export const ORDER_COMMAND_FIELD_MAPPING: FieldMapping<OrderCommandField> = {
   },
 };
 
+function reviewConfirmation(
+  session: WebSession,
+  orderId: string,
+  submissionId: string,
+  body: OrderCommandRequest['body'],
+): z.ZodType<{ id: string }> {
+  const buyer = actingOrganizationId(session);
+  return orderReviewReceiptSchema
+    .refine((review) => {
+      if (buyer === null || review.rating !== body.rating) return false;
+      const expected = createHmac('sha256', session.accessToken)
+        .update(orderReviewReceiptMessage(buyer, orderId, submissionId, body, review))
+        .digest('base64url');
+      const actual = Buffer.from(review.receiptProof);
+      return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export function issueOrderCommand(
   session: WebSession,
   orderId: string,
@@ -461,9 +486,10 @@ export function issueOrderCommand(
     path: `/v1/orders/${encodeURIComponent(orderId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    // Every command answers with the order, except `reviews`, which answers
-    // with the review. Both carry an `id`, which is all a redirect needs.
-    schema: z.object({ id: z.string() }),
+    schema:
+      request.command === 'REVIEW'
+        ? reviewConfirmation(session, orderId, submissionId, request.body)
+        : z.object({ id: z.string() }),
     mapping: ORDER_COMMAND_FIELD_MAPPING,
     fetchImpl,
   });

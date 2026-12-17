@@ -1,6 +1,6 @@
 import type { INestApplication } from '@nestjs/common';
 import type { OpenAPIObject } from '@nestjs/swagger';
-import { apiErrorSchema } from '@rasta/contracts';
+import { apiErrorSchema, orderReviewReceiptSchema } from '@rasta/contracts';
 import {
   applyOperationSecurity,
   INTERNAL_TOKEN_SCHEME,
@@ -298,7 +298,12 @@ export function enrichOpenApiDocument(
             : successStatus(method);
       operation.responses[success] = {
         description: 'Success',
-        content: { 'application/json': { schema: {} } },
+        content: {
+          'application/json': {
+            schema:
+              key === 'POST /v1/orders/{id}/reviews' ? toJsonSchema(orderReviewReceiptSchema) : {},
+          },
+        },
       };
 
       for (const status of ERRORS[key] ?? []) {

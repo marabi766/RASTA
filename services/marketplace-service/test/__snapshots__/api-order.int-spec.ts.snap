@@ -69,7 +69,30 @@ exports[`order API POST /v1/orders/:id/reviews publishes the registered review O
       "201": {
         "content": {
           "application/json": {
-            "schema": {},
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "pattern": "^REV_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+                  "type": "string",
+                },
+                "rating": {
+                  "maximum": 5,
+                  "minimum": 1,
+                  "type": "integer",
+                },
+                "receiptProof": {
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "id",
+                "rating",
+                "receiptProof",
+              ],
+              "type": "object",
+            },
           },
         },
         "description": "Success",

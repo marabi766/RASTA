@@ -169,7 +169,10 @@ function resolveGatewayTarget(
   if (rebase) base.pathname = mount + '/';
   const resolved = new URL(rebase ? '.' + applicationPath : applicationPath, base);
   const { pathname, search } = resolved;
-  if (resolved.origin !== base.origin || (pathname !== mount && !pathname.startsWith(mount + '/'))) {
+  if (
+    resolved.origin !== base.origin ||
+    (pathname !== mount && !pathname.startsWith(mount + '/'))
+  ) {
     throw new GatewayOriginError(resolved.origin);
   }
 
@@ -436,6 +439,15 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
       response.status < 500 ? await readProblem(response, deadlineAt) : null,
       parseRetryAfter(response.headers.get('retry-after')),
     );
+  }
+
+  if (
+    method === 'POST' &&
+    /^\/v1\/orders\/[^/]+\/reviews$/i.test(route) &&
+    response.status !== 201
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }
 
   // `204 No Content` is a success with nothing to parse, and the platform

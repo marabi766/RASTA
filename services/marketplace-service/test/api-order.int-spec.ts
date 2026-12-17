@@ -1285,18 +1285,20 @@ describe('order API', () => {
       );
 
       const reviewKey = apiKey('api-review');
+      const reviewer = buyer(buyerOrg);
       const review = await request(http)
         .post(`/v1/orders/${order.body.id}/reviews`)
-        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+        .set('authorization', `Bearer ${reviewer}`)
         .set('idempotency-key', reviewKey)
         .send({ rating: 4, qualityRating: 2, comment: 'تحویل به‌موقع' })
         .expect(201);
 
       expect(review.body.rating).toBe(4);
+      expect(review.body.receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
       const replay = await request(http)
         .post(`/v1/orders/${order.body.id}/reviews`)
-        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+        .set('authorization', `Bearer ${reviewer}`)
         .set('idempotency-key', reviewKey)
         .send({ rating: 4, qualityRating: 2, comment: 'تحویل به‌موقع' })
         .expect(201);

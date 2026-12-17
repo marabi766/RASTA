@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -160,7 +160,121 @@ reviewedParts.each([
   expect(result.kind).toBe('UNKNOWN_OUTCOME');
 });
 
-it('does not send an order when parts is disabled', async () => {
+describe('parts review confirmation', () => {
+  const body = { rating: 4, qualityRating: 3, comment: 'تحویل به‌موقع' };
+  const id = 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  const order = receipt.id;
+
+  // Independent wire fixture so a field dropped on both sides still fails.
+  function signed(
+    change: Partial<{
+      org: string;
+      target: string;
+      key: string;
+      token: string;
+      reviewId: string;
+      rating: number;
+      qualityRating: number;
+      comment: string;
+    }> = {},
+  ) {
+    const values = {
+      org: buyer,
+      target: order,
+      key: submission,
+      token: session.accessToken,
+      reviewId: id,
+      ...body,
+      ...change,
+    };
+    const { org, target, key, token, reviewId, rating, qualityRating, comment } = values;
+    const proof = createHmac('sha256', token)
+      .update(
+        JSON.stringify([
+          'rasta:order-review:v1',
+          org,
+          target,
+          key,
+          reviewId,
+          rating,
+          qualityRating,
+          comment,
+        ]),
+      )
+      .digest('base64url');
+    return { id: reviewId, rating, receiptProof: proof };
+  }
+
+  it('confirms only the review id on a matching retry under the pinned buyer', async () => {
+    const { issueOrderCommand } = await import('@/server/orders');
+    const send = gateway(signed());
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await issueOrderCommand(
+        session,
+        order,
+        { command: 'REVIEW', body },
+        submission,
+        send,
+      );
+      expect(result).toEqual({ kind: 'CREATED', data: { id }, correlationId: expect.any(String) });
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [url, init] of send.mock.calls) {
+      expect(String(url).endsWith(`/v1/orders/${order}/reviews`)).toBe(true);
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe(buyer);
+      expect(headers.get('idempotency-key')).toBe(submission);
+      expect(JSON.parse(String(init?.body))).toEqual(body);
+    }
+  });
+
+  it('accepts a rating alone with both optional fields absent', async () => {
+    const { issueOrderCommand } = await import('@/server/orders');
+    const rating = 5;
+    const receiptProof = createHmac('sha256', session.accessToken)
+      .update(
+        JSON.stringify(['rasta:order-review:v1', buyer, order, submission, id, rating, null, null]),
+      )
+      .digest('base64url');
+    const result = await issueOrderCommand(
+      session,
+      order,
+      { command: 'REVIEW', body: { rating } },
+      submission,
+      gateway({ id, rating, receiptProof }),
+    );
+    expect(result).toMatchObject({ kind: 'CREATED', data: { id } });
+  });
+
+  it.each([
+    ['buyer', signed({ org: 'ORG-OTHER' })],
+    ['order', signed({ target: 'ORD_2' })],
+    ['submission', signed({ key: 'sub_BBBBBBBBBBBBBBBBBBBB' })],
+    ['bearer', signed({ token: actingAccessToken('ORG-OTHER') })],
+    ['rating', signed({ rating: 5 })],
+    ['quality rating', signed({ qualityRating: 2 })],
+    ['comment', signed({ comment: 'دیگر' })],
+    ['empty id', signed({ reviewId: '' })],
+    ['unrelated id', signed({ reviewId: order })],
+    ['changed id', { ...signed(), id: 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAX' }],
+    ['missing proof', { id, rating: body.rating }],
+    ['short proof', { ...signed(), receiptProof: 'x' }],
+    ['extra field', { ...signed(), comment: body.comment }],
+    ['wrong status', signed(), 200],
+  ] as const)('leaves the result unknown on %s', async (_label, response, status: number = 201) => {
+    const { issueOrderCommand } = await import('@/server/orders');
+    const result = await issueOrderCommand(
+      session,
+      order,
+      { command: 'REVIEW', body },
+      submission,
+      gateway(response, status),
+    );
+    expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  });
+});
+
+it('does not send an order or review when parts is disabled', async () => {
   const enabled = process.env.RASTA_PROVINCE_PROFILE!;
   try {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
@@ -173,6 +287,16 @@ it('does not send an order when parts is disabled', async () => {
       expect(await placeOrder(session, request, submission, send)).toMatchObject({
         kind: 'FORBIDDEN',
       });
+      const { issueOrderCommand } = await import('@/server/orders');
+      expect(
+        await issueOrderCommand(
+          session,
+          receipt.id,
+          { command: 'REVIEW', body: { rating: 4 } },
+          submission,
+          send,
+        ),
+      ).toMatchObject({ kind: 'FORBIDDEN' });
       expect(send).not.toHaveBeenCalled();
     });
   } finally {

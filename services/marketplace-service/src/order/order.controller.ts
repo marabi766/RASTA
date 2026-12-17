@@ -10,7 +10,8 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import type { OrderReviewReceipt } from '@rasta/contracts';
+import { getOrganizationId, RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import {
   IdempotencyStore,
   requireIdempotencyKey,
@@ -19,6 +20,7 @@ import {
 } from '../shared/idempotency';
 import { OrderSagaClient } from '../temporal/saga.client';
 import { OrderService, type OrderCommand } from './order.service';
+import { ReviewReceipt, type StoredReview } from './review-receipt';
 import {
   cancelOrderSchema,
   confirmReceiptSchema,
@@ -284,16 +286,26 @@ export class OrderController {
     @Param('id') id: string,
     @Body(zodPipe(submitReviewSchema)) dto: SubmitReviewDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+    @Headers() headers?: { authorization?: string },
+  ): Promise<OrderReviewReceipt> {
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
+    const token = headers?.authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated();
+    const receipt = new ReviewReceipt(getOrganizationId(), id, key, dto);
+    const stored = await this.idempotency.run<StoredReview>(
       'POST /v1/orders/:id/reviews',
       key,
       targeted(id, dto),
-      201,
-      (record) => this.orders.submitReview(id, dto, record),
+      HttpStatus.CREATED,
+      async (record) => {
+        const review = await this.orders.submitReview(id, dto, (tx, result) =>
+          record(tx, receipt.bind(result)),
+        );
+        return receipt.bind(review);
+      },
       () => this.orders.assertReplayVisible(id, 'review'),
     );
+    return receipt.confirm(stored, token);
   }
 
   /**

@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
+import { orderReviewReceiptMessage } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { OrderController } from './order.controller';
 import {
@@ -122,8 +123,8 @@ function inMemoryKeyTable() {
 
 /**
  * The domain service, reduced to the one fact these tests need: which order
- * each command actually ran against. Every command answers with the order it
- * was given, as the real one does, and stores that answer through `record` —
+ * each command actually ran against. A review answers with its own id, other
+ * commands with the order. Each stores that answer through `record` —
  * its last argument — in its "transaction" `tx`, as the real one does.
  */
 function recordingOrders(tx: unknown) {
@@ -131,7 +132,10 @@ function recordingOrders(tx: unknown) {
   const answer = (command: string) =>
     jest.fn(async (id: string, ...rest: unknown[]) => {
       ran.push({ command, id });
-      const view = { id, status: `AFTER_${command}` };
+      const view =
+        command === 'submitReview'
+          ? { id: REVIEW_ID, rating: (rest[0] as { rating: number }).rating }
+          : { id, status: `AFTER_${command}` };
       const record = rest[rest.length - 1] as RecordResponse<typeof view> | undefined;
       await record?.(tx as never, view);
       return view;
@@ -188,6 +192,8 @@ function as<T>(organizationId: string, fn: () => Promise<T>, userId?: string): P
 
 /** Generated, not written down: a literal assigned to `KEY` reads as a secret to a scanner. */
 const KEY = `replay-${randomBytes(8).toString('hex')}`;
+const REVIEW_ID = 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+const bearer = { authorization: `Bearer ${randomBytes(32).toString('hex')}` };
 
 /**
  * Each targeted command, with the body a caller sends and the signal its saga
@@ -337,11 +343,101 @@ describe('OrderController — a replay never reaches an order it did not run on'
     const { controller, ran } = setup();
     const review = { rating: 5, comment: 'Delivered on time and as described.' };
 
-    await as(BUYER_ORG, () => controller.review(OWN_ORDER, review, KEY));
+    await as(BUYER_ORG, () => controller.review(OWN_ORDER, review, KEY, bearer));
     await expect(
-      as(BUYER_ORG, () => controller.review(VICTIM_ORDER, review, KEY)),
+      as(BUYER_ORG, () => controller.review(VICTIM_ORDER, review, KEY, bearer)),
     ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
     expect(ran).toEqual([{ command: 'submitReview', id: OWN_ORDER }]);
+  });
+});
+
+describe('review completion', () => {
+  const body = { rating: 4, qualityRating: 3, comment: 'تحویل به‌موقع' };
+
+  it('rechecks the buyer and issues a new proof after refresh without another write', async () => {
+    const { controller, orders, ran, table } = setup();
+    const first = await as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer));
+    const token = randomBytes(32).toString('hex');
+    const replay = await as(BUYER_ORG, () =>
+      controller.review(OWN_ORDER, body, KEY, { authorization: `Bearer ${token}` }),
+    );
+    expect(orders.assertReplayVisible).toHaveBeenCalledWith(OWN_ORDER, 'review');
+    expect(replay).toEqual({
+      id: REVIEW_ID,
+      rating: body.rating,
+      receiptProof: createHmac('sha256', token)
+        .update(orderReviewReceiptMessage(BUYER_ORG, OWN_ORDER, KEY, body, first))
+        .digest('base64url'),
+    });
+    expect(first.receiptProof).not.toEqual(replay.receiptProof);
+    expect([...table.rows.values()][0]!.responseBody).toEqual({
+      id: REVIEW_ID,
+      rating: body.rating,
+      binding: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    const refusal = new Error('Forbidden');
+    orders.assertReplayVisible.mockRejectedValueOnce(refusal);
+    await expect(as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer))).rejects.toBe(
+      refusal,
+    );
+    expect(ran).toHaveLength(1);
+  });
+
+  it('requires a bearer before claiming a key', async () => {
+    const { controller, ran, table } = setup();
+    await expect(
+      as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY)),
+    ).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(ran).toHaveLength(0);
+    expect(table.rows.size).toBe(0);
+  });
+
+  it('rejects a changed rating or caller on a claimed key', async () => {
+    const { controller, ran } = setup();
+    const submit = (rating: number, user?: string) =>
+      as(BUYER_ORG, () => controller.review(OWN_ORDER, { ...body, rating }, KEY, bearer), user);
+    await submit(body.rating);
+    await expect(submit(5)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    await expect(submit(body.rating, 'USR_OTHER')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    expect(ran).toHaveLength(1);
+  });
+
+  it.each([
+    ['buyer', 'ORG_OTHER', OWN_ORDER, KEY, body],
+    ['order', BUYER_ORG, VICTIM_ORDER, KEY, body],
+    ['key', BUYER_ORG, OWN_ORDER, KEY + '-other', body],
+    ['comment', BUYER_ORG, OWN_ORDER, KEY, { ...body, comment: 'دیگر' }],
+    ['quality', BUYER_ORG, OWN_ORDER, KEY, { ...body, qualityRating: 1 }],
+    ['rating', BUYER_ORG, OWN_ORDER, KEY, { ...body, rating: 1 }],
+  ] as const)(
+    'never signs a completion from a different %s',
+    async (_label, org, order, key, dto) => {
+      const other = setup();
+      await as(org, () => other.controller.review(order, dto, key, bearer));
+      const { controller, table, ran } = setup();
+      const submit = () => as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer));
+      await submit();
+      [...table.rows.values()][0]!.responseBody = [...other.table.rows.values()][0]!.responseBody;
+      await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(ran).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { id: '' },
+    { id: 'REV_01ARZ3NDEKTSV4RRFFQ69G5FAX' },
+    { binding: undefined },
+    { rating: 5 },
+  ])('refuses a malformed or unbound replay %j', async (change) => {
+    const { controller, table, ran } = setup();
+    const submit = () => as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer));
+    await submit();
+    const row = [...table.rows.values()][0]!;
+    row.responseBody = { ...(row.responseBody as object), ...change };
+    await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(ran).toHaveLength(1);
   });
 });
 

@@ -24,6 +24,11 @@ export {
 export type { IdPrefix, OrganizationId, UserId, AssetId } from './common/identifiers';
 export { topUpReceiptMessage } from './common/top-up-receipt';
 export { insurancePolicyReceiptMessage } from './common/insurance-policy-receipt';
+export {
+  orderReviewReceiptMessage,
+  orderReviewReceiptSchema,
+  type OrderReviewReceipt,
+} from './common/order-review-receipt';
 
 export {
   DISPLAY_TEXT_PATTERN,
