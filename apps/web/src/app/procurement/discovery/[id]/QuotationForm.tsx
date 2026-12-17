@@ -1,6 +1,8 @@
 'use client';
 
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { formatMoney, toLatinDigits } from '@/lib/format';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { QuotationFields, QuotationReceipt, QuotationResult } from '@/server/rfq-quotation';
@@ -45,6 +47,22 @@ type Operation = 'NEW' | 'REVISE' | 'WITHDRAW';
 const labels = { NEW: 'ارسال پیشنهاد محرمانه', REVISE: 'ثبت نسخه جدید', WITHDRAW: 'انصراف قطعی' };
 type Criteria = readonly { code: string; label: string }[];
 
+type Preview = bigint | null | 'INVALID' | 'OVERFLOW';
+const priceErrors = {
+  INVALID: 'قیمت واحد باید عدد صحیح مثبت، بدون صفر ابتدایی و حداکثر ۱۹ رقمی باشد.',
+  OVERFLOW: 'مبلغ کل پیشنهاد از سقف مجاز بیشتر است. قیمت واحد را کاهش دهید.',
+};
+
+function quotationTotal(value: FormDataEntryValue | null, quantity: number): Preview {
+  if (value === '') return null;
+  if (typeof value !== 'string' || value.length > MAX_AMOUNT_MINOR.toString().length)
+    return 'INVALID';
+  const digits = toLatinDigits(value);
+  if (!/^[1-9][0-9]*$/.test(digits)) return 'INVALID';
+  const total = BigInt(digits) * BigInt(quantity);
+  return total > MAX_AMOUNT_MINOR ? 'OVERFLOW' : total;
+}
+
 export function QuotationForm({
   fields,
   initialReceipt = null,
@@ -59,6 +77,7 @@ export function QuotationForm({
   const [current, setCurrent] = useState<QuotationFields | null>(fields);
   const [receipt, setReceipt] = useState<QuotationReceipt | null>(initialReceipt);
   const [operation, setOperation] = useState<Operation>(initialReceipt ? 'REVISE' : 'NEW');
+  const [total, setTotal] = useState<Preview>(null);
   const [failure, setFailure] = useState<Exclude<QuotationResult, { kind: 'CONFIRMED' }> | null>(
     null,
   );
@@ -67,15 +86,25 @@ export function QuotationForm({
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
   const held = useRef<FormData | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
+  const needsPrice = !retry && operation !== 'WITHDRAW';
   async function send(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (!ready || sending.current || !current) return;
     const post = held.current ?? new FormData(event.currentTarget);
+    // A fresh post must match the preview. A retry reuses only the original sealed draft.
+    if (needsPrice) {
+      const actual = quotationTotal(post.get('unitPriceMinor'), current.totalQuantity);
+      if (typeof actual !== 'bigint' || actual !== total) {
+        setTotal(actual);
+        return;
+      }
+    }
     sending.current = true;
     setPending(true);
     try {
       const result = await submitQuotation(retry ? failure : null, post);
       held.current = result.kind === 'UNCONFIRMED' ? post : null;
+      if (result.kind === 'CONFIRMED' || result.kind === 'UNCONFIRMED') setTotal(null);
       if (result.kind === 'CONFIRMED') {
         setReceipt(result.receipt);
         setCurrent(result.next);
@@ -84,6 +113,7 @@ export function QuotationForm({
       } else setFailure(result);
     } catch {
       held.current = post;
+      setTotal(null);
       setFailure(retry ? failure : { kind: 'UNCONFIRMED', correlationId: '-' });
     } finally {
       sending.current = false;
@@ -122,6 +152,7 @@ export function QuotationForm({
                     value={operation}
                     className={controlClassName}
                     onChange={(event) => {
+                      if (event.target.value === 'WITHDRAW') setTotal(null);
                       setOperation(event.target.value as Operation);
                       setFailure(null);
                     }}
@@ -168,12 +199,16 @@ export function QuotationForm({
                   <Field
                     label="قیمت واحد (ریال)"
                     hint="عدد صحیح مثبت، بدون جداکننده یا اعشار"
+                    error={typeof total === 'string' ? priceErrors[total] : undefined}
                     required
                   >
                     {(control) => (
                       <input
                         {...control}
                         name="unitPriceMinor"
+                        onChange={(event) =>
+                          setTotal(quotationTotal(event.target.value, current.totalQuantity))
+                        }
                         inputMode="numeric"
                         dir="ltr"
                         required
@@ -181,6 +216,14 @@ export function QuotationForm({
                       />
                     )}
                   </Field>
+                  <output aria-live="polite" className="wrap-anywhere empty:hidden">
+                    {typeof total === 'bigint' && (
+                      <>
+                        مبلغ کل پیشنهاد برای {formatCount(current.totalQuantity)} واحد برابر است با{' '}
+                        <bdi>{formatMoney(total)}</bdi>
+                      </>
+                    )}
+                  </output>
                   {criteria.map(({ code, label }) => (
                     <Field
                       key={code}
@@ -241,7 +284,10 @@ export function QuotationForm({
             </Alert>
           )}
           <div>
-            <Button type="submit" disabled={!ready || pending}>
+            <Button
+              type="submit"
+              disabled={!ready || pending || (needsPrice && typeof total !== 'bigint')}
+            >
               {pending ? 'در حال ارسال…' : retry ? 'تکرار همان درخواست' : labels[operation]}
             </Button>
           </div>
