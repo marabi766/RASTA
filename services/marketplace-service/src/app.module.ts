@@ -149,13 +149,14 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
 
     {
       provide: ReturnMirrorConsumer,
-      inject: [ENV, LOGGER, PrismaService, ReturnRepository, EventPublisher],
+      inject: [ENV, LOGGER, PrismaService, ReturnRepository, EventPublisher, RETURN_GOODS_OWNER],
       useFactory: (
         env: MarketplaceEnv,
         logger: Logger,
         prisma: PrismaService,
         repository: ReturnRepository,
         events: EventPublisher,
+        goods: ReturnGoodsClient,
       ) =>
         new ReturnMirrorConsumer(
           // Disabled by default, and refused at startup without an authenticated broker.
@@ -186,6 +187,7 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
           events,
           { partialDispatchAllowed: env.MARKETPLACE_RETURN_PARTIAL_DISPATCH_ALLOWED },
           logger,
+          goods,
         ),
     },
 
