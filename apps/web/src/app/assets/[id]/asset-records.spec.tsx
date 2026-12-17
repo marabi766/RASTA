@@ -1255,6 +1255,72 @@ describe('fixture comparison', () => {
     expect(action).not.toHaveBeenCalled();
   });
 
+  it('compares the selected renewal fixture to its refresh and requires a new selection', async () => {
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+      const { window, offers } = bothAvailable;
+      const { premiumMinor, deductibleMinor } = offers.sampleB;
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'CHANGED',
+          comparisonHref,
+          repricing: {
+            sample: 'sampleB',
+            original: { premiumMinor, deductibleMinor },
+            fresh: { premiumMinor: '9223372036854775807', deductibleMinor: '9223372036854775806' },
+          },
+        });
+      const review = {
+        ...selectable.review,
+        renewalPolicyId: renewal.id,
+        tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+        preview: { current: renewal, window, offers },
+      };
+      const quotes = { ...ok(bothAvailable), review };
+      const { rerender } = render(<AssetRecords {...renewalProps} quotes={quotes} />);
+      const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      const sampleB = { name: 'بیمه‌گر نمونهٔ ب' };
+      fireEvent.click(section.getByRole('radio', sampleB));
+      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+      const name = 'تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ ب در همان دورهٔ پوشش';
+      const table = within(await section.findByRole('table', { name }));
+      const high = '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال';
+      const low = '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال';
+      expect(table.getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+        low,
+        high,
+        '۱ ریال افزایش',
+        high,
+        low,
+        '۱ ریال کاهش',
+      ]);
+      expect(section.queryByRole('status', premiumStatus)).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      expect(section.queryByRole('radio')).toBeNull();
+      expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+        'href',
+        comparisonHref,
+      );
+      rerender(
+        <AssetRecords
+          {...renewalProps}
+          quotes={quotes}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      expect(section.queryByRole('table')).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      fireEvent.click(section.getByRole('radio', sampleB));
+      expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
     const action = jest.mocked(submitInsuranceReview);
