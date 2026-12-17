@@ -67,14 +67,33 @@ function setup() {
   );
   const record = jest.spyOn(insurance, 'recordPolicy');
   const provider = new FixtureNewSaleProvider();
+  const dispatch = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
+  const loseReply = (): void => {
+    simulate.mockImplementationOnce(async (binding) => {
+      await dispatch(binding);
+      return new Promise<never>(() => {});
+    });
+  };
   const lookup = jest.spyOn(provider, 'lookup');
   const store = attemptStore();
   const adapter = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = () => runWithContext(actor, () => adapter.status(command));
-  return { issue, status, asset, policy, insurance, provider, simulate, lookup, record, store };
+  return {
+    issue,
+    status,
+    asset,
+    policy,
+    insurance,
+    provider,
+    simulate,
+    lookup,
+    record,
+    store,
+    loseReply,
+  };
 }
 
 describe('fixture renewal issuance', () => {
@@ -176,6 +195,65 @@ describe('fixture renewal issuance', () => {
       });
     await expect(issue()).rejects.toMatchObject({ status: 422 });
     expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('dispatches once across adapters and reconciles a lost reply only on explicit status', async () => {
+    const { issue, insurance, store, provider, simulate, lookup, record, loseReply } = setup();
+    loseReply();
+    const peer = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const both = Promise.all([issue(), runWithContext(actor, () => peer.issue(command))]);
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(both).resolves.toEqual([unverified, unverified]);
+
+    const restarted = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
+    await expect(runWithContext(actor, () => restarted.issue(command))).resolves.toEqual(
+      unverified,
+    );
+    expect(lookup).not.toHaveBeenCalled();
+    const result = await runWithContext(actor, () => restarted.status(command));
+    expect(result).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    await expect(issue()).resolves.toEqual(result);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('rejects late evidence if the policy expires during reconciliation after restart', async () => {
+    const { issue, insurance, store, provider, simulate, lookup, record, loseReply } = setup();
+    loseReply();
+    const first = issue();
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(first).resolves.toEqual({ status: 'UNVERIFIED' });
+
+    const restarted = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const reconcile = () => runWithContext(actor, () => restarted.status(command));
+    const readReceipt = FixtureNewSaleProvider.prototype.lookup.bind(provider);
+    lookup.mockImplementationOnce(async (binding) => {
+      const receipt = await readReceipt(binding);
+      jest.setSystemTime(expiry);
+      return receipt;
+    });
+    await expect(reconcile()).rejects.toMatchObject({ status: 422 });
+    // Inspect the durable outcome under the original valid review.
+    jest.setSystemTime(now);
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(reconcile()).resolves.toMatchObject({ status: 'SIMULATED' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('withholds cached evidence if ownership changes during the store read', async () => {
+    const { issue, asset, store, simulate } = setup();
+    await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+    const read = store.read.bind(store);
+    jest.spyOn(store, 'read').mockImplementationOnce((request) => {
+      asset.ownershipGeneration++;
+      return read(request);
+    });
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    expect(simulate).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a timeout unverified and blocks provider lookup after expiry', async () => {
