@@ -380,6 +380,20 @@ export class ReturnShipmentService {
     });
   }
 
+  private async lockForMove(
+    tx: ExtendedPrismaClient,
+    organizationId: string,
+    id: string,
+  ): Promise<ReturnShipmentRow> {
+    const locked = await this.shipments.lock(tx, organizationId, id);
+    if (!locked) throw await this.notMovable(tx, organizationId, id);
+    // Never reveal the state of a different shipment or use its keys for subsequent writes.
+    if (locked.organizationId !== organizationId || locked.id !== id) {
+      throw RastaError.notFound('ReturnShipment', id);
+    }
+    return locked;
+  }
+
   // -- receive ------------------------------------------------------------------------------
 
   /** IN_TRANSIT → RECEIVED: the goods arrived at the destination warehouse. They are not stock. */
@@ -392,8 +406,7 @@ export class ReturnShipmentService {
     const correlationId = getContext().correlationId;
 
     return this.runner.run('receive_return_shipment', command.fence, null, async (tx, at) => {
-      const locked = await this.shipments.lock(tx, acting.organizationId, id);
-      if (!locked) throw await this.notMovable(tx, acting.organizationId, id);
+      const locked = await this.lockForMove(tx, acting.organizationId, id);
       if (!canMove(locked.status, 'RECEIVED')) {
         throw refusal(
           'returnShipment',
@@ -497,8 +510,7 @@ export class ReturnShipmentService {
     const correlationId = getContext().correlationId;
 
     return this.runner.run('inspect_return_shipment', command.fence, null, async (tx, at) => {
-      const locked = await this.shipments.lock(tx, acting.organizationId, id);
-      if (!locked) throw await this.notMovable(tx, acting.organizationId, id);
+      const locked = await this.lockForMove(tx, acting.organizationId, id);
       if (!canMove(locked.status, 'INSPECTED')) {
         throw refusal(
           'returnShipment',
@@ -566,8 +578,7 @@ export class ReturnShipmentService {
     const correlationId = getContext().correlationId;
 
     return this.runner.run('resolve_return_shipment', command.fence, null, async (tx, at) => {
-      const locked = await this.shipments.lock(tx, acting.organizationId, id);
-      if (!locked) throw await this.notMovable(tx, acting.organizationId, id);
+      const locked = await this.lockForMove(tx, acting.organizationId, id);
       if (!canMove(locked.status, 'RESOLVED')) {
         throw refusal(
           'returnShipment',
