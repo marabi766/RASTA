@@ -41,9 +41,9 @@ describe('issuing an RFQ', () => {
     jest.restoreAllMocks();
   });
 
-  const rfqRows = (aggregationId: string) =>
+  const rfqRows = (organizationId: string, aggregationId: string) =>
     h.api.prisma.client.$queryRaw<{ id: string }[]>`
-      SELECT id FROM rfq WHERE aggregation_id = ${aggregationId}`;
+      SELECT id FROM rfq WHERE organization_id = ${organizationId} AND aggregation_id = ${aggregationId}`;
 
   /** Nothing of an issue was written: the aggregation as it was, no RFQ, no event. */
   async function nothingIssued(
@@ -52,7 +52,7 @@ describe('issuing an RFQ', () => {
   ) {
     const read = (await client(h.api, buyer(organizationId)).aggregation(aggregation.id)).body;
     expect(read).toMatchObject({ status: 'READY', version: aggregation.version, rfqId: null });
-    expect(await rfqRows(aggregation.id)).toEqual([]);
+    expect(await rfqRows(organizationId, aggregation.id)).toEqual([]);
     expect(await h.events(organizationId, 'RFQ_ISSUED')).toEqual([]);
   }
 
@@ -162,9 +162,58 @@ describe('issuing an RFQ', () => {
     expect([first.status, replay.status, reused.status]).toEqual([201, 201, 409]);
     expect(replay.body).toEqual(first.body);
     expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
-    expect(await rfqRows(aggregation.id)).toHaveLength(1);
+    expect(await rfqRows(organizationId, aggregation.id)).toHaveLength(1);
     expect(await h.events(organizationId, 'RFQ_ISSUED')).toHaveLength(1);
   });
+
+  it.each(['crossed buyer', 'changed quantity'])(
+    'rolls back a %s reread and allows a clean retry and replay under the same key',
+    async (fault) => {
+      const { organizationId, aggregation } = await h.readyAggregation();
+      const admin = h.admin(organizationId);
+      const body = h.issueBody(aggregation);
+      const k = key();
+      const repository = h.api.get(RfqRepository);
+      const read = repository.findRfq.bind(repository);
+      const marker = 'private-cancellation-marker';
+      let failedId = '';
+      jest.spyOn(repository, 'findRfq').mockImplementationOnce(async (id, tx) => {
+        const row = await read(id, tx);
+        if (!row) throw new Error('Missing issue row in test');
+        failedId = row.id;
+        return fault === 'crossed buyer'
+          ? { ...row, organizationId: 'ORG-FOREIGN', cancelReason: marker }
+          : { ...row, totalQuantity: row.totalQuantity + 1 };
+      });
+
+      const failed = await admin.issueRfq(aggregation.id, body, k);
+      expect(failedId).not.toBe('');
+      expect(failed.status).toBe(500);
+      expect(failed.body.code).toBe('INTERNAL_ERROR');
+      expect(failed.text).not.toContain(marker);
+      await nothingIssued(organizationId, aggregation);
+      // The released HTTP claim and the rolled-back issuer proof use separate keys.
+      const claims = await h.api.prisma.client.$queryRaw<{ key: string }[]>`
+        SELECT key FROM idempotency_key
+        WHERE organization_id = ${organizationId} AND key IN (${k}, ${failedId})`;
+      expect(claims).toEqual([]);
+
+      const retry = await admin.issueRfq(aggregation.id, body, k);
+      const replay = await admin.issueRfq(aggregation.id, body, k);
+      expect([retry.status, replay.status]).toEqual([201, 201]);
+      expect(retry.body).toMatchObject({ organizationId, status: 'PUBLISHED', cancelReason: null });
+      expect(retry.body.id).not.toBe(failedId);
+      expect(replay.body).toEqual(retry.body);
+      expect(await rfqRows(organizationId, aggregation.id)).toEqual([{ id: retry.body.id }]);
+      const events = await h.events(organizationId, 'RFQ_ISSUED');
+      expect(events).toHaveLength(1);
+      expect(rfqIssuedPayloadSchema.parse(events[0])).toMatchObject({
+        organizationId,
+        rfqId: retry.body.id,
+        totalQuantity: retry.body.totalQuantity,
+      });
+    },
+  );
 
   it.each([
     [
@@ -368,7 +417,7 @@ describe('issuing an RFQ', () => {
     );
     expect(again.status).toBe(422);
     expect(again.body.details[0].code).toBe('AGGREGATION_NOT_READY');
-    expect(await rfqRows(aggregation.id)).toHaveLength(1);
+    expect(await rfqRows(organizationId, aggregation.id)).toHaveLength(1);
   });
 
   it.each([
@@ -437,7 +486,7 @@ describe('issuing an RFQ', () => {
       const [a, b] = await Promise.all([first, second]);
       expect([a.status, b.status]).toEqual([201, 409]);
       expect(b.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
-      expect(await rfqRows(aggregation.id)).toHaveLength(1);
+      expect(await rfqRows(organizationId, aggregation.id)).toHaveLength(1);
       expect(await h.events(organizationId, 'RFQ_ISSUED')).toHaveLength(1);
     });
 
@@ -460,7 +509,7 @@ describe('issuing an RFQ', () => {
         const a = await first;
         expect([second.status, a.status]).toEqual([201, 409]);
         expect(a.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
-        expect(await rfqRows(aggregation.id)).toEqual([{ id: second.body.id }]);
+        expect(await rfqRows(organizationId, aggregation.id)).toEqual([{ id: second.body.id }]);
       } finally {
         await patient.close();
       }
@@ -480,7 +529,7 @@ describe('issuing an RFQ', () => {
       const [c, i] = await Promise.all([cancel, issue]);
       expect([c.status, i.status]).toEqual([200, 409]);
       expect(i.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
-      expect(await rfqRows(aggregation.id)).toEqual([]);
+      expect(await rfqRows(organizationId, aggregation.id)).toEqual([]);
     });
 
     it('an issue and an aggregation cancel, the issue first: the cancel waits on the lock, then 409 — not the 422 the new status would give', async () => {
@@ -521,7 +570,7 @@ describe('issuing an RFQ', () => {
       const a = await first;
       expect([second.status, a.status]).toEqual([201, 409]);
       expect(a.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
-      expect(await rfqRows(aggregation.id)).toEqual([{ id: second.body.id }]);
+      expect(await rfqRows(organizationId, aggregation.id)).toEqual([{ id: second.body.id }]);
     });
 
     describe('only the aggregation’s own refusals are a lost race (PR-349 r1 F1)', () => {

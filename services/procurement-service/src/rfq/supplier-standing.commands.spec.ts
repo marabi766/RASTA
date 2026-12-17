@@ -1,20 +1,25 @@
 import { randomBytes } from 'node:crypto';
 import { Logger } from '@nestjs/common';
+import { rfqIssuedPayloadSchema } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
-import type { DemandAggregation } from '../generated/prisma';
+import type { DemandAggregation, Rfq } from '../generated/prisma';
 import { QuotationService } from '../quotation/quotation.service';
 import { criteriaDigest } from './dto';
 import { EnvKekProvider } from './key-provider';
+import type { NewRfq } from './rfq.repository';
 import { RfqService } from './rfq.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
 
 const at = '2026-10-22T08:00:00.000Z';
 const later = '2026-10-22T08:00:00.001Z';
 const closing = '2026-10-23T08:00:00.000Z';
-const supplier = 'ORG_SUPPLIER';
-const buyer = 'ORG_BUYER';
+const supplier = 'ORG-SUPPLIER';
+const buyer = 'ORG-BUYER';
+const otherSupplier = 'ORG-ZZZ';
+const aggregationId = 'AGG_01J00000000000000000000001';
+const productId = 'PRD_01J00000000000000000000002';
 const eligible: StandingOfOrganization = {
   organizationId: supplier,
   asOf: at,
@@ -71,11 +76,11 @@ function fixture(
   const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
   jest.spyOn(keys, 'wrap');
   const window = {
-    id: 'AGG_1',
+    id: aggregationId,
     organizationId: buyer,
     version: 1,
     status: 'READY',
-    productId: 'PRD_1',
+    productId,
     totalQuantity: 9n,
     demandIdsSha256: 'a'.repeat(64),
   };
@@ -107,6 +112,8 @@ function fixture(
   const rfqs = {
     invitedRecord: jest.fn(async () => ({ rfq, criteria: rows })),
     insertRfq: jest.fn(),
+    findRfq: jest.fn(),
+    buyerRecord: jest.fn(),
   };
   const memberships = {
     read: async () => ({
@@ -190,7 +197,7 @@ function fixture(
               procurementNature: 'INQUIRY',
               quotationClosingAt: issueDeadline,
               criteria,
-              invitedSupplierOrganizationIds: ['ORG_OTHER', supplier],
+              invitedSupplierOrganizationIds: [otherSupplier, supplier],
             },
             fence,
           );
@@ -234,13 +241,13 @@ function fixture(
 }
 
 it.each([
-  ['tenant', { organizationId: 'ORG_OTHER' }, 'NOT_FOUND'],
+  ['tenant', { organizationId: otherSupplier }, 'NOT_FOUND'],
   ['aggregation', { id: 'AGG_OTHER' }, 'NOT_FOUND'],
   ['product', { productId: 'PRD_OTHER' }, 'INTERNAL_ERROR'],
   ['quantity', { totalQuantity: 88n }, 'INTERNAL_ERROR'],
   ['frozen demands', { demandIdsSha256: 'b'.repeat(64) }, 'INTERNAL_ERROR'],
   ['unfinished digest', { demandIdsSha256: null }, 'CONFLICT'],
-  ['stale foreign window', { organizationId: 'ORG_OTHER', version: 2 }, 'NOT_FOUND'],
+  ['stale foreign window', { organizationId: otherSupplier, version: 2 }, 'NOT_FOUND'],
   ['concurrent cancellation', { status: 'CANCELLED', version: 2 }, 'OPTIMISTIC_LOCK_FAILED'],
 ] as const)(
   'rejects a substituted %s at the issue lock before any writes',
@@ -248,10 +255,138 @@ it.each([
     const f = fixture('issue', {}, { lockWaitMs: 0, lockedChanges });
     await expect(f.run()).rejects.toMatchObject({ code });
     expect(f.fence.hold).toHaveBeenCalledTimes(1);
-    expect(f.demands.lockWindow).toHaveBeenCalledWith(expect.anything(), buyer, 'AGG_1');
+    expect(f.demands.lockWindow).toHaveBeenCalledWith(expect.anything(), buyer, aggregationId);
     f.assertNoWrites();
   },
 );
+
+function issueFixture(header: Partial<Rfq> = {}, record: Partial<Rfq> = {}, invitees?: string[]) {
+  const f = fixture('issue', {}, { lockWaitMs: 0 });
+  let inserted: NewRfq;
+  f.rfqs.insertRfq.mockImplementation((_tx: unknown, input: NewRfq) => {
+    inserted = input;
+  });
+  f.rfqs.findRfq.mockImplementation(() => {
+    const { key, criteria, invitedSupplierOrganizationIds, ...fields } = inserted;
+    return {
+      ...fields,
+      status: 'PUBLISHED',
+      version: 1,
+      closedAt: null,
+      closedBy: null,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReasonCode: null,
+      cancelReason: null,
+      criteriaCount: criteria.length,
+      invitationCount: invitedSupplierOrganizationIds.length,
+      keyId: key.keyId,
+      publicKeyPem: key.publicKeyPem,
+      kekId: key.kekId,
+      wrapNonce: new Uint8Array(key.nonce),
+      wrappedPrivateKey: new Uint8Array(key.ciphertext),
+      wrapTag: new Uint8Array(key.tag),
+      ...header,
+    };
+  });
+  f.rfqs.buyerRecord.mockImplementation((row: Rfq) => {
+    const rfq = { ...row, ...record };
+    const scope = { organizationId: rfq.organizationId, rfqId: rfq.id };
+    return {
+      rfq,
+      criteria: inserted.criteria.map((c, i) => ({ ...scope, ...c, position: i + 1 })),
+      invitations: [...(invitees ?? inserted.invitedSupplierOrganizationIds)]
+        .reverse()
+        .map((supplierOrganizationId) => ({ ...scope, supplierOrganizationId })),
+    };
+  });
+  f.fence.complete.mockImplementation((_tx: unknown, view: unknown) => view);
+  return f;
+}
+
+it('cannot publish or complete a claim when the inserted RFQ is missing', async () => {
+  const f = issueFixture();
+  f.rfqs.findRfq.mockResolvedValueOnce(null);
+  await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.rfqs.buyerRecord).not.toHaveBeenCalled();
+  expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['generated ID', { id: 'RFQ_OTHER' }],
+  ['buyer', { organizationId: 'ORG-FOREIGN' }],
+  ['foreign receipt', { organizationId: 'ORG-FOREIGN', cancelReason: 'private-marker' }],
+  ['aggregation', { aggregationId: 'AGG_OTHER' }],
+  ['issuer', { issuedBy: 'USR_OTHER' }],
+  ['correlation', { issuedCorrelationId: 'other' }],
+  ['issue time', { issuedAt: new Date(later) }],
+  ['state', { status: 'CANCELLED' }],
+  ['version', { version: 2 }],
+  ['close', { closedAt: new Date(later) }],
+  ['cancellation', { cancelledBy: 'USR_OTHER' }],
+  ['private reason', { cancelReason: 'private-marker' }],
+  ['product', { productId: 'PRD_OTHER' }],
+  ['quantity', { totalQuantity: 10 }],
+  ['nature', { procurementNature: 'RFP' }],
+  ['deadline', { quotationClosingAt: new Date(later) }],
+  ['criteria digest', { criteriaDigest: 'b'.repeat(64) }],
+  ['key ID', { keyId: 'KEY_OTHER' }],
+  ['wrapped key', { wrappedPrivateKey: new Uint8Array(1) }],
+] as const)(
+  'rejects a changed %s before reading buyer details or publishing',
+  async (_, header) => {
+    const f = issueFixture(header);
+    await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.rfqs.buyerRecord).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [
+    'crossed buyer record',
+    { organizationId: 'ORG-FOREIGN', cancelReason: 'private-marker' },
+    undefined,
+  ],
+  ['replaced invitee', {}, [supplier, 'ORG-FOREIGN']],
+  ['duplicate invitee', {}, [supplier, supplier]],
+] as const)('rejects a %s before publishing or completing the claim', async (_, record, ids) => {
+  const f = issueFixture({}, record, ids && [...ids]);
+  await expect(f.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+});
+
+it('accepts the same invitees in storage order and binds the receipt to the issued event', async () => {
+  const f = issueFixture();
+  const receipt = await f.run();
+  const [tx, input] = f.rfqs.insertRfq.mock.calls[0]!;
+  const event = rfqIssuedPayloadSchema.parse(f.publisher.enqueue.mock.calls[0]![1].payload);
+  expect(receipt).toMatchObject({
+    id: input.id,
+    organizationId: buyer,
+    totalQuantity: 9,
+    criteriaDigest: event.criteriaDigest,
+    quotationClosingAt: event.quotationClosingAt,
+    cancelReason: null,
+    invitedSupplierOrganizationIds: [supplier, otherSupplier],
+  });
+  expect(f.publisher.enqueue).toHaveBeenCalledWith(
+    tx,
+    expect.objectContaining({
+      eventName: 'RFQ_ISSUED',
+      aggregateId: input.id,
+      organizationId: buyer,
+      payload: expect.objectContaining({
+        rfqId: input.id,
+        invitedSupplierOrganizationIds: [otherSupplier, supplier],
+      }),
+    }),
+  );
+  expect(f.fence.complete).toHaveBeenCalledWith(tx, receipt);
+});
 
 it('cannot complete issuance without inserting issuer evidence in the same transaction', async () => {
   const f = fixture('issue', {}, { lockWaitMs: 0 });
@@ -262,8 +397,8 @@ it('cannot complete issuance without inserting issuer evidence in the same trans
   const [tx, issued] = f.rfqs.insertRfq.mock.calls[0]!;
   expect(issued).toMatchObject({
     organizationId: buyer,
-    aggregationId: 'AGG_1',
-    productId: 'PRD_1',
+    aggregationId,
+    productId,
     totalQuantity: 9,
   });
   expect(tx.idempotencyKey.create).toBe(f.createProof);
@@ -293,12 +428,12 @@ it('audits issue membership expired at lock while supplier standing remains fres
     expect.anything(),
     expect.objectContaining({
       eventName: 'RFQ_ISSUE_DENIED',
-      aggregateId: 'AGG_1',
+      aggregateId: aggregationId,
       organizationId: buyer,
       payload: {
         organizationId: buyer,
         actorId: 'USR_1',
-        aggregationId: 'AGG_1',
+        aggregationId,
         refusalCode: 'UPSTREAM_UNAVAILABLE',
       },
     }),
@@ -320,7 +455,7 @@ describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (comma
         {
           action: 'SUPPLIER_STANDING_UNCONFIRMED',
           command,
-          targetId: command === 'issue' ? 'AGG_1' : 'RFQ_1',
+          targetId: command === 'issue' ? aggregationId : 'RFQ_1',
           organizationId: command === 'issue' ? buyer : supplier,
           actorId: 'USR_1',
           correlationId: 'corr',
