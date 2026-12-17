@@ -77,11 +77,12 @@ export const updateOfferSchema = z
       (value.unitPriceMinor === undefined &&
         value.leadTimeDays === undefined &&
         value.availableQuantity === undefined &&
-        value.status !== 'PUBLISHED'),
+        value.status !== 'PUBLISHED' &&
+        value.status !== 'DRAFT'),
     {
       path: ['expectedRevision'],
       message:
-        'Stock, price and delivery edits and publication require the revision of the offer you read',
+        'Stock, price, delivery and changes to DRAFT or PUBLISHED require the current offer revision',
     },
   )
   .refine(
