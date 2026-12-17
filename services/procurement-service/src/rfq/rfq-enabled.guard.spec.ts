@@ -20,11 +20,13 @@ import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import { DemandRepository } from '../demand/demand.repository';
 import { EventPublisher } from '../events/publisher';
+import type { RfqCriterion, RfqInvitation } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
 import { withdrawalProof } from '../../test/withdrawal-proof';
 import { QuotationRepository, type ReceiptSnapshot } from '../quotation/quotation.repository';
 import { QuotationService } from '../quotation/quotation.service';
+import { authenticateReceipt, receiptKey } from '../quotation/receipt-tag';
 import { DatabaseClock } from '../shared/clock';
 import {
   IdempotencyStore,
@@ -113,6 +115,8 @@ const cancelled: RfqView = {
 function buyerRow(view: RfqView) {
   return {
     ...view,
+    criteriaCount: view.criteria.length,
+    invitationCount: view.invitedSupplierOrganizationIds?.length ?? 0,
     issuedBy: testUserId,
     cancelledBy: view.status === 'CANCELLED' ? testUserId : null,
     issuedAt: new Date(view.issuedAt),
@@ -122,20 +126,38 @@ function buyerRow(view: RfqView) {
   };
 }
 
-async function criteriaOf(
-  rows: readonly Pick<RfqView, 'id' | 'organizationId' | 'criteria'>[],
-): ReturnType<RfqRepository['criteriaOf']> {
-  return new Map(
-    rows.map(({ id, organizationId, criteria }) => [
-      id,
-      criteria.map((criterion, index) => ({
-        ...criterion,
-        organizationId,
-        rfqId: id,
-        position: index + 1,
-      })),
-    ]),
-  );
+type BuyerRow = ReturnType<typeof buyerRow>;
+
+function criterionRows({ id, organizationId, criteria }: BuyerRow): RfqCriterion[] {
+  return criteria.map((criterion, index) => ({
+    ...criterion,
+    organizationId,
+    rfqId: id,
+    position: index + 1,
+  }));
+}
+
+function invitationRows(row: BuyerRow): RfqInvitation[] {
+  return (row.invitedSupplierOrganizationIds ?? []).map((supplierOrganizationId) => ({
+    organizationId: row.organizationId,
+    rfqId: row.id,
+    supplierOrganizationId,
+    invitedAt: row.issuedAt,
+  }));
+}
+
+function buyerRecord(rfq: BuyerRow) {
+  return { rfq, criteria: criterionRows(rfq), invitations: invitationRows(rfq) };
+}
+
+async function criteriaOf(rows: readonly BuyerRow[]): ReturnType<RfqRepository['criteriaOf']> {
+  return new Map(rows.map((row) => [row.id, criterionRows(row)]));
+}
+
+async function invitationsOf(
+  rows: readonly BuyerRow[],
+): ReturnType<RfqRepository['invitationsOf']> {
+  return new Map(rows.map((row) => [row.id, invitationRows(row)]));
 }
 
 function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
@@ -145,7 +167,7 @@ function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
     ...receiptWindow,
     invited: true,
     quotationId,
-    status: withdrawn ? 'WITHDRAWN' : 'SUBMITTED',
+    status: withdrawn ? ('WITHDRAWN' as const) : ('SUBMITTED' as const),
     revision,
     receivedAt: rfq.issuedAt,
     withdrawnAt: withdrawn ? rfq.issuedAt : null,
@@ -271,18 +293,14 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     listRfqs: jest.fn().mockResolvedValue([]),
     listInvited: jest.fn().mockResolvedValue([]),
     criteriaOf: jest.fn(criteriaOf),
-    invitationsOf: jest.fn().mockResolvedValue(new Map()),
+    invitationsOf: jest.fn().mockImplementation(invitationsOf),
     // Deliberately return the buyer's row even to a different tenant.
     findRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
     lockRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
     bidderIds: jest.fn().mockResolvedValue(new Set([supplier])),
     moveRfq: jest.fn(),
     countStandingQuotations: jest.fn().mockResolvedValue(0),
-    buyerRecord: jest.fn().mockImplementation((current: unknown) => ({
-      rfq: current,
-      criteria: issueBody.criteria,
-      invitations: [{ supplierOrganizationId: supplier }],
-    })),
+    buyerRecord: jest.fn().mockImplementation(buyerRecord),
     invitedRecord: jest.fn(async (org: string) => (org === supplier ? { rfq } : null)),
   };
   const findOwn = jest.fn().mockResolvedValue({ id: quotationId });
@@ -724,7 +742,13 @@ it('returns only receipt metadata to the invited supplier and conceals a revoked
     const client = api(app, supplier);
     const response = await client.get(mine).expect(200);
     expect(response.headers['cache-control']).toBe('private, no-store');
-    expect(response.body).toStrictEqual(stored);
+    expect(response.body).toStrictEqual(
+      authenticateReceipt(
+        receiptKey(`Bearer ${supplier}`),
+        { organizationId: buyer, supplierOrganizationId: supplier },
+        stored,
+      ),
+    );
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('READ');
     receiptSnapshot.mockResolvedValueOnce(null);
     await client.get(mine).expect(404);
@@ -1217,23 +1241,23 @@ it('checks one live reader membership per buyer page and only the RFQs shown', a
       { ...issued.criteria[0], weightBp: 6000 },
       { code: 'DELIVERY', label: 'تحویل', weightBp: 4000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
     ];
-    const second = {
-      ...current,
+    const second = buyerRow({
+      ...cancelled,
       id: 'RFQ_01H00000000000000000000001',
+      invitedSupplierOrganizationIds: [otherSupplier],
       criteria,
       criteriaDigest: criteriaDigest(criteria),
-    };
+    });
     const extra = { ...current, id: 'RFQ_01H00000000000000000000002' };
     repository.listRfqs.mockResolvedValue([current, second, extra]);
     repository.findRfq.mockResolvedValue(current);
-    repository.invitationsOf.mockResolvedValue(
-      new Map([[rfqId, [{ supplierOrganizationId: supplier }]]]),
-    );
     const client = api(app, buyer);
     const page = await client.get('/v1/rfqs?side=BUYER&limit=2').expect(200);
     expect(page.body.items).toHaveLength(2);
     expect(page.body.nextCursor).toBe(second.id);
     expect(repository.criteriaOf).toHaveBeenCalledWith([current, second], false);
+    expect(repository.invitationsOf).toHaveBeenCalledWith([current, second]);
+    expect(page.body.items[1].invitedSupplierOrganizationIds).toStrictEqual([otherSupplier]);
     expect(page.body.items[0].criteria).toStrictEqual(current.criteria);
     expect(page.body.items[1].criteria).toStrictEqual(second.criteria);
     expect(repository.bidderIds).toHaveBeenLastCalledWith({
@@ -1274,15 +1298,14 @@ describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (acti
       repository.findRfq.mockResolvedValue(current);
       repository.listRfqs.mockResolvedValue([current]);
       const list = action === 'list';
-      const invitations = [{ supplierOrganizationId: supplier }];
       let fetched = false;
       repository.invitationsOf.mockImplementation(async () => {
         fetched = true;
-        return new Map([[rfqId, invitations]]);
+        return invitationsOf([current]);
       });
       repository.buyerRecord.mockImplementation(async () => {
         fetched = true;
-        return { rfq: current, criteria: issueBody.criteria, invitations };
+        return buyerRecord(current);
       });
 
       // Exercise the real scoped query. The first quotation appears during the private read,
@@ -1346,15 +1369,14 @@ describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (acti
 it('keeps invited supplier views redacted and independent of buyer membership checks', async () => {
   const { app, repository, memberships } = await start(profile('procurement', 'rfq'));
   try {
-    const current = buyerRow({ ...cancelled, cancelReason: 'private reason' });
+    const current = buyerRow({
+      ...cancelled,
+      cancelReason: 'private reason',
+      invitedSupplierOrganizationIds: [supplier, otherSupplier],
+    });
     repository.findRfq.mockResolvedValue(null);
     repository.listInvited.mockResolvedValue([current]);
-    const invited = {
-      rfq: current,
-      criteria: issueBody.criteria,
-      invitations: [{ supplierOrganizationId: otherSupplier }],
-    };
-    repository.invitedRecord.mockResolvedValueOnce(invited);
+    repository.invitedRecord.mockResolvedValueOnce(buyerRecord(current));
     memberships.mockRejectedValue(new Error('private upstream details'));
     const client = api(app, supplier);
     const page = await client.get('/v1/rfqs?side=SUPPLIER').expect(200);
@@ -1643,13 +1665,7 @@ it.each([
     const { app, repository, tx, execute, enqueue } = await start(profile('procurement', 'rfq'));
     try {
       const initial = {
-        ...rfq,
-        issuedBy: testUserId,
-        aggregationId,
-        productId: 'PRD_TEST',
-        totalQuantity: 1,
-        procurementNature: issueBody.procurementNature,
-        criteriaDigest: criteriaDigest(issueBody.criteria),
+        ...buyerRow(issued),
         quotationClosingAt: rfq.issuedAt,
         status: command === 'cancel' ? 'EVALUATING' : 'PUBLISHED',
         version: command === 'cancel' ? 3 : 1,
@@ -1672,11 +1688,6 @@ it.each([
           return persisted;
         },
       );
-      repository.buyerRecord.mockImplementation((current: typeof initial) => ({
-        rfq: current,
-        criteria: issueBody.criteria,
-        invitations: [{ supplierOrganizationId: supplier }],
-      }));
 
       // Keep the single claim and the response written by the real command's fence.
       let row: object | undefined;
@@ -1751,7 +1762,13 @@ it.each([
       const send = (key: string, org = supplier) =>
         api(app, org)[method](path).set('Idempotency-Key', key).send(body);
 
-      await send(retained).expect(200, stored);
+      const expected = authenticateReceipt(
+        receiptKey(`Bearer ${supplier}`),
+        { organizationId: buyer, supplierOrganizationId: supplier },
+        stored,
+        { id: retained, body },
+      );
+      await send(retained).expect(200, expected);
       expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), supplier, rfqId, true);
       const reused = await send(conflict).expect(409);
       expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
