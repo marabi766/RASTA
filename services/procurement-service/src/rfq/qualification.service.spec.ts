@@ -15,6 +15,7 @@ import { recordIssuer } from './issuer-proof';
 import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import {
+  EVALUATE_ENDPOINT,
   evaluationMatrixSchema,
   evaluationResultSchema,
   qualificationSchema,
@@ -71,6 +72,7 @@ async function fixture(
     { code: 'pass', label: 'پذیرش', scoringMethod: 'PASS_FAIL', weightBp: 2000, maxScore: 1 },
   ];
   const rfq = {
+    quotationClosingAt: at,
     criteriaCount: criteria.length,
     criteriaDigest: criteriaDigest(criteria),
     id,
@@ -208,8 +210,18 @@ async function fixture(
     },
   };
   const repository = {
-    findRfq: jest.fn(async () => rfq),
-    lockRfq: jest.fn(async () => locked),
+    findRfq: jest.fn(async () => ({ ...rfq })),
+    lockRfq: jest.fn(async () => ({ ...locked })),
+    moveRfq: jest.fn(
+      async (db: typeof tx, before: typeof rfq, status: string, change: { updatedAt: Date }) => {
+        expect(db).toBe(tx);
+        expect(inTx).toBe(true);
+        Object.assign(locked, change, { status, version: before.version + 1 });
+        Object.assign(rfq, locked);
+        return { ...locked };
+      },
+    ),
+    buyerRecord: async (row: typeof rfq) => ({ rfq: row, criteria, invitations: [] }),
     bidderIds: jest.fn(),
   };
   const live = { asOf, memberships: [{ organizationId, roles }] };
@@ -296,12 +308,18 @@ async function fixture(
     ) => {
       if (hasher && saved.has(key) && !hasher.matches(digests.get(key)!, body))
         throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Key already used');
-      if (saved.has(key)) return { result: await guard.project(saved.get(key), quotationId) };
+      if (saved.has(key))
+        return {
+          result: await guard.project(
+            saved.get(key),
+            _endpoint === EVALUATE_ENDPOINT ? id : quotationId,
+          ),
+        };
       const result = await work({
         hold,
         complete: async (db, value, target) => {
           expect(db).toBe(tx);
-          expect(target).toBe(value.quotationId);
+          expect(target).toBe(_endpoint === EVALUATE_ENDPOINT ? id : value.quotationId);
           return value;
         },
       });
@@ -358,6 +376,10 @@ async function fixture(
     );
   return {
     call,
+    evaluate: (overrides: Partial<RequestContext> = {}, key = 'freeze-key', version = 3) =>
+      runWithContext(context(overrides), () =>
+        service.evaluate(id, version, idempotentRequest({ 'idempotency-key': key })),
+      ),
     matrix: (overrides: Partial<RequestContext> = {}) =>
       runWithContext(context(overrides), () => service.matrix(id)),
     issue,
@@ -1797,5 +1819,157 @@ describe('buyer evaluation matrix', () => {
         payload: expect.objectContaining({ outcome: conflict ? 'DENIED' : 'INCONSISTENT' }),
       }),
     );
+  });
+});
+
+describe('freeze evaluation', () => {
+  async function ready(
+    keys?: EnvKekProvider,
+    two = false,
+  ): Promise<Awaited<ReturnType<typeof fixture>>> {
+    const f = await fixture(keys, two);
+    for (const target of two ? [quotationId, absentId] : [quotationId]) {
+      for (const [command, key] of [
+        [approve, 'approve'],
+        [score, 'fit'],
+        [pass, 'pass'],
+      ] as const)
+        await f.call({ ...command, quotationId: target }, {}, key + target);
+    }
+    f.enqueue.mockClear();
+    f.now.mockResolvedValue(new Date(at.getTime() + 1000));
+    return f;
+  }
+
+  it('freezes equal ranks once, independent of finalizer, without publishing scores or a winner', async () => {
+    const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
+    const f = await ready(keys, true);
+    const other = { userId: 'USR_TWO', subject: 'sub2' };
+    const view = await f.evaluate();
+    expect(view).toMatchObject({ status: 'EVALUATED', version: 4 });
+    await expect(f.evaluate()).resolves.toEqual(view);
+    expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    const event = f.enqueue.mock.calls[0]![1];
+    expect(event.eventName).toBe('QUOTATIONS_EVALUATED');
+    expect(event.payload).toStrictEqual({
+      organizationId,
+      actorId,
+      rfqId: id,
+      rfqVersion: 4,
+      quotationCount: 2,
+      matrixDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    f.heads.length = 0;
+    const frozen = {
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      ownScoring: [],
+      rows: [quotationId, absentId].map((targetId) => ({
+        quotationId: targetId,
+        totalScaled: '6200000',
+        rank: 1,
+        tied: true,
+      })),
+    };
+    await expect(f.matrix()).resolves.toEqual(frozen);
+    await expect(f.matrix(other)).resolves.toEqual(frozen);
+    const g = await ready(keys, true);
+    await g.evaluate(other);
+    expect(g.enqueue.mock.calls[0]![1].payload.matrixDigest).toBe(event.payload.matrixDigest);
+  });
+  it('serializes competing keys and rejects late qualifications, scores and recusals', async () => {
+    const f = await ready();
+    const results = await Promise.allSettled([f.evaluate(), f.evaluate({}, 'freeze-two')]);
+    expect(results.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find((x) => x.status === 'rejected')).toMatchObject({ reason: { status: 409 } });
+    expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(
+      f.enqueue.mock.calls.filter(([, event]) => event.eventName === 'QUOTATIONS_EVALUATED'),
+    ).toHaveLength(1);
+    for (const command of [approve, score, recusal])
+      await expect(f.call(command)).rejects.toMatchObject({ status: 409 });
+    await expect(f.call(score, {}, 'fit' + quotationId)).rejects.toMatchObject({ status: 409 });
+  });
+  it('refuses incomplete or empty rankings and stale versions without advancing', async () => {
+    const f = await fixture();
+    await expect(f.evaluate({}, 'old-version', 2)).rejects.toMatchObject({ status: 409 });
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 422 });
+    await f.call(approve);
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 422 });
+    expect(f.repository.moveRfq).not.toHaveBeenCalled();
+    const g = await fixture();
+    await g.call(reject);
+    await expect(g.evaluate()).rejects.toMatchObject({ status: 422 });
+    expect(g.repository.moveRfq).not.toHaveBeenCalled();
+  });
+  it('rechecks readiness when recusal wins the lock', async () => {
+    const f = await ready();
+    const head = f.heads[0]!;
+    const before = { ...head };
+    await f.call(recusal, {}, 'recuse-key');
+    const after = { ...head };
+    const recused = f.records.pop()!;
+    Object.assign(head, before);
+    await expect(f.matrix()).resolves.toMatchObject({ ready: true });
+    f.repository.lockRfq.mockImplementationOnce(async () => {
+      f.records.push(recused);
+      Object.assign(head, after);
+      return { ...f.locked };
+    });
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 422 });
+    expect(f.repository.moveRfq).not.toHaveBeenCalled();
+  });
+  it('rejects a score that loses the lock to finalization', async () => {
+    const f = await ready();
+    f.hold.mockImplementationOnce(() => {
+      f.locked.status = 'EVALUATED';
+      f.locked.version++;
+    });
+    const count = f.records.length;
+    await expect(f.call({ ...score, scoreScaled: 650 }, {}, 'late-score')).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(f.records).toHaveLength(count);
+  });
+  it('fails closed on a missing scoring head under lock', async () => {
+    const f = await ready();
+    f.repository.lockRfq.mockImplementationOnce(async () => {
+      f.heads.length = 0;
+      return { ...f.locked };
+    });
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 500 });
+    expect(f.repository.moveRfq).not.toHaveBeenCalled();
+  });
+  it('hides other tenants and service calls, audits role and conflict denials, rechecks on replay', async () => {
+    const f = await ready();
+    await expect(
+      f.evaluate({ organizationId: supplier, organizationIds: [supplier] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.evaluate({ authType: 'SERVICE' })).rejects.toMatchObject({ status: 404 });
+    await expect(f.evaluate({ roles: [] })).rejects.toMatchObject({ status: 403 });
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.enqueue.mock.calls[0]![1].eventName).toBe('RFQ_EVALUATION_DENIED');
+    f.hold.mockImplementationOnce(() =>
+      f.live.memberships.push({ organizationId: supplier, roles }),
+    );
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 403 });
+    expect(f.repository.moveRfq).not.toHaveBeenCalled();
+    f.live.memberships.pop();
+    await f.evaluate();
+    f.live.memberships.push({ organizationId: supplier, roles });
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 403 });
+    await expect(f.matrix()).rejects.toMatchObject({ status: 403 });
+    expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
+  });
+  it('fails closed on corrupt frozen evidence on read and retry', async () => {
+    const f = await ready();
+    await f.evaluate();
+    const record = f.records.find((entry) => entry.endpoint === 'internal:rfq-evaluation:v1')!;
+    const body = record.responseBody as { rows: { rank: number }[] };
+    body.rows[0]!.rank++;
+    await expect(f.matrix()).rejects.toMatchObject({ status: 500 });
+    await expect(f.evaluate()).rejects.toMatchObject({ status: 500 });
   });
 });

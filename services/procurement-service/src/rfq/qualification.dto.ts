@@ -1,8 +1,11 @@
 import { isoDateTime, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { criterionSchema, MAX_CRITERION_SCORE } from './dto';
-import { openingId } from './opening.dto';
+import { openingId, openQuotationsSchema } from './opening.dto';
 
+export const EVALUATE_ENDPOINT = 'POST /v1/rfqs/{id}/evaluate';
+export const evaluateSchema = openQuotationsSchema.pick({ expectedVersion: true });
+export type Evaluate = z.infer<typeof evaluateSchema>;
 export const QUALIFY_ENDPOINT = 'POST /v1/rfqs/{id}/evaluations';
 const quotationIdSchema = quotationSubmittedPayloadSchema.shape.quotationId;
 export const qualificationSchema = z.discriminatedUnion('qualified', [

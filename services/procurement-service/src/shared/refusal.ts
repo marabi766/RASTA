@@ -16,6 +16,7 @@ export const REFUSAL_AREAS = {
   rfqIssue: 'RFQ cannot be issued',
   rfqClose: 'RFQ cannot be closed',
   rfqCancellation: 'RFQ cannot be cancelled',
+  evaluation: 'Evaluation refused',
   qualification: 'Qualification refused',
   quotation: 'Quotation refused',
   purchaseOrder: 'Purchase order refused',
@@ -103,7 +104,12 @@ export const REFUSAL_REASONS = {
     /** AWARDED and CANCELLED are final. */
     RFQ_NOT_CANCELLABLE: 422,
   },
-  /** Submitting, revising and withdrawing a quotation (ADR-070 § 4, plan PR 8). */
+  /** Readiness to freeze the RFQ matrix (ADR-070 § 5). */
+  evaluation: {
+    PENDING_QUALIFICATION: 422,
+    NO_QUALIFIED_QUOTATIONS: 422,
+    INCOMPLETE_SCORING: 422,
+  },
   qualification: {
     SUPPLIER_NOT_ELIGIBLE: 422,
     QUOTATION_NOT_QUALIFIED: 422,

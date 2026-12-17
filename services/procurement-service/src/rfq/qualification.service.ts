@@ -13,12 +13,17 @@ import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore, type IdempotentRequest } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
 import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
+import type { RfqView } from './dto';
+import { freezeEvaluation, frozenEvaluation } from './evaluation-record';
+import { rfqTransition, type RfqStateName } from './rfq.state-machine';
+import { toRfqView } from './views';
 import { confirmsEvaluation } from './opening-proof';
 import { compareRfqIssuer } from './issuer-proof';
 import type { RfqKeyProvider } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { previousQualification, recordQualification, type OpenBid } from './qualification-record';
 import {
+  EVALUATE_ENDPOINT,
   QUALIFY_ENDPOINT,
   type Evaluation,
   type EvaluationMatrix,
@@ -87,14 +92,22 @@ export class RfqQualificationService {
         try {
           if (grant instanceof RastaError) throw grant;
           const locked = await this.lock(tx, rfq);
-          const bids = await this.verifiedBids(tx, locked, grant);
+          const { bids, frozen } = await this.review(tx, locked, grant);
           await this.checkIssuer(tx, locked);
-          view = await evaluationMatrix(
-            tx,
-            this.keys,
-            locked,
-            bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
-          );
+          view = frozen
+            ? {
+                rfqId: id,
+                ready: true,
+                readinessBlockedBy: null,
+                rows: frozen.rows,
+                ownScoring: [],
+              }
+            : await evaluationMatrix(
+                tx,
+                this.keys,
+                locked,
+                bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
+              );
           assertFreshMemberships(grant.asOf, await this.clock.now(tx), this.env);
         } catch (error) {
           if (!(error instanceof RastaError)) throw error;
@@ -121,6 +134,148 @@ export class RfqQualificationService {
     );
     if (result instanceof RastaError) throw result;
     return result;
+  }
+
+  async evaluate(
+    id: string,
+    expectedVersion: number,
+    request: IdempotentRequest,
+  ): Promise<RfqView> {
+    this.access.assertProcurementEnabled();
+    const { organizationId, authType, correlationId } = getContext();
+    if (authType === 'SERVICE' || !organizationId) throw RastaError.notFound('Rfq', id);
+    const { userId: actorId } = currentActor({ requirePlatformUserId: true });
+    const rfq = await this.owned(id, organizationId);
+    const options = { timeoutMs: this.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS };
+    try {
+      // Check even the withdrawn participants for conflicts before exposing a key collision.
+      const grant = await this.authorize(rfq, actorId);
+      await this.review(this.prisma.client, rfq, grant);
+      const { result } = await this.store.execute<RfqView>(
+        EVALUATE_ENDPOINT,
+        request,
+        { id, actorId, expectedVersion },
+        200,
+        async (fence) => {
+          const live = await this.authorize(rfq, actorId);
+          return this.prisma.transaction(async (tx) => {
+            await fence.hold(tx);
+            const locked = await this.lock(tx, rfq);
+            await this.checkIssuer(tx, locked);
+            const bids = await this.verifiedBids(tx, locked, live);
+            if (locked.version !== expectedVersion)
+              throw RastaError.optimisticLockFailed('Rfq', id);
+            if (rfqTransition(locked.status as RfqStateName, 'evaluate') !== 'EVALUATED')
+              throw RastaError.invalidStateTransition('Rfq', locked.status, 'EVALUATED');
+            const matrix = await evaluationMatrix(
+              tx,
+              this.keys,
+              locked,
+              bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
+            );
+            const now = await this.clock.now(tx);
+            assertFreshMemberships(live.asOf, now, this.env);
+            if (matrix.readinessBlockedBy)
+              throw ruleRefusal('Evaluation refused', 'evaluation', [matrix.readinessBlockedBy], {
+                rfqId: id,
+                correlationId,
+              });
+            const moved = await this.repository.moveRfq(tx, locked, 'EVALUATED', {
+              updatedAt: now,
+            });
+            const matrixDigest = await freezeEvaluation(
+              tx,
+              this.keys,
+              moved,
+              locked.updatedAt,
+              actorId,
+              matrix.rows,
+            );
+            await this.publisher.enqueue(tx, {
+              eventName: 'QUOTATIONS_EVALUATED',
+              organizationId,
+              aggregateId: id,
+              occurredAt: now,
+              payload: {
+                organizationId,
+                rfqId: id,
+                actorId,
+                rfqVersion: moved.version,
+                quotationCount: matrix.rows.length,
+                matrixDigest,
+              },
+            });
+            return fence.complete(
+              tx,
+              toRfqView(await this.repository.buyerRecord(moved, tx), 'BUYER'),
+              id,
+            );
+          }, options);
+        },
+        {
+          project: async (stored, targetId) => {
+            const current = await this.owned(id, organizationId);
+            const live = await this.authorize(current, actorId);
+            return this.prisma.transaction(async (tx) => {
+              const locked = await this.lock(tx, current);
+              await this.checkIssuer(tx, locked);
+              const { frozen } = await this.review(tx, locked, live);
+              if (
+                !frozen ||
+                frozen.actorId !== actorId ||
+                locked.version !== expectedVersion + 1 ||
+                targetId !== id
+              )
+                throw RastaError.internal('Invalid evaluation replay');
+              const view = toRfqView(await this.repository.buyerRecord(locked, tx), 'BUYER');
+              assertFreshMemberships(live.asOf, await this.clock.now(tx), this.env);
+              if (!isDeepStrictEqual(view, stored))
+                throw RastaError.internal('Invalid evaluation replay');
+              return view;
+            }, options);
+          },
+        },
+      );
+      return result;
+    } catch (error) {
+      if (error instanceof RastaError && [403, 409, 422, 503, 504].includes(error.status)) {
+        await this.prisma.transaction(async (tx) => {
+          await this.publisher.enqueue(tx, {
+            eventName: 'RFQ_EVALUATION_DENIED',
+            organizationId,
+            aggregateId: id,
+            occurredAt: await this.clock.now(tx),
+            payload: {
+              organizationId,
+              rfqId: id,
+              actorId,
+              rfqVersion: rfq.version,
+              refusalCode: error.code,
+            },
+          });
+        });
+      }
+      throw error;
+    }
+  }
+
+  // Only reads and evaluate replays may recover the prior opening from a signed snapshot.
+  // All mutations require the actual locked RFQ to still be EVALUATING.
+  private async review(
+    db: ExtendedPrismaClient,
+    rfq: Rfq,
+    live: Memberships,
+  ): Promise<{ bids: Bid[]; frozen: Awaited<ReturnType<typeof frozenEvaluation>> | null }> {
+    const frozen = rfq.status === 'EVALUATED' ? await frozenEvaluation(db, this.keys, rfq) : null;
+    const opening = frozen
+      ? {
+          ...rfq,
+          status: 'EVALUATING',
+          version: rfq.version - 1,
+          updatedAt: new Date(frozen.openedAt),
+        }
+      : rfq;
+    return { bids: await this.verifiedBids(db, opening, live), frozen };
   }
 
   async qualify(

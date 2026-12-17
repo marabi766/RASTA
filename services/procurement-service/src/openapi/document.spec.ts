@@ -128,7 +128,8 @@ describe('the committed OpenAPI document', () => {
         Object.entries(item)
           .filter(
             ([method, operation]) =>
-              (((path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
+              (((path === '/v1/rfqs/{id}/evaluate' && method === 'post') ||
+                (path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluation' && method === 'get')) &&
                 operation['x-step'] === 'PR 10') ||
               (((path === '/v1/rfqs/{id}/open-quotations' && method === 'post') ||

@@ -316,6 +316,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const review = jest.fn();
   const open = jest.fn();
   const qualify = jest.fn();
+  const evaluate = jest.fn();
   const matrix = jest.fn();
   const module = await Test.createTestingModule({
     controllers: [
@@ -327,7 +328,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open, review } },
-      { provide: RfqQualificationService, useValue: { qualify, matrix } },
+      { provide: RfqQualificationService, useValue: { qualify, matrix, evaluate } },
       {
         provide: OpeningMemberships,
         useValue: {
@@ -388,12 +389,14 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     open,
     review,
     qualify,
+    evaluate,
     matrix,
     calls: [
       memberships,
       open,
       review,
       qualify,
+      evaluate,
       matrix,
       execute,
       findAggregation,
@@ -439,6 +442,33 @@ it('requires authentication and a valid RFQ id for the uncached matrix without a
       .expect('Cache-Control', 'private, no-store')
       .expect(200, view);
     expect(matrix).toHaveBeenCalledWith(rfqId);
+  } finally {
+    await app.close();
+  }
+});
+
+it('requires authenticated keyed strict evaluation', async () => {
+  const { app, evaluate } = await start(profile('procurement', 'rfq'));
+  const path = detail + '/evaluate';
+  const body = { expectedVersion: 3 };
+  try {
+    await request(app.getHttpServer()).post(path).send(body).expect(401);
+    await request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer ' + buyer)
+      .send(body)
+      .expect(400);
+    for (const invalid of [{}, { expectedVersion: 0 }, { ...body, winner: quotationId }])
+      await api(app, buyer).post(path).send(invalid).expect(400);
+    expect(evaluate).not.toHaveBeenCalled();
+    const result = { id: rfqId, status: 'EVALUATED', version: 4 };
+    evaluate.mockResolvedValueOnce(result);
+    await api(app, buyer)
+      .post(path)
+      .send(body)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, result);
+    expect(evaluate).toHaveBeenCalledWith(rfqId, 3, expect.objectContaining({ key: 'test-key' }));
   } finally {
     await app.close();
   }
@@ -1798,6 +1828,10 @@ it.each([
   try {
     await api(app, buyer)
       .get(detail + '/evaluation')
+      .expect(403);
+    await api(app, buyer)
+      .post(detail + '/evaluate')
+      .send({ expectedVersion: 3 })
       .expect(403);
     await api(app, buyer)
       .post(detail + '/evaluations')

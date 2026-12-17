@@ -77,6 +77,21 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     quotationId: 'QOT_1',
     outcome: 'SCORED',
   },
+  QUOTATIONS_EVALUATED: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 4,
+    quotationCount: 2,
+    matrixDigest: 'a'.repeat(64),
+  },
+  RFQ_EVALUATION_DENIED: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    refusalCode: 'CONFLICT',
+  },
   QUOTATIONS_OPENED: {
     actorId: 'USR_2',
     proposedBy: 'USR_1',
@@ -237,7 +252,7 @@ const KEY_OF = (name: ProcurementEventName): string =>
       ? 'ORG_BUYER'
       : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
           name.startsWith('QUOTATION_') ||
-          name === 'QUOTATIONS_OPENED'
+          name.startsWith('QUOTATIONS_')
         ? RFQ
         : 'AGG_1';
 
@@ -267,6 +282,8 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'RFQ_OPENING',
       'RFQ_QUALIFICATION',
       'RFQ_SCORING',
+      'QUOTATIONS_EVALUATED',
+      'RFQ_EVALUATION_DENIED',
       'QUOTATIONS_OPENED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
@@ -313,6 +330,26 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
         expect(() =>
           validateProcurementPayload('RFQ_SCORING', { ...payload, [field]: 'x' }),
         ).toThrow();
+    }
+  });
+
+  it('never publishes ranks, scores, bids or a winner at evaluation', () => {
+    for (const field of [
+      'rows',
+      'scores',
+      'rank',
+      'totalScaled',
+      'selectedQuotationId',
+      'supplierOrganizationId',
+      'winner',
+      'price',
+    ]) {
+      expect(() =>
+        validateProcurementPayload('QUOTATIONS_EVALUATED', {
+          ...PUBLISHED.QUOTATIONS_EVALUATED,
+          [field]: 'x',
+        }),
+      ).toThrow();
     }
   });
 

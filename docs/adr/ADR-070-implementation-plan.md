@@ -388,7 +388,13 @@ procurement در organization-service در PR 11) ولی امتیازی را ع�
 کناره‌نگرفته با `INCOMPLETE_SCORING` مشخص می‌شود. در غیر این صورت `ready=true` و مانع `null` است.
 این خواندن رتبه‌ها را نهایی نمی‌کند و مجوز واگذاری یا صدور سفارش نیست.
 
-- `quotation_qualification`، `quotation_evaluation`، `quotation_evaluation_score`، کناره‌گیری (همه الحاقی، Trigger با `FOR SHARE`)؛ `evaluate` و `QUOTATIONS_EVALUATED` بی امتیاز.
+فرمان `POST /v1/rfqs/{id}/evaluate` با کلید تکرارناپذیری و `expectedVersion`، پس از بررسی دوبارهٔ مجوز،
+تعارض منافع و آمادگی زیر قفل استعلام، رتبه‌های مشترک را مستقل از ارزیاب در رکورد داخلی دائمی
+`internal:rfq-evaluation:v1` ثبت می‌کند. گذار به `EVALUATED` و ثبت `QUOTATIONS_EVALUATED`
+با چکیدهٔ کلیددار ماتریس و بدون امتیاز یا برنده، در همان تراکنش است. پس از آن تغییر صلاحیت، امتیاز
+و کناره‌گیری بسته است. خواندن مجاز فقط رتبه‌های ثبت‌شده را با `ownScoring=[]` برمی‌گرداند.
+
+- جداول مستقل `quotation_qualification`، `quotation_evaluation`، `quotation_evaluation_score` و کناره‌گیری (الحاقی، Trigger با `FOR SHARE`) در برنامه‌اند.
 - آزمون: همان مجموعهٔ CON-002 PR 9 (یک شخص یک ارزیاب، هویت نامعلوم، جمع بیش از 2^53، تساوی).
 
 ### PR 11 — سیاست موافقت سفارش (`L`)

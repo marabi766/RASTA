@@ -63,6 +63,8 @@ export const PROCUREMENT_EVENTS = {
   RFQ_OPENING: 'RFQ_OPENING',
   RFQ_QUALIFICATION: 'RFQ_QUALIFICATION',
   RFQ_SCORING: 'RFQ_SCORING',
+  QUOTATIONS_EVALUATED: 'QUOTATIONS_EVALUATED',
+  RFQ_EVALUATION_DENIED: 'RFQ_EVALUATION_DENIED',
   QUOTATIONS_OPENED: 'QUOTATIONS_OPENED',
 } as const;
 
@@ -300,6 +302,12 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
       refusalCode: z.enum(ERROR_CODES),
     }),
   ]),
+  QUOTATIONS_EVALUATED: z.strictObject({
+    ...rfqDecisionFields,
+    quotationCount: z.number().int().positive(),
+    matrixDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+  RFQ_EVALUATION_DENIED: z.strictObject({ ...rfqDecisionFields, refusalCode: z.enum(ERROR_CODES) }),
   QUOTATIONS_OPENED: z.strictObject({
     ...rfqDecisionFields,
     outcome: z.literal('OPENED'),

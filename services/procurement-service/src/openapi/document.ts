@@ -39,8 +39,10 @@ import {
 import { RfqQualificationController } from '../rfq/qualification.controller';
 import { RfqQualificationService } from '../rfq/qualification.service';
 import {
+  EVALUATE_ENDPOINT,
   QUALIFY_ENDPOINT,
   evaluationMatrixSchema,
+  evaluateSchema,
   evaluationSchema,
   evaluationResultSchema,
 } from '../rfq/qualification.dto';
@@ -93,7 +95,7 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
 const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
 const MATRIX_ERRORS: Record<string, string> = {
   400: 'Invalid RFQ identifier.',
-  409: 'RFQ changed or lacks a verified opening in EVALUATING.',
+  409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
   500: 'Integrity or audit failure. No matrix returned.',
   503: 'Membership verification or key unavailable. No matrix returned.',
 };
@@ -120,6 +122,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
   [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
+  [EVALUATE_ENDPOINT]: { status: '200', schema: rfqViewSchema },
   [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
@@ -139,6 +142,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
   'POST /v1/aggregation-settings': recordAggregationSettingSchema,
   'POST /v1/aggregations/{id}/rfq': issueRfqSchema,
+  [EVALUATE_ENDPOINT]: evaluateSchema,
   [QUALIFY_ENDPOINT]: evaluationSchema,
   [OPEN_ENDPOINT]: openQuotationsSchema,
   'POST /v1/rfqs/{id}/cancel': cancelRfqSchema,
@@ -170,6 +174,7 @@ const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
  */
 const UPSTREAM_COMMANDS: ReadonlySet<string> = new Set([
   OPEN_ENDPOINT,
+  EVALUATE_ENDPOINT,
   QUALIFY_ENDPOINT,
   'POST /v1/aggregations/{id}/rfq',
   // A quotation asks for the supplier's own standing (plan PR 8), and needs a configured KEK.
@@ -185,6 +190,7 @@ const REFUSAL_AREA_OF: Record<string, RefusalArea> = {
   'POST /v1/rfqs/{id}/close': 'rfqClose',
   'POST /v1/rfqs/{id}/cancel': 'rfqCancellation',
   'PUT /v1/rfqs/{id}/quotations/mine': 'quotation',
+  [EVALUATE_ENDPOINT]: 'evaluation',
   [QUALIFY_ENDPOINT]: 'qualification',
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': 'quotation',
 };
