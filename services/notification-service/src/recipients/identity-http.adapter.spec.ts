@@ -166,6 +166,56 @@ describe('IdentityHttpRecipientAdapter', () => {
     ]);
   });
 
+  it('ignores missing, empty and mismatched roles before counting or truncating recipients', async () => {
+    const { roles: _omitted, ...withoutRoles } = user('USR_1', []);
+    const { fetch } = fakeFetch(() =>
+      jsonResponse({
+        items: [
+          withoutRoles,
+          user('USR_2', []),
+          user('USR_3', ['ORGANIZATION_ADMIN']),
+          user('USR_4', ['ORGANIZATION_ADMIN', 'FLEET_MANAGER']),
+          user('USR_5', ['fleet_manager']),
+        ],
+        hasMore: false,
+      }),
+    );
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+
+    const result = await adapter.resolve({ ...query, roles: ['FLEET_MANAGER'], limit: 1 });
+    expect(result).toEqual({
+      recipients: [{ userId: 'USR_4', role: 'FLEET_MANAGER', email: 'usr_4@example.test' }],
+      truncated: false,
+    });
+  });
+
+  it('takes the role and address from the first matching response for a repeated user', async () => {
+    const admin = user('USR_1', ['ORGANIZATION_ADMIN']);
+    const { fetch } = fakeFetch((url) =>
+      jsonResponse({
+        items:
+          url.searchParams.get('role') === 'FLEET_MANAGER'
+            ? [{ ...admin, email: 'unverified@example.test' }]
+            : [admin],
+        hasMore: false,
+      }),
+    );
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+
+    await expect(adapter.resolve(query)).resolves.toEqual({
+      recipients: [{ userId: 'USR_1', role: 'ORGANIZATION_ADMIN', email: admin.email }],
+      truncated: false,
+    });
+  });
+
   it('follows the cursor across pages', async () => {
     const { fetch, calls } = fakeFetch((url) => {
       const cursor = url.searchParams.get('cursor');
