@@ -22,6 +22,7 @@ import { commandKeyHash, ReturnService } from './return.service';
 
 const parts = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
 const buyer = 'PROCUREMENT_USER';
+const otherBuyer = 'ORGANIZATION_ADMIN';
 const supplier = 'SUPPLIER';
 const base = '/v1/returns';
 const id = 'RET_TEST';
@@ -142,7 +143,7 @@ describe('direct return HTTP access', () => {
                 const org = role === supplier ? row.supplierOrganizationId : row.organizationId;
                 return {
                   sub: 'test-user',
-                  rastaUserId: 'USR_TEST',
+                  rastaUserId: role === otherBuyer ? 'USR_OTHER' : 'USR_TEST',
                   organizationId: org,
                   organizationIds: [org],
                   organizationRoles: [org + ':' + role],
@@ -326,10 +327,26 @@ describe('direct return HTTP access', () => {
 
   const createPath = '/v1/orders/' + row.orderId + '/returns';
   const returnProof = createHmac('sha256', key)
-    .update(JSON.stringify(['POST /v1/orders/:id/returns', row.organizationId, row.orderId, id]))
+    .update(
+      JSON.stringify([
+        'POST /v1/orders/:id/returns',
+        row.organizationId,
+        'USER',
+        'USR_TEST',
+        null,
+        row.orderId,
+        id,
+        row.supplierOrganizationId,
+        creation.reason,
+        [
+          ['LINE_A', 1],
+          ['LINE_B', 2],
+        ],
+      ]),
+    )
     .digest('hex');
 
-  it('adds a proof to the fresh confirmation without storing it in the receipt', async () => {
+  it('canonicalizes reversed input lines without storing the proof in the receipt', async () => {
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const tx = { idempotencyKey: { updateMany } } as unknown as ExtendedPrismaClient;
     jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
@@ -340,7 +357,7 @@ describe('direct return HTTP access', () => {
     });
     try {
       await retry(createPath, buyer)
-        .send(creation)
+        .send({ ...creation, lines: [...creation.lines].reverse() })
         .expect(201, { ...requested, returnProof });
       expect(updateMany).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ responseBody: requested }) }),
@@ -393,6 +410,22 @@ describe('direct return HTTP access', () => {
       .expect(500);
     expect(response.text).not.toContain(receipt.reason);
     expect(findUnique).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('withholds the proof when a different buyer actor has no matching history', async () => {
+    replay(requested, 201);
+    findUnique.mockResolvedValueOnce(null);
+    const response = await retry(createPath, otherBuyer).send(creation).expect(500);
+    expect(findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          history: { some: expect.objectContaining({ actorId: 'USR_OTHER' }) },
+        }),
+      }),
+    );
+    expect(response.text).not.toContain('returnProof');
+    expect(response.text).not.toContain(receipt.reason);
     expect(transaction).not.toHaveBeenCalled();
   });
 

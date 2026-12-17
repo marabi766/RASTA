@@ -23,6 +23,7 @@ import {
 } from './session-organization';
 import { renderableDate } from './instant';
 import type { Order } from './orders';
+import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -812,11 +813,29 @@ export async function issueReturnRequest(
         request.reason === body.reason &&
         matchesReturnLines(request, body),
     )
-    .refine(({ buyerOrganizationId, id, returnProof }) => {
-      // Separate submissions can have identical terms. Only trust the id bound to this key.
-      if (!/^[0-9a-f]{64}$/.test(returnProof)) return false;
+    .refine(({ supplierOrganizationId, id, returnProof }) => {
+      // Reconstruct the marketplace proof from this session and the submitted terms.
+      // Sort a projection so the original body remains identical on retry.
+      const actorId = tokenPerson(session.accessToken)?.actorId;
+      if (!actorId || !/^[0-9a-f]{64}$/.test(returnProof)) return false;
+      const lines = body.lines
+        .map(({ orderLineId, quantity }): [string, number] => [orderLineId, quantity])
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       const expected = createHmac('sha256', submissionId)
-        .update(JSON.stringify([REQUEST_ENDPOINT, buyerOrganizationId, orderId, id]))
+        .update(
+          JSON.stringify([
+            REQUEST_ENDPOINT,
+            caller.organizationId,
+            'USER',
+            actorId,
+            null,
+            orderId,
+            id,
+            supplierOrganizationId,
+            body.reason,
+            lines,
+          ]),
+        )
         .digest();
       return timingSafeEqual(expected, Buffer.from(returnProof, 'hex'));
     })

@@ -12,7 +12,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import { getContext, getOrganizationId, Roles, zodPipe } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import { assertPartsEnabled } from '../config/province-profile';
 import { ENV } from '../tokens';
@@ -79,7 +79,10 @@ export class OrderReturnsController {
       'return window (none is configured by default, and then this is refused). Requires an ' +
       '`Idempotency-Key`. The same key with the same body returns the original request. Both ' +
       'responses include `returnProof`, the lowercase hex HMAC-SHA256 keyed by `Idempotency-Key` ' +
-      'over UTF-8 JSON.stringify(["POST /v1/orders/:id/returns", buyerOrganizationId, orderId, id]).',
+      'over UTF-8 JSON.stringify(["POST /v1/orders/:id/returns", buyerOrganizationId, authType, ' +
+      'userId ?? null, callerService ?? null, orderId, id, supplierOrganizationId, reason, lines]). ' +
+      'Actor fields come from the authenticated context. Lines are [orderLineId, quantity] pairs ' +
+      'sorted by orderLineId in ascending UTF-16 code unit order.',
   })
   async request(
     @Param('orderId') orderId: string,
@@ -101,8 +104,25 @@ export class OrderReturnsController {
       ),
     );
     // Derive only after commit or replay verification, including for older stored receipts.
+    const actor = getContext();
+    const lines = dto.lines
+      .map(({ orderLineId, quantity }): [string, number] => [orderLineId, quantity])
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     const returnProof = createHmac('sha256', key)
-      .update(JSON.stringify([REQUEST_ENDPOINT, request.buyerOrganizationId, orderId, request.id]))
+      .update(
+        JSON.stringify([
+          REQUEST_ENDPOINT,
+          getOrganizationId(),
+          actor.authType,
+          actor.userId ?? null,
+          actor.callerService ?? null,
+          orderId,
+          request.id,
+          request.supplierOrganizationId,
+          dto.reason,
+          lines,
+        ]),
+      )
       .digest('hex');
     return { ...request, returnProof };
   }

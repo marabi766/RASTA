@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { Prisma } from '../generated/prisma';
@@ -441,7 +441,30 @@ describe.each(cases)('$command target authorization', ({ command, party }) => {
 
   it('rechecks access before disclosing a retained response', async () => {
     const h = setup('retained', command);
-    await expect(h.submit(party)).resolves.toEqual(h.stored);
+    // The controller adds a correlation proof only to the revalidated HTTP response.
+    const proofFor = (fields: readonly unknown[]): string =>
+      createHmac('sha256', h.key).update(JSON.stringify(fields)).digest('hex');
+    const expected: typeof h.stored & { reviewProof?: string; returnProof?: string } = {
+      ...h.stored,
+    };
+    if (command === 'review') {
+      expected.reviewProof = proofFor(['POST /v1/orders/:id/reviews', buyer, orderId, review.id]);
+    }
+    if (command === 'request') {
+      expected.returnProof = proofFor([
+        'POST /v1/orders/:id/returns',
+        buyer,
+        'USER',
+        userId,
+        null,
+        orderId,
+        returnId,
+        seller,
+        creation.reason,
+        [[line.orderLineId, line.quantity]],
+      ]);
+    }
+    await expect(h.submit(party)).resolves.toEqual(expected);
     expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
     expect(h.target).toHaveBeenCalledTimes(2);
     expect(

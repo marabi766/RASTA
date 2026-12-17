@@ -73,7 +73,7 @@ const BUYER_SESSION = {
   ...SUPPLIER_SESSION,
   username: 'buyer',
   organizationId: BUYER,
-  accessToken: actingAccessToken(BUYER, ['PROCUREMENT_USER']),
+  accessToken: actingAccessToken(BUYER, ['PROCUREMENT_USER'], { sub: SUPPLIER_SESSION.subject }),
 };
 let session: WebSession;
 function useSession(actor: WebSession): void {
@@ -409,9 +409,26 @@ describe('a request', () => {
     expect(sent).toHaveLength(0);
   });
 
-  function confirmed(submissionId: string): typeof REQUESTED & { returnProof: string } {
+  function confirmed(
+    submissionId: string,
+    actorId = BUYER_SESSION.subject,
+    quantity = 3,
+  ): typeof REQUESTED & { returnProof: string } {
     const returnProof = createHmac('sha256', submissionId)
-      .update(JSON.stringify(['POST /v1/orders/:id/returns', BUYER, ORDER_ID, RETURN_ID]))
+      .update(
+        JSON.stringify([
+          'POST /v1/orders/:id/returns',
+          BUYER,
+          'USER',
+          actorId,
+          null,
+          ORDER_ID,
+          RETURN_ID,
+          SUPPLIER,
+          REASON,
+          [[LINE_A, quantity]],
+        ]),
+      )
       .digest('hex');
     return { ...REQUESTED, returnProof };
   }
@@ -482,7 +499,13 @@ describe('a request', () => {
       });
     });
 
-    it.each(['another key', 'altered return id', 'missing proof'] as const)(
+    it.each([
+      'another key',
+      'another actor',
+      'another quantity',
+      'altered return id',
+      'missing proof',
+    ] as const)(
       'withholds redirect for %s until a retry supplies the original proof',
       async (fault) => {
         const data = form(REQUEST_FIELDS, REQUEST);
@@ -490,6 +513,8 @@ describe('a request', () => {
         const original = confirmed(submissionId);
         const reply = {
           'another key': confirmed(mintSubmissionId(session)),
+          'another actor': confirmed(submissionId, 'user-2'),
+          'another quantity': confirmed(submissionId, BUYER_SESSION.subject, 5),
           'altered return id': { ...original, id: 'RET_OTHER' },
           'missing proof': REQUESTED,
         }[fault];

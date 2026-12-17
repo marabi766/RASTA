@@ -196,6 +196,8 @@ describe('through the gateway', () => {
   const buyer = {
     ...SESSION,
     accessToken: actingAccessToken(BUYER, [], {
+      sub: SESSION.subject,
+      rasta_uid: 'USR_TEST',
       org_ids: [BUYER, SUPPLIER, STRANGER],
       org_roles: [BUYER, SUPPLIER, STRANGER].map((id) => `${id}:ORGANIZATION_ADMIN`),
     }),
@@ -283,12 +285,36 @@ describe('through the gateway', () => {
   });
 
   const submission = 'sub_KEYKEYKEYKEY';
-  function proofFor(key: string, buyerId = BUYER, orderId = ORDER_ID): string {
+  function proofFor(
+    key: string,
+    buyerId = BUYER,
+    orderId = ORDER_ID,
+    lines = [
+      [LINE_A, 3],
+      [LINE_B, 1],
+    ],
+  ): string {
     return createHmac('sha256', key)
-      .update(JSON.stringify(['POST /v1/orders/:id/returns', buyerId, orderId, RETURN_ID]))
+      .update(
+        JSON.stringify([
+          'POST /v1/orders/:id/returns',
+          buyerId,
+          'USER',
+          'USR_TEST',
+          null,
+          orderId,
+          RETURN_ID,
+          SUPPLIER,
+          REQUESTED.reason,
+          lines,
+        ]),
+      )
       .digest('hex');
   }
-  const confirmed = { ...REQUESTED, returnProof: proofFor(submission) };
+  const confirmed = {
+    ...REQUESTED,
+    returnProof: proofFor(submission, BUYER, ORDER_ID, [[LINE_A, 3]]),
+  };
 
   it('asks with exactly the body the DTO takes, under the submission id', async () => {
     answer = () => json(201, confirmed);
@@ -337,19 +363,28 @@ describe('through the gateway', () => {
       reason: REQUESTED.reason,
       lines: [a, b].map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
     };
-    const request = { ...confirmed, lines: [a, b] };
+    const request = { ...REQUESTED, lines: [a, b], returnProof: proofFor(submission) };
     it.each([
       ['proof for identical terms under another key', { returnProof: proofFor('sub_OTHEROTHER') }],
       ['proof for another order', { returnProof: proofFor(submission, BUYER, 'ORD_OTHER') }],
       ['proof for another buyer', { returnProof: proofFor(submission, STRANGER) }],
+      [
+        'legacy proof without actor or terms',
+        {
+          returnProof: createHmac('sha256', submission)
+            .update(JSON.stringify(['POST /v1/orders/:id/returns', BUYER, ORDER_ID, RETURN_ID]))
+            .digest('hex'),
+        },
+      ],
       ['altered return id with original proof', { id: 'RET_OTHER' }],
       ['missing proof', { returnProof: undefined }],
-      ['short proof', { returnProof: confirmed.returnProof.slice(2) }],
+      ['short proof', { returnProof: request.returnProof.slice(2) }],
       ['non-hex proof', { returnProof: 'x'.repeat(64) }],
-      ['uppercase proof', { returnProof: confirmed.returnProof.toUpperCase() }],
+      ['uppercase proof', { returnProof: request.returnProof.toUpperCase() }],
       ['unsafe redirect id', { id: '../other' }],
       ['order', { orderId: 'ORD_OTHER' }],
       ['buyer', { buyerOrganizationId: STRANGER }],
+      ['changed supplier with original proof', { supplierOrganizationId: STRANGER }],
       ['same organization on both sides', { supplierOrganizationId: BUYER }],
       ['status', { status: 'AUTHORIZED' }],
       ['reason', { reason: 'موضوع دیگری' }],
@@ -371,11 +406,55 @@ describe('through the gateway', () => {
       expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toEqual(unknown);
     });
 
-    it('requires a buyer role in the pinned organization', async () => {
+    it.each([
+      ['reason', { reason: 'موضوع دیگری' }],
+      ['quantity', { lines: [a, { ...b, quantity: 5 }] }],
+      ['reason and quantity', { reason: 'موضوع دیگری', lines: [a, { ...b, quantity: 5 }] }],
+      ['line identity', { lines: [a, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['line count', { lines: [a] }],
+      [
+        'quantity assignment',
+        {
+          lines: [
+            { ...a, quantity: 1 },
+            { ...b, quantity: 3 },
+          ],
+        },
+      ],
+    ] as const)(
+      'rejects the original proof when both submission and reply change %s',
+      async (_, patch) => {
+        const altered = { ...request, ...patch };
+        answer = () => json(201, altered);
+        const terms = {
+          reason: altered.reason,
+          lines: altered.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+        };
+        expect(await issueReturnRequest(buyer, ORDER_ID, terms, submission)).toEqual(unknown);
+      },
+    );
+
+    it.each([
+      ['another platform actor', { sub: SESSION.subject, rasta_uid: 'USR_OTHER' }],
+      ['a different subject', { sub: 'other-user' }],
+      ['no actor', {}],
+    ] as const)('withholds the same buyer proof for %s', async (_, claims) => {
+      const accessToken = actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], claims);
       answer = () => json(201, request);
-      expect(await issueReturnRequest(SESSION, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toEqual(
-        unknown,
-      );
+      expect(
+        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
+      ).toEqual(unknown);
+    });
+
+    it('requires a buyer role in the pinned organization', async () => {
+      const accessToken = actingAccessToken(BUYER, ['OPERATOR'], {
+        sub: SESSION.subject,
+        rasta_uid: 'USR_TEST',
+      });
+      answer = () => json(201, request);
+      expect(
+        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
+      ).toEqual(unknown);
     });
 
     it('accepts each requested line exactly once in any order', async () => {
@@ -383,6 +462,12 @@ describe('through the gateway', () => {
       expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toMatchObject({
         kind: 'CREATED',
       });
+      const reversed = { ...body, lines: [...body.lines].reverse() };
+      answer = () => json(201, request);
+      expect(await issueReturnRequest(buyer, ORDER_ID, reversed, submission)).toMatchObject({
+        kind: 'CREATED',
+      });
+      expect(reversed.lines).toEqual([...body.lines].reverse());
     });
   });
 
