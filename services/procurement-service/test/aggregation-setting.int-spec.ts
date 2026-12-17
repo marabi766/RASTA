@@ -385,6 +385,40 @@ describe('aggregation settings (plan PR 3)', () => {
     );
   });
 
+  it('rolls back a mismatched insert, releases its key and accepts a clean retry', async () => {
+    const organizationId = org();
+    const otherOrganizationId = org();
+    const setter = admin(organizationId);
+    const k = key();
+    const body = { minQuantity: 5 };
+    const repository = api.app.get(AggregationSettingRepository);
+    const record = repository.record.bind(repository);
+    const spy = jest.spyOn(repository, 'record').mockImplementationOnce(async (tx, setting) => {
+      const row = await record(tx, setting);
+      return { ...row, organizationId: otherOrganizationId, version: 9, minQuantity: 998 };
+    });
+    try {
+      await setter.recordSetting(body, k).expect(500);
+      expect(spy).toHaveBeenCalledTimes(1);
+      await expect(spy.mock.results[0]!.value).resolves.toMatchObject({ version: 9 });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await versions(organizationId)).toEqual([]);
+    expect(await events(organizationId)).toEqual([]);
+    expect(await events(otherOrganizationId)).toEqual([]);
+    const receipts = await runUnscoped('inspect the test organization’s failed claim', () =>
+      api.prisma.client.idempotencyKey.count({ where: { organizationId } }),
+    );
+    expect(receipts).toBe(0);
+
+    const retry = await setter.recordSetting(body, k).expect(201);
+    expect(retry.body).toMatchObject({ settingVersion: 1, minQuantity: 5 });
+    expect(await versions(organizationId)).toHaveLength(1);
+    expect(await events(organizationId)).toEqual([expect.objectContaining(retry.body)]);
+  });
+
   it('is idempotent under its key: the same answer, one version; another body under it is refused', async () => {
     const organizationId = org();
     const setter = admin(organizationId);

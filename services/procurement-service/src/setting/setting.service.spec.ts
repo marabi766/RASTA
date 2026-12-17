@@ -51,13 +51,21 @@ const now = new Date('2026-01-02T00:00:00Z');
 function fixture(row: AggregationSetting | null) {
   const read = jest.fn().mockResolvedValue(row);
   const readInTransaction = jest.fn().mockResolvedValue(row);
-  const create = jest.fn(async ({ data }: { data: AggregationSetting }) => data);
+  const create = jest.fn(async ({ data }: { data: AggregationSetting }) => ({
+    ...data,
+    recordedAt: new Date(data.recordedAt),
+  }));
+  const commit = jest.fn();
   const tx = {
     aggregationSetting: { findFirst: readInTransaction, create },
   } as unknown as ExtendedPrismaClient;
   const prisma = {
     client: { aggregationSetting: { findFirst: read } },
-    transaction: (work: (client: ExtendedPrismaClient) => Promise<unknown>) => work(tx),
+    transaction: async (work: (client: ExtendedPrismaClient) => Promise<unknown>) => {
+      const result = await work(tx);
+      commit();
+      return result;
+    },
   } as unknown as PrismaService;
   const enqueue = jest.fn();
   const fence = {
@@ -69,13 +77,14 @@ function fixture(row: AggregationSetting | null) {
     new AggregationSettingRepository(prisma),
     new ProcurementAccess(env),
     { enqueue } as unknown as EventPublisher,
-    { now: async () => now } as DatabaseClock,
+    { now: async () => new Date(now) } as DatabaseClock,
     env,
   );
   return {
     read,
     readInTransaction,
     create,
+    commit,
     enqueue,
     fence,
     current: () => runWithContext(actor, () => service.current()),
@@ -151,6 +160,46 @@ it('preserves the version conflict for stale writes within the organization', as
 });
 
 it.each([
+  { organizationId: foreign.organizationId },
+  { recordedBy: own.recordedBy },
+  { version: 9 },
+  { windowHours: own.windowHours },
+  { minQuantity: 998 },
+  { shortfallPolicy: own.shortfallPolicy },
+  { recordedAt: new Date(now.getTime() + 1) },
+  { correlationId: own.correlationId },
+])('aborts before enqueue or receipt when the insert returns a different %j', async (patch) => {
+  const f = fixture(own);
+  f.create.mockImplementationOnce(async ({ data }) => ({ ...data, ...patch }));
+  await expect(f.record()).rejects.toMatchObject(inconsistent);
+  expect(f.create).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+  expect(f.commit).not.toHaveBeenCalled();
+});
+
+it('keeps the database instant independent of a mutated insert argument', async () => {
+  const f = fixture(null);
+  f.create.mockImplementationOnce(async ({ data }) => {
+    data.recordedAt.setTime(own.recordedAt.getTime());
+    return data;
+  });
+  await expect(f.record({ ...change, expectedCurrentVersion: null })).rejects.toMatchObject(
+    inconsistent,
+  );
+  expect(f.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+  expect(f.commit).not.toHaveBeenCalled();
+});
+
+it('accepts a zero threshold returned in database integer form', async () => {
+  const f = fixture(own);
+  f.create.mockImplementationOnce(async ({ data }) => ({ ...data, minQuantity: 0 }));
+  await expect(f.record({ ...change, minQuantity: -0 })).resolves.toMatchObject({ minQuantity: 0 });
+  expect(f.commit).toHaveBeenCalledTimes(1);
+});
+
+it.each([
   { row: own, previousVersion: own.version, settingVersion: 4 },
   { row: null, previousVersion: null, settingVersion: 1 },
 ])(
@@ -188,10 +237,13 @@ it.each([
       expect.anything(),
       expect.objectContaining({
         eventName: 'AGGREGATION_SETTING_CHANGED',
+        aggregateId: organizationId,
         organizationId,
+        occurredAt: now,
         payload: { ...view, organizationId, previousVersion, recordedBy: actor.userId },
       }),
     );
     expect(f.fence.complete).toHaveBeenCalledWith(expect.anything(), view);
+    expect(f.commit).toHaveBeenCalledTimes(1);
   },
 );

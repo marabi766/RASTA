@@ -68,33 +68,40 @@ export class AggregationSettingService {
 
         const now = await this.clock.now(tx);
         const version = (current?.version ?? 0) + 1;
-        const recorded = await this.repository.record(tx, {
+        const intended = {
           organizationId: acting.organizationId,
           version,
           windowHours: dto.windowHours,
-          minQuantity: dto.minQuantity,
+          // JSON accepts -0, but the integer column returns 0 and deep equality distinguishes them.
+          minQuantity: Object.is(dto.minQuantity, -0) ? 0 : dto.minQuantity,
           shortfallPolicy: dto.shortfallPolicy,
           recordedBy: actor.userId,
           recordedAt: now,
           correlationId,
+        } satisfies AggregationSetting;
+        // Keep the command independent of the insert argument, including its mutable Date.
+        const recorded = await this.repository.record(tx, {
+          ...intended,
+          recordedAt: new Date(now),
         });
+        if (!isDeepStrictEqual(recorded, intended)) {
+          throw RastaError.internal('Inconsistent aggregation setting');
+        }
+
+        const view = this.viewOf(intended);
         await this.publisher.enqueue(tx, {
           eventName: 'AGGREGATION_SETTING_CHANGED',
-          aggregateId: acting.organizationId,
-          organizationId: acting.organizationId,
+          aggregateId: intended.organizationId,
+          organizationId: intended.organizationId,
           occurredAt: now,
           payload: {
-            organizationId: acting.organizationId,
-            settingVersion: version,
+            ...view,
+            organizationId: intended.organizationId,
             previousVersion: current?.version ?? null,
-            windowHours: dto.windowHours,
-            minQuantity: dto.minQuantity,
-            shortfallPolicy: dto.shortfallPolicy,
-            recordedBy: actor.userId,
-            recordedAt: now.toISOString(),
+            recordedBy: intended.recordedBy,
           },
         });
-        return fence.complete(tx, this.viewOf(recorded));
+        return fence.complete(tx, view);
       });
     } catch (error) {
       if (isLostVersionRace(error)) {
