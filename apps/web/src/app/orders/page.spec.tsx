@@ -16,7 +16,8 @@ import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
-import { isBoundSubmissionId } from '@/server/submission';
+import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
+import { landing as readLanding } from '@/test/landing';
 import { actingAccessToken } from '@/test/session-token';
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
@@ -239,7 +240,7 @@ it.each([
     'RECEIPT_CONFIRMED',
   ],
 ] as const)(
-  'returns to page two of the %s %s queue after %s',
+  'returns to page two of the %s %s queue after %s without Referer',
   async (role, status, command, name, nextStatus) => {
     const first = row(role, status);
     const order = { ...first, id: 'ORD_SECOND', availableActions: [command] };
@@ -277,12 +278,20 @@ it.each([
     expect(issueOrderCommand).toHaveBeenCalledWith(
       session,
       order.id,
-      expect.objectContaining({ command }),
+      { command, body: {} },
       fields.get(SUBMISSION_FIELD),
     );
-    mockReferrer = new URL(detail, 'http://portal.test').href;
     const [[landing]] = jest.mocked(redirect).mock.calls;
+    expect(readLanding(landing, session, order.id, [command])).toEqual({
+      path: `/orders/${order.id}`,
+      query: { role, status, cursor: first.id },
+      bound: true,
+      confirmed: command,
+    });
     await followShortcut(landing, { ...order, status: nextStatus, availableActions: [] });
+    expect(
+      screen.getByText(command === 'FULFILL' ? 'تحویل ثبت شد.' : 'دریافت تأیید شد.'),
+    ).toBeVisible();
     expect(screen.queryByRole('form', { name })).toBeNull();
     expect(backToQueue()).toBe(second);
     await visit(backToQueue(), paged, []);
@@ -340,6 +349,7 @@ describe('order detail organization context', () => {
     jest.mocked(currentSession).mockResolvedValue(session);
     await followShortcut(pageHref(session, path, { ...queue, ...invalid }), order);
     expect(backToQueue()).toBe('/orders');
+    expect(document.getElementsByName('orderQueue')).toHaveLength(0);
   });
 
   it('ignores arbitrary return URLs and unsigned success flags', async () => {
@@ -354,14 +364,63 @@ describe('order detail organization context', () => {
   });
 
   const source = pageHref(session, path, queue);
+
+  it('keeps the queue through a same-key retry without confirming a refused or uncertain send', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    await followShortcut(source, order);
+    const form = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت تحویل' });
+    const fields = new FormData(form);
+    fields.set(CSRF_FIELD, 'wrong');
+    await expect(submitOrderCommand(order.id, IDLE_ORDER_COMMAND_FORM, fields)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    fields.set(CSRF_FIELD, session.csrfToken);
+    jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+    await expect(submitOrderCommand(order.id, IDLE_ORDER_COMMAND_FORM, fields)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'SUBMISSION',
+    });
+    expect(issueOrderCommand).not.toHaveBeenCalled();
+
+    jest.mocked(issueOrderCommand).mockResolvedValueOnce({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: 'lost',
+    });
+    const held = await submitOrderCommand(order.id, IDLE_ORDER_COMMAND_FORM, fields);
+    const key = fields.get(SUBMISSION_FIELD);
+    expect(held).toEqual({ kind: 'UNCONFIRMED', submissionId: key, correlationId: 'lost' });
+    const changed = new FormData(form);
+    changed.set(SUBMISSION_FIELD, mintSubmissionId(session));
+    await expect(submitOrderCommand(order.id, held, changed)).resolves.toEqual(held);
+    expect(issueOrderCommand).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+
+    jest.mocked(issueOrderCommand).mockResolvedValueOnce({
+      kind: 'CREATED',
+      data: { id: order.id },
+      correlationId: 'replay',
+    });
+    await expect(submitOrderCommand(order.id, held, fields)).rejects.toThrow('NEXT_REDIRECT');
+    expect(jest.mocked(issueOrderCommand).mock.calls.map((call) => call[3])).toEqual([key, key]);
+    const [[url]] = jest.mocked(redirect).mock.calls;
+    expect(readLanding(url, session, order.id, ['FULFILL'])).toEqual({
+      path,
+      query: queue,
+      bound: true,
+      confirmed: 'FULFILL',
+    });
+  });
+
   it.each([
+    `http://portal.test${source}`,
     'malformed',
     `https://foreign.test${source}`,
     `http://portal.test${source.replace(order.id, 'ORD_OTHER')}`,
     `http://portal.test${pageHref(buyer, path, queue)}`,
     `http://portal.test${source}&ctx=${pageContext(session)}`,
     `http://portal.test${source}&role=SUPPLIER`,
-  ])('discards an unrelated or ambiguous command referrer %s', async (referrer) => {
+  ])('ignores the command referrer %s', async (referrer) => {
     jest.mocked(currentSession).mockResolvedValue(session);
     mockReferrer = referrer;
     await followShortcut(flashHref(session, path, order.id, 'CONFIRM'), order);

@@ -47,12 +47,14 @@ export function OrderCommandForm({
   orderId,
   command,
   csrfToken,
+  queueToken,
   submissionId,
   disputeId = null,
 }: {
   orderId: string;
   command: OrderCommand;
   csrfToken: string;
+  queueToken?: string;
   submissionId: string;
   /**
    * For `RESOLVE_DISPUTE`: the dispute the order held when this page was
@@ -99,6 +101,7 @@ export function OrderCommandForm({
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={currentSubmissionId} />
       <input type="hidden" name={COMMAND_FIELD} value={command} />
+      {queueToken ? <input type="hidden" name="orderQueue" value={queueToken} /> : null}
       {command === 'RESOLVE_DISPUTE' ? (
         <input type="hidden" name="disputeId" value={disputeId ?? ''} />
       ) : null}

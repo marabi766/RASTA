@@ -52,6 +52,7 @@ export interface OrderDetailScreenProps {
   /** The active organization is the buyer. Selects guidance and links only. */
   readonly isBuyer?: boolean;
   readonly csrfToken: string;
+  readonly queueToken?: string;
   /** One fresh id per form — `submission.ts`: one per form, never shared. */
   readonly mintSubmissionId: () => string;
   /** The command that just succeeded, from the redirect's query flag. */
@@ -220,12 +221,14 @@ function WhatNext({
   order,
   isBuyer,
   csrfToken,
+  queueToken,
   mintSubmissionId,
   demoMode,
 }: {
   order: Order;
   isBuyer: boolean;
   csrfToken: string;
+  queueToken?: string;
   mintSubmissionId: () => string;
   demoMode: DemoMode;
 }) {
@@ -267,6 +270,7 @@ function WhatNext({
           orderId={order.id}
           command={command}
           csrfToken={csrfToken}
+          queueToken={queueToken}
           submissionId={mintSubmissionId()}
           disputeId={order.openDisputeId}
         />
@@ -291,6 +295,7 @@ export function OrderDetailScreen({
   result,
   isBuyer = false,
   csrfToken,
+  queueToken,
   mintSubmissionId,
   done,
   placed,
@@ -390,6 +395,7 @@ export function OrderDetailScreen({
           order={order}
           isBuyer={isBuyer}
           csrfToken={csrfToken}
+          queueToken={queueToken}
           mintSubmissionId={mintSubmissionId}
           demoMode={demoMode}
         />

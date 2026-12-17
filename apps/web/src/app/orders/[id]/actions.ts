@@ -1,17 +1,41 @@
 'use server';
 
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
 import { MONEY_EFFECTS } from '@/lib/demo-mode';
+import { ORDER_LIST_ROLES } from '@/lib/order-fields';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
-import { mayDispatch } from '@/server/money-gate';
-import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
-import { issueOrderCommand, orderCommandFormValues, parseOrderCommand } from '@/server/orders';
-
-import { keepUnconfirmed } from '@/server/unconfirmed-retry';
-import type { OrderCommandFormState } from './form-state';
 import { flashHref } from '@/server/flash';
+import { mayDispatch } from '@/server/money-gate';
+import { issueOrderCommand, orderCommandFormValues, parseOrderCommand } from '@/server/orders';
+import type { WebSession } from '@/server/session';
+import { verifyPayload } from '@/server/signed-payload';
+import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { keepUnconfirmed } from '@/server/unconfirmed-retry';
+import { orderQueueParams } from '../OrdersScreen';
+import type { OrderCommandFormState } from './form-state';
+
+const queueSchema = z.object({
+  orderId: z.string(),
+  role: z.enum(ORDER_LIST_ROLES),
+  status: z.string().optional(),
+  cursor: z.string().optional(),
+});
+
+// Navigation only. A missing or invalid queue leaves the signed result intact.
+function redirectQueue(
+  session: WebSession,
+  orderId: string,
+  form: FormData,
+): Record<string, string | undefined> {
+  const tokens = form.getAll('orderQueue');
+  if (tokens.length !== 1) return {};
+  const payload = verifyPayload(session, 'order-queue', tokens[0], queueSchema);
+  if (!payload || payload.orderId !== orderId) return {};
+  return { ...orderQueueParams(payload, payload.role) };
+}
 
 /**
  * The one server action behind every command on `/orders/[id]`.
@@ -86,6 +110,7 @@ async function attemptOrderCommand(
           `/orders/${encodeURIComponent(orderId)}`,
           orderId,
           parsed.request.command,
+          redirectQueue(session, orderId, form),
         ),
       );
       break;
