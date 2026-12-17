@@ -26,8 +26,10 @@ import {
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
+  type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
+import { InsuranceReview } from './InsuranceReview';
 
 /**
  * The machine's insurance policies and technical inspections on `/assets/[id]`
@@ -44,7 +46,7 @@ import { ownValue } from '@/lib/own-key';
  */
 
 export interface AssetRecordsProps {
-  readonly quotes?: ReadResult<InsuranceComparison> | undefined;
+  readonly quotes?: InsuranceQuoteRead | undefined;
   readonly quoteLinks?: { readonly context: string; readonly assetId: string } | undefined;
   readonly renewal?: InsurancePolicySummary | null | undefined;
   readonly policies: ReadResult<InsurancePolicySummary[]> | null | undefined;
@@ -349,6 +351,15 @@ export function AssetRecords({
                 </Alert>
               ) : null}
               <InsuranceQuotes data={quotes.data} />
+              {renewal === undefined &&
+              quoteLinks &&
+              quotes.review?.assetId === quoteLinks.assetId ? (
+                <InsuranceReview
+                  key={JSON.stringify([quoteLinks.context, quotes.review.tokens])}
+                  review={quotes.review}
+                  samples={samples}
+                />
+              ) : null}
             </>
           ) : renewal && quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? (
             <Alert tone="info">

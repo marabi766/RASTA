@@ -1,9 +1,14 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import type { InspectionSummary, InsurancePolicySummary } from '@/server/asset-records';
 
 import { AssetRecords } from './AssetRecords';
+import { submitInsuranceReview } from './insurance-actions';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime } from '@/lib/format';
+
+jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
 
 /**
  * The lists: what a person reads about each policy and inspection, and — the
@@ -346,6 +351,61 @@ describe('fixture comparison', () => {
     quoteLinks,
     quotes: ok(comparison),
   };
+
+  const selectable = {
+    ...ok(comparison),
+    review: { assetId: quoteLinks.assetId, csrfToken: 'csrf', tokens: { sampleA: 'selection' } },
+  };
+
+  it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        sample: 'sampleA',
+        window: comparison.window,
+        offer: comparison.offers.sampleA,
+      })
+      .mockResolvedValueOnce({ kind: 'CHANGED' });
+    const { container } = render(
+      <AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    const button = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(button);
+    expect(await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف')).toBeInTheDocument();
+    const [assetId, , form] = action.mock.calls[0]!;
+    expect(assetId).toBe(quoteLinks.assetId);
+    expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+    expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
+    expect(section.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.getByText('فرانشیز نمونه ۰ ریال')).toBeInTheDocument();
+    expect(
+      section.getByText(formatJalaliDateTime(comparison.window.validFrom)),
+    ).toBeInTheDocument();
+    expect(section.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(button);
+    expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
+    expect(section.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+  });
+
+  it('never draws review controls for renewals or a different asset', () => {
+    const { rerender } = render(<AssetRecords {...renewalProps} quotes={selectable} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        renewal={undefined}
+        quotes={selectable}
+        quoteLinks={{ ...quoteLinks, assetId: 'other' }}
+      />,
+    );
+    expect(screen.queryByRole('button')).toBeNull();
+  });
 
   it('pins the renewal link, identifies the selected policy and discloses a Tehran-midnight gap', async () => {
     const { container } = render(
