@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
-import { fetchMyRewards } from '@/server/rewards';
+import { fetchMyParticipation, fetchMyRewards } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from './page';
@@ -32,6 +32,41 @@ const gateway = jest.mocked(credentialFetch);
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
 const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
+const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
+const asOf = '2026-04-04T10:00:00.000Z';
+const noRule = {
+  ...owner,
+  status: 'NO_RULE',
+  asOf,
+  spendable: false,
+  score: null,
+  rule: null,
+  window: null,
+  breakdown: [],
+  recentFacts: [],
+};
+const usage = { triggerEvent: 'USAGE_RECORDED', weight: 7, maxPerWindow: 2 };
+const maintenance = { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 5, maxPerWindow: null };
+const capped = { ...usage, facts: 4, counted: 2, contribution: 14 };
+const uncapped = { ...maintenance, facts: 3, counted: 3, contribution: 15 };
+const scored = {
+  ...noRule,
+  status: 'SCORED',
+  score: 29,
+  rule: {
+    id: 'private-id',
+    label: 'private-label',
+    version: 1,
+    createdAt: '2026-03-01T10:00:00.000Z',
+    windowDays: 2,
+    contributions: [usage, maintenance],
+  },
+  window: { from: '2026-04-02T10:00:00.000Z', to: asOf },
+  breakdown: [capped, uncapped],
+  recentFacts: [
+    { ...usage, sourceReference: 'private-fact', occurredAt: asOf, counted: false, effect: 0 },
+  ],
+};
 const grant = {
   ...owner,
   points: 15,
@@ -68,8 +103,18 @@ function member(roles: string[] = ['DRIVER'], claims: Record<string, unknown> = 
   };
 }
 
-function answer(data: unknown, status = 200): void {
-  gateway.mockResolvedValueOnce(Response.json(data, { status }));
+function answer(
+  data: unknown,
+  status = 200,
+  participation: unknown = noRule,
+  participationStatus = 200,
+): void {
+  gateway.mockImplementation(async (url) => {
+    if (String(url) === rewardsUrl) return Response.json(data, { status });
+    if (String(url) !== rewardsUrl + '/participation') throw new Error('unexpected gateway path');
+    if (participation instanceof Error) throw participation;
+    return Response.json(participation, { status: participationStatus });
+  });
 }
 
 async function render(): Promise<string> {
@@ -96,10 +141,18 @@ it.each([
   '{"provinceId":"test","modules":["rewards","rewards"]}',
 ])('hides disabled or invalid profiles before session lookup (%s)', async (profile) => {
   process.env.RASTA_PROVINCE_PROFILE = profile;
-  await expect(render()).rejects.toThrow('not found');
-  expect(currentSession).not.toHaveBeenCalled();
-  expect(await fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
-  expect(gateway).not.toHaveBeenCalled();
+  // The portal caches a validated profile for the lifetime of a deployment.
+  await jest.isolateModulesAsync(async () => {
+    const { default: page } = await import('./page');
+    const readers = await import('@/server/rewards');
+    const { currentSession: session } = await import('@/server/current-session');
+    const { credentialFetch: request } = await import('@/server/credential-fetch');
+    await expect(page()).rejects.toThrow('not found');
+    expect(session).not.toHaveBeenCalled();
+    expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(request).not.toHaveBeenCalled();
+  });
 });
 
 it('requires sign-in', async () => {
@@ -112,6 +165,8 @@ it.each([
   member(['AUDITOR']),
   member(['AUDITOR', 'DRIVER']),
   member(['AUDITOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+  member(['SYSTEM_ADMIN']),
+  member(['SUPPLIER', 'SYSTEM_ADMIN']),
   member(['SUPPLIER']),
   member(['SUPPLIER'], {
     org_ids: ['ORG-A', 'ORG-B'],
@@ -136,16 +191,19 @@ it.each([
   },
 );
 
-it('reads only the active user’s points with a single uncached tenant GET', async () => {
+it('reads only the active user’s rewards and participation with uncached tenant GETs', async () => {
   answer({ balance, rewards: [grant, { ...secondGrant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
   const html = await render();
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const [url, init] = gateway.mock.calls[0]!;
-  expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me');
-  expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
-  const headers = new Headers(init.headers);
-  expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
-  expect(headers.get('x-organization-id')).toBe('ORG-A');
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    rewardsUrl,
+    rewardsUrl + '/participation',
+  ]);
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
   expect(html).toContain('dir="rtl"');
   expect(html).toContain('۱٬۲۳۴');
   expect(html).toContain('۱۵ امتیاز');
@@ -163,17 +221,28 @@ it.each([
   'DRIVER',
   'SYSTEM_ADMIN',
 ])('projects only display fields for %s and accepts the subject fallback', async (role) => {
-  const session = member([role], { rasta_uid: undefined });
-  answer({
-    balance: { ...balance, userId: 'subject' },
-    rewards: [{ ...grant, userId: 'subject' }],
-  });
+  const session =
+    role === 'SYSTEM_ADMIN'
+      ? member(['SUPPLIER'], { rasta_uid: undefined, realm_access: { roles: [role] } })
+      : member([role], { rasta_uid: undefined });
+  answer(
+    {
+      balance: { ...balance, userId: 'subject' },
+      rewards: [{ ...grant, userId: 'subject' }],
+    },
+    200,
+    { ...scored, userId: 'subject' },
+  );
   expect(await fetchMyRewards(session)).toEqual({
     kind: 'OK',
     data: {
       balance: 1234,
       rewards: [{ points: 15, grantedAt: grant.grantedAt, triggerEvent: grant.triggerEvent }],
     },
+  });
+  expect(await fetchMyParticipation(session)).toEqual({
+    kind: 'OK',
+    data: { status: 'SCORED', score: 29, window: scored.window, breakdown: [capped, uncapped] },
   });
 });
 
@@ -228,13 +297,15 @@ it('uses the switched organization even when the token default still points to t
   const switchedGrants = [grant, secondGrant].map((row) => ({ ...row, organizationId: 'ORG-B' }));
   answer({ balance: { ...switchedBalance, totalPoints: 29 }, rewards: switchedGrants });
   expect(await render()).toContain('دریافت امتیازها ممکن نشد');
-  answer({ balance: switchedBalance, rewards: switchedGrants });
+  answer({ balance: switchedBalance, rewards: switchedGrants }, 200, scored);
   const switched = await render();
   expect(switched).toContain('۳۰');
   expect(switched).not.toContain('۱٬۲۳۴');
+  expect(switched).toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(switched).not.toContain('مجموع مشارکت');
   expect(
     gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('x-organization-id')),
-  ).toEqual(['ORG-A', 'ORG-B', 'ORG-B', 'ORG-B']);
+  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B']);
 });
 
 it('distinguishes no balance from a confirmed zero with empty history', async () => {
@@ -262,8 +333,93 @@ it.each([401, 503])('offers a safe retry on %i without disclosing details', asyn
 });
 
 it('withholds the balance when the gateway cannot be reached', async () => {
-  gateway.mockRejectedValueOnce(new Error('private-network-error'));
+  gateway.mockRejectedValue(new Error('private-network-error'));
   const html = await render();
   expect(html).toContain('دریافت امتیازها ممکن نشد');
   expect(html).not.toMatch(/private-|مجموع امتیازهای من/);
 });
+
+it('separates the rolling score, window and weighted contributions from the reward total', async () => {
+  answer({ balance, rewards: [] }, 200, scored);
+  const html = await render();
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html).toContain('قابل خرج یا تبدیل به اعتبار نیست');
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).toContain(`dateTime="${scored.window.from}">۱۴۰۵/۰۱/۱۳ ۱۳:۳۰`);
+  expect(html).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
+  expect(html).toContain('ثبت کارکرد');
+  expect(html).toContain('۲ مورد از ۴ مورد تأییدشده محاسبه شد (سقف بازه ۲ مورد)');
+  expect(html).toContain('وزن ۷، سهم از شاخص <strong>۱۴</strong>');
+  expect(html).toContain('تکمیل تعمیر و نگهداری');
+  expect(html).toContain('۳ مورد از ۳ مورد تأییدشده محاسبه شد');
+  expect(html).toContain('وزن ۵، سهم از شاخص <strong>۱۵</strong>');
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
+});
+
+it('shows a measured zero even without a balance, and no score for NO_RULE', async () => {
+  const empty = { balance: null, rewards: [] };
+  answer(empty, 200, {
+    ...scored,
+    score: 0,
+    breakdown: [usage, maintenance].map((term) => ({
+      ...term,
+      facts: 0,
+      counted: 0,
+      contribution: 0,
+    })),
+    recentFacts: [],
+  });
+  const zero = await render();
+  expect(zero).toContain('مجموع مشارکت در این بازه');
+  expect(zero).toContain('>۰</dd>');
+  expect(zero).not.toContain('هنوز قاعده‌ای');
+  answer(empty, 200, noRule);
+  const missing = await render();
+  expect(missing).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
+  expect(missing).not.toMatch(
+    />۰<|مجموع مشارکت|بازهٔ محاسبه به وقت تهران|دریافت شاخص مشارکت ممکن نشد/,
+  );
+});
+
+it.each([
+  { ...scored, userId: 'USR-B' },
+  { ...noRule, userId: 'USR-B' },
+  { ...scored, organizationId: 'ORG-B' },
+  { ...scored, spendable: true },
+  { ...noRule, score: 0 },
+  { ...scored, score: 30 },
+  { ...scored, score: 29.5 },
+  { ...scored, asOf: 'private-date' },
+  { ...scored, window: { ...scored.window, from: asOf } },
+  { ...scored, asOf: scored.window.from },
+  { ...scored, score: 28, breakdown: [capped, capped] },
+  { ...scored, score: 14, breakdown: [capped] },
+  { ...scored, score: 43, breakdown: [{ ...capped, counted: 4, contribution: 28 }, uncapped] },
+  { ...scored, score: 31, breakdown: [{ ...capped, weight: 8, contribution: 16 }, uncapped] },
+  { ...scored, score: 31, breakdown: [{ ...capped, contribution: 16 }, uncapped] },
+])('withholds inconsistent or foreign participation alone (case %#)', async (payload) => {
+  answer({ balance, rewards: [grant] }, 200, payload);
+  const html = await render();
+  expect(html).toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(html).toContain('۱٬۲۳۴');
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(/private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
+});
+
+it.each([401, 403, 404, 503, 'offline'])(
+  'keeps rewards visible on participation failure (%s)',
+  async (status) => {
+    const failure =
+      status === 'offline' ? new Error('private-error') : { message: 'private-error' };
+    answer({ balance, rewards: [grant] }, 200, failure, typeof status === 'number' ? status : 200);
+    const html = await render();
+    expect(html).toContain('۱٬۲۳۴');
+    expect(html).toContain('۱۵ امتیاز');
+    expect(html).toContain(
+      status === 403 || status === 404
+        ? 'شاخص مشارکت در دسترس نیست'
+        : 'دریافت شاخص مشارکت ممکن نشد',
+    );
+    expect(html).not.toMatch(/private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
+  },
+);
