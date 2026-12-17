@@ -1,6 +1,7 @@
-import { RFQ_STATES } from '@rasta/contracts';
+import { cursorPaginationSchema, RFQ_STATES } from '@rasta/contracts';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
+import { BRANCH_STATUSES, ORDER_LIST_ROLES, ORDER_SPINE } from '@/lib/order-fields';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { webServerEnv } from '@/server/env';
 import { provincePageEnabled } from '@/server/province';
@@ -108,20 +109,52 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 }
 
 const DISCOVERY_PATH = '/procurement/discovery';
+const ORDERS_PATH = '/orders';
 const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
 const RFQ_STATUS_FILTER = z.enum(RFQ_STATES).or(z.literal(''));
+const ORDER_ROLE = z.enum(ORDER_LIST_ROLES);
+const ORDER_STATUS = z.enum([...ORDER_SPINE, ...BRANCH_STATUSES]);
+const ORDER_CURSOR = cursorPaginationSchema.shape.cursor.unwrap().regex(/^[A-Za-z0-9_-]+$/u);
+
+function ordersReturnTo(query: URLSearchParams): string {
+  // Only pageParams can verify the tag against the organization chosen at login.
+  const tag = singleParam(query, CONTEXT_PARAM);
+  if (!tag || !CONTEXT_TAG.test(tag)) return ORDERS_PATH;
+  const role = ORDER_ROLE.safeParse(singleParam(query, 'role')).data;
+  const status = ORDER_STATUS.safeParse(singleParam(query, 'status')).data;
+  const cursor = ORDER_CURSOR.safeParse(singleParam(query, 'cursor')).data;
+  // Never reuse a cursor under a different side or filter after dropping a bad field.
+  if (
+    (query.has('role') && !role) ||
+    (query.has('status') && !status) ||
+    (query.has('cursor') && !cursor)
+  ) {
+    return ORDERS_PATH;
+  }
+  return contextHref(tag, ORDERS_PATH, { role, status, cursor });
+}
+
+function redirectToLogin(target: string): NextResponse {
+  const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
+  login.searchParams.set('returnTo', target);
+  const response = NextResponse.redirect(login);
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
+}
 
 function pageResponse(request: NextRequest, headers: Headers): NextResponse {
   const { pathname, search, searchParams } = request.nextUrl;
   if (!provincePageEnabled(pathname + search)) return pageNotFound();
 
-  // The discovery loading boundary can commit a 200 before the page redirects.
+  // A loading boundary can commit a 200 before the page redirects.
   // Decide only anonymous list navigations here, after renewal and both gates.
   if (
-    pathname === DISCOVERY_PATH &&
+    (pathname === ORDERS_PATH || pathname === DISCOVERY_PATH) &&
     (request.method === 'GET' || request.method === 'HEAD') &&
     !request.cookies.get(SESSION_COOKIE)?.value
   ) {
+    if (pathname === ORDERS_PATH) return redirectToLogin(ordersReturnTo(searchParams));
+
     const policy = provinceDiscoveryEnabled();
     const view = discoveryView(singleParam(searchParams, 'view'));
     if (
@@ -153,11 +186,7 @@ function pageResponse(request: NextRequest, headers: Headers): NextResponse {
       }
       target = contextHref(tag, DISCOVERY_PATH, { view, status, cursor });
     }
-    const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
-    login.searchParams.set('returnTo', target);
-    const response = NextResponse.redirect(login);
-    response.headers.set('Cache-Control', 'private, no-store');
-    return response;
+    return redirectToLogin(target);
   }
   return NextResponse.next({ request: { headers } });
 }
