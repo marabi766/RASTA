@@ -365,6 +365,12 @@ export function AssetRecords({
           quotes?.kind === 'OK' &&
           insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success ? (
             <>
+              {renewal === undefined && quotes.data.coverageOverlap ? (
+                <Alert tone="warning">
+                  دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از
+                  انتخاب پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
+                </Alert>
+              ) : null}
               {renewal && Date.parse(renewal.validTo) < Date.parse(quotes.data.window.validFrom) ? (
                 <Alert tone="info">
                   فاصلهٔ پایان بیمه‌نامه تا شروع دورهٔ نمونه در{' '}

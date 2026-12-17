@@ -2,14 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
-import type {
-  InsuranceComparison,
-  InsuranceWindow,
-} from '@rasta/contracts/dist/common/insurance-quotes';
+import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
   INSURANCE_QUOTE_ROLES,
   FixtureInsuranceComparison,
   fixtureWindow,
+  type InsuranceQuoteResponse,
 } from './insurance-quotes';
 import {
   insurancePolicyReceiptProof,
@@ -77,13 +75,24 @@ const recordedPolicySchema = insurancePolicyCompletionSchema.extend({
 });
 export type RecordedPolicy = z.infer<typeof recordedPolicySchema>;
 
-interface RenewalPolicy {
+interface ComparisonPolicy {
   id: string;
   ownershipGeneration: number;
   coverage: string;
   status: string;
   validFrom: Date;
   validTo: Date;
+}
+
+// Coverage periods are half-open. Adjacent policies do not overlap.
+function overlapsActiveCoverage(window: InsuranceWindow): (row: ComparisonPolicy) => boolean {
+  const start = new Date(window.validFrom);
+  const end = new Date(window.validTo);
+  return (row) =>
+    row.status === 'ACTIVE' &&
+    row.coverage === window.coverage &&
+    row.validFrom < end &&
+    start < row.validTo;
 }
 
 type RenewalDecision =
@@ -206,7 +215,8 @@ export class InsuranceService {
     assetId: string,
     renewalPolicyId?: string,
     reviewedGeneration?: number,
-  ): Promise<InsuranceComparison> {
+    includeOverlap = false,
+  ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const asset = await this.repository.client.asset.findFirst({
@@ -216,7 +226,7 @@ export class InsuranceService {
         status: true,
         ownershipGeneration: true,
         policies:
-          renewalPolicyId === undefined
+          renewalPolicyId === undefined && !includeOverlap
             ? false
             : {
                 where: {
@@ -224,7 +234,7 @@ export class InsuranceService {
                   assetId,
                   deletedAt: null,
                   OR: [
-                    { id: renewalPolicyId },
+                    ...(renewalPolicyId === undefined ? [] : [{ id: renewalPolicyId }]),
                     { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
                   ],
                 },
@@ -246,7 +256,7 @@ export class InsuranceService {
       throw RastaError.notFound('Asset', assetId);
     }
     const now = new Date();
-    if (renewalPolicyId === undefined) return quotes.compare(now);
+    if (renewalPolicyId === undefined && !includeOverlap) return quotes.compare(now);
 
     // A policy may follow the vehicle (Q-66). A reviewed renewal must still
     // belong to the same ownership episode as the quote, even after a return.
@@ -257,6 +267,14 @@ export class InsuranceService {
       (row) =>
         row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
     );
+    if (renewalPolicyId === undefined) {
+      const comparison = quotes.compare(now);
+      const overlaps = overlapsActiveCoverage(comparison.window);
+      const warn = policies.some(
+        (row) => row.ownershipGeneration === asset.ownershipGeneration && overlaps(row),
+      );
+      return warn ? { ...comparison, coverageOverlap: true } : comparison;
+    }
     const policy = policies.find((row) => row.id === renewalPolicyId);
     const decision =
       policy && this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
@@ -267,8 +285,8 @@ export class InsuranceService {
 
   private renewalDecision(
     generation: number,
-    policy: RenewalPolicy,
-    policies: readonly RenewalPolicy[],
+    policy: ComparisonPolicy,
+    policies: readonly ComparisonPolicy[],
     now: Date,
   ): RenewalDecision | undefined {
     if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
@@ -283,16 +301,12 @@ export class InsuranceService {
     }
 
     const window = fixtureWindow(policy.validTo);
-    const start = new Date(window.validFrom);
-    const end = new Date(window.validTo);
+    const overlaps = overlapsActiveCoverage(window);
     if (
       policies.some(
         (row) =>
           row.id !== policy.id &&
-          row.status === 'ACTIVE' &&
-          row.coverage === window.coverage &&
-          row.validFrom < end &&
-          start < row.validTo &&
+          overlaps(row) &&
           this.assets.policyCountsForCurrentOwner(generation, row),
       )
     ) {

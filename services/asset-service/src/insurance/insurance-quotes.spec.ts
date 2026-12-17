@@ -105,6 +105,7 @@ const actor: RequestContext = {
 };
 const assetId = 'AST_01J00000000000000000000000';
 const path = `/v1/assets/${assetId}/insurance-quotes`;
+const overlapPath = path + '?includeOverlap=true';
 const policy = {
   id: 'INS_01J00000000000000000000000',
   organizationId: 'ORG_A',
@@ -157,7 +158,8 @@ describe('GET insurance-quotes', () => {
           provide: InsuranceService,
           useValue: {
             listPolicies: (id: string) => insurance.listPolicies(id),
-            compareQuotes: (id: string, policyId?: string) => insurance.compareQuotes(id, policyId),
+            compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
+              insurance.compareQuotes(...args),
           },
         },
         { provide: ClaimService, useValue: {} },
@@ -211,6 +213,7 @@ describe('GET insurance-quotes', () => {
   ])('fails closed before any lookup for disabled profile %#', async (profile) => {
     insurance = service(profile);
     await request(app.getHttpServer()).get(path).expect(403);
+    await request(app.getHttpServer()).get(overlapPath).expect(403);
     await request(app.getHttpServer()).get(renewal).expect(403);
     expect(findFirst).not.toHaveBeenCalled();
     expect(compare).not.toHaveBeenCalled();
@@ -225,6 +228,7 @@ describe('GET insurance-quotes', () => {
   ])('requires an admitted user in an acting tenant %#', async (overrides) => {
     context = { ...actor, ...overrides };
     await request(app.getHttpServer()).get(path).expect(403);
+    await request(app.getHttpServer()).get(overlapPath).expect(403);
     await request(app.getHttpServer()).get(renewal).expect(403);
     expect(findFirst).not.toHaveBeenCalled();
     expect(compare).not.toHaveBeenCalled();
@@ -237,6 +241,7 @@ describe('GET insurance-quotes', () => {
   ])('hides absent, foreign (even with dual membership) and retired assets %#', async (asset) => {
     findFirst.mockResolvedValue(asset);
     await request(app.getHttpServer()).get(renewal).expect(404);
+    await request(app.getHttpServer()).get(overlapPath).expect(404);
     const response = await request(app.getHttpServer()).get(path).expect(404);
     expect(response.text).not.toMatch(/ORG_B|premiumMinor/);
     expect(compare).not.toHaveBeenCalled();
@@ -402,7 +407,15 @@ describe('GET insurance-quotes', () => {
     );
   });
 
-  describe('renewal comparison', () => {
+  it.each([path + '?includeOverlap=yes', renewal + '&includeOverlap=true'])(
+    'rejects malformed or mixed overlap requests before lookup %#',
+    async (url) => {
+      await request(app.getHttpServer()).get(url).expect(400);
+      expect(findFirst).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('policy-aware comparison', () => {
     function withPolicies(...policies: unknown[]): void {
       findMany.mockResolvedValue(policies);
       findFirst.mockResolvedValue({
@@ -421,6 +434,55 @@ describe('GET insurance-quotes', () => {
     });
     afterEach(() => {
       jest.useRealTimers();
+    });
+
+    describe('new-sale overlap warning', () => {
+      const start = Date.parse(expectedWindow.validFrom);
+      const end = Date.parse(expectedWindow.validTo);
+      const futureEnd = new Date(end + 1);
+
+      it.each([
+        { validTo: new Date(start + 1) },
+        { validFrom: new Date(end - 1), validTo: futureEnd },
+        { validFrom: new Date(start), validTo: new Date(end) },
+      ])('adds only a warning and keeps the original offers %#', async (interval) => {
+        withPolicies({ ...policy, ...interval });
+        const legacy = await request(app.getHttpServer()).get(path).expect(200);
+        const response = await request(app.getHttpServer())
+          .get(overlapPath)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        expect(response.body).toEqual({
+          ...insuranceComparisonSchema.parse(legacy.body),
+          coverageOverlap: true,
+        });
+        expect(findFirst).toHaveBeenLastCalledWith({
+          where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
+          select: expect.objectContaining({
+            policies: expect.objectContaining({
+              where: expect.objectContaining({ organizationId: 'ORG_A', assetId, deletedAt: null }),
+            }),
+          }),
+        });
+      });
+
+      it.each([
+        { validTo: new Date(start) },
+        { validFrom: new Date(end), validTo: futureEnd },
+        { coverage: 'COMPREHENSIVE' },
+        { status: 'CANCELLED' },
+        { status: 'EXPIRED' },
+        { ownershipGeneration: 1 },
+        { organizationId: 'ORG_B' },
+        { assetId: 'AST-OTHER' },
+        { deletedAt: now },
+      ])('omits the warning for adjacent or unrelated coverage %j', async (override) => {
+        // Even coverage that follows a vehicle for renewal belongs to a distinct generation.
+        insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+        withPolicies({ ...policy, ...override });
+        const response = await request(app.getHttpServer()).get(overlapPath).expect(200);
+        expect(insuranceComparisonSchema.parse(response.body).window).toEqual(expectedWindow);
+      });
     });
 
     async function expectEligibility(renewalEligible: boolean): Promise<void> {

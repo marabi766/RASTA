@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import {
   INSURANCE_FIXTURE_DAYS,
+  insuranceComparisonSchema,
   insuranceOfferSchema,
   insuranceWindowSchema,
   type InsuranceComparison,
@@ -15,10 +16,19 @@ export const INSURANCE_QUOTE_ROLES = [
   'UNION_ADMIN',
 ] as const;
 
-export const insuranceQuoteQuerySchema = z.strictObject({
-  renewalPolicyId: seedIdSchema(ID_PREFIXES.insurancePolicy).optional(),
-});
+export const insuranceQuoteQuerySchema = z
+  .strictObject({
+    renewalPolicyId: seedIdSchema(ID_PREFIXES.insurancePolicy).optional(),
+    includeOverlap: z.literal('true').optional(),
+  })
+  .refine(({ renewalPolicyId, includeOverlap }) => !renewalPolicyId || !includeOverlap);
 export type InsuranceQuoteQuery = z.infer<typeof insuranceQuoteQuerySchema>;
+
+// Keep the fixture and issuance contracts unchanged. Only the comparison read can add a warning.
+export const insuranceQuoteResponseSchema = insuranceComparisonSchema.extend({
+  coverageOverlap: z.literal(true).optional(),
+});
+export type InsuranceQuoteResponse = z.infer<typeof insuranceQuoteResponseSchema>;
 
 // Fixtures accept only UTC midnight. Never round back into existing coverage.
 export function fixtureWindow(from: Date): InsuranceWindow {

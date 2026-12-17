@@ -1195,7 +1195,7 @@ describe('reading', () => {
             expect(await submit(form)).toEqual(expected);
           },
         );
-        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes`;
+        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
         expect(gateway.urls).toEqual([url, url]);
         for (const call of calls) {
           expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
@@ -1204,6 +1204,12 @@ describe('reading', () => {
           expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
           expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
         }
+      });
+
+      it('requires a new review if coverage starts overlapping while offers are unchanged', async () => {
+        const form = await selection();
+        const { impl } = answering({ ...both, coverageOverlap: true });
+        expect(await withFetch(impl, () => submit(form))).toEqual({ kind: 'CHANGED' });
       });
 
       it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
@@ -1360,13 +1366,26 @@ describe('reading', () => {
       expect(urls).toEqual([]);
     });
 
-    it('reads only the asset comparison through the session gateway', async () => {
-      const { impl, urls } = answering(comparison);
+    it('rejects a new-sale warning on a renewal comparison', async () => {
+      const { impl } = answering({ ...comparison, coverageOverlap: true });
+      const adjacent = { ...renewal, validTo: comparison.window.validFrom };
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, adjacent)),
+      ).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
+
+    it('reads the new-sale warning with the asset comparison through the session gateway', async () => {
+      const data = { ...comparison, coverageOverlap: true };
+      const { impl, urls } = answering(data);
       expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
         kind: 'OK',
-        data: comparison,
+        data,
       });
-      expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes`]);
+      expect(urls).toEqual([
+        `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`,
+      ]);
     });
 
     it.each([
@@ -1412,15 +1431,17 @@ describe('reading', () => {
       });
     });
 
-    it.each([{ source: 'LIVE' }, { policyNumber: 'private' }])(
-      'refuses a response outside the fixture contract',
-      async (extra) => {
-        const { impl } = answering({ ...comparison, ...extra });
-        expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
-          kind: 'MALFORMED',
-        });
-      },
-    );
+    it.each([
+      { source: 'LIVE' },
+      { policyNumber: 'private' },
+      { coverageOverlap: 'true' },
+      { coverageOverlap: { id: 'private' } },
+    ])('refuses a response outside the fixture contract', async (extra) => {
+      const { impl } = answering({ ...comparison, ...extra });
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
 
     it('preserves the service refusal', async () => {
       const { impl } = answering({}, 403);
