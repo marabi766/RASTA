@@ -423,20 +423,20 @@ describe('fixture comparison', () => {
     quotes: ok(comparison),
   };
 
-  describe('policy views', () => {
-    // The server-rendered filter works without hydration. Exercise its actual CSS in jsdom.
-    const styles = document.createElement('style');
-    beforeAll(async () => {
-      const result = await postcss([tailwind({ optimize: true })]).process(
-        '@tailwind utilities source(none); @source "./AssetRecords.tsx";',
-        { from: __filename },
-      );
-      // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
-      styles.textContent = result.root.nodes.filter((node) => node.type === 'rule').join('\n');
-      document.head.append(styles);
-    });
-    afterAll(() => styles.remove());
+  // The server-rendered filter works without hydration. Exercise its actual CSS in jsdom.
+  const styles = document.createElement('style');
+  beforeAll(async () => {
+    const result = await postcss([tailwind({ optimize: true })]).process(
+      '@tailwind utilities source(none); @source "./AssetRecords.tsx";',
+      { from: __filename },
+    );
+    // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
+    styles.textContent = result.root.nodes.filter((node) => node.type === 'rule').join('\n');
+    document.head.append(styles);
+  });
+  afterAll(() => styles.remove());
 
+  describe('policy views', () => {
     const another = (
       index: number,
       overrides: Partial<InsurancePolicySummary>,
@@ -490,7 +490,9 @@ describe('fixture comparison', () => {
 
       fireEvent.click(section.getByRole('radio', { name: 'مغایرت با نمونه (۲)' }));
       expect(visibleNumbers()).toEqual([mismatch.policyNumber, olderMismatch.policyNumber]);
-      expect(section.getByText('مغایرت با نمونه در بیمه‌گر و نوع پوشش')).toBeVisible();
+      expect(
+        within(section.getByRole('list')).getByText('مغایرت با نمونه در بیمه‌گر و نوع پوشش'),
+      ).toBeVisible();
       expect(section.getByText('اطلاعات ثبت‌شده با نمونه مغایرت دارد.')).toBeVisible();
       expect(section.getByRole('link')).toHaveAttribute(
         'href',
@@ -510,9 +512,9 @@ describe('fixture comparison', () => {
 
       fireEvent.click(ready);
       expect(visibleNumbers()).toEqual([
+        renewal.policyNumber,
         matched.policyNumber,
         mismatch.policyNumber,
-        renewal.policyNumber,
       ]);
       fireEvent.click(all);
       expect(visibleNumbers()).toEqual(originalNumbers);
@@ -558,15 +560,96 @@ describe('fixture comparison', () => {
 
       fireEvent.click(ready);
       expect(ready).toBeChecked();
-      expect(visibleNumbers()).toEqual([opened.policyNumber, renewal.policyNumber]);
+      expect(visibleNumbers()).toEqual([renewal.policyNumber, opened.policyNumber]);
       expect(section.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
-        [opened, renewal].map(
+        [renewal, opened].map(
           ({ id }) => `/assets/AST-TEST?renewalPolicyId=${id}&ctx=pinned#insurance-quotes`,
         ),
       );
       fireEvent.click(all);
       expect(visibleNumbers()).toEqual(history);
       expect(section.getAllByRole('link')).toHaveLength(2);
+    });
+
+    describe('renewals by expiry', () => {
+      beforeEach(() => {
+        jest.useFakeTimers({ now: NOW });
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      const nearest = another(4, { validTo: '2027-01-10T08:00:00.001Z' });
+      const later = another(2, { validTo: '2027-01-12T09:05:00Z', daysUntilExpiry: 3 });
+      const tied = another(3, { validTo: '2027-01-10T20:30:00.000Z' });
+      const order = [nearest, opened, tied, later];
+      const listName = 'تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا';
+
+      it.each([
+        { history: [later, tied, nearest, opened] },
+        { history: [opened, nearest, tied, later] },
+      ])(
+        'sorts by instant then ID, keeping each period and pinned link together (#$#)',
+        ({ history }) => {
+          const now = new Date();
+          jest.setSystemTime(new Date('2090-01-01T00:00:00Z'));
+          render(
+            <AssetRecords {...renewalProps} now={now} policies={ok(history)} renewal={undefined} />,
+          );
+          fireEvent.click(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۴)' }));
+          const list = screen.getByRole('list', { name: listName });
+          const rows = within(list).getAllByRole('listitem');
+          expect(rows.map((row) => row.dataset.policyNumber)).toEqual(
+            order.map((item) => item.policyNumber),
+          );
+          const remaining = [
+            'کمتر از یک دقیقه',
+            '۱۲ ساعت و ۳۰ دقیقه',
+            '۱۲ ساعت و ۳۰ دقیقه',
+            '۲ روز و ۱ ساعت و ۵ دقیقه',
+          ];
+          order.forEach((item, index) => {
+            const row = within(rows[index]!);
+            expect(row.getByText('زمان باقی‌مانده از پوشش')).toBeVisible();
+            expect(row.getByText(remaining[index]!)).toBeVisible();
+            expect(row.getByText(formatJalaliDateTime(item.validTo))).toBeVisible();
+            expect(row.getByRole('link', { name: new RegExp(item.policyNumber) })).toHaveAttribute(
+              'href',
+              `/assets/AST-TEST?renewalPolicyId=${item.id}&ctx=pinned#insurance-quotes`,
+            );
+          });
+          fireEvent.click(screen.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۴)' }));
+          expect(list).not.toBeVisible();
+          expect(screen.getAllByRole('listitem').map((row) => row.dataset.policyNumber)).toEqual(
+            history.map((item) => item.policyNumber),
+          );
+        },
+      );
+
+      it('drops the expiring link at the exact end and excludes overlaps and a late rejection', () => {
+        const blocked = another(5, {
+          renewalEligible: false,
+          renewalUnavailableReason: 'OVERLAP',
+          renewalBlockingPolicyIds: [later.id],
+          renewalOpensAt: NOW.toISOString(),
+        });
+        const props = {
+          ...renewalProps,
+          policies: ok([renewal, blocked, nearest, later]),
+          quotes: { kind: 'UNAVAILABLE' as const, status: 422, correlationId: 'test' },
+        };
+        const { rerender } = render(<AssetRecords {...props} now={new Date()} />);
+        fireEvent.click(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' }));
+        const visible = (): (string | undefined)[] =>
+          within(screen.getByRole('list', { name: listName }))
+            .getAllByRole('listitem')
+            .map((row) => row.dataset.policyNumber);
+        expect(visible()).toEqual([nearest.policyNumber, later.policyNumber]);
+        jest.setSystemTime(new Date(nearest.validTo));
+        rerender(<AssetRecords {...props} now={new Date()} />);
+        expect(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' })).toBeChecked();
+        expect(visible()).toEqual([later.policyNumber]);
+      });
     });
 
     it('only removes the rejected comparison from the ready view', () => {
@@ -616,6 +699,7 @@ describe('fixture comparison', () => {
       expect(section.queryByRole('radio')).toBeNull();
       expect(section.queryByRole('link')).toBeNull();
       expect(section.getByRole('listitem')).not.toHaveAttribute('data-renewal-ready');
+      expect(section.queryByText('زمان باقی‌مانده از پوشش')).toBeNull();
     });
   });
 
