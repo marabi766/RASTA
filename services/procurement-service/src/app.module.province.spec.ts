@@ -269,14 +269,13 @@ async function bootProfile(
         { id: rfq.id, organizationId: rfq.organizationId, fence: rfq.sweepFence },
       ])
       .mockResolvedValue([]),
-    lockRfq: jest.fn(async () => rfq),
+    // Keep the locked version stable while the close updates the stored row.
+    lockRfq: jest.fn(async () => ({ ...rfq })),
     closeBacklog: jest.fn(async () => ({ due: 0, oldestDueAgeSeconds: 0 })),
-    moveRfq: jest.fn((_tx: unknown, row: typeof rfq, status: string, change: RfqChange) => ({
-      ...row,
-      ...change,
-      status,
-      version: row.version + 1,
-    })),
+    moveRfq: jest.fn(async (_tx: unknown, row: typeof rfq, status: string, change: RfqChange) => {
+      Object.assign(rfq, change, { status, version: row.version + 1 });
+      return { ...rfq };
+    }),
     countStandingQuotations: jest.fn(async () => 0),
     release: jest.fn(),
   };
@@ -381,6 +380,7 @@ async function bootProfile(
   return {
     app,
     env,
+    rfq,
     repository,
     enqueue,
     windows,
@@ -943,15 +943,25 @@ it.each(deployments)('starts workers for $modules', async ({ modules, demands, r
   }
   if (!rfqs) {
     expect(repository.claimDue).not.toHaveBeenCalled();
+    expect(repository.moveRfq).not.toHaveBeenCalled();
+    expect(active.rfq).toMatchObject({ status: 'PUBLISHED', version: 1 });
     return;
   }
   expect(repository.lockRfq).toHaveBeenCalledWith({}, 'ORG-A', rfqId);
+  expect(repository.moveRfq).toHaveBeenCalledTimes(1);
   expect(repository.moveRfq).toHaveBeenCalledWith(
     {},
     expect.objectContaining({ id: rfqId }),
     'CLOSED',
     { closedAt: now, updatedAt: now, closedBy: null },
   );
+  expect(active.rfq).toMatchObject({
+    status: 'CLOSED',
+    version: 2,
+    closedAt: now,
+    closedBy: null,
+    updatedAt: now,
+  });
   expect(enqueue).toHaveBeenCalledWith(
     {},
     expect.objectContaining({
