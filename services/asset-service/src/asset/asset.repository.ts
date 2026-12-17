@@ -271,7 +271,8 @@ export class AssetRepository {
     const cutoff = new Date(Date.now() + days * 86_400_000);
     return this.client.insurancePolicy.findMany({
       where: { status: 'ACTIVE', deletedAt: null, validTo: { lte: cutoff, gt: new Date() } },
-      orderBy: { validTo: 'asc' },
+      select: { id: true, assetId: true, organizationId: true },
+      orderBy: [{ validTo: 'asc' }, { id: 'asc' }],
     });
   }
 
@@ -279,7 +280,8 @@ export class AssetRepository {
     const cutoff = new Date(Date.now() + days * 86_400_000);
     return this.client.technicalInspection.findMany({
       where: { validTo: { lte: cutoff, gt: new Date() }, result: { not: 'FAILED' } },
-      orderBy: { validTo: 'asc' },
+      select: { id: true, assetId: true, organizationId: true },
+      orderBy: [{ validTo: 'asc' }, { id: 'asc' }],
     });
   }
 

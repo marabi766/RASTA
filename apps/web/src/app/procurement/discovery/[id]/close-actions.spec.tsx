@@ -1,0 +1,1212 @@
+/** @jest-environment node */
+import { expectNotDisclosed } from '@rasta/testing';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type * as transport from '@/server/credential-fetch';
+import { currentSession } from '@/server/current-session';
+import type { AggregationRecord } from '@/server/demands';
+import type * as serverEnv from '@/server/env';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { pageContext } from '@/server/page-context';
+import { mintRfqClose } from '@/server/rfq-close';
+import { mintQuotation, readQuotation } from '@/server/rfq-quotation';
+import { fetchRfq } from '@/server/rfqs';
+import type { WebSession } from '@/server/session';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
+import { taggedReceipt } from '@/test/procurement/quotation-receipt';
+import { actingAccessToken } from '@/test/session-token';
+import AggregationPage from '../aggregations/[id]/page';
+import { submitRfqIssue } from '../aggregations/[id]/issue-actions';
+import { submitRfqCancel } from './cancel-actions';
+import { submitRfqClose } from './close-actions';
+import { submitQuotation } from './quotation-actions';
+import RfqPage from './page';
+
+let mockDemandRoles: string | undefined;
+jest.mock('@/server/env', () => {
+  const env = jest.requireActual<typeof serverEnv>('@/server/env');
+  return {
+    ...env,
+    webServerEnv: () =>
+      env.loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles }),
+  };
+});
+jest.mock('@/server/credential-fetch', () => {
+  const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
+  // Keep the redirect policy under test without replacing the process-wide fetch.
+  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
+    actual.credentialFetch(input, init, gateway);
+  return { ...actual, credentialFetch };
+});
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: () => 'NO_SESSION',
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
+  useRouter: () => ({ refresh: jest.fn() }),
+  redirect: (url: string) => {
+    throw new Error(url);
+  },
+}));
+
+Object.assign(process.env, {
+  API_GATEWAY_URL: 'http://gateway.test:3000',
+  OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+  OIDC_CLIENT_ID: 'rasta-web',
+  WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+});
+
+function member(organizationId: string, ...roles: string[]): WebSession {
+  return {
+    subject: 'user',
+    username: 'test',
+    organizationId,
+    accessToken: actingAccessToken(organizationId, roles),
+    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+}
+const buyer = member('ORG-A', 'ORGANIZATION_ADMIN');
+const supplier = member('ORG-B', 'SUPPLIER');
+const rfq = {
+  version: 1,
+  id: 'RFQ-1',
+  organizationId: 'ORG-A',
+  aggregationId: 'AGG-1',
+  productId: 'product-marker',
+  procurementNature: 'INQUIRY',
+  closedAt: null,
+  cancelledAt: null,
+  criteria: [
+    {
+      code: 'QUALITY',
+      label: 'کیفیت کالا',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE',
+      maxScore: 10,
+    },
+  ],
+  status: 'PUBLISHED',
+  totalQuantity: 3,
+  quotationClosingAt: '2026-12-20T08:00:00.000Z',
+  issuedAt: '2026-12-16T08:00:00.000Z',
+  quotations: [{ price: 'sealed-marker' }],
+};
+const session = jest.mocked(currentSession);
+const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
+beforeEach(() => {
+  delete process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES;
+  delete process.env.PROCUREMENT_RFQ_CANCELLATION_CODES;
+  delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+  delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
+  mockDemandRoles = undefined;
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  session.mockResolvedValue(buyer);
+});
+afterEach(() => {
+  jest.useRealTimers();
+  gateway.mockReset();
+});
+function answer(data: unknown, status = 200): void {
+  gateway.mockImplementationOnce(async (_, init) =>
+    Response.json(
+      status === 200 && data && typeof data === 'object' && 'quotationId' in data
+        ? taggedReceipt(data, init)
+        : data,
+      { status },
+    ),
+  );
+}
+type Query = Record<string, string | string[] | undefined>;
+const detail = (query: Query = {}): Promise<string> =>
+  RfqPage({
+    params: Promise.resolve({ id: rfq.id }),
+    searchParams: Promise.resolve(query),
+  }).then(renderToStaticMarkup);
+
+const closed = { ...rfq, version: 2, status: 'CLOSED', closedAt: rfq.quotationClosingAt };
+const privateText = 'sealed-marker';
+
+async function closeForm(target = rfq): Promise<FormData> {
+  answer(target);
+  const html = await detail();
+  expect(html).toContain('بستن استعلام');
+  expect(html).not.toContain(privateText);
+  return protectedFields(html);
+}
+
+function protectedFields(html: string): FormData {
+  const form = new FormData();
+  for (const field of [CSRF_FIELD, BASELINE_FIELD]) {
+    const value = html.match(new RegExp(`name="${field}" value="([^"]+)"`))?.[1];
+    if (!value) throw new Error(`Missing ${field}`);
+    form.set(field, value);
+  }
+  gateway.mockClear();
+  return form;
+}
+
+it('distinguishes a demand reader from a configured issuer and rechecks the grant before posting', async () => {
+  const adminForm = await closeForm();
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  expect(await submitRfqClose(null, adminForm)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+  answer(rfq);
+  const reader = await detail();
+  expect(reader).toContain('product-marker');
+  expect(reader).not.toContain('بستن استعلام');
+  expect(reader).not.toContain(BASELINE_FIELD);
+
+  session.mockResolvedValue(member('ORG-A', 'OPERATOR'));
+  const form = await closeForm();
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('rejects a custom issuer’s invalid CSRF or changed pin even with the grant in both organizations', async () => {
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  const issuer = {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', [], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:OPERATOR', 'ORG-B:OPERATOR'],
+    }),
+  };
+  session.mockResolvedValue(issuer);
+  const form = await closeForm();
+  form.set(CSRF_FIELD, 'invalid');
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  form.set(CSRF_FIELD, issuer.csrfToken);
+  session.mockResolvedValue({ ...issuer, organizationId: 'ORG-B' });
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('will not sign a close on impossible published snapshots', async () => {
+  answer(rfq);
+  const read = await fetchRfq(buyer, rfq.id, 'BUYER');
+  if (read.kind !== 'OK') throw new Error('Expected buyer detail');
+  expect(mintRfqClose(buyer, read.data)).not.toBeNull();
+  for (const patch of [
+    { version: 999 },
+    { issuedAt: rfq.quotationClosingAt },
+    { issuedAt: 'invalid' },
+  ]) {
+    expect(mintRfqClose(buyer, { ...read.data, ...patch })).toBeNull();
+  }
+});
+
+it.each([
+  { status: 'CLOSED', version: 2, issuer: buyer, grant: undefined },
+  { status: 'EVALUATED', version: 4, issuer: buyer, grant: undefined },
+  { status: 'AWARDED', version: 5, issuer: buyer, grant: undefined },
+  { status: 'EVALUATING', version: 3, issuer: buyer, grant: undefined },
+  { status: 'CLOSED', version: 2, issuer: member('ORG-A', 'OPERATOR'), grant: 'OPERATOR' },
+])(
+  'posts only the signed target and replays one buyer key for $status (grant $grant)',
+  async ({ status, version, issuer, grant }) => {
+    if (grant) process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = grant;
+    session.mockResolvedValue(issuer);
+    const form = await closeForm();
+    form.set('id', 'RFQ-2');
+    form.set('organizationId', 'ORG-B');
+    form.set('quotationClosingAt', rfq.issuedAt);
+    form.set('submissionId', 'forged');
+    const keys = new Set<string | null>();
+    const deadlines = new Set<string | null>();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      answer({ ...closed, status, version });
+      await expect(submitRfqClose(null, form)).rejects.toThrow(
+        '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(issuer),
+      );
+    }
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/close');
+      expect(init?.method).toBe('POST');
+      expect(init?.body).toBeUndefined();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + issuer.accessToken);
+      expect(headers.get('x-organization-id')).toBe(issuer.organizationId);
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      deadlines.add(headers.get('idempotency-replay-deadline'));
+      const key = headers.get('idempotency-key');
+      expect(key).toBeTruthy();
+      expect(key).not.toBe('forged');
+      keys.add(key);
+    }
+    expect(keys.size).toBe(1);
+    expect(deadlines.size).toBe(1);
+    answer(closed);
+    const html = await detail();
+    expect(html).not.toContain('بستن استعلام');
+    expect(html).not.toContain(privateText);
+  },
+);
+
+it.each([
+  [422, 'BUSINESS_RULE_VIOLATION', 'QUOTATION_DEADLINE_NOT_REACHED', 'هنوز به پایان نرسیده'],
+  [422, 'BUSINESS_RULE_VIOLATION', 'RFQ_CANCELLED', 'لغو شده'],
+  [403, 'INSUFFICIENT_ROLE', null, 'در دسترس نیست'],
+  [404, 'NOT_FOUND', null, 'در دسترس نیست'],
+] as const)('handles %i %s %s without disclosure', async (status, code, reason, message) => {
+  const form = await closeForm();
+  const details = reason ? [{ path: 'rfqClose', code: reason, message: privateText }] : undefined;
+  answer({ code, message: privateText, details, correlationId: 'corr-1' }, status);
+  const state = await submitRfqClose(null, form);
+  expect(state).toEqual({ kind: 'RELOAD', message: expect.stringContaining(message) });
+  expect(JSON.stringify(state)).not.toContain(privateText);
+});
+
+it('does not confirm a gateway timeout or disclose its response body', async () => {
+  const form = await closeForm();
+  answer({ message: privateText }, 504);
+  expect(await submitRfqClose(null, form)).toEqual({
+    kind: 'UNCONFIRMED',
+    correlationId: expect.any(String),
+  });
+});
+
+it.each(['lost reply', 'in progress'])(
+  'holds one close through session loss and queued submits until a fresh read (%s)',
+  async (outcome) => {
+    const form = await closeForm();
+    gateway.mockImplementationOnce(async () => {
+      if (outcome === 'lost reply') throw new Error(privateText);
+      return Response.json(
+        { code: 'CONFLICT', message: privateText, correlationId: 'corr-1' },
+        { status: 409, headers: { 'Retry-After': '3' } },
+      );
+    });
+    const first = await submitRfqClose(null, form);
+    const headers = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+    const correlationId = headers.get('x-correlation-id');
+    expect(correlationId).toBeTruthy();
+    expect(headers.get('idempotency-key')).toBeTruthy();
+    expect(first).toEqual({ kind: 'UNCONFIRMED', correlationId });
+
+    session.mockResolvedValue(null);
+    const held = await submitRfqClose(first, form);
+    expect(held).toEqual(first);
+    session.mockResolvedValue(buyer);
+    answer(closed);
+    expect(await submitRfqClose(held, form)).toEqual(first);
+    form.delete(CSRF_FIELD);
+    expect(await submitRfqClose(held, form)).toEqual(first);
+    expect(gateway).toHaveBeenCalledTimes(1);
+
+    const refreshed = await detail();
+    expect(refreshed).toContain('product-marker');
+    expect(refreshed).not.toContain('بستن استعلام');
+    expect(refreshed).not.toContain(privateText);
+  },
+);
+
+it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS', 'UNCONFIRMED'] as const)(
+  'locks queued %s closes and returns only a validated tracking ID',
+  async (kind) => {
+    const form = await closeForm();
+    const previous = { kind, correlationId: 'COR-ORIGINAL', values: { price: privateText } };
+    expect(await submitRfqClose(previous, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: previous.correlationId,
+    });
+    expect(await submitRfqClose({ ...previous, correlationId: privateText }, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: '-',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('does not turn a configured demand grant into issuer authority after a tenant switch', async () => {
+  mockDemandRoles = 'FLEET_MANAGER';
+  const accessToken = actingAccessToken('ORG-B', [], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:FLEET_MANAGER', 'ORG-B:ORGANIZATION_ADMIN'],
+  });
+  const form = await closeForm();
+  const viewer = { ...buyer, accessToken };
+  session.mockResolvedValue(viewer);
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+  answer(rfq);
+  const html = await detail({ side: 'BUYER', ctx: pageContext(viewer) });
+  expect(html).toContain('product-marker');
+  expect(html).not.toContain('بستن استعلام');
+});
+
+it('withholds an early close and accepts the exact signed deadline across offsets', async () => {
+  const quotationClosingAt = '2026-12-20T08:00:00.0009Z';
+  const form = await closeForm({ ...rfq, quotationClosingAt });
+  answer({ ...closed, quotationClosingAt, closedAt: '2026-12-20T08:00:00.0001Z' });
+  const outcome = await submitRfqClose(null, form);
+  expect(outcome).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+  expect(await submitRfqClose(outcome, form)).toEqual(outcome);
+  const fresh = await closeForm({ ...rfq, quotationClosingAt });
+  answer({ ...closed, quotationClosingAt, closedAt: '2026-12-20T11:30:00.00090+03:30' });
+  await expect(submitRfqClose(null, fresh)).rejects.toThrow(
+    '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+  );
+});
+
+it.each([
+  { status: 'PUBLISHED' },
+  { version: undefined },
+  { version: 1 },
+  { version: 999 },
+  { status: 'EVALUATING' },
+  { status: 'CANCELLED', version: 3, cancelledAt: closed.closedAt },
+  { issuedAt: undefined },
+  { issuedAt: '2026-12-16T08:00:00.0001Z' },
+  { id: 'RFQ-2' },
+  { organizationId: 'ORG-B' },
+  { closedAt: null },
+  { closedAt: new Date(Date.parse(rfq.quotationClosingAt) - 1).toISOString() },
+  { issuedAt: '2026-12-20T11:30:00.0001+03:30' },
+  { quotationClosingAt: rfq.issuedAt },
+  { cancelledAt: rfq.quotationClosingAt },
+])('does not confirm inconsistent success %j', async (patch) => {
+  const form = await closeForm();
+  answer({ ...closed, ...patch });
+  const result = await submitRfqClose(null, form);
+  expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+  expect(JSON.stringify(result)).not.toContain(privateText);
+});
+
+it.each([
+  supplier,
+  member('ORG-B', 'SUPPLIER', 'ORGANIZATION_ADMIN'),
+  member('ORG-A', 'PROCUREMENT_USER'),
+])('hides the action on a read without buyer issuer authority (case %#)', async (viewer) => {
+  session.mockResolvedValue(viewer);
+  answer(rfq);
+  const html = await detail({
+    side: viewer.organizationId === 'ORG-A' ? 'BUYER' : 'SUPPLIER',
+    ctx: pageContext(viewer),
+  });
+  expect(html).toContain('product-marker');
+  expect(html).not.toContain('بستن استعلام');
+  expect(html).not.toContain('لغو استعلام');
+  if (viewer.organizationId === rfq.organizationId) expect(html).not.toContain(BASELINE_FIELD);
+  expect(html).not.toContain(privateText);
+});
+
+it.each([
+  supplier,
+  member('ORG-A', 'SUPPLIER'),
+  member('ORG-A', 'PROCUREMENT_USER'),
+  member('ORG-A', 'ORGANIZATION_ADMIN', 'AUDITOR'),
+  {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  },
+  member('ORG-A', 'PROCUREMENT_USER', 'SYSTEM_ADMIN'),
+  member('ORG-B', 'ORGANIZATION_ADMIN'),
+  { ...buyer, subject: 'another-person' },
+])('rejects a stale buyer form after an authority change (case %#)', async (viewer) => {
+  const form = await closeForm();
+  session.mockResolvedValue(viewer);
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('refuses disabled discovery, an expired form and a missing session before dispatch', async () => {
+  jest.useFakeTimers({ now: Date.now() });
+  const form = await closeForm();
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  jest.setSystemTime(Date.now() + 365 * 24 * 60 * 60 * 1000);
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  session.mockResolvedValue(null);
+  expect(await submitRfqClose(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([CSRF_FIELD, BASELINE_FIELD])('refuses absent, forged and duplicate %s', async (field) => {
+  const form = await closeForm();
+  const value = String(form.get(field));
+  form.delete(field);
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  form.set(field, value + 'x');
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  form.set(field, value);
+  form.append(field, value);
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+describe('invited supplier quotation', () => {
+  const quote = {
+    quotationId: 'QOT-1',
+    rfqId: rfq.id,
+    status: 'SUBMITTED',
+    revision: 1,
+    receivedAt: rfq.issuedAt,
+    contentCommitment: 'a'.repeat(64),
+    receipt: 'b'.repeat(64),
+    withdrawnAt: null,
+  };
+  const path = 'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations/mine';
+  const unit = '3074457345618258602';
+  beforeEach(() => {
+    jest.useFakeTimers({ now: Date.parse(rfq.issuedAt) });
+    session.mockResolvedValue(supplier);
+  });
+
+  function emptyReceipt(): void {
+    gateway.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  }
+
+  const mixed = member('ORG-B', 'SUPPLIER', 'UNION_ADMIN');
+
+  it('keeps invited RFQ discovery for a union administrator without requesting a quotation', async () => {
+    session.mockResolvedValueOnce(mixed);
+    answer(rfq);
+    const html = await detail({ side: 'SUPPLIER' });
+    expect(html).toContain('کیفیت کالا');
+    expect(html).toContain('بازگشت به دعوت‌های تأمین‌کننده');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://gateway.test:3000/v1/rfqs/RFQ-1',
+    ]);
+    expect(html).not.toMatch(/rfq-quotation|answer\.QUALITY|sealed-marker/);
+  });
+
+  it('independently guards receipt reads and form minting using the pinned organization', async () => {
+    answer(rfq);
+    const result = await fetchRfq(mixed, rfq.id, 'SUPPLIER');
+    if (result.kind !== 'OK') throw new Error('Expected supplier discovery');
+    gateway.mockClear();
+    expect(await readQuotation(mixed, result.data)).toBeNull();
+    expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+    expect(mintQuotation(mixed, result.data)).toBeNull();
+
+    const otherUnion = {
+      ...supplier,
+      accessToken: actingAccessToken('ORG-C', ['UNION_ADMIN'], {
+        org_ids: ['ORG-B', 'ORG-C'],
+        org_roles: ['ORG-B:SUPPLIER', 'ORG-C:UNION_ADMIN'],
+      }),
+    };
+    expect(mintQuotation(otherUnion, result.data)).not.toBeNull();
+  });
+
+  it.each(['NEW', 'REVISE', 'WITHDRAW'])(
+    'blocks %s retries without a gateway call when the supplier gains UNION_ADMIN',
+    async (operation) => {
+      const form = await draft();
+      form.set('operation', operation);
+      if (operation !== 'NEW') form.set('expectedRevision', '1');
+      if (operation === 'WITHDRAW') {
+        form.delete('unitPriceMinor');
+        form.delete('answer.QUALITY');
+        form.delete('note');
+        form.set('confirm', 'yes');
+      }
+      answer(rfq);
+      answer({ detail: privateText }, 503);
+      const first = await submitQuotation(null, form);
+      if (first.kind !== 'UNCONFIRMED') throw new Error('Expected an uncertain send');
+      expect(gateway.mock.calls[1]?.[0]).toBe(operation === 'WITHDRAW' ? path + '/withdraw' : path);
+      gateway.mockClear();
+      session.mockResolvedValue(mixed);
+      answer(rfq);
+      expect(await submitQuotation(first, form)).toEqual(first);
+      expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+    },
+  );
+
+  it('recovers the recorded receipt after a lost reply across closing without replay', async () => {
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
+    const form = await draft();
+    answer(rfq);
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const lost = await submitQuotation(null, form);
+    if (lost.kind !== 'UNCONFIRMED') throw new Error('Expected a lost reply');
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
+    expect(await submitQuotation(lost, form)).toEqual(lost);
+    for (const state of [rfq, closed]) {
+      answer(state);
+      answer(quote);
+      const html = await detail();
+      expect(html).toContain(quote.receipt);
+      expect(html).toContain('ثبت شده');
+      expect(html).not.toContain('answer.QUALITY');
+      expect(html).not.toContain(privateText);
+      expectNotDisclosed(html, [unit, '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲']);
+      const [url, init] = gateway.mock.calls.at(-1)!;
+      expect(String(url)).toBe(path);
+      expect(init?.method).toBe('GET');
+      expect(init?.body).toBeUndefined();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      expect(headers.get('authorization')).toBe('Bearer ' + supplier.accessToken);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    expect(gateway.mock.calls.filter(([, init]) => init?.method !== 'GET')).toHaveLength(1);
+  });
+
+  it('binds a recovered revision and renders withdrawal read-only', async () => {
+    answer(rfq);
+    answer({ ...quote, revision: 3 });
+    const html = await detail();
+    expect(html).toContain(quote.receipt);
+    const form = protectedFields(html);
+    form.set('operation', 'WITHDRAW');
+    form.set('expectedRevision', '2');
+    answer(rfq);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+    answer(rfq);
+    answer({ ...quote, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt });
+    const withdrawn = await detail();
+    expect(withdrawn).toContain('انصراف قطعی ثبت شد');
+    expect(withdrawn).not.toContain('answer.QUALITY');
+    expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it('fails closed on revoked access, mismatched or content-bearing responses', async () => {
+    for (const [data, status] of [
+      [{ detail: privateText }, 403],
+      [{}, 404],
+      [{ ...quote, rfqId: 'RFQ-2' }, 200],
+      [{ ...quote, note: privateText }, 200],
+      [{ ...quote, withdrawnAt: rfq.issuedAt }, 200],
+      [
+        {
+          ...quote,
+          status: 'WITHDRAWN',
+          receivedAt: '2026-12-16T08:00:00.0009Z',
+          withdrawnAt: '2026-12-16T08:00:00.0001Z',
+        },
+        200,
+      ],
+    ] as const) {
+      answer(rfq);
+      answer(data, status);
+      const html = await detail();
+      expect(html).toContain('وضعیت پیشنهاد خوانده نشد');
+      expect(html).not.toContain(privateText);
+      expect(html).not.toContain(quote.receipt);
+      expect(html).not.toContain('answer.QUALITY');
+    }
+  });
+
+  async function draft(target = rfq): Promise<FormData> {
+    answer(target);
+    emptyReceipt();
+    const html = await detail();
+    expect(html).toContain('پیشنهاد محرمانه');
+    expect(html).toContain('answer.QUALITY');
+    expect(html).not.toContain(privateText);
+    const form = protectedFields(html);
+    form.set('operation', 'NEW');
+    form.set('unitPriceMinor', '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲');
+    form.set('answer.QUALITY', privateText + '\r\ne\u0301');
+    form.set('note', '  ' + privateText + '  ');
+    return form;
+  }
+
+  it('checks the exact half-open quotation window before confirming a receipt', async () => {
+    const target = {
+      ...rfq,
+      issuedAt: '2026-12-16T08:00:00.0009Z',
+      quotationClosingAt: '2026-12-20T08:00:00.0009Z',
+    };
+    answer(target);
+    emptyReceipt();
+    expect(await detail()).not.toContain('answer.QUALITY');
+    jest.setSystemTime(Date.parse(target.issuedAt) + 1);
+    const form = await draft(target);
+    for (const receivedAt of ['2026-12-16T08:00:00.0001Z', target.quotationClosingAt]) {
+      answer(target);
+      answer({ ...quote, receivedAt });
+      expect(await submitQuotation(null, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+    }
+    answer(target);
+    answer({ ...quote, receivedAt: '2026-12-20T11:30:00.0008+03:30' });
+    const first = await submitQuotation(null, form);
+    if (first.kind !== 'CONFIRMED' || !first.next) throw new Error('missing next stamp');
+    form.set(BASELINE_FIELD, first.next.baseline);
+    form.set('operation', 'REVISE');
+    form.set('expectedRevision', '1');
+    answer(target);
+    answer({
+      ...quote,
+      revision: 2,
+      receipt: 'c'.repeat(64),
+      receivedAt: '2026-12-20T08:00:00.0007Z',
+    });
+    expect(await submitQuotation(null, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('creates, replaces and finally withdraws the signed revision with separate keys', async () => {
+    const form = await draft();
+    const keys = new Set<string>();
+    const content = {
+      unitPriceMinor: unit,
+      answers: [{ criterionCode: 'QUALITY', answer: privateText + '\né' }],
+      note: privateText,
+    };
+    const revised = {
+      ...quote,
+      revision: 2,
+      receipt: 'c'.repeat(64),
+      contentCommitment: 'd'.repeat(64),
+    };
+    const withdrawn = { ...revised, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt };
+    for (const [response, body] of [
+      [quote, { content }],
+      [revised, { content, expectedRevision: 1 }],
+      [withdrawn, { expectedRevision: 2 }],
+    ] as const) {
+      answer(rfq);
+      answer(response);
+      const result = await submitQuotation(null, form);
+      expect(result).toMatchObject({ kind: 'CONFIRMED', receipt: response });
+      if (result.kind !== 'CONFIRMED') throw new Error('receipt missing');
+      expect(JSON.stringify(result)).not.toContain(privateText);
+      expect(JSON.stringify(result)).not.toContain('receiptTag');
+      const [url, init] = gateway.mock.calls.at(-1)!;
+      const withdrawal = response.status === 'WITHDRAWN';
+      expect(String(url)).toBe(path + (withdrawal ? '/withdraw' : ''));
+      expect(init?.method).toBe(withdrawal ? 'POST' : 'PUT');
+      expect(JSON.parse(String(init?.body))).toEqual(body);
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + supplier.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      const key = headers.get('idempotency-key');
+      expect(key).toBeTruthy();
+      keys.add(String(key));
+      const deadline = Number(headers.get('idempotency-replay-deadline'));
+      expect(deadline).toBeGreaterThan(Date.now());
+      expect(deadline).toBeLessThanOrEqual(Date.parse(rfq.quotationClosingAt));
+      if (withdrawal) {
+        expect(result.next).toBeNull();
+        continue;
+      }
+      if (!result.next) throw new Error('missing next stamp');
+      form.set(BASELINE_FIELD, result.next.baseline);
+      form.set('operation', response.revision === 1 ? 'REVISE' : 'WITHDRAW');
+      form.set('expectedRevision', '۹');
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      form.set('expectedRevision', String(response.revision));
+      if (response.revision === 2) {
+        for (const name of ['unitPriceMinor', 'answer.QUALITY', 'note']) form.delete(name);
+        answer(rfq);
+        expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+        form.set('confirm', 'yes');
+      }
+    }
+    expect(keys.size).toBe(3);
+  });
+
+  it('requires an invitation at render and again at write, rejects buyer data or changed terms', async () => {
+    answer({ detail: privateText }, 404);
+    const denied = await detail();
+    expect(denied).not.toContain('answer.QUALITY');
+    expect(denied).not.toContain(privateText);
+    const form = await draft();
+    answer({ detail: privateText }, 404);
+    answer({ ...rfq, invitedSupplierOrganizationIds: ['ORG-C'] });
+    answer({ ...rfq, totalQuantity: 2 });
+    answer(closed);
+    for (let i = 0; i < 4; i++)
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(4);
+    for (const [url] of gateway.mock.calls) expect(String(url)).not.toContain('/mine');
+  });
+
+  it('fails closed at the exclusive deadline, including an in-flight read', async () => {
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
+    const form = await draft();
+    gateway.mockImplementationOnce(async () => {
+      jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
+      return Response.json(rfq);
+    });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    answer(rfq);
+    emptyReceipt();
+    expect(await detail()).not.toContain('answer.QUALITY');
+  });
+
+  it('does not dispatch under changed authority, CSRF, organization or tampered tokens', async () => {
+    const form = await draft();
+    session.mockResolvedValueOnce(null);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    for (const viewer of [
+      member('ORG-C', 'SUPPLIER'),
+      buyer,
+      member('ORG-B', 'PROCUREMENT_USER'),
+      { ...supplier, subject: 'different' },
+      { ...supplier, organizationId: null },
+    ]) {
+      session.mockResolvedValueOnce(viewer);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    }
+    for (const name of [CSRF_FIELD, BASELINE_FIELD]) {
+      const original = String(form.get(name));
+      form.append(name, original);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      form.set(name, original + 'x');
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      form.set(name, original);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each(['0', '1.2', '1e3', '1,000', '-1', '3074457345618258603', '9223372036854775808'])(
+    'rejects invalid or overflowing amounts (case %#)',
+    async (value) => {
+      const form = await draft();
+      form.set('unitPriceMinor', value);
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects missing, duplicate, extra, oversized or misleading fields before PUT', async () => {
+    for (const [name, value] of [
+      ['answer.QUALITY', ''],
+      ['note', 'a'.repeat(2001)],
+      ['note', '\u202e' + privateText],
+      ['organizationId', 'ORG-C'],
+      ['expectedRevision', '1'],
+      ['operation', 'REVISE'],
+      ['answer.OTHER', privateText],
+      ['duplicate', ''],
+    ] as const) {
+      const form = await draft();
+      if (name === 'duplicate') form.append('unitPriceMinor', '2');
+      else form.set(name, value);
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('counts UTF-8 bytes across answers that individually fit', async () => {
+    const criteria = Array.from({ length: 25 }, (_, i) => ({
+      ...rfq.criteria[0],
+      code: 'ITEM_' + i,
+      weightBp: 400,
+    }));
+    const large = { ...rfq, criteria };
+    answer(large);
+    emptyReceipt();
+    const form = protectedFields(await detail());
+    form.set('operation', 'NEW');
+    form.set('unitPriceMinor', '1');
+    for (const { code } of criteria) form.set('answer.' + code, 'م'.repeat(2000));
+    answer(large);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses private conflict details when another revision won', async () => {
+    const form = await draft();
+    form.set('operation', 'REVISE');
+    form.set('expectedRevision', '1');
+    answer(rfq);
+    answer({ code: 'CONFLICT', message: privateText, correlationId: 'corr-1' }, 409);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REJECTED' });
+  });
+
+  it('replays the exact request after uncertainty and never echoes private data into URLs, errors or logs', async () => {
+    const form = await draft();
+    const logs = [
+      jest.spyOn(console, 'error').mockImplementation(() => undefined),
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined),
+      jest.spyOn(console, 'info').mockImplementation(() => undefined),
+      jest.spyOn(console, 'log').mockImplementation(() => undefined),
+    ];
+    try {
+      form.set('operation', 'REVISE');
+      form.set('expectedRevision', '۱');
+      answer(rfq);
+      answer({ detail: privateText }, 503);
+      const first = await submitQuotation(null, form);
+      expect(first.kind).toBe('UNCONFIRMED');
+      if (first.kind !== 'UNCONFIRMED') throw new Error('expected unresolved');
+      session.mockResolvedValueOnce(null);
+      expect(await submitQuotation(first, form)).toEqual(first);
+      session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
+      expect(await submitQuotation(first, form)).toEqual(first);
+      expect(gateway).toHaveBeenCalledTimes(2);
+      for (const invalid of [
+        { ...quote, revision: 2, content: privateText },
+        quote,
+        { ...quote, rfqId: 'RFQ-2', revision: 2 },
+      ]) {
+        answer(rfq);
+        answer(invalid);
+        expect(await submitQuotation(first, form)).toEqual(first);
+      }
+      answer(rfq);
+      answer({ ...quote, revision: 2 });
+      const result = await submitQuotation(first, form);
+      expect(result.kind).toBe('CONFIRMED');
+      const sends = gateway.mock.calls.filter(([url]) => String(url) === path);
+      expect(sends).toHaveLength(5);
+      expect(
+        new Set(sends.map(([, init]) => new Headers(init?.headers).get('idempotency-key'))).size,
+      ).toBe(1);
+      expect(new Set(sends.map(([, init]) => String(init?.body))).size).toBe(1);
+      const visible = JSON.stringify([
+        first,
+        result,
+        gateway.mock.calls.map(([url]) => String(url)),
+        logs.map((log) => log.mock.calls),
+      ]);
+      expect(visible).not.toContain(privateText);
+      expect(
+        JSON.stringify([
+          first,
+          gateway.mock.calls.map(([url]) => String(url)),
+          logs.map((log) => log.mock.calls),
+        ]),
+      ).not.toContain(unit);
+    } finally {
+      for (const log of logs) log.mockRestore();
+    }
+  });
+});
+
+describe('confidential RFQ issuance from a buyer aggregation', () => {
+  const ready: AggregationRecord = {
+    id: rfq.aggregationId,
+    organizationId: rfq.organizationId,
+    productId: rfq.productId,
+    status: 'READY',
+    openedAt: '2026-12-16T07:00:00.000Z',
+    closesAt: rfq.issuedAt,
+    totalQuantity: rfq.totalQuantity,
+    demandCount: 2,
+    extensionCount: 0,
+    setting: { windowHours: 1, minQuantity: 1, shortfallPolicy: 'CLOSE', settingVersion: 1 },
+    closedAt: rfq.issuedAt,
+    cancelledAt: null,
+    cancelReason: null,
+    rfqId: null,
+    version: 7,
+  };
+  const criteria = [
+    { ...rfq.criteria[0], weightBp: 7000 },
+    { code: 'DELIVERY', label: 'تحویل', weightBp: 3000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+  ];
+  const issued = { ...rfq, criteria, invitedSupplierOrganizationIds: ['ORG-C', 'ORG-B'] };
+
+  async function aggregation(data = ready): Promise<string> {
+    answer(data);
+    return renderToStaticMarkup(
+      await AggregationPage({ params: Promise.resolve({ id: ready.id }) }),
+    );
+  }
+
+  async function issueForm(): Promise<FormData> {
+    const html = await aggregation();
+    expect(html).toContain('صدور استعلام محرمانه');
+    const form = protectedFields(html);
+    form.set('procurementNature', 'INQUIRY');
+    form.set('quotationClosingAt', '2026-12-20T11:30');
+    form.set('invitedSupplierOrganizationIds', 'ORG-B\r\n ORG-C ');
+    criteria.forEach((row, index) => {
+      for (const [key, value] of Object.entries(row)) form.set(key + '.' + index, String(value));
+    });
+    form.set('weightBp.0', '۷۰۰۰');
+    return form;
+  }
+
+  it('only offers the action for a READY aggregation in the enabled buyer scope', async () => {
+    const unavailable: AggregationRecord[] = [
+      { ...ready, status: 'OPEN', closedAt: null },
+      { ...ready, status: 'RFQ_ISSUED', rfqId: rfq.id },
+      { ...ready, organizationId: 'ORG-B' },
+    ];
+    for (const data of unavailable) {
+      expect(await aggregation(data)).not.toContain('صدور استعلام محرمانه');
+    }
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+    expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
+    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
+  });
+
+  it('rechecks tenant, module, roles, signature and CSRF before any write', async () => {
+    const form = await issueForm();
+    const refused = async (): Promise<void> => {
+      expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
+      expect(gateway).not.toHaveBeenCalled();
+    };
+    session.mockResolvedValue(member('ORG-A', 'ORGANIZATION_ADMIN', 'SUPPLIER'));
+    await refused();
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    await refused();
+    session.mockResolvedValue(buyer);
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    await refused();
+    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+    await refused();
+    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+    mockDemandRoles = 'OPERATOR';
+    await refused();
+    mockDemandRoles = undefined;
+    form.set(CSRF_FIELD, 'invalid');
+    await refused();
+    form.set(CSRF_FIELD, buyer.csrfToken);
+    form.set(BASELINE_FIELD, String(form.get(BASELINE_FIELD)) + 'x');
+    await refused();
+  });
+
+  it.each([
+    ['expectedVersion', '1'],
+    ['organizationId', 'ORG-B'],
+    ['procurementNature', 'UNKNOWN'],
+    ['weightBp.0', '7001'],
+    ['weightBp.0', '7e3'],
+    ['code.1', 'QUALITY'],
+    ['maxScore.1', '10'],
+    ['quotationClosingAt', '2026-02-31T12:00'],
+    ['quotationClosingAt', '2026-12-16T11:30'],
+    ['invitedSupplierOrganizationIds', 'ORG-A'],
+    ['invitedSupplierOrganizationIds', 'ORG-B\nORG-B'],
+    ['invitedSupplierOrganizationIds', ''],
+  ])('rejects invalid %s (%s) before sending', async (field, value) => {
+    const form = await issueForm();
+    form.set(field, value);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'INVALID' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, 'OPTIMISTIC_LOCK_FAILED', null, 'نسخه خرید تجمیعی'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'INVITEE_NOT_ELIGIBLE', 'واجد شرایط'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'QUOTATION_CLOSING_NOT_IN_FUTURE', 'آینده'],
+  ] as const)('shows safe feedback on %i %s %s', async (status, code, reason, message) => {
+    const form = await issueForm();
+    const details = reason ? [{ path: 'rfqIssue', code: reason, message: privateText }] : undefined;
+    answer({ code, details, message: privateText, correlationId: 'corr-1' }, status);
+    const state = await submitRfqIssue(null, form);
+    expect(state).toEqual({ kind: 'RELOAD', message: expect.stringContaining(message) });
+    expect(JSON.stringify(state)).not.toContain(privateText);
+  });
+
+  it('never sends an expired replay or resolves the original uncertainty on expiry', async () => {
+    jest.useFakeTimers({ now: Date.now() });
+    const form = await issueForm();
+    answer({ message: privateText }, 503);
+    const first = await submitRfqIssue(null, form);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
+    const headers = new Headers(gateway.mock.calls[0]![1]?.headers);
+    jest.setSystemTime(Number(headers.get('idempotency-replay-deadline')));
+    expect(await submitRfqIssue(first, form)).toEqual(first);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { organizationId: 'ORG-B' },
+    { aggregationId: 'AGG-2' },
+    { version: 999 },
+    { version: undefined },
+    { issuedAt: undefined },
+    { issuedAt: '2026-12-16T07:59:59.9999Z' },
+    { issuedAt: '2026-12-20T11:30:00+03:30' },
+    { criteria: rfq.criteria },
+    { totalQuantity: ready.totalQuantity + 1 },
+    { status: 'CANCELLED' },
+  ])('withholds confirmation and private data for a mismatched receipt %#', async (change) => {
+    const form = await issueForm();
+    answer({ ...issued, ...change }, 201);
+    expect(await submitRfqIssue(null, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('requires a matching receipt and retries the signed version, key, deadline and body', async () => {
+    const form = await issueForm();
+    answer({ ...issued, invitedSupplierOrganizationIds: ['ORG-B'] }, 201);
+    const first = await submitRfqIssue(null, form);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
+    expect(JSON.stringify(first)).not.toContain(privateText);
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitRfqIssue(first, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    session.mockResolvedValue(buyer);
+    answer(issued, 201);
+    expect(await submitRfqIssue(first, form)).toEqual({
+      kind: 'CONFIRMED',
+      href: '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const keys = new Set<string | null>();
+    const deadlines = new Set<string | null>();
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/aggregations/AGG-1/rfq');
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        expectedVersion: 7,
+        procurementNature: 'INQUIRY',
+        quotationClosingAt: rfq.quotationClosingAt,
+        criteria,
+        invitedSupplierOrganizationIds: ['ORG-B', 'ORG-C'],
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(headers.get('idempotency-key')).toBeTruthy();
+      keys.add(headers.get('idempotency-key'));
+      deadlines.add(headers.get('idempotency-replay-deadline'));
+    }
+    expect(keys.size).toBe(1);
+    expect(deadlines.size).toBe(1);
+  });
+});
+
+describe('buyer cancellation from RFQ detail', () => {
+  const code = 'CUSTOM_REASON';
+  const cancelled = {
+    ...rfq,
+    version: rfq.version + 1,
+    status: 'CANCELLED',
+    cancelledAt: rfq.quotationClosingAt,
+    cancelReasonCode: code,
+  };
+
+  async function choices(): Promise<{ form: FormData; other: string }> {
+    process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = code + ', SECOND_REASON';
+    answer({ ...rfq, cancelReason: privateText, invitedSupplierOrganizationIds: ['ORG-PRIVATE'] });
+    const html = await detail();
+    expect(html).not.toMatch(/sealed-marker|ORG-PRIVATE|درخواست خریدار/);
+    const section = html.split('id="rfq-cancel"')[1] ?? '';
+    expect(section).toContain('دلیل لغو');
+    expect(section).toContain(code);
+    const [first, other] = Array.from(section.matchAll(/<option value="([^"]+)"/g), (m) => m[1]);
+    const csrf = section.match(new RegExp(`name="${CSRF_FIELD}" value="([^"]+)"`))?.[1];
+    if (!csrf || !first || !other) throw new Error('Missing cancellation options');
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(BASELINE_FIELD, first);
+    gateway.mockClear();
+    return { form, other };
+  }
+
+  it.each([
+    rfq,
+    closed,
+    { ...closed, status: 'EVALUATING', version: 3 },
+    { ...closed, status: 'EVALUATED', version: 4 },
+  ])('offers the default reason for $status', async (row) => {
+    answer(row);
+    expect(await detail()).toContain('درخواست خریدار');
+  });
+
+  it.each([cancelled, { ...closed, status: 'AWARDED', version: 5 }])(
+    'hides cancellation for $status',
+    async (row) => {
+      answer(row);
+      const html = await detail();
+      expect(html).toContain('product-marker');
+      expect(html).not.toMatch(/لغو استعلام|CUSTOM_REASON|sealed-marker/);
+    },
+  );
+
+  it.each(['', 'BAD CODE', 'ONE,ONE', 'ONE,NO_QUALIFIED_QUOTATION'])(
+    'fails closed for invalid reason configuration (case %#)',
+    async (raw) => {
+      process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = raw;
+      answer(rfq);
+      expect(await detail()).not.toContain('لغو استعلام');
+    },
+  );
+
+  it('rechecks the acting tenant, issuer, CSRF, session and reason list before dispatch', async () => {
+    const { form } = await choices();
+    for (const viewer of [
+      member('ORG-B', 'ORGANIZATION_ADMIN'),
+      member('ORG-A', 'PROCUREMENT_USER'),
+    ]) {
+      session.mockResolvedValue(viewer);
+      expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    }
+    session.mockResolvedValue(null);
+    expect(await submitRfqCancel(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    session.mockResolvedValue(buyer);
+    form.set(CSRF_FIELD, 'forged');
+    expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    form.set(CSRF_FIELD, buyer.csrfToken);
+    process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = 'SECOND_REASON';
+    expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('requires a new read on conflict without leaking upstream detail or rebasing', async () => {
+    const { form } = await choices();
+    answer({ code: 'OPTIMISTIC_LOCK_FAILED', message: privateText, correlationId: 'corr-1' }, 409);
+    const result = await submitRfqCancel(null, form);
+    expect(result).toEqual({ kind: 'RELOAD', message: expect.stringContaining('نسخهٔ استعلام') });
+    expect(JSON.stringify(result)).not.toContain(privateText);
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('only lets the same signed choice settle a lost reply and preserves its first tracking ID', async () => {
+    const { form, other } = await choices();
+    const first = String(form.get(BASELINE_FIELD));
+    form.set('expectedVersion', '999');
+    form.set('reasonCode', 'SECOND_REASON');
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const held = await submitRfqCancel(null, form);
+    const headers = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+    expect(held).toMatchObject({
+      kind: 'UNCONFIRMED',
+      correlationId: headers.get('x-correlation-id'),
+    });
+    expect(JSON.stringify(held)).not.toContain(privateText);
+    form.set(BASELINE_FIELD, other);
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    form.set(BASELINE_FIELD, first);
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    session.mockResolvedValue(buyer);
+    answer({ ...cancelled, version: rfq.version });
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    answer(cancelled);
+    await expect(submitRfqCancel(held, form)).rejects.toThrow(
+      '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+    );
+    expect(gateway).toHaveBeenCalledTimes(3);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init?.body).toBe(JSON.stringify({ expectedVersion: rfq.version, reasonCode: code }));
+      for (const field of ['idempotency-key', 'idempotency-replay-deadline']) {
+        expect(headers.get(field)).toBeTruthy();
+        expect(new Headers(init?.headers).get(field)).toBe(headers.get(field));
+      }
+    }
+  });
+});

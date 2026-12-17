@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import type { AggregationSetting } from '../generated/prisma';
@@ -38,7 +39,7 @@ export class AggregationSettingService {
   /** The settings in force for the caller organization's next windows. */
   async current(): Promise<AggregationSettingView> {
     const acting = this.access.assertSettingReader();
-    return this.viewOf(await this.repository.current(acting.organizationId));
+    return this.viewOf(await this.currentFor(acting.organizationId));
   }
 
   /**
@@ -60,40 +61,47 @@ export class AggregationSettingService {
       return await this.prisma.transaction(async (tx) => {
         await fence.hold(tx);
 
-        const current = await this.repository.current(acting.organizationId, tx);
+        const current = await this.currentFor(acting.organizationId, tx);
         if ((current?.version ?? null) !== dto.expectedCurrentVersion) {
           throw RastaError.optimisticLockFailed('AggregationSetting', acting.organizationId);
         }
 
         const now = await this.clock.now(tx);
         const version = (current?.version ?? 0) + 1;
-        const recorded = await this.repository.record(tx, {
+        const intended = {
           organizationId: acting.organizationId,
           version,
           windowHours: dto.windowHours,
-          minQuantity: dto.minQuantity,
+          // JSON accepts -0, but the integer column returns 0 and deep equality distinguishes them.
+          minQuantity: Object.is(dto.minQuantity, -0) ? 0 : dto.minQuantity,
           shortfallPolicy: dto.shortfallPolicy,
           recordedBy: actor.userId,
           recordedAt: now,
           correlationId,
+        } satisfies AggregationSetting;
+        // Keep the command independent of the insert argument, including its mutable Date.
+        const recorded = await this.repository.record(tx, {
+          ...intended,
+          recordedAt: new Date(now),
         });
+        if (!isDeepStrictEqual(recorded, intended)) {
+          throw RastaError.internal('Inconsistent aggregation setting');
+        }
+
+        const view = this.viewOf(intended);
         await this.publisher.enqueue(tx, {
           eventName: 'AGGREGATION_SETTING_CHANGED',
-          aggregateId: acting.organizationId,
-          organizationId: acting.organizationId,
+          aggregateId: intended.organizationId,
+          organizationId: intended.organizationId,
           occurredAt: now,
           payload: {
-            organizationId: acting.organizationId,
-            settingVersion: version,
+            ...view,
+            organizationId: intended.organizationId,
             previousVersion: current?.version ?? null,
-            windowHours: dto.windowHours,
-            minQuantity: dto.minQuantity,
-            shortfallPolicy: dto.shortfallPolicy,
-            recordedBy: actor.userId,
-            recordedAt: now.toISOString(),
+            recordedBy: intended.recordedBy,
           },
         });
-        return fence.complete(tx, this.viewOf(recorded));
+        return fence.complete(tx, view);
       });
     } catch (error) {
       if (isLostVersionRace(error)) {
@@ -103,9 +111,38 @@ export class AggregationSettingService {
     }
   }
 
-  /** The rule a fresh recording applies, checked before a stored answer is replayed. */
-  assertMayRecord(): void {
-    this.access.assertSettingWriter();
+  /** Check permission before looking up an idempotency key. */
+  assertMayRecord(): string {
+    return this.access.assertSettingWriter().organizationId;
+  }
+
+  /** Recheck the writer after the claim wait and rebuild only the version this command wrote. */
+  async replayRecord(
+    dto: RecordAggregationSettingDto,
+    stored: unknown,
+  ): Promise<AggregationSettingView> {
+    const { organizationId } = this.access.assertSettingWriter();
+    const { userId } = currentActor({ requirePlatformUserId: true });
+    const version = (dto.expectedCurrentVersion ?? 0) + 1;
+    const row = await this.repository.byVersion(organizationId, version);
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.recordedBy !== userId ||
+      row.version !== version ||
+      row.windowHours !== dto.windowHours ||
+      row.minQuantity !== dto.minQuantity ||
+      row.shortfallPolicy !== dto.shortfallPolicy
+    ) {
+      throw RastaError.internal('Aggregation setting does not match the command');
+    }
+
+    // Exact equality also requires the original UTC timestamp and excludes any private fields.
+    const view = this.viewOf(row);
+    if (!isDeepStrictEqual(stored, view)) {
+      throw RastaError.internal('Aggregation setting response is inconsistent');
+    }
+    return view;
   }
 
   /**
@@ -113,8 +150,20 @@ export class AggregationSettingService {
    * opening transaction, or the environment defaults (Q-10) when the organization has none.
    */
   async snapshotFor(tx: ExtendedPrismaClient, organizationId: string): Promise<SettingSnapshot> {
-    const current = await this.repository.current(organizationId, tx);
+    const current = await this.currentFor(organizationId, tx);
     return current ? settingOf(current) : { ...snapshotOf(this.env), settingVersion: null };
+  }
+
+  /** Only a missing row permits defaults or version one. Check ownership before using even the version. */
+  private async currentFor(
+    organizationId: string,
+    tx?: ExtendedPrismaClient,
+  ): Promise<AggregationSetting | null> {
+    const current = await this.repository.current(organizationId, tx);
+    if (current !== null && current.organizationId !== organizationId) {
+      throw RastaError.internal('Inconsistent aggregation setting');
+    }
+    return current;
   }
 
   private viewOf(setting: AggregationSetting | null): AggregationSettingView {

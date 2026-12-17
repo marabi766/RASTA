@@ -1,8 +1,22 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
+import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
+import { INSURANCE_QUOTE_ROLES, FixtureInsuranceComparison } from './insurance-quotes';
+import {
+  insurancePolicyReceiptProof,
+  insurancePolicyCompletionSchema,
+  type InsurancePolicyCompletion,
+  type InsurancePolicyReceipt,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import {
+  RastaError,
+  assertRolesAdmitted,
+  getContext,
+  getOrganizationId,
+  runUnscoped,
+} from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
 import {
@@ -13,7 +27,7 @@ import {
 } from '../asset/idempotency';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
-import { INSURANCE_TOPIC, SERVICE_NAME } from '../config/env';
+import { INSURANCE_TOPIC, SERVICE_NAME, type AssetEnv } from '../config/env';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type {
@@ -36,28 +50,58 @@ import type {
  * no joins into asset tables beyond ownership lookups.
  */
 /**
- * Lapsed policies expired per transaction by the sweep. Large enough that a
+ * Warning candidates or lapsed policies per transaction. Large enough that a
  * normal day's lapses take one batch, small enough that a backlog after an
  * outage does not hold thousands of row locks in one transaction.
  */
 const EXPIRY_BATCH_SIZE = 200;
 /** How many held policies the sweep's error names; the gauge has the full count. */
 const HELD_POLICIES_LOGGED = 20;
+const POLICY_DOCUMENT_CLASS = 'INSURANCE_POLICY';
+// Private claim metadata. A legacy completion has no unambiguous snapshot time.
+const recordedPolicySchema = insurancePolicyCompletionSchema.extend({
+  recordedAt: z.iso.datetime(),
+});
+export type RecordedPolicy = z.infer<typeof recordedPolicySchema>;
+
+interface WarningCandidate {
+  kind: 'policy' | 'inspection';
+  id: string;
+  assetId: string;
+  organizationId: string;
+}
+
+// Match the database representation of validated amounts, including leading zeros.
+function policyAmount(value: string | undefined): bigint | null {
+  return value === undefined ? null : BigInt(value);
+}
+
+function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolicyDto): boolean {
+  const from = new Date(dto.validFrom);
+  const to = new Date(dto.validTo);
+  return (
+    receipt.policyNumber === dto.policyNumber &&
+    receipt.insurerName === dto.insurerName &&
+    receipt.coverage === dto.coverage &&
+    receipt.premiumMinor === (policyAmount(dto.premiumMinor)?.toString() ?? null) &&
+    receipt.insuredValueMinor === (policyAmount(dto.insuredValueMinor)?.toString() ?? null) &&
+    from < to &&
+    receipt.validFrom === from.toISOString() &&
+    receipt.validTo === to.toISOString()
+  );
+}
 
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
 
-  private readonly insuranceEnabled: boolean;
-
   constructor(
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     private readonly expiryWarningDays: number,
-    profile: ProvinceProfile = loadProvinceProfile(),
-  ) {
-    this.insuranceEnabled = profile.modules.includes('insurance');
-  }
+    private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
+    private readonly quotes?: FixtureInsuranceComparison,
+  ) {}
 
   // =========================================================================
   // Policies
@@ -72,7 +116,7 @@ export class InsuranceService {
       !asset ||
       asset.id !== assetId ||
       asset.organizationId !== organizationId ||
-      asset.deletedAt != null
+      asset.deletedAt !== null
     ) {
       throw RastaError.notFound('Asset', assetId);
     }
@@ -85,105 +129,180 @@ export class InsuranceService {
     stored: unknown,
     key: string,
     binding?: string,
-  ): Promise<InsurancePolicyView> {
-    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
-    const { organizationId } = await this.checkRecordAccess(assetId);
-    const premium = dto.premiumMinor === undefined ? null : BigInt(dto.premiumMinor);
-    const insured = dto.insuredValueMinor === undefined ? null : BigInt(dto.insuredValueMinor);
-    // Preserve the original status and countdown even if a sweep has since
-    // expired the policy. Check the immutable terms against the committed row.
-    const parsed = z
-      .object({
-        id: z.string().min(1),
-        policyNumber: z.literal(dto.policyNumber),
-        insurerName: z.literal(dto.insurerName),
-        coverage: z.literal(dto.coverage),
-        premiumMinor: z.literal(premium?.toString() ?? null),
-        insuredValueMinor: z.literal(insured?.toString() ?? null),
-        validFrom: z.literal(new Date(dto.validFrom).toISOString()),
-        validTo: z.literal(new Date(dto.validTo).toISOString()),
-        status: z.literal('ACTIVE'),
-        daysUntilExpiry: z.number().int(),
-      })
-      .safeParse(stored);
+  ): Promise<RecordedPolicy> {
+    this.assertInsuranceEnabled();
+    await this.checkRecordAccess(assetId);
+    // Verify the original ID and private snapshot before consulting a policy row.
+    const parsed = recordedPolicySchema.safeParse(stored);
     if (
       !parsed.success ||
       binding !== responseBinding(RECORD_POLICY_ENDPOINT, key, { assetId, ...dto }, parsed.data)
     ) {
       throw RastaError.upstreamUnavailable('asset');
     }
+    return parsed.data;
+  }
 
-    const view = parsed.data;
-    const createdBy = getContext().userId ?? 'SYSTEM';
-    const row = await this.repository.client.insurancePolicy.findFirst({
-      where: {
-        organizationId,
-        assetId,
-        id: view.id,
-        createdBy,
-        deletedAt: null,
-        asset: { organizationId, deletedAt: null },
-      },
-    });
-    if (
-      !row ||
-      row.organizationId !== organizationId ||
-      row.assetId !== assetId ||
-      row.createdBy !== createdBy ||
-      row.deletedAt !== null ||
-      row.id !== view.id ||
-      row.documentId !== (dto.documentId ?? null) ||
-      row.policyNumber !== view.policyNumber ||
-      row.insurerName !== view.insurerName ||
-      row.coverage !== view.coverage ||
-      row.premiumMinor !== premium ||
-      row.insuredValueMinor !== insured ||
-      !matchesTimestamp(row.validFrom, view.validFrom) ||
-      !matchesTimestamp(row.validTo, view.validTo)
-    ) {
-      throw RastaError.upstreamUnavailable('asset');
+  private get insuranceEnabled(): boolean {
+    return this.profile?.modules.includes('insurance') === true;
+  }
+
+  assertInsuranceEnabled(): void {
+    if (!this.insuranceEnabled) throw RastaError.forbidden('Insurance unavailable');
+  }
+
+  async compareQuotes(assetId: string): Promise<InsuranceComparison> {
+    this.assertInsuranceEnabled();
+    const { authType, userId, organizationId, roles } = getContext();
+    if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
+      throw RastaError.forbidden('Insurance comparison unavailable');
     }
-    return view;
+    assertRolesAdmitted(roles, { required: INSURANCE_QUOTE_ROLES });
+    const asset = await this.repository.client.asset.findFirst({
+      where: { id: assetId, organizationId, deletedAt: null },
+      select: { organizationId: true, status: true },
+    });
+    if (!asset || asset.organizationId !== organizationId || asset.status === 'DECOMMISSIONED') {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    return this.quotes.compare(new Date());
   }
 
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
-    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
-    await this.checkRecordAccess(assetId);
+    this.assertInsuranceEnabled();
+    const { organizationId } = await this.checkRecordAccess(assetId);
 
     const rows = await this.repository.client.insurancePolicy.findMany({
-      where: { assetId, deletedAt: null },
+      where: { assetId, organizationId, deletedAt: null },
       orderBy: { validTo: 'desc' },
     });
 
-    return rows.map(toPolicyView);
+    // Validate the whole dossier before projecting premiums. A transfer updates
+    // the tenant but preserves the generation in which a policy was recorded (Q-66).
+    for (const row of rows) {
+      if (
+        !row ||
+        row.assetId !== assetId ||
+        row.organizationId !== organizationId ||
+        row.deletedAt !== null
+      ) {
+        throw RastaError.notFound('Asset', assetId);
+      }
+    }
+    return rows.map((row) => toPolicyView(row));
   }
 
-  /**
-   * Records a policy. Under an Idempotency-Key, `fence` is the caller's claim on
-   * it (#169, as for `POST /v1/assets`): locked as the transaction's first
-   * statement, completed with this policy's view as its last — so the claim, the
-   * policy, its outbox row, its timeline entry and the response to replay commit
-   * together, or none of them does. `POST …/insurance-policies` always passes
-   * one; the parameter is optional only for in-process callers.
-   */
+  private verifiedPolicy(dto: CreatePolicyDto, stored: unknown): RecordedPolicy {
+    const view = recordedPolicySchema.safeParse(stored);
+    if (!view.success || !matchesPolicyTerms(view.data, dto))
+      throw RastaError.internal('Insurance policy receipt could not be verified');
+    return view.data;
+  }
+
+  /** Reconstruct the original countdown from the policy, independently of the claim JSON. */
+  private async verifiedCompletion(
+    assetId: string,
+    dto: CreatePolicyDto,
+    stored: unknown,
+  ): Promise<InsurancePolicyCompletion> {
+    const { recordedAt, ...view } = this.verifiedPolicy(dto, stored);
+    const organizationId = getOrganizationId();
+    const createdBy = getContext().userId ?? 'SYSTEM';
+    const policy = await this.repository.client.insurancePolicy.findFirst({
+      where: {
+        organizationId,
+        createdBy,
+        asset: { organizationId, deletedAt: null },
+        assetId,
+        id: view.id,
+        deletedAt: null,
+        policyNumber: dto.policyNumber,
+        insurerName: dto.insurerName,
+        coverage: dto.coverage,
+        premiumMinor: policyAmount(dto.premiumMinor),
+        insuredValueMinor: policyAmount(dto.insuredValueMinor),
+        validFrom: new Date(dto.validFrom),
+        validTo: new Date(dto.validTo),
+        documentId: dto.documentId ?? null,
+      },
+    });
+    if (
+      policy?.id !== view.id ||
+      policy.organizationId !== organizationId ||
+      policy.assetId !== assetId ||
+      policy.createdBy !== createdBy ||
+      policy.deletedAt !== null ||
+      policy.documentId !== (dto.documentId ?? null) ||
+      policy.policyNumber !== view.policyNumber ||
+      policy.insurerName !== view.insurerName ||
+      policy.coverage !== view.coverage ||
+      policy.premiumMinor !== policyAmount(dto.premiumMinor) ||
+      policy.insuredValueMinor !== policyAmount(dto.insuredValueMinor) ||
+      !matchesTimestamp(policy.validFrom, view.validFrom) ||
+      !matchesTimestamp(policy.validTo, view.validTo) ||
+      !(policy.createdAt instanceof Date) ||
+      policy.createdAt.getTime() !== Date.parse(recordedAt) ||
+      policy.createdAt >= policy.validTo ||
+      view.daysUntilExpiry !== daysUntil(policy.validTo, policy.createdAt.getTime())
+    )
+      throw RastaError.internal('Insurance policy receipt could not be verified');
+    return view;
+  }
+
+  async signPolicyReceipt(
+    assetId: string,
+    key: string,
+    dto: CreatePolicyDto,
+    stored: unknown,
+    accessToken: string,
+  ): Promise<InsurancePolicyReceipt> {
+    this.assertInsuranceEnabled();
+    const view = await this.verifiedCompletion(assetId, dto, stored);
+    return {
+      ...view,
+      receiptProof: insurancePolicyReceiptProof(
+        getOrganizationId(),
+        assetId,
+        key,
+        view,
+        accessToken,
+      ),
+    };
+  }
+
+  /** Commit the verified view with the policy, outbox and timeline. Sign only after commit. */
   async recordPolicy(
     assetId: string,
     dto: CreatePolicyDto,
-    fence?: ClaimFence<InsurancePolicyView>,
-  ): Promise<InsurancePolicyView> {
-    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
+    fence?: ClaimFence<RecordedPolicy>,
+  ): Promise<RecordedPolicy> {
+    this.assertInsuranceEnabled();
     const asset = await this.checkRecordAccess(assetId);
 
     const validFrom = new Date(dto.validFrom);
     const validTo = new Date(dto.validTo);
+    const premiumMinor = policyAmount(dto.premiumMinor);
+    const insuredValueMinor = policyAmount(dto.insuredValueMinor);
 
-    // A policy that has already lapsed is almost always a data-entry error —
-    // and accepting one would let an asset look compliant while it is not.
-    if (validTo <= new Date()) {
-      throw RastaError.businessRule(
-        'This policy has already expired. Record the current policy instead.',
-        { rule: 'POLICY_ALREADY_EXPIRED', validTo: dto.validTo },
+    const assertNotExpired = (at: Date): void => {
+      if (validTo <= at) {
+        throw RastaError.businessRule(
+          'This policy has already expired. Record the current policy instead.',
+          { rule: 'POLICY_ALREADY_EXPIRED', validTo: dto.validTo },
+        );
+      }
+    };
+    assertNotExpired(new Date());
+
+    // Keep the document-service call outside the transaction so it holds neither lock.
+    const { documentId } = dto;
+    if (documentId !== undefined) {
+      const document = await this.assets.assertDocumentIsTheirs(
+        asset.organizationId,
+        assetId,
+        documentId,
       );
+      if (document.documentClass !== POLICY_DOCUMENT_CLASS) throw RastaError.notFound('Document');
     }
 
     const policyId = `INS_${ulid()}`;
@@ -192,9 +311,12 @@ export class InsuranceService {
     return this.repository.transaction(async (tx) => {
       // The claim is locked by its token before anything else, so a recording
       // whose claim lapsed and was re-taken by a retry commits nothing.
-      if (fence) await fence.hold(tx);
+      await fence?.hold(tx);
       const { ownershipGeneration } = await this.lockOwned(tx, assetId, asset.organizationId);
 
+      // The document lookup or either lock may have taken us past validTo.
+      const recordedAt = new Date();
+      assertNotExpired(recordedAt);
       let row;
       try {
         row = await tx.insurancePolicy.create({
@@ -205,12 +327,13 @@ export class InsuranceService {
             policyNumber: dto.policyNumber,
             insurerName: dto.insurerName,
             coverage: dto.coverage,
-            premiumMinor: dto.premiumMinor ? BigInt(dto.premiumMinor) : null,
-            insuredValueMinor: dto.insuredValueMinor ? BigInt(dto.insuredValueMinor) : null,
-            validFrom,
-            validTo,
-            documentId: dto.documentId ?? null,
+            premiumMinor,
+            insuredValueMinor,
+            validFrom: new Date(validFrom),
+            validTo: new Date(validTo),
+            documentId: documentId ?? null,
             status: 'ACTIVE',
+            createdAt: new Date(recordedAt),
             // Read under the lock just taken: this owner's generation, which
             // is what decides whether the policy counts after a transfer.
             ownershipGeneration,
@@ -224,6 +347,37 @@ export class InsuranceService {
         // A negative premium or insured value (L7-36): the API's 400, not a 500.
         throw negativeAmountRefusal(error) ?? error;
       }
+
+      // The receipt proof cannot attest to the insert, its document or the
+      // locked generation. Reject a different row before either projection.
+      if (
+        !row ||
+        row.id !== policyId ||
+        row.createdBy !== actor ||
+        row.organizationId !== asset.organizationId ||
+        row.assetId !== assetId ||
+        row.ownershipGeneration !== ownershipGeneration ||
+        row.documentId !== (documentId ?? null) ||
+        row.status !== 'ACTIVE' ||
+        row.deletedAt !== null ||
+        !(row.createdAt instanceof Date) ||
+        row.createdAt.getTime() !== recordedAt.getTime() ||
+        row.policyNumber !== dto.policyNumber ||
+        row.insurerName !== dto.insurerName ||
+        row.coverage !== dto.coverage ||
+        row.premiumMinor !== premiumMinor ||
+        row.insuredValueMinor !== insuredValueMinor ||
+        !(row.validFrom instanceof Date) ||
+        row.validFrom.getTime() !== validFrom.getTime() ||
+        !(row.validTo instanceof Date) ||
+        row.validTo.getTime() !== validTo.getTime()
+      ) {
+        throw RastaError.internal('Insurance policy insert could not be verified');
+      }
+      const view = this.verifiedPolicy(dto, {
+        ...toPolicyView(row, recordedAt.getTime()),
+        recordedAt: recordedAt.toISOString(),
+      });
 
       await this.repository.enqueueEvent(tx, {
         aggregateType: 'InsurancePolicy',
@@ -251,12 +405,11 @@ export class InsuranceService {
         category: 'INSURANCE',
         title: 'ثبت بیمه‌نامه',
         description: `${dto.insurerName} — تا ${validTo.toISOString().slice(0, 10)}`,
-        amountMinor: dto.premiumMinor ? BigInt(dto.premiumMinor) : null,
+        amountMinor: premiumMinor,
         detail: { coverage: dto.coverage, policyNumber: dto.policyNumber },
         occurredAt: validFrom,
       });
 
-      const view = toPolicyView(row);
       return fence ? fence.complete(tx, view) : view;
     });
   }
@@ -324,10 +477,10 @@ export class InsuranceService {
   }
 
   async listInspections(assetId: string): Promise<InspectionView[]> {
-    await this.checkRecordAccess(assetId);
+    const { organizationId } = await this.checkRecordAccess(assetId);
 
     const rows = await this.repository.client.technicalInspection.findMany({
-      where: { assetId },
+      where: { assetId, organizationId },
       orderBy: { inspectedAt: 'desc' },
     });
 
@@ -436,10 +589,9 @@ export class InsuranceService {
    *  - The warning event carries `daysRemaining`, so notification-service can
    *    tell a 30-day reminder from a 3-day one without recomputing dates.
    *
-   * Re-emitting a warning on every sweep is avoided by the outbox's own
-   * dedupe: a repeat carries the same aggregate and event name, and consumers
-   * are idempotent. The alternative — tracking "already warned" state — buys
-   * little and adds a column that can drift.
+   * Discovery supplies only candidate keys. Each batch locks and rechecks
+   * ownership and eligibility before writing warnings. A transfer that won
+   * the race leaves the new owner's warning for the next sweep.
    *
    * Expiry is different, because it changes state. Each batch of lapsed
    * policies is marked EXPIRED and announced in the same transaction (audit
@@ -456,8 +608,10 @@ export class InsuranceService {
   async runExpirySweep(
     options: { shouldStop?: () => boolean } = {},
   ): Promise<{ warned: number; expired: number; held: number }> {
+    // Technical inspections run independently of the validated insurance opt-in.
+    const insuranceEnabled = this.insuranceEnabled;
     const [expiringPolicies, expiringInspections] = await Promise.all([
-      this.insuranceEnabled
+      insuranceEnabled
         ? runUnscoped('scheduled platform-wide expiry sweep', () =>
             this.repository.findPoliciesExpiringWithin(this.expiryWarningDays),
           )
@@ -467,51 +621,27 @@ export class InsuranceService {
       ),
     ]);
 
-    if (options.shouldStop?.()) return { warned: 0, expired: 0, held: 0 };
-
+    const candidates: WarningCandidate[] = [
+      ...expiringPolicies.map((row) => ({ ...row, kind: 'policy' as const })),
+      ...expiringInspections.map((row) => ({ ...row, kind: 'inspection' as const })),
+    ];
     let warned = 0;
+    for (let start = 0; start < candidates.length; start += EXPIRY_BATCH_SIZE) {
+      if (options.shouldStop?.()) return { warned, expired: 0, held: 0 };
+      const batch = candidates.slice(start, start + EXPIRY_BATCH_SIZE);
+      warned += await this.repository.transaction(async (tx) => {
+        let count = 0;
+        for (const candidate of batch) {
+          if (await this.enqueueWarning(tx, candidate)) count += 1;
+        }
+        return count;
+      });
+    }
 
-    await this.repository.transaction(async (tx) => {
-      for (const policy of expiringPolicies) {
-        await this.repository.enqueueEvent(tx, {
-          aggregateType: 'InsurancePolicy',
-          aggregateId: policy.id,
-          eventName: INSURANCE_EVENTS.INSURANCE_EXPIRING,
-          topic: INSURANCE_TOPIC,
-          organizationId: policy.organizationId,
-          payload: validateInsurancePayload(INSURANCE_EVENTS.INSURANCE_EXPIRING, {
-            assetId: policy.assetId,
-            organizationId: policy.organizationId,
-            policyId: policy.id,
-            insurerName: policy.insurerName,
-            validTo: policy.validTo.toISOString(),
-            daysRemaining: daysUntil(policy.validTo),
-          }),
-        });
-        warned += 1;
-      }
-
-      for (const inspection of expiringInspections) {
-        await this.repository.enqueueEvent(tx, {
-          aggregateType: 'TechnicalInspection',
-          aggregateId: inspection.id,
-          eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
-          topic: INSURANCE_TOPIC,
-          organizationId: inspection.organizationId,
-          payload: validateInsurancePayload(INSURANCE_EVENTS.INSPECTION_EXPIRING, {
-            assetId: inspection.assetId,
-            organizationId: inspection.organizationId,
-            inspectionId: inspection.id,
-            validTo: inspection.validTo.toISOString(),
-            daysRemaining: daysUntil(inspection.validTo),
-          }),
-        });
-        warned += 1;
-      }
-    });
-
-    // Claiming a lapsed policy mutates it. Leave that backlog untouched.
-    if (!this.insuranceEnabled) return { warned, expired: 0, held: 0 };
+    if (!insuranceEnabled) {
+      if (warned > 0) this.logger.log(`Expiry sweep: ${warned} inspection warnings`);
+      return { warned, expired: 0, held: 0 };
+    }
 
     // Batches, each its own transaction, so a large backlog does not become
     // one long transaction holding every lapsed row. A batch shorter than the
@@ -570,6 +700,71 @@ export class InsuranceService {
 
   // =========================================================================
 
+  private async enqueueWarning(
+    tx: ExtendedPrismaClient,
+    { kind, id, assetId, organizationId }: WarningCandidate,
+  ): Promise<boolean> {
+    // Match transfer's lock order. Both locks last through the outbox commit.
+    if (!(await this.repository.lockAsset(tx, assetId, organizationId, 'SHARE'))) return false;
+
+    if (kind === 'policy') {
+      const [policy] = await tx.$queryRaw<
+        { status: string; deletedAt: Date | null; validTo: Date; insurerName: string }[]
+      >`
+        SELECT status::text AS status, deleted_at AS "deletedAt",
+               valid_to AS "validTo", insurer_name AS "insurerName"
+        FROM insurance_policy
+        WHERE id = ${id} AND asset_id = ${assetId} AND organization_id = ${organizationId}
+        FOR SHARE`;
+      if (!policy || policy.status !== 'ACTIVE' || policy.deletedAt !== null) return false;
+      const daysRemaining = daysUntil(policy.validTo);
+      if (!(daysRemaining > 0 && daysRemaining <= this.expiryWarningDays)) return false;
+
+      await this.repository.enqueueEvent(tx, {
+        aggregateType: 'InsurancePolicy',
+        aggregateId: id,
+        eventName: INSURANCE_EVENTS.INSURANCE_EXPIRING,
+        topic: INSURANCE_TOPIC,
+        organizationId,
+        payload: validateInsurancePayload(INSURANCE_EVENTS.INSURANCE_EXPIRING, {
+          assetId,
+          organizationId,
+          policyId: id,
+          insurerName: policy.insurerName,
+          validTo: policy.validTo.toISOString(),
+          daysRemaining,
+        }),
+      });
+      return true;
+    }
+
+    const [inspection] = await tx.$queryRaw<{ result: string; validTo: Date }[]>`
+      SELECT result::text AS result, valid_to AS "validTo"
+      FROM technical_inspection
+      WHERE id = ${id} AND asset_id = ${assetId} AND organization_id = ${organizationId}
+      FOR SHARE`;
+    if (!inspection || (inspection.result !== 'PASSED' && inspection.result !== 'CONDITIONAL'))
+      return false;
+    const daysRemaining = daysUntil(inspection.validTo);
+    if (!(daysRemaining > 0 && daysRemaining <= this.expiryWarningDays)) return false;
+
+    await this.repository.enqueueEvent(tx, {
+      aggregateType: 'TechnicalInspection',
+      aggregateId: id,
+      eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
+      topic: INSURANCE_TOPIC,
+      organizationId,
+      payload: validateInsurancePayload(INSURANCE_EVENTS.INSPECTION_EXPIRING, {
+        assetId,
+        organizationId,
+        inspectionId: id,
+        validTo: inspection.validTo.toISOString(),
+        daysRemaining,
+      }),
+    });
+    return true;
+  }
+
   /**
    * Locks the asset before a policy or inspection is filed under its owner.
    *
@@ -589,6 +784,25 @@ export class InsuranceService {
   }
 }
 
+export function createInsuranceService(
+  repository: AssetRepository,
+  assets: AssetService,
+  env: Pick<AssetEnv, 'EXPIRY_WARNING_DAYS' | 'RASTA_PROVINCE_PROFILE'> &
+    Partial<Pick<AssetEnv, 'profile'>>,
+): InsuranceService {
+  const profile =
+    env.profile && !env.profile.modules.includes('insurance')
+      ? undefined
+      : env.RASTA_PROVINCE_PROFILE;
+  return new InsuranceService(
+    repository,
+    assets,
+    env.EXPIRY_WARNING_DAYS,
+    profile,
+    FixtureInsuranceComparison.forProfile(profile),
+  );
+}
+
 interface PolicyRow {
   id: string;
   policyNumber: string;
@@ -601,19 +815,27 @@ interface PolicyRow {
   status: string;
 }
 
-function toPolicyView(policy: PolicyRow): InsurancePolicyView {
+function policyAmountText(value: bigint | null): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'bigint' || value < 0n || value > MAX_AMOUNT_MINOR) {
+    throw RastaError.internal('Insurance policy amount could not be verified');
+  }
+  return value.toString();
+}
+
+function toPolicyView(policy: PolicyRow, at = Date.now()): InsurancePolicyView {
   return {
     id: policy.id,
     policyNumber: policy.policyNumber,
     insurerName: policy.insurerName,
     coverage: policy.coverage,
     // Strings on the wire so large rial amounts survive JSON (ADR-022).
-    premiumMinor: policy.premiumMinor?.toString() ?? null,
-    insuredValueMinor: policy.insuredValueMinor?.toString() ?? null,
+    premiumMinor: policyAmountText(policy.premiumMinor),
+    insuredValueMinor: policyAmountText(policy.insuredValueMinor),
     validFrom: policy.validFrom.toISOString(),
     validTo: policy.validTo.toISOString(),
     status: policy.status,
-    daysUntilExpiry: daysUntil(policy.validTo),
+    daysUntilExpiry: daysUntil(policy.validTo, at),
   };
 }
 
@@ -644,6 +866,6 @@ function matchesTimestamp(value: Date, iso: string): boolean {
   return value instanceof Date && value.getTime() === Date.parse(iso);
 }
 
-function daysUntil(date: Date): number {
-  return Math.ceil((date.getTime() - Date.now()) / 86_400_000);
+function daysUntil(date: Date, at = Date.now()): number {
+  return Math.ceil((date.getTime() - at) / 86_400_000);
 }

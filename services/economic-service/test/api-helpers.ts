@@ -10,14 +10,14 @@ import {
 } from '@rasta/nest-common';
 import { mintTestInternalToken } from '@rasta/testing';
 import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
 import { AppModule, economicLogger } from '../src/app.module';
 import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
 import { TEST_PROVINCE } from './province';
 import type { PaymentProvider } from '../src/payment/provider';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { LegacyRewardService } from './legacy-rewards.fixture';
-import { RewardService } from '../src/reward/reward.service';
 import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Writable } from 'node:stream';

@@ -59,7 +59,7 @@ import { AssetController } from './asset/asset.controller';
 import { AssetInternalController, TransferRecordService } from './asset/transfer-record';
 import { AssetSnapshotService } from './asset/asset-snapshot';
 import { InsurancePolicyStandingService } from './insurance/policy-standing';
-import { InsuranceService } from './insurance/insurance.service';
+import { createInsuranceService, InsuranceService } from './insurance/insurance.service';
 import { InsuranceExpirySweepScheduler } from './insurance/expiry-sweep.scheduler';
 import { ClaimService } from './insurance/claim.service';
 import { TimelineConsumer } from './consumers/timeline.consumer';
@@ -177,17 +177,22 @@ const internalTokens = (env: AssetEnv): InternalTokenService =>
     {
       provide: InsuranceService,
       inject: [AssetRepository, AssetService, ENV],
-      useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
-        new InsuranceService(repository, assets, env.EXPIRY_WARNING_DAYS, env.profile),
+      useFactory: createInsuranceService,
     },
 
     {
       provide: ClaimService,
-      inject: [AssetRepository, AssetService, ENV],
-      useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
+      inject: [AssetRepository, AssetService, InsuranceService, ENV],
+      useFactory: (
+        repository: AssetRepository,
+        assets: AssetService,
+        insurance: InsuranceService,
+        env: AssetEnv,
+      ) =>
         new ClaimService(
           repository,
           assets,
+          insurance,
           {
             decisionRoles: env.INSURANCE_CLAIM_DECISION_ROLES,
             approvalCeilingMinor: env.INSURANCE_CLAIM_APPROVAL_CEILING_MINOR,

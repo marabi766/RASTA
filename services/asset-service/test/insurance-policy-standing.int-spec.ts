@@ -1,6 +1,7 @@
 import { ulid } from 'ulid';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
+import { INSURANCE_EVENTS } from '../src/asset/events';
 import { AssetService } from '../src/asset/asset.service';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { INSURANCE_COVERAGES, type TransferInsurancePolicy } from '../src/insurance/ownership';
@@ -68,25 +69,32 @@ describe('insurance policy standing (internal)', () => {
       } as never),
     );
     await prisma.client.$executeRawUnsafe(
-      `UPDATE asset SET status = 'ACTIVE'::"OperationalStatus" WHERE id = $1`,
+      `UPDATE asset SET status = 'ACTIVE'::"OperationalStatus" WHERE id = $1 AND organization_id = $2`,
       created.id,
+      organizationId,
     );
     return created.id;
   }
 
-  const record = async (organizationId: string, assetId: string, coverage: string) => {
+  const record = async (
+    organizationId: string,
+    assetId: string,
+    coverage: string,
+    validDays = 100,
+  ) => {
     const created = await asActor(manager(organizationId), () =>
       insurance.recordPolicy(assetId, {
         policyNumber: `POL-${ulid().slice(-8)}`,
         insurerName: 'بیمه نمونه',
         coverage: coverage as never,
         validFrom: new Date(Date.now() - day).toISOString(),
-        validTo: new Date(Date.now() + 100 * day).toISOString(),
+        validTo: new Date(Date.now() + validDays * day).toISOString(),
       }),
     );
     const [row] = await owner.client.$queryRawUnsafe<{ valid_from: Date; valid_to: Date }[]>(
-      `SELECT valid_from, valid_to FROM insurance_policy WHERE id = $1`,
+      `SELECT valid_from, valid_to FROM insurance_policy WHERE id = $1 AND organization_id = $2`,
       created.id,
+      organizationId,
     );
     return { id: created.id, validFrom: row!.valid_from, validTo: row!.valid_to };
   };
@@ -108,7 +116,10 @@ describe('insurance policy standing (internal)', () => {
     owner = new PrismaService(ownerDatabaseUrl());
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners());
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     standing = new InsurancePolicyStandingService(repository, everything);
     narrowed = new InsurancePolicyStandingService(repository, onlyThirdParty);
 
@@ -160,6 +171,48 @@ describe('insurance policy standing (internal)', () => {
       validUntil: policy.validTo.toISOString(),
       ownershipGeneration: await generationOf(assetId),
     });
+  });
+
+  it('rechecks transfer and cancellation before warning, then addresses only the new owner', async () => {
+    const assetId = await machine(org.a);
+    const moving = await record(org.a, assetId, 'THIRD_PARTY', 10);
+    const cancelled = await record(org.a, await machine(org.a), 'THIRD_PARTY', 10);
+    const warnings = () => owner.client.$queryRaw<
+      { organization_id: string; aggregate_id: string; payload: unknown }[]
+    >`
+      SELECT organization_id, aggregate_id, payload FROM outbox_message
+      WHERE organization_id IN (${org.a}, ${org.b})
+        AND aggregate_id IN (${moving.id}, ${cancelled.id})
+        AND event_name = ${INSURANCE_EVENTS.INSURANCE_EXPIRING}`;
+
+    // Commit both changes after the real scan, before the first warning transaction.
+    const transaction = repository.transaction.bind(repository);
+    const intercept = jest
+      .spyOn(repository, 'transaction')
+      .mockImplementationOnce(async (fn, options) => {
+        await transfer(assetId, org.a, org.b);
+        expect(
+          await owner.client.$executeRaw`
+        UPDATE insurance_policy SET status = 'CANCELLED'
+        WHERE id = ${cancelled.id} AND organization_id = ${org.a}`,
+        ).toBe(1);
+        return transaction(fn, options);
+      });
+    try {
+      await insurance.runExpirySweep();
+      expect(await warnings()).toEqual([]);
+    } finally {
+      intercept.mockRestore();
+    }
+
+    await insurance.runExpirySweep();
+    expect(await warnings()).toMatchObject([
+      {
+        aggregate_id: moving.id,
+        organization_id: org.b,
+        payload: { tenantId: org.b, payload: { organizationId: org.b, policyId: moving.id } },
+      },
+    ]);
   });
 
   it('says a cancelled policy does not count', async () => {

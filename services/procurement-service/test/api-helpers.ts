@@ -200,7 +200,10 @@ export async function startApi(
   env: Record<string, string> = {},
   options: { clock?: TestClock } = {},
 ): Promise<ApiHarness> {
-  const startup = apiEnvironment(env);
+  const startup = apiEnvironment({
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement'] }),
+    ...env,
+  });
   const publisher = new InMemoryEventPublisher();
 
   let builder = Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })

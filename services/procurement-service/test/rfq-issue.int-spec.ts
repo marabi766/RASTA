@@ -374,6 +374,7 @@ describe('issuing an RFQ', () => {
   it.each([
     ['PROCUREMENT_USER (docs/09: rfq:read only)', ['PROCUREMENT_USER']],
     ['SUPPLIER', ['SUPPLIER']],
+    ['SUPPLIER beside the issuer role', ['SUPPLIER', 'ORGANIZATION_ADMIN']],
     ['AUDITOR beside the issuer role', ['AUDITOR', 'ORGANIZATION_ADMIN']],
     ['SYSTEM_ADMIN beside the issuer role', ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN']],
   ])('refuses %s of the buyer’s own organization: 403, nothing written', async (_label, roles) => {

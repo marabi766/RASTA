@@ -79,6 +79,11 @@
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (demand-submission-receipt:v1) binding the buyer, organization, Idempotency-Key and creation snapshot. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -92,7 +97,8 @@
                     "submittedAt",
                     "withdrawnAt",
                     "withdrawReason",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -647,6 +653,11 @@
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (demand-withdrawal-receipt:v1) binding the buyer, organization, Idempotency-Key, demand ID, expectedVersion, reason and withdrawal snapshot. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -660,7 +671,8 @@
                     "submittedAt",
                     "withdrawnAt",
                     "withdrawReason",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -922,7 +934,8 @@
                             "properties": {
                               "windowHours": {
                                 "type": "integer",
-                                "minimum": 1
+                                "minimum": 1,
+                                "maximum": 8760
                               },
                               "minQuantity": {
                                 "type": "integer",
@@ -936,6 +949,7 @@
                               },
                               "settingVersion": {
                                 "type": "integer",
+                                "minimum": 1,
                                 "nullable": true,
                                 "description": "null = the environment defaults (Q-10)."
                               }
@@ -965,7 +979,8 @@
                           },
                           "rfqId": {
                             "type": "string",
-                            "nullable": true
+                            "nullable": true,
+                            "description": "Null before issue or when the deployment withholds RFQ links. An issued window retains RFQ_ISSUED in either profile."
                           },
                           "version": {
                             "type": "integer"
@@ -1114,7 +1129,8 @@
                       "properties": {
                         "windowHours": {
                           "type": "integer",
-                          "minimum": 1
+                          "minimum": 1,
+                          "maximum": 8760
                         },
                         "minQuantity": {
                           "type": "integer",
@@ -1128,6 +1144,7 @@
                         },
                         "settingVersion": {
                           "type": "integer",
+                          "minimum": 1,
                           "nullable": true,
                           "description": "null = the environment defaults (Q-10)."
                         }
@@ -1157,7 +1174,8 @@
                     },
                     "rfqId": {
                       "type": "string",
-                      "nullable": true
+                      "nullable": true,
+                      "description": "Null before issue or when the deployment withholds RFQ links. An issued window retains RFQ_ISSUED in either profile."
                     },
                     "version": {
                       "type": "integer"
@@ -1318,7 +1336,8 @@
                       "properties": {
                         "windowHours": {
                           "type": "integer",
-                          "minimum": 1
+                          "minimum": 1,
+                          "maximum": 8760
                         },
                         "minQuantity": {
                           "type": "integer",
@@ -1332,6 +1351,7 @@
                         },
                         "settingVersion": {
                           "type": "integer",
+                          "minimum": 1,
                           "nullable": true,
                           "description": "null = the environment defaults (Q-10)."
                         }
@@ -1361,10 +1381,16 @@
                     },
                     "rfqId": {
                       "type": "string",
-                      "nullable": true
+                      "nullable": true,
+                      "description": "Null before issue or when the deployment withholds RFQ links. An issued window retains RFQ_ISSUED in either profile."
                     },
                     "version": {
                       "type": "integer"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (aggregation-cancellation-receipt:v1) binding issuer, organization, submission, aggregation, expected version, reason and result. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -1382,7 +1408,8 @@
                     "cancelledAt",
                     "cancelReason",
                     "rfqId",
-                    "version"
+                    "version",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -1551,7 +1578,7 @@
     },
     "/v1/aggregations/{id}/rfq": {
       "post": {
-        "description": "A human command — nothing is issued automatically (ADR-070 § 3, ADR-043). procurementNature, quotationClosingAt, the criteria and the invitees are required and have no default. Before anything is written: the aggregation as the caller read it (`expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED; one that is not READY 422 AGGREGATION_NOT_READY; a READY one whose end is still being recorded 409 CONFLICT with Retry-After); each invited organization’s standing, asked of supplier-service now — an approved GOODS_SUPPLY qualification and no open suspension, or 422 INVITEE_NOT_ELIGIBLE; supplier-service unreachable or answering anything but its contract is 503 UPSTREAM_UNAVAILABLE (504 UPSTREAM_TIMEOUT past PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS), and nothing is written; the buyer itself is 422 INVITEE_IS_BUYER, more than PROCUREMENT_RFQ_MAX_INVITEES (default 200) 422 INVITEE_LIMIT_EXCEEDED. The RFQ’s sealing key pair is made then, its private half wrapped by a KEK of PROCUREMENT_RFQ_KEKS (none configured: 503). Then, under the aggregation’s row lock, the same checks again, the deadline against the database clock (not after it: 422 QUOTATION_CLOSING_NOT_IN_FUTURE), and in one transaction the RFQ with its frozen criteria and invitations, the aggregation READY → RFQ_ISSUED and RFQ_ISSUED (identifiers, the quantity, the nature, the deadline, the invitees, the criteria by count and digest — never a label). One RFQ per aggregation. The caller holds a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in the organization the request acts for — any other role is 403 INSUFFICIENT_ROLE before anything is read — and the aggregation is that organization’s: one of any other organization and one that does not exist are both 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "A human command — nothing is issued automatically (ADR-070 § 3, ADR-043). procurementNature, quotationClosingAt, the criteria and the invitees are required and have no default. Before anything is written: the aggregation as the caller read it (`expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED; one that is not READY 422 AGGREGATION_NOT_READY; a READY one whose end is still being recorded 409 CONFLICT with Retry-After); each invited organization’s standing, asked of supplier-service now — an approved GOODS_SUPPLY qualification and no open suspension, or 422 INVITEE_NOT_ELIGIBLE; supplier-service unreachable or answering anything but its contract is 503 UPSTREAM_UNAVAILABLE (504 UPSTREAM_TIMEOUT past PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS), and nothing is written; the buyer itself is 422 INVITEE_IS_BUYER, more than PROCUREMENT_RFQ_MAX_INVITEES (default 200) 422 INVITEE_LIMIT_EXCEEDED. The RFQ’s sealing key pair is made then, its private half wrapped by a KEK of PROCUREMENT_RFQ_KEKS (none configured: 503). Then, under the aggregation’s row lock, the same checks again, the deadline against the database clock (not after it: 422 QUOTATION_CLOSING_NOT_IN_FUTURE), and in one transaction the RFQ with its frozen criteria and invitations, the aggregation READY → RFQ_ISSUED and RFQ_ISSUED (identifiers, the quantity, the nature, the deadline, the invitees, the criteria by count and digest — never a label). One RFQ per aggregation. The caller holds a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in the acting organization. Foreign and missing aggregations both return 404. RFQ_ISSUE_DENIED records access denials on the owned aggregation. Replay checks buyer access again against the issued RFQ. Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "AggregationRfqController_issue_v1",
         "parameters": [
           {
@@ -1988,7 +2015,7 @@
     },
     "/v1/rfqs": {
       "get": {
-        "description": "side is required. The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403) before anything is read.",
+        "description": "side is required. The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data.",
         "operationId": "RfqController_list_v1",
         "parameters": [
           {
@@ -2217,7 +2244,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2228,6 +2255,16 @@
           },
           "500": {
             "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2248,7 +2285,7 @@
     },
     "/v1/rfqs/{id}": {
       "get": {
-        "description": "The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403) before anything is read.",
+        "description": "The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data.",
         "operationId": "RfqController_get_v1",
         "parameters": [
           {
@@ -2416,7 +2453,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2444,6 +2481,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "summary": "Read one RFQ, as its buyer or as an invited supplier",
@@ -2457,7 +2504,7 @@
     },
     "/v1/rfqs/{id}/close": {
       "post": {
-        "description": "PUBLISHED → CLOSED, only at or after quotationClosingAt by the database clock read under the RFQ’s lock (before it: 422 QUOTATION_DEADLINE_NOT_REACHED). The command the close sweeper runs on its own within PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS of the deadline; idempotent — an RFQ already closed answers as it is, with no second RFQ_CLOSED. A cancelled RFQ is 422 RFQ_CANCELLED. Closing discloses nothing and needs no new role. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "PUBLISHED → CLOSED, only at or after quotationClosingAt by the database clock read under the RFQ’s lock (before it: 422 QUOTATION_DEADLINE_NOT_REACHED). The command the close sweeper runs on its own within PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS of the deadline; idempotent — an RFQ already closed answers as it is, with no second RFQ_CLOSED. A cancelled RFQ is 422 RFQ_CANCELLED. Manual close and replay apply the same buyer checks. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "RfqController_close_v1",
         "parameters": [
           {
@@ -2656,7 +2703,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2760,6 +2807,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "summary": "Close an RFQ at or after its quotation deadline",
@@ -2773,8 +2830,548 @@
     },
     "/v1/rfqs/{id}/cancel": {
       "post": {
-        "description": "Any status but AWARDED → CANCELLED (ADR-070 § 3): an AWARDED or CANCELLED RFQ is 422 RFQ_NOT_CANCELLABLE; `expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED. The aggregation stays RFQ_ISSUED (Q-121 (4)): its requesters register new demands. RFQ_CANCELLED carries the code, never the reason. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "Any status but AWARDED → CANCELLED (ADR-070 § 3): an AWARDED or CANCELLED RFQ is 422 RFQ_NOT_CANCELLABLE; `expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED. The aggregation stays RFQ_ISSUED (Q-121 (4)): its requesters register new demands. RFQ_CANCELLED carries the code, never the reason. Cancellation and replay check ownership first (404), then token and live issuer roles. SUPPLIER or membership in any bidder organization is forbidden (403). Identity unavailable returns 503. RFQ_CANCELLATION_DENIED audits access denials without bid data. Requires PROCUREMENT_RFQ_ISSUER_ROLES in the buyer organization. AUDITOR, SYSTEM_ADMIN and service tokens are excluded. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "RfqController_cancel_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required, 8 to 255 characters. The same key with the same body from the same user returns the first response and does nothing again; with a different body or user, 409 IDEMPOTENCY_KEY_REUSED; while the first request is still in flight, 409 CONFLICT with Retry-After. Scoped to the organization, kept for PROCUREMENT_IDEMPOTENCY_TTL_HOURS (24 by default).",
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "Idempotency-Replay-Deadline",
+            "in": "header",
+            "required": false,
+            "description": "Optional. The last instant, in milliseconds since the epoch (one canonical integer: no sign, no leading zero, no space, sent once — otherwise 400 VALIDATION_FAILED), this request may be executed under its Idempotency-Key. Past it on this service's clock the request is refused with 409 REPLAY_WINDOW_CLOSED before anything is read or written — a replay of the stored response included: this attempt did nothing, an earlier one under the key may have, so check before creating again. Claim admission also checks the database clock after the insert and any lock wait; a past deadline rolls the claim back. Equality is accepted. A value later than claim time + PROCUREMENT_IDEMPOTENCY_TTL_HOURS − B (B = 2 · PROCUREMENT_CLOCK_SKEW_SECONDS + a fixed margin) is refused before any claim with 400 VALIDATION_FAILED (path Idempotency-Replay-Deadline, code beyond_retention, a fixed message), never clamped; the portal and this service are bound to PROCUREMENT_MAX_REPLAY_WINDOW_SECONDS (@rasta/contracts) and refuse to start when their settings break it. A completed response is kept at least B past the deadline, so a request carrying it is never executed again once it has been. Without the header nothing changes: an expired key is reusable.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,15}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "organizationId": {
+                      "type": "string",
+                      "description": "The buyer."
+                    },
+                    "aggregationId": {
+                      "type": "string"
+                    },
+                    "productId": {
+                      "type": "string"
+                    },
+                    "totalQuantity": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2147483647,
+                      "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "PUBLISHED",
+                        "CLOSED",
+                        "EVALUATING",
+                        "EVALUATED",
+                        "AWARDED",
+                        "CANCELLED"
+                      ]
+                    },
+                    "procurementNature": {
+                      "type": "string",
+                      "enum": ["FORMAL_TENDER", "INQUIRY", "RFP", "MARKETPLACE_DEAL"]
+                    },
+                    "quotationClosingAt": {
+                      "type": "string",
+                      "description": "The quotation deadline, exclusive (UTC, ISO 8601 with Z)."
+                    },
+                    "criteria": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$",
+                            "description": "Identifies the criterion within the RFQ; what scores will refer to."
+                          },
+                          "label": {
+                            "type": "string",
+                            "pattern": "^[^\\p{Bidi_Control}]*$",
+                            "description": "Trimmed, 1 to 200 characters, without bidirectional control characters. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                          },
+                          "weightBp": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000,
+                            "description": "Provisional (docs/24 Q-88, ADR-067 § 1): the weight in basis points; an RFQ's weights sum to 10000."
+                          },
+                          "scoringMethod": {
+                            "type": "string",
+                            "enum": ["MANUAL_SCORE", "PASS_FAIL"],
+                            "description": "Provisional (docs/24 Q-88, ADR-067 § 1): MANUAL_SCORE (0..maxScore) or PASS_FAIL (0 or 1)."
+                          },
+                          "maxScore": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000000,
+                            "description": "Provisional (docs/24 Q-88, ADR-067 § 1): the whole-number maximum; 1 for PASS_FAIL."
+                          }
+                        },
+                        "required": ["code", "label", "weightBp", "scoringMethod", "maxScore"],
+                        "additionalProperties": false
+                      },
+                      "description": "Frozen at issue, in the order it listed them."
+                    },
+                    "criteriaDigest": {
+                      "type": "string",
+                      "description": "SHA-256 (hex) of the criteria’s canonical form: what RFQ_ISSUED names them by."
+                    },
+                    "invitedSupplierOrganizationIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Buyer side only: the organizations invited, by organization id."
+                    },
+                    "issuedAt": {
+                      "type": "string",
+                      "description": "When it was issued, by the database clock (UTC, ISO 8601 with Z)."
+                    },
+                    "closedAt": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "When it was closed (UTC, ISO 8601 with Z), or null."
+                    },
+                    "cancelledAt": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "When it was cancelled (UTC, ISO 8601 with Z), or null."
+                    },
+                    "cancelReasonCode": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "The reason code it was cancelled for, or null."
+                    },
+                    "cancelReason": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "Buyer side only: why it was cancelled, or null."
+                    },
+                    "version": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "organizationId",
+                    "aggregationId",
+                    "productId",
+                    "totalQuantity",
+                    "status",
+                    "procurementNature",
+                    "quotationClosingAt",
+                    "criteria",
+                    "criteriaDigest",
+                    "issuedAt",
+                    "closedAt",
+                    "cancelledAt",
+                    "cancelReasonCode",
+                    "version"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The query or body does not match the published schema. Unknown parameters and fields are refused rather than ignored; on a command, a missing or malformed Idempotency-Key is a 400 too, and so is an Idempotency-Replay-Deadline that is not one canonical integer or is later than the retention allows (the attempt did nothing).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "On a command: an Idempotency-Key reused with a different request or user (IDEMPOTENCY_KEY_REUSED) or still in flight (CONFLICT, with Retry-After); an Idempotency-Replay-Deadline that has passed on the service clock (REPLAY_WINDOW_CLOSED — this attempt did nothing; an earlier one under the key may have); the window of the product opened or ended by another request at the same moment, more than a few times (CONFLICT, with Retry-After — retry); on withdraw and cancel, `expectedVersion` that is not the current version of the demand or aggregation (OPTIMISTIC_LOCK_FAILED — reload and retry); on an aggregation’s cancel and on an RFQ’s issue, a READY aggregation whose end is still being recorded (CONFLICT, with Retry-After — retry); on an RFQ’s issue and cancel, `expectedVersion` that is not the current version of the aggregation or RFQ (OPTIMISTIC_LOCK_FAILED), whichever command moved it.",
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Sent only when this Idempotency-Key is still being processed, or the window of the product changed meanwhile, or the end of the aggregation is still being recorded (CONFLICT): the seconds to wait before retrying. Absent on every other 409.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (rfqCancellation: CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "const": "rfqCancellation"
+                          },
+                          "code": {
+                            "type": "string",
+                            "enum": ["CANCELLATION_CODE_NOT_ALLOWED", "RFQ_NOT_CANCELLABLE"]
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["path", "code", "message"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "correlationId": {
+                      "type": "string"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "timestamp": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "Z$",
+                      "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["code", "message", "correlationId", "timestamp"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Cancel an RFQ, with a closed reason code and a reason",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The `version` of the RFQ the caller read (409 OPTIMISTIC_LOCK_FAILED otherwise)."
+                  },
+                  "reasonCode": {
+                    "type": "string",
+                    "pattern": "^[A-Z][A-Z0-9_]{1,63}$",
+                    "description": "One of the codes PROCUREMENT_RFQ_CANCELLATION_CODES names (a closed list from configuration, BUYER_REQUEST by default; another is 422 CANCELLATION_CODE_NOT_ALLOWED). The event carries it."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "pattern": "^[^\\p{Bidi_Control}]*$",
+                    "description": "Optional: why, up to 500 characters, trimmed, without bidirectional control characters (empty is none). Kept with the RFQ and read by the buyer through this API; never on an event. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                  }
+                },
+                "required": ["expectedVersion", "reasonCode"],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/rfqs/{id}/evaluation": {
+      "get": {
+        "description": "Buyer evaluators only. EVALUATED returns frozen ranks with empty ownScoring. During EVALUATING ranks are provisional. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. ownScoring contains only your scored criteria and their latest revisions, including incomplete quotations. Missing criteria start at zero. Null revisions indicate your permanent recusal. This read does not freeze the matrix or select a supplier.",
+        "operationId": "getEvaluationMatrix",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rfqId": {
+                      "type": "string",
+                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "ready": {
+                      "type": "boolean"
+                    },
+                    "readinessBlockedBy": {
+                      "type": "string",
+                      "enum": [
+                        "PENDING_QUALIFICATION",
+                        "NO_QUALIFIED_QUOTATIONS",
+                        "INCOMPLETE_SCORING"
+                      ],
+                      "nullable": true
+                    },
+                    "ownScoring": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "quotationId": {
+                            "type": "string",
+                            "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                          },
+                          "revisions": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "criterionCode": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$",
+                                  "description": "Identifies the criterion within the RFQ; what scores will refer to."
+                                },
+                                "revision": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              },
+                              "required": ["criterionCode", "revision"],
+                              "additionalProperties": false
+                            },
+                            "minItems": 1,
+                            "nullable": true
+                          }
+                        },
+                        "required": ["quotationId", "revisions"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "quotationId": {
+                            "type": "string",
+                            "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                          },
+                          "totalScaled": {
+                            "type": "string",
+                            "pattern": "^[0-9]+$"
+                          },
+                          "rank": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "tied": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": ["quotationId", "totalScaled", "rank", "tied"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["rfqId", "ready", "readinessBlockedBy", "ownScoring", "rows"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid RFQ identifier.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RFQ changed, lacks verified opening evidence or is outside evaluation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Integrity or audit failure. No matrix returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership verification or key unavailable. No matrix returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read provisional or frozen ranks for complete, qualified quotations",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/rfqs/{id}/evaluate": {
+      "post": {
+        "description": "Buyer evaluators only. Requires EVALUATING and a ready matrix. No supplier is selected or purchase order issued.",
+        "operationId": "evaluateRfq",
         "parameters": [
           {
             "name": "id",
@@ -3013,7 +3610,7 @@
             }
           },
           "422": {
-            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (rfqCancellation: CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE)",
+            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (evaluation: PENDING_QUALIFICATION, NO_QUALIFIED_QUOTATIONS, INCOMPLETE_SCORING)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3031,11 +3628,15 @@
                         "type": "object",
                         "properties": {
                           "path": {
-                            "const": "rfqCancellation"
+                            "const": "evaluation"
                           },
                           "code": {
                             "type": "string",
-                            "enum": ["CANCELLATION_CODE_NOT_ALLOWED", "RFQ_NOT_CANCELLABLE"]
+                            "enum": [
+                              "PENDING_QUALIFICATION",
+                              "NO_QUALIFIED_QUOTATIONS",
+                              "INCOMPLETE_SCORING"
+                            ]
                           },
                           "message": {
                             "type": "string"
@@ -3076,9 +3677,29 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "A service this command must ask first, fail closed, is unavailable, and nothing is written (UPSTREAM_UNAVAILABLE): supplier-service, for an invitee’s standing — unreachable, or answering anything but its contract — or no key-encryption key configured (PROCUREMENT_RFQ_KEKS) to wrap the RFQ’s sealing key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "supplier-service did not answer an invitee’s standing within PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS (UPSTREAM_TIMEOUT); nothing is written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
-        "summary": "Cancel an RFQ, with a closed reason code and a reason",
+        "summary": "Freeze complete quotation ranks, preserving ties",
         "tags": ["rfqs"],
         "security": [
           {
@@ -3094,21 +3715,975 @@
                 "properties": {
                   "expectedVersion": {
                     "type": "integer",
-                    "minimum": 1,
-                    "description": "The `version` of the RFQ the caller read (409 OPTIMISTIC_LOCK_FAILED otherwise)."
-                  },
-                  "reasonCode": {
-                    "type": "string",
-                    "pattern": "^[A-Z][A-Z0-9_]{1,63}$",
-                    "description": "One of the codes PROCUREMENT_RFQ_CANCELLATION_CODES names (a closed list from configuration, BUYER_REQUEST by default; another is 422 CANCELLATION_CODE_NOT_ALLOWED). The event carries it."
-                  },
-                  "reason": {
-                    "type": "string",
-                    "pattern": "^[^\\p{Bidi_Control}]*$",
-                    "description": "Optional: why, up to 500 characters, trimmed, without bidirectional control characters (empty is none). Kept with the RFQ and read by the buyer through this API; never on an event. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                    "minimum": 0,
+                    "maximum": 2147483647
                   }
                 },
-                "required": ["expectedVersion", "reasonCode"],
+                "required": ["expectedVersion"],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/rfqs/{id}/evaluations": {
+      "post": {
+        "description": "Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Qualification is final. SCORE and RECUSAL require a qualified quotation. One active evaluator may append scores scaled by 100 within frozen criterion bounds. Recusal permanently excludes that evaluator on this quotation.",
+        "operationId": "RfqQualificationController_qualify_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required, 8 to 255 characters. The same key with the same body from the same user returns the first response and does nothing again; with a different body or user, 409 IDEMPOTENCY_KEY_REUSED; while the first request is still in flight, 409 CONFLICT with Retry-After. Scoped to the organization, kept for PROCUREMENT_IDEMPOTENCY_TTL_HOURS (24 by default).",
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "Idempotency-Replay-Deadline",
+            "in": "header",
+            "required": false,
+            "description": "Optional. The last instant, in milliseconds since the epoch (one canonical integer: no sign, no leading zero, no space, sent once — otherwise 400 VALIDATION_FAILED), this request may be executed under its Idempotency-Key. Past it on this service's clock the request is refused with 409 REPLAY_WINDOW_CLOSED before anything is read or written — a replay of the stored response included: this attempt did nothing, an earlier one under the key may have, so check before creating again. Claim admission also checks the database clock after the insert and any lock wait; a past deadline rolls the claim back. Equality is accepted. A value later than claim time + PROCUREMENT_IDEMPOTENCY_TTL_HOURS − B (B = 2 · PROCUREMENT_CLOCK_SKEW_SECONDS + a fixed margin) is refused before any claim with 400 VALIDATION_FAILED (path Idempotency-Replay-Deadline, code beyond_retention, a fixed message), never clamped; the portal and this service are bound to PROCUREMENT_MAX_REPLAY_WINDOW_SECONDS (@rasta/contracts) and refuse to start when their settings break it. A completed response is kept at least B past the deadline, so a request carrying it is never executed again once it has been. Without the header nothing changes: an expired key is reusable.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,15}$"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "type": "string",
+                          "enum": ["QUALIFIED", "DISQUALIFIED"]
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "decisionCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-decision:v1\",organizationId,evaluatorId (rasta_uid),rfqId,quotationId,decision,reasonCode or null]."
+                        }
+                      },
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "decisionCommandTag"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "const": "SCORED"
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "scoreRevision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "scoreCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-score:v1\",organizationId,rfqId,quotationId,criterionCode,scoreScaled,expectedRevision or null]."
+                        }
+                      },
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "scoreRevision",
+                        "scoreCommandTag"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "const": "RECUSED"
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "decisionCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-decision:v1\",organizationId,evaluatorId (rasta_uid),rfqId,quotationId,decision,reasonCode or null]."
+                        }
+                      },
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "decisionCommandTag"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The query or body does not match the published schema. Unknown parameters and fields are refused rather than ignored; on a command, a missing or malformed Idempotency-Key is a 400 too, and so is an Idempotency-Replay-Deadline that is not one canonical integer or is later than the retention allows (the attempt did nothing).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "On a command: an Idempotency-Key reused with a different request or user (IDEMPOTENCY_KEY_REUSED) or still in flight (CONFLICT, with Retry-After); an Idempotency-Replay-Deadline that has passed on the service clock (REPLAY_WINDOW_CLOSED — this attempt did nothing; an earlier one under the key may have); the window of the product opened or ended by another request at the same moment, more than a few times (CONFLICT, with Retry-After — retry); on withdraw and cancel, `expectedVersion` that is not the current version of the demand or aggregation (OPTIMISTIC_LOCK_FAILED — reload and retry); on an aggregation’s cancel and on an RFQ’s issue, a READY aggregation whose end is still being recorded (CONFLICT, with Retry-After — retry); on an RFQ’s issue and cancel, `expectedVersion` that is not the current version of the aggregation or RFQ (OPTIMISTIC_LOCK_FAILED), whichever command moved it.",
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Sent only when this Idempotency-Key is still being processed, or the window of the product changed meanwhile, or the end of the aggregation is still being recorded (CONFLICT): the seconds to wait before retrying. Absent on every other 409.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (qualification: SUPPLIER_NOT_ELIGIBLE, QUOTATION_NOT_QUALIFIED, ACTOR_IDENTITY_UNKNOWN, INVALID_CRITERION, SCORE_OUT_OF_RANGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "const": "qualification"
+                          },
+                          "code": {
+                            "type": "string",
+                            "enum": [
+                              "SUPPLIER_NOT_ELIGIBLE",
+                              "QUOTATION_NOT_QUALIFIED",
+                              "ACTOR_IDENTITY_UNKNOWN",
+                              "INVALID_CRITERION",
+                              "SCORE_OUT_OF_RANGE"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["path", "code", "message"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "correlationId": {
+                      "type": "string"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "timestamp": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "Z$",
+                      "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["code", "message", "correlationId", "timestamp"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A service this command must ask first, fail closed, is unavailable, and nothing is written (UPSTREAM_UNAVAILABLE): supplier-service, for an invitee’s standing — unreachable, or answering anything but its contract — or no key-encryption key configured (PROCUREMENT_RFQ_KEKS) to wrap the RFQ’s sealing key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "supplier-service did not answer an invitee’s standing within PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS (UPSTREAM_TIMEOUT); nothing is written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Record qualification, a criterion score or recusal for an opened quotation",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "QUALIFICATION"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "qualified": {
+                        "const": true
+                      }
+                    },
+                    "required": ["kind", "quotationId", "qualified"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "QUALIFICATION"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "qualified": {
+                        "const": false
+                      },
+                      "reasonCode": {
+                        "type": "string",
+                        "enum": ["NOT_ELIGIBLE", "NON_RESPONSIVE", "INTEGRITY_VIOLATION", "OTHER"]
+                      }
+                    },
+                    "required": ["kind", "quotationId", "qualified", "reasonCode"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "SCORE"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "criterionCode": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$",
+                        "description": "Identifies the criterion within the RFQ; what scores will refer to."
+                      },
+                      "scoreScaled": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000000
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Previous score revision for this evaluator and criterion. Omit only for the first score (0)."
+                      }
+                    },
+                    "required": ["kind", "quotationId", "criterionCode", "scoreScaled"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "RECUSAL"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "reasonCode": {
+                        "type": "string",
+                        "enum": ["CONFLICT_OF_INTEREST", "OTHER"]
+                      }
+                    },
+                    "required": ["kind", "quotationId", "reasonCode"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/rfqs/{id}/quotations": {
+      "get": {
+        "operationId": "RfqOpeningController_review_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string"
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "opened": {
+                          "const": false
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "receivedAt": {
+                                "type": "string"
+                              }
+                            },
+                            "required": ["receivedAt"],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": ["rfqId", "count", "opened", "items"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string"
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "opened": {
+                          "const": true
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "receivedAt": {
+                                "type": "string"
+                              },
+                              "quotationId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "supplierOrganizationId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "status": {
+                                "const": "SUBMITTED"
+                              },
+                              "content": {
+                                "type": "object",
+                                "properties": {
+                                  "unitPriceMinor": {
+                                    "type": "string",
+                                    "pattern": "^[1-9][0-9]{0,18}$",
+                                    "description": "The price of one unit in rials (minor units) as a decimal string, never a float; > 0. Times the RFQ’s totalQuantity it must not exceed 2^63 − 1 (422 QUOTATION_AMOUNT_OUT_OF_RANGE, before anything is sealed or written). Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "answers": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "criterionCode": {
+                                          "type": "string",
+                                          "minLength": 1,
+                                          "maxLength": 50
+                                        },
+                                        "answer": {
+                                          "type": "string",
+                                          "pattern": "^[^\\p{Bidi_Control}]*$",
+                                          "description": "Trimmed, line endings as LF, Unicode NFC, 1 to 2000 characters, without bidirectional control characters. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                        }
+                                      },
+                                      "required": ["criterionCode", "answer"],
+                                      "additionalProperties": false
+                                    },
+                                    "minItems": 1,
+                                    "maxItems": 50,
+                                    "description": "One answer per criterion of the RFQ, by code (Q-120): a code the RFQ does not have is 422 UNKNOWN_CRITERION, a criterion left unanswered 422 CRITERION_UNANSWERED. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "note": {
+                                    "type": "string",
+                                    "pattern": "^[^\\p{Bidi_Control}]*$",
+                                    "description": "Trimmed, line endings as LF, Unicode NFC, 1 to 2000 characters, without bidirectional control characters. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  }
+                                },
+                                "required": ["unitPriceMinor", "answers"],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "receivedAt",
+                              "quotationId",
+                              "supplierOrganizationId",
+                              "status",
+                              "content"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": ["rfqId", "count", "opened", "items"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid RFQ identifier.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RFQ changed during review. Reload before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Opening evidence or quotation integrity check failed. No quotations returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A required verification service or key is unavailable. No quotations returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Review standing quotations as a current, non-conflicted buyer. Only receipt times and count are visible until two-person opening.",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/rfqs/{id}/open-quotations": {
+      "post": {
+        "description": "Send expectedVersion for a proposal (202). A second authorized person submits the same version and the complete proposal under a new key. Both require current buyer roles and no supplier conflict. No quotation content is returned.",
+        "operationId": "RfqOpeningController_open_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required, 8 to 255 characters. The same key with the same body from the same user returns the first response and does nothing again; with a different body or user, 409 IDEMPOTENCY_KEY_REUSED; while the first request is still in flight, 409 CONFLICT with Retry-After. Scoped to the organization, kept for PROCUREMENT_IDEMPOTENCY_TTL_HOURS (24 by default).",
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "Idempotency-Replay-Deadline",
+            "in": "header",
+            "required": false,
+            "description": "Optional. The last instant, in milliseconds since the epoch (one canonical integer: no sign, no leading zero, no space, sent once — otherwise 400 VALIDATION_FAILED), this request may be executed under its Idempotency-Key. Past it on this service's clock the request is refused with 409 REPLAY_WINDOW_CLOSED before anything is read or written — a replay of the stored response included: this attempt did nothing, an earlier one under the key may have, so check before creating again. Claim admission also checks the database clock after the insert and any lock wait; a past deadline rolls the claim back. Equality is accepted. A value later than claim time + PROCUREMENT_IDEMPOTENCY_TTL_HOURS − B (B = 2 · PROCUREMENT_CLOCK_SKEW_SECONDS + a fixed margin) is refused before any claim with 400 VALIDATION_FAILED (path Idempotency-Replay-Deadline, code beyond_retention, a fixed message), never clamped; the portal and this service are bound to PROCUREMENT_MAX_REPLAY_WINDOW_SECONDS (@rasta/contracts) and refuse to start when their settings break it. A completed response is kept at least B past the deadline, so a request carrying it is never executed again once it has been. Without the header nothing changes: an expired key is reusable.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,15}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rfqId": {
+                      "type": "string",
+                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "status": {
+                      "const": "EVALUATING"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2147483647
+                    }
+                  },
+                  "required": ["rfqId", "status", "version"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Signed proposal for a distinct confirmer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rfqId": {
+                      "type": "string",
+                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2147483647
+                    },
+                    "proposedBy": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "proposedAt": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "Z$",
+                      "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                    },
+                    "salt": {
+                      "type": "string"
+                    },
+                    "issuerHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "subjectHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^hmac-v1:[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}:[0-9a-f]{64}$"
+                    }
+                  },
+                  "required": [
+                    "rfqId",
+                    "version",
+                    "proposedBy",
+                    "proposedAt",
+                    "salt",
+                    "issuerHash",
+                    "subjectHash",
+                    "digest"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The query or body does not match the published schema. Unknown parameters and fields are refused rather than ignored; on a command, a missing or malformed Idempotency-Key is a 400 too, and so is an Idempotency-Replay-Deadline that is not one canonical integer or is later than the retention allows (the attempt did nothing).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "On a command: an Idempotency-Key reused with a different request or user (IDEMPOTENCY_KEY_REUSED) or still in flight (CONFLICT, with Retry-After); an Idempotency-Replay-Deadline that has passed on the service clock (REPLAY_WINDOW_CLOSED — this attempt did nothing; an earlier one under the key may have); the window of the product opened or ended by another request at the same moment, more than a few times (CONFLICT, with Retry-After — retry); on withdraw and cancel, `expectedVersion` that is not the current version of the demand or aggregation (OPTIMISTIC_LOCK_FAILED — reload and retry); on an aggregation’s cancel and on an RFQ’s issue, a READY aggregation whose end is still being recorded (CONFLICT, with Retry-After — retry); on an RFQ’s issue and cancel, `expectedVersion` that is not the current version of the aggregation or RFQ (OPTIMISTIC_LOCK_FAILED), whichever command moved it.",
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Sent only when this Idempotency-Key is still being processed, or the window of the product changed meanwhile, or the end of the aggregation is still being recorded (CONFLICT): the seconds to wait before retrying. Absent on every other 409.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A service this command must ask first, fail closed, is unavailable, and nothing is written (UPSTREAM_UNAVAILABLE): supplier-service, for an invitee’s standing — unreachable, or answering anything but its contract — or no key-encryption key configured (PROCUREMENT_RFQ_KEKS) to wrap the RFQ’s sealing key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "supplier-service did not answer an invitee’s standing within PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS (UPSTREAM_TIMEOUT); nothing is written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Propose opening a closed RFQ or confirm another person’s proposal",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2147483647
+                  },
+                  "proposal": {
+                    "type": "object",
+                    "properties": {
+                      "rfqId": {
+                        "type": "string",
+                        "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "version": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2147483647
+                      },
+                      "proposedBy": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "proposedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "Z$",
+                        "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                      },
+                      "salt": {
+                        "type": "string"
+                      },
+                      "issuerHash": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "subjectHash": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "digest": {
+                        "type": "string",
+                        "pattern": "^hmac-v1:[a-z0-9][a-z0-9-]{0,31}:[0-9a-f]{64}:[0-9a-f]{64}$"
+                      }
+                    },
+                    "required": [
+                      "rfqId",
+                      "version",
+                      "proposedBy",
+                      "proposedAt",
+                      "salt",
+                      "issuerHash",
+                      "subjectHash",
+                      "digest"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["expectedVersion"],
                 "additionalProperties": false
               }
             }
@@ -3117,8 +4692,133 @@
       }
     },
     "/v1/rfqs/{id}/quotations/mine": {
+      "get": {
+        "description": "Returns only receipt metadata, including withdrawal status. After request guards, a caller without supplier access to another organization’s RFQ receives 404 NOT_FOUND whether invited or not. Reads and denials are audited only for the buyer or a currently invited organization. No quotation is submitted or replayed.",
+        "operationId": "getOwnQuotationReceipt",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "quotationId": {
+                      "type": "string"
+                    },
+                    "rfqId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": ["SUBMITTED", "WITHDRAWN"]
+                    },
+                    "revision": {
+                      "type": "integer"
+                    },
+                    "receivedAt": {
+                      "type": "string",
+                      "description": "When the database clock received this revision (UTC, ISO 8601 with Z)."
+                    },
+                    "contentCommitment": {
+                      "type": "string",
+                      "description": "The salted commitment to the sealed content (hex SHA-256, ADR-066 § 3)."
+                    },
+                    "receipt": {
+                      "type": "string",
+                      "description": "The RFQ’s receipt chain head this revision made (hex SHA-256, ADR-066 § 3)."
+                    },
+                    "withdrawnAt": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
+                    }
+                  },
+                  "required": [
+                    "quotationId",
+                    "rfqId",
+                    "status",
+                    "revision",
+                    "receivedAt",
+                    "contentCommitment",
+                    "receipt",
+                    "withdrawnAt",
+                    "receiptTag"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Invited supplier with no quotation."
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read the invited supplier’s latest receipt, including after closing",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
       "put": {
-        "description": "Without expectedRevision, the first quotation (one per organization and RFQ: 409 ALREADY_EXISTS when it has one, a withdrawn one included); with it, the next revision of the caller’s own (none: 404; moved: 409 OPTIMISTIC_LOCK_FAILED; withdrawn: 422 QUOTATION_NOT_SUBMITTED; past PROCUREMENT_QUOTATION_MAX_REVISIONS: 422 QUOTATION_REVISION_LIMIT). A body above 87381 bytes of compact JSON, counted after its text is made canonical, is 400 VALIDATION_FAILED; a request above 262144 bytes as sent is not read: 413 PAYLOAD_TOO_LARGE, whatever it holds. The content is judged against the RFQ before anything is sealed or written: one answer per criterion (422 UNKNOWN_CRITERION / CRITERION_UNANSWERED), and unitPriceMinor × the RFQ’s totalQuantity at most 2^63 − 1 (422 QUOTATION_AMOUNT_OUT_OF_RANGE). The supplier’s standing is then asked of supplier-service — an approved GOODS_SUPPLY qualification and no open suspension, or 422 SUPPLIER_NOT_ELIGIBLE; unreachable 503 UPSTREAM_UNAVAILABLE, slower than PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS 504 — and the instant of its answer kept with the receipt. The content is sealed under the RFQ’s key (ADR-066 § 2), the RFQ’s receipt chain extended (ADR-066 § 3), and QUOTATION_SUBMITTED / QUOTATION_REVISED published with the receipt, its predecessor and the digests. An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) in the organization the RFQ invites — another role is 403 before anything is read; AUDITOR, the platform administrator (even beside SUPPLIER) and a service token are 403. An RFQ that does not invite the caller’s organization, of any other organization, or that does not exist is the same 404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an `Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the same user answers the original receipt; with another request or user 409 IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the organization and the user, never a plain hash of the price. The answer is the receipt and the state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.",
+        "description": "Without expectedRevision, the first quotation (one per organization and RFQ: 409 ALREADY_EXISTS when it has one, a withdrawn one included); with it, the next revision of the caller’s own (none: 404; moved: 409 OPTIMISTIC_LOCK_FAILED; withdrawn: 422 QUOTATION_NOT_SUBMITTED; past PROCUREMENT_QUOTATION_MAX_REVISIONS: 422 QUOTATION_REVISION_LIMIT). A body above 87381 bytes of compact JSON, counted after its text is made canonical, is 400 VALIDATION_FAILED; a request above 262144 bytes as sent is not read: 413 PAYLOAD_TOO_LARGE, whatever it holds. The content is judged against the RFQ before anything is sealed or written: one answer per criterion (422 UNKNOWN_CRITERION / CRITERION_UNANSWERED), and unitPriceMinor × the RFQ’s totalQuantity at most 2^63 − 1 (422 QUOTATION_AMOUNT_OUT_OF_RANGE). The supplier’s standing is then asked of supplier-service — an approved GOODS_SUPPLY qualification and no open suspension, or 422 SUPPLIER_NOT_ELIGIBLE; unreachable 503 UPSTREAM_UNAVAILABLE, slower than PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS 504 — and the instant of its answer kept with the receipt. The content is sealed under the RFQ’s key (ADR-066 § 2), the RFQ’s receipt chain extended (ADR-066 § 3), and QUOTATION_SUBMITTED / QUOTATION_REVISED published with the receipt, its predecessor and the digests. An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) in the organization the RFQ invites. A missing supplier role, a service token, or any of AUDITOR, SYSTEM_ADMIN or UNION_ADMIN (even alongside SUPPLIER) returns 403 before a key is claimed or a receipt replayed. An RFQ that does not invite the caller’s organization, of any other organization, or that does not exist is the same 404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an `Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the same user returns the original receipt if still authorized. Another request or user gets 409 IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the organization and the user, never a plain hash of the price. The answer is the receipt and the state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.",
         "operationId": "QuotationController_put_v1",
         "parameters": [
           {
@@ -3188,6 +4888,11 @@
                       "type": "string",
                       "nullable": true,
                       "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
                     }
                   },
                   "required": [
@@ -3198,7 +4903,8 @@
                     "receivedAt",
                     "contentCommitment",
                     "receipt",
-                    "withdrawnAt"
+                    "withdrawnAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -3434,7 +5140,7 @@
     },
     "/v1/rfqs/{id}/quotations/mine/withdraw": {
       "post": {
-        "description": "SUBMITTED → WITHDRAWN at the revision the caller read (moved: 409 OPTIMISTIC_LOCK_FAILED; already withdrawn: 422 QUOTATION_NOT_SUBMITTED; none: 404). Final: no second quotation on the RFQ. The standing is not asked again. QUOTATION_WITHDRAWN names the quotation and the revision; it extends no receipt chain. An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) in the organization the RFQ invites — another role is 403 before anything is read; AUDITOR, the platform administrator (even beside SUPPLIER) and a service token are 403. An RFQ that does not invite the caller’s organization, of any other organization, or that does not exist is the same 404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an `Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the same user answers the original receipt; with another request or user 409 IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the organization and the user, never a plain hash of the price. The answer is the receipt and the state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.",
+        "description": "SUBMITTED → WITHDRAWN at the revision the caller read (moved: 409 OPTIMISTIC_LOCK_FAILED; already withdrawn: 422 QUOTATION_NOT_SUBMITTED; none: 404). Final: no second quotation on the RFQ. The standing is not asked again. QUOTATION_WITHDRAWN names the quotation and the revision; it extends no receipt chain. An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) in the organization the RFQ invites. A missing supplier role, a service token, or any of AUDITOR, SYSTEM_ADMIN or UNION_ADMIN (even alongside SUPPLIER) returns 403 before a key is claimed or a receipt replayed. An RFQ that does not invite the caller’s organization, of any other organization, or that does not exist is the same 404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an `Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the same user returns the original receipt if still authorized. Another request or user gets 409 IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the organization and the user, never a plain hash of the price. The answer is the receipt and the state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.",
         "operationId": "QuotationController_withdraw_v1",
         "parameters": [
           {
@@ -3504,6 +5210,11 @@
                       "type": "string",
                       "nullable": true,
                       "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
                     }
                   },
                   "required": [
@@ -3514,7 +5225,8 @@
                     "receivedAt",
                     "contentCommitment",
                     "receipt",
-                    "withdrawnAt"
+                    "withdrawnAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -3702,7 +5414,8 @@
                   "properties": {
                     "windowHours": {
                       "type": "integer",
-                      "minimum": 1
+                      "minimum": 1,
+                      "maximum": 8760
                     },
                     "minQuantity": {
                       "type": "integer",
@@ -3716,6 +5429,7 @@
                     },
                     "settingVersion": {
                       "type": "integer",
+                      "minimum": 1,
                       "nullable": true,
                       "description": "null = the environment defaults (Q-10)."
                     },
@@ -3777,7 +5491,7 @@
         ]
       },
       "post": {
-        "description": "Appends the next version (versions are never edited; the next one replaces it). It applies to windows opened afterwards only: an OPEN window keeps its snapshot. `expectedCurrentVersion` is the version the caller saw in force (null: none); any other current version — another person recorded one meanwhile — is 409 OPTIMISTIC_LOCK_FAILED and nothing is written. windowHours 1 to 8760; minQuantity 0 to 2147483647 (a threshold above the most a window can hold would never be reached); shortfallPolicy EXTEND, REFER or CLOSE — otherwise 400 VALIDATION_FAILED. AGGREGATION_SETTING_CHANGED, the audit record, is written in the same transaction. The caller holds a role PROCUREMENT_AGGREGATION_SETTING_ROLES names (default ORGANIZATION_ADMIN); any other role is 403 INSUFFICIENT_ROLE. Closed by default (S-02). One setting for the whole organization, every product (Q-119 (3)). The buyer’s own organization only: the organization the request acts for. AUDITOR, the platform administrator (SYSTEM_ADMIN, whatever organization it selected — the operator does not write a tenant’s business configuration, Q-119 (2)) and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): the same key with the same body from the same user answers the original response and records nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED.",
+        "description": "Appends the next version (versions are never edited; the next one replaces it). It applies to windows opened afterwards only: an OPEN window keeps its snapshot. `expectedCurrentVersion` is the version the caller saw in force (null: none); any other current version — another person recorded one meanwhile — is 409 OPTIMISTIC_LOCK_FAILED and nothing is written. windowHours 1 to 8760; minQuantity 0 to 2147483647 (a threshold above the most a window can hold would never be reached); shortfallPolicy EXTEND, REFER or CLOSE — otherwise 400 VALIDATION_FAILED. AGGREGATION_SETTING_CHANGED, the audit record, is written in the same transaction. The caller holds a role PROCUREMENT_AGGREGATION_SETTING_ROLES names (default ORGANIZATION_ADMIN); any other role is 403 INSUFFICIENT_ROLE. Closed by default (S-02). One setting for the whole organization, every product (Q-119 (3)). The buyer’s own organization only: the organization the request acts for. AUDITOR, the platform administrator (SYSTEM_ADMIN, whatever organization it selected — the operator does not write a tenant’s business configuration, Q-119 (2)) and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): the same key with the same body from the same user returns the original setting with a refreshed receipt and records nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED.",
         "operationId": "AggregationSettingController_record_v1",
         "parameters": [
           {
@@ -3812,7 +5526,8 @@
                   "properties": {
                     "windowHours": {
                       "type": "integer",
-                      "minimum": 1
+                      "minimum": 1,
+                      "maximum": 8760
                     },
                     "minQuantity": {
                       "type": "integer",
@@ -3826,13 +5541,16 @@
                     },
                     "settingVersion": {
                       "type": "integer",
-                      "nullable": true,
-                      "description": "null = the environment defaults (Q-10)."
+                      "minimum": 1
                     },
                     "recordedAt": {
                       "type": "string",
-                      "nullable": true,
-                      "description": "When that version was recorded (UTC, ISO 8601 with Z), or null for the environment defaults."
+                      "format": "date-time"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (aggregation-setting-receipt:v1) binding the writer, organization, Idempotency-Key, expected version, settings, recorded version and UTC instant. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -3840,7 +5558,8 @@
                     "minQuantity",
                     "shortfallPolicy",
                     "settingVersion",
-                    "recordedAt"
+                    "recordedAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -3963,7 +5682,7 @@
   },
   "info": {
     "title": "Rasta — Procurement Service",
-    "description": "The procurement boundary (COM-007, ADR-070). An organization registers its needs — a quantity of a product, the product an opaque marketplace identifier that is never checked there (Q-105) — and each joins the one OPEN aggregation of (organization, product), or opens it. A window is open from its first demand for PROCUREMENT_AGGREGATION_WINDOW_HOURS (Q-10), half-open [openedAt, closesAt) by the database clock read after the aggregation’s lock: a demand at or after closesAt never joins it, and ends it instead — READY when it holds a demand and reaches its threshold (a quantity, never an amount), otherwise its snapshot’s shortfall policy: EXTEND, REFER (a fact only) or CLOSE — before joining the window that follows. A window no demand arrives after is ended on time by the window sweeper, with the same transition. A READY aggregation may be cancelled with a reason by a role of the RFQ issuer, or an RFQ issued from it: by a person of the buyer, with its procurement nature, deadline, frozen criteria and explicit invitations, each invitee’s standing asked of supplier-service at that moment (fail closed). An invited supplier reads the RFQ; it is closed at its deadline by the RFQ close sweeper, or after it by the buyer, and may be cancelled. Each aggregation keeps the settings it opened with. Aggregation never spans organizations (Q-119); only the buyer’s own organization reads or changes its demands, anyone else gets 404. Every change is an event on rasta.procurement.v1 — identifiers, quantities and instants, never a note, a reason, a label or an amount — and so an audit record. Sealed quotations, evaluation and purchase orders follow (ADR-070 plan PRs 7 to 14); nothing here moves money.",
+    "description": "The procurement boundary (COM-007, ADR-070). An organization registers its needs — a quantity of a product, the product an opaque marketplace identifier that is never checked there (Q-105) — and each joins the one OPEN aggregation of (organization, product), or opens it. A window is open from its first demand for PROCUREMENT_AGGREGATION_WINDOW_HOURS (Q-10), half-open [openedAt, closesAt) by the database clock read after the aggregation’s lock: a demand at or after closesAt never joins it, and ends it instead — READY when it holds a demand and reaches its threshold (a quantity, never an amount), otherwise its snapshot’s shortfall policy: EXTEND, REFER (a fact only) or CLOSE — before joining the window that follows. A window no demand arrives after is ended on time by the window sweeper, with the same transition. Demand, aggregation and settings routes require a valid deployment profile selecting procurement. RFQ and quotation routes additionally require rfq. Otherwise authenticated requests receive 403 FORBIDDEN before any read, command or idempotent replay. A READY aggregation may be cancelled with a reason by a role of the RFQ issuer, or an RFQ issued from it: by a person of the buyer, with its procurement nature, deadline, frozen criteria and explicit invitations, each invitee’s standing asked of supplier-service at that moment (fail closed). An invited supplier reads the RFQ; it is closed at its deadline by the RFQ close sweeper, or after it by the buyer, and may be cancelled. Each aggregation keeps the settings it opened with. Aggregation never spans organizations (Q-119); only the buyer’s own organization reads or changes its demands, anyone else gets 404. Every change is an event on rasta.procurement.v1 — identifiers, quantities and instants, never a note, a reason, a label or an amount — and so an audit record. Two distinct authorized buyers can open a closed RFQ after verification of its sealed quotations and audit evidence. Opening returns no offer details and moves no money.",
     "version": "0.1.0",
     "contact": {}
   },

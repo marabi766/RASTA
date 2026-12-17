@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { ENV } from '../tokens';
-import type { ProcurementEnv } from '../config/env';
+import { procurementEnabled, type ProcurementEnv } from '../config/env';
 
 /**
  * Authorization for procurement-service (AGENTS.md S-02, S-03; ADR-070 § 10).
@@ -44,6 +44,8 @@ import type { ProcurementEnv } from '../config/env';
 
 const PLATFORM_ROLE = 'SYSTEM_ADMIN';
 const OVERSIGHT_ROLE = 'AUDITOR';
+const BUYER_EXCLUDED_ROLES = [PLATFORM_ROLE, OVERSIGHT_ROLE, 'SUPPLIER'];
+const UNION_ADMIN_ROLE = 'UNION_ADMIN';
 
 /** Who is acting: the organization the signed token names, and nothing else. */
 export interface Acting {
@@ -60,12 +62,14 @@ export type RfqBuyerGrant = 'read' | 'command';
 
 @Injectable()
 export class ProcurementAccess {
+  private readonly enabled: boolean;
   private readonly demandRoles: readonly string[];
   private readonly rfqIssuerRoles: readonly string[];
   private readonly settingRoles: readonly string[];
   private readonly supplierRoles: readonly string[];
 
   constructor(@Inject(ENV) env: ProcurementEnv) {
+    this.enabled = procurementEnabled(env.RASTA_PROVINCE_PROFILE);
     this.demandRoles = env.PROCUREMENT_DEMAND_ROLES;
     this.rfqIssuerRoles = env.PROCUREMENT_RFQ_ISSUER_ROLES;
     this.settingRoles = env.PROCUREMENT_AGGREGATION_SETTING_ROLES;
@@ -105,6 +109,9 @@ export class ProcurementAccess {
     if (!granted.some((role) => caller.roles.includes(role))) {
       throw RastaError.insufficientRole(granted, [...caller.roles]);
     }
+    if (caller.roles.some((role) => BUYER_EXCLUDED_ROLES.includes(role))) {
+      throw RastaError.forbidden('Role excluded from buyer RFQ access');
+    }
   }
 
   /** Whether the caller holds, in its own organization, a role that reads the RFQs it is invited to. */
@@ -114,7 +121,10 @@ export class ProcurementAccess {
 
   /** The buyer's list of its RFQs: the read roles, judged first (there is no row to find). */
   assertRfqBuyerReader(): Acting {
-    return this.assertBuyerRole(this.rfqReaderRoles());
+    this.assertProcurementEnabled();
+    const caller = this.assertRfqCaller();
+    this.assertRfqBuyerRole(caller, 'read');
+    return { organizationId: caller.organizationId };
   }
 
   /** The supplier's list of the RFQs it is invited to: `PROCUREMENT_SUPPLIER_ROLES`, judged first. */
@@ -127,13 +137,14 @@ export class ProcurementAccess {
   }
 
   /**
-   * The caller of an invited supplier's quotation commands (plan PR 8): the same person the
-   * supplier side reads with — `PROCUREMENT_SUPPLIER_ROLES` in its own organization, never the
-   * oversight role, a service or the platform operator, even beside a supplier role (ADR-066 § 4's
-   * forbidden list) — judged before anything is read. Whether the RFQ invites that organization is
-   * judged next, by the read itself: no invitation is 404.
+   * ADR-066 § 4 excludes union administrators from quotation commands, replays and receipts
+   * even when they hold a supplier role. The RFQ supplier check also excludes the platform
+   * operator, oversight role and services. The invitation is checked separately by organization.
    */
   assertQuotationSupplier(): Acting {
+    if (getContext().roles.includes(UNION_ADMIN_ROLE)) {
+      throw RastaError.forbidden('Union administrators cannot access supplier quotations');
+    }
     return this.assertRfqSupplierReader();
   }
 
@@ -156,7 +167,10 @@ export class ProcurementAccess {
    * `PROCUREMENT_RFQ_ISSUER_ROLES` names (ADR-070 § 3, default `ORGANIZATION_ADMIN`).
    */
   assertRfqIssuer(): Acting {
-    return this.assertBuyerRole(this.rfqIssuerRoles);
+    this.assertProcurementEnabled();
+    const caller = this.assertRfqCaller();
+    this.assertRfqBuyerRole(caller, 'command');
+    return { organizationId: caller.organizationId };
   }
 
   /** Records the organization's aggregation settings (Q-119 (2)). */
@@ -172,7 +186,12 @@ export class ProcurementAccess {
     return this.assertBuyerRole([...new Set([...this.settingRoles, ...this.demandRoles])]);
   }
 
+  assertProcurementEnabled(): void {
+    if (!this.enabled) throw RastaError.forbidden('Procurement is disabled');
+  }
+
   private assertBuyerRole(granted: readonly string[]): Acting {
+    this.assertProcurementEnabled();
     assertNotAuditor();
     assertNotServiceCaller();
     const context = getContext();

@@ -1,6 +1,14 @@
+import type { ProcurementRuntimeEnv } from './config/env';
 import type { Type } from '@nestjs/common';
-import type { InternalTokenService } from '@rasta/nest-common';
-import type { RfqService } from './rfq/rfq.service';
+import { InternalTokenService } from '@rasta/nest-common';
+import { RfqService } from './rfq/rfq.service';
+
+import { RfqOpeningController } from './rfq/opening.controller';
+import { RfqQualificationController } from './rfq/qualification.controller';
+import { RfqOpeningService } from './rfq/opening.service';
+import { RfqQualificationService } from './rfq/qualification.service';
+import { OpeningMemberships } from './rfq/opening-memberships.client';
+import { RfqEvidenceClient, rfqEvidenceClientProvider } from './rfq/rfq-evidence.client';
 
 type EvidenceToken = symbol | Type;
 
@@ -23,8 +31,25 @@ export interface RfqRegistration {
   readonly evaluation: Type;
 }
 
-// This revision lacks the reviewed ADR-070 §4–5 implementation. Bind all dependencies here
-// together once available. The legacy buyer service alone does not check live conflicts.
-export function reviewedRfqRegistration(): RfqRegistration | undefined {
-  return undefined;
+// Resolve the full ADR-070 implementation together. AppModule validates the controller
+// routes and injection graph before constructing any of these in an enabled profile.
+export function reviewedRfqRegistration(env?: ProcurementRuntimeEnv): RfqRegistration | undefined {
+  return {
+    openingController: RfqOpeningController,
+    evaluationController: RfqQualificationController,
+    buyerService: RfqService,
+    memberships: OpeningMemberships,
+    evidenceToken: RfqEvidenceClient,
+    evidence: {
+      provide: RfqEvidenceClient,
+      inject: [InternalTokenService],
+      useFactory: (tokens) =>
+        env ? new RfqEvidenceClient({
+          AUDIT_SERVICE_URL: env.AUDIT_SERVICE_URL,
+          PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS: env.PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS,
+        }, tokens) : rfqEvidenceClientProvider.useFactory(tokens),
+    },
+    opening: RfqOpeningService,
+    evaluation: RfqQualificationService,
+  };
 }

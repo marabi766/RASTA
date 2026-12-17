@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { businessLineSchema } from '@rasta/contracts';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import {
   authEnvSchema,
   baseEnvSchema,
@@ -47,6 +48,8 @@ export const economicEnvSchema = baseEnvSchema
   .merge(authEnvSchema)
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
+    // Invalid profiles disable rewards without taking settlement offline.
+    RASTA_PROVINCE_PROFILE: z.string().optional().transform(parseProcurementProfile),
 
     /**
      * The organization that plays the platform operator role.

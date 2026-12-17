@@ -45,7 +45,7 @@ openingContract(
           return Response.json({
             userId,
             memberships: [{ organizationId, roles: ['ORGANIZATION_ADMIN'] }],
-            asOf: new Date().toISOString(),
+            asOf: (await h.clock.now(h.api.prisma.client)).toISOString(),
           });
         }
         const issuedId = chains.get(req.url);
@@ -69,8 +69,8 @@ openingContract(
       reads.clear();
       chainRead = false;
       const command = { expectedVersion: version };
-      await first.openQuotations(id, command).expect(202);
-      await second.openQuotations(id, command).expect(200);
+      const proposal = await first.openQuotations(id, command).expect(202);
+      await second.openQuotations(id, { ...command, proposal: proposal.body }).expect(200);
       expect(reads).toEqual(new Set(actors));
       expect(chainRead).toBe(true);
       const result = await second.rfq(id).expect(200);

@@ -11,6 +11,7 @@ import {
   demandStampTerms,
 } from '@/server/demand-replay';
 import { flashHref } from '@/server/flash';
+import { discoveryViews } from '@/server/rfq-capability';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { reserveUnresolved, settleUnresolved } from '@/server/unresolved-request';
 import { MAX_CLOCK_SKEW_MS } from '@/server/unresolved-request-policy';
@@ -22,7 +23,7 @@ import type { DemandFormState } from './demand-form-state';
  * directive would make every export network-callable.
  *
  * Same order as every write in this portal (ADR-059 § 3, § 5): session, CSRF,
- * the submission id, its signed deadline, the form, the reservation, a last
+ * the pinned demand grant, submission id, signed deadline, form, reservation, a last
  * deadline check, and only then the gateway. Each refusal is decided before the
  * next step runs, so a refused post never reaches the gateway
  * (`demand-actions.spec.ts` asserts it per step).
@@ -54,6 +55,12 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!verifyCsrf(session, form).ok) return { kind: 'REFUSED', reason: 'CSRF' };
+
+  // The page's grant can lapse while a signed form is open. Refuse even a
+  // matching retry before it can take over an earlier unresolved attempt.
+  if (!discoveryViews(session).includes('aggregations')) {
+    return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  }
 
   const submissionId = form.get(SUBMISSION_FIELD);
   // Bound to this session: an id this server never issued, another person's, or

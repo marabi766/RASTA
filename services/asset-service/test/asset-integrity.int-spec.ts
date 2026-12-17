@@ -157,8 +157,11 @@ describe('asset integrity', () => {
 
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners(), acceptingDocuments());
-    insurance = new InsuranceService(repository, assets, 30);
-    claims = new ClaimService(repository, assets, {
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
@@ -733,7 +736,7 @@ describe('asset integrity', () => {
         { coveragesFollowingVehicle: [] },
         clearingOwners(),
       );
-      const narrowClaims = new ClaimService(repository, narrowAssets, {
+      const narrowClaims = new ClaimService(repository, narrowAssets, insurance, {
         decisionRoles: ['ORGANIZATION_ADMIN'],
         approvalCeilingMinor: null,
       });

@@ -234,6 +234,7 @@ describe('rule change audit records', () => {
         .send({ status });
     const firstKey = id('reward-patch');
     const first = await patch(firstKey, 'INACTIVE').expect(200);
+    await patch(firstKey, 'INACTIVE').expect(200, first.body);
 
     const records = await recordsFor('REWARD_RULE_CHANGED', ruleId);
     expect(records).toHaveLength(2);

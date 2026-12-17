@@ -1,5 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { eventEnvelopeSchema } from '@rasta/contracts';
+import { getContext } from '@rasta/nest-common';
+import { rfqEnabled, type ProcurementRuntimeEnv } from '../src/config/env';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
+import { DatabaseClock } from '../src/shared/clock';
+import { ENV } from '../src/tokens';
 import { actor, buyer, client, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
 import { startSupplierStub, type SupplierStub } from './supplier-stub';
@@ -60,14 +65,30 @@ export interface RfqHarness {
   close(): Promise<void>;
 }
 
+/** Synthetic identity for suites exercising buyer RFQ access without a live provider. */
+export function stubIssuerMembership(api: ApiHarness): void {
+  api.get(OpeningMemberships).read = async () => {
+    const { organizationId, roles } = getContext();
+    const asOf = (await api.get(DatabaseClock).now(api.prisma.client)).toISOString();
+    return { asOf, memberships: organizationId ? [{ organizationId, roles: [...roles] }] : [] };
+  };
+}
+
 export async function startRfqApi(env: Record<string, string> = {}): Promise<RfqHarness> {
   const clock = new TestClock();
-  const kek = kekEnvironment();
-  const supplier = await startSupplierStub({ slowMs: 1500 });
   let api: ApiHarness;
+  const supplier = await startSupplierStub({
+    slowMs: 1500,
+    now: (): Promise<Date> => clock.now(api.prisma.client),
+  });
+  const kek = kekEnvironment();
   try {
     api = await startApi(
       {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'test',
+          modules: ['procurement', 'rfq'],
+        }),
         PROCUREMENT_AGGREGATION_WINDOW_HOURS: '10',
         PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
         PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',
@@ -82,6 +103,11 @@ export async function startRfqApi(env: Record<string, string> = {}): Promise<Rfq
     // Failed profile validation or registration leaves no harness for the caller to close.
     await supplier.close();
     throw error;
+  }
+  // Preserve the real client for suites that supply their own identity endpoint.
+  const startup = api.app.get<ProcurementRuntimeEnv>(ENV);
+  if (env.IDENTITY_SERVICE_URL === undefined && rfqEnabled(startup.RASTA_PROVINCE_PROFILE)) {
+    stubIssuerMembership(api);
   }
   const organizations: string[] = [];
   const org = () => {

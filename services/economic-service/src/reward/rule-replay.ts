@@ -6,7 +6,8 @@ import { Prisma } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalForm, canonicalText } from '../shared/canonical';
 import { hashRequestBody, requestActor, targeted } from '../shared/idempotency';
-import { toRewardRuleView } from '../shared/views';
+import { nextValidTo } from '../shared/rule-validity';
+import { toRewardRuleView, type RewardRuleRow } from '../shared/views';
 import type {
   CreateParticipationRuleDto,
   CreateRecognitionRuleDto,
@@ -16,15 +17,66 @@ import type {
   UpdateRewardRuleDto,
   legacyCreateRewardRuleSchema,
 } from './dto';
-import { REWARD_FINGERPRINT_VERSION } from './dto';
+import { REWARD_FINGERPRINT_VERSION, updateRewardRuleSchema } from './dto';
 import { toParticipationRuleApiView } from './participation-views';
 import { toRecognitionRuleApiView } from './recognition-views';
 
-import { RULE_ENDPOINT, rewardRuleCause } from './rule-reservation';
+import { RULE_ENDPOINT, rewardChangeCause } from './rule-reservation';
 type RewardRequest = z.infer<typeof legacyCreateRewardRuleSchema>;
 
 function requireMatch(matches: unknown): asserts matches {
   if (!matches) throw RastaError.idempotencyKeyReused();
+}
+
+function auditInstant(value: string): Date {
+  const instant = new Date(value);
+  requireMatch(Number.isFinite(instant.getTime()) && instant.toISOString() === value);
+  return instant;
+}
+
+function verifyPatch(
+  dto: UpdateRewardRuleDto,
+  { ruleId, before, after, changedAt }: z.infer<typeof rewardRuleChangedPayload>,
+  receipt: { requestHash: string; canonicalHash: string | null; createdAt: Date; expiresAt: Date },
+): void {
+  const at = auditInstant(changedAt);
+  requireMatch(at >= receipt.createdAt && at < receipt.expiresAt);
+  requireMatch(before && updateRewardRuleSchema.shape.status.safeParse(before.status).success);
+  const current = {
+    validFrom: auditInstant(before.validFrom),
+    validTo: before.validTo === null ? null : auditInstant(before.validTo),
+  };
+  let validTo = before.validTo;
+  if (dto.validTo !== undefined) {
+    // Apply the original window rules at the time of the write, even on a delayed retry.
+    try {
+      validTo = nextValidTo(current, dto.validTo, at)?.toISOString() ?? null;
+    } catch (error) {
+      if (error instanceof RastaError) throw RastaError.idempotencyKeyReused();
+      throw error;
+    }
+  }
+
+  // Only an explicitly patched label can have equivalent line endings on retry.
+  let label = before.label;
+  if (dto.label !== undefined) {
+    requireMatch(canonicalText(after.label) === canonicalText(dto.label));
+    label = after.label;
+    if (receipt.requestHash === hashRequestBody(targeted(ruleId, dto))) {
+      requireMatch(label === dto.label);
+    } else if (receipt.requestHash === receipt.canonicalHash) {
+      requireMatch(label === canonicalText(dto.label));
+    }
+  }
+  // A timestamp's original spelling is lost in storage. Otherwise we can also
+  // recover and check the exact as-executed request from the audited label.
+  if (typeof dto.validTo !== 'string') {
+    const original = dto.label === undefined ? dto : { ...dto, label };
+    requireMatch(receipt.requestHash === hashRequestBody(targeted(ruleId, original)));
+  }
+  requireMatch(
+    isDeepStrictEqual(after, { ...before, status: dto.status ?? before.status, validTo, label }),
+  );
 }
 
 // Return only a new API view. No field, even a nested one, is copied from the receipt.
@@ -70,7 +122,7 @@ export class RuleReplay {
         receipt.key === key &&
         receipt.expiresAt > new Date() &&
         receipt.state === 'COMPLETED' &&
-        receipt.responseStatus === (endpoint === RULE_ENDPOINT.updateReward ? 200 : 201) &&
+        receipt.responseStatus === (endpoint === RULE_ENDPOINT.update ? 200 : 201) &&
         receipt.actorHash === hashRequestBody(requestActor()) &&
         isDeepStrictEqual(receipt.responseBody, stored),
     );
@@ -141,88 +193,6 @@ export class RuleReplay {
     return verified(stored, view);
   }
 
-  async updateReward(
-    key: string,
-    id: string,
-    dto: UpdateRewardRuleDto,
-    stored: unknown,
-  ): Promise<RewardRuleApiView> {
-    const receipt = await this.receipt(RULE_ENDPOINT.updateReward, key, stored);
-    const actor = getContext().userId;
-    const organizationId = getOrganizationId();
-    const request = targeted(id, dto);
-    requireMatch(
-      actor && receipt.canonicalHash === hashRequestBody(canonicalForm(request) ?? request),
-    );
-    const cause = rewardRuleCause(receipt);
-    const row = await runUnscoped('only a currently visible tenant or platform rule', () =>
-      this.prisma.client.rewardRule.findFirst({
-        where: { id, OR: [{ organizationId }, { organizationId: null }] },
-      }),
-    );
-    requireMatch(
-      row &&
-        row.id === id &&
-        (row.organizationId === null || row.organizationId === organizationId),
-    );
-
-    // An intervening PATCH may have replaced every editable field. Only this
-    // reservation's unique update event can recover the original snapshot.
-    const eventName = ECONOMIC_EVENTS.REWARD_RULE_CHANGED;
-    const events = await this.prisma.client.outboxMessage.findMany({
-      where: {
-        organizationId,
-        eventName,
-        aggregateId: id,
-        createdAt: { gte: receipt.createdAt, lt: receipt.expiresAt },
-        payload: { path: ['causationId'], equals: cause },
-      },
-      select: { payload: true, aggregateId: true },
-      take: 2,
-    });
-    const [event] = events;
-    requireMatch(events.length === 1 && event?.aggregateId === id);
-    const envelope = z
-      .object({
-        tenantId: z.literal(organizationId),
-        aggregateId: z.literal(id),
-        eventName: z.literal(eventName),
-        causationId: z.literal(cause),
-        payload: rewardRuleChangedPayload,
-      })
-      .safeParse(event.payload);
-    requireMatch(envelope.success);
-    const { ruleId, change, changedBy, changedAt, before, after } = envelope.data.payload;
-    requireMatch(
-      ruleId === id &&
-        change === 'UPDATED' &&
-        changedBy === actor &&
-        before &&
-        z.iso.datetime().safeParse(changedAt).success,
-    );
-    const applied = {
-      ...before,
-      ...dto,
-      ...(typeof dto.validTo === 'string' ? { validTo: new Date(dto.validTo).toISOString() } : {}),
-    };
-    requireMatch(
-      isDeepStrictEqual(
-        { ...applied, label: canonicalText(applied.label) },
-        { ...after, label: canonicalText(after.label) },
-      ),
-    );
-    const view = {
-      ...toRewardRuleView(row),
-      status: after.status,
-      label: after.label,
-      validTo: after.validTo,
-      updatedBy: actor,
-      updatedAt: changedAt,
-    };
-    requireMatch(isDeepStrictEqual({ ...view, ...after }, view));
-    return verified(stored, view);
-  }
-
   async reward(key: string, dto: RewardRequest, stored: unknown): Promise<RewardRuleApiView> {
     const receipt = await this.receipt(RULE_ENDPOINT.reward, key, stored);
     const actor = getContext().userId;
@@ -252,7 +222,7 @@ export class RuleReplay {
       eventName: ECONOMIC_EVENTS.REWARD_RULE_CHANGED,
       createdAt: { gte: receipt.createdAt, lt: receipt.expiresAt },
     };
-    const cause = receipt.claimToken ? rewardRuleCause(receipt) : undefined;
+    const cause = receipt.claimToken ? rewardChangeCause(receipt) : undefined;
     const events = await runUnscoped(
       'creation audit scoped to the requested target or acting organization',
       async () => {
@@ -298,7 +268,7 @@ export class RuleReplay {
       envelope.success &&
         (!('causationId' in envelope.data) || envelope.data.causationId === cause),
     );
-    const { ruleId, change, changedBy, changedAt, after } = envelope.data.payload;
+    const { ruleId, change, changedBy, after } = envelope.data.payload;
     requireMatch(change === 'CREATED' && ruleId === event.aggregateId && changedBy === actor);
     const row = await runUnscoped(
       'only the audited rule in the requested scope, including platform rules',
@@ -309,16 +279,81 @@ export class RuleReplay {
     );
     requireMatch(
       row &&
+        row.createdBy === actor &&
         row.createdAt >= receipt.createdAt &&
         row.createdAt < receipt.expiresAt &&
         isDeepStrictEqual(after, { validFrom: row.validFrom.toISOString(), ...terms }),
     );
+    return this.verifiedChange(stored, row, envelope.data.payload);
+  }
+
+  async update(
+    key: string,
+    id: string,
+    dto: UpdateRewardRuleDto,
+    stored: unknown,
+  ): Promise<RewardRuleApiView> {
+    const receipt = await this.receipt(RULE_ENDPOINT.update, key, stored);
+    const request = targeted(id, dto);
+    requireMatch(receipt.canonicalHash === hashRequestBody(canonicalForm(request) ?? request));
+    const organizationId = getOrganizationId();
+    const actor = getContext().userId;
+    const row = await runUnscoped('recheck access to the tenant or platform rule', () =>
+      this.prisma.client.rewardRule.findFirst({
+        where: { id, OR: [{ organizationId }, { organizationId: null }] },
+      }),
+    );
+    requireMatch(
+      actor &&
+        row &&
+        row.id === id &&
+        (row.organizationId === null || row.organizationId === organizationId),
+    );
+
+    const cause = rewardChangeCause(receipt);
+    // An intervening PATCH may have replaced every editable field. Only this
+    // reservation's unique update event can recover the original snapshot.
+    const eventName = ECONOMIC_EVENTS.REWARD_RULE_CHANGED;
+    const events = await this.prisma.client.outboxMessage.findMany({
+      where: {
+        organizationId,
+        eventName,
+        aggregateId: id,
+        createdAt: { gte: receipt.createdAt, lt: receipt.expiresAt },
+        payload: { path: ['causationId'], equals: cause },
+      },
+      select: { payload: true, aggregateId: true },
+      take: 2,
+    });
+    const [event] = events;
+    requireMatch(events.length === 1 && event?.aggregateId === id);
+    const envelope = z
+      .object({
+        tenantId: z.literal(organizationId),
+        aggregateId: z.literal(id),
+        eventName: z.literal(ECONOMIC_EVENTS.REWARD_RULE_CHANGED),
+        causationId: z.literal(cause),
+        payload: rewardRuleChangedPayload,
+      })
+      .safeParse(event.payload);
+    requireMatch(envelope.success);
+    const { ruleId, change, changedBy } = envelope.data.payload;
+    requireMatch(change === 'UPDATED' && ruleId === id && changedBy === actor);
+    verifyPatch(dto, envelope.data.payload, receipt);
+    return this.verifiedChange(stored, row, envelope.data.payload);
+  }
+
+  private verifiedChange(
+    stored: unknown,
+    row: RewardRuleRow,
+    { ruleId, changedAt, after, changedBy: actor }: z.infer<typeof rewardRuleChangedPayload>,
+  ): RewardRuleApiView {
     // A later PATCH may only change these three terms and the update metadata.
     const expected = {
       id: ruleId,
       ...after,
       createdAt: row.createdAt.toISOString(),
-      createdBy: actor,
+      createdBy: row.createdBy,
       updatedAt: changedAt,
       updatedBy: actor,
     };

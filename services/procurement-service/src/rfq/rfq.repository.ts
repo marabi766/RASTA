@@ -5,6 +5,21 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import type { RfqStateName } from './rfq.state-machine';
 import type { Criterion } from './dto';
 
+type InvitationScope = Pick<RfqInvitation, 'organizationId' | 'rfqId' | 'supplierOrganizationId'>;
+
+function isInvitationFor(invitation: InvitationScope, supplierOrganizationId: string): boolean {
+  return (
+    invitation.supplierOrganizationId === supplierOrganizationId &&
+    invitation.organizationId !== supplierOrganizationId &&
+    !!invitation.organizationId?.trim() &&
+    !!invitation.rfqId?.trim()
+  );
+}
+
+function matchesInvitation(rfq: Rfq, invitation: InvitationScope): boolean {
+  return rfq.organizationId === invitation.organizationId && rfq.id === invitation.rfqId;
+}
+
 /** An RFQ with what it was issued with: its criteria in order, and — buyer side — its invitations. */
 export interface RfqRecord {
   readonly rfq: Rfq;
@@ -166,23 +181,32 @@ export class RfqRepository {
   }
 
   /** The criteria of each RFQ of a page, by RFQ id. */
-  async criteriaOf(rfqs: readonly Rfq[], unscoped: boolean): Promise<Map<string, RfqCriterion[]>> {
+  criteriaOf(rfqs: readonly Rfq[], unscoped: boolean): Promise<Map<string, RfqCriterion[]>> {
+    return unscoped
+      ? runUnscoped(
+          'an invited supplier reads the criteria of the RFQs it is invited to (ADR-070 § 10): each named by its buyer and id, both read from an invitation of the caller organization',
+          () => this.loadCriteria(rfqs),
+        )
+      : this.loadCriteria(rfqs);
+  }
+
+  private async loadCriteria(rfqs: readonly Rfq[]): Promise<Map<string, RfqCriterion[]>> {
     const byRfq = new Map<string, RfqCriterion[]>(rfqs.map((rfq) => [rfq.id, []]));
     if (rfqs.length === 0) return byRfq;
-    const read = () =>
-      this.prisma.client.rfqCriterion.findMany({
-        where: {
-          OR: rfqs.map((rfq) => ({ organizationId: rfq.organizationId, rfqId: rfq.id })),
-        },
-        orderBy: [{ rfqId: 'asc' }, { position: 'asc' }],
-      });
-    const rows = unscoped
-      ? await runUnscoped(
-          'an invited supplier reads the criteria of the RFQs it is invited to (ADR-070 § 10): each named by its buyer and id, both read from an invitation of the caller organization',
-          read,
-        )
-      : await read();
-    for (const row of rows) byRfq.get(row.rfqId)?.push(row);
+    const buyers = new Map(rfqs.map((rfq) => [rfq.id, rfq.organizationId]));
+    const rows = await this.prisma.client.rfqCriterion.findMany({
+      where: {
+        OR: rfqs.map((rfq) => ({ organizationId: rfq.organizationId, rfqId: rfq.id })),
+      },
+      orderBy: [{ rfqId: 'asc' }, { position: 'asc' }],
+    });
+    for (const row of rows) {
+      const criteria = byRfq.get(row.rfqId);
+      if (!criteria || buyers.get(row.rfqId) !== row.organizationId) {
+        throw RastaError.internal('RFQ criteria are inconsistent');
+      }
+      criteria.push(row);
+    }
     return byRfq;
   }
 
@@ -209,16 +233,19 @@ export class RfqRepository {
         const invitation = await this.prisma.client.rfqInvitation.findFirst({
           where: { rfqId: id, supplierOrganizationId },
         });
-        if (!invitation) return null;
+        if (
+          !invitation ||
+          !isInvitationFor(invitation, supplierOrganizationId) ||
+          invitation.rfqId !== id
+        ) {
+          return null;
+        }
         const rfq = await this.prisma.client.rfq.findFirst({
           where: { organizationId: invitation.organizationId, id },
         });
-        if (!rfq) return null;
-        const criteria = await this.prisma.client.rfqCriterion.findMany({
-          where: { organizationId: rfq.organizationId, rfqId: rfq.id },
-          orderBy: { position: 'asc' },
-        });
-        return { rfq, criteria };
+        if (!rfq || !matchesInvitation(rfq, invitation)) return null;
+        const criteria = await this.loadCriteria([rfq]);
+        return { rfq, criteria: criteria.get(id) ?? [] };
       },
     );
   }
@@ -228,19 +255,38 @@ export class RfqRepository {
     return runUnscoped(
       'an invited supplier lists the RFQs it is invited to (ADR-070 § 10); the predicate is its own invitations, from the organization the token names',
       async () => {
-        const ids = await this.prisma.client.$queryRaw<{ id: string }[]>`
-          SELECT r.id FROM rfq_invitation i
+        const invitations = await this.prisma.client.$queryRaw<InvitationScope[]>`
+          SELECT i.organization_id AS "organizationId", i.rfq_id AS "rfqId",
+                 i.supplier_organization_id AS "supplierOrganizationId"
+            FROM rfq_invitation i
             JOIN rfq r ON r.organization_id = i.organization_id AND r.id = i.rfq_id
            WHERE i.supplier_organization_id = ${supplierOrganizationId}
              AND (${filter.status ?? null}::text IS NULL OR r.status = ${filter.status ?? null}::text)
              AND (${filter.cursor ?? null}::text IS NULL OR r.id < ${filter.cursor ?? null}::text)
            ORDER BY r.id DESC
            LIMIT ${filter.limit + 1}`;
-        if (ids.length === 0) return [];
+        if (invitations.length === 0) return [];
+        const inconsistent = (): RastaError =>
+          RastaError.internal('RFQ invitations are inconsistent');
+        if (
+          invitations.some((row) => !isInvitationFor(row, supplierOrganizationId)) ||
+          new Set(invitations.map((row) => row.rfqId)).size !== invitations.length
+        ) {
+          throw inconsistent();
+        }
         const rows = await this.prisma.client.rfq.findMany({
-          where: { id: { in: ids.map((row) => row.id) } },
+          where: {
+            OR: invitations.map(({ organizationId, rfqId }) => ({ organizationId, id: rfqId })),
+          },
         });
-        return rows.sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+        // RFQ IDs are globally unique. Match every invitation once, including the lookahead.
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        if (rows.length !== invitations.length || byId.size !== rows.length) throw inconsistent();
+        return invitations.map((invitation) => {
+          const rfq = byId.get(invitation.rfqId);
+          if (!rfq || !matchesInvitation(rfq, invitation)) throw inconsistent();
+          return rfq;
+        });
       },
     );
   }
@@ -278,6 +324,18 @@ export class RfqRepository {
     });
     if (!after) throw new Error(`rfq ${rfq.id} vanished inside its own transaction`);
     return after;
+  }
+
+  /** ADR-070 § 5 includes withdrawn bids. Only organization ids are needed for this check. */
+  async bidderIds(
+    rfq: Rfq | { organizationId: string; ids: string[] },
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<Set<string>> {
+    const rows = await tx.quotation.findMany({
+      where: { organizationId: rfq.organizationId, rfqId: 'ids' in rfq ? { in: rfq.ids } : rfq.id },
+      select: { supplierOrganizationId: true },
+    });
+    return new Set(rows.map((row) => row.supplierOrganizationId));
   }
 
   /** The quotations standing on the buyer's RFQ — SUBMITTED, not withdrawn (plan PR 8). */

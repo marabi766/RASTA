@@ -1,6 +1,7 @@
 import { eligibilityClockWrite } from '@rasta/testing';
 import request from 'supertest';
 import { rfqCancelledPayloadSchema, rfqClosedPayloadSchema } from '@rasta/contracts';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { RfqRepository } from '../src/rfq/rfq.repository';
 import { RfqCloseService } from '../src/rfq/rfq-close.service';
 import { actor, buyer, client, key } from './api-helpers';
@@ -427,6 +428,24 @@ describe('closing and cancelling an RFQ', () => {
       expect(longest.status).toBe(200);
       expect(longest.body.cancelReason).toBe('😀'.repeat(500));
     });
+  });
+
+  it('audits a dual role and a revoked replay without exposing the private reason', async () => {
+    const { organizationId, rfq } = await issued();
+    const admin = h.admin(organizationId);
+    const dual = client(h.api, actor(organizationId, ['ORGANIZATION_ADMIN', 'SUPPLIER']));
+    const k = key();
+    expect((await dual.cancelRfq(rfq.id, 1)).status).toBe(403);
+    expect((await admin.cancelRfq(rfq.id, 1, 'private reason', k)).status).toBe(200);
+    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValueOnce({
+      asOf: (await h.clock.now(h.api.prisma.client)).toISOString(),
+      memberships: [],
+    });
+    const denied = await admin.cancelRfq(rfq.id, 1, 'private reason', k);
+    expect(denied.status).toBe(403);
+    expect(denied.text).not.toContain('private reason');
+    expect(await h.events(organizationId, 'RFQ_CANCELLED')).toHaveLength(1);
+    expect(await h.events(organizationId, 'RFQ_CANCELLATION_DENIED')).toHaveLength(2);
   });
 
   it('a cancel is idempotent under its key; another role is 403; a supplier and a third organization 404', async () => {

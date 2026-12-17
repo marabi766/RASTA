@@ -12,7 +12,8 @@ export const SUPPLIER_SERVICE = 'supplier-service';
 /** One organization's standing is a few short records; anything over this is not the contract. */
 export const MAX_STANDING_BYTES = 256 * 1024;
 
-const instant = z.string().check(isoDateTime());
+// Date.parse would silently discard finer precision and could reverse a chronology decision.
+const instant = z.string().max('YYYY-MM-DDTHH:mm:ss.sssZ'.length).check(isoDateTime());
 
 /**
  * What supplier-service answers for one organization (plan PR 5,
@@ -22,7 +23,7 @@ const instant = z.string().check(isoDateTime());
  * `goodsSupplyApprovedAt` is required: an older supplier-service that does not answer it cannot
  * say whether an organization may supply goods, and is treated as unavailable.
  */
-export const standingOfOrganizationSchema = z
+const standingShape = z
   .object({
     organizationId: z.string().min(1).max(64),
     contractingApprovedAt: instant.nullable(),
@@ -40,7 +41,78 @@ export const standingOfOrganizationSchema = z
   })
   .strict();
 
-export type StandingOfOrganization = z.infer<typeof standingOfOrganizationSchema>;
+export type StandingOfOrganization = z.infer<typeof standingShape>;
+
+function coherentTimeline(standing: StandingOfOrganization): boolean {
+  const snapshot = Date.parse(standing.asOf);
+  const approvals = [standing.contractingApprovedAt, standing.goodsSupplyApprovedAt];
+  if (!approvals.every((at) => at === null || Date.parse(at) <= snapshot)) return false;
+
+  // Reinstatement may coincide with the next suspension. At a shared start, a
+  // same-instant reinstatement must precede any longer (or still open) episode.
+  const episodes = standing.suspensions
+    .map(({ suspensionId, suspendedAt, reinstatedAt }) => ({
+      suspensionId,
+      start: Date.parse(suspendedAt),
+      end: reinstatedAt === null ? Infinity : Date.parse(reinstatedAt),
+    }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const seen = new Set<string>();
+  let previousEnd = -Infinity;
+  for (const { suspensionId, start, end } of episodes) {
+    if (seen.has(suspensionId) || start < previousEnd) return false;
+    if (!(start <= snapshot && start <= end && (end === Infinity || end <= snapshot))) return false;
+    seen.add(suspensionId);
+    previousEnd = end;
+  }
+  return true;
+}
+
+export const standingOfOrganizationSchema = standingShape.refine(coherentTimeline);
+
+const standingAudit = new Logger('SupplierStandingAudit');
+
+/** One refusal per authorized command, even when several invitee reads fail together.
+ * No outbox entry or supplier history for an unconfirmed standing. */
+export async function withStandingAudit<T>(
+  command: 'issue' | 'submit' | 'revise' | 'qualify',
+  targetId: string,
+  check: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    if (error instanceof RastaError && error.internalContext?.service === SUPPLIER_SERVICE) {
+      const { organizationId, userId, correlationId } = getContext();
+      standingAudit.warn({
+        action: 'SUPPLIER_STANDING_UNCONFIRMED',
+        command,
+        targetId,
+        organizationId,
+        actorId: userId,
+        correlationId,
+        refusalCode: error.code,
+      });
+    }
+    throw error;
+  }
+}
+
+type StandingLimits = Pick<
+  ProcurementEnv,
+  'PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS' | 'PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS'
+>;
+
+/** Inclusive bounds against the procurement database clock, checked again after lock waits. */
+export function assertFreshStanding(asOf: Date, now: Date, limits: StandingLimits): void {
+  const age = now.getTime() - asOf.getTime();
+  if (!(
+    age >= -limits.PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS &&
+    age <= limits.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS
+  )) {
+    throw RastaError.upstreamUnavailable(SUPPLIER_SERVICE);
+  }
+}
 
 /** Whether an organization may be invited right now, from supplier-service's own record. */
 export type InviteeVerdict = 'ELIGIBLE' | 'NOT_QUALIFIED' | 'SUSPENDED';
@@ -51,8 +123,12 @@ export type InviteeVerdict = 'ELIGIBLE' | 'NOT_QUALIFIED' | 'SUSPENDED';
  * knows nothing of answers with no approval: NOT_QUALIFIED.
  */
 export function inviteeVerdictOf(
-  standing: Pick<StandingOfOrganization, 'goodsSupplyApprovedAt' | 'suspensions'>,
+  standing: StandingOfOrganization,
+  now: Date,
+  limits: StandingLimits,
 ): InviteeVerdict {
+  if (!coherentTimeline(standing)) throw RastaError.upstreamUnavailable(SUPPLIER_SERVICE);
+  assertFreshStanding(new Date(standing.asOf), now, limits);
   if (standing.suspensions.some((episode) => episode.reinstatedAt === null)) return 'SUSPENDED';
   return standing.goodsSupplyApprovedAt === null ? 'NOT_QUALIFIED' : 'ELIGIBLE';
 }

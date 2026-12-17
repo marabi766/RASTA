@@ -1,3 +1,4 @@
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { z } from 'zod';
 import {
   authEnvSchema,
@@ -29,6 +30,7 @@ export const assetEnvSchema = baseEnvSchema
   .merge(outboxPurgeEnvSchema)
   .merge(authEnvSchema)
   .extend({
+    RASTA_PROVINCE_PROFILE: z.string().optional().transform(parseProcurementProfile),
     CORS_ORIGINS: z.string().prefault(''),
 
     /**

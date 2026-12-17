@@ -1,0 +1,481 @@
+import { notFound } from 'next/navigation';
+import { canAccessQuotation, rfqEnabled } from '@/server/rfq-capability';
+import {
+  discoveryLogin,
+  rfqSide,
+  discoveryViews,
+  requirePermittedTarget,
+} from '@/server/rfq-navigation';
+import {
+  Alert,
+  AppShell,
+  ButtonLink,
+  EmptyState,
+  Identifier,
+  IsolatedText,
+  NoAccessState,
+  PageHeader,
+  Section,
+  StatusBadge,
+  TopBar,
+} from '@/ui';
+import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
+import { ProcurementReadError } from '../../ProcurementReadError';
+import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
+import { formatScaledDecimal, formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
+import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
+import {
+  canRequestEvaluation,
+  canReadEvaluation,
+  canRequestReview,
+  fetchBuyerEvaluation,
+  fetchBuyerQuotations,
+  fetchRfq,
+  type BuyerEvaluation,
+  type RfqDetail,
+} from '@/server/rfqs';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import { actingScope, actingOrganizationId } from '@/server/session-organization';
+import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
+import { AggregationLink } from '../../ProcurementLinks';
+import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
+import { RfqCancelForm } from './RfqCancelForm';
+import type { WebSession } from '@/server/session';
+import { RfqFinalizeForm } from './RfqFinalizeForm';
+import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
+import { RfqEvaluationForm } from './RfqEvaluationForm';
+import { mintOpening } from '@/server/rfq-opening';
+import { RfqOpeningForm } from './RfqOpeningForm';
+import { RfqCloseForm } from './RfqCloseForm';
+import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
+import { QuotationForm } from './QuotationForm';
+
+export const dynamic = 'force-dynamic';
+export default async function RfqPage(props: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
+  if (!rfqEnabled()) notFound();
+  const { id } = await props.params;
+  const session = await currentSession();
+  if (!session) return discoveryLogin(props, id);
+  const views = discoveryViews(session);
+  const buyer = views.includes('buyer');
+  const supplier = views.includes('supplier');
+  if (!buyer && !supplier) notFound();
+  const { searchParams } = props;
+  const query = await pageParams(session, searchParams);
+  await requirePermittedTarget(props, query, views, 'side');
+  const hint =
+    rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
+  const result = await fetchRfq(session, id, hint);
+  // A bare link has no side. Only the authenticated detail endpoint verifies invitations.
+  const side =
+    result.kind === 'OK'
+      ? result.data.organizationId === actingOrganizationId(session)
+        ? 'BUYER'
+        : 'SUPPLIER'
+      : (hint ?? 'BUYER');
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
+    >
+      <PageHeader title="استعلام خرید" description="اطلاعات قابل دسترس استعلام" />
+      <div className="mt-2">
+        <ButtonLink
+          tone="quiet"
+          href={discoveryHref(pageContext(session), side === 'BUYER' ? 'buyer' : 'supplier')}
+        >
+          {side === 'BUYER' ? 'بازگشت به استعلام‌های سازمان' : 'بازگشت به دعوت‌های تأمین‌کننده'}
+        </ButtonLink>
+      </div>
+      <div className="mt-4">
+        {result.kind === 'FORBIDDEN' ? (
+          <NoAccessState description="این استعلام برای نقش شما در دسترس نیست." />
+        ) : result.kind === 'NOT_FOUND' ? (
+          <EmptyState title="استعلام یافت نشد" description="استعلام در دسترس نیست یا وجود ندارد." />
+        ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
+          <ProcurementReadError
+            description="استعلام خوانده نشد. دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+        ) : (
+          <>
+            {' '}
+            <RfqDetails
+              rfq={result.data}
+              quotation={
+                side === 'SUPPLIER' && canAccessQuotation(session)
+                  ? await readQuotation(session, result.data)
+                  : undefined
+              }
+              cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
+              closeFields={mintRfqClose(session, result.data)}
+              showWindow={side === 'BUYER' && views.includes('aggregations')}
+            />
+            {side === 'BUYER' && canRequestReview(session, result.data) && (
+              <Section
+                headingId="rfq-review"
+                title="بررسی پیشنهادهای دریافتی"
+                description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
+              >
+                {query.review === '1' && query.evaluation === undefined ? (
+                  await buyerQuotations({
+                    session,
+                    rfq: result.data,
+                    assess: query.side === 'BUYER' && query.assess === '1',
+                    result: await fetchBuyerQuotations(session, result.data),
+                  })
+                ) : (
+                  <ButtonLink
+                    href={
+                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+                        side: 'BUYER',
+                        review: '1',
+                      }) + '#rfq-review'
+                    }
+                  >
+                    مشاهده پیشنهادها
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
+            {side === 'BUYER' && canReadEvaluation(session, result.data) && (
+              <Section
+                headingId="rfq-evaluation"
+                title="ارزیابی پیشنهادها"
+                description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
+              >
+                {query.side === 'BUYER' &&
+                query.evaluation === '1' &&
+                query.review === undefined ? (
+                  <Evaluation
+                    session={session}
+                    rfq={result.data}
+                    result={await fetchBuyerEvaluation(session, result.data)}
+                  />
+                ) : (
+                  <ButtonLink
+                    href={
+                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+                        side: 'BUYER',
+                        evaluation: '1',
+                      }) + '#rfq-evaluation'
+                    }
+                  >
+                    مشاهده ارزیابی
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
+          </>
+        )}
+      </div>
+    </AppShell>
+  );
+}
+
+// Scores in hundredths, weighted in basis points.
+const WEIGHTED_TOTAL_SCALE = 6;
+const evaluationBlockers = {
+  PENDING_QUALIFICATION: 'بررسی صلاحیت برخی پیشنهادها هنوز تمام نشده است.',
+  NO_QUALIFIED_QUOTATIONS: 'هیچ پیشنهادی تأیید صلاحیت نشده است.',
+  INCOMPLETE_SCORING: 'امتیازدهی به برخی پیشنهادهای واجد شرایط کامل نیست.',
+} satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
+
+function Evaluation({
+  session,
+  rfq,
+  result,
+}: {
+  session: WebSession;
+  rfq: RfqDetail;
+  result: Awaited<ReturnType<typeof fetchBuyerEvaluation>>;
+}): React.JSX.Element {
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="مشاهده ارزیابی ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
+  const { readinessBlockedBy, rows } = result.data;
+  const frozen = rfq.status === 'EVALUATED';
+  const fields = mintFinalization(session, rfq, result.data);
+  return (
+    <div className="flex flex-col gap-3">
+      {readinessBlockedBy ? (
+        <Alert tone="warning">{evaluationBlockers[readinessBlockedBy]}</Alert>
+      ) : (
+        <p>
+          {frozen
+            ? 'ارزیابی نهایی شده است و امکان ویرایش وجود ندارد.'
+            : 'ارزیابی برای بررسی نهایی آماده است.'}
+        </p>
+      )}
+      {rows.length ? (
+        <>
+          <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
+          <ul className="flex flex-col gap-3">
+            {rows.map((row) => (
+              <li key={row.quotationId}>
+                <dl className="grid gap-3 sm:grid-cols-3">
+                  <Fact label="شناسه پیشنهاد">
+                    <Identifier>{row.quotationId}</Identifier>
+                  </Fact>
+                  <Fact label="امتیاز وزنی کل">
+                    <bdi dir="ltr">
+                      {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
+                    </bdi>
+                  </Fact>
+                  <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
+                    {formatCount(row.rank)}
+                    {row.tied && ' (مشترک)'}
+                  </Fact>
+                </dl>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
+      )}
+      {fields && <RfqFinalizeForm {...fields} />}
+    </div>
+  );
+}
+
+const PERCENT_SCALE = 2;
+
+function RfqDetails({
+  rfq,
+  cancelOptions,
+  closeFields,
+  quotation,
+  showWindow,
+}: {
+  cancelOptions: RfqCancelOptions | null;
+  closeFields: RfqCloseFields | null;
+  quotation: QuotationSnapshot | null | undefined;
+  rfq: RfqDetail;
+  showWindow: boolean;
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-4">
+      <Section
+        headingId="rfq-detail"
+        title="مشخصات استعلام"
+        description="مهلت به وقت تهران است. از لحظه پایان مهلت، پیشنهاد پذیرفته نمی‌شود. وضعیت نمایش‌داده‌شده آخرین وضعیت ثبت‌شده است."
+      >
+        <dl className="grid gap-4 sm:grid-cols-2">
+          <Fact label="وضعیت">
+            <StatusBadge status={rfq.status} label={rfqLabel(rfq.status)} />
+          </Fact>
+          <Fact label="شناسه استعلام">
+            <Identifier>{rfq.id}</Identifier>
+          </Fact>
+          <Fact label="کالا">
+            <Identifier>{rfq.productId}</Identifier>
+          </Fact>
+          <Fact label="مقدار هنگام انتشار">{formatCount(rfq.totalQuantity)}</Fact>
+          <Fact label="زمان انتشار">
+            <ProcurementTime value={rfq.issuedAt} />
+          </Fact>
+          <Fact label="پایان مهلت پیشنهاد">
+            <ProcurementTime value={rfq.quotationClosingAt} />
+          </Fact>
+          {rfq.closedAt ? (
+            <Fact label="زمان بسته شدن">
+              <ProcurementTime value={rfq.closedAt} />
+            </Fact>
+          ) : null}
+          {rfq.cancelledAt ? (
+            <Fact label="زمان لغو">
+              <ProcurementTime value={rfq.cancelledAt} />
+            </Fact>
+          ) : null}
+          <Fact label="نوع خرید">{tenderNatureLabel(rfq.procurementNature)}</Fact>
+          {showWindow && rfq.aggregationId ? (
+            <Fact label="منبع استعلام">
+              <AggregationLink id={rfq.aggregationId} />
+            </Fact>
+          ) : null}
+        </dl>
+      </Section>
+      {closeFields && (
+        <Section headingId="rfq-close" title="بستن استعلام">
+          <RfqCloseForm key={closeFields.baseline} {...closeFields} />
+        </Section>
+      )}
+      <Section
+        headingId="rfq-criteria"
+        title="معیارهای اعلام‌شده در استعلام"
+        description="محتوای پیشنهادها محرمانه است."
+      >
+        <ul className="flex flex-col gap-3">
+          {rfq.criteria.map((criterion) => (
+            <li key={criterion.code} className="rounded-lg border border-border p-3 wrap-anywhere">
+              <p>
+                <IsolatedText>{criterion.label}</IsolatedText> ·{' '}
+                <Identifier>{criterion.code}</Identifier>
+              </p>
+              <p className="text-sm text-content-muted">
+                وزن{' '}
+                <bdi dir="ltr">
+                  {formatScaledDecimal(String(criterion.weightBp), PERCENT_SCALE)}٪
+                </bdi>{' '}
+                · {scoringMethodLabel(criterion.scoringMethod)} · سقف امتیاز{' '}
+                {formatCount(criterion.maxScore)}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </Section>
+      {cancelOptions && (
+        <Section headingId="rfq-cancel" title="لغو استعلام">
+          <RfqCancelForm key={cancelOptions.reasons[0]?.baseline} {...cancelOptions} />
+        </Section>
+      )}
+      {quotation !== undefined && (
+        <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
+          {quotation === null ? (
+            <Alert tone="warning">
+              وضعیت پیشنهاد خوانده نشد. دسترسی را بررسی و صفحه را تازه کنید.
+            </Alert>
+          ) : quotation.fields || quotation.receipt ? (
+            <QuotationForm
+              key={quotation.fields?.baseline ?? quotation.receipt?.receipt}
+              fields={quotation.fields}
+              initialReceipt={quotation.receipt}
+              criteria={rfq.criteria}
+            />
+          ) : (
+            <p>تا این لحظه پیشنهادی از سازمان شما ثبت نشده است.</p>
+          )}
+        </Section>
+      )}
+    </div>
+  );
+}
+
+async function buyerQuotations({
+  assess,
+  session,
+  rfq,
+  result,
+}: {
+  session: WebSession;
+  rfq: RfqDetail;
+  assess: boolean;
+  result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
+}): Promise<React.JSX.Element> {
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="بررسی پیشنهادها ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست.</Alert>;
+  const { data } = result;
+  const fields = !data.opened && mintOpening(session, rfq);
+  const opening = fields && <RfqOpeningForm key={fields.propose} {...fields} />;
+  if (!data.count)
+    return (
+      <>
+        <p>پیشنهاد فعالی ثبت نشده است.</p>
+        {opening}
+      </>
+    );
+  const eligible = data.opened && canRequestEvaluation(session, rfq);
+  // Both reads are audited. Only request the matrix on explicit evaluator intent.
+  const evaluations = eligible && assess ? await prepareEvaluations(session, rfq, data) : null;
+  return (
+    <>
+      {opening}
+      {eligible && !assess && (
+        <ButtonLink
+          href={
+            pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
+              side: 'BUYER',
+              review: '1',
+              assess: '1',
+            }) + '#rfq-review'
+          }
+        >
+          بررسی دسترسی و ثبت ارزیابی (مشاهده دوباره ثبت می‌شود)
+        </ButtonLink>
+      )}
+      {eligible && assess && !evaluations && (
+        <Alert tone="warning">دسترسی به ثبت ارزیابی تأیید نشد.</Alert>
+      )}
+      <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
+      <ol className="flex flex-col gap-3">
+        {data.opened
+          ? data.items.map((item) => {
+              const fields = evaluations?.get(item.quotationId);
+              return (
+                <li
+                  key={item.quotationId}
+                  className="rounded-lg border border-border p-3 wrap-anywhere"
+                >
+                  <dl className="grid gap-3 sm:grid-cols-2">
+                    <Fact label="شناسه تأمین‌کننده">
+                      <Identifier>{item.supplierOrganizationId}</Identifier>
+                    </Fact>
+                    <Fact label="شناسه پیشنهاد">
+                      <Identifier>{item.quotationId}</Identifier>
+                    </Fact>
+                    <Fact label="زمان دریافت">
+                      <ProcurementTime value={item.receivedAt} />
+                    </Fact>
+                    <Fact label="قیمت واحد">
+                      <bdi>{formatMoney(item.content.unitPriceMinor)}</bdi>
+                    </Fact>
+                  </dl>
+                  {item.content.answers.map((answer) => (
+                    <p key={answer.criterionCode} className="mt-2 whitespace-pre-wrap">
+                      <strong>
+                        <IsolatedText>
+                          {rfq.criteria.find((c) => c.code === answer.criterionCode)?.label ??
+                            answer.criterionCode}
+                        </IsolatedText>
+                      </strong>{' '}
+                      — <IsolatedText>{answer.answer}</IsolatedText>
+                    </p>
+                  ))}
+                  {item.content.note && (
+                    <p className="mt-2 whitespace-pre-wrap">
+                      یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
+                    </p>
+                  )}
+                  {fields === null && <p>شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.</p>}
+                  {fields && (
+                    <RfqEvaluationForm key={fields.baseline} {...fields} criteria={rfq.criteria} />
+                  )}
+                </li>
+              );
+            })
+          : data.items.map(({ receivedAt }, index) => (
+              <li key={index}>
+                زمان دریافت پیشنهاد {formatCount(index + 1)} —{' '}
+                <ProcurementTime value={receivedAt} />
+              </li>
+            ))}
+      </ol>
+    </>
+  );
+}

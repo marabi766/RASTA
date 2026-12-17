@@ -1,17 +1,22 @@
-import { createHmac } from 'node:crypto';
+import { Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, UseInterceptors } from '@nestjs/common';
 import {
-  Controller,
-  Get,
-  Headers,
-  HttpCode,
-  Param,
-  Patch,
-  Post,
-  UseInterceptors,
-} from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { insurancePolicyReceiptProof } from '@rasta/contracts';
-import { getOrganizationId, RastaError, Roles } from '@rasta/nest-common';
+  ApiCreatedResponse,
+  ApiHeader,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+import {
+  insurancePolicyReceiptSchema,
+  type InsurancePolicyReceipt,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import {
+  insuranceComparisonSchema,
+  type InsuranceComparison,
+} from '@rasta/contracts/dist/common/insurance-quotes';
+import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { ProvinceAssetInterceptor } from './province-asset.interceptor';
@@ -24,10 +29,11 @@ import {
   RECORD_POLICY_ENDPOINT,
   requiredIdempotencyKey,
 } from './idempotency';
-import { InsuranceService } from '../insurance/insurance.service';
+import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
 import { ClaimService } from '../insurance/claim.service';
 import {
   activateAssetSchema,
+  assetIdSchema,
   attachClaimDocumentSchema,
   attachDocumentSchema,
   changeStatusSchema,
@@ -52,7 +58,6 @@ import {
   type AssetView,
   type AttachedDocumentView,
   type InspectionView,
-  type InsurancePolicyView,
   type CreateAssetDto,
   type CreateInspectionDto,
   type CreatePolicyDto,
@@ -95,7 +100,7 @@ const IDEMPOTENT_RECORD_DESCRIPTION =
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
   'Retry-After. Missing or transferred assets return 404 before key lookup and on replay. ' +
-  'A missing or invalid response binding or an unverifiable record returns 503.';
+  'A missing or invalid response binding returns 503.';
 
 const IDEMPOTENT_ATTACH_DESCRIPTION =
   'Requires an `Idempotency-Key` (#169): without one, or with one outside 8 to 255 ' +
@@ -166,8 +171,22 @@ export class AssetController {
     return this.assets.timeline(id, query);
   }
 
+  @Get(':id/insurance-quotes')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
+  })
+  @ApiOkResponse({ schema: toJsonSchema(insuranceComparisonSchema) as SchemaObject })
+  insuranceQuotes(@Param('id', zodPipe(assetIdSchema)) id: string): Promise<InsuranceComparison> {
+    return this.insurance.compareQuotes(id);
+  }
+
   @Get(':id/insurance-policies')
-  @ApiOperation({ summary: 'Insurance policies on this asset' })
+  @ApiOperation({
+    summary: 'Insurance policies on this asset',
+    description: 'Returns 403 unless insurance is enabled in the province profile.',
+  })
   policies(@Param('id') id: string) {
     return this.insurance.listPolicies(id);
   }
@@ -352,11 +371,12 @@ export class AssetController {
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Record an insurance policy',
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} Creation and replay return 403 unless insurance is enabled in the province profile. If supplied, documentId must reference a registered INSURANCE_POLICY document. A missing or different class returns NOT_FOUND. A policy that fails verification against its committed row returns 500.`,
+  })
+  @ApiCreatedResponse({
     description:
-      IDEMPOTENT_RECORD_DESCRIPTION +
-      ' Each 201 includes a receiptProof (HMAC-SHA256, 43 base64url characters) ' +
-      'bound to the current bearer, organization, asset, ' +
-      'Idempotency-Key and original policy response. A verified replay gets a fresh proof.',
+      'Creation and replay return receiptProof, a 43-character base64url HMAC-SHA256 of the policy terms, tenant, asset and Idempotency-Key using the current bearer credential.',
+    schema: toJsonSchema(insurancePolicyReceiptSchema) as SchemaObject,
   })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   async recordPolicy(
@@ -364,13 +384,14 @@ export class AssetController {
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
     @Headers('authorization') authorization?: string,
-  ): Promise<InsurancePolicyView & { receiptProof: string }> {
+  ): Promise<InsurancePolicyReceipt> {
+    // AuthGuard already verified the bearer. Keep it outside the claim and transaction.
+    this.insurance.assertInsuranceEnabled();
     await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
     const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
-    if (!token) throw RastaError.unauthenticated();
-    const organizationId = getOrganizationId();
-    const { result } = await this.idempotency.execute<InsurancePolicyView>(
+    if (!token) throw RastaError.unauthenticated('Missing bearer token');
+    const { result } = await this.idempotency.execute<RecordedPolicy>(
       RECORD_POLICY_ENDPOINT,
       key,
       // The asset is part of the request: the same key and body on another
@@ -380,14 +401,7 @@ export class AssetController {
       (fence) => this.insurance.recordPolicy(id, dto, fence),
       (stored, binding) => this.insurance.replayPolicy(id, dto, stored, key, binding),
     );
-    // Keep the credential-dependent proof out of the stored completion.
-    const receiptProof = insurancePolicyReceiptProof(
-      createHmac,
-      token,
-      { organizationId, assetId: id, idempotencyKey: key },
-      result,
-    );
-    return { ...result, receiptProof };
+    return this.insurance.signPolicyReceipt(id, key, dto, result, token);
   }
 
   @Post(':id/inspections')

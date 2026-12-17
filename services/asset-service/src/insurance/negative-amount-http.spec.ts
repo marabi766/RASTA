@@ -25,6 +25,7 @@ describe('a negative insurance amount (HTTP)', () => {
   const QUIET_LOGGER = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
   const insurance = {
     checkRecordAccess: jest.fn(),
+    assertInsuranceEnabled: jest.fn(),
     recordPolicy: jest.fn(),
     recordInspection: jest.fn(),
   };

@@ -222,6 +222,20 @@ describe('POST /v1/assets in the served document (#169)', () => {
   });
 });
 
+it('requires a scoped receipt on insurance policy writes without exposing raw identifiers', async () => {
+  const document = await buildDocument();
+  const response = document.paths['/v1/assets/{id}/insurance-policies']?.post?.responses['201'];
+  const schema =
+    response && 'content' in response ? response.content?.['application/json']?.schema : undefined;
+  expect(schema).toMatchObject({
+    required: expect.arrayContaining(['receiptProof', 'premiumMinor', 'insuredValueMinor']),
+    properties: { receiptProof: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' } },
+  });
+  for (const field of ['organizationId', 'assetId', 'submissionId']) {
+    expect(schema).not.toHaveProperty(`properties.${field}`);
+  }
+});
+
 describe.each([
   ['/v1/assets/{id}/insurance-policies', 'insurance policy'],
   ['/v1/assets/{id}/inspections', 'technical inspection'],

@@ -61,6 +61,86 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     withdrawnBy: 'USR_1',
     withdrawnAt: AT,
   },
+  RFQ_QUALIFICATION: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationId: 'QOT_1',
+    outcome: 'QUALIFIED',
+  },
+  RFQ_SCORING: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationId: 'QOT_1',
+    outcome: 'SCORED',
+  },
+  QUOTATIONS_EVALUATED: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 4,
+    quotationCount: 2,
+    matrixDigest: 'a'.repeat(64),
+  },
+  RFQ_EVALUATION_DENIED: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    refusalCode: 'CONFLICT',
+  },
+  QUOTATIONS_OPENED: {
+    actorId: 'USR_2',
+    proposedBy: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationCount: 1,
+    outcome: 'OPENED',
+  },
+  RFQ_ISSUE_DENIED: {
+    aggregationId: 'AGG_1',
+    organizationId: 'ORG_BUYER',
+    actorId: 'USR_1',
+    refusalCode: 'FORBIDDEN',
+  },
+  RFQ_BUYER_ACCESS_DENIED: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    action: 'read',
+    refusalCode: 'FORBIDDEN',
+  },
+  RFQ_BUYER_LIST_DENIED: {
+    actorId: 'USR_1',
+    organizationId: 'ORG_BUYER',
+    refusalCode: 'UPSTREAM_UNAVAILABLE',
+  },
+  RFQ_CANCELLATION_DENIED: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    refusalCode: 'FORBIDDEN',
+  },
+  RFQ_OPENING: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    outcome: 'PROPOSED',
+  },
+  QUOTATION_ACCESSED: {
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    action: 'READ_OWN_RECEIPT',
+    outcome: 'READ',
+    accessedAt: AT,
+  },
   DEMAND_AGGREGATED: {
     ...window,
     demandCount: 2,
@@ -95,6 +175,14 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     demandIdsSha256: demandIdsDigest(['DMD_1', 'DMD_2']),
     cancelledBy: 'USR_1',
     cancelledAt: AT,
+  },
+  PURCHASE_ORDER_POLICY_CHANGED: {
+    organizationId: 'ORG-BUYER',
+    policyId: 'POP_01JABCDEFGHJKMNPQRSTVWXYZ1',
+    policyVersion: 1,
+    version: 3,
+    hierarchyVersion: 7,
+    status: 'ACTIVE',
   },
   AGGREGATION_SETTING_CHANGED: {
     organizationId: 'ORG_BUYER',
@@ -158,14 +246,18 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
 
 /** What each event is keyed by: the aggregation, a setting's organization, an RFQ's id. */
 const KEY_OF = (name: ProcurementEventName): string =>
-  name === 'AGGREGATION_SETTING_CHANGED'
-    ? 'ORG_BUYER'
-    : name.startsWith('RFQ_') || name.startsWith('QUOTATION_')
-      ? RFQ
-      : 'AGG_1';
+  name === 'PURCHASE_ORDER_POLICY_CHANGED'
+    ? 'ORG-BUYER'
+    : name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
+      ? 'ORG_BUYER'
+      : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
+          name.startsWith('QUOTATION_') ||
+          name.startsWith('QUOTATIONS_')
+        ? RFQ
+        : 'AGG_1';
 
-describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
-  it('are the demand’s two, the four of a window’s end, the cancellation, the setting, the RFQ’s three and the quotation’s three, each with a schema and an aggregate', () => {
+describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => {
+  it('have a schema and an aggregate for each demand, aggregation, RFQ and quotation event', () => {
     const names = [
       'DEMAND_SUBMITTED',
       'DEMAND_WITHDRAWN',
@@ -175,12 +267,24 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
       'AGGREGATION_LAPSED',
       'AGGREGATION_CANCELLED',
       'AGGREGATION_SETTING_CHANGED',
+      'PURCHASE_ORDER_POLICY_CHANGED',
       'RFQ_ISSUED',
       'RFQ_CLOSED',
       'RFQ_CANCELLED',
       'QUOTATION_SUBMITTED',
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
+      'QUOTATION_ACCESSED',
+      'RFQ_ISSUE_DENIED',
+      'RFQ_BUYER_ACCESS_DENIED',
+      'RFQ_BUYER_LIST_DENIED',
+      'RFQ_CANCELLATION_DENIED',
+      'RFQ_OPENING',
+      'RFQ_QUALIFICATION',
+      'RFQ_SCORING',
+      'QUOTATIONS_EVALUATED',
+      'RFQ_EVALUATION_DENIED',
+      'QUOTATIONS_OPENED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
     expect(Object.keys(PROCUREMENT_EVENT_SCHEMAS)).toEqual(names);
@@ -205,6 +309,79 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
       }
     },
   );
+
+  it('keeps scoring decisions and denials free of scores, identities of suppliers and reasons', () => {
+    const { quotationId, ...audit } = PUBLISHED.RFQ_SCORING;
+    for (const payload of [
+      PUBLISHED.RFQ_SCORING,
+      { ...audit, quotationId, outcome: 'RECUSED' },
+      { ...audit, outcome: 'DENIED', refusalCode: 'FORBIDDEN' },
+    ]) {
+      expect(validateProcurementPayload('RFQ_SCORING', payload)).toEqual(payload);
+      for (const field of [
+        'scoreScaled',
+        'criterionCode',
+        'reasonCode',
+        'price',
+        'supplierOrganizationId',
+        'total',
+        'subject',
+      ])
+        expect(() =>
+          validateProcurementPayload('RFQ_SCORING', { ...payload, [field]: 'x' }),
+        ).toThrow();
+    }
+  });
+
+  it('never publishes ranks, scores, bids or a winner at evaluation', () => {
+    for (const field of [
+      'rows',
+      'scores',
+      'rank',
+      'totalScaled',
+      'selectedQuotationId',
+      'supplierOrganizationId',
+      'winner',
+      'price',
+    ]) {
+      expect(() =>
+        validateProcurementPayload('QUOTATIONS_EVALUATED', {
+          ...PUBLISHED.QUOTATIONS_EVALUATED,
+          [field]: 'x',
+        }),
+      ).toThrow();
+    }
+  });
+
+  it('keeps prices, reasons and supplier identifiers out of qualification events', () => {
+    for (const extra of [
+      { price: '123' },
+      { reasonCode: 'OTHER' },
+      { supplierOrganizationId: 'ORG_2' },
+    ]) {
+      expect(() =>
+        validateProcurementPayload('RFQ_QUALIFICATION', {
+          ...PUBLISHED.RFQ_QUALIFICATION,
+          ...extra,
+        }),
+      ).toThrow();
+    }
+    const denial = { ...PUBLISHED.RFQ_OPENING, outcome: 'DENIED', refusalCode: 'FORBIDDEN' };
+    expect(() => validateProcurementPayload('RFQ_QUALIFICATION', denial)).not.toThrow();
+    expect(() =>
+      validateProcurementPayload('RFQ_QUALIFICATION', {
+        ...denial,
+        refusalCode: 'private detail',
+      }),
+    ).toThrow();
+  });
+
+  it('requires a closed platform error code for a denied opening', () => {
+    const denial = { ...PUBLISHED.RFQ_OPENING, outcome: 'DENIED' };
+    for (const payload of [denial, { ...denial, refusalCode: 'private detail' }]) {
+      expect(() => validateProcurementPayload('RFQ_OPENING', payload)).toThrow();
+    }
+  });
 
   it('refuses an instant with an offset: UTC only', () => {
     expect(() =>

@@ -22,6 +22,13 @@ export class AggregationSettingRepository {
     });
   }
 
+  /** A retry names its original immutable version, even after a later recording. */
+  byVersion(organizationId: string, version: number): Promise<AggregationSetting | null> {
+    return this.prisma.client.aggregationSetting.findFirst({
+      where: { organizationId, version },
+    });
+  }
+
   /**
    * Writes `version`, which the guard accepts only as the next one: a writer that raced another to
    * the same number meets the guard's `ck_aggregation_setting_next_version` (the other committed

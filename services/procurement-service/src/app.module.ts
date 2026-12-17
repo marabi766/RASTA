@@ -71,6 +71,13 @@ import { PrismaOutboxStore } from './outbox/outbox.store';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
 import { ProcurementAccess } from './access/access';
+import { PolicyHierarchy } from './policy/policy-hierarchy.client';
+import { PolicyRepository } from './policy/policy.repository';
+import { PolicyReconciliation } from './policy/policy-reconciliation';
+import { PolicyReadController } from './policy/policy-read.controller';
+import { PolicyQueries } from './policy/policy.queries';
+import { PolicyCommands } from './policy/policy.commands';
+import { PurchaseOrderPolicies } from './policy/policy.service';
 import { DemandRepository } from './demand/demand.repository';
 import { DemandService } from './demand/demand.service';
 import { AggregationSettingController } from './setting/setting.controller';
@@ -130,6 +137,8 @@ function denyDisabledRfq(): never {
 const disabledRfqService = Object.freeze({
   issue: denyDisabledRfq,
   assertIssueVisible: denyDisabledRfq,
+  replayIssue: denyDisabledRfq,
+  replayCommand: denyDisabledRfq,
   listRfqs: denyDisabledRfq,
   getRfq: denyDisabledRfq,
   close: denyDisabledRfq,
@@ -141,7 +150,8 @@ const disabledQuotationService = Object.freeze({
   requestHasher: denyDisabledRfq,
   put: denyDisabledRfq,
   withdraw: denyDisabledRfq,
-  assertReplayVisible: denyDisabledRfq,
+  readOwnReceipt: denyDisabledRfq,
+  replayReceipt: denyDisabledRfq,
 } satisfies Pick<QuotationService, keyof QuotationService>);
 
 // Preserve the authenticated denial without constructing opening, identity or evidence clients.
@@ -272,12 +282,13 @@ class ProcurementSelection {
 
   readonly registration: RfqRegistration | undefined;
 
-  constructor({ profile }: ProcurementRuntimeEnv) {
+  constructor(env: ProcurementRuntimeEnv) {
+    const { profile } = env;
     this.procurement = profile.modules.includes('procurement');
     this.rfq = profile.modules.includes('rfq');
     const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
     if (this.rfq) {
-      const registration = reviewedRfqRegistration();
+      const registration = reviewedRfqRegistration(env);
       if (!registration || !completeRegistration(registration, controllers)) {
         throw new Error(INCOMPLETE_RFQ);
       }
@@ -397,28 +408,38 @@ export class ProcurementUpkeep {
     }
   }
 }
+// ADR-070 PR 11. Keep routes out of the running API and OpenAPI until the
+// policy migration and its isolation checks have been approved.
+const POLICY_STORAGE_READY = false;
 
 /**
  * procurement-service wiring (COM-007 PRs 1 to 3 and 6, ADR-070).
  *
- * ## No consumer, no workflow — by decision
+ * ## Demand windows and policy reconciliation
  *
  * The procurement boundary starts with an organization's demands and the window each joins: a
  * command API for the buyer and the outbox that announces every change. No Temporal (ADR-070
- * § 11: a window is a column and every decision reads the database clock after the lock) and no
- * consumer (nothing here listens to another service yet). A window whose end has passed is ended
+ * § 11: a window is a column and every decision reads the database clock after the lock). Policy
+ * reconciliation checks hierarchy on a bounded schedule. A window whose end has passed is ended
  * on time by the leased, fenced `AggregationWindowSweeper` (plan PR 2) — or first by the next
  * demand for its product, in that demand's transaction, with the same transition.
  *
- * ## One call out: supplier-service, at an RFQ's issue (plan PR 6)
+ * ## Supplier checks via supplier-service, at an RFQ's issue (plan PR 6)
  *
  * Issuing an RFQ asks supplier-service for each invitee's standing now — an authoritative read
  * before the issue's transaction, fail closed (ADR-070 § 7) — with a tenant-less internal token.
  * An RFQ closes at its deadline by the leased, fenced `RfqCloseSweeper`, or by a person of the
  * buyer after it: the same command.
+ *
+ * The profile is read at boot. Drain all enabled replicas before treating automatic closure
+ * as paused. Disabling procurement preserves open windows and their original deadlines.
+ * Disabling RFQ leaves published rows, sealed quotations and deadlines intact.
+ * The relay still delivers committed events. On re-enable the normal fenced sweep picks up
+ * overdue windows and RFQs as leases expire and rechecks the deadline under lock (ADR-070 § 3).
  */
 const procurementModule = {
   controllers: [
+    ...(POLICY_STORAGE_READY ? [PolicyReadController] : []),
     DemandController,
     AggregationController,
     AggregationSettingController,
@@ -465,6 +486,31 @@ const procurementModule = {
     EventPublisher,
     DatabaseClock,
     ProcurementAccess,
+    PolicyHierarchy,
+    PurchaseOrderPolicies,
+    PolicyRepository,
+    PolicyCommands,
+    ...(POLICY_STORAGE_READY ? [PolicyQueries] : []),
+    {
+      provide: PolicyReconciliation,
+      inject: [PrismaService, PolicyCommands, ENV, LOGGER],
+      useFactory: (
+        prisma: PrismaService,
+        commands: PolicyCommands,
+        env: ProcurementEnv,
+        logger: Logger,
+      ) =>
+        new PolicyReconciliation(
+          prisma,
+          commands,
+          {
+            buyers: env.PROCUREMENT_POLICY_RECONCILE_BUYERS,
+            intervalMs: env.PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS,
+            batchSize: env.PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE,
+          },
+          logger,
+        ),
+    },
     DemandRepository,
     AggregationSettingRepository,
     AggregationSettingService,
@@ -585,7 +631,7 @@ const procurementModule = {
         }),
     },
     {
-      // D-052: the relay, purge, upkeep and both sweepers stop together in the destroy phase, by
+      // D-052: the relay, the purge and the workers stop together in the destroy phase, by
       // one deadline inside SHUTDOWN_TIMEOUT_MS — so no sweep writes an outbox row after the relay
       // drained; the publisher closes last, by the same deadline (D-052 phase 4b).
       provide: OutboxShutdown,
@@ -595,6 +641,7 @@ const procurementModule = {
         AggregationWindowSweeper,
         RfqCloseSweeper,
         ProcurementUpkeep,
+        PolicyReconciliation,
         KafkaEventPublisher,
         PrismaService,
         ENV,
@@ -605,6 +652,7 @@ const procurementModule = {
         sweeper: AggregationWindowSweeper,
         rfqSweeper: RfqCloseSweeper,
         upkeep: ProcurementUpkeep,
+        reconciliation: PolicyReconciliation,
         publisher: KafkaEventPublisher,
         prisma: PrismaService,
         env: ProcurementEnv,
@@ -612,7 +660,7 @@ const procurementModule = {
         new OutboxShutdown({
           relay,
           purge,
-          workers: [sweeper, rfqSweeper, upkeep],
+          workers: [sweeper, rfqSweeper, upkeep, reconciliation],
           publishers: [publisher],
           databases: [prisma],
           budgetMs: outboxShutdownBudgetMs(env),
@@ -655,6 +703,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly upkeep: ProcurementUpkeep,
     private readonly sweeper: AggregationWindowSweeper,
     private readonly rfqSweeper: RfqCloseSweeper,
+    private readonly reconciliation: PolicyReconciliation,
     private readonly selection: ProcurementSelection,
   ) {}
 
@@ -713,7 +762,10 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     await this.prisma.assertRuntimeRole();
 
     if (this.selection.procurement) this.sweeper.start();
-    if (this.selection.rfq) this.rfqSweeper.start();
+    if (this.selection.rfq) {
+      this.reconciliation.start();
+      this.rfqSweeper.start();
+    }
     // Module changes must never strand events committed under an earlier profile.
     this.relay.start();
     this.purge.start();

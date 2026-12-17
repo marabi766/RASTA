@@ -14,7 +14,7 @@ import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { RULE_ENDPOINT } from './rule-reservation';
-import { RewardService } from './reward.service';
+import { assertOwnRewardStanding, assertVisibleRewardRules, RewardService } from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
@@ -23,13 +23,7 @@ import { assertNotAuditor } from '../access/access';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe, canonicalPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
-import {
-  toRewardBalanceView,
-  toRewardRuleView,
-  toRewardView,
-  type RewardBalanceRow,
-  type RewardRow,
-} from '../shared/views';
+import { toRewardBalanceView, toRewardRuleView, toRewardView } from '../shared/views';
 import {
   createParticipationRuleSchema,
   createRecognitionRuleSchema,
@@ -47,8 +41,8 @@ import {
   type MyRecognitionQuery,
   type ListRewardRulesQuery,
   type MyRewardsQuery,
-  type UpdateRewardRuleDto,
   type RewardRuleApiView,
+  type UpdateRewardRuleDto,
 } from './dto';
 
 /**
@@ -116,11 +110,10 @@ export class RewardController {
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery) {
     this.assertAccess();
     const result = await this.rewards.myRewards(query.limit);
+    assertOwnRewardStanding(result);
     return {
-      balance: result.balance
-        ? toRewardBalanceView(result.balance as unknown as RewardBalanceRow)
-        : null,
-      rewards: result.rewards.map((row) => toRewardView(row as RewardRow)),
+      balance: result.balance ? toRewardBalanceView(result.balance) : null,
+      rewards: result.rewards.map(toRewardView),
     };
   }
 
@@ -272,9 +265,12 @@ export class RewardController {
     summary: 'Reward rules that could apply to this organization',
     description: 'Platform-wide rules and this organization own.',
   })
-  async listRules(@Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery) {
+  async listRules(
+    @Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery,
+  ): Promise<{ items: ReturnType<typeof toRewardRuleView>[] }> {
     this.assertAccess();
     const rows = await this.rewards.listRules(query.triggerEvent);
+    assertVisibleRewardRules(rows, query.triggerEvent);
     return { items: rows.map(toRewardRuleView) };
   }
 
@@ -345,7 +341,7 @@ export class RewardController {
       'rule and creating one with `creditPerPointMinor` from the same instant — still no code ' +
       'change and no deployment. `validTo` only moves forward. Every change publishes ' +
       '`REWARD_RULE_CHANGED` with the actor and the terms before and after. Answers the rule ' +
-      'as POST does. Retry with the same Idempotency-Key to recover the original update.',
+      'as POST does. Retry with the same Idempotency-Key to recover the original response.',
   })
   async updateRule(
     @Param('id') id: string,
@@ -356,12 +352,12 @@ export class RewardController {
     this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<RewardRuleApiView>(
-      RULE_ENDPOINT.updateReward,
+      RULE_ENDPOINT.update,
       key,
       targeted(id, dto),
       200,
-      (answer) => this.rewards.updateRule(id, dto, { key, answer: answer.map(toRewardRuleView) }),
-      ruleReplay((stored) => this.replays.updateReward(key, id, dto, stored)),
+      (answer) => this.rewards.updateRule(id, dto, answer.map(toRewardRuleView), key),
+      ruleReplay((stored) => this.replays.update(key, id, dto, stored)),
     );
   }
 }

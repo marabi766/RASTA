@@ -1290,17 +1290,21 @@ export class AssetService {
 
   // Key lookup can wait for a concurrent writer. Check both owners before
   // touching the key and reauthorize on either path after the wait.
-  async checkAttachmentAccess(id: string, dto: AttachDocumentDto): Promise<ResolvedDocument> {
+  async checkAttachmentAccess(
+    id: string,
+    dto: AttachDocumentDto,
+  ): Promise<ResolvedDocument & { documentClass: string }> {
     const organizationId = getOrganizationId();
     const asset = await this.repository.findById(id);
     if (!asset || asset.id !== id || asset.organizationId !== organizationId) {
       throw RastaError.notFound('Asset', id);
     }
     const document = await this.assertDocumentIsTheirs(organizationId, id, dto.documentId);
-    if (document.documentClass !== ASSET_DOCUMENT_CLASSES[dto.kind]) {
+    const documentClass = ASSET_DOCUMENT_CLASSES[dto.kind];
+    if (document.documentClass !== documentClass) {
       throw RastaError.notFound('Document');
     }
-    return document;
+    return { ...document, documentClass };
   }
 
   async replayAttachment(
@@ -1576,15 +1580,14 @@ export class AssetService {
   }
 
   /**
-   * Whether a policy counts for the asset's current owner (docs/24 Q-66). One
-   * rule for activation, the dossier and claims (src/insurance/ownership.ts).
+   * Claims must use the generation from the asset lock (docs/24 Q-66).
+   * Use the same configured coverage rule as activation and the dossier.
    */
-  async policyCountsForCurrentOwner(
-    assetId: string,
+  policyCountsForCurrentOwner(
+    lockedGeneration: number,
     policy: { coverage: string; ownershipGeneration: number },
-  ): Promise<boolean> {
-    const generation = await this.repository.ownershipGeneration(assetId);
-    return countsForCurrentOwner(policy, generation, this.transferInsurance);
+  ): boolean {
+    return countsForCurrentOwner(policy, lockedGeneration, this.transferInsurance);
   }
 
   /** The in-force policy that counts for the current owner, if any. */

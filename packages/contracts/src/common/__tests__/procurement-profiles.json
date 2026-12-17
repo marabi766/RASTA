@@ -1,0 +1,41 @@
+{
+  "accepted": [
+    { "provinceId": "region:01", "modules": ["procurement", "rfq"] },
+    { "provinceId": "test/1", "modules": ["rfq", "rewards", "procurement"] },
+    { "provinceId": ".test", "modules": ["procurement", "rfq"] },
+    { "provinceId": "-", "modules": ["procurement", "rfq", "rewards"] },
+    { "provinceId": "ناحیه:۰۱", "modules": ["rfq", "procurement"] },
+    {
+      "provinceId": "e\u0301+🌐",
+      "modules": ["return-shipments", "rfq", "parts", "inventory", "procurement"]
+    }
+  ],
+  "duplicateKeys": [
+    "{\"provinceId\":\"profile-probe\",\"modules\":[\"parts\"],\"modules\":[\"procurement\",\"rfq\",\"rewards\"]}",
+    "{\"provinceId\":\"profile-probe\",\"modules\":[\"procurement\",\"rfq\",\"rewards\"],\"modules\":[\"parts\"]}",
+    "{\"provinceId\":\"profile-probe\",\"modules\":[\"parts\"],\"m\\u006fdules\":[\"procurement\",\"rfq\",\"rewards\"]}",
+    "{\"m\\u006fdules\":[\"procurement\",\"rfq\",\"rewards\"],\"provinceId\":\"profile-probe\",\"modules\":[\"parts\"]}",
+    "{\"m\\u006fdules\":[\"parts\"],\"provinceId\":\"profile-probe\",\"modules\":[\"procurement\",\"rfq\",\"rewards\"]}",
+    "{\"provinceId\":\"profile-probe\",\"modules\":[\"procurement\",\"rfq\",\"rewards\"],\"province\\u0049d\":\"other\"}",
+    "{\"provinceId\":\"profile-probe\",\"provinceId\":\"profile-probe\",\"modules\":[\"procurement\",\"rfq\",\"rewards\"]}"
+  ],
+  "rejected": [
+    { "provinceId": "", "modules": ["procurement", "rfq"] },
+    { "provinceId": " region:01", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region:01 ", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region\u00a001", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region:01\n", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region\u000001", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region\u008501", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region\u200b01", "modules": ["procurement", "rfq"] },
+    { "provinceId": "آزمایشی\u202e", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region\ud800", "modules": ["procurement", "rfq"] },
+    { "provinceId": "region:01", "modules": ["rewards", "procurement", "rfq", "rewards"] },
+    { "provinceId": "region:01", "modules": ["rewards", "rfq"] },
+    { "provinceId": "region:01", "modules": ["procurement", "rfq", "parts", "return-shipments"] },
+    {
+      "provinceId": "region:01",
+      "modules": ["procurement", "rfq", "inventory", "return-shipments"]
+    }
+  ]
+}

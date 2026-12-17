@@ -330,7 +330,7 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
   it('D-080: delayed fact before deactivation pays once; later fact does not, regardless of reported usage period', async () => {
     const r = await rule();
     const before = event('2026-10-01T00:00:00Z');
-    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }));
+    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }, unanswered()));
     await expect(consumer.handle(before)).resolves.toBeUndefined();
     expect(await rows()).toHaveLength(1);
     await expect(consumer.handle(before)).resolves.toBe('SKIPPED');
@@ -353,7 +353,7 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
       .mockRejectedValueOnce(new Error('process died'));
     await expect(consumer.handle(e)).rejects.toThrow('process died');
     crash.mockRestore();
-    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }));
+    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }, unanswered()));
     await expect(consumer.handle({ ...e, eventId: ulid() })).resolves.toBe('SKIPPED');
     expect(await rows()).toHaveLength(0);
     await consumer.handle(e);
@@ -373,14 +373,16 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
     const idsAt = (at: Date) => wiring.rewards.applicableRuleIds(org.a, 'USAGE_RECORDED', at);
     expect(await idsAt(new Date('2026-10-01T00:00:00Z'))).toEqual([]);
     for (const status of ['ACTIVE', 'INACTIVE', 'ACTIVE', 'INACTIVE'] as const) {
-      await admin(() => wiring.rewards.updateRule(r.id, { status }));
+      await admin(() => wiring.rewards.updateRule(r.id, { status }, unanswered()));
       const evidence = await history();
       expect(await idsAt(evidence.statusHistory[0]!.effectiveAt)).toEqual(
         status === 'ACTIVE' ? [r.id] : [],
       );
     }
     const before = await history();
-    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE', label: 'relabeled' }));
+    await admin(() =>
+      wiring.rewards.updateRule(r.id, { status: 'INACTIVE', label: 'relabeled' }, unanswered()),
+    );
     expect((await history()).statusHistory).toEqual(before.statusHistory);
     expect(before.statusHistory).toHaveLength(5);
     await expect(
@@ -402,7 +404,7 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
 
   it('D-080: deactivation before a future validFrom does not schedule reactivation', async () => {
     const r = await rule({ validFrom: '2030-01-01T00:00:00Z' });
-    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }));
+    await admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }, unanswered()));
     expect(await grant('2031-01-01T00:00:00Z')).toEqual([]);
   });
 
@@ -412,7 +414,7 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
       .spyOn(wiring.ledger, 'enqueue')
       .mockRejectedValueOnce(new Error('outbox unavailable'));
     await expect(
-      admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' })),
+      admin(() => wiring.rewards.updateRule(r.id, { status: 'INACTIVE' }, unanswered())),
     ).rejects.toThrow('outbox unavailable');
     unavailable.mockRestore();
     const stored = await runUnscoped(
@@ -431,7 +433,9 @@ describe('reward correctness F4–F7 (PostgreSQL)', () => {
   it('D-080: closing keeps pre-close facts eligible and excludes the end instant', async () => {
     const r = await rule();
     const end = new Date(Date.now() + 60_000);
-    await admin(() => wiring.rewards.updateRule(r.id, { validTo: end.toISOString() }));
+    await admin(() =>
+      wiring.rewards.updateRule(r.id, { validTo: end.toISOString() }, unanswered()),
+    );
     expect(
       await wiring.rewards.applicableRuleIds(org.a, 'USAGE_RECORDED', new Date(end.getTime() - 1)),
     ).toEqual([r.id]);

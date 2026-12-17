@@ -96,8 +96,11 @@ describe('insurance claims', () => {
 
     const repository = new AssetRepository(prisma);
     assets = new AssetService(repository);
-    insurance = new InsuranceService(repository, assets, 30);
-    claims = new ClaimService(repository, assets, {
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
@@ -209,6 +212,52 @@ describe('insurance claims', () => {
       actor: admin(org.a).userId,
       notes: 'مطابق ارزیابی کارشناس',
     });
+  });
+
+  it('rolls back a different persisted amount on decision and settlement, then retries once', async () => {
+    const filed = await submit(org.a, assetA, policyA);
+    await asActor(admin(org.a), () => claims.startReview(assetA, filed.id, {}));
+    const read = () => asActor(admin(org.a), () => claims.getClaim(assetA, filed.id));
+    const decide = () =>
+      asActor(admin(org.a), () =>
+        claims.decide(assetA, filed.id, { decision: 'APPROVED', approvedAmountMinor: '100' }),
+      );
+    const settle = () =>
+      asActor(admin(org.a), () =>
+        claims.recordSettlement(assetA, filed.id, { settlementReference: 'REF-1' }),
+      );
+
+    // Change the actual write so a failed rollback is visible on the next read.
+    const altered = prisma.client.$extends({
+      query: {
+        insuranceClaim: {
+          updateMany({ args, query }) {
+            return query({ ...args, data: { ...args.data, approvedAmountMinor: 900n } });
+          },
+        },
+      },
+    });
+    for (const command of [decide, settle]) {
+      const before = await read();
+      const events = await outboxFor(filed.id);
+      const replacement = jest.replaceProperty(prisma, 'client', altered);
+      try {
+        await expect(command()).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Insurance claim transition could not be verified',
+        });
+      } finally {
+        replacement.restore();
+      }
+      expect(await read()).toEqual(before);
+      expect(await outboxFor(filed.id)).toEqual(events);
+      await expect(command()).resolves.toMatchObject({
+        policyId: policyA,
+        approvedAmountMinor: '100',
+      });
+      expect(await outboxFor(filed.id)).toHaveLength(events.length + 1);
+      expect((await read()).history).toHaveLength(before.history.length + 1);
+    }
   });
 
   describe('tenant isolation', () => {

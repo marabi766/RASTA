@@ -6,9 +6,15 @@ import {
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
 } from '@/lib/demand-commands';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
-import { canUseDemands, provenUnwritten, submitDemand } from './demand-commands';
+import {
+  canUseDemands,
+  matchesDemandReceipt,
+  provenUnwritten,
+  submitDemand,
+} from './demand-commands';
 import { demandReplayWindowSeconds, demandStampTerms, mintDemandSubmission } from './demand-replay';
 import {
   DEMAND_LIST_MAX_PAGES,
@@ -17,6 +23,7 @@ import {
   fetchDemands,
 } from './demands';
 import type { WebSession } from './session';
+import { UnresolvedSessionOrganization } from './session-organization';
 
 /**
  * The demand reads and the submission against a fake gateway: what is asked,
@@ -26,6 +33,7 @@ import type { WebSession } from './session';
  */
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: rfqProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -36,6 +44,7 @@ Object.assign(process.env, {
 const realFetch = global.fetch;
 afterEach(() => {
   global.fetch = realFetch;
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
 });
 
 const session = (organizationId = 'ORG-BUYER'): WebSession => ({
@@ -119,6 +128,35 @@ const problem = (status: number, code: string, details?: object[]) => ({
   body: { code, message: 'English sentence nobody shows', details, correlationId: 'corr-1' },
 });
 
+describe('demand read access', () => {
+  const revoked = {
+    ...S,
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
+      org_ids: ['ORG-BUYER', 'ORG-OTHER'],
+      org_roles: ['ORG-BUYER:SUPPLIER', 'ORG-OTHER:PROCUREMENT_USER'],
+    }),
+  };
+  it.each([
+    ['disabled', JSON.stringify({ provinceId: 'test', modules: ['parts'] }), S],
+    ['malformed', JSON.stringify({ provinceId: 'test', modules: ['procurement', true] }), S],
+    ['revoked at the pin', rfqProfile, revoked],
+  ] as const)('blocks both readers before gateway access when %s', async (_, profile, actor) => {
+    process.env.RASTA_PROVINCE_PROFILE = profile;
+    const { seen } = gateway(ok(demand()));
+    const results = await Promise.all([fetchDemands(actor), fetchDemand(actor, 'DMR_1')]);
+    expect(seen).toHaveLength(0);
+    expect(results).toEqual([{ kind: 'FORBIDDEN' }, { kind: 'FORBIDDEN' }]);
+  });
+
+  it('refuses both readers after losing membership in the pinned organization', async () => {
+    const lost = { ...S, organizationId: 'ORG-OTHER' };
+    const { seen } = gateway(ok(demand()));
+    await expect(fetchDemands(lost)).rejects.toThrow(UnresolvedSessionOrganization);
+    await expect(fetchDemand(lost, 'DMR_1')).rejects.toThrow(UnresolvedSessionOrganization);
+    expect(seen).toHaveLength(0);
+  });
+});
+
 describe('the list', () => {
   it('asks for this organization’s demands, a page at a time, filtered by status', async () => {
     const { seen } = gateway(ok({ items: [demand()], nextCursor: 'C2' }));
@@ -151,13 +189,62 @@ describe('the list', () => {
     ]);
   });
 
-  it('after the bounded number of empty pages it keeps the cursor: more may exist, never "none"', async () => {
-    const { seen } = gateway(ok({ items: [], nextCursor: 'MORE' }));
+  it('rejects even a populated page that echoes the requested cursor', async () => {
+    const { seen } = gateway(ok({ items: [demand()], nextCursor: 'A' }));
+    const result = await fetchDemands(S, { cursor: 'A' });
+    expect(seen).toHaveLength(1);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[0]!.headers.get('x-correlation-id'),
+    });
+  });
+
+  it('stops at the first repeated cursor in an empty A–B–A cycle', async () => {
+    const { seen } = gateway(
+      ok({ items: [], nextCursor: 'A' }),
+      ok({ items: [], nextCursor: 'B' }),
+      ok({ items: [], nextCursor: 'A' }),
+    );
+    const result = await fetchDemands(S);
+    expect(seen.map((call) => new URL(call.url).searchParams.get('cursor'))).toEqual([
+      null,
+      'A',
+      'B',
+    ]);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[2]!.headers.get('x-correlation-id'),
+    });
+  });
+
+  it('keeps a fresh continuation after five advancing empty pages', async () => {
+    const { seen } = gateway(
+      ...['A', 'B', 'C', 'D', 'MORE'].map((nextCursor) => ok({ items: [], nextCursor })),
+    );
     expect(await fetchDemands(S)).toEqual({
       kind: 'OK',
       data: { items: [], nextCursor: 'MORE' },
     });
     expect(seen).toHaveLength(DEMAND_LIST_MAX_PAGES);
+    expect(seen.map((call) => new URL(call.url).searchParams.get('cursor'))).toEqual([
+      null,
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+  });
+
+  it('rejects a return to the initial cursor even at the five-page cap', async () => {
+    const { seen } = gateway(
+      ...['B', 'C', 'D', 'E', 'A'].map((nextCursor) => ok({ items: [], nextCursor })),
+    );
+    const result = await fetchDemands(S, { cursor: 'A' });
+    expect(seen).toHaveLength(DEMAND_LIST_MAX_PAGES);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[DEMAND_LIST_MAX_PAGES - 1]!.headers.get('x-correlation-id'),
+    });
   });
 
   it('a page holding another organization’s demand is refused whole — none of it is returned', async () => {
@@ -191,7 +278,8 @@ describe('the list', () => {
 });
 
 describe('one demand, and the aggregation it joined (tenant isolation)', () => {
-  it('reads the demand and the aggregation it names', async () => {
+  it('reads the demand and the aggregation it names with procurement alone', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     const { seen } = gateway(ok(demand()), ok(aggregation()));
     const read = await fetchDemand(S, 'DMR_1');
     expect(read).toEqual({ kind: 'OK', data: demand() });
@@ -200,6 +288,15 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
       '/v1/demand-requests/DMR_1',
       '/v1/aggregations/AGG_1',
     ]);
+  });
+
+  it('rejects a linked READY window below its snapshot even with RFQ disabled', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    gateway(ok(aggregation({ status: 'READY', closedAt: aggregation().closesAt })));
+    expect(await fetchDemandAggregation(S, demand())).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
   });
 
   it('another organization’s demand is absent — the service’s 404 …', async () => {
@@ -217,16 +314,32 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     expect(await fetchDemand(S, 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
   });
 
-  it('an aggregation of another organization, or another id than the demand names, is absent', async () => {
-    gateway(ok(aggregation({ organizationId: 'ORG-OTHER' })));
-    expect(await fetchDemandAggregation(S, demand())).toEqual({ kind: 'NOT_FOUND' });
-    gateway(ok(aggregation({ id: 'AGG_2' })));
-    expect(await fetchDemandAggregation(S, demand())).toEqual({ kind: 'NOT_FOUND' });
+  it.each([
+    { organizationId: 'ORG-OTHER' },
+    { id: 'AGG_2' },
+    { productId: 'PRD_01J00000000000000000000001' },
+  ])('returns no quantities, settings or RFQ for a mismatched aggregation %j', async (fields) => {
+    const issued = aggregation({
+      status: 'RFQ_ISSUED',
+      closedAt: '2026-11-02T08:00:00.000Z',
+      totalQuantity: 125,
+      rfqId: 'RFQ-1',
+      ...fields,
+    });
+    gateway(ok(issued));
+    expect(await fetchDemandAggregation(S, demand())).toStrictEqual({ kind: 'NOT_FOUND' });
   });
 
   it('the same demand read by a session of another organization is absent', async () => {
     gateway(ok(demand()));
     expect(await fetchDemand(session('ORG-OTHER'), 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
+  });
+
+  it('never sends another organization’s demand link to the gateway', async () => {
+    const { seen } = gateway(ok(aggregation()));
+    const foreign = demand({ organizationId: 'ORG-OTHER' });
+    expect(await fetchDemandAggregation(S, foreign)).toStrictEqual({ kind: 'NOT_FOUND' });
+    expect(seen).toHaveLength(0);
   });
 
   it('a required nullable field left out is malformed, never defaulted', async () => {
@@ -246,19 +359,149 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
 describe('the submission', () => {
   const BODY = { productId: 'PRD_01J00000000000000000000000', quantity: 12 };
   const DEADLINE = 1_767_225_600_000;
+  const created = demand({
+    id: 'DMD_01J00000000000000000000001',
+    aggregationId: 'AGG_01J00000000000000000000002',
+  });
+  const pinned = {
+    ...S,
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
+      org_ids: ['ORG-BUYER', 'ORG-OTHER'],
+      org_roles: ['ORG-BUYER:PROCUREMENT_USER', 'ORG-OTHER:PROCUREMENT_USER'],
+      sub: S.subject,
+      rasta_uid: 'USR_1',
+    }),
+  };
+
+  // Known answers shared with procurement's receipt-tag.spec.ts.
+  const receipt = {
+    ...created,
+    receiptTag: '1ea4b62fd2e283b2e8692172dc8e3efc3a16ad4cbd3ad9451d4abc0f2e25a5ec',
+  };
+  const refreshed = { ...pinned, accessToken: pinned.accessToken + '2' };
+
+  it('verifies the procurement withdrawal vector only for the precise command and result', () => {
+    const command = { id: created.id, expectedVersion: 1, reason: 'نیاز برطرف شده است' };
+    const result = {
+      ...created,
+      status: 'WITHDRAWN' as const,
+      withdrawnAt: '2026-11-01T08:05:00.000Z',
+      withdrawReason: command.reason,
+      version: 2,
+      receiptTag: 'd47984bcbcd9026b35021d9826e9f34a584b8464918e2f8032029d10902a9894',
+    };
+    const verify = (change: Partial<typeof command>): boolean =>
+      matchesDemandReceipt(pinned, 'sub-key-0001', result, { ...command, ...change });
+    expect(verify({})).toBe(true);
+    expect(verify({ id: 'DMD_other' })).toBe(false);
+    expect(verify({ expectedVersion: 2 })).toBe(false);
+    expect(verify({ reason: 'another reason' })).toBe(false);
+    expect(matchesDemandReceipt(pinned, 'sub-key-0001', result)).toBe(false);
+  });
 
   it('posts the body with the submission id as the Idempotency-Key', async () => {
-    const { impl, seen } = gateway({ status: 201, body: demand() });
-    expect(await submitDemand(S, BODY, 'sub-key-0001', DEADLINE, impl)).toMatchObject({
+    const { impl, seen } = gateway({ status: 201, body: receipt });
+    expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
       kind: 'CREATED',
-      data: { id: 'DMR_1' },
+      data: { id: created.id },
+      correlationId: expect.any(String),
     });
+    expect(seen[0]!.headers.get('x-organization-id')).toBe('ORG-BUYER');
     expect(seen[0]!.method).toBe('POST');
     expect(new URL(seen[0]!.url).pathname).toBe('/v1/demand-requests');
     expect(seen[0]!.body).toEqual(BODY);
     expect(seen[0]!.headers.get('idempotency-key')).toBe('sub-key-0001');
     // The stored deadline goes with it: procurement-service refuses it on its own clock (FU-156).
     expect(seen[0]!.headers.get('idempotency-replay-deadline')).toBe(String(DEADLINE));
+  });
+
+  it.each([
+    ['key', pinned, 'sub-key-0002'],
+    ['subject', { ...pinned, subject: 'user-2' }, 'sub-key-0001'],
+    ['credential', refreshed, 'sub-key-0001'],
+    [
+      'buyer',
+      {
+        ...pinned,
+        subject: 'user-2',
+        accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+          sub: 'user-2',
+          rasta_uid: 'USR_2',
+        }),
+      },
+      'sub-key-0001',
+    ],
+  ] as const)('rejects a valid receipt crossed to another %s', async (_label, caller, key) => {
+    const { impl } = gateway({ status: 201, body: receipt });
+    expect(await submitDemand(caller, BODY, key, DEADLINE, impl)).toStrictEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('accepts the same creation reauthenticated after a token refresh', async () => {
+    const { impl } = gateway({
+      status: 201,
+      body: {
+        ...created,
+        receiptTag: 'c15571db57afc41bcb3ae4249fef3f6ca9082c1e4f226093832a998cf7c77785',
+      },
+    });
+    expect(await submitDemand(refreshed, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+      kind: 'CREATED',
+      data: { id: created.id },
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('rejects a relabelled receipt even when tenant and terms match the new request', async () => {
+    const other = { ...pinned, organizationId: 'ORG-OTHER' };
+    const changed = { ...BODY, note: 'نیاز فوری' };
+    for (const [caller, body] of [
+      [other, BODY],
+      [pinned, changed],
+    ] as const) {
+      const { impl } = gateway({
+        status: 201,
+        body: { ...receipt, ...body, organizationId: caller.organizationId },
+      });
+      expect(await submitDemand(caller, body, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    }
+  });
+
+  it.each([
+    { receiptTag: undefined },
+    { receiptTag: 'bad' },
+    { receiptTag: '0'.repeat(64) },
+    { id: 'DMD_01J00000000000000000000004' },
+    { aggregationId: 'AGG_01J00000000000000000000005' },
+    { submittedAt: '2026-11-01T08:01:00.000Z' },
+    { organizationId: 'ORG-OTHER' },
+    { productId: 'PRD_01J00000000000000000000003' },
+    { quantity: BODY.quantity + 1 },
+    { note: 'یادداشت دیگری' },
+    { note: undefined },
+    { status: 'WITHDRAWN' },
+    { withdrawnAt: created.submittedAt },
+    { withdrawReason: 'انصراف از درخواست' },
+    { version: 2 },
+    { submittedAt: 'invalid' },
+    { id: '   ' },
+    { id: 'DMD_1' },
+    { id: created.aggregationId },
+    { id: `${created.id}/other` },
+    { aggregationId: ' ' },
+    { aggregationId: 'AGG_1' },
+    { aggregationId: created.id },
+  ])('keeps a mismatched creation response private and unconfirmed (%p)', async (change) => {
+    const { impl } = gateway({ status: 201, body: { ...receipt, ...change } });
+    expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
   });
 
   it.each(Object.entries(DEMAND_REFUSAL_MESSAGES))(

@@ -29,6 +29,8 @@ export const TENANT_SCOPED_MODELS = [
   'DemandAggregation',
   'DemandRequest',
   'IdempotencyKey',
+  'PurchaseOrderPolicy',
+  'PurchaseOrderPolicyAudit',
   'Quotation',
   'QuotationReceipt',
   'Rfq',

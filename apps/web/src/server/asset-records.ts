@@ -1,10 +1,12 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { amountMinorSchema, legacyParse } from '@rasta/contracts';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import {
-  insurancePolicyReceiptProof,
-  insurancePolicyReceiptProofSchema,
-  legacyParse,
-} from '@rasta/contracts';
+  insuranceComparisonSchema,
+  type InsuranceComparison,
+} from '@rasta/contracts/dist/common/insurance-quotes';
 
 import {
   POLICY_COVERAGES,
@@ -155,17 +157,24 @@ export function openAssetRecordBaseline(
 // Reads
 // ---------------------------------------------------------------------------
 
+// Bound canonical digits before the contract's BigInt check. Keep exact strings for formatMoney.
+const policyAmount = z
+  .string()
+  .regex(/^(0|[1-9]\d{0,18})$/)
+  .pipe(amountMinorSchema)
+  .nullable()
+  .prefault(null);
+
 const policySchema = z.object({
   id: z.string(),
   policyNumber: z.string(),
   insurerName: z.string(),
   coverage: z.string(),
-  /** Minor units as a string — a rial amount does not survive a JSON number. */
-  premiumMinor: z.string().nullable().prefault(null),
-  insuredValueMinor: z.string().nullable().prefault(null),
+  premiumMinor: policyAmount,
+  insuredValueMinor: policyAmount,
   validFrom: renderableDate,
   validTo: renderableDate,
-  status: z.string(),
+  status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
   daysUntilExpiry: z.number().int(),
 });
 
@@ -184,10 +193,38 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
-export function fetchInsurancePolicies(
+// ADR-046. Read the server clock at validation time, including on requests spanning midnight.
+export function insuranceComparisonSchemaFor(clock: () => Date): typeof insuranceComparisonSchema {
+  return insuranceComparisonSchema.refine(({ window }) => {
+    const tomorrow = new Date(clock());
+    return Date.parse(window.validFrom) === tomorrow.setUTCHours(24, 0, 0, 0);
+  });
+}
+
+function insuranceEnabled(): boolean {
+  return (
+    parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules.includes('insurance') ===
+    true
+  );
+}
+
+export async function fetchInsuranceQuotes(
   session: WebSession,
   assetId: string,
-): Promise<ReadResult<InsurancePolicySummary[]>> {
+): Promise<ReadResult<InsuranceComparison> | undefined> {
+  if (!insuranceEnabled()) return undefined;
+  return readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes`,
+    insuranceComparisonSchemaFor(() => new Date()),
+  );
+}
+
+export async function fetchInsurancePolicies(
+  session: WebSession,
+  assetId: string,
+): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
+  if (!insuranceEnabled()) return undefined;
   // The id goes in a path segment, so it is encoded rather than interpolated.
   return readFromGateway(
     session,
@@ -551,40 +588,6 @@ const recordFields = {
 
 // The forms already produce UTC instants and exact decimal rial strings. Require
 // explicit nulls for omitted inputs, even where the list reader tolerates omissions.
-function policyConfirmation(
-  session: WebSession,
-  assetId: string,
-  submissionId: string,
-  body: RecordPolicyBody,
-): z.ZodType<WrittenRecord> {
-  const organizationId = actingOrganizationId(session);
-  return z
-    .strictObject({
-      ...recordFields,
-      policyNumber: z.literal(canonicalAssetIdentifier(body.policyNumber)),
-      insurerName: z.literal(canonicalAssetIdentifier(body.insurerName)),
-      coverage: z.literal(body.coverage),
-      premiumMinor: z.literal(body.premiumMinor ?? null),
-      insuredValueMinor: z.literal(body.insuredValueMinor ?? null),
-      validFrom: z.literal(body.validFrom),
-      validTo: z.literal(body.validTo),
-      status: z.literal('ACTIVE'),
-      receiptProof: insurancePolicyReceiptProofSchema,
-    })
-    .refine((receipt) => {
-      if (organizationId === null) return false;
-      const expected = insurancePolicyReceiptProof(
-        createHmac,
-        session.accessToken,
-        { organizationId, assetId, idempotencyKey: submissionId },
-        receipt,
-      );
-      const actual = Buffer.from(receipt.receiptProof);
-      return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
-    })
-    .transform(({ id }) => ({ id }));
-}
-
 function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRecord> {
   // Certificate numbers keep their submitted digits in asset-service.
   return z
@@ -600,14 +603,43 @@ function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRe
     .transform(({ id }) => ({ id }));
 }
 
+function policyReceiptSchema(
+  session: WebSession,
+  assetId: string,
+  body: RecordPolicyBody,
+  submissionId: string,
+): z.ZodType<WrittenRecord> {
+  // Compare the stored values without changing the original, replayable request.
+  // Unlike the read view, a receipt must explicitly account for both amounts.
+  const organizationId = actingOrganizationId(session);
+  if (organizationId === null) return z.never();
+  return scopedPolicyReceiptSchema(
+    organizationId,
+    assetId,
+    submissionId,
+    session.accessToken,
+  )
+    .refine(
+      (receipt) =>
+        receipt.policyNumber === canonicalAssetIdentifier(body.policyNumber) &&
+        receipt.insurerName === canonicalAssetIdentifier(body.insurerName) &&
+        receipt.coverage === body.coverage &&
+        receipt.validFrom === body.validFrom &&
+        receipt.validTo === body.validTo &&
+        receipt.premiumMinor === (body.premiumMinor ?? null) &&
+        receipt.insuredValueMinor === (body.insuredValueMinor ?? null),
+    )
+    .transform(({ id }) => ({ id }));
+}
+
 function post<F extends string>(
   session: WebSession,
   assetId: string,
   collection: 'insurance-policies' | 'inspections',
   body: object,
   submissionId: string,
-  schema: z.ZodType<WrittenRecord>,
   mapping: FieldMapping<F>,
+  schema: z.ZodType<WrittenRecord>,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenRecord, F>> {
   return writeThroughGateway(session, {
@@ -623,23 +655,25 @@ function post<F extends string>(
   });
 }
 
-export const recordInsurancePolicy = (
+export async function recordInsurancePolicy(
   session: WebSession,
   assetId: string,
   body: RecordPolicyBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenRecord, RecordPolicyField>> =>
-  post(
+): Promise<WriteResult<WrittenRecord, RecordPolicyField>> {
+  if (!insuranceEnabled()) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+  return post(
     session,
     assetId,
     'insurance-policies',
     body,
     submissionId,
-    policyConfirmation(session, assetId, submissionId, body),
     RECORD_POLICY_FIELD_MAPPING,
+    policyReceiptSchema(session, assetId, body, submissionId),
     fetchImpl,
   );
+}
 
 export const recordInspection = (
   session: WebSession,
@@ -654,7 +688,7 @@ export const recordInspection = (
     'inspections',
     body,
     submissionId,
-    inspectionConfirmation(body),
     RECORD_INSPECTION_FIELD_MAPPING,
+    inspectionConfirmation(body),
     fetchImpl,
   );

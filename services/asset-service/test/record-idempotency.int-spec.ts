@@ -9,6 +9,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
@@ -167,7 +168,10 @@ describe('recording an insurance policy, an inspection or a document reference u
         sourceEvent: 'itest',
       });
     }
-    const insurance = new InsuranceService(repository, assets, 30);
+    const insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     const store = new IdempotencyStore(prisma, {
       ASSET_IDEMPOTENCY_TTL_HOURS: 24,
       ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
@@ -258,12 +262,13 @@ describe('recording an insurance policy, an inspection or a document reference u
     org?: string;
     user?: string;
     roles?: string;
+    credential?: string;
   }
 
   const post = (path: string, body: object, key: string | undefined, caller: Caller = {}) => {
     let req = request(http.getHttpServer())
       .post(path)
-      .set('Authorization', 'Bearer synthetic-record-test')
+      .set('Authorization', `Bearer ${caller.credential ?? 'synthetic-record-test'}`)
       .send(body);
     if (key !== undefined) req = req.set('Idempotency-Key', key);
     if (caller.org) req = req.set('x-test-org', caller.org);
@@ -346,6 +351,59 @@ describe('recording an insurance policy, an inspection or a document reference u
     message: body.message,
     details: body.details,
     fields: Object.keys(body).sort(),
+  });
+
+  it('refreshes only the proof on retry and refuses a one-rial change under the same key', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY({ premiumMinor: '9007199254740993' });
+    const original = { credential: 'synthetic-original' };
+    const renewed = { credential: 'synthetic-renewed' };
+    const first = await post(path, body, k, original).expect(201);
+    const retry = await post(path, body, k, renewed).expect(201);
+    const { receiptProof, ...view } = scopedPolicyReceiptSchema(
+      org.a,
+      assetId,
+      k,
+      original.credential,
+    ).parse(first.body);
+    const schema = scopedPolicyReceiptSchema(org.a, assetId, k, renewed.credential);
+    expect(schema.safeParse(first.body).success).toBe(false);
+    const replay = schema.parse(retry.body);
+    expect(replay.receiptProof).not.toBe(receiptProof);
+    expect(replay).toMatchObject(view);
+    const changed = await post(
+      path,
+      { ...body, premiumMinor: '9007199254740992' },
+      k,
+      renewed,
+    ).expect(409);
+    expect(changed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(changed.text).not.toMatch(/900719925474099|synthetic|receiptProof/);
+    expect(await rows(route, assetId)).toEqual([view.id]);
+    expect(await events(route, assetId)).toEqual({ [route.recordedEvent]: 1 });
+    expect(await timeline(assetId, route.recordedEvent)).toBe(1);
+  });
+
+  it('refuses to sign altered remaining days without replaying the policy write', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY();
+    const first = await post(path, body, k).expect(201);
+    const before = await footprint(route);
+    const updated = await prisma.client.$executeRaw`
+      UPDATE idempotency_key SET response_body = jsonb_set(response_body, '{daysUntilExpiry}', '9999999'::jsonb)
+      WHERE organization_id = ${org.a} AND endpoint = ${RECORD_POLICY_ENDPOINT}
+        AND key = ${k} AND state = 'COMPLETED'`;
+    expect(updated).toBe(1);
+    const refused = await post(path, body, k, { credential: 'synthetic-renewed' }).expect(503);
+    expect(refused.text).not.toMatch(/9999999|synthetic|receiptProof|recordedAt/);
+    expect(await footprint(route)).toEqual(before);
+    expect(await rows(route, assetId)).toEqual([first.body.id]);
   });
 
   describe.each(ROUTES)('$name', (route) => {
@@ -576,9 +634,18 @@ describe('recording an insurance policy, an inspection or a document reference u
     const { receiptProof, ...snapshot } = first.body;
     expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const before = await footprint(route);
+    const stored = await asActor(manager, () =>
+      prisma.client.idempotencyKey.findFirstOrThrow({
+        where: { organizationId: org.a, endpoint: RECORD_POLICY_ENDPOINT, key: k, state: 'COMPLETED' },
+        select: { responseBody: true },
+      }),
+    );
+    expect(stored.responseBody).toEqual({ ...snapshot, recordedAt: expect.any(String) });
+    const recorded = stored.responseBody as Record<string, string | number | null>;
     for (const data of [
-      { responseBody: { ...snapshot, daysUntilExpiry: 999999 } },
-      { responseBody: snapshot, claimToken: 'legacy-claim-token' },
+      { responseBody: { ...recorded, daysUntilExpiry: 999999 } },
+      { responseBody: snapshot },
+      { responseBody: recorded, claimToken: 'legacy-claim-token' },
     ]) {
       const changed = await asActor(manager, () =>
         prisma.client.idempotencyKey.updateMany({

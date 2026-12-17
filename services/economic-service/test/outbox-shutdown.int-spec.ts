@@ -31,11 +31,11 @@ import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaOutboxStore } from '../src/outbox/outbox.store';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authority.consumer';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
 import type { SourceFacts } from '../src/provenance/source-facts.client';
-import { LegacyRewardService } from './legacy-rewards.fixture';
-import { RewardService } from '../src/reward/reward.service';
 import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 
 /**

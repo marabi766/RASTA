@@ -60,13 +60,16 @@ describe('the policies', () => {
 
   it.each([
     ['current', '2027-01-10T08:00:00.000Z', 'CURRENT', 'معتبر'],
+    ['at start', policy().validFrom, 'CURRENT', 'معتبر'],
+    ['at end', policy().validTo, 'EXPIRED', 'منقضی'],
     ['expired', '2028-01-10T08:00:00.000Z', 'EXPIRED', 'منقضی'],
     ['future', '2026-06-01T08:00:00.000Z', 'FUTURE', 'هنوز آغاز نشده'],
-  ])('judges a %s policy against the clock it was handed', (_name, now, window, label) => {
+  ])('judges an ACTIVE policy (%s) against the supplied clock', (_name, now, window, label) => {
     render(<AssetRecords policies={ok([policy()])} inspections={ok([])} now={new Date(now)} />);
     const item = screen.getByTestId('policy-list').querySelector('li')!;
     expect(item).toHaveAttribute('data-window', window);
     expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(/روز مانده/.test(item.textContent ?? '')).toBe(window === 'CURRENT');
   });
 
   it('does not use the machine’s clock: a clock far in the future changes nothing', () => {
@@ -82,15 +85,26 @@ describe('the policies', () => {
     }
   });
 
-  it('says a cancelled policy is cancelled, whatever its dates say', () => {
-    render(
-      <AssetRecords
-        policies={ok([policy({ status: 'CANCELLED' })])}
-        inspections={ok([])}
-        now={NOW}
-      />,
-    );
-    expect(within(screen.getByTestId('policy-list')).getByText('لغوشده')).toBeInTheDocument();
+  it.each([
+    ['CANCELLED', 'لغوشده'],
+    ['EXPIRED', 'منقضی'],
+  ] as const)('honours %s even when the policy dates are current', (status, label) => {
+    render(<AssetRecords policies={ok([policy({ status })])} inspections={ok([])} now={NOW} />);
+    const item = within(screen.getByTestId('policy-list')).getByRole('listitem');
+    expect(item).toHaveAttribute('data-window', status);
+    expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/معتبر|روز مانده|امروز منقضی می‌شود|روز از انقضا گذشته/);
+  });
+
+  it('renders both rial amounts exactly beyond the safe integer range', () => {
+    const large = policy({
+      premiumMinor: '9007199254740993',
+      insuredValueMinor: '9223372036854775807',
+    });
+    render(<AssetRecords policies={ok([large])} inspections={ok([])} now={NOW} />);
+    const list = screen.getByTestId('policy-list');
+    expect(list).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+    expect(list).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
   });
 
   it('leaves out an amount the policy does not have', () => {
@@ -214,6 +228,24 @@ describe('when a read does not come back', () => {
 });
 
 describe('the forms', () => {
+  it('keeps inspections available without rendering disabled insurance or stale forms', () => {
+    render(
+      <AssetRecords
+        policies={undefined}
+        quotes={{ kind: 'MALFORMED', correlationId: 'stale' }}
+        inspections={ok([inspection()])}
+        now={NOW}
+        policyForm={<p>policy-form-slot</p>}
+        inspectionForm={<p>inspection-form-slot</p>}
+      />,
+    );
+    expect(screen.queryByText('بیمه‌نامه‌ها')).not.toBeInTheDocument();
+    expect(screen.queryByText('مقایسهٔ آزمایشی بیمه')).not.toBeInTheDocument();
+    expect(screen.queryByText('policy-form-slot')).not.toBeInTheDocument();
+    expect(screen.getByText('inspection-form-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('inspection-list')).toBeInTheDocument();
+  });
+
   it('draws the forms it was handed, each in its own section', () => {
     render(
       <AssetRecords
@@ -277,5 +309,69 @@ describe('stored inspection text with a bidi override (#220)', () => {
     expect(container.textContent).not.toContain(RLO);
     const isolated = [...container.querySelectorAll('bdi')].map((bdi) => bdi.textContent);
     expect(isolated).toEqual(expect.arrayContaining(['INSP-4471', 'لاستیکها فرسوده‌اند']));
+  });
+});
+
+describe('fixture comparison', () => {
+  const comparison = {
+    source: 'FIXTURE',
+    window: {
+      coverage: 'THIRD_PARTY',
+      validFrom: '2027-01-11T00:00:00Z',
+      validTo: '2028-01-11T00:00:00Z',
+    },
+    offers: {
+      sampleA: {
+        status: 'AVAILABLE',
+        currency: 'IRR',
+        premiumMinor: '9223372036854775807',
+        deductibleMinor: '0',
+      },
+      sampleB: { status: 'UNAVAILABLE' },
+    },
+  } as const;
+  const title = 'مقایسهٔ آزمایشی بیمه';
+
+  it('labels fixtures, shows exact rials and offers no transaction', async () => {
+    const { container } = render(
+      <AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={ok(comparison)} />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByText(/همهٔ نام‌ها و مبالغ نمونه‌اند/)).toBeInTheDocument();
+    expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByText('پیشنهاد در دسترس نیست.')).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each(['FORBIDDEN', 'NOT_FOUND'] as const)('hides the section for %s', (kind) => {
+    render(<AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={{ kind }} />);
+    expect(screen.queryByText(title)).toBeNull();
+  });
+
+  it.each([
+    ['already started', new Date(comparison.window.validFrom), comparison.window],
+    ['one hour', NOW, { ...comparison.window, validTo: '2027-01-11T01:00:00Z' }],
+    ['extended', NOW, { ...comparison.window, validTo: '2028-01-12T00:00:00Z' }],
+    [
+      'shifted',
+      NOW,
+      { ...comparison.window, validFrom: '2027-01-11T01:00:00Z', validTo: '2028-01-11T01:00:00Z' },
+    ],
+    ['too early to quote', new Date('2027-01-09T23:59:59.999Z'), comparison.window],
+  ] as const)('withholds both samples for an invalid window (%s)', (_, now, window) => {
+    render(
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={now}
+        quotes={ok({ ...comparison, window })}
+      />,
+    );
+    expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/بیمه‌گر نمونه/)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
   });
 });

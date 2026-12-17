@@ -1,10 +1,13 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { feedbackFor } from '@/test/release-query';
 import { RELEASE_FIELD } from '@/lib/release-messages';
 import { CSRF_FIELD } from '@/server/csrf';
+import type * as DemandCommands from '@/server/demand-commands';
+import type * as DemandActions from './demand-actions';
 import {
   DEMAND_SUBMIT_UNRESOLVED,
   demandReplayWindowSeconds,
@@ -25,6 +28,7 @@ import {
   UnresolvedStoreUnavailable,
   type UnresolvedStore,
 } from '@/server/unresolved-request-store';
+import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import {
@@ -35,7 +39,7 @@ import {
 
 /**
  * The demand form's write path: the order is the assertion (session, CSRF,
- * submission id, signed deadline, form, reservation, gateway), each refusal
+ * pinned demand grant, submission id, signed deadline, form, reservation, gateway), each refusal
  * proves nothing was sent, the submission id travels as the Idempotency-Key, and
  * an unconfirmed submission holds the slot on the server until it is resolved or
  * knowingly released (checklist A, B 3).
@@ -44,9 +48,9 @@ import {
 const currentSession = jest.fn();
 const submitDemand = jest.fn();
 // The real sender, for the cases that must go through the shared writer's classification.
-const { submitDemand: realSubmitDemand } = jest.requireActual(
+const { submitDemand: realSubmitDemand } = jest.requireActual<typeof DemandCommands>(
   '@/server/demand-commands',
-) as typeof import('@/server/demand-commands');
+);
 /** The real writer answering `status` with `body` (none: an empty response). */
 const answeredWith =
   (status: number, body?: unknown) =>
@@ -73,6 +77,7 @@ jest.mock('@/server/demand-commands', () => {
 });
 
 Object.assign(process.env, {
+  WEB_PROCUREMENT_DEMAND_ROLES: 'PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -82,13 +87,16 @@ Object.assign(process.env, {
 
 const { releaseUnresolvedDemand, submitDemandRequest } =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./demand-actions') as typeof import('./demand-actions');
+  require('./demand-actions') as typeof DemandActions;
 
 const SESSION = {
   subject: 'user-1',
   username: 'buyer',
   organizationId: 'ORG-BUYER',
-  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER']),
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+    sub: 'user-1',
+    rasta_uid: 'USR_1',
+  }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
@@ -138,6 +146,7 @@ async function sendAndLose(fields = VALID) {
 }
 
 beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   currentSession.mockResolvedValue(SESSION);
   submitDemand.mockReset();
   submitDemand.mockResolvedValue(CREATED);
@@ -145,6 +154,67 @@ beforeEach(() => {
   useUnresolvedStore(memoryUnresolvedStore());
 });
 afterEach(() => jest.restoreAllMocks());
+
+describe.each([
+  {
+    change: 'procurement is disabled',
+    revoke: () => {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+        provinceId: 'test',
+        modules: ['parts'],
+      });
+    },
+  },
+  {
+    change: 'only another organization retains the demand role',
+    revoke: () => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER'], {
+          org_ids: [SESSION.organizationId, 'ORG-SECOND'],
+          org_roles: [`${SESSION.organizationId}:DRIVER`, 'ORG-SECOND:PROCUREMENT_USER'],
+        }),
+      });
+    },
+  },
+])('signed submissions after $change', ({ revoke }) => {
+  it('refuses a fresh form before reservation or dispatch', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const reserve = jest.spyOn(store, 'reserve');
+    const form = formData();
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
+  it('leaves the hold untouched until the same retry is authorized again', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const form = await sendAndLose();
+    const pending = await heldRequest();
+    const reserve = jest.spyOn(store, 'reserve');
+    const settle = jest.spyOn(store, 'settle');
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+    expect(await heldRequest()).toEqual(pending);
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    currentSession.mockResolvedValue(SESSION);
+    submitDemand.mockResolvedValue(CREATED);
+    await expect(submit(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(submitDemand).toHaveBeenCalledTimes(2);
+    expect(submitDemand.mock.calls[1]).toEqual(submitDemand.mock.calls[0]);
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+});
 
 describe('what is refused before anything is sent', () => {
   it.each([
@@ -211,6 +281,75 @@ describe('what is sent', () => {
     expect(url.pathname).toBe('/procurement/demands/DMR_1');
     expect(readFlash(SESSION, url.searchParams.get('flash'), 'DMR_1', ['submitted'])).toBe(
       'submitted',
+    );
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
+  it('holds the same key through mismatched fresh and replay answers until the creation matches', async () => {
+    const created = {
+      id: 'DMD_01J00000000000000000000001',
+      organizationId: SESSION.organizationId,
+      productId: PRODUCT,
+      quantity: 12,
+      note: 'نیاز فوری',
+      aggregationId: 'AGG_01J00000000000000000000002',
+      status: 'SUBMITTED',
+      submittedAt: '2026-11-01T08:00:00.000Z',
+      withdrawnAt: null,
+      withdrawReason: null,
+      version: 1,
+    };
+    const form = formData({ ...VALID, note: created.note });
+    const key = String(form.get(SUBMISSION_FIELD));
+    const signingKey = createHmac('sha256', SESSION.accessToken)
+      .update('demand-submission-receipt:v1')
+      .digest();
+    const receipt = (buyer: string, submissionId: string) => ({
+      ...created,
+      receiptTag: createHmac('sha256', signingKey)
+        .update(
+          JSON.stringify([
+            buyer,
+            SESSION.subject,
+            created.organizationId,
+            submissionId,
+            created.id,
+            created.productId,
+            created.quantity,
+            created.note,
+            created.aggregationId,
+            created.status,
+            created.submittedAt,
+            created.withdrawnAt,
+            created.withdrawReason,
+            created.version,
+          ]),
+        )
+        .digest('hex'),
+    });
+    const correct = receipt('USR_1', key);
+    const wrong = [
+      receipt('USR_1', mintSubmissionId(SESSION)),
+      receipt('USR_2', key),
+      created,
+      { ...correct, organizationId: 'ORG-OTHER' },
+      { ...correct, note: null },
+    ];
+    for (const response of wrong) submitDemand.mockImplementationOnce(answeredWith(201, response));
+    submitDemand.mockImplementationOnce(answeredWith(201, correct));
+
+    for (let attempt = 0; attempt < wrong.length; attempt++) {
+      expect(await submit(form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+      expect((await heldRequest()).key).toBe(key);
+      expect(redirect).not.toHaveBeenCalled();
+    }
+    await expect(submit(form)).rejects.toThrow(`NEXT_REDIRECT:/procurement/demands/${created.id}`);
+    const deadline = submitDemand.mock.calls[0]![3];
+    expect(submitDemand.mock.calls.map((call) => call.slice(2))).toEqual(
+      Array.from({ length: wrong.length + 1 }, () => [key, deadline]),
     );
     expect(await held()).toEqual({ kind: 'NONE' });
   });

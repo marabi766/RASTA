@@ -132,7 +132,10 @@ describe('insurance re-projection command (Q-101)', () => {
     owner = new PrismaService(ownerDatabaseUrl());
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners());
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     for (const organizationId of [org.a, org.b, rollout]) {
       await repository.upsertOrganizationRef({
         id: organizationId,

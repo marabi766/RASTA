@@ -1,0 +1,236 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { toPersianDigits } from '@/lib/format';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
+import type { IssueFields, IssueResult } from '@/server/rfq-issue';
+import {
+  Alert,
+  Button,
+  ButtonLink,
+  Field,
+  Identifier,
+  JalaliDateInput,
+  controlClassName,
+} from '@/ui';
+import { submitRfqIssue } from './issue-actions';
+
+function Criterion({ index, remove }: { index: number; remove?: () => void }): React.JSX.Element {
+  const number = toPersianDigits(String(index + 1));
+  return (
+    <fieldset className="grid gap-3 rounded-lg border border-border p-4 sm:grid-cols-2">
+      <legend className="px-2 font-medium">معیار {number}</legend>
+      <Field
+        label="کد معیار"
+        hint="حروف لاتین یا عدد، با امکان استفاده از نقطه، خط تیره و زیرخط پس از نویسه اول"
+        required
+      >
+        {(control) => (
+          <input
+            {...control}
+            name={`code.${index}`}
+            className={controlClassName}
+            dir="ltr"
+            maxLength={50}
+            required
+          />
+        )}
+      </Field>
+      <Field label="عنوان معیار" hint="حداکثر ۲۰۰ نویسه" required>
+        {(control) => (
+          <input {...control} name={`label.${index}`} className={controlClassName} required />
+        )}
+      </Field>
+      <Field label="روش امتیازدهی" required>
+        {(control) => (
+          <select
+            {...control}
+            className={controlClassName}
+            name={`scoringMethod.${index}`}
+            required
+          >
+            <option value="">انتخاب کنید</option>
+            {['MANUAL_SCORE', 'PASS_FAIL'].map((method) => (
+              <option key={method} value={method}>
+                {scoringMethodLabel(method)}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <Field
+        label="حداکثر امتیاز"
+        hint="عدد صحیح از ۱ تا ۱٬۰۰۰٬۰۰۰ و برای قبول یا رد فقط ۱"
+        required
+      >
+        {(control) => (
+          <input
+            {...control}
+            name={`maxScore.${index}`}
+            className={controlClassName}
+            inputMode="numeric"
+            required
+          />
+        )}
+      </Field>
+      <Field label="وزن به واحد پایه" hint="مثلاً ۲۵۰۰ برای ۲۵ درصد" required>
+        {(control) => (
+          <input
+            {...control}
+            name={`weightBp.${index}`}
+            className={controlClassName}
+            inputMode="numeric"
+            required
+          />
+        )}
+      </Field>
+      {remove && (
+        <div className="self-center">
+          <Button type="button" tone="quiet" onClick={remove}>
+            حذف معیار {number}
+          </Button>
+        </div>
+      )}
+    </fieldset>
+  );
+}
+
+export function IssueForm({
+  fields,
+  onLockChange,
+  natures,
+  maxCriteria,
+}: {
+  fields: IssueFields;
+  onLockChange?: (state: 'pending' | 'locked' | null) => void;
+  natures: readonly string[];
+  maxCriteria: number;
+}): React.JSX.Element {
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
+  const [rows, setRows] = useState([0]);
+  const next = useRef(1);
+  const [result, setResult] = useState<IssueResult | null>(null);
+  const [pending, setPending] = useState(false);
+  const sending = useRef(false);
+  const held = useRef<FormData | null>(null);
+  const retry = result?.kind === 'UNCONFIRMED' ? result : null;
+  async function send(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (!ready || sending.current) return;
+    const post = held.current ?? new FormData(event.currentTarget);
+    sending.current = true;
+    setPending(true);
+    onLockChange?.('pending');
+    try {
+      const response = await submitRfqIssue(retry, post);
+      held.current = response.kind === 'UNCONFIRMED' ? post : null;
+      setResult(response);
+      onLockChange?.(response.kind === 'INVALID' ? null : 'locked');
+    } catch {
+      onLockChange?.('locked');
+      held.current = post;
+      setResult(retry ?? { kind: 'UNCONFIRMED', correlationId: '-' });
+    } finally {
+      sending.current = false;
+      setPending(false);
+    }
+  }
+
+  if (result?.kind === 'CONFIRMED')
+    return (
+      <div className="flex flex-col items-start gap-3">
+        <Alert tone="success">صدور استعلام تأیید شد.</Alert>
+        <ButtonLink href={result.href}>مشاهده استعلام</ButtonLink>
+      </div>
+    );
+  if (result?.kind === 'REFUSED')
+    return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
+  if (result?.kind === 'RELOAD') return <Alert tone="danger">{result.message}</Alert>;
+  return (
+    <form
+      dir="rtl"
+      method="post"
+      onSubmit={send}
+      autoComplete="off"
+      spellCheck={false}
+      className="flex flex-col gap-4"
+    >
+      {!retry && (
+        <fieldset className="flex min-w-0 flex-col gap-4" disabled={!ready || pending}>
+          <input type="hidden" name={CSRF_FIELD} value={fields.csrfToken} />
+          <input type="hidden" name={BASELINE_FIELD} value={fields.baseline} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="ماهیت خرید" required>
+              {(control) => (
+                <select {...control} name="procurementNature" className={controlClassName} required>
+                  <option value="">انتخاب کنید</option>
+                  {natures.map((nature) => (
+                    <option key={nature} value={nature}>
+                      {tenderNatureLabel(nature)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <Field label="مهلت دریافت پیشنهادها به وقت تهران" required>
+              {(control) => (
+                <JalaliDateInput
+                  {...control}
+                  name="quotationClosingAt"
+                  type="datetime-local"
+                  className={controlClassName}
+                  required
+                />
+              )}
+            </Field>
+          </div>
+          <Field
+            label="شناسه سازمان‌های دعوت‌شده"
+            hint="شناسه هر سازمان تأمین‌کننده را در یک سطر بنویسید. صلاحیت تأمین کالا هنگام صدور بررسی می‌شود."
+            required
+          >
+            {(control) => (
+              <textarea
+                {...control}
+                dir="ltr"
+                rows={3}
+                name="invitedSupplierOrganizationIds"
+                className={controlClassName}
+                required
+              />
+            )}
+          </Field>
+          <p>مجموع وزن معیارها باید دقیقاً ۱۰٬۰۰۰ واحد پایه باشد.</p>
+          {rows.map((key, index) => (
+            <Criterion
+              key={key}
+              index={index}
+              remove={rows.length > 1 ? () => setRows(rows.filter((id) => id !== key)) : undefined}
+            />
+          ))}
+          <div>
+            <Button
+              type="button"
+              tone="quiet"
+              disabled={rows.length >= maxCriteria}
+              onClick={() => setRows([...rows, next.current++])}
+            >
+              افزودن معیار
+            </Button>
+          </div>
+        </fieldset>
+      )}
+      {result?.kind === 'INVALID' && <Alert tone="danger">{result.message}</Alert>}
+      {retry && (
+        <Alert tone="warning">
+          نتیجه صدور هنوز تأیید نشده است. فقط همین درخواست را دوباره بررسی کنید یا وضعیت خرید تجمیعی
+          را ببینید. شناسه پیگیری <Identifier>{retry.correlationId}</Identifier>
+        </Alert>
+      )}
+      <Button type="submit" disabled={!ready || pending}>
+        {pending ? 'در حال بررسی…' : retry ? 'بررسی دوباره همین درخواست' : 'صدور استعلام محرمانه'}
+      </Button>
+    </form>
+  );
+}
