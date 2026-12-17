@@ -785,16 +785,25 @@ export class CatalogueService {
     // A missing or foreign ID must never act as a range boundary.
     const start = cursor ? 1 : 0;
     const end = start + limit;
+    const take = end + 1;
     const rows = await this.prisma.client.offer.findMany({
       where: { organizationId, ...(cursor && { id: { lte: cursor } }) },
       orderBy: { id: 'desc' },
-      take: end + 1,
+      take,
     });
     if (cursor && (rows[0]?.id !== cursor || rows[0].organizationId !== organizationId)) {
       throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
     }
-    // The lookahead affects nextCursor even though it is never projected.
-    if (rows.some((row) => row.organizationId !== organizationId)) {
+    // Validate the full sequence before projection, including the anchor and lookahead.
+    if (
+      rows.length > take ||
+      rows.some((row, index) => {
+        const previous = rows[index - 1];
+        return (
+          row.organizationId !== organizationId || (previous !== undefined && row.id >= previous.id)
+        );
+      })
+    ) {
       throw RastaError.internal('Invalid seller offer page');
     }
     const items = rows.slice(start, end).map(toSellerOfferView);
