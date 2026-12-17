@@ -3,8 +3,17 @@ import { loadProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
 
 import { formatMoney, toPersianDigits } from '../src/lib/format';
+import { SUBMISSION_FIELD } from '../src/lib/form-fields';
 import { ORDER_STATUS_LABELS } from '../src/lib/order-fields';
-import { test, expect, type APIRequestContext, type Locator, type Page } from './expect';
+import { OFFER_CHANGED_MESSAGE } from '../src/lib/place-order-fields';
+import {
+  test,
+  expect,
+  type APIRequestContext,
+  type Browser,
+  type Locator,
+  type Page,
+} from './expect';
 import { installLiveSession, type LiveSession } from './live-session';
 
 const FIRST_PRICE = 100_000n;
@@ -12,7 +21,7 @@ const SECOND_PRICE = 125_000n;
 const STOCK = 12;
 const INITIAL_QUANTITY = 2;
 const QUANTITY = 3;
-const TOTAL = (SECOND_PRICE * BigInt(QUANTITY)).toString();
+const REVISED_PRICE = 150_000n;
 
 // As in orders.spec.ts, the disposable stack must have Temporal disabled
 // (ADR-039) and orgAdminB must already be qualified for GOODS_SUPPLY.
@@ -73,14 +82,22 @@ async function publishOffer(
   return published.getByRole('rowheader').innerText();
 }
 
-async function shortenDelivery(page: Page, offerId: string): Promise<void> {
+type Change = 'shorten-delivery' | 'reprice-after-selection';
+
+async function reviseOffer(page: Page, offerId: string, change: Change): Promise<void> {
   // Start without the publication flash so only a new save can satisfy the confirmation.
   await page.goto('/marketplace/offers');
   const row = page.getByRole('row').filter({ hasText: offerId });
   await row.getByText('ویرایش پیشنهاد').click();
-  const delivery = row.locator('input[name="leadTimeDays"]');
-  await expect(delivery).toHaveValue('۷');
-  await delivery.fill('۲');
+  if (change === 'shorten-delivery') {
+    const delivery = row.locator('input[name="leadTimeDays"]');
+    await expect(delivery).toHaveValue('۷');
+    await delivery.fill('۲');
+  } else {
+    const price = row.locator('input[name="unitPriceMinor"]');
+    await expect(price).toHaveValue(toPersianDigits(SECOND_PRICE.toString()));
+    await price.fill(toPersianDigits(REVISED_PRICE.toString()));
+  }
   await row.getByRole('button', { name: 'ذخیره تغییرات' }).click();
   await expect(page.getByText('درخواست شما ثبت شد')).toBeVisible();
   await expect(row).toContainText('منتشرشده');
@@ -138,6 +155,23 @@ test('a buyer changes quantity and orders the second published offer at its refr
   page: buyerPage,
   request,
 }) => {
+  await orderSecondOffer(browser, buyerPage, request, 'shorten-delivery');
+});
+
+test('a stale price creates no order until the buyer reviews and submits the revised offer', async ({
+  browser,
+  page,
+  request,
+}) => {
+  await orderSecondOffer(browser, page, request, 'reprice-after-selection');
+});
+
+async function orderSecondOffer(
+  browser: Browser,
+  buyerPage: Page,
+  request: APIRequestContext,
+  change: Change,
+): Promise<void> {
   test.setTimeout(90_000);
   const gateway = process.env.API_GATEWAY_URL?.replace(/\/+$/, '');
   if (!gateway) throw new Error('The disposable stack requires API_GATEWAY_URL');
@@ -192,7 +226,7 @@ test('a buyer changes quantity and orders the second published offer at its refr
       availableQuantity: z.literal(STOCK),
       version: z.number().int().positive(),
     });
-    const readSecondVersion = async (deliveryDays: number): Promise<number> => {
+    const readSecondVersion = async (deliveryDays: number, price: bigint): Promise<number> => {
       const response = await request.get(
         `${gateway}/v1/products/${encodeURIComponent(productId)}/offers`,
         { headers },
@@ -207,20 +241,22 @@ test('a buyer changes quantity and orders the second published offer at its refr
           }),
           eligible.extend({
             id: z.literal(offerId),
-            unitPriceMinor: z.literal(SECOND_PRICE.toString()),
+            unitPriceMinor: z.literal(price.toString()),
             leadTimeDays: z.literal(deliveryDays),
           }),
         ]),
       });
       return comparison.parse(await response.json()).items[1].version;
     };
-    const originalVersion = await readSecondVersion(7);
-    await shortenDelivery(sellerPage, offerId);
-    await buyerPage.reload();
-    await expect(offer).toHaveAttribute('value', offerId);
-    await expect(offer).toContainText('تحویل ۲ روز — کمینه ۲ — موجودی ۱۲');
-    const revisedVersion = await readSecondVersion(2);
-    expect(revisedVersion).toBeGreaterThan(originalVersion);
+    const originalVersion = await readSecondVersion(7, SECOND_PRICE);
+    const deliveryDays = change === 'shorten-delivery' ? 2 : 7;
+    const days = toPersianDigits(String(deliveryDays));
+    if (change === 'shorten-delivery') {
+      await reviseOffer(sellerPage, offerId, change);
+      await buyerPage.reload();
+      await expect(offer).toHaveAttribute('value', offerId);
+      await expect(offer).toContainText('تحویل ۲ روز — کمینه ۲ — موجودی ۱۲');
+    }
 
     const table = main.getByRole('table', { name: 'فهرست پیشنهادهای تأمین‌کنندگان' });
     const rows = table.locator('tbody').getByRole('row');
@@ -244,18 +280,70 @@ test('a buyer changes quantity and orders the second published offer at its refr
     await expectEstimate(firstRow, FIRST_PRICE, QUANTITY);
     await expectEstimate(secondRow, SECOND_PRICE, QUANTITY);
     await expectEstimate(form, FIRST_PRICE, QUANTITY);
-    await secondRow.getByRole('button', { name: 'انتخاب پیشنهاد با تحویل ۲ روزه' }).click();
+    const chooseSecond = secondRow.getByRole('button', {
+      name: `انتخاب پیشنهاد با تحویل ${days} روزه`,
+    });
+    await chooseSecond.click();
     await expect(select).toHaveValue(offerId);
     await expect(checkoutQuantity).toHaveValue(quantity);
     await expectEstimate(form, SECOND_PRICE, QUANTITY);
     const unitPrice = form.getByText(/^قیمت واحد پیشنهاد:/);
     await expect(unitPrice).toBeVisible();
     await expect(unitPrice).toHaveText(`قیمت واحد پیشنهاد: ${formatMoney(SECOND_PRICE)}`);
-    await expect(form).toContainText('زمان تحویل: ۲ روز');
+    const submit = form.getByRole('button', { name: 'ثبت سفارش', exact: true });
+    const orders = (): Promise<string[]> => buyerOrderIds(request, gateway, buyer, productId);
+    const price = change === 'reprice-after-selection' ? REVISED_PRICE : SECOND_PRICE;
+    const totalMinor = (price * BigInt(QUANTITY)).toString();
+
+    if (change === 'reprice-after-selection') {
+      // Keep the buyer's original document and signed offer intact during the seller edit.
+      await expect(submit).toBeEnabled();
+      expect(await orders()).toEqual([]);
+      await reviseOffer(sellerPage, offerId, change);
+    }
+
+    const revisedVersion = await readSecondVersion(deliveryDays, price);
+    expect(revisedVersion).toBeGreaterThan(originalVersion);
+    if (change === 'reprice-after-selection') {
+      const submission = form.locator(`input[name="${SUBMISSION_FIELD}"]`);
+      const originalSubmission = await submission.inputValue();
+      expect(originalSubmission.length).toBeGreaterThan(0);
+      await expect(select).toHaveValue(offerId);
+      await expectEstimate(form, SECOND_PRICE, QUANTITY);
+      await expect(form).toContainText('به بانک واقعی وصل نیست');
+      await submit.click();
+
+      await expect(main.getByText(OFFER_CHANGED_MESSAGE, { exact: false })).toBeVisible();
+      await expect(form).toHaveCount(0);
+      expect(await orders()).toEqual([]);
+
+      await main.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' }).click();
+      await expect(select).toHaveValue('');
+      await expect(submit).toBeDisabled();
+      const refreshedSubmission = await submission.inputValue();
+      expect(refreshedSubmission.length).toBeGreaterThan(0);
+      expect(refreshedSubmission !== originalSubmission).toBe(true);
+      await expect(offer).toHaveAttribute('value', offerId);
+      await expect(offer).toContainText(formatMoney(price));
+      await comparison.fill(quantity);
+      await expectEstimate(firstRow, FIRST_PRICE, QUANTITY);
+      await expectEstimate(secondRow, price, QUANTITY);
+      await expect(submit).toBeDisabled();
+      expect(await orders()).toEqual([]);
+
+      await chooseSecond.click();
+      await expect(select).toHaveValue(offerId);
+      await expect(checkoutQuantity).toHaveValue(quantity);
+      await expect(unitPrice).toHaveText(`قیمت واحد پیشنهاد: ${formatMoney(price)}`);
+      await expectEstimate(form, price, QUANTITY);
+    }
+
+    await expect(form).toContainText(`زمان تحویل: ${days} روز`);
     await expect(form).toContainText('به بانک واقعی وصل نیست');
     await expect(form).not.toContainText(/پرداخت امن|درگاه/);
-    expect(await buyerOrderIds(request, gateway, buyer, productId)).toEqual([]);
-    await form.getByRole('button', { name: 'ثبت سفارش', exact: true }).click();
+    await expect(submit).toBeEnabled();
+    expect(await orders()).toEqual([]);
+    await submit.click();
 
     await expect(buyerPage).toHaveURL(
       (url) =>
@@ -275,14 +363,14 @@ test('a buyer changes quantity and orders the second published offer at its refr
     await expect(line.getByRole('rowheader').getByText(offerId, { exact: true })).toBeVisible();
     await expect(line.getByRole('cell')).toHaveText([
       quantity,
-      formatMoney(SECOND_PRICE),
-      formatMoney(TOTAL),
+      formatMoney(price),
+      formatMoney(totalMinor),
     ]);
     const total = items.locator('tfoot').getByRole('cell');
     await expect(total).toBeVisible();
-    await expect(total).toHaveText(formatMoney(TOTAL));
+    await expect(total).toHaveText(formatMoney(totalMinor));
 
-    expect(await buyerOrderIds(request, gateway, buyer, productId)).toEqual([orderId]);
+    expect(await orders()).toEqual([orderId]);
     const read = await request.get(`${gateway}/v1/orders/${encodeURIComponent(orderId)}`, {
       headers,
     });
@@ -296,7 +384,7 @@ test('a buyer changes quantity and orders the second published offer at its refr
       buyerOrganizationId: buyer.organizationId,
       supplierOrganizationId: seller.organizationId,
       currency: 'IRR',
-      totalAmountMinor: TOTAL,
+      totalAmountMinor: totalMinor,
       lines: [
         {
           offerId,
@@ -304,13 +392,13 @@ test('a buyer changes quantity and orders the second published offer at its refr
           productId,
           productName: name,
           quantity: QUANTITY,
-          unitPriceMinor: SECOND_PRICE.toString(),
+          unitPriceMinor: price.toString(),
           currency: 'IRR',
-          lineTotalMinor: TOTAL,
+          lineTotalMinor: totalMinor,
         },
       ],
     });
   } finally {
     await sellerContext.close();
   }
-});
+}
