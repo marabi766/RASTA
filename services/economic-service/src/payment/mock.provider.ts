@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import { refundTermsSchema } from './refund-evidence';
+import { hasRefundReference, refundTermsSchema } from './refund-evidence';
 import type {
   AuthorizeRequest,
   AuthorizeResult,
@@ -13,9 +14,19 @@ import type {
   RefundStatusResult,
 } from './provider';
 
-type CapturedPayment = Omit<CaptureRequest, 'idempotencyKey'>;
+type PaymentTerms = Omit<CaptureRequest, 'idempotencyKey'>;
 
-function sameCapture(known: CapturedPayment, request: CapturedPayment): boolean {
+interface MockPayment {
+  terms: PaymentTerms;
+  attempt: string;
+  idempotencyKey: string;
+  instrumentDigest: string;
+  authorization: AuthorizeResult;
+  status: ProviderPaymentStatus;
+  refunds: Map<string, RefundResult>;
+}
+
+function sameTerms(known: PaymentTerms, request: PaymentTerms): boolean {
   return (
     known.paymentIntentId === request.paymentIntentId &&
     known.providerReference === request.providerReference &&
@@ -84,12 +95,10 @@ export class MockPaymentProvider implements PaymentProvider {
    * reconciliation. The durable record of every payment is `payment_intent` in
    * this service's own database.
    */
-  private readonly states = new Map<string, ProviderPaymentStatus>();
-  // A missing capture after restart cannot establish a full refund.
-  private readonly captures = new Map<string, CapturedPayment>();
-
-  /** Refund answers already given, by reference and idempotency key. */
-  private readonly refunds = new Map<string, RefundResult>();
+  private readonly payments = new Map<string, MockPayment>();
+  // An intent cannot acquire a second reference by changing directives.
+  private readonly intents = new Set<string>();
+  private readonly attempts = new Set<string>();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -105,6 +114,17 @@ export class MockPaymentProvider implements PaymentProvider {
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
     await this.delay();
 
+    const { paymentIntentId, organizationId, amountMinor, currency, idempotencyKey, instrument } =
+      request;
+    if (
+      !refundTermsSchema.safeParse(request).success ||
+      !hasRefundReference(paymentIntentId) ||
+      !hasRefundReference(organizationId) ||
+      !hasRefundReference(idempotencyKey) ||
+      (instrument !== undefined && typeof instrument !== 'string')
+    )
+      throw new Error('Authorization attempt mismatch');
+
     // A directive naming a code outside the closed set is refused whole: the
     // instrument is caller-controlled, and a code copied from it would reach
     // the stored reference, `failure_reason`, `PAYMENT_FAILED` and the log —
@@ -112,37 +132,56 @@ export class MockPaymentProvider implements PaymentProvider {
     // (S-09; Codex review of PR #121, finding 4). The reference issued for it
     // carries nothing from the instrument.
     const directives = ['fail', ...CARRIED_DIRECTIVES] as const;
-    if (directives.some((prefix) => directive(request.instrument, prefix) === UNSUPPORTED)) {
-      const plain = this.reference(request.paymentIntentId, undefined);
-      if (!this.captures.has(plain)) this.states.set(plain, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: plain,
-        failureCode: UNSUPPORTED,
-        simulated: true,
-      };
+    const unsupported = directives.some((prefix) => directive(instrument, prefix) === UNSUPPORTED);
+    const providerReference = this.reference(paymentIntentId, unsupported ? undefined : instrument);
+    const terms = { paymentIntentId, providerReference, amountMinor, currency };
+    const attempt = JSON.stringify([organizationId, idempotencyKey]);
+    // Compare retries without retaining the opaque instrument in provider memory.
+    const instrumentDigest = createHash('sha256')
+      .update(JSON.stringify(instrument ?? null))
+      .digest('hex');
+    const known = this.payments.get(providerReference);
+    if (known) {
+      if (
+        !sameTerms(known.terms, terms) ||
+        known.attempt !== attempt ||
+        known.instrumentDigest !== instrumentDigest
+      )
+        throw new Error('Authorization attempt mismatch');
+      return { ...known.authorization };
     }
+    if (this.intents.has(paymentIntentId) || this.attempts.has(attempt))
+      throw new Error('Authorization attempt mismatch');
 
-    const reference = this.reference(request.paymentIntentId, request.instrument);
-    const failure = directive(request.instrument, 'fail');
-
-    if (failure) {
-      if (!this.captures.has(reference)) this.states.set(reference, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: reference,
-        failureCode: failure,
-        simulated: true,
-      };
-    }
-
-    // Authorization retries must never reopen a refunded capture.
-    if (!this.captures.has(reference)) this.states.set(reference, 'AUTHORIZED');
-    return { outcome: 'AUTHORIZED', providerReference: reference, simulated: true };
+    const failure = unsupported ? UNSUPPORTED : directive(instrument, 'fail');
+    const authorization: AuthorizeResult = failure
+      ? { outcome: 'FAILED', providerReference, failureCode: failure, simulated: true }
+      : { outcome: 'AUTHORIZED', providerReference, simulated: true };
+    this.payments.set(providerReference, {
+      terms,
+      attempt,
+      idempotencyKey,
+      instrumentDigest,
+      authorization,
+      status: authorization.outcome,
+      refunds: new Map(),
+    });
+    this.intents.add(paymentIntentId);
+    this.attempts.add(attempt);
+    return { ...authorization };
   }
 
   async capture(request: CaptureRequest): Promise<CaptureResult> {
     await this.delay();
+
+    const payment = this.payments.get(request.providerReference);
+    if (
+      !payment ||
+      payment.authorization.outcome !== 'AUTHORIZED' ||
+      payment.idempotencyKey !== request.idempotencyKey ||
+      !sameTerms(payment.terms, request)
+    )
+      throw new Error('Capture terms mismatch');
 
     // The directive travelled on the authorize call, so it is recovered from
     // the reference the mock issued. Keeping the two calls' behaviour
@@ -150,7 +189,7 @@ export class MockPaymentProvider implements PaymentProvider {
     // thread a flag through the domain.
     const failure = directive(request.providerReference, 'fail-capture');
     if (failure) {
-      this.states.set(request.providerReference, 'FAILED');
+      payment.status = 'FAILED';
       return {
         outcome: 'FAILED',
         providerReference: request.providerReference,
@@ -159,23 +198,8 @@ export class MockPaymentProvider implements PaymentProvider {
       };
     }
 
-    const { paymentIntentId, providerReference, amountMinor, currency } = request;
-    const captured = this.captures.get(providerReference);
-    if (
-      !refundTermsSchema.safeParse(request).success ||
-      (captured && !sameCapture(captured, request))
-    ) {
-      throw new Error('Capture terms mismatch');
-    }
-    if (!captured) {
-      this.captures.set(providerReference, {
-        paymentIntentId,
-        providerReference,
-        amountMinor,
-        currency,
-      });
-      this.states.set(providerReference, 'CAPTURED');
-    }
+    // A replay acknowledges the original capture without reopening a refund.
+    if (payment.status === 'AUTHORIZED') payment.status = 'CAPTURED';
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
@@ -191,17 +215,21 @@ export class MockPaymentProvider implements PaymentProvider {
   async refund(request: RefundRequest): Promise<RefundResult> {
     await this.delay();
 
-    const captured = this.captures.get(request.providerReference);
-    if (!captured || !sameCapture(captured, request)) throw new Error('Refund attempt mismatch');
-    const dedupeKey = `${request.providerReference}\u0000${request.idempotencyKey}`;
-    const replayed = this.refunds.get(dedupeKey);
-    if (replayed) {
-      if (!sameCapture(replayed, request) || replayed.idempotencyKey !== request.idempotencyKey)
-        throw new Error('Refund attempt mismatch');
-      return { ...replayed };
-    }
+    const payment = this.payments.get(request.providerReference);
+    const { idempotencyKey } = request;
+    if (
+      !payment ||
+      (payment.status !== 'CAPTURED' && payment.status !== 'REFUNDED') ||
+      !sameTerms(payment.terms, request) ||
+      (idempotencyKey !== payment.idempotencyKey + ':refund' &&
+        idempotencyKey !== payment.idempotencyKey + ':uncredited')
+    )
+      throw new Error('Refund attempt mismatch');
 
-    const attempt = { ...captured, idempotencyKey: request.idempotencyKey };
+    const replayed = payment.refunds.get(idempotencyKey);
+    if (replayed) return { ...replayed };
+
+    const attempt = { ...payment.terms, idempotencyKey };
     if (directive(request.providerReference, 'hang-refund')) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
@@ -216,7 +244,7 @@ export class MockPaymentProvider implements PaymentProvider {
         failureCode: failure,
         simulated: true,
       };
-    } else if (this.states.get(request.providerReference) === 'REFUNDED') {
+    } else if (payment.status === 'REFUNDED') {
       result = {
         outcome: 'FAILED',
         ...attempt,
@@ -224,14 +252,14 @@ export class MockPaymentProvider implements PaymentProvider {
         simulated: true,
       };
     } else {
-      this.states.set(request.providerReference, 'REFUNDED');
+      payment.status = 'REFUNDED';
       result = {
         outcome: 'REFUNDED',
         ...attempt,
         simulated: true,
       };
     }
-    this.refunds.set(dedupeKey, { ...result });
+    payment.refunds.set(idempotencyKey, { ...result });
     if (directive(request.providerReference, 'lose-refund')) {
       throw new Error('simulated lost provider response');
     }
@@ -247,8 +275,8 @@ export class MockPaymentProvider implements PaymentProvider {
    */
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     await this.delay();
-    const known = this.refunds.get(`${query.providerReference}\u0000${query.idempotencyKey}`);
-    if (known && sameCapture(known, query) && known.idempotencyKey === query.idempotencyKey) {
+    const known = this.payments.get(query.providerReference)?.refunds.get(query.idempotencyKey);
+    if (known && sameTerms(known, query) && known.idempotencyKey === query.idempotencyKey) {
       return {
         paymentIntentId: known.paymentIntentId,
         amountMinor: known.amountMinor,
@@ -266,7 +294,7 @@ export class MockPaymentProvider implements PaymentProvider {
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {
     await this.delay();
-    return this.states.get(providerReference) ?? 'UNKNOWN';
+    return this.payments.get(providerReference)?.status ?? 'UNKNOWN';
   }
 
   /**

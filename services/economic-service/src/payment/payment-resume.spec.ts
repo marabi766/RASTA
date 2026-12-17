@@ -59,7 +59,7 @@ function retry(
     amountMinor: 2500n,
     currency: 'IRR',
     provider: 'mock',
-    providerReference: 'sample-reference',
+    providerReference: 'mock_sample-intent',
     simulated: true,
     requestHash: topUpRequestHash(walletId, 2500n, 'IRR'),
     status,
@@ -686,11 +686,15 @@ describe('immediate refund evidence', () => {
   });
   const declined = {
     outcome: 'FAILED',
-    providerReference: 'sample-reference',
+    providerReference: 'mock_sample-intent',
     failureCode: 'NOT_PERMITTED',
     simulated: true,
   };
-  const refunded = { outcome: 'REFUNDED', providerReference: 'sample-reference', simulated: true };
+  const refunded = {
+    outcome: 'REFUNDED',
+    providerReference: 'mock_sample-intent',
+    simulated: true,
+  };
   it.each([
     null,
     ...[declined, refunded].flatMap((reply) => [
@@ -770,9 +774,10 @@ describe('immediate refund evidence', () => {
     const provider = new MockPaymentProvider();
     const capture = {
       ...identity('refund'),
-      providerReference: 'sample-reference',
+      providerReference: 'mock_sample-intent',
       idempotencyKey: key,
     };
+    await provider.authorize({ ...capture, organizationId });
     await provider.capture(capture);
     f.provider.refund.mockImplementation(provider.refund.bind(provider));
     await expect(f.request()).resolves.toMatchObject({
@@ -784,6 +789,7 @@ describe('immediate refund evidence', () => {
 
     const g = strandedCapture(null);
     const other = new MockPaymentProvider();
+    await other.authorize({ ...capture, organizationId });
     await other.capture(capture);
     g.provider.refund.mockImplementation(other.refund.bind(other));
     await expect(g.compensate()).resolves.toMatchObject({

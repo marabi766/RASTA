@@ -21,8 +21,8 @@ describe('decideReconciliation', () => {
     amountMinor: 2500n,
     currency: 'IRR',
     paymentIntentId: 'sample-intent',
-    providerReference: 'sample-reference',
-    idempotencyKey: 'first',
+    providerReference: 'mock_sample-intent',
+    idempotencyKey: 'capture:refund',
     simulated: true,
   };
   const refund = (overrides: Partial<DecisionInput>): DecisionInput => ({
@@ -90,14 +90,16 @@ describe('decideReconciliation', () => {
     const provider = new MockPaymentProvider();
     const original = {
       paymentIntentId: 'sample-intent',
-      providerReference: 'sample-reference',
+      providerReference: 'mock_sample-intent',
       amountMinor: 2500n,
       currency: 'IRR',
       reason: 'sample refund',
-      idempotencyKey: 'first',
+      idempotencyKey: 'capture:refund',
     };
-    const duplicate = { ...original, idempotencyKey: 'second' };
-    await provider.capture({ ...original, idempotencyKey: 'capture' });
+    const duplicate = { ...original, idempotencyKey: 'capture:uncredited' };
+    const capture = { ...original, idempotencyKey: 'capture' };
+    await provider.authorize({ ...capture, organizationId: 'sample-organization' });
+    await provider.capture(capture);
     await provider.refund(original);
     await provider.refund(duplicate);
     const answer = await provider.getRefundStatus(duplicate);

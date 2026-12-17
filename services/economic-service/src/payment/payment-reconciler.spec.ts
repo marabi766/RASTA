@@ -19,7 +19,7 @@ function fixture(kind: ClaimedTask['kind']) {
     organizationId: task.organizationId,
     provider: 'mock',
     simulated: true,
-    providerReference: 'sample-reference',
+    providerReference: 'mock_sample-intent',
     idempotencyKey: 'sample-key',
     status: held ? 'CAPTURED' : 'AUTHORIZED',
     failureReason: held ? 'REFUND_UNKNOWN' : 'CAPTURED_REFUND_UNKNOWN',
@@ -119,7 +119,9 @@ function fixture(kind: ClaimedTask['kind']) {
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (kind) => {
   it('applies the mock provider’s stored refund for this exact attempt', async () => {
     const f = fixture(kind);
-    await f.provider.capture({ ...f.attempt, idempotencyKey: f.intent.idempotencyKey });
+    const capture = { ...f.attempt, idempotencyKey: f.intent.idempotencyKey };
+    await f.provider.authorize({ ...capture, organizationId: f.intent.organizationId });
+    await f.provider.capture(capture);
     await f.provider.refund({ ...f.attempt, reason: 'sample refund' });
     const held = kind === 'REFUND';
     await expect(f.reconcile()).resolves.toBe(held ? 'resolved_refunded' : 'resolved_uncredited');
