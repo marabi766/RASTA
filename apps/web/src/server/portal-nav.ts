@@ -185,6 +185,13 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
   return roles.some((role) => SUPPLIER_DIRECTORY_ROLES.includes(role));
 }
 
+// Keep seller visibility aligned with sellerOrganization in seller-offers.ts.
+const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
+
+export function hasSellerRole(roles: readonly string[]): boolean {
+  return roles.some((role) => SELLER_ROLES.has(role));
+}
+
 /**
  * The navigation for a person, from the roles their access token carries for
  * the organization the session is pinned to (`sessionAuthority`): the set the backend services
@@ -217,6 +224,8 @@ export function portalNavForSession(
     canReadIncomingShipments: inventory.consignee,
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
+    canManageSellerOffers:
+      Boolean(organization) && !roles.includes('AUDITOR') && hasSellerRole(roles),
     ...discovery,
     ...(process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && organization && hasDiscovery
       ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) }
