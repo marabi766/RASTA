@@ -502,6 +502,38 @@ const idle = { kind: 'IDLE' } as const;
 const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
 const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
 
+async function checkEditor(row: string, offer: SellerOffer): Promise<string> {
+  const calls = jest.mocked(fetch);
+  const form = new FormData();
+  for (const [, name, value] of row.matchAll(/<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g)) {
+    form.set(name!, value!);
+  }
+  form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+  calls.mockResolvedValueOnce(
+    response(
+      {
+        code: 'CONFLICT',
+        message: 'Conflict',
+        details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' }],
+      },
+      409,
+    ),
+  );
+  await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+  const [url, init] = calls.mock.calls.at(-1)!;
+  expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
+  expect(init?.method).toBe('PATCH');
+  const headers = new Headers(init?.headers);
+  expect(headers.get('x-organization-id')).toBe('ORG_A');
+  expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+  expect(JSON.parse(String(init?.body))).toEqual({
+    unitPriceMinor: '9007199254740995',
+    expectedRevision: offer.revision,
+    expectedVersion: offer.version,
+  });
+  return String(form.get('submission'));
+}
+
 it('binds similar parts to their own signed edit across filtered pages', async () => {
   const parts = ['C', 'B', 'A'].map((suffix, index) => ({
     offer: {
@@ -547,38 +579,7 @@ it('binds similar parts to their own signed edit across filtered pages', async (
         if (other.product.id !== product.id) expect(row).not.toContain(other.product.sku);
       }
 
-      const form = new FormData();
-      for (const [, name, value] of row.matchAll(
-        /<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g,
-      )) {
-        form.set(name!, value!);
-      }
-      form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
-      calls.mockResolvedValueOnce(
-        response(
-          {
-            code: 'CONFLICT',
-            message: 'Conflict',
-            details: [
-              { path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' },
-            ],
-          },
-          409,
-        ),
-      );
-      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
-      const [url, init] = calls.mock.calls.at(-1)!;
-      expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
-      expect(init?.method).toBe('PATCH');
-      const headers = new Headers(init?.headers);
-      expect(headers.get('x-organization-id')).toBe('ORG_A');
-      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
-      keys.add(String(form.get('submission')));
-      expect(JSON.parse(String(init?.body))).toEqual({
-        unitPriceMinor: '9007199254740995',
-        expectedRevision: offer.revision,
-        expectedVersion: offer.version,
-      });
+      keys.add(await checkEditor(row, offer));
     }
   }
   expect(keys.size).toBe(parts.length);
@@ -601,6 +602,58 @@ const activeProduct = {
   name: 'عنوان خصوصی',
   sku: 'PRIVATE-SKU',
 };
+
+it('opens only the signed editor for the full order-line offer ID within the stock filter', async () => {
+  const target = { ...published, id: 'OFR_PART_1', revision: nextRevision, version: 2 };
+  const sibling = { ...published, id: 'OFR_PART_2', availableQuantity: published.minimumQuantity };
+  const foreign = { ...published, id: 'OFR_PART_3', supplierOrganizationId: 'ORG_B' };
+  const calls = jest.mocked(fetch);
+  const search = async (
+    offerQ: string,
+    items: SellerOffer[],
+    status = 'LOW_STOCK',
+  ): Promise<string> => {
+    const index = calls.mock.calls.length;
+    calls
+      .mockResolvedValueOnce(
+        response({ items, nextCursor: null, products: items.length ? [activeProduct] : undefined }),
+      )
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(session, boundQuery(session, { status, offerQ }));
+    const [url, init] = calls.mock.calls[index]!;
+    expect(String(url)).toBe(
+      'http://gateway.test/v1/offers?status=' + status + '&q=' + offerQ.trim(),
+    );
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+    return html;
+  };
+
+  const both = await search(activeProduct.sku, [sibling, target], 'PUBLISHED');
+  expect(both).toContain('شناسهٔ کامل پیشنهاد');
+  expect(both).toContain(sibling.id);
+  expect(both).toContain(target.id);
+  const result = await search('  ' + target.id + '  ', [target]);
+  const table = result.split('<tbody>')[1]!.split('</tbody>')[0]!;
+  expect(table).toContain(target.id);
+  expect(table).toContain(activeProduct.sku);
+  expect(table).not.toContain(sibling.id);
+  expect(table.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
+  await checkEditor(table, target);
+
+  for (const q of [target.id.slice(0, -1), foreign.id, sibling.id]) {
+    const empty = await search(q, []);
+    expect(empty).toContain('پیشنهادی با این عبارت پیدا نشد');
+    expect(empty).not.toMatch(/<tbody>|<summary|PRIVATE-SKU/);
+  }
+
+  calls.mockResolvedValueOnce(
+    response({ items: [foreign], products: [activeProduct], nextCursor: null }),
+  );
+  const { html } = await renderPage(session, boundQuery(session, { offerQ: foreign.id }));
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/<tbody>|<summary|PRIVATE-SKU/);
+});
+
 it.each([
   { products: [{ ...activeProduct, status: 'ARCHIVED' }] },
   { products: [{ ...activeProduct, id: 'PRD_FOREIGN' }] },

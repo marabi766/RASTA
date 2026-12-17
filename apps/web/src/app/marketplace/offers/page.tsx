@@ -313,7 +313,7 @@ export default async function SellerOffersPage({
             <ContextField context={pageContext(session)} />
             {status && <input type="hidden" name="status" value={status} />}
             <div className="min-w-0 grow">
-              <Field label="نام یا کد کالا یا خدمت در پیشنهادها">
+              <Field label="نام یا کد کالا یا خدمت، یا شناسهٔ کامل پیشنهاد">
                 {(control) => (
                   <input
                     {...control}
@@ -338,7 +338,7 @@ export default async function SellerOffersPage({
         )}
         {result.kind === 'INVALID_SEARCH' && (
           <Alert tone="warning" title="عبارت جست‌وجوی پیشنهادها معتبر نیست">
-            نام یا کد را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
+            نام، کد یا شناسه را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
           </Alert>
         )}
         {result.kind !== 'FORBIDDEN' && (
@@ -393,7 +393,7 @@ export default async function SellerOffersPage({
                 showFirst
                   ? 'پیشنهاد دیگری برای نمایش وجود ندارد.'
                   : offerQ
-                    ? 'نام یا کد دیگری وارد کنید یا جست‌وجو را پاک کنید.'
+                    ? 'شناسهٔ کامل پیشنهاد را از ردیف سفارش کپی کنید، نام یا کد دیگری وارد کنید یا جست‌وجو را پاک کنید.'
                     : status
                       ? 'برای دیدن همهٔ پیشنهادهای سازمان، «همهٔ وضعیت‌ها» را انتخاب کنید.'
                       : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'

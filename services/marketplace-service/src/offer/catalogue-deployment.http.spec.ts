@@ -250,9 +250,9 @@ describe('catalogue deployment access', () => {
   it('keeps seller reads authenticated, role restricted and tenant scoped with parts enabled', async () => {
     env.RASTA_PROVINCE_PROFILE = enabled;
     const client = request(app.getHttpServer());
-    await client.get('/v1/offers').expect(401);
-    await client
-      .get('/v1/offers')
+    const search = () => client.get('/v1/offers').query({ q: 'OFR_TEST' });
+    await search().expect(401);
+    await search()
       .set('Authorization', 'Bearer ' + buyer)
       .expect(403);
     const foreign = await client
@@ -264,12 +264,16 @@ describe('catalogue deployment access', () => {
       .expect(403);
     expect(foreign.body).toMatchObject({ code: 'TENANT_MISMATCH' });
     expectNoEffects();
-    await client
-      .get('/v1/offers')
+    await search()
       .set('Authorization', 'Bearer ' + seller)
       .expect(200, { items: [], nextCursor: null });
     expect(findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { organizationId: 'ORG_TEST' } }),
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'ORG_TEST',
+          OR: expect.arrayContaining([{ id: 'OFR_TEST' }]),
+        }),
+      }),
     );
   });
 
