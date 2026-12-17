@@ -14,6 +14,16 @@ type Preview = NonNullable<InsuranceReviewForm['preview']>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
 
+function premiumChange(recorded: string | null, proposed: string): string {
+  if (recorded === null) {
+    return 'حق بیمهٔ فعلی ثبت نشده و محاسبهٔ تفاوت ممکن نیست.';
+  }
+  const delta = BigInt(proposed) - BigInt(recorded);
+  if (delta === 0n) return 'حق بیمهٔ پیشنهادی با حق بیمهٔ فعلی برابر است.';
+  const amount = formatMoney(delta < 0n ? -delta : delta);
+  return `حق بیمهٔ پیشنهادی ${amount} ${delta < 0n ? 'کمتر' : 'بیشتر'} از حق بیمهٔ فعلی است.`;
+}
+
 function RenewalComparison({
   preview: { current, window, offers },
   sample,
@@ -77,6 +87,14 @@ function RenewalComparison({
           </tbody>
         </table>
       </TableScroll>
+      <div className="text-sm">
+        <p role="status" aria-label="تفاوت حق بیمهٔ تمدید" className="font-medium">
+          {premiumChange(current.premiumMinor, offer.premiumMinor)}
+        </p>
+        <p className="text-content-muted">
+          این مقایسه فقط دربارهٔ مبلغ حق بیمه است و یکسان بودن پوشش‌ها را نشان نمی‌دهد.
+        </p>
+      </div>
       {gap > 0 ? (
         <Alert tone="warning">
           بین پایان بیمه‌نامهٔ فعلی و شروع پیشنهاد نمونه وقفهٔ پوشش وجود دارد.

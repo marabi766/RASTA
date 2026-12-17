@@ -389,6 +389,7 @@ describe('fixture comparison', () => {
     },
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
+  const premiumStatus = { name: 'تفاوت حق بیمهٔ تمدید' };
   const differences = 'تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش';
   const bothAvailable = {
     ...comparison,
@@ -798,6 +799,9 @@ describe('fixture comparison', () => {
     expect(table.getByText('۵٬۰۰۰٬۰۰۰٬۰۰۰ ریال')).toBeInTheDocument();
     expect(table.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
     expect(table.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByRole('status', premiumStatus)).toHaveTextContent(
+      'حق بیمهٔ پیشنهادی ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۷۳۴٬۷۷۵٬۸۰۷ ریال بیشتر از حق بیمهٔ فعلی است.',
+    );
     expect(section.getByText(/مدت وقفه ۲۱۰ دقیقه/)).toBeInTheDocument();
     expect(section.queryByRole('radio')).toBeNull();
     expect(section.getAllByRole('button')).toHaveLength(1);
@@ -814,6 +818,50 @@ describe('fixture comparison', () => {
     expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it.each([
+    ['1', 'حق بیمهٔ پیشنهادی ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۵ ریال کمتر از حق بیمهٔ فعلی است.'],
+    ['9223372036854775806', 'حق بیمهٔ پیشنهادی با حق بیمهٔ فعلی برابر است.'],
+  ] as const)(
+    'compares the selected renewal premium of %s rials without submitting',
+    (premiumMinor, expected) => {
+      const action = jest.mocked(submitInsuranceReview).mockClear();
+      const current = { ...renewal, premiumMinor: '9223372036854775806' };
+      const offers = {
+        ...bothAvailable.offers,
+        sampleB: { ...bothAvailable.offers.sampleB, premiumMinor },
+      };
+      const review = {
+        ...selectable.review,
+        renewalPolicyId: current.id,
+        tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+        preview: { current, window: comparison.window, offers },
+      };
+      render(
+        <AssetRecords
+          {...renewalProps}
+          policies={ok([current])}
+          renewal={current}
+          quotes={{ ...ok({ ...comparison, offers }), review }}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      expect(section.queryByRole('status', premiumStatus)).toBeNull();
+      const selectA = () =>
+        fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+      const increase = 'حق بیمهٔ پیشنهادی ۱ ریال بیشتر از حق بیمهٔ فعلی است.';
+      selectA();
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(increase);
+      fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(expected);
+      expect(section.getByText(/یکسان بودن پوشش‌ها را نشان نمی‌دهد/)).toBeInTheDocument();
+      expect(section.getByText(/صادر یا تمدید نمی‌شود/)).toBeInTheDocument();
+      selectA();
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(increase);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
@@ -868,6 +916,7 @@ describe('fixture comparison', () => {
     }
     expect(section.queryByText(reviewed)).toBeNull();
     expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('status', premiumStatus)).toBeNull();
     expect(section.queryByRole('radio')).toBeNull();
     expect(section.queryByRole('button')).toBeNull();
     expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
@@ -909,7 +958,11 @@ describe('fixture comparison', () => {
     expect(section.getByText(/پایان بیمه‌نامهٔ فعلی هم‌زمان است/)).toBeInTheDocument();
     expect(section.queryByText(/وقفهٔ پوشش/)).toBeNull();
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toBeChecked();
+    const missing = 'حق بیمهٔ فعلی ثبت نشده و محاسبهٔ تفاوت ممکن نیست.';
+    expect(section.getByRole('status', premiumStatus).textContent).toBe(missing);
     fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('status', premiumStatus).textContent).toBe(missing);
+    expect(section.queryByText(/حق بیمهٔ پیشنهادی/)).toBeNull();
     const table = within(section.getByRole('table'));
     expect(table.getByRole('columnheader', { name: 'بیمه‌گر نمونهٔ ب' })).toBeInTheDocument();
     expect(table.getAllByText('ثبت نشده')).toHaveLength(2);
