@@ -109,6 +109,20 @@ export function OfferForm({
     leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
   });
   const visibilityId = useId();
+  const receiptId = useId();
+  const receiptLabel = 'افزودن کالای دریافتی به موجودی';
+  // Only the absolute quantity belongs in the signed edit. Recompute it from
+  // the same snapshot on every keystroke, including after an uncertain save.
+  const [received, setReceived] = useState<string | null>(null);
+  const receiving = offer !== null && received !== null;
+  const units = receiving ? declaredQuantity(received) : null;
+  const total =
+    receiving && units && units <= MAX_DECLARED_QUANTITY - offer.availableQuantity
+      ? offer.availableQuantity + units
+      : null;
+  const quantityEdited =
+    offer !== null &&
+    toLatinDigits(values.availableQuantity.trim()) !== String(offer.availableQuantity);
   const visibilityLabel =
     offer?.status === 'DRAFT'
       ? 'انتشار پیش‌نویس برای خریداران'
@@ -119,11 +133,13 @@ export function OfferForm({
   const hasPublishedEdits =
     offer?.status === 'PUBLISHED' &&
     (toLatinDigits(values.unitPriceMinor.trim()) !== offer.unitPriceMinor ||
-      toLatinDigits(values.availableQuantity.trim()) !== String(offer.availableQuantity) ||
+      quantityEdited ||
+      receiving ||
       toLatinDigits(values.leadTimeDays.trim()) !== String(offer.leadTimeDays));
   const retry = state.kind === 'UNCONFIRMED';
   const retryPublish = retry && typeof state.publish === 'boolean' ? state.publish : undefined;
-  const locked = pending || retry;
+  const stale = offer !== null && state.kind === 'STALE';
+  const locked = pending || retry || stale;
   const message = feedback(state);
   function field(name: keyof typeof values, label: string, hint?: string): ReactElement {
     return (
@@ -196,11 +212,54 @@ export function OfferForm({
       {!offer && locked && <input type="hidden" name="productId" value={productId} />}
       <div className={offer ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-3'}>
         {field('unitPriceMinor', 'قیمت واحد (ریال)', 'عدد صحیح بدون جداکننده')}
-        {field(
-          'availableQuantity',
-          'موجودی اعلام‌شده',
-          'برای اعلام موجودی جدید، عددی از صفر تا ۱۰٬۰۰۰٬۰۰۰ وارد کنید.',
+        {offer && offer.availableQuantity < MAX_DECLARED_QUANTITY && (
+          <label htmlFor={receiptId} className="flex items-center gap-2">
+            <input
+              id={receiptId}
+              aria-label={receiptLabel}
+              type="checkbox"
+              checked={receiving}
+              disabled={locked || withdraw || quantityEdited}
+              onChange={(event) => setReceived(event.target.checked ? '' : null)}
+            />
+            {receiptLabel}
+          </label>
         )}
+        {receiving ? (
+          <Field
+            label="تعداد دریافتی"
+            hint={`موجودی فعلی ${quantityLabel(offer.availableQuantity)} عدد است. پس از بررسی موجودی جدید، تغییرات را ذخیره کنید.`}
+            required
+            error={
+              received !== '' && total === null
+                ? `عدد صحیحی از ۱ تا ${quantityLabel(MAX_DECLARED_QUANTITY - offer.availableQuantity)} بدون جداکننده وارد کنید.`
+                : undefined
+            }
+          >
+            {(control) => (
+              <input
+                {...control}
+                dir="ltr"
+                required
+                readOnly={locked}
+                inputMode="numeric"
+                className={controlClassName}
+                value={received}
+                onChange={(event) => setReceived(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') event.preventDefault();
+                }}
+              />
+            )}
+          </Field>
+        ) : (
+          field(
+            'availableQuantity',
+            'موجودی اعلام‌شده',
+            'برای اعلام موجودی جدید، عددی از صفر تا ۱۰٬۰۰۰٬۰۰۰ وارد کنید.',
+          )
+        )}
+        {total !== null && <input type="hidden" name="availableQuantity" value={total} />}
         {!offer && field('minimumQuantity', 'حداقل تعداد سفارش', 'از ۱ تا ۱۰٬۰۰۰٬۰۰۰')}
         {field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
       </div>
@@ -215,7 +274,9 @@ export function OfferForm({
         aria-label="راهنمای تعداد سفارش"
         className="text-sm text-content-muted empty:sr-only"
       >
-        {!withdraw && orderGuidance(values, offer)}
+        {total !== null && `موجودی پس از دریافت ${quantityLabel(total)} عدد خواهد بود. `}
+        {!withdraw && !receiving && orderGuidance(values, offer)}
+        {total !== null && orderGuidance({ ...values, availableQuantity: String(total) }, offer)}
       </p>
       {(offer?.status === 'DRAFT' || offer?.status === 'PUBLISHED') && (
         <label htmlFor={visibilityId} className="flex items-center gap-2">
@@ -270,7 +331,12 @@ export function OfferForm({
         <Button
           className="justify-self-start"
           type="submit"
-          disabled={pending || (!offer && (!productId || retryPublish === undefined))}
+          disabled={
+            pending ||
+            stale ||
+            (receiving && total === null) ||
+            (!offer && (!productId || retryPublish === undefined))
+          }
         >
           {pending
             ? 'در حال ارسال…'
