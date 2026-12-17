@@ -696,7 +696,7 @@ export class NotificationRepository {
       'the mail worker claims due deliveries across tenants; each is sent in its own tenant context',
       async () => {
         const claimed = await this.prisma.client.$queryRaw<
-          { id: string; organizationId: string }[]
+          Pick<SendableDelivery, 'id' | 'organizationId' | 'claimToken'>[]
         >`
           WITH "candidates" AS (
             SELECT "id", "organization_id"
@@ -724,9 +724,16 @@ export class NotificationRepository {
             FROM "candidates"
            WHERE "d"."id" = "candidates"."id"
              AND "d"."organization_id" = "candidates"."organization_id"
-          RETURNING "d"."id", "d"."organization_id" AS "organizationId"
+          RETURNING "d"."id", "d"."organization_id" AS "organizationId",
+                    "d"."claim_token" AS "claimToken"
         `;
         if (claimed.length === 0) return [];
+
+        // A takeover between statements must never hand this worker its successor's token.
+        const leases = claimed.map(
+          ({ id, organizationId, claimToken }) =>
+            Prisma.sql`(${id}, ${organizationId}, ${claimToken})`,
+        );
 
         // The address and the locale come from the resolution snapshot, joined
         // here rather than looked up from identity: the snapshot is what this
@@ -755,7 +762,8 @@ export class NotificationRepository {
             LEFT JOIN "recipient_resolution" AS "r"
               ON "r"."intent_id" = "d"."intent_id" AND "r"."user_id" = "d"."user_id"
              AND "r"."organization_id" = "d"."organization_id"
-           WHERE ("d"."id", "d"."organization_id") IN (${Prisma.join(claimed.map((row) => Prisma.sql`(${row.id}, ${row.organizationId})`))})
+           WHERE "d"."status" = 'SENDING'
+             AND ("d"."id", "d"."organization_id", "d"."claim_token") IN (${Prisma.join(leases)})
            ORDER BY "d"."next_attempt_at" ASC NULLS FIRST, "d"."created_at" ASC
         `;
       },
