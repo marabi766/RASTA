@@ -11,6 +11,7 @@ import type {
   CaptureResult,
   PaymentProvider,
   ProviderPaymentStatus,
+  RefundRequest,
   RefundResult,
   RefundStatusResult,
 } from '../src/payment/provider';
@@ -72,11 +73,11 @@ class SilentlyRefusingProvider implements PaymentProvider {
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
-  async refund(): Promise<RefundResult> {
+  async refund({ providerReference }: RefundRequest): Promise<RefundResult> {
     if (this.refuse === 'refund') {
-      return { outcome: 'FAILED', providerReference: 'ref', simulated: true };
+      return { outcome: 'FAILED', providerReference, simulated: true };
     }
-    return { outcome: 'REFUNDED', providerReference: 'ref', simulated: true };
+    return { outcome: 'REFUNDED', providerReference, simulated: true };
   }
 
   async getStatus(): Promise<ProviderPaymentStatus> {

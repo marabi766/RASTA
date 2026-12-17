@@ -25,6 +25,7 @@ import type { HealCursor } from '../src/payment/payment-reconciliation.repositor
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { LedgerBalanceAudit } from '../src/wallet/balance-audit';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { declinedRefund } from './payment-refund-replies';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { EconomicEnv } from '../src/config/env';
 import type { PrismaService, ExtendedPrismaClient } from '../src/prisma/prisma.service';
@@ -590,12 +591,7 @@ describe('the payment reconciler (real database)', () => {
     it('returns a declined refund’s hold the request path could not return', async () => {
       const organizationId = `${org.b}-RELEASE`;
       const made = await topUp(organizationId, 650n);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
       await expect(refundBy(organizationId, made.intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',

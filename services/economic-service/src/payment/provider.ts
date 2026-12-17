@@ -80,6 +80,7 @@ export interface RefundRequest {
 
 export interface RefundResult {
   outcome: 'REFUNDED' | 'FAILED';
+  /** Both outcomes must echo the requested payment reference exactly (ADR-064). */
   providerReference: string;
   failureCode?: string;
   simulated: boolean;

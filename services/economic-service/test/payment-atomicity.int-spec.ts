@@ -14,6 +14,7 @@ import {
 import { PaymentService } from '../src/payment/payment.service';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { declinedRefund } from './payment-refund-replies';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import { PaymentIntentStatus } from '../src/generated/prisma';
@@ -219,12 +220,7 @@ describe('payment authorisation atomicity (real database)', () => {
   it('marks, and does not hide, a capture it could neither credit nor refund', async () => {
     const organizationId = `${org.b}-STUCK`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(new Error('connection reset'));
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
-      simulated: true,
-    });
+    jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('PROVIDER_UNAVAILABLE'));
 
     await expect(topUpBy(organizationId, 800n)).rejects.toMatchObject(unresolvedTopUp);
     const [intent] = await intentsOf(organizationId);
@@ -321,12 +317,7 @@ describe('payment authorisation atomicity (real database)', () => {
     const organizationId = `${org.c}-RESUME`;
     const key = `RESUME-${ulid()}`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
-      simulated: true,
-    });
+    jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('PROVIDER_UNAVAILABLE'));
     await expect(topUpWith(organizationId, 750n, key)).rejects.toMatchObject(unresolvedTopUp);
 
     // Still uncreditable on the first retry: still unresolved and marked.
@@ -515,12 +506,7 @@ describe('payment authorisation atomicity (real database)', () => {
     const key = `INSTRUMENT-${ulid()}`;
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
     // Declined, so the intent is creditable and only the hash stops the retry.
-    jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-      outcome: 'FAILED',
-      providerReference: 'x',
-      failureCode: 'PROVIDER_UNAVAILABLE',
-      simulated: true,
-    });
+    jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('PROVIDER_UNAVAILABLE'));
     await expect(topUpWith(organizationId, 820n, key, 'tok_first')).rejects.toMatchObject(
       unresolvedTopUp,
     );

@@ -596,8 +596,11 @@ it('binds a captured top-up to its original balances across later wallet activit
   expect(f.provider.capture).not.toHaveBeenCalled();
 });
 
+const simulated = { simulated: true, providerReference: 'sample-reference' };
+
 function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   const f = retry('purged', 'CAPTURED');
+  Object.assign(f.intent, simulated);
   const controller = new PaymentController(f.payments, f.store);
   const keys = f.tx.idempotencyKey;
   const row = retainClaim(keys);
@@ -620,11 +623,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     amountMinor: f.intent.amountMinor,
     balances: before,
   });
-  f.provider.refund.mockResolvedValue({
-    outcome,
-    simulated: true,
-    providerReference: 'sample-reference',
-  });
+  f.provider.refund.mockResolvedValue({ ...simulated, outcome });
   f.ledger.reverse.mockResolvedValue({ id: f.reversal.id });
   const request = (actor = creator, reason = 'sample refund') =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
@@ -639,8 +638,6 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   };
   return { ...f, request, once, keys, row, place, release };
 }
-
-const simulated = { simulated: true, providerReference: 'sample-reference' };
 
 function freshTopUp(): ReturnType<typeof retry> {
   const f = retry('purged', 'CREATED');
@@ -819,6 +816,12 @@ function expectUnresolved(
     due: 'GRACE',
   });
   expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.provider.refund).toHaveBeenCalledWith(
+    expect.objectContaining({
+      paymentIntentId: f.intent.id,
+      providerReference: simulated.providerReference,
+    }),
+  );
   expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
   expect(f.ledger.reverse).not.toHaveBeenCalled();
 }
@@ -837,6 +840,14 @@ describe.each([
   { label: 'nonsimulated decline', reply: { ...simulated, outcome: 'FAILED', simulated: false } },
   { label: 'missing reference', reply: { simulated: true, outcome: 'REFUNDED' } },
   { label: 'blank reference', reply: { ...simulated, outcome: 'FAILED', providerReference: ' ' } },
+  {
+    label: 'crossed success',
+    reply: { ...simulated, outcome: 'REFUNDED', providerReference: 'other-payment' },
+  },
+  {
+    label: 'crossed decline',
+    reply: { ...simulated, outcome: 'FAILED', providerReference: 'other-payment' },
+  },
   { label: 'malformed failure code', reply: { ...simulated, outcome: 'FAILED', failureCode: [] } },
 ])('invalid refund reply: $label', ({ reply }) => {
   it('preserves the operator hold through a same-key retry', async () => {

@@ -646,8 +646,11 @@ export class PaymentService {
   }
 
   private async requestRefund(request: RefundRequest): Promise<ConfirmedRefund> {
+    const expectedReference = request.providerReference;
     const reply = simulatedRefund.safeParse(await this.provider.refund(request));
-    if (!reply.success) throw RastaError.internal('Inconsistent refund response');
+    if (!reply.success || reply.data.providerReference !== expectedReference) {
+      throw RastaError.internal('Inconsistent refund response');
+    }
     return reply.data;
   }
 

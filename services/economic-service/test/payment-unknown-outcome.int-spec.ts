@@ -15,6 +15,7 @@ import {
 import { PaymentService } from '../src/payment/payment.service';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { declinedRefund } from './payment-refund-replies';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { RefundRequest } from '../src/payment/provider';
@@ -197,12 +198,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
     it('returns the held money when the provider declines, and a later refund still works', async () => {
       const organizationId = `${org.a}-R2-DECLINE`;
       const { walletId, result } = await topUp(organizationId, 500n, `R2DECL-${ulid()}`);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
 
       await expect(refundBy(organizationId, result.paymentIntentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
@@ -349,12 +345,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       // refused, nothing announced.
       const organizationId = `${org.c}-R2-DECLINE-STUCK`;
       const { walletId, result } = await topUp(organizationId, 600n, `R2DS-${ulid()}`);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
 
       // The caller still hears the provider's answer.
@@ -413,12 +404,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       // The last resort ADR-064 names: the reconciler escalates this row.
       const organizationId = `${org.c}-R2-DECLINE-LOST`;
       const { walletId, result } = await topUp(organizationId, 350n, `R2DL-${ulid()}`);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
       const enqueue = wiring.ledger.enqueue.bind(wiring.ledger);
       jest.spyOn(wiring.ledger, 'enqueue').mockImplementation(async (tx, input) => {
@@ -760,12 +746,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       // A driver or provider SDK may reject with a bare value.
       const organizationId = `${org.c}-R2-NONERROR`;
       const { result } = await topUp(organizationId, 230n, `R2NE-${ulid()}`);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce('connection reset');
       const enqueue = wiring.ledger.enqueue.bind(wiring.ledger);
       jest.spyOn(wiring.ledger, 'enqueue').mockImplementation(async (tx, input) => {
@@ -858,12 +839,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       jest
         .spyOn(wiring.wallets, 'credit')
         .mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'PROVIDER_UNAVAILABLE',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('PROVIDER_UNAVAILABLE'));
       await expect(topUp(organizationId, 640n, key)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
       });
