@@ -238,6 +238,25 @@ describe('repository results at the audit read boundary', () => {
       );
     });
 
+    it('keeps only the selected organization’s corrections on detail reads', async () => {
+      findFirst.mockResolvedValueOnce(own);
+      findMany.mockResolvedValueOnce([
+        { organizationId: SIBLING, correctionOf: own.id, id: 'foreign' },
+        { organizationId: UNION, correctionOf: own.id, id: 'first' },
+        { organizationId: null, correctionOf: own.id, id: 'platform' },
+        { organizationId: UNION, correctionOf: own.id, id: 'second' },
+      ]);
+      const view = await as(claims, () =>
+        service.findOne(own.id, detailQuery({ organizationId: target })),
+      );
+      expect(view.correctedBy).toEqual(['first', 'second']);
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: UNION, correctionOf: { in: [own.id] } }),
+        }),
+      );
+    });
+
     it('keeps matching items, the cursor and the requested detail', async () => {
       const newest = { ...own, id: other.id };
       findMany.mockResolvedValueOnce([newest, own]);
@@ -268,6 +287,80 @@ describe('repository results at the audit read boundary', () => {
         organizationId,
       });
     }
+  });
+
+  it('links ordered corrections by organization and id across a mixed platform page', async () => {
+    const shared = own.id;
+    const oldest = { ...other, id: shared, occurredAt: FROM };
+    const global = { ...platform, id: shared, occurredAt: TO };
+    const second = { ...own, id: other.id, occurredAt: new Date('2026-08-02T00:00:00Z') };
+    findMany.mockResolvedValueOnce([global, own, second, oldest]).mockResolvedValueOnce([
+      { organizationId: UNION, correctionOf: shared, id: 'u2' },
+      { organizationId: null, correctionOf: shared, id: 'p2' },
+      { organizationId: SIBLING, correctionOf: shared, id: 's2' },
+      { organizationId: UNION, correctionOf: second.id, id: 'second-only' },
+      { organizationId: null, correctionOf: second.id, id: 'unrequested-pair' },
+      { organizationId: SIBLING, correctionOf: shared, id: 's1' },
+      { organizationId: UNION, correctionOf: shared, id: 'u1' },
+      { organizationId: null, correctionOf: shared, id: 'p1' },
+    ]);
+
+    const page = await as(admin, () => service.search(query()));
+    expect(page.items.map((item) => item.correctedBy)).toEqual([
+      ['p2', 'p1'],
+      ['u2', 'u1'],
+      ['second-only'],
+      ['s2', 's1'],
+    ]);
+    expect(findMany).toHaveBeenCalledTimes(2);
+    expect(findMany).toHaveBeenNthCalledWith(2, {
+      where: {
+        occurredAt: { gte: FROM },
+        OR: [
+          { organizationId: null, correctionOf: { in: [shared] } },
+          { organizationId: UNION, correctionOf: { in: [shared, second.id] } },
+          { organizationId: SIBLING, correctionOf: { in: [shared] } },
+        ],
+      },
+      orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, organizationId: true, correctionOf: true },
+    });
+  });
+
+  it('requires an explicit organization for platform-wide lookups and ignores unrequested pairs', async () => {
+    findMany.mockResolvedValueOnce([
+      { organizationId: SIBLING, correctionOf: own.id, id: 'foreign' },
+      { organizationId: UNION, correctionOf: own.id, id: 'local' },
+    ]);
+    const links = await repository.findCorrectionIds({ kind: 'PLATFORM' }, [own]);
+    expect(links.get(own.id)).toBeUndefined();
+    expect(links.get(own.id, SIBLING)).toBeUndefined();
+    expect(links.get(own.id, UNION)).toEqual(['local']);
+  });
+
+  it('refuses out-of-scope targets before querying for corrections', async () => {
+    for (const target of [other, platform]) {
+      await expect(
+        repository.findCorrectionIds({ kind: 'ORGANIZATION', organizationId: UNION }, [
+          own,
+          target,
+        ]),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR', clientSafe: false });
+    }
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('limits platform detail links to the returned event’s null organization', async () => {
+    findFirst.mockResolvedValueOnce(platform);
+    findMany.mockResolvedValueOnce([
+      { organizationId: UNION, correctionOf: platform.id, id: 'foreign' },
+      { organizationId: null, correctionOf: platform.id, id: 'platform' },
+    ]);
+    const view = await as(admin, () => service.findOne(platform.id, detailQuery()));
+    expect(view.correctedBy).toEqual(['platform']);
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ organizationId: null }) }),
+    );
   });
 
   it('still requires the exact detail id for an unrestricted platform read', async () => {
