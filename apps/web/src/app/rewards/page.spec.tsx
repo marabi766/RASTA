@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
-import { fetchMyParticipation, fetchMyRewards } from '@/server/rewards';
+import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from './page';
@@ -67,6 +67,41 @@ const scored = {
     { ...usage, sourceReference: 'private-fact', occurredAt: asOf, counted: false, effect: 0 },
   ],
 };
+const noRecognition = {
+  ...owner,
+  asOf,
+  status: 'NO_RULE',
+  rule: null,
+  basis: null,
+  level: null,
+  badges: [],
+};
+const recognitionRule = {
+  id: 'private-rule',
+  label: 'private-label',
+  version: 3,
+  basis: 'PARTICIPATION_SCORE',
+  createdAt: scored.rule.createdAt,
+};
+const noBasis = {
+  ...noRecognition,
+  status: 'NO_BASIS',
+  rule: recognitionRule,
+  basis: { kind: recognitionRule.basis, value: null, participationRuleVersion: null },
+};
+const badge = { code: 'PRIVATE_BADGE', name: 'همیار', threshold: 20 };
+const evaluated = {
+  ...noBasis,
+  status: 'EVALUATED',
+  basis: { kind: recognitionRule.basis, value: 29, participationRuleVersion: 1 },
+  level: { rank: 2, name: 'خبره', threshold: 25 },
+  badges: [badge, { code: 'SECOND_BADGE', name: 'پیشگام', threshold: 29 }],
+};
+const byPoints = {
+  ...evaluated,
+  rule: { ...recognitionRule, basis: 'REWARD_POINTS_CUMULATIVE' },
+  basis: { kind: 'REWARD_POINTS_CUMULATIVE', value: 1234, participationRuleVersion: null },
+};
 const grant = {
   ...owner,
   points: 15,
@@ -108,9 +143,15 @@ function answer(
   status = 200,
   participation: unknown = noRule,
   participationStatus = 200,
+  recognition: unknown = noRecognition,
+  recognitionStatus = 200,
 ): void {
   gateway.mockImplementation(async (url) => {
     if (String(url) === rewardsUrl) return Response.json(data, { status });
+    if (String(url) === rewardsUrl + '/recognition') {
+      if (recognition instanceof Error) throw recognition;
+      return Response.json(recognition, { status: recognitionStatus });
+    }
     if (String(url) !== rewardsUrl + '/participation') throw new Error('unexpected gateway path');
     if (participation instanceof Error) throw participation;
     return Response.json(participation, { status: participationStatus });
@@ -151,6 +192,7 @@ it.each([
     expect(session).not.toHaveBeenCalled();
     expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyRecognition(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(request).not.toHaveBeenCalled();
   });
 });
@@ -191,12 +233,13 @@ it.each([
   },
 );
 
-it('reads only the active user’s rewards and participation with uncached tenant GETs', async () => {
+it('reads only the active user’s rewards, participation and recognition with uncached tenant GETs', async () => {
   answer({ balance, rewards: [grant, { ...secondGrant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
   const html = await render();
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
     rewardsUrl,
     rewardsUrl + '/participation',
+    rewardsUrl + '/recognition',
   ]);
   for (const [, init] of gateway.mock.calls) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
@@ -232,6 +275,8 @@ it.each([
     },
     200,
     { ...scored, userId: 'subject' },
+    200,
+    { ...evaluated, userId: 'subject' },
   );
   expect(await fetchMyRewards(session)).toEqual({
     kind: 'OK',
@@ -243,6 +288,20 @@ it.each([
   expect(await fetchMyParticipation(session)).toEqual({
     kind: 'OK',
     data: { status: 'SCORED', score: 29, window: scored.window, breakdown: [capped, uncapped] },
+  });
+  expect(await fetchMyRecognition(session)).toEqual({
+    kind: 'OK',
+    data: {
+      status: 'EVALUATED',
+      asOf,
+      version: 3,
+      basis: evaluated.basis,
+      level: { name: 'خبره', threshold: 25 },
+      badges: [
+        { name: 'همیار', threshold: 20 },
+        { name: 'پیشگام', threshold: 29 },
+      ],
+    },
   });
 });
 
@@ -297,15 +356,17 @@ it('uses the switched organization even when the token default still points to t
   const switchedGrants = [grant, secondGrant].map((row) => ({ ...row, organizationId: 'ORG-B' }));
   answer({ balance: { ...switchedBalance, totalPoints: 29 }, rewards: switchedGrants });
   expect(await render()).toContain('دریافت امتیازها ممکن نشد');
-  answer({ balance: switchedBalance, rewards: switchedGrants }, 200, scored);
+  answer({ balance: switchedBalance, rewards: switchedGrants }, 200, scored, 200, evaluated);
   const switched = await render();
   expect(switched).toContain('۳۰');
   expect(switched).not.toContain('۱٬۲۳۴');
   expect(switched).toContain('دریافت شاخص مشارکت ممکن نشد');
   expect(switched).not.toContain('مجموع مشارکت');
+  expect(switched).toContain('دریافت سطح و نشان‌ها ممکن نشد');
+  expect(switched).not.toMatch(/خبره|همیار/);
   expect(
     gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('x-organization-id')),
-  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B', 'ORG-B']);
+  ).toEqual([...Array(3).fill('ORG-A'), ...Array(9).fill('ORG-B')]);
 });
 
 it('distinguishes no balance from a confirmed zero with empty history', async () => {
@@ -423,3 +484,94 @@ it.each([401, 403, 404, 503, 'offline'])(
     expect(html).not.toMatch(/private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
   },
 );
+
+function answerRecognition(payload: unknown, status = 200): void {
+  answer({ balance, rewards: [grant] }, 200, scored, 200, payload, status);
+}
+
+it('shows only held recognition and the qualifying participation snapshot', async () => {
+  answerRecognition({
+    ...evaluated,
+    rule: { ...recognitionRule, levels: [{ name: 'private-future' }] },
+    nextLevel: 'private-next',
+    creditAmountMinor: '990002',
+  });
+  const html = await render();
+  expect(html).toContain(
+    'مبنای ارزیابی، شاخص مشارکت با مقدار <strong class="tabular-nums">۲۹</strong>',
+  );
+  expect(html).toContain('نسخهٔ قاعدهٔ سطح و نشان‌ها ۳، نسخهٔ قاعدهٔ مشارکت ۱');
+  expect(html).toContain('خبره');
+  expect(html).toContain('حد نصاب ۲۵');
+  expect(html).toContain('همیار');
+  expect(html).toContain('حد نصاب ۲۰');
+  expect(html).toContain('پیشگام');
+  expect(html).toContain('حد نصاب ۲۹');
+  expect(html).not.toMatch(/private-|PRIVATE_BADGE|SECOND_BADGE|99000|۹۹۰۰۰|USR-A|ORG-A|سطح بعد/);
+});
+
+it('uses cumulative points for badges alone and distinguishes an evaluated zero', async () => {
+  answerRecognition({ ...byPoints, level: null });
+  const html = await render();
+  expect(html).toContain(
+    'مبنای ارزیابی، مجموع امتیازهای پاداش با مقدار <strong class="tabular-nums">۱٬۲۳۴</strong>',
+  );
+  expect(html).toContain('همیار');
+  expect(html).not.toMatch(/سطح فعلی|نسخهٔ قاعدهٔ مشارکت/);
+  answer({ balance: null, rewards: [] }, 200, noRule, 200, {
+    ...byPoints,
+    basis: { ...byPoints.basis, value: 0 },
+    level: null,
+    badges: [],
+  });
+  const zero = await render();
+  expect(zero).toContain('>۰</strong>');
+  expect(zero).toContain('در این ارزیابی سطح یا نشانی ندارید');
+  expect(zero).not.toMatch(/خبره|همیار|حد نصاب/);
+});
+
+it.each([
+  [noRecognition, 'برای سطح و نشان‌ها قاعده‌ای تعریف نشده است'],
+  [noBasis, 'برای تعیین سطح و نشان‌ها به شاخص مشارکت نیاز است'],
+] as const)('keeps missing recognition distinct from zero (case %#)', async (payload, title) => {
+  answer({ balance, rewards: [] }, 200, noRule, 200, payload);
+  const html = await render();
+  expect(html).toContain(title);
+  expect(html).not.toMatch(/مبنای ارزیابی|حد نصاب|سطح فعلی|در این ارزیابی|>۰</);
+});
+
+it.each([
+  { ...evaluated, userId: 'USR-B' },
+  { ...evaluated, organizationId: 'ORG-B' },
+  { ...noBasis, organizationId: 'ORG-B' },
+  { ...noRecognition, userId: 'USR-B' },
+  { ...noRecognition, level: evaluated.level },
+  { ...noBasis, badges: [badge] },
+  { ...noBasis, basis: { ...noBasis.basis, value: 0 } },
+  { ...evaluated, asOf: 'private-date' },
+  { ...evaluated, rule: byPoints.rule },
+  { ...evaluated, basis: { ...evaluated.basis, participationRuleVersion: null } },
+  { ...byPoints, basis: { ...byPoints.basis, participationRuleVersion: 1 } },
+  { ...evaluated, level: { ...evaluated.level, threshold: 30 } },
+  { ...evaluated, badges: [badge, { ...badge, code: 'OTHER', threshold: 30 }] },
+  { ...evaluated, badges: [badge, badge] },
+])('withholds all recognition for foreign or inconsistent data (case %#)', async (payload) => {
+  answerRecognition(payload);
+  const html = await render();
+  expect(html).toContain('دریافت سطح و نشان‌ها ممکن نشد');
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(/مبنای ارزیابی|حد نصاب|خبره|همیار|پیشگام|private-|USR-B|ORG-B/);
+});
+
+it.each([401, 403, 404, 503, 'offline'])('isolates recognition failures (%s)', async (status) => {
+  if (typeof status === 'number') answerRecognition(evaluated, status);
+  else answerRecognition(new Error('private-error'));
+  const html = await render();
+  expect(html).toContain(
+    status === 403 || status === 404
+      ? 'سطح و نشان‌ها در دسترس نیستند'
+      : 'دریافت سطح و نشان‌ها ممکن نشد',
+  );
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(/خبره|همیار|مبنای ارزیابی|private-/);
+});
