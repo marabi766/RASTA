@@ -3,27 +3,75 @@ import { AggregationActions } from './AggregationActions';
 import { submitAggregationCancel } from './cancel-actions';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { IssueForm } from './IssueForm';
-import { submitRfqIssue } from './issue-actions';
+import { loadRfqSuppliers, submitRfqIssue } from './issue-actions';
 
-jest.mock('./issue-actions', () => ({ submitRfqIssue: jest.fn() }));
+jest.mock('./issue-actions', () => ({ submitRfqIssue: jest.fn(), loadRfqSuppliers: jest.fn() }));
 
-it('preserves the remaining criterion and retries a lost reply with the frozen original form', async () => {
+const tokens = { csrfToken: 'csrf', baseline: 'initial-token' };
+const pickerFields = { ...tokens, canBrowseSuppliers: true };
+const browseLabel = 'انتخاب از فهرست تأمین‌کنندگان';
+
+it('keeps manual entries editable without a directory grant', () => {
+  render(<IssueForm fields={tokens} maxCriteria={50} natures={['INQUIRY']} />);
+  expect(screen.queryByText(browseLabel)).toBeNull();
+  const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
+  fireEvent.change(field, { target: { value: 'ORG-B' } });
+  expect(screen.getByDisplayValue('ORG-B')).toBe(field);
+});
+
+it('keeps the draft through empty pages and lookup failure', async () => {
+  jest
+    .mocked(loadRfqSuppliers)
+    .mockResolvedValueOnce({ kind: 'OK', items: [], nextCursor: 'next' })
+    .mockRejectedValueOnce(new Error('private-error'));
+  render(<IssueForm fields={pickerFields} maxCriteria={50} natures={['INQUIRY']} />);
+  const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
+  fireEvent.change(field, { target: { value: 'ORG-B' } });
+  fireEvent.click(screen.getByText(browseLabel));
+  fireEvent.click(await screen.findByText('صفحه بعد'));
+  await screen.findByText(/دریافت فهرست ممکن نشد/);
+  expect(document.body.innerHTML).not.toContain('private-error');
+  expect(screen.getByDisplayValue('ORG-B')).toBe(field);
+});
+
+it('combines manual and paged selections and retries the frozen criteria and invitations', async () => {
+  const load = jest.mocked(loadRfqSuppliers).mockClear();
+  const first = {
+    kind: 'OK' as const,
+    items: [{ organizationId: 'ORG-C', displayName: 'قطعه ساز' }],
+    nextCursor: 'next',
+  };
+  load
+    .mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({
+      kind: 'OK',
+      items: [{ organizationId: 'ORG-D', displayName: 'تجهیزات' }],
+      nextCursor: null,
+    })
+    .mockResolvedValueOnce(first);
   const submit = jest.mocked(submitRfqIssue);
   const href = '/procurement/discovery/RFQ-1';
   submit
     .mockRejectedValueOnce(new Error('sealed-sentinel'))
     .mockResolvedValueOnce({ kind: 'CONFIRMED', href });
-  render(
-    <IssueForm
-      fields={{ csrfToken: 'csrf', baseline: 'initial-token' }}
-      maxCriteria={50}
-      natures={['INQUIRY']}
-    />,
-  );
+  render(<IssueForm fields={pickerFields} maxCriteria={50} natures={['INQUIRY']} />);
   const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
   const form = field.closest('form');
   if (!form) throw new Error('Missing issue form');
   fireEvent.change(field, { target: { value: 'ORG-B' } });
+  fireEvent.click(screen.getByText(browseLabel));
+  fireEvent.click(await screen.findByRole('checkbox', { name: /قطعه ساز/ }));
+  fireEvent.click(screen.getByText('صفحه بعد'));
+  fireEvent.click(await screen.findByRole('checkbox', { name: /تجهیزات/ }));
+  fireEvent.click(screen.getByText('صفحه قبل'));
+  const previous = await screen.findByRole('checkbox', { name: /قطعه ساز/, checked: true });
+  expect(load.mock.calls).toEqual([null, 'next', null].map((cursor) => [{ ...tokens, cursor }]));
+  fireEvent.click(previous);
+  expect(screen.getByDisplayValue(/ORG-B\s+ORG-D/)).toBe(field);
+  fireEvent.change(field, { target: { value: 'ORG-B\nORG-D\n ORG-C ' } });
+  expect(screen.getByRole('checkbox', { checked: true })).toBe(previous);
+  fireEvent.click(previous);
+  fireEvent.click(previous);
   fireEvent.change(screen.getByLabelText(/ماهیت خرید/), { target: { value: 'INQUIRY' } });
   fireEvent.change(screen.getByLabelText(/مهلت دریافت پیشنهادها/), {
     target: { value: '۱۴۰۵/۰۶/۲۸ ۲۳:۵۹' },
@@ -46,7 +94,7 @@ it('preserves the remaining criterion and retries a lost reply with the frozen o
   expect((await screen.findByText('مشاهده استعلام')).closest('a')?.getAttribute('href')).toBe(href);
   const post = submit.mock.calls[0]![1];
   expect(post.get('quotationClosingAt')).toBe('2026-09-19T23:59');
-  expect(post.get('invitedSupplierOrganizationIds')).toBe('ORG-B');
+  expect(post.getAll('invitedSupplierOrganizationIds')).toEqual(['ORG-B\nORG-D\nORG-C']);
   expect(post.get('code.0')).toBe('QUALITY');
   expect(post.has('code.1')).toBe(false);
   expect(submit.mock.calls[1]![1]).toBe(post);

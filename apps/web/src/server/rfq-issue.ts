@@ -8,12 +8,13 @@ import { demandReplayWindowSeconds } from './demand-replay';
 import { readyAggregationSchema, type AggregationRecord } from './demands';
 import { utcInstant } from './instant';
 import { pageHref } from './page-context';
+import { canReadSuppliers } from './portal-nav';
 import { canIssueRfq, discoveryViews } from './rfq-capability';
 import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { aggregationIdSchema } from './rfq-links';
 import { MAX_CRITERIA, rfqDetailSchema } from './rfqs';
 import type { WebSession } from './session';
-import { actingOrganizationId } from './session-organization';
+import { actingOrganizationId, sessionRoles } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
 import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { localDateTimeToIso } from './usage';
@@ -42,6 +43,7 @@ const invitations = z
 export interface IssueFields {
   readonly csrfToken: string;
   readonly baseline: string;
+  readonly canBrowseSuppliers?: boolean;
 }
 
 export type IssueResult =
@@ -79,7 +81,11 @@ export function mintRfqIssue(
     ttl,
     now,
   );
-  return { csrfToken: session.csrfToken, baseline };
+  return {
+    csrfToken: session.csrfToken,
+    baseline,
+    canBrowseSuppliers: canReadSuppliers(sessionRoles(session) ?? []),
+  };
 }
 
 function integer(raw: string): number {
@@ -145,18 +151,29 @@ function readInput(form: FormData, buyer: string) {
   };
 }
 
-export async function issueRfq(session: WebSession, form: FormData): Promise<IssueResult> {
+function verifiedIssue(session: WebSession, form: FormData) {
   const organizationId = issuer(session);
-  if (!organizationId || !verifyCsrf(session, form).ok) return { kind: 'RELOAD', message: RELOAD };
+  if (!organizationId || !verifyCsrf(session, form).ok) return null;
   const now = Date.now();
   const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
-  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session))
-    return { kind: 'RELOAD', message: RELOAD };
+  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session)) return null;
   const replayDeadline = Math.min(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,
   );
-  if (now >= replayDeadline) return { kind: 'RELOAD', message: RELOAD };
+  if (now >= replayDeadline) return null;
+  return { organizationId, stamp, replayDeadline };
+}
+
+export function rfqDirectoryBuyer(session: WebSession, form: FormData): string | null {
+  if (!canReadSuppliers(sessionRoles(session) ?? [])) return null;
+  return verifiedIssue(session, form)?.organizationId ?? null;
+}
+
+export async function issueRfq(session: WebSession, form: FormData): Promise<IssueResult> {
+  const verified = verifiedIssue(session, form);
+  if (!verified) return { kind: 'RELOAD', message: RELOAD };
+  const { organizationId, stamp, replayDeadline } = verified;
 
   const input = readInput(form, organizationId);
   if (!input.data) return { kind: 'INVALID', message: input.error };

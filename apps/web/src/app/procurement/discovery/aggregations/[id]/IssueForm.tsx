@@ -13,7 +13,135 @@ import {
   JalaliDateInput,
   controlClassName,
 } from '@/ui';
-import { submitRfqIssue } from './issue-actions';
+import { loadRfqSuppliers, submitRfqIssue, type RfqSupplierPage } from './issue-actions';
+
+function Invitees({ fields }: { fields: IssueFields }): React.JSX.Element {
+  const [draft, setDraft] = useState('');
+  const [page, setPage] = useState<RfqSupplierPage | null>(null);
+  const [history, setHistory] = useState<(string | null)[]>([]);
+  const [loading, setLoading] = useState(false);
+  const lines = draft.split('\n');
+  const selected = new Set(lines.map((line) => line.trim()));
+
+  async function browse(path: (string | null)[]): Promise<void> {
+    if (loading) return;
+    setLoading(true);
+    try {
+      const result = await loadRfqSuppliers({
+        csrfToken: fields.csrfToken,
+        baseline: fields.baseline,
+        cursor: path.at(-1) ?? null,
+      });
+      if (result.kind === 'OK' && result.nextCursor && path.includes(result.nextCursor)) {
+        setPage({ kind: 'UNAVAILABLE' });
+        return;
+      }
+      setHistory(path);
+      setPage(result);
+    } catch {
+      setPage({ kind: 'UNAVAILABLE' });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function toggle(id: string, checked: boolean): void {
+    if (checked) {
+      const prefix = draft.trimEnd();
+      setDraft(prefix ? `${prefix}\n${id}` : id);
+    } else {
+      setDraft(lines.filter((line) => line.trim() !== id).join('\n'));
+    }
+  }
+
+  return (
+    <>
+      {fields.canBrowseSuppliers && (
+        <fieldset
+          className="grid min-w-0 gap-3 rounded-lg border border-border p-4"
+          disabled={loading}
+          aria-busy={loading}
+        >
+          <legend className="px-2 font-medium">تأمین‌کنندگان کالا</legend>
+          {loading && <p role="status">در حال دریافت فهرست…</p>}
+          {page?.kind === 'REFUSED' && (
+            <Alert tone="warning">دسترسی به فهرست تأیید نشد. شناسه‌ها را دستی وارد کنید.</Alert>
+          )}
+          {page?.kind === 'UNAVAILABLE' && (
+            <Alert tone="warning">دریافت فهرست ممکن نشد. شناسه‌های واردشده حفظ شده‌اند.</Alert>
+          )}
+          {page?.kind === 'OK' ? (
+            <>
+              {page.items.length === 0 && <p>در این صفحه تأمین‌کننده‌ای برای انتخاب نیست.</p>}
+              {page.items.map(({ organizationId, displayName }) => (
+                <label
+                  key={organizationId}
+                  htmlFor={`invite-${organizationId}`}
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <input
+                    id={`invite-${organizationId}`}
+                    aria-label={`${displayName} ${organizationId}`}
+                    type="checkbox"
+                    checked={selected.has(organizationId)}
+                    onChange={(event) => toggle(organizationId, event.target.checked)}
+                  />
+                  <bdi className="break-words">{displayName}</bdi>
+                  <Identifier>{organizationId}</Identifier>
+                </label>
+              ))}
+              <div className="flex flex-wrap items-center gap-3">
+                {history.length > 1 && (
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    onClick={() => void browse(history.slice(0, -1))}
+                  >
+                    صفحه قبل
+                  </Button>
+                )}
+                <span aria-live="polite">صفحه {toPersianDigits(String(history.length))}</span>
+                {page.nextCursor && (
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    onClick={() => void browse([...history, page.nextCursor])}
+                  >
+                    صفحه بعد
+                  </Button>
+                )}
+              </div>
+            </>
+          ) : (
+            page?.kind !== 'REFUSED' && (
+              <Button type="button" tone="quiet" onClick={() => void browse([null])}>
+                انتخاب از فهرست تأمین‌کنندگان
+              </Button>
+            )
+          )}
+        </fieldset>
+      )}
+      <Field
+        label="شناسه سازمان‌های دعوت‌شده"
+        hint="شناسه هر سازمان تأمین‌کننده را در یک سطر بنویسید. صلاحیت تأمین کالا هنگام صدور بررسی می‌شود."
+        required
+      >
+        {(control) => (
+          <textarea
+            {...control}
+            dir="ltr"
+            rows={3}
+            name="invitedSupplierOrganizationIds"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            className={controlClassName}
+            required
+          />
+        )}
+      </Field>
+    </>
+  );
+}
 
 function Criterion({ index, remove }: { index: number; remove?: () => void }): React.JSX.Element {
   const number = toPersianDigits(String(index + 1));
@@ -185,22 +313,7 @@ export function IssueForm({
               )}
             </Field>
           </div>
-          <Field
-            label="شناسه سازمان‌های دعوت‌شده"
-            hint="شناسه هر سازمان تأمین‌کننده را در یک سطر بنویسید. صلاحیت تأمین کالا هنگام صدور بررسی می‌شود."
-            required
-          >
-            {(control) => (
-              <textarea
-                {...control}
-                dir="ltr"
-                rows={3}
-                name="invitedSupplierOrganizationIds"
-                className={controlClassName}
-                required
-              />
-            )}
-          </Field>
+          <Invitees fields={fields} />
           <p>مجموع وزن معیارها باید دقیقاً ۱۰٬۰۰۰ واحد پایه باشد.</p>
           {rows.map((key, index) => (
             <Criterion
