@@ -1,6 +1,6 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FolderKanban, Inbox, LayoutGrid, Package, Search, ShoppingCart, Truck } from 'lucide-react';
+import { Archive, ArrowLeft, Building2, FolderKanban, Inbox, LayoutGrid, Package, Search, ShoppingCart, Tags, Truck } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -16,6 +16,7 @@ const GROUPS = [
   { id: 'product', title: 'کالاها و خدمات', Icon: Package },
   { id: 'order', title: 'سفارش‌های خرید', Icon: ShoppingCart },
   { id: 'supplierOrder', title: 'سفارش‌های دریافتی', Icon: Inbox },
+  { id: 'sellerOffer', title: 'پیشنهادهای فروش سازمان', Icon: Tags },
   { id: 'asset', title: 'ماشین‌آلات', Icon: Truck },
   { id: 'project', title: 'پروژه‌ها', Icon: FolderKanban },
   { id: 'warehouse', title: 'انبارها', Icon: Archive },
@@ -55,7 +56,9 @@ export function SearchPanel({
             maxLength={MAX_SEARCH_LENGTH}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={loaded.some(({ group }) => group === 'order')
+            placeholder={loaded.some(({ group }) => group === 'sellerOffer')
+              ? 'مثلاً شناسهٔ پیشنهاد فروش، شناسهٔ سفارش یا کد کالا'
+              : loaded.some(({ group }) => group === 'order')
               ? 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا'
               : loaded.some(({ group }) => group === 'product')
               ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'

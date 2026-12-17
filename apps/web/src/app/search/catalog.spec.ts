@@ -9,6 +9,7 @@ import { fetchOrder, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageParams } from '@/server/page-context';
 import { fetchProjects } from '@/server/projects';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
+import { listSellerOffers, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders, UnresolvedSessionOrganization } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -41,7 +42,10 @@ jest.mock('@/server/gateway', () => ({
 }));
 jest.mock('@/server/projects', () => ({ fetchProjects: jest.fn() }));
 jest.mock('@/server/inventory', () => ({ fetchWarehouses: jest.fn() }));
-jest.mock('@/server/marketplace', () => ({ searchProducts: jest.fn() }));
+jest.mock('@/server/marketplace', () => ({
+  ...jest.requireActual<typeof import('@/server/marketplace')>('@/server/marketplace'),
+  searchProducts: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     WEB_SESSION_SECRET: 'operational-search-test-secret-is-not-a-real-secret',
@@ -143,6 +147,21 @@ describe('marketplace records in portal search', () => {
   const incoming = {
     ...order, id: 'ORD_2002', buyerOrganizationId: 'ORG_PRIVATE', supplierOrganizationId: 'ORG_A',
   };
+  const offer: SellerOffer = {
+    id: 'OFR_3003', productId: 'PRD_PRIVATE', supplierOrganizationId: 'ORG_A',
+    version: 1, revision: '2026-09-20T08:00:00.000Z', status: 'DRAFT',
+    unitPriceMinor: '987654321', currency: 'IRR', availableQuantity: 321, minimumQuantity: 12, leadTimeDays: 9,
+  };
+
+  function mockSupplierLists({
+    offers = { items: [], nextCursor: null }, orders = { items: [] }, purchases = { items: [] },
+  }: { offers?: unknown; orders?: unknown; purchases?: unknown }): void {
+    gateway.mockImplementation(async ({ path }) => ({
+      data: path === '/v1/offers' ? offers : path.includes('role=SUPPLIER') ? orders : purchases,
+      correlationId: 'search-test',
+    }));
+  }
+
   const product: Product = {
     id: 'PRD_SEED_FILTER',
     name: 'فیلتر روغن',
@@ -174,6 +193,8 @@ describe('marketplace records in portal search', () => {
     const catalog = await loadSearchCatalog(buyer);
     expect(readProducts).toHaveBeenCalledTimes(1);
     expect(readProducts).toHaveBeenCalledWith(buyer);
+    expect(gateway.mock.calls.some(([{ path }]) => path.startsWith('/v1/offers'))).toBe(false);
+    expect(JSON.stringify(catalog)).not.toMatch(/sellerOffer|marketplace\/offers|OFR_TEST/);
     const records = catalog.entries.filter(({ group }) => group === 'product');
     expect(records).toHaveLength(SEARCH_RECORDS_PER_SOURCE);
     expect(catalog.recordCoverage).toContainEqual(expect.objectContaining({
@@ -260,12 +281,10 @@ describe('marketplace records in portal search', () => {
 
   it('finds only incoming references for a supplier and binds both links to the supplier tenant', async () => {
     useProvinceNavigation(supplier, ['parts']);
-    gateway.mockResolvedValueOnce({
-      data: { items: [incoming], nextCursor: 'private cursor' }, correlationId: 'incoming',
-    });
+    mockSupplierLists({ orders: { items: [incoming], nextCursor: 'private cursor' } });
     const catalog = await loadSearchCatalog(supplier);
-    expect(gateway).toHaveBeenCalledTimes(1);
-    const [request] = gateway.mock.calls[0]!;
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const [request] = gateway.mock.calls.find(([{ path }]) => path.startsWith('/v1/orders?'))!;
     expect(request.path).toBe(`/v1/orders?role=SUPPLIER&limit=${ORDERS_PER_PAGE}`);
     expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG_A');
     const matches = searchEntries(catalog.entries, 'ord-۲۰۰۲');
@@ -290,11 +309,9 @@ describe('marketplace records in portal search', () => {
 
   it('retains both order groups for a dual-role user', async () => {
     useProvinceNavigation(dual, ['parts']);
-    gateway.mockImplementation(async ({ path }) => ({
-      data: { items: [path.includes('role=SUPPLIER') ? incoming : order] }, correlationId: 'dual',
-    }));
+    mockSupplierLists({ orders: { items: [incoming] }, purchases: { items: [order] } });
     const { entries, recordCoverage } = await loadSearchCatalog(dual);
-    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(gateway).toHaveBeenCalledTimes(3);
     expect(searchEntries(entries, 'ord').map(({ id }) => id)).toEqual([
       'order:ORD_1001', 'supplierOrder:ORD_2002',
     ]);
@@ -303,9 +320,7 @@ describe('marketplace records in portal search', () => {
 
   it('rejects a mixed supplier page even when the foreign row belongs to the buyer', async () => {
     useProvinceNavigation(dual, ['parts']);
-    gateway.mockImplementation(async ({ path }) => ({
-      data: { items: path.includes('role=SUPPLIER') ? [incoming, order] : [order] }, correlationId: 'mixed',
-    }));
+    mockSupplierLists({ orders: { items: [incoming, order] }, purchases: { items: [order] } });
     const { entries, recordCoverage } = await loadSearchCatalog(dual);
     expect(searchEntries(entries, 'ord').map(({ id }) => id)).toEqual(['order:ORD_1001']);
     expect(recordCoverage).toContainEqual(expect.objectContaining({
@@ -315,10 +330,79 @@ describe('marketplace records in portal search', () => {
 
   it('hides forbidden supplier coverage and results', async () => {
     useProvinceNavigation(supplier, ['parts']);
-    gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'supplier-denied'));
+    gateway.mockRejectedValue(new GatewayRequestError(403, 'supplier-denied'));
     const { entries, recordCoverage } = await loadSearchCatalog(supplier);
-    expect(gateway).toHaveBeenCalledTimes(1);
-    expect([...entries, ...recordCoverage].some(({ group }) => group === 'supplierOrder')).toBe(false);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect([...entries, ...recordCoverage].some(({ group }) =>
+      group === 'supplierOrder' || group === 'sellerOffer')).toBe(false);
+  });
+
+  it('opens the exact seller filter in its signed tenant and indexes only the offer ID', async () => {
+    useProvinceNavigation(supplier, ['parts']);
+    mockSupplierLists({ offers: {
+      items: [offer], nextCursor: offer.id,
+      products: [{ id: offer.productId, sku: 'PRIVATE', name: 'private label', status: 'ACTIVE' }],
+    } });
+    const catalog = await loadSearchCatalog(supplier);
+    const requests = gateway.mock.calls.filter(([{ path }]) => path.startsWith('/v1/offers'));
+    expect(requests).toHaveLength(1);
+    const [request] = requests[0]!;
+    expect(request.path).toBe('/v1/offers');
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG_A');
+    const matches = searchEntries(catalog.entries, 'ofr-۳۰۰۳');
+    expect(matches).toEqual([{
+      id: 'sellerOffer:OFR_3003', group: 'sellerOffer', title: 'پیشنهاد فروش',
+      identifier: offer.id, href: expect.any(String),
+    }]);
+    expect(searchEntries(catalog.entries, 'OFR_3004')).toEqual([]);
+    expect(catalog.recordCoverage).toContainEqual({
+      group: 'sellerOffer', label: 'پیشنهادهای فروش سازمان', href: '/marketplace/offers',
+      state: 'READY', count: 1, limited: true,
+    });
+    expect(JSON.stringify(catalog)).not.toMatch(
+      /PRIVATE|private|987654321|IRR|DRAFT|ORG_A|unitPriceMinor|availableQuantity|minimumQuantity|leadTimeDays/,
+    );
+    const url = new URL(matches[0]!.href, 'https://portal.test');
+    expect(url.pathname).toBe('/marketplace/offers');
+    const query = Object.fromEntries(url.searchParams);
+    const params = await pageParams(supplier, query);
+    expect(params).toEqual({ offerQ: offer.id });
+    expect(await pageParams(makeSession('ORG_B', ['SUPPLIER']), query)).toEqual({});
+    gateway.mockResolvedValueOnce({ data: { items: [offer], nextCursor: null }, correlationId: 'filter' });
+    await expect(listSellerOffers(supplier, undefined, undefined, params.offerQ)).resolves.toMatchObject({ kind: 'OK' });
+    expect(gateway.mock.calls.at(-1)![0].path).toBe('/v1/offers?q=OFR_3003');
+  });
+
+  it('caps the seller list even when the upstream has no next page', async () => {
+    useProvinceNavigation(supplier, ['parts']);
+    const items = Array.from({ length: SEARCH_RECORDS_PER_SOURCE + 1 }, (_, i) => ({ ...offer, id: 'OFR_' + i }));
+    mockSupplierLists({ offers: { items, nextCursor: null } });
+    const { entries, recordCoverage } = await loadSearchCatalog(supplier);
+    expect(entries.filter(({ group }) => group === 'sellerOffer').map(({ identifier }) => identifier))
+      .toEqual(items.slice(0, SEARCH_RECORDS_PER_SOURCE).map(({ id }) => id));
+    expect(recordCoverage).toContainEqual(expect.objectContaining({
+      group: 'sellerOffer', state: 'READY', count: SEARCH_RECORDS_PER_SOURCE, limited: true,
+    }));
+  });
+
+  it('rejects the whole seller page for a foreign row beyond the search cap', async () => {
+    useProvinceNavigation(supplier, ['parts']);
+    const items = Array.from({ length: SEARCH_RECORDS_PER_SOURCE }, (_, i) => ({ ...offer, id: 'OFR_' + i }));
+    items.push({ ...offer, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_B' });
+    mockSupplierLists({ offers: { items, nextCursor: null } });
+    const catalog = await loadSearchCatalog(supplier);
+    expect(catalog.recordCoverage).toContainEqual(expect.objectContaining({
+      group: 'sellerOffer', state: 'UNAVAILABLE', count: 0, limited: false,
+    }));
+    expect(JSON.stringify(catalog)).not.toMatch(/OFR_|offerQ|PRIVATE|987654321|IRR|DRAFT|ORG_B/);
+    expect(searchEntries(catalog.entries, product.sku)).toHaveLength(1);
+  });
+
+  it('skips seller offers when only the product destination is visible', async () => {
+    mockVisibleLinks = [{ href: '/marketplace', label: 'بازارچه' }];
+    const catalog = await loadSearchCatalog(supplier);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(JSON.stringify(catalog)).not.toMatch(/sellerOffer|marketplace\/offers|OFR_|780000/);
   });
 
   it.each([
@@ -328,11 +412,12 @@ describe('marketplace records in portal search', () => {
     ['unrelated role', makeSession('ORG_A', ['FLEET_MANAGER']), ['parts']],
     ['auditor', makeSession('ORG_A', ['PROCUREMENT_USER', 'AUDITOR']), ['parts']],
     ['no active tenant', makeSession(null, ['SYSTEM_ADMIN']), ['parts']],
-  ] as const)('does not request or expose products or orders for %s', async (_reason, session, modules) => {
+  ] as const)('does not request or expose products, orders or offers for %s', async (_reason, session, modules) => {
     useProvinceNavigation(session, [...modules]);
     const catalog = await loadSearchCatalog(session);
     expect(readProducts).not.toHaveBeenCalled();
     expect(gateway).not.toHaveBeenCalled();
+    expect(JSON.stringify(catalog)).not.toMatch(/sellerOffer|OFR_|پیشنهاد فروش|987654321|780000/);
     expect(JSON.stringify(catalog)).not.toMatch(/marketplace|PRD_SEED_FILTER|FLT-1001|فیلتر روغن|\/orders|ORD_|سفارش‌های خرید/);
   });
 

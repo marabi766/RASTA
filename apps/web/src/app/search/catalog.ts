@@ -1,5 +1,5 @@
 import { visiblePortalNavigation } from '@/app/PortalSidebar';
-import { AGGREGATIONS, BUYER_RFQS, INCOMING_SHIPMENTS, SUPPLIER_INVITATIONS } from '@/app/nav';
+import { AGGREGATIONS, BUYER_RFQS, INCOMING_SHIPMENTS, SELLER_OFFERS, SUPPLIER_INVITATIONS } from '@/app/nav';
 import { ownValue } from '@/lib/own-key';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
 import type { WebSession } from '@/server/session';
@@ -20,6 +20,7 @@ const MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   '/maintenance': ['تعمیر', 'سرویس', 'درخواست تعمیر'],
   '/orders': ['سفارش خرید', 'خرید'],
   '/marketplace': ['بازارچه', 'کالا', 'خدمات', 'خرید کالا', 'خرید مستقیم قطعات'],
+  [SELLER_OFFERS]: ['پیشنهاد فروش', 'فروش قطعات'],
   '/returns': ['مرجوعی', 'عودت', 'بازگشت خرید'],
   '/projects': ['عمران', 'پروژه', 'پیمان'],
   '/tenders': ['مناقصه', 'فراخوان', 'پیشنهاد قیمت'],
