@@ -475,15 +475,17 @@ describe('fixture comparison', () => {
 
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
     const action = jest.mocked(submitInsuranceReview);
+    const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';
     action
+      .mockClear()
       .mockResolvedValueOnce({
         kind: 'REVIEWED',
         sample: 'sampleA',
         window: comparison.window,
         offer: comparison.offers.sampleA,
       })
-      .mockResolvedValueOnce({ kind: 'CHANGED' });
-    const { container } = render(
+      .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
+    const { container, rerender } = render(
       <AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />,
     );
     const section = within(screen.getByRole('region', { name: title }));
@@ -509,6 +511,35 @@ describe('fixture comparison', () => {
     fireEvent.click(button);
     expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
     expect(section.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        renewal={undefined}
+        quotes={selectable}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('radio')).not.toBeChecked();
+    fireEvent.click(section.getByRole('radio'));
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it('offers no retry link or stale form after an unverified review', async () => {
+    jest.mocked(submitInsuranceReview).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    fireEvent.click(section.getByRole('button'));
+    expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
   });
 
   it('reviews only the pinned renewal, displaying the exact rial amount and both Tehran dates', async () => {
@@ -560,7 +591,8 @@ describe('fixture comparison', () => {
 
   it('compares contiguous offers without inventing missing terms and drops an unavailable review', async () => {
     const action = jest.mocked(submitInsuranceReview);
-    action.mockClear().mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+    action.mockClear().mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref });
     const current = {
       ...renewal,
       validTo: comparison.window.validFrom,
@@ -577,7 +609,7 @@ describe('fixture comparison', () => {
       tokens: { ...selectable.review.tokens, sampleB: 'second-selection' },
       preview: { current, window: comparison.window, offers },
     };
-    const { container } = render(
+    const { container, rerender } = render(
       <AssetRecords
         {...renewalProps}
         policies={ok([current])}
@@ -610,6 +642,32 @@ describe('fixture comparison', () => {
       [CSRF_FIELD, 'csrf'],
       [BASELINE_FIELD, 'second-selection'],
     ]);
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+    const freshReview = {
+      ...review,
+      tokens: { sampleA: 'fresh-selection' },
+      preview: { current, window: comparison.window, offers: comparison.offers },
+    };
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([current])}
+        renewal={current}
+        quotes={{ ...ok(comparison), review: freshReview }}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('radio')).not.toBeChecked();
+    fireEvent.click(section.getByRole('radio'));
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   it('hides review controls on a mismatched review mode, policy or asset', () => {

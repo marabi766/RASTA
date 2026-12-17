@@ -9,6 +9,7 @@ import {
   fetchInspections,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
+  insuranceComparisonTarget,
   sealAssetRecordBaseline,
 } from '@/server/asset-records';
 import { RECORD_NOTICES } from '@/lib/asset-record-fields';
@@ -52,7 +53,7 @@ import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
 import { actingScope, sessionWriteRoles } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/assets/[id]` route.
@@ -124,7 +125,8 @@ export default async function AssetDossierPage({
 
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/assets/${id}`)}`);
-  const query = await pageParams(session, searchParams);
+  const page = await pageParamsWithContext(session, searchParams);
+  const query = page.params;
   // What the forms are offered on: the token's roles in the pinned organization (`sessionWriteRoles`),
   // the set the service decides on — not `/v1/users/me`, which runs ahead of the
   // token until it is refreshed.
@@ -184,15 +186,11 @@ export default async function AssetDossierPage({
     result.kind === 'OK' &&
     result.data.asset.status !== 'DECOMMISSIONED';
 
-  const quoteLinks =
-    recordForms && policies ? { context: pageContext(session), assetId: id } : undefined;
-  // Resolve only within the pinned dossier. An unknown selection must never open a generic quote.
-  const renewal =
-    query.renewalPolicyId === undefined
-      ? undefined
-      : policies?.kind === 'OK'
-        ? (policies.data.find((item) => item.id === query.renewalPolicyId) ?? null)
-        : null;
+  const target = recordForms && policies ? insuranceComparisonTarget(page, policies) : undefined;
+  const quoteLinks = target
+    ? { context: pageContext(session), assetId: id, requireSelection: target.requireSelection }
+    : undefined;
+  const renewal = target?.renewal;
   const quotes =
     quoteLinks && renewal !== null ? await fetchInsuranceQuotes(session, id, renewal) : undefined;
 
