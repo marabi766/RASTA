@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import type { DemandAggregation, DemandRequest } from '../generated/prisma';
@@ -97,11 +98,21 @@ export class DemandRepository {
     quantity: number,
     at: Date,
   ): Promise<void> {
-    await this.moveWindow(tx, window, 'OPEN', {
+    const change = {
       totalQuantity: window.totalQuantity + BigInt(quantity),
       demandCount: window.demandCount + 1,
-      updatedAt: at,
+      updatedAt: new Date(at),
+    };
+    const expected = { ...window, ...change, updatedAt: at, version: window.version + 1 };
+    await this.moveWindow(tx, window, 'OPEN', change);
+
+    // Only the counters, update time and version may change before DEMAND_SUBMITTED.
+    const after = await tx.demandAggregation.findFirst({
+      where: { organizationId: window.organizationId, id: window.id },
     });
+    if (!isDeepStrictEqual(after, expected)) {
+      throw RastaError.internal('Inconsistent aggregation after demand submission');
+    }
   }
 
   /** A withdrawn demand leaves the open window it holds the lock of. */

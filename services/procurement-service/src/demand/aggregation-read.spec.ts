@@ -677,13 +677,34 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       Object.assign(app.get(PrismaService), { transaction: state.transaction });
       Object.assign(app.get(EventPublisher), { enqueue });
       Object.assign(app.get(DatabaseClock), { now: jest.fn().mockResolvedValue(now) });
-      const send = () =>
+      const send = (quantity = submit.quantity) =>
         request(app.getHttpServer())
           .post(requests)
           .set('Authorization', authorization)
           .set('Idempotency-Key', key)
-          .send(submit);
+          .send({ ...submit, quantity });
       return { ...state, app, repo, end, enqueue, send, now };
+    }
+
+    async function setupJoin() {
+      const state = await setup();
+      const { app, client, repo } = state;
+      const writes = new DemandRepository(app.get(PrismaService));
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const findFirst = jest.fn();
+      Object.assign(client, { demandAggregation: { updateMany, findFirst } });
+      repo.join.mockImplementation(async (...args: Parameters<DemandRepository['join']>) => {
+        const [, locked, quantity, at] = args;
+        findFirst.mockResolvedValue({
+          ...locked,
+          totalQuantity: locked.totalQuantity + BigInt(quantity),
+          demandCount: locked.demandCount + 1,
+          updatedAt: new Date(at),
+          version: locked.version + 1,
+        });
+        await writes.join(...args);
+      });
+      return { ...state, updateMany, findFirst };
     }
 
     it.each([
@@ -945,7 +966,16 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
             // Exercise the actual transition, event and both compare-and-set writes.
             const writes = new DemandRepository(app.get(PrismaService));
             const updateMany = jest.fn().mockResolvedValue({ count: 1 });
-            const findFirst = jest.fn().mockResolvedValue(extended);
+            const findFirst = jest
+              .fn()
+              .mockResolvedValueOnce(extended)
+              .mockResolvedValueOnce(extended)
+              .mockResolvedValueOnce({
+                ...extended,
+                totalQuantity: 12n,
+                demandCount: 3,
+                version: extended.version + 1,
+              });
             Object.assign(client, { demandAggregation: { updateMany, findFirst } });
             const transition = new WindowEnd(writes, app.get(EventPublisher), app.get(ENV));
             end.mockImplementation(transition.end.bind(transition));
@@ -1125,10 +1155,67 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       });
     }
 
+    if (path === 'join') {
+      const joined = {
+        ...open,
+        totalQuantity: open.totalQuantity + BigInt(submit.quantity),
+        demandCount: open.demandCount + 1,
+        updatedAt: open.openedAt,
+        version: open.version + 1,
+      };
+      it.each([
+        ['missing row', null],
+        ['stale row', open],
+        ['foreign tenant', { ...joined, organizationId: 'ORG-B' }],
+        ['different window', { ...joined, id: 'AGG_other' }],
+        ['different product', { ...joined, productId: 'PRD_other' }],
+        ['closed window', { ...joined, status: 'READY' }],
+        ['changed opening', { ...joined, openedAt: open.closesAt }],
+        ['changed deadline', { ...joined, closesAt: nextClosesAt }],
+        ['changed length', { ...joined, windowHours: 12 }],
+        ['changed threshold', { ...joined, minQuantity: 100 }],
+        ['changed policy', { ...joined, shortfallPolicy: 'REFER' }],
+        ['changed setting version', { ...joined, settingVersion: null }],
+        ['extra extension', { ...joined, extensionCount: 1 }],
+        ['wrong quantity', { ...joined, totalQuantity: joined.totalQuantity + 1n }],
+        ['wrong count', { ...joined, demandCount: open.demandCount }],
+        ['wrong timestamp', { ...joined, updatedAt: open.closesAt }],
+        ['stale version', { ...joined, version: open.version }],
+        ['skipped version', { ...joined, version: joined.version + 1 }],
+        ['unexpected RFQ', { ...joined, rfqId: issued.rfqId }],
+      ] as const)('rejects a post-join %s before publication or completion', async (_, row) => {
+        const { app, findFirst, updateMany, enqueue, send, idempotencyKey, transaction } =
+          await setupJoin();
+        try {
+          findFirst.mockResolvedValueOnce(row);
+          const response = await send().expect(500);
+          expect(response.body.code).toBe('INTERNAL_ERROR');
+          await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          });
+          for (const value of ['ORG-B', 'AGG_other', 'PRD_other', issued.rfqId, submit.note])
+            expect(response.text).not.toContain(value);
+          expect(updateMany).toHaveBeenCalledTimes(1);
+          expect(findFirst).toHaveBeenCalledTimes(1);
+          expect(enqueue).not.toHaveBeenCalled();
+          expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+          expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+
+          await send().expect(201);
+          expect(enqueue).toHaveBeenCalledTimes(1);
+          expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+        } finally {
+          await app.close();
+        }
+      });
+    }
+
     it('joins the intended window and completes the receipt once', async () => {
-      const { app, client, repo, end, enqueue, send, now, idempotencyKey } = await setup();
+      const { app, client, repo, end, enqueue, send, now, idempotencyKey, updateMany, findFirst } =
+        await setupJoin();
       try {
-        const response = await send().expect(201);
+        const quantity = 7;
+        const response = await send(quantity).expect(201);
         expect(repo.lockOpenWindow).toHaveBeenCalledWith(
           client,
           buyer.organizationId,
@@ -1162,8 +1249,28 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         expect(repo.join).toHaveBeenCalledWith(
           client,
           expect.objectContaining({ id: aggregationId, status: 'OPEN' }),
-          submit.quantity,
+          quantity,
           now,
+        );
+        const identity = { organizationId: buyer.organizationId, id: aggregationId };
+        const version = opens ? 1 : path === 'extend' ? open.version + 1 : open.version;
+        expect(updateMany).toHaveBeenCalledWith({
+          where: { ...identity, status: 'OPEN', version },
+          data: {
+            status: 'OPEN',
+            totalQuantity: (opens ? 0n : open.totalQuantity) + BigInt(quantity),
+            demandCount: opens ? 1 : open.demandCount + 1,
+            updatedAt: now,
+            version: version + 1,
+          },
+        });
+        expect(findFirst).toHaveBeenCalledTimes(1);
+        expect(findFirst).toHaveBeenCalledWith({ where: identity });
+        expect(updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+          findFirst.mock.invocationCallOrder[0]!,
+        );
+        expect(findFirst.mock.invocationCallOrder[0]).toBeLessThan(
+          enqueue.mock.invocationCallOrder[0]!,
         );
         expect(enqueue).toHaveBeenCalledTimes(1);
         expect(enqueue).toHaveBeenCalledWith(
