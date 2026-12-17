@@ -1,3 +1,4 @@
+import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { currentActor, RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
@@ -32,8 +33,14 @@ import {
   type SupplierStandingSource,
   withStandingAudit,
 } from '../rfq/supplier-standing.client';
-import type { PolicySnapshot } from '../policy/policy.state-machine';
 import { ruleRefusal } from '../shared/refusal';
+import type { IdempotencyStore, IdempotentRequest } from '../shared/idempotency';
+import {
+  recordApprovalRequest,
+  type ApprovalReceipt,
+  type ApprovalRequestPreview,
+  type EnqueueRequestAudit,
+} from './approval-request';
 import { applicableApprovalSteps } from './approval-actors';
 import { prepareApprovalPolicy } from './approval-policy';
 import { bindApprovalTerms, type ApprovalTerms } from './approval-terms';
@@ -139,6 +146,9 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
   const { userId } = currentActor({ requirePlatformUserId: true });
   if (!openingId.safeParse(rfqId).success) throw RastaError.validation([]);
 
+  // Snapshot input before the first wait. Report validation errors only to authorized buyers.
+  const parsed = choiceSchema.safeParse(command);
+
   // Preserve the buyer's 404 for foreign RFQs before checking command roles.
   const rfq = await repository.findRfq(rfqId);
   if (!rfq || rfq.id !== rfqId || rfq.organizationId !== caller.organizationId)
@@ -156,7 +166,6 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
     'command',
   );
 
-  const parsed = choiceSchema.safeParse(command);
   if (!parsed.success) throw RastaError.validation([]);
   const choice = parsed.data;
   const { expectedVersion, quotationId } = choice;
@@ -205,7 +214,7 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
     await assertFresh();
     return { binding, rfq: locked, winner, assertFresh };
   }
-  return { rfq, tokenRoles: caller.roles, liveRoles: roles ?? [], prefetchWinner, lock };
+  return { rfq, choice, tokenRoles: caller.roles, liveRoles: roles ?? [], prefetchWinner, lock };
 }
 
 /**
@@ -320,15 +329,16 @@ export async function withBuyerApprovalTerms(
   await withPreparedApprovalTerms(deps, selection, consume);
 }
 
-async function withPreparedApprovalTerms(
+async function withPreparedApprovalTerms<T>(
   deps: ApprovalDependencies,
   selection: PreparedSelection,
   consume: (
     tx: ExtendedPrismaClient,
     terms: ApprovalTerms,
     assertFresh: LockedSelection['assertFresh'],
-  ) => Promise<void>,
-): Promise<void> {
+  ) => Promise<T>,
+  hold?: (tx: ExtendedPrismaClient) => Promise<void>,
+): Promise<T> {
   const rfqId = selection.rfq.id;
   const { organizationId } = selection.rfq;
   const log = async (tx: ExtendedPrismaClient, error?: RastaError): Promise<void> => {
@@ -346,14 +356,15 @@ async function withPreparedApprovalTerms(
   try {
     const audit = await reviewEvidence(deps, selection);
     const winner = await selection.prefetchWinner();
-    await deps.prisma.transaction(
+    return await deps.prisma.transaction(
       async (tx) => {
+        await hold?.(tx);
         const locked = await selection.lock(tx, winner);
         const terms = await verifiedTerms(tx, deps, locked, audit);
         await log(tx);
         await locked.assertFresh();
         disclosed = true;
-        await consume(tx, terms, locked.assertFresh);
+        return consume(tx, terms, locked.assertFresh);
       },
       { timeoutMs: deps.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS },
     );
@@ -367,34 +378,96 @@ async function withPreparedApprovalTerms(
 
 type PolicyDependencies = Parameters<typeof prepareApprovalPolicy>[0];
 
-export interface ApprovalRequestPreview {
-  readonly terms: ApprovalTerms;
-  readonly policy: PolicySnapshot;
-  readonly steps: PolicySnapshot['steps'];
-}
+export type { ApprovalRequestPreview } from './approval-request';
+
+type RequestDependencies = ApprovalDependencies & {
+  readonly policyRepository: PolicyDependencies['repository'];
+  readonly policies: PolicyDependencies['policies'];
+};
 
 /** ADR-070 §6. Internal inspection only, with no request, decision or issuance. */
 export async function withBuyerApprovalRequestPreview(
-  deps: ApprovalDependencies & {
-    readonly policyRepository: PolicyDependencies['repository'];
-    readonly policies: PolicyDependencies['policies'];
-  },
+  deps: RequestDependencies,
   rfqId: string,
   command: unknown,
   inspect: (preview: ApprovalRequestPreview) => Promise<void>,
 ): Promise<void> {
-  // Check RFQ ownership and live buyer authority before consulting policy or hierarchy.
   const selection = await prepareSelection(deps, rfqId, command);
+  await withLockedRequest(deps, selection, (_tx, preview) => inspect(preview));
+}
+
+async function withLockedRequest<T>(
+  deps: RequestDependencies,
+  selection: PreparedSelection,
+  consume: (
+    tx: ExtendedPrismaClient,
+    preview: ApprovalRequestPreview,
+    assertFresh: LockedSelection['assertFresh'],
+  ) => Promise<T>,
+  hold?: (tx: ExtendedPrismaClient) => Promise<void>,
+): Promise<T> {
   const bind = await prepareApprovalPolicy({ ...deps, repository: deps.policyRepository });
-  await withPreparedApprovalTerms(deps, selection, async (tx, terms, assertFresh) => {
-    const policy = await bind(tx, terms);
-    const steps = applicableApprovalSteps({ policy, terms });
-    if (!steps.length)
-      throw ruleRefusal('An applicable policy is required', 'purchaseOrder', [
-        'APPROVAL_POLICY_REQUIRED',
-      ]);
-    // Waiting for a policy replacement can outlive membership or supplier evidence.
-    await assertFresh();
-    await inspect(Object.freeze({ terms, policy, steps: Object.freeze(steps) }));
-  });
+  return withPreparedApprovalTerms(
+    deps,
+    selection,
+    async (tx, terms, assertFresh) => {
+      const policy = await bind(tx, terms);
+      const steps = applicableApprovalSteps({ policy, terms });
+      if (!steps.length)
+        throw ruleRefusal('An applicable policy is required', 'purchaseOrder', [
+          'APPROVAL_POLICY_REQUIRED',
+        ]);
+      // Waiting for a policy replacement can outlive membership or supplier evidence.
+      await assertFresh();
+      return consume(
+        tx,
+        Object.freeze({ terms, policy, steps: Object.freeze(steps) }),
+        assertFresh,
+      );
+    },
+    hold,
+  );
+}
+
+const REQUEST_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order';
+
+/** Internal opening command only. Never approve, consume a round or issue a PO. */
+export async function requestBuyerApproval(
+  deps: RequestDependencies & {
+    readonly store: Pick<IdempotencyStore, 'execute'>;
+    readonly enqueueAudit: EnqueueRequestAudit;
+  },
+  rfqId: string,
+  command: unknown,
+  request: IdempotentRequest,
+): Promise<ApprovalReceipt> {
+  const selection = await prepareSelection(deps, rfqId, command);
+  const actor = currentActor({ requirePlatformUserId: true });
+  const { result } = await deps.store.execute<ApprovalReceipt>(
+    REQUEST_ENDPOINT,
+    request,
+    { rfqId, actor, command: selection.choice },
+    HttpStatus.ACCEPTED,
+    (fence) =>
+      withLockedRequest(
+        deps,
+        selection,
+        async (tx, preview, assertFresh) => {
+          const receipt = await recordApprovalRequest(tx, preview, deps);
+          // The round lock and audit outbox can both wait.
+          await assertFresh();
+          return fence.complete(tx, receipt, receipt.approvalId);
+        },
+        fence.hold,
+      ),
+    {
+      project: (stored, targetId) =>
+        withLockedRequest(deps, selection, async (tx, preview, assertFresh) => {
+          const receipt = await recordApprovalRequest(tx, preview, deps, { stored, targetId });
+          await assertFresh();
+          return receipt;
+        }),
+    },
+  );
+  return result;
 }

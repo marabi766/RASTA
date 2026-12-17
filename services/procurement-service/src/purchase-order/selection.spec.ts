@@ -3,7 +3,8 @@ import { RastaError, runWithContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
-import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { IdempotencyStore, idempotentRequest } from '../shared/idempotency';
+import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { criteriaDigest, type Criterion } from '../rfq/dto';
 import { readQualification, recordQualification } from '../rfq/qualification-record';
 import { initializeScoring, inspectEvaluation, recordScoring } from '../rfq/scoring-record';
@@ -18,6 +19,7 @@ import { checkReceipts, assertLocalReceipts } from '../quotation/receipt-check';
 import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ApprovalTerms } from './approval-terms';
 import {
+  requestBuyerApproval,
   withBuyerApprovalRequestPreview,
   type ApprovalRequestPreview,
   withBuyerApprovalTerms,
@@ -1006,6 +1008,166 @@ describe('internal buyer approval terms', () => {
       );
     return { ...f, preview, inspect, policy, active, snapshot, lock };
   }
+
+  async function openingFixture() {
+    const f = await previewFixture();
+    const store = new IdempotencyStore(f.deps.prisma as PrismaService, f.env, f.clock);
+    const claim = jest
+      .spyOn(store, 'claim')
+      .mockResolvedValue({ kind: 'PROCEED', token: randomUUID(), claimedAt: openedAt });
+    const complete = jest.spyOn(store, 'storeResponse').mockResolvedValue(undefined);
+    const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce([{ held: 1 }])
+      .mockResolvedValue([]);
+    const insert = jest.fn().mockResolvedValue(1);
+    Object.assign(f.writer, { $queryRaw: query, $executeRaw: insert });
+    const enqueueAudit = jest.fn().mockResolvedValue(undefined);
+    const request = (command: unknown = choice, context: Partial<typeof buyer> = {}) =>
+      runWithContext({ ...buyer, ...context }, () =>
+        requestBuyerApproval(
+          {
+            ...f.deps,
+            policyRepository: { active: f.active, lock: f.lock },
+            policies: { snapshot: f.snapshot },
+            store,
+            enqueueAudit,
+          },
+          rfqId,
+          command,
+          idempotentRequest({ 'idempotency-key': 'approval-request' }),
+        ),
+      );
+    return { ...f, request, query, insert, claim, complete, release, enqueueAudit };
+  }
+
+  it('holds the claim before selection and freezes the exact terms and only applicable steps before completing it', async () => {
+    const f = await openingFixture();
+    const receipt = await f.request();
+    expect(receipt).toEqual({ approvalId: expect.stringMatching(/^POA_[0-9A-Z]{26}$/) });
+    const calls = [f.query, f.lockRfq, f.lock, f.insert, f.enqueueAudit, f.complete].map(
+      (fn) => fn.mock.invocationCallOrder[0],
+    );
+    expect(calls).toEqual([...calls].sort((a, b) => a! - b!));
+    expect(f.insert).toHaveBeenCalledTimes(1);
+    const [, org, id, parent, quote, order, requester, terms, policy, steps] =
+      f.insert.mock.calls[0]!;
+    expect([org, id, parent, quote, order]).toEqual([
+      organizationId,
+      receipt.approvalId,
+      rfqId,
+      first.id,
+      2,
+    ]);
+    expect(JSON.parse(requester)).toMatchObject({ userId: buyer.userId });
+    expect(JSON.parse(terms)).toMatchObject({
+      organizationId,
+      rfqId,
+      quotationId: first.id,
+      quantity: 37,
+      unitPriceMinor,
+      amountMinor,
+    });
+    expect(JSON.parse(policy)).toEqual(f.policy);
+    expect(JSON.parse(steps)).toEqual([f.policy.steps[1], f.policy.steps[3]]);
+    expect(f.enqueueAudit).toHaveBeenCalledWith(f.writer, {
+      action: 'REQUESTED',
+      organizationId,
+      rfqId,
+      ...receipt,
+      actorId: buyer.userId,
+      requestedAt: expect.any(String),
+      requestId: buyer.requestId,
+      correlationId: buyer.correlationId,
+    });
+    expect(f.complete.mock.calls[0]!.slice(4)).toEqual([
+      202,
+      receipt,
+      undefined,
+      receipt.approvalId,
+    ]);
+  });
+
+  it('rechecks selection on replay, never trusting a cached body or reopening a missing round', async () => {
+    const f = await openingFixture();
+    const body = await f.request();
+    const replay = { kind: 'REPLAY' as const, targetId: body.approvalId, body, status: 202 };
+    f.claim.mockResolvedValue(replay);
+    f.query.mockResolvedValue([{ id: body.approvalId, matches: true }]);
+    await expect(f.request()).resolves.toEqual(body);
+    expect(f.lockRfq).toHaveBeenCalledTimes(2);
+    f.claim.mockResolvedValueOnce({ ...replay, body: { ...body, amountMinor } });
+    await expect(f.request()).rejects.toMatchObject({ status: 409 });
+    f.query.mockResolvedValue([]);
+    await expect(f.request()).rejects.toMatchObject({ status: 409 });
+    expect(f.insert).toHaveBeenCalledTimes(1);
+    expect(f.enqueueAudit).toHaveBeenCalledTimes(1);
+    expect(f.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns an identical pending round for a fresh claim and refuses conflicting snapshots', async () => {
+    const f = await openingFixture();
+    const id = 'POA_01J00000000000000000000001';
+    f.query
+      .mockResolvedValueOnce([{ id, matches: true }])
+      .mockResolvedValueOnce([{ held: 1 }])
+      .mockResolvedValueOnce([{ id, matches: false }]);
+    await expect(f.request()).resolves.toEqual({ approvalId: id });
+    await expect(f.request()).rejects.toMatchObject({ status: 409 });
+    expect(f.insert).not.toHaveBeenCalled();
+    expect(f.enqueueAudit).not.toHaveBeenCalled();
+    expect(f.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses another tenant, a reader or client pricing before claiming a request', async () => {
+    const f = await openingFixture();
+    const foreign = first.supplierOrganizationId;
+    await expect(
+      f.request(choice, { organizationId: foreign, organizationIds: [foreign] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.request(choice, { roles: ['PROCUREMENT_USER'] })).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(f.request({ ...choice, amountMinor: '1' })).rejects.toMatchObject({ status: 400 });
+    expect(f.claim).not.toHaveBeenCalled();
+    expect(f.insert).not.toHaveBeenCalled();
+  });
+
+  it('releases the claim and preserves the price read when the request audit fails', async () => {
+    const f = await openingFixture();
+    f.enqueueAudit.mockRejectedValueOnce(new Error('audit unavailable'));
+    await expect(f.request()).rejects.toThrow('audit unavailable');
+    expect(f.insert).toHaveBeenCalledTimes(1);
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('abandons the claim when live authority expires during request audit', async () => {
+    const f = await openingFixture();
+    f.enqueueAudit.mockImplementationOnce(async () => {
+      jest
+        .spyOn(f.clock, 'now')
+        .mockResolvedValueOnce(
+          new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
+        );
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps database diagnostics containing prices private', async () => {
+    const f = await openingFixture();
+    f.insert.mockRejectedValueOnce(new Error(amountMinor));
+    await expect(f.request()).rejects.toMatchObject({
+      status: 500,
+      message: 'Could not store purchase order approval',
+    });
+    expect(f.enqueueAudit).not.toHaveBeenCalled();
+    expect(f.complete).not.toHaveBeenCalled();
+  });
 
   it('previews the exact winning total against the locked policy, preserving step numbers', async () => {
     const f = await previewFixture();
