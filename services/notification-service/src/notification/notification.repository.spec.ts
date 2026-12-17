@@ -1,10 +1,168 @@
 import { DatabaseSync } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type NotificationIntent } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
 import { rulesForProfile } from '../rules/rules';
 import { NotificationRepository } from './notification.repository';
+
+describe('notification dispatch transaction', () => {
+  const batches = [
+    'recipientResolution',
+    'notificationDelivery',
+    'deliveryAttempt',
+    'inAppNotification',
+  ] as const;
+  type Batch = (typeof batches)[number];
+
+  function fixture(options: { shortWrite?: Batch; suppressAll?: boolean } = {}) {
+    const now = new Date('2026-01-01T00:00:00Z');
+    const intent: NotificationIntent = {
+      id: 'intent-a',
+      organizationId: 'org-a',
+      sourceEventId: 'event-a',
+      sourceEventName: 'INSPECTION_EXPIRING',
+      sourceTopic: 'rasta.insurance.v1',
+      sourcePartitionKey: 'inspection-a',
+      sourceStreamSeq: null,
+      claimToken: 'claim-a',
+      claimOwner: 'resolution',
+      claimExpiresAt: new Date('2026-01-01T00:01:00Z'),
+      correlationId: 'correlation-a',
+      causationId: null,
+      ruleKey: 'inspection.expiring',
+      templateKey: 'inspection.expiring.in-app',
+      severity: 'WARNING',
+      classification: 'ROUTINE',
+      subjectType: 'TechnicalInspection',
+      subjectId: 'inspection-a',
+      occurredAt: now,
+      dedupeKey: 'a'.repeat(64),
+      contextData: { assetId: 'AST_1', validTo: '2026-01-08', daysRemaining: 7 },
+      status: 'PENDING',
+      resolutionAttempts: 0,
+      nextResolutionAt: now,
+      lastResolutionError: null,
+      resolvedAt: null,
+      dispatchedAt: null,
+      terminalReason: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const recipients = [
+      { userId: 'one', role: 'FLEET_MANAGER', email: 'one@example.test' },
+      { userId: 'two', role: 'FLEET_MANAGER', email: null },
+      { userId: 'three', role: 'FLEET_MANAGER', email: 'three@example.test' },
+    ];
+    const preferences = recipients.flatMap(({ userId }) =>
+      ['IN_APP', 'EMAIL']
+        .filter((channel) => options.suppressAll || (channel === 'IN_APP' && userId === 'three'))
+        .map((channel) => ({ userId, scope: 'GLOBAL', scopeKey: null, channel, enabled: false })),
+    );
+    const writes: Partial<Record<Batch, number>> = {};
+    const table = (batch: Batch) => ({
+      createMany: async ({ data }: { data: { organizationId: string }[] }) => {
+        expect(data.every((row) => row.organizationId === intent.organizationId)).toBe(true);
+        writes[batch] = data.length;
+        return { count: data.length - (options.shortWrite === batch ? 1 : 0) };
+      },
+    });
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = {
+      notificationIntent: { updateMany },
+      notificationPreference: { findMany: async () => preferences },
+      notificationQuietHours: { findMany: async () => [] },
+      recipientResolution: table('recipientResolution'),
+      notificationDelivery: table('notificationDelivery'),
+      deliveryAttempt: table('deliveryAttempt'),
+      inAppNotification: table('inAppNotification'),
+    };
+    const commit = jest.fn();
+    const prisma = {
+      transaction: async (work: (client: typeof tx) => Promise<unknown>) => {
+        const summary = await work(tx);
+        commit(summary);
+        return summary;
+      },
+    } as unknown as PrismaService;
+    const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+    const repository = new NotificationRepository(prisma, rulesForProfile(profile));
+    const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+    const worker = new ResolutionWorker(
+      repository,
+      { resolve: async () => ({ recipients, truncated: false }) },
+      {
+        owner: 'resolution',
+        batchSize: 1,
+        leaseSeconds: 60,
+        processingBudgetMs: 1_000,
+        pollIntervalMs: 60_000,
+        backoffMaxSeconds: 600,
+        maxRecipients: 10,
+        inAppTtlDays: 60,
+      },
+      logger,
+    );
+    return { run: () => worker.processIntent(intent), intent, updateMany, writes, commit, logger };
+  }
+
+  it.each(batches)('rejects a short %s write before commit or success reporting', async (batch) => {
+    const h = fixture({ shortWrite: batch });
+    await expect(h.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'DISPATCHED' }) }),
+    );
+    expect(h.writes[batch]).toBeGreaterThan(1);
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(h.logger.info).not.toHaveBeenCalled();
+  });
+
+  it('commits mixed channel batches at their individual sizes', async () => {
+    const h = fixture();
+    await h.run();
+    expect(h.writes).toEqual({
+      recipientResolution: 3,
+      notificationDelivery: 6,
+      deliveryAttempt: 2,
+      inAppNotification: 2,
+    });
+    expect(h.commit).toHaveBeenCalledWith({
+      deliveries: 6,
+      inApp: 2,
+      inAppSuppressed: 1,
+      emailQueued: 2,
+      emailSuppressed: 1,
+      emailDeferred: 0,
+    });
+    expect(h.logger.info).toHaveBeenCalledTimes(1);
+  });
+
+  it('records failed render attempts without inbox rows', async () => {
+    const h = fixture();
+    h.intent.contextData = {};
+    await h.run();
+    expect(h.writes).toEqual({
+      recipientResolution: 3,
+      notificationDelivery: 6,
+      deliveryAttempt: 2,
+    });
+    expect(h.commit).toHaveBeenCalledWith(expect.objectContaining({ inApp: 0, emailQueued: 2 }));
+  });
+
+  it('commits fully suppressed deliveries without attempts or inbox rows', async () => {
+    const h = fixture({ suppressAll: true });
+    await h.run();
+    expect(h.writes).toEqual({ recipientResolution: 3, notificationDelivery: 6 });
+    expect(h.commit).toHaveBeenCalledWith({
+      deliveries: 6,
+      inApp: 0,
+      inAppSuppressed: 3,
+      emailQueued: 0,
+      emailSuppressed: 3,
+      emailDeferred: 0,
+    });
+  });
+});
 
 describe('provincial notification claims', () => {
   it.each([
