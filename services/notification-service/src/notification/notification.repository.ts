@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
@@ -787,6 +787,26 @@ export class NotificationRepository {
         `;
       },
     );
+  }
+
+  /**
+   * Admission to SMTP only. Use the database wall clock at the check, even
+   * inside a transaction. Once submitted, settlement still fences by token.
+   */
+  async hasLiveMailClaim(
+    delivery: Pick<SendableDelivery, 'organizationId' | 'id' | 'claimToken'>,
+  ): Promise<boolean> {
+    if (getOrganizationId() !== delivery.organizationId) return false;
+    const rows = await this.prisma.client.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "notification_delivery"
+       WHERE "organization_id" = ${delivery.organizationId}
+         AND "id" = ${delivery.id}
+         AND "channel" = 'EMAIL'
+         AND "status" = 'SENDING'
+         AND "claim_token" = ${delivery.claimToken}
+         AND "claim_expires_at" > clock_timestamp()
+    `;
+    return rows.length === 1 && rows[0]?.id === delivery.id;
   }
 
   /**

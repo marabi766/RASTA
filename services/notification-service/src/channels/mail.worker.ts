@@ -73,7 +73,7 @@ export const MAIL_ERROR_CLASSES = {
  *      catalogue. The delivery cites `(templateKey, version)`, and rendering
  *      from anything else would make that citation a lie the moment the
  *      catalogue moved on.
- *   3. **sends, then records.** Never the other way round: a row marked sent
+ *   3. **rechecks the lease, sends, then records.** A row marked sent
  *      before the send is a message this platform claims to have delivered
  *      without evidence. The cost of this order is stated in `claimSendable` —
  *      a crash between the two sends the message twice.
@@ -265,7 +265,21 @@ export class MailWorker implements OnApplicationShutdown {
       return;
     }
 
-    // 3 — send, then record.
+    // Both lookups can outlast the lease. Leave an unconfirmed claim untouched
+    // for recovery and keep the last read adjacent to SMTP submission.
+    let live: boolean;
+    try {
+      live = await workerOperation(() => this.repository.hasLiveMailClaim(delivery));
+    } catch {
+      this.boundary.assertActive();
+      this.logger.warn(`Delivery ${delivery.id} claim check unavailable; skipping send`);
+      return;
+    }
+    if (!live) {
+      this.logger.warn(`Delivery ${delivery.id} claim no longer live; skipping send`);
+      return;
+    }
+
     const startedAt = new Date();
     const email = delivery.email;
     const result = await workerOperation(() =>

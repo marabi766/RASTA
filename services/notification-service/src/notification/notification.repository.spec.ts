@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
 import type { IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
@@ -351,6 +352,71 @@ describe('notification dispatch transaction', () => {
 });
 
 describe('provincial notification claims', () => {
+  const mailClaim = { id: 'delivery-a', organizationId: 'org-a', claimToken: 'first' };
+  const context = createSystemContext({ organizationId: 'org-a', correlationId: 'sample-mail' });
+  const databaseNow = 10_000;
+  const liveRow = {
+    ...mailClaim,
+    channel: 'EMAIL',
+    status: 'SENDING',
+    expiresAt: databaseNow + 1,
+  };
+
+  it.each([
+    ['live', liveRow, true],
+    ['another tenant', { ...liveRow, organizationId: 'org-b' }, false],
+    ['another delivery', { ...liveRow, id: 'delivery-b' }, false],
+    ['another channel', { ...liveRow, channel: 'IN_APP' }, false],
+    ['requeued', { ...liveRow, status: 'QUEUED' }, false],
+    ['reclaimed', { ...liveRow, claimToken: 'replacement' }, false],
+    ['expired', { ...liveRow, expiresAt: databaseNow - 1 }, false],
+    ['at expiry', { ...liveRow, expiresAt: databaseNow }, false],
+    ['no expiry', { ...liveRow, expiresAt: null }, false],
+  ] as const)('checks the current mail claim before sending (%s)', async (_case, row, expected) => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.function('clock_timestamp', () => databaseNow);
+      db.exec(`CREATE TABLE notification_delivery (
+        id, organization_id, claim_token, channel, status, claim_expires_at
+      )`);
+      db.prepare('INSERT INTO notification_delivery VALUES (?, ?, ?, ?, ?, ?)').run(
+        row.id,
+        row.organizationId,
+        row.claimToken,
+        row.channel,
+        row.status,
+        row.expiresAt,
+      );
+      const query = jest.fn((strings: TemplateStringsArray, ...values: string[]) =>
+        db.prepare(strings.join('?')).all(...values),
+      );
+      const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+      const repository = new NotificationRepository(prisma);
+      await expect(
+        runWithContext(context, () => repository.hasLiveMailClaim(mailClaim)),
+      ).resolves.toBe(expected);
+      expect(query).toHaveBeenCalledWith(
+        expect.any(Array),
+        mailClaim.organizationId,
+        mailClaim.id,
+        mailClaim.claimToken,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('refuses another tenant’s mail claim before running raw SQL', async () => {
+    const query = jest.fn();
+    const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+    const repository = new NotificationRepository(prisma);
+    const foreign = { ...mailClaim, organizationId: 'org-b' };
+    await expect(runWithContext(context, () => repository.hasLiveMailClaim(foreign))).resolves.toBe(
+      false,
+    );
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it.each([
     { modules: ['parts'], keys: ['inspection.expiring'] },
     { modules: ['parts', 'insurance'], keys: ['insurance.expiring', 'inspection.expiring'] },
