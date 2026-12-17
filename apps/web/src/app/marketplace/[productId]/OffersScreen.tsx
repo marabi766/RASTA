@@ -24,7 +24,7 @@ import { formatMoney, toPersianDigits } from '@/lib/format';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
 
-import { PlaceOrderForm } from './PlaceOrderForm';
+import { ChooseOffer, OfferSelection, PlaceOrderForm } from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
@@ -129,10 +129,12 @@ function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean 
 
 function OfferRows({
   offers,
+  orderable,
   productKind,
   suppliers,
 }: {
   offers: OffersPage;
+  orderable: ReadonlySet<Offer>;
   productKind: Product['kind'];
   suppliers: ReadonlyMap<string, SupplierSummary>;
 }) {
@@ -217,6 +219,13 @@ function OfferRows({
                   {productKind === 'GOOD' && !confirmedForOrder(offer, state) && (
                     <div className="text-xs text-content-muted">فقط برای مقایسه</div>
                   )}
+                  {orderable.has(offer) && (
+                    <ChooseOffer
+                      offerId={offer.id}
+                      version={offer.version}
+                      leadTimeDays={offer.leadTimeDays}
+                    />
+                  )}
                 </td>
               </tr>
             );
@@ -228,7 +237,7 @@ function OfferRows({
 }
 
 function OrderSection({
-  offers,
+  orderable,
   ordering,
   productId,
   demoMode,
@@ -237,19 +246,13 @@ function OrderSection({
 }: {
   product: Product;
   suppliers: ReadonlyMap<string, SupplierSummary>;
-  offers: OffersPage;
+  orderable: readonly Offer[];
   ordering: NonNullable<OffersScreenProps['ordering']>;
   productId: string;
   demoMode: DemoMode;
 }) {
   // A plain link back to this page: a full navigation, so a new submission id is minted.
   const newOrderHref = `/marketplace/${encodeURIComponent(productId)}`;
-  // Both the catalogue and the independent directory must confirm a new order.
-  const orderable = offers.items.filter((offer) => {
-    const id = offer.supplierOrganizationId;
-    if (id === ordering.organizationId) return false;
-    return confirmedForOrder(offer, offerSupplierStanding(id, suppliers.get(id)).state);
-  });
 
   return (
     <Section headingId="place-order" title="سفارش از یکی از پیشنهادها">
@@ -318,6 +321,19 @@ export function OffersScreen({
       </>
     );
   }
+  // Only expose row controls for the same offers the server will sign for checkout.
+  const orderable =
+    ordering &&
+    product.kind === 'OK' &&
+    product.data.kind === 'GOOD' &&
+    demoMode === 'SIMULATED' &&
+    offers.kind === 'OK'
+      ? offers.data.items.filter((offer) => {
+          const id = offer.supplierOrganizationId;
+          if (id === ordering.organizationId) return false;
+          return confirmedForOrder(offer, offerSupplierStanding(id, suppliers.get(id)).state);
+        })
+      : [];
   const title =
     product.kind === 'OK'
       ? product.data.name
@@ -326,7 +342,7 @@ export function OffersScreen({
         : 'مقایسهٔ پیشنهادها';
 
   return (
-    <>
+    <OfferSelection>
       <PageHeader
         className="wrap-anywhere"
         title={<IsolatedText>{title}</IsolatedText>}
@@ -375,14 +391,19 @@ export function OffersScreen({
             <EmptyState title="پیشنهادی یافت نشد" description="این مسیر در بازار پاسخی نداشت." />
           ) : null}
           {offers.kind === 'OK' ? (
-            <OfferRows offers={offers.data} productKind={product.data.kind} suppliers={suppliers} />
+            <OfferRows
+              offers={offers.data}
+              orderable={new Set(orderable)}
+              productKind={product.data.kind}
+              suppliers={suppliers}
+            />
           ) : null}
         </Section>
       ) : null}
 
       {product.kind === 'OK' && offers.kind === 'OK' && ordering ? (
         <OrderSection
-          offers={offers.data}
+          orderable={orderable}
           product={product.data}
           suppliers={suppliers}
           ordering={ordering}
@@ -390,6 +411,6 @@ export function OffersScreen({
           demoMode={demoMode}
         />
       ) : null}
-    </>
+    </OfferSelection>
   );
 }
