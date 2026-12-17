@@ -14,9 +14,14 @@ import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
-import { fetchParticipationRules, fetchRewardRules } from '@/server/rewards-rules';
+import {
+  fetchParticipationRules,
+  fetchRewardRules,
+  rewardRuleTime,
+  newRewardRuleSubmission,
+} from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
-import { localDateTimeToIso } from '@/server/usage';
+import { RewardRuleForm } from './RewardRuleForm';
 import {
   AppShell,
   Button,
@@ -65,15 +70,6 @@ function digits(value: number): string {
 
 function points(value: number): string {
   return `${digits(value)} امتیاز`;
-}
-
-function previewTime(raw: string | string[]): { local: string; utc: string } | null {
-  if (typeof raw !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw))
-    return null;
-  const utc = localDateTimeToIso(raw);
-  // Reject normalized clocks, including nonexistent local times during a daylight-saving jump.
-  if (!utc || !new TZDate(utc, DISPLAY_TIME_ZONE).toISOString().startsWith(raw)) return null;
-  return { local: raw, utc };
 }
 
 function OrderPreviewForm({
@@ -178,10 +174,11 @@ export default async function RewardRulesPage({
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
   if (participation.kind === 'FORBIDDEN' || participation.kind === 'NOT_FOUND') notFound();
 
+  const submission = newRewardRuleSubmission(session);
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
-  const preview = ordersOnly && params.asOf !== undefined ? previewTime(params.asOf) : undefined;
+  const preview = ordersOnly && params.asOf !== undefined ? rewardRuleTime(params.asOf) : undefined;
   const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger, asOf: preview?.local });
   const effectiveHref = pageHref(session, rulesPath, {
     trigger: orderTrigger,
@@ -338,6 +335,15 @@ export default async function RewardRulesPage({
             </ul>
           )}
         </Section>
+        {submission && (
+          <Section
+            headingId="create-order-rule"
+            title="ثبت قاعدهٔ غیرفعال برای تکمیل سفارش"
+            description="این قاعده فقط برای سازمان فعال ثبت می‌شود. ثبت آن امتیاز یا اعتبار مالی ایجاد نمی‌کند."
+          >
+            <RewardRuleForm csrf={session.csrfToken} submission={submission} />
+          </Section>
+        )}
         <Section
           headingId="participation-rules"
           title="قواعد محاسبهٔ شاخص مشارکت"

@@ -12,11 +12,17 @@ import {
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
+import { submitRewardRule } from './actions';
 import RewardRulesPage from './page';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
+    WEB_ECONOMIC_IDEMPOTENCY_TTL_HOURS: 1,
+    WEB_DISPUTE_REPLAY_MARGIN_SECONDS: 60,
     API_GATEWAY_URL: 'http://gateway.test:3000',
     WEB_SESSION_SECRET: 'test-only-reward-rules',
   }),
@@ -637,4 +643,192 @@ it('links only authorized members from their own rewards without preloading the 
   jest.mocked(currentSession).mockResolvedValue(member(['DRIVER']));
   expect(await page()).not.toContain('/rewards/rules');
   expect(gateway.mock.calls.every(([url]) => !String(url).includes('rules'))).toBe(true);
+});
+
+describe('inactive order rule creation', () => {
+  const admin = member(['DRIVER'], system);
+  const request = { ...own, triggerEvent: 'ORDER_COMPLETED', rewardType: 'POINTS' };
+  const receipt = {
+    ...request,
+    id: 'RWR_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    createdBy: 'USR-A',
+    label: null,
+    condition: null,
+    creditPerPointMinor: null,
+  };
+
+  async function drawnForm(): Promise<FormData> {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    const html = await render();
+    const markup =
+      html
+        .match(/<form[^>]*>[^]*?<\/form>/g)
+        ?.find((fragment) => fragment.includes('name="points"')) ?? '';
+    expect(markup).toContain('ثبت قاعدهٔ غیرفعال');
+    expect(markup).not.toMatch(
+      /name="(organizationId|status|triggerEvent|rewardType|creditPerPointMinor)"/,
+    );
+    const form = new FormData();
+    for (const name of ['csrf', 'submission', 'replay']) {
+      const value = markup.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
+      if (!value) throw new Error('Missing ' + name);
+      form.set(name, value);
+    }
+    for (const [name, value] of Object.entries({
+      points: '۳۷',
+      periodType: 'WEEK',
+      periodCap: '٥٠٠',
+      validFrom: '2026-04-04T13:30',
+      validTo: '2026-06-01T13:30',
+    })) {
+      expect(markup).toContain('name="' + name + '"');
+      form.set(name, value);
+    }
+    gateway.mockReset();
+    return form;
+  }
+
+  it('replays a lost receipt for exactly one inactive tenant rule with no credit or grant', async () => {
+    const form = await drawnForm();
+    const stored = new Map<string, typeof receipt>();
+    gateway.mockImplementation(async (_url, init) => {
+      const key = new Headers(init.headers).get('idempotency-key') ?? '';
+      const existing = stored.get(key);
+      if (existing) return Response.json(existing, { status: 201 });
+      stored.set(key, { ...receipt, ...JSON.parse(String(init.body)) });
+      return new Response(null, { status: 503 });
+    });
+    const first = await submitRewardRule(form);
+    expect(first).toEqual({ kind: 'UNCONFIRMED' });
+    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url, init] of gateway.mock.calls) {
+      const headers = new Headers(init.headers);
+      expect(String(url)).toBe(rulesUrl);
+      expect(init.method).toBe('POST');
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(JSON.parse(String(init.body))).toStrictEqual(request);
+    }
+    expect([...stored.values()]).toEqual([receipt]);
+  });
+
+  it('omits empty optional fields and verifies their null response', async () => {
+    const form = await drawnForm();
+    for (const name of ['periodType', 'periodCap', 'validTo']) form.set(name, '');
+    gateway.mockResolvedValue(
+      Response.json(
+        { ...receipt, periodType: null, periodCap: null, validTo: null },
+        { status: 201 },
+      ),
+    );
+    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    expect(JSON.parse(String(gateway.mock.calls[0]?.[1].body))).toStrictEqual({
+      organizationId: 'ORG-A',
+      triggerEvent: 'ORDER_COMPLETED',
+      rewardType: 'POINTS',
+      status: 'INACTIVE',
+      points: 37,
+      validFrom: platform.validFrom,
+    });
+  });
+
+  it.each([
+    ['organizationId', 'ORG-B'],
+    ['organizationId', ''],
+    ['status', 'ACTIVE'],
+    ['triggerEvent', 'USAGE_RECORDED'],
+    ['creditPerPointMinor', '100'],
+    ['rewardType', 'CREDIT'],
+    ['condition', '{}'],
+    ['points', '1e3'],
+    ['points', '1000001'],
+    ['points', '0'],
+    ['periodCap', '10000001'],
+    ['periodCap', ''],
+    ['periodType', ''],
+    ['periodType', 'YEAR'],
+    ['validFrom', '2026-02-30T12:00'],
+    ['validFrom', ''],
+    ['validTo', '2026-04-04T13:30'],
+    ['validTo', '2026-04-04T13:29'],
+    ['csrf', 'forged'],
+    ['submission', 'forged'],
+    ['replay', 'forged'],
+  ])('refuses %s = %s locally', async (name, value) => {
+    const form = await drawnForm();
+    form.set(name, value);
+    expect((await submitRewardRule(form)).kind).toBe(
+      ['csrf', 'submission', 'replay'].includes(name) ? 'REFUSED' : 'INVALID',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('blocks duplicate inputs and expired requests before dispatch', async () => {
+    const form = await drawnForm();
+    form.append('points', '12');
+    expect(await submitRewardRule(form)).toEqual({ kind: 'INVALID' });
+    form.set('points', '37');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    try {
+      expect(await submitRewardRule(form)).toEqual({ kind: 'EXPIRED' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('keeps rule readers read-only and rechecks session, membership and module on submit', async () => {
+    for (const role of ['ORGANIZATION_ADMIN', 'UNION_ADMIN']) {
+      jest.mocked(currentSession).mockResolvedValue(member([role]));
+      expect(await render()).not.toContain('name="points"');
+    }
+    const form = await drawnForm();
+    for (const session of [
+      member(),
+      member(['UNION_ADMIN']),
+      member(['SYSTEM_ADMIN', 'DRIVER']),
+      member(['AUDITOR'], system),
+      { ...admin, organizationId: 'ORG-B' },
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED' });
+    }
+    jest.mocked(currentSession).mockResolvedValue(null);
+    expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expect(gateway).not.toHaveBeenCalled();
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+    await jest.isolateModulesAsync(async () => {
+      const { submitRewardRule: disabled } = await import('./actions');
+      const { currentSession: session } = await import('@/server/current-session');
+      const { credentialFetch: request } = await import('@/server/credential-fetch');
+      jest.mocked(session).mockResolvedValue(admin);
+      expect(await disabled(form)).toEqual({ kind: 'REFUSED' });
+      expect(request).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    { organizationId: null },
+    { organizationId: 'ORG-B' },
+    { status: 'ACTIVE' },
+    { points: 10 },
+    { creditPerPointMinor: '1' },
+    { createdBy: 'USR-B' },
+  ])('never confirms a mismatched receipt %j', async (change) => {
+    const form = await drawnForm();
+    gateway.mockResolvedValue(Response.json({ ...receipt, ...change }, { status: 201 }));
+    expect(await submitRewardRule(form)).toEqual({ kind: 'UNCONFIRMED' });
+  });
 });
