@@ -19,6 +19,7 @@ import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import { fixtureVerification } from './policy-verification';
 import {
   countsForCurrentOwner,
   DEFAULT_TRANSFER_INSURANCE_POLICY,
@@ -256,6 +257,149 @@ describe('GET insurance-quotes', () => {
       .get(path + '?renewalPolicyId=' + value)
       .expect(400);
     expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  describe('read-only policy verification', () => {
+    const scope = {
+      organizationId: 'ORG-DEH-0001',
+      assetId: 'AST-SEED-0001',
+      id: 'INS-SEED-0001',
+      ownershipGeneration: 0,
+    };
+    const sample = Object.freeze({
+      ...policy,
+      ...scope,
+      insurerName: 'بیمه نمونه',
+      policyNumber: 'SEED-POL-0001',
+      status: 'CANCELLED',
+      premiumMinor: 9007199254740993n,
+    });
+    const owner = {
+      id: scope.assetId,
+      organizationId: scope.organizationId,
+      deletedAt: null,
+      status: 'ACTIVE',
+      ownershipGeneration: 0,
+    };
+    const url = `/v1/assets/${scope.assetId}/insurance-policies`;
+    const lookup = jest.spyOn(fixtureVerification, 'lookup');
+
+    beforeEach(() => {
+      lookup.mockClear();
+      context = {
+        ...actor,
+        organizationId: scope.organizationId,
+        organizationIds: [scope.organizationId, 'ORG_B'],
+      };
+      findFirst.mockResolvedValue(owner);
+      findMany.mockReset().mockResolvedValue([sample]);
+    });
+    afterAll(() => lookup.mockRestore());
+
+    async function readVerification(result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE'): Promise<void> {
+      const response = await request(app.getHttpServer())
+        .get(url)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(response.body[0]).toMatchObject({
+        status: 'CANCELLED',
+        renewalEligible: false,
+        premiumMinor: '9007199254740993',
+      });
+      expect(response.body[0].verification).toStrictEqual({
+        source: 'FIXTURE',
+        result,
+        live: 'UNCONFIRMED',
+      });
+      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|private-marker|ORG_B/);
+    }
+
+    it('repeats a scoped match without sending terms, money or changing cancellation', async () => {
+      await readVerification('MATCH');
+      await readVerification('MATCH');
+      expect(lookup.mock.calls).toStrictEqual([[scope], [scope]]);
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { assetId: scope.assetId, organizationId: scope.organizationId, deletedAt: null },
+        }),
+      );
+    });
+
+    it.each([{ policyNumber: 'OTHER' }, { insurerName: 'دیگر' }, { coverage: 'COMPREHENSIVE' }])(
+      'reports a disagreement in recorded terms %#',
+      async (change) => {
+        findMany.mockResolvedValue([{ ...sample, ...change }]);
+        await readVerification('MISMATCH');
+      },
+    );
+
+    it.each([
+      { organizationId: 'ORG_B' },
+      { assetId },
+      { id: policy.id },
+      { ownershipGeneration: 1 },
+      { raw: 'private-marker' },
+    ])('discards unrelated or malformed evidence %#', async (change) => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: sample.policyNumber,
+        insurerName: sample.insurerName,
+        coverage: sample.coverage,
+        ...change,
+      });
+      await readVerification('UNAVAILABLE');
+    });
+
+    it('keeps the recorded policy readable when evidence is missing or the provider fails', async () => {
+      lookup.mockImplementationOnce(() => {
+        throw new Error('private-marker');
+      });
+      await readVerification('UNAVAILABLE');
+      findMany.mockResolvedValue([{ ...sample, id: policy.id }]);
+      await readVerification('UNAVAILABLE');
+    });
+
+    it('rejects a foreign asset before policy or fixture access even with dual membership', async () => {
+      findFirst.mockResolvedValue({ ...owner, organizationId: 'ORG_B' });
+      await request(app.getHttpServer()).get(url).expect(404);
+      expect(findMany).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('rejects a mixed dossier before consulting the fixture for any row', async () => {
+      findMany.mockResolvedValue([sample, { ...sample, organizationId: 'ORG_B' }]);
+      const response = await request(app.getHttpServer()).get(url).expect(404);
+      expect(response.text).not.toMatch(/premiumMinor|verification|ORG_B/);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('denies mixed auditor roles before reading the asset or fixture', async () => {
+      context = { ...context, roles: ['FLEET_MANAGER', 'AUDITOR'] };
+      await request(app.getHttpServer()).get(url).expect(403);
+      expect(findFirst).not.toHaveBeenCalled();
+      expect(findMany).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it.each<Partial<RequestContext>>([{ roles: ['DRIVER'] }, { authType: 'SERVICE' }])(
+      'omits verification outside comparison access %#',
+      async (override) => {
+        context = { ...context, ...override };
+        const response = await request(app.getHttpServer()).get(url).expect(200);
+        expect(response.body[0]).not.toHaveProperty('verification');
+        expect(lookup).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([{ ownershipGeneration: 1 }, { status: 'DECOMMISSIONED' }])(
+      'does not check historical or retired records %#',
+      async (change) => {
+        findFirst.mockResolvedValue({ ...owner, ...change });
+        const response = await request(app.getHttpServer()).get(url).expect(200);
+        expect(response.body[0]).not.toHaveProperty('verification');
+        expect(lookup).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('renewal comparison', () => {

@@ -182,6 +182,13 @@ const policySchema = z.object({
   validFrom: renderableDate,
   validTo: renderableDate,
   status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
+  verification: z
+    .strictObject({
+      source: z.literal('FIXTURE'),
+      result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
+      live: z.literal('UNCONFIRMED'),
+    })
+    .optional(),
   renewalEligible: z.boolean().optional(),
   daysUntilExpiry: z.number().int(),
 });

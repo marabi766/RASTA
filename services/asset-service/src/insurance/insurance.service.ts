@@ -33,6 +33,12 @@ import {
   type ClaimFence,
 } from '../asset/idempotency';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
+import {
+  fixtureVerification,
+  verifyPolicy,
+  type PolicyVerification,
+  type PolicyVerificationAdapter,
+} from './policy-verification';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
 import { INSURANCE_TOPIC, SERVICE_NAME, type AssetEnv } from '../config/env';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
@@ -120,6 +126,7 @@ export class InsuranceService {
     private readonly expiryWarningDays: number,
     private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
     private readonly quotes?: FixtureInsuranceComparison,
+    private readonly verification: PolicyVerificationAdapter = fixtureVerification,
   ) {}
 
   // =========================================================================
@@ -287,7 +294,9 @@ export class InsuranceService {
 
   async listPolicies(
     assetId: string,
-  ): Promise<Array<InsurancePolicyView & { renewalEligible: boolean }>> {
+  ): Promise<
+    Array<InsurancePolicyView & { renewalEligible: boolean; verification?: PolicyVerification }>
+  > {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
 
@@ -312,6 +321,10 @@ export class InsuranceService {
     const canCompare = status !== 'DECOMMISSIONED' && this.canCompare();
     return rows.map((row) => ({
       ...toPolicyView(row, now.getTime()),
+      // History is broader than comparison access. Never consult fixtures for a prior owner.
+      ...(canCompare && row.ownershipGeneration === ownershipGeneration
+        ? { verification: verifyPolicy(this.verification, row) }
+        : {}),
       renewalEligible:
         canCompare && this.renewalDecision(ownershipGeneration, row, rows, now)?.eligible === true,
     }));
