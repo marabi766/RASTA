@@ -129,8 +129,16 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s criteria integrity', (side) =>
     { change: 'missing criterion', criteria: [first] },
     { change: 'missing list rows', criteria: [] },
     { change: 'reordered criteria', criteria: [second, first] },
-  ])('refuses $change without disclosing record data', ({ criteria }) => {
-    expect(() => toRfqView({ ...record, criteria }, side)).toThrow(
+    // These changes leave the digest of the issued criteria intact.
+    { change: 'another buyer', criteria: [first, { ...second, organizationId: 'ORG_FOREIGN' }] },
+    { change: 'another RFQ', criteria: [first, { ...second, rfqId: 'RFQ_FOREIGN' }] },
+    { change: 'position gap', criteria: [first, { ...second, position: 3 }] },
+    { change: 'duplicate position', criteria: [first, { ...second, position: first.position }] },
+    { change: 'understated count', criteria: record.criteria, count: issued.length - 1 },
+    { change: 'overstated count', criteria: record.criteria, count: issued.length + 1 },
+  ])('refuses $change without disclosing data', ({ criteria, count = issued.length }) => {
+    const rfq = { ...record.rfq, criteriaCount: count };
+    expect(() => toRfqView({ ...record, rfq, criteria }, side)).toThrow(
       expect.objectContaining({
         code: 'INTERNAL_ERROR',
         message: 'RFQ criteria are inconsistent',

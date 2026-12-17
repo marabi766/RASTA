@@ -44,9 +44,7 @@ export function matchesIssuedCriteria(
  */
 export function toRfqView(record: RfqRecord, side: RfqSide): RfqView {
   const { rfq } = record;
-  // The repository reads in issue order. Verify exactly what both sides will see.
-  const criteria = record.criteria.map(toCriterionView);
-  if (criteria.length === 0 || criteriaDigest(criteria) !== rfq.criteriaDigest) {
+  if (!matchesIssuedCriteria(rfq, record.criteria)) {
     throw RastaError.internal('RFQ criteria are inconsistent');
   }
 
@@ -59,7 +57,7 @@ export function toRfqView(record: RfqRecord, side: RfqSide): RfqView {
     status: rfq.status as RfqStateName,
     procurementNature: rfq.procurementNature as RfqView['procurementNature'],
     quotationClosingAt: rfq.quotationClosingAt.toISOString(),
-    criteria,
+    criteria: record.criteria.map(toCriterionView),
     criteriaDigest: rfq.criteriaDigest,
     issuedAt: rfq.issuedAt.toISOString(),
     closedAt: rfq.closedAt?.toISOString() ?? null,
