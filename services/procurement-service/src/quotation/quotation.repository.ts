@@ -19,6 +19,12 @@ import { withdrawalEndpoint } from './withdrawal-evidence';
 
 export class QuotationWindowClosed extends Error {}
 
+type QuotationIdentity = Pick<
+  Quotation,
+  'id' | 'organizationId' | 'rfqId' | 'supplierOrganizationId'
+>;
+const INCONSISTENT_IDENTITY = 'Quotation identity is inconsistent';
+
 /** The RFQ as a quotation needs it, share-locked through the caller's own invitation. */
 export interface LockedRfqForQuotation {
   id: string;
@@ -150,12 +156,39 @@ export class QuotationRepository {
     rfq: { organizationId: string; id: string },
     supplierOrganizationId: string,
   ): Promise<Quotation | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM quotation
+    const rows = await tx.$queryRaw<QuotationIdentity[]>`
+      SELECT id, organization_id AS "organizationId", rfq_id AS "rfqId",
+             supplier_organization_id AS "supplierOrganizationId"
+        FROM quotation
        WHERE organization_id = ${rfq.organizationId} AND rfq_id = ${rfq.id}
          AND supplier_organization_id = ${supplierOrganizationId}
          FOR UPDATE`;
-    return this.findOwn(tx, rfq, supplierOrganizationId);
+    // A later read could see a concurrent insert we never locked. Let the unique index arbitrate.
+    if (rows.length === 0) return null;
+    const [locked] = rows;
+    if (
+      rows.length !== 1 ||
+      !locked ||
+      typeof locked.id !== 'string' ||
+      !locked.id.trim() ||
+      locked.organizationId !== rfq.organizationId ||
+      locked.rfqId !== rfq.id ||
+      locked.supplierOrganizationId !== supplierOrganizationId
+    ) {
+      throw RastaError.internal(INCONSISTENT_IDENTITY);
+    }
+
+    const own = await this.findOwn(tx, rfq, supplierOrganizationId);
+    if (
+      !own ||
+      own.id !== locked.id ||
+      own.organizationId !== locked.organizationId ||
+      own.rfqId !== locked.rfqId ||
+      own.supplierOrganizationId !== locked.supplierOrganizationId
+    ) {
+      throw RastaError.internal(INCONSISTENT_IDENTITY);
+    }
+    return own;
   }
 
   findOwn(
