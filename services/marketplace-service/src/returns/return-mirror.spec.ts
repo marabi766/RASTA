@@ -1,5 +1,6 @@
-import { DLQ_REASONS, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
+import { DLQ_REASONS, ERROR_CODES, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
 import { UnprocessableEventError, type EventHandler } from '@rasta/nest-common';
+import type { ReturnStatusHistory } from '../generated/prisma';
 import {
   decideMirror,
   mirrorLineEvidence,
@@ -532,6 +533,10 @@ describe('ReturnMirrorConsumer without a database', () => {
 
   function fixture(quantity = ownLine.quantity) {
     let history = new Map<string, string>();
+    const historyResult = jest.fn((data: ReturnStatusHistory) => ({
+      ...data,
+      occurredAt: new Date(data.occurredAt),
+    }));
     const marked = new Set<string>();
     const processedEvent = {
       findUnique: ({ where }: { where: { eventId_consumerName: { eventId: string } } }) => {
@@ -550,8 +555,10 @@ describe('ReturnMirrorConsumer without a database', () => {
       outboxMessage: { findFirst: jest.fn().mockResolvedValue(null) },
       processedEvent,
       returnStatusHistory: {
-        create: ({ data }: { data: { toStatus: string; commandKeyHash: string } }) =>
-          history.set(data.toStatus, data.commandKeyHash),
+        create: ({ data }: { data: ReturnStatusHistory }) => {
+          history.set(data.toStatus, data.commandKeyHash);
+          return historyResult(data);
+        },
         findFirst: jest.fn(({ where }: { where: { toStatus: string } }) => {
           const commandKeyHash = history.get(where.toStatus);
           return commandKeyHash ? { commandKeyHash } : null;
@@ -604,6 +611,7 @@ describe('ReturnMirrorConsumer without a database', () => {
       get history() {
         return history;
       },
+      historyResult,
       goods,
       mirror,
       repository,
@@ -759,6 +767,67 @@ describe('ReturnMirrorConsumer without a database', () => {
     organizationId: foreignLine.organizationId,
     lines: [foreignLine],
   };
+
+  it.each<[string, (data: ReturnStatusHistory) => ReturnStatusHistory]>([
+    ['id', (data) => ({ ...data, id: 'RSH_OTHER' })],
+    ['tenant', (data) => ({ ...data, organizationId: SUPPLIER })],
+    ['request', (data) => ({ ...data, returnRequestId: 'RET_OTHER' })],
+    ['from status', (data) => ({ ...data, fromStatus: null })],
+    ['to status', (data) => ({ ...data, toStatus: 'RECEIVED' })],
+    ['version', (data) => ({ ...data, version: data.version + 1 })],
+    ['actor', (data) => ({ ...data, actorId: 'USR-OTHER' })],
+    ['correlation', (data) => ({ ...data, correlationId: 'COR-OTHER' })],
+    ['evidence hash', (data) => ({ ...data, commandKeyHash: '0'.repeat(64) })],
+    ['timestamp', (data) => ({ ...data, occurredAt: new Date(data.occurredAt.getTime() + 1) })],
+    ['mutated input', (data) => Object.assign(data, { organizationId: SUPPLIER })],
+    [
+      'mutated input timestamp',
+      (data) => {
+        data.occurredAt.setTime(data.occurredAt.getTime() + 1);
+        return data;
+      },
+    ],
+  ])(
+    'rolls back a substituted history %s and accepts valid retry once',
+    async (_field, replace) => {
+      const f = fixture();
+      const consumer = f.mirror(profile(...required));
+      const [source, dispatch] = step('RETURN_SHIPMENT_DISPATCHED');
+      const before = f.row;
+      f.historyResult.mockImplementationOnce(replace);
+
+      await expect(consumer.handle(source)).rejects.toMatchObject({
+        code: ERROR_CODES.INTERNAL_ERROR,
+        message: 'Return status history could not be verified',
+      });
+      expect(f.repository.advance).toHaveBeenCalledTimes(1);
+      expect(f.row).toEqual(before);
+      expect(f.history.size).toBe(0);
+      expect(f.processedEvent.create).not.toHaveBeenCalled();
+      expect(f.events.enqueue).not.toHaveBeenCalled();
+
+      await expect(consumer.handle(source)).resolves.toBeUndefined();
+      await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+      expect(f.row).toMatchObject({
+        organizationId: BUYER,
+        id: REQUEST,
+        status: 'IN_TRANSIT',
+        version: 3,
+      });
+      expect(f.history).toEqual(new Map([['IN_TRANSIT', mirrorLineEvidence(dispatch)]]));
+      expect(f.processedEvent.create).toHaveBeenCalledTimes(1);
+      expect(f.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.events.enqueue).toHaveBeenCalledWith(
+        f.tx,
+        expect.objectContaining({
+          organizationId: BUYER,
+          aggregateId: REQUEST,
+          causationId: source.eventId,
+          eventName: 'RETURN_IN_TRANSIT',
+        }),
+      );
+    },
+  );
 
   it.each<[string, number, Record<string, unknown>]>([
     ['initial request', 1, crossed],
