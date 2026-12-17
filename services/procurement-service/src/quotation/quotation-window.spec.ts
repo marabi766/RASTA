@@ -79,15 +79,19 @@ function fixture(command: Command, offset: number, revision = 2) {
     lockInvitedRfq: async () => rfq,
     lockOwnQuotation: jest.fn(async () => (command === 'submit' ? null : own)),
     insertReceipt: jest.fn(),
-    findOwn: jest
-      .fn()
-      .mockResolvedValue(command === 'submit' ? { ...own, receivedAt: now } : reloaded),
+    findOwn: jest.fn().mockResolvedValue(reloaded),
+  });
+  tx.quotation.create.mockImplementation(({ data }: { data: Partial<Quotation> }) => {
+    Object.assign(reloaded, data, { withdrawnAt: null });
   });
   tx.quotation.updateMany.mockImplementation(({ data }: { data: Partial<Quotation> }) => {
     Object.assign(reloaded, own, data);
     return { count: 1 };
   });
   const receiptOf = jest.spyOn(repository, 'receiptOf').mockResolvedValue('a'.repeat(64));
+  repository.insertReceipt.mockImplementation((_tx: unknown, link: QuotationReceipt) => {
+    receiptOf.mockResolvedValue(link.receipt);
+  });
   const rfqs = { invitedRecord: async () => seen };
   const standing = {
     fetchStanding: async () => ({
@@ -330,7 +334,7 @@ describe('receipt evidence under the RFQ append lock', () => {
     expect(f.fence.complete).not.toHaveBeenCalled();
   });
 
-  function sealedFixture(command: 'revise' | 'withdraw' = 'revise') {
+  function sealedFixture(command: Command = 'revise') {
     const f = fixture(command, 4, 1);
     const { own, repository, tx } = f;
     f.receiptOf.mockRestore();
@@ -367,7 +371,7 @@ describe('receipt evidence under the RFQ append lock', () => {
       receivedAt: own.receivedAt,
       eligibleAsOf: own.receivedAt,
     };
-    const links: QuotationReceipt[] = [current];
+    const links: QuotationReceipt[] = command === 'submit' ? [] : [current];
     tx.quotationReceipt.findFirst.mockImplementation(
       ({ where }: { where: Partial<QuotationReceipt> }) =>
         links.find((link) =>
@@ -382,6 +386,56 @@ describe('receipt evidence under the RFQ append lock', () => {
     });
     return { ...f, lockedQuote, current, links };
   }
+
+  it.each(['submit', 'revise'] as const)(
+    'links, publishes and completes exactly once on %s',
+    async (command) => {
+      const f = sealedFixture(command);
+      const revision = command === 'submit' ? 1 : 2;
+      const previousReceipt = f.links.at(-1)?.receipt ?? QUOTATION_SEALING.genesisReceipt(rfqId);
+      const view = await f.run();
+      const { id, organizationId, contentCommitment, ciphertextSha256 } = f.reloaded;
+      const receivedAt = at(4).toISOString();
+      expect(f.repository.findOwn).toHaveBeenCalledTimes(1);
+      expect(f.repository.insertReceipt).toHaveBeenCalledTimes(1);
+      expect(f.repository.insertReceipt).toHaveBeenCalledWith(
+        f.tx,
+        expect.objectContaining({ quotationId: id, revision, receipt: view.receipt }),
+      );
+      expect(view).toEqual({
+        rfqId,
+        quotationId: id,
+        status: 'SUBMITTED',
+        revision,
+        receivedAt,
+        withdrawnAt: null,
+        contentCommitment,
+        receipt: expect.any(String),
+      });
+      expect(f.publisher.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.publisher.enqueue).toHaveBeenCalledWith(f.tx, {
+        eventName: command === 'submit' ? 'QUOTATION_SUBMITTED' : 'QUOTATION_REVISED',
+        aggregateId: rfqId,
+        organizationId,
+        occurredAt: at(4),
+        payload: {
+          rfqId,
+          quotationId: id,
+          organizationId,
+          supplierOrganizationId: supplier,
+          revision,
+          receivedAt,
+          contentCommitment,
+          ciphertextSha256,
+          previousReceipt,
+          receipt: view.receipt,
+          submittedBy: 'USR_1',
+        },
+      });
+      expect(f.fence.complete).toHaveBeenCalledTimes(1);
+      expect(f.fence.complete).toHaveBeenCalledWith(f.tx, view);
+    },
+  );
 
   it('preserves the verified receipt and sealed revision on withdrawal', async () => {
     const f = sealedFixture('withdraw');
@@ -548,6 +602,67 @@ describe.each(['submit', 'revise', 'withdraw'] as const)('quotation %s', (comman
     f.tx.$queryRaw.mockResolvedValueOnce([]);
     await f.expectRefusal();
     expect(f.tx.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.each(['submit', 'revise'] as const)('confirmation of %s', (command) => {
+  const revision = command === 'submit' ? 1 : 3;
+  const offset = 4;
+
+  it.each([
+    ['missing row', null],
+    ['quotation', { id: 'QOT_OTHER' }],
+    ['RFQ', { rfqId: 'RFQ_OTHER' }],
+    ['buyer', { organizationId: 'ORG_OTHER_BUYER' }],
+    ['supplier', { supplierOrganizationId: 'ORG_OTHER_SUPPLIER' }],
+    ['stale revision', { revision: revision - 1 }],
+    ['future revision', { revision: revision + 1 }],
+    ['status', { status: 'WITHDRAWN' }],
+    ['withdrawal time', { withdrawnAt: at(offset) }],
+    ['submitter', { submittedBy: command === 'submit' ? 'USR_OTHER' : 'USR_1' }],
+    ['submission time', { submittedAt: command === 'submit' ? issuedAt : at(offset) }],
+    ['actor', { updatedBy: 'USR_SUBMITTER' }],
+    ['update time', { updatedAt: at(2) }],
+    ['receipt time', { receivedAt: at(2) }],
+    ['seal version', { sealVersion: 2 }],
+    ['key', { keyId: 'RFK_OTHER' }],
+    ['commitment', { contentCommitment: 'd'.repeat(64) }],
+    ['ciphertext digest', { ciphertextSha256: 'e'.repeat(64) }],
+    ['nonce', { nonce: new Uint8Array() }],
+    ['ciphertext', { ciphertext: new Uint8Array() }],
+    ['tag', { tag: new Uint8Array() }],
+    ['wrapped key', { wrappedContentKey: new Uint8Array() }],
+  ] as const)('rejects a mismatched reload (%s) before linking', async (_, change) => {
+    const f = fixture(command, offset);
+    f.repository.findOwn.mockImplementationOnce(async () =>
+      change === null ? null : { ...f.reloaded, ...change },
+    );
+    await expect(f.run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Quotation receipt is inconsistent',
+    });
+    const write = command === 'submit' ? f.tx.quotation.create : f.tx.quotation.updateMany;
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(f.repository.findOwn).toHaveBeenCalledWith(f.tx, f.rfq, supplier);
+    expect(f.receiptOf).toHaveBeenCalledTimes(command === 'submit' ? 0 : 1);
+    expect(f.tx.$executeRaw).not.toHaveBeenCalled();
+    expect(f.repository.insertReceipt).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('refuses a different receipt before publication or claim completion', async () => {
+    const f = fixture(command, offset);
+    f.repository.insertReceipt.mockImplementationOnce(() => {
+      f.receiptOf.mockResolvedValue('d'.repeat(64));
+    });
+    await expect(f.run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Quotation receipt is inconsistent',
+    });
+    expect(f.repository.insertReceipt).toHaveBeenCalledTimes(1);
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
   });
 });
 
