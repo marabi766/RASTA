@@ -38,6 +38,35 @@ import {
 import type { ReturnCommand } from './return-access';
 import { ReturnService } from './return.service';
 
+type ProvedReturn = ReturnRequestView & { returnProof: string };
+const COMMAND_PROOF_DESCRIPTION =
+  ' Fresh and replayed responses include returnProof, lowercase HMAC-SHA256 with the Idempotency-Key over UTF-8 JSON ' +
+  '[endpoint, organizationId, authType, userId or null, callerService or null, returnId, decision or CANCEL, ' +
+  'expectedStatus (REQUESTED for decisions), status, orderId, buyerOrganizationId, supplierOrganizationId]. ' +
+  'The endpoint is POST /v1/returns/:id/decisions or POST /v1/returns/:id/cancellation.';
+
+function proveReturn(
+  endpoint: string,
+  key: string,
+  result: ReturnRequestView,
+  fields: readonly unknown[],
+): ProvedReturn {
+  const actor = getContext();
+  const returnProof = createHmac('sha256', key)
+    .update(
+      JSON.stringify([
+        endpoint,
+        getOrganizationId(),
+        actor.authType,
+        actor.userId ?? null,
+        actor.callerService ?? null,
+        ...fields,
+      ]),
+    )
+    .digest('hex');
+  return { ...result, returnProof };
+}
+
 const REQUEST_ENDPOINT = 'POST /v1/orders/:id/returns';
 
 /**
@@ -88,7 +117,7 @@ export class OrderReturnsController {
     @Param('orderId') orderId: string,
     @Body(zodPipe(createReturnSchema)) dto: CreateReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<ReturnRequestView & { returnProof: string }> {
+  ): Promise<ProvedReturn> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     await this.returns.assertRequestAllowed(orderId);
@@ -104,27 +133,16 @@ export class OrderReturnsController {
       ),
     );
     // Derive only after commit or replay verification, including for older stored receipts.
-    const actor = getContext();
     const lines = dto.lines
       .map(({ orderLineId, quantity }): [string, number] => [orderLineId, quantity])
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    const returnProof = createHmac('sha256', key)
-      .update(
-        JSON.stringify([
-          REQUEST_ENDPOINT,
-          getOrganizationId(),
-          actor.authType,
-          actor.userId ?? null,
-          actor.callerService ?? null,
-          orderId,
-          request.id,
-          request.supplierOrganizationId,
-          dto.reason,
-          lines,
-        ]),
-      )
-      .digest('hex');
-    return { ...request, returnProof };
+    return proveReturn(REQUEST_ENDPOINT, key, request, [
+      orderId,
+      request.id,
+      request.supplierOrganizationId,
+      dto.reason,
+      lines,
+    ]);
   }
 }
 
@@ -173,16 +191,20 @@ export class ReturnController {
     description:
       'The supplier agrees to take the goods back (`AUTHORIZE`) or refuses (`REJECT`). Only the ' +
       'supplying organization may. Nothing physical happens and no refund is made: the goods ' +
-      'still have to travel, arrive and be inspected (ADR-048 § 3).',
+      'still have to travel, arrive and be inspected (ADR-048 § 3).' +
+      COMMAND_PROOF_DESCRIPTION,
   })
   decide(
     @Param('id') id: string,
     @Body(zodPipe(decideReturnSchema)) dto: DecideReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<ReturnRequestView> {
+  ): Promise<ProvedReturn> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    const key = requireIdempotencyKey(idempotencyKey);
     const command = dto.decision === 'AUTHORIZE' ? 'authorize' : 'reject';
-    return this.command('POST /v1/returns/:id/decisions', command, id, dto, idempotencyKey);
+    return this.command('POST /v1/returns/:id/decisions', command, id, dto, key, (record) =>
+      this.returns[command](id, key, record),
+    );
   }
 
   @Post(':id/cancellation')
@@ -203,16 +225,17 @@ export class ReturnController {
       'Cancelling an AUTHORIZED return requires the return-shipments module. ' +
       'It is cancelled only after inventory-service confirms it holds no ' +
       'shipment for it: one it holds is 422 with `details[].code` RETURN_DISPATCHED, and an ' +
-      'inventory that cannot be asked is 503/504 with nothing written (Q-133 (9)).',
+      'inventory that cannot be asked is 503/504 with nothing written (Q-133 (9)).' +
+      COMMAND_PROOF_DESCRIPTION,
   })
   cancel(
     @Param('id') id: string,
     @Body(zodPipe(cancelReturnSchema)) dto: CancelReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<ReturnRequestView> {
+  ): Promise<ProvedReturn> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.run('POST /v1/returns/:id/cancellation', 'cancel', id, dto, key, (record) =>
+    return this.command('POST /v1/returns/:id/cancellation', 'cancel', id, dto, key, (record) =>
       this.returns.cancel(id, dto, key, record),
     );
   }
@@ -250,17 +273,25 @@ export class ReturnController {
     );
   }
 
-  private command(
+  private async command(
     endpoint: string,
-    command: 'authorize' | 'reject',
+    command: 'authorize' | 'reject' | 'cancel',
     id: string,
-    body: DecideReturnDto,
-    idempotencyKey: string | undefined,
-  ): Promise<ReturnRequestView> {
-    const key = requireIdempotencyKey(idempotencyKey);
-    return this.run(endpoint, command, id, body, key, (record) =>
-      this.returns[command](id, key, record),
-    );
+    body: DecideReturnDto | CancelReturnDto,
+    key: string,
+    execute: (record: RecordResponse<ReturnRequestView>) => Promise<ReturnRequestView>,
+  ): Promise<ProvedReturn> {
+    // Only the committed or re-authorized historic snapshot earns a proof.
+    const result = await this.run(endpoint, command, id, body, key, execute);
+    return proveReturn(endpoint, key, result, [
+      id,
+      command.toUpperCase(),
+      'expectedStatus' in body ? body.expectedStatus : 'REQUESTED',
+      result.status,
+      result.orderId,
+      result.buyerOrganizationId,
+      result.supplierOrganizationId,
+    ]);
   }
 
   /**

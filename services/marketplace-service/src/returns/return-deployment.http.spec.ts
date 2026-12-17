@@ -256,6 +256,32 @@ describe('direct return HTTP access', () => {
     expectNoEffects();
   });
 
+  function commandProof(
+    command: 'AUTHORIZE' | 'REJECT' | 'CANCEL',
+    status: string,
+    from = 'REQUESTED',
+  ): string {
+    const withdrawal = command === 'CANCEL';
+    return createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          withdrawal ? 'POST /v1/returns/:id/cancellation' : 'POST /v1/returns/:id/decisions',
+          withdrawal ? row.organizationId : row.supplierOrganizationId,
+          'USER',
+          'USR_TEST',
+          null,
+          id,
+          command,
+          from,
+          status,
+          row.orderId,
+          row.organizationId,
+          row.supplierOrganizationId,
+        ]),
+      )
+      .digest('hex');
+  }
+
   it('allows party reads and reauthorizes a stored response with parts alone', async () => {
     const client = request(app.getHttpServer());
     await client
@@ -271,7 +297,7 @@ describe('direct return HTTP access', () => {
       .set('Authorization', 'Bearer ' + supplier)
       .set('Idempotency-Key', key)
       .send(decision)
-      .expect(200, receipt);
+      .expect(200, { ...receipt, returnProof: commandProof('AUTHORIZE', 'AUTHORIZED') });
     expect(repo.list).toHaveBeenCalledTimes(1);
     expect(repo.findWithLines).toHaveBeenCalledTimes(1);
     expect(repo.findReturnParties).toHaveBeenCalledTimes(2);
@@ -456,6 +482,71 @@ describe('direct return HTTP access', () => {
     expect(transaction).not.toHaveBeenCalled();
   });
 
+  const withdrawn = {
+    ...requested,
+    status: 'CANCELLED',
+    version: 2,
+    cancelledFrom: 'REQUESTED',
+    cancelledBy: 'USR_TEST',
+    cancelledAt: receipt.authorizedAt,
+  };
+
+  it.each([
+    {
+      command: 'AUTHORIZE',
+      role: supplier,
+      route: '/decisions',
+      body: decision,
+      snapshot: receipt,
+    },
+    { command: 'CANCEL', role: buyer, route: '/cancellation', body: cancel, snapshot: withdrawn },
+  ] as const)(
+    'proves fresh and replayed $command identically without persisting the proof',
+    async ({ command, role, route, body, snapshot }) => {
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const tx = { idempotencyKey: { updateMany } } as unknown as ExtendedPrismaClient;
+      jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
+      const service = app.get(ReturnService);
+      const fresh =
+        command === 'AUTHORIZE'
+          ? jest.spyOn(service, 'authorize').mockImplementationOnce(async (_id, _key, record) => {
+              await record?.(tx, receipt);
+              return receipt;
+            })
+          : jest
+              .spyOn(service, 'cancel')
+              .mockImplementationOnce(async (_id, _dto, _key, record) => {
+                await record?.(tx, withdrawn);
+                return withdrawn;
+              });
+      try {
+        const expected = { ...snapshot, returnProof: commandProof(command, snapshot.status) };
+        await retry(item + route, role)
+          .send(body)
+          .expect(200, expected);
+        expect(updateMany).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ responseBody: snapshot }) }),
+        );
+        expect(snapshot).not.toHaveProperty('returnProof');
+        if (command === 'CANCEL') {
+          findUnique.mockResolvedValueOnce({
+            ...row,
+            ...withdrawn,
+            requestedAt: row.requestedAt,
+            cancelledAt: new Date(withdrawn.cancelledAt),
+          });
+        }
+        replay(snapshot);
+        await retry(item + route, role)
+          .send(body)
+          .expect(200, expected);
+        expect(fresh).toHaveBeenCalledTimes(1);
+      } finally {
+        fresh.mockRestore();
+      }
+    },
+  );
+
   it('replays rejection with the original decision stamps', async () => {
     const rejected = {
       ...requested,
@@ -473,7 +564,7 @@ describe('direct return HTTP access', () => {
     replay(rejected);
     await retry(item + '/decisions', supplier)
       .send({ decision: 'REJECT' })
-      .expect(200, rejected);
+      .expect(200, { ...rejected, returnProof: commandProof('REJECT', 'REJECTED') });
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -501,7 +592,10 @@ describe('direct return HTTP access', () => {
     replay(cancelled);
     await retry(item + '/cancellation', buyer)
       .send({ expectedStatus: 'AUTHORIZED' })
-      .expect(200, cancelled);
+      .expect(200, {
+        ...cancelled,
+        returnProof: commandProof('CANCEL', 'CANCELLED', 'AUTHORIZED'),
+      });
     expect(goods.shipmentOf).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
   });

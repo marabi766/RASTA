@@ -464,6 +464,24 @@ describe.each(cases)('$command target authorization', ({ command, party }) => {
         [[line.orderLineId, line.quantity]],
       ]);
     }
+    if (command === 'authorize' || command === 'reject' || command === 'cancel') {
+      expected.returnProof = proofFor([
+        command === 'cancel'
+          ? 'POST /v1/returns/:id/cancellation'
+          : 'POST /v1/returns/:id/decisions',
+        party,
+        'USER',
+        userId,
+        null,
+        returnId,
+        command.toUpperCase(),
+        'REQUESTED',
+        h.row!.status,
+        orderId,
+        buyer,
+        seller,
+      ]);
+    }
     await expect(h.submit(party)).resolves.toEqual(expected);
     expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
     expect(h.target).toHaveBeenCalledTimes(2);
