@@ -4,7 +4,11 @@ import { AllowService, zodPipe } from '@rasta/nest-common';
 import type { InventoryEnv } from '../config/env';
 import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { ENV } from '../tokens';
-import { DISPATCH_FENCE_CALLER, ReturnDispatchFenceService } from './dispatch-fence';
+import {
+  type MirrorFactsView,
+  DISPATCH_FENCE_CALLER,
+  ReturnDispatchFenceService,
+} from './dispatch-fence';
 import {
   withdrawDispatchSchema,
   type DispatchWithdrawalView,
@@ -29,6 +33,19 @@ export class InternalReturnRequestController {
     private readonly fence: ReturnDispatchFenceService,
     @Inject(ENV) private readonly env: Pick<InventoryEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
+
+  @Get(':id/return-mirror')
+  @AllowService(DISPATCH_FENCE_CALLER)
+  @ApiOperation({
+    summary: 'Verify historical return lines (internal)',
+    description:
+      CALLER_RULE +
+      ' Returns receipt and resolution in their inventory event payload formats, each null until recorded. Read only.',
+  })
+  async mirrorFacts(@Param('id') id: string): Promise<MirrorFactsView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    return this.fence.mirrorFacts(id);
+  }
 
   @Get(':id/return-shipment')
   @AllowService(DISPATCH_FENCE_CALLER)
