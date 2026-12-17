@@ -1,6 +1,8 @@
 import { RFQ_STATES } from '@rasta/contracts';
 import { ContextField } from '@/app/ContextField';
+import { PRODUCT_ID_PATTERN } from '@/lib/demand-commands';
 import { ownText } from '@/lib/own-key';
+import { compareRfqInstants } from '@/server/rfq-instant';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
 import { AggregationLink, rfqHref } from '../ProcurementLinks';
@@ -54,6 +56,43 @@ const rfqLabels: Record<RfqStatus, string> = {
 export function rfqLabel(status: string): string {
   return ownText(rfqLabels, status) ?? 'وضعیت نامشخص';
 }
+
+function AggregationShortfall({
+  row,
+  at,
+  buyer,
+  context,
+}: {
+  row: AggregationDiscoveryPage['items'][number];
+  at: string;
+  buyer: boolean;
+  context: string;
+}): React.JSX.Element | null {
+  const remaining = row.setting.minQuantity - row.totalQuantity;
+  // OPEN may persist until the sweep. The demand page rechecks the full window.
+  const active =
+    row.status === 'OPEN' &&
+    compareRfqInstants(row.openedAt, at) <= 0 &&
+    compareRfqInstants(at, row.closesAt) < 0;
+  if (!active || remaining <= 0) return null;
+
+  return (
+    <>
+      <p className="font-medium">مقدار باقی‌مانده تا آستانه: {formatCount(remaining)}</p>
+      {buyer && PRODUCT_ID_PATTERN.test(row.productId) ? (
+        <ButtonLink
+          tone="secondary"
+          href={contextHref(context, '/procurement/demands#demand-create', {
+            fromAggregation: row.id,
+          })}
+        >
+          ثبت نیاز برای همین کالا
+        </ButtonLink>
+      ) : null}
+    </>
+  );
+}
+
 export function DiscoveryScreen({
   views,
   view,
@@ -77,6 +116,7 @@ export function DiscoveryScreen({
     return <NoAccessState description="این فهرست در دسترس نیست." />;
   const canNavigate = result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND';
   const firstPage = discoveryHref(context, view, undefined, status);
+  const at = new Date().toISOString();
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
@@ -184,6 +224,12 @@ export function DiscoveryScreen({
                       <p>
                         پایان پنجره: <ProcurementTime value={row.closesAt} />
                       </p>
+                      <AggregationShortfall
+                        row={row}
+                        at={at}
+                        buyer={views.includes('buyer')}
+                        context={context}
+                      />
                       {views.includes('buyer') && row.rfqId ? (
                         <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
                           مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
