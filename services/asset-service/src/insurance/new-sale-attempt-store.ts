@@ -11,17 +11,21 @@ const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
 const retainUntil = new Date('9999-12-31T23:59:59.999Z');
 const responseStatus = 200;
 
-const outcomeSchema = z.discriminatedUnion('status', [
+export const simulationSchema = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
     reference: z.templateLiteral(['SIM-', z.uuidv4()]),
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
+]);
+
+const outcomeSchema = z.discriminatedUnion('status', [
+  ...simulationSchema.options,
   z.strictObject({ status: z.literal('TIMED_OUT') }),
 ]);
 
 type Outcome = Readonly<z.infer<typeof outcomeSchema>>;
-export type Simulation = Exclude<Outcome, { status: 'TIMED_OUT' }>;
+export type Simulation = Readonly<z.infer<typeof simulationSchema>>;
 export type AttemptKey = Readonly<
   { key: string; requestHash: string } & (
     { recheckRenewal: () => Promise<void> } | { recheckNewSale: () => Promise<void> }

@@ -43,6 +43,12 @@ import {
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
+import { simulationSchema, type Simulation } from '../insurance/new-sale-attempt-store';
+import {
+  insuranceSimulationBodySchema,
+  insuranceSimulationQuerySchema,
+  type InsuranceSimulationBody,
+} from '../insurance/new-sale-issuance';
 import { ClaimService, type ClaimReceipt } from '../insurance/claim.service';
 import {
   activateAssetSchema,
@@ -205,6 +211,28 @@ export class AssetController {
       undefined,
       query.includeOverlap === 'true',
     );
+  }
+
+  @Post(':id/insurance-simulations')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiHeader(IDEMPOTENCY_KEY_HEADER)
+  @ApiOperation({
+    summary: 'Simulate a reviewed new-sale offer using fixtures only',
+    description:
+      'Submit the exact window and available offer from insurance-quotes. Stale selections return 422. Retry with the same Idempotency-Key to recover the receipt. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy or collects payment.',
+  })
+  @ApiOkResponse({
+    schema: simulationSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
+  })
+  simulateInsurance(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @Headers('idempotency-key') key: string | undefined,
+    @ValidatedBody(insuranceSimulationBodySchema) body: InsuranceSimulationBody,
+    @ValidatedQuery(insuranceSimulationQuerySchema) _query: Record<string, never>,
+  ): Promise<Simulation> {
+    return this.insurance.simulateNewSale(id, requiredIdempotencyKey(key), body.selection);
   }
 
   @Get(':id/insurance-policies')

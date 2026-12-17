@@ -237,6 +237,7 @@ it('requires a scoped receipt on insurance policy writes without exposing raw id
 });
 
 describe.each([
+  ['/v1/assets/{id}/insurance-simulations', 'insurance simulation'],
   ['/v1/assets/{id}/insurance-policies', 'insurance policy'],
   ['/v1/assets/{id}/insurance-claims', 'insurance claim'],
   ['/v1/assets/{id}/inspections', 'technical inspection'],
@@ -429,9 +430,9 @@ describe('every validated input is published from its validator (FU-078)', () =>
     return operation;
   }
 
-  it('finds every validated input of the real controllers (15 bodies, 4 queries)', () => {
-    expect(validated.filter((input) => input.kind === 'body')).toHaveLength(15);
-    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(4);
+  it('finds every validated input of the real controllers (16 bodies, 5 queries)', () => {
+    expect(validated.filter((input) => input.kind === 'body')).toHaveLength(16);
+    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(5);
   });
 
   it('publishes every validated body as its validator, converted', () => {
@@ -528,7 +529,7 @@ describe('every validated input is published from its validator (FU-078)', () =>
       }
     }
     expect(failures).toEqual([]);
-    expect(compiled).toBe(15);
+    expect(compiled).toBe(16);
   });
 
   it.each([

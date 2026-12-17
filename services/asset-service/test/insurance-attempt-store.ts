@@ -3,6 +3,12 @@ import type { PrismaService } from '../src/prisma/prisma.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 
 export function attemptStore(): NewSaleAttemptStore {
+  return new NewSaleAttemptStore({
+    client: { idempotencyKey: attemptDelegate() },
+  } as unknown as PrismaService);
+}
+
+export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
   type Row = Partial<IdempotencyKey>;
   const rows = new Map<string, Row>();
   const index = (row: Row): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
@@ -28,5 +34,5 @@ export function attemptStore(): NewSaleAttemptStore {
       return { count: 1 };
     },
   };
-  return new NewSaleAttemptStore({ client: { idempotencyKey } } as unknown as PrismaService);
+  return idempotencyKey as unknown as PrismaService['client']['idempotencyKey'];
 }

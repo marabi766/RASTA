@@ -30,6 +30,13 @@ import {
   responseBinding,
   type ClaimFence,
 } from '../asset/idempotency';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
+import {
+  FixtureNewSaleProvider,
+  NewSaleIssuanceAdapter,
+  type InsuranceSimulationBody,
+} from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
   fixtureVerification,
@@ -221,6 +228,37 @@ export class InsuranceService {
       // Policy history remains readable by callers without the comparison role.
       if (error instanceof RastaError && error.status === 403) return false;
       throw error;
+    }
+  }
+
+  async simulateNewSale(
+    assetId: string,
+    idempotencyKey: string,
+    selection: InsuranceSimulationBody['selection'],
+  ): Promise<Simulation> {
+    // Keep the fixture's reply map request-local. Only the durable store decides
+    // whether to dispatch or replay, including across service replicas.
+    const adapter = new NewSaleIssuanceAdapter(
+      this,
+      new FixtureNewSaleProvider(),
+      IN_FLIGHT_WAIT_MS,
+      new NewSaleAttemptStore(this.repository),
+    );
+    const { userId, organizationId, requestId, correlationId } = getContext();
+    let result: Simulation | undefined;
+    try {
+      result = await adapter.issue({ assetId, idempotencyKey, selection });
+      return result;
+    } finally {
+      this.logger.log({
+        action: 'insurance.new-sale.simulation',
+        userId,
+        organizationId,
+        assetId,
+        requestId,
+        correlationId,
+        status: result?.status ?? 'FAILED',
+      });
     }
   }
 
