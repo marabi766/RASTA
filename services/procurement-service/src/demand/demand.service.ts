@@ -285,11 +285,25 @@ export class DemandService {
         );
       }
 
+      // Only the withdrawal fields may change. Bind the entire reread to the locked row
+      // before releasing quantity, publishing the event or retaining a private response.
+      const expected: DemandRequest = {
+        ...demand,
+        status: 'WITHDRAWN',
+        withdrawnBy: actor.userId,
+        withdrawnAt: now,
+        withdrawReason: dto.reason,
+        updatedAt: now,
+        version: demand.version + 1,
+      };
       const withdrawn = await this.repository.withdraw(tx, demand, {
         by: actor.userId,
         reason: dto.reason,
         at: now,
       });
+      if (!isDeepStrictEqual(withdrawn, expected)) {
+        throw RastaError.internal('Inconsistent demand withdrawal');
+      }
       await this.repository.leave(tx, window, demand.quantity, now);
 
       await this.publisher.enqueue(tx, {
@@ -308,7 +322,7 @@ export class DemandService {
         },
       });
 
-      return fence.complete(tx, toDemandView(withdrawn));
+      return fence.complete(tx, toDemandView(expected));
     });
     demandCommandsTotal.inc({ service: SERVICE_NAME, command: 'withdraw', outcome: 'withdrawn' });
     return view;

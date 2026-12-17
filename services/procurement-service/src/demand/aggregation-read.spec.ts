@@ -126,6 +126,7 @@ const withdrawn: DemandRequest = {
   ...demand,
   status: 'WITHDRAWN',
   withdrawnAt: new Date('2026-01-01T10:00:00Z'),
+  updatedAt: new Date('2026-01-01T10:00:00Z'),
   withdrawnBy: buyer.userId!,
   withdrawReason: reason.reason,
   version: reason.expectedVersion + 1,
@@ -791,6 +792,59 @@ describe('withdrawal under lock', () => {
     }
   });
 
+  it.each([
+    { ...otherTenant, id: 'DMD_other', note: 'foreign private note' },
+    otherTenant,
+    { id: 'DMD_other' },
+    otherProduct,
+    moved,
+    { quantity: demand.quantity + 1 },
+    { note: 'foreign private note' },
+    { submittedAt: withdrawn.withdrawnAt },
+    { submittedBy: 'USR_2' },
+    { submittedCorrelationId: 'other-correlation' },
+    { createdAt: withdrawn.withdrawnAt },
+    { closedAt: withdrawn.withdrawnAt },
+    { status: 'SUBMITTED' },
+    { version: demand.version },
+    { version: withdrawn.version + 1 },
+    { withdrawnBy: 'USR_2' },
+    { withdrawnAt: null },
+    { withdrawnAt: demand.submittedAt },
+    { updatedAt: demand.updatedAt },
+    { withdrawReason: 'other private reason' },
+  ])('aborts on a mismatched withdrawal reread %p', async (patch) => {
+    const { app, repo, enqueue, send, idempotencyKey, transaction } = await setup();
+    try {
+      repo.withdraw.mockResolvedValueOnce({ ...withdrawn, ...patch });
+      const response = await send().expect(500);
+      expect(response.body).toStrictEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred',
+        path: url,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(repo.withdraw).toHaveBeenCalledTimes(1);
+      for (const effect of [repo.leave, enqueue, idempotencyKey.updateMany])
+        expect(effect).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: buyer.organizationId,
+          endpoint: WITHDRAW_DEMAND_ENDPOINT,
+          key,
+          state: 'IN_PROGRESS',
+          claimToken: idempotencyKey.create.mock.calls[0]![0].data.claimToken,
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('withdraws once and replays the completed receipt', async () => {
     const { app, repo, client, enqueue, send, idempotencyKey, duplicate, retained } = await setup();
     try {
@@ -814,14 +868,21 @@ describe('withdrawal under lock', () => {
         at: withdrawn.withdrawnAt,
       });
       expect(repo.leave).toHaveBeenCalledWith(client, open, demand.quantity, withdrawn.withdrawnAt);
-      expect(enqueue).toHaveBeenCalledWith(
-        client,
-        expect.objectContaining({
-          eventName: 'DEMAND_WITHDRAWN',
-          aggregateId: demand.id,
+      expect(enqueue).toHaveBeenCalledWith(client, {
+        eventName: 'DEMAND_WITHDRAWN',
+        aggregateId: demand.id,
+        organizationId: buyer.organizationId,
+        occurredAt: withdrawn.withdrawnAt,
+        payload: {
+          demandId: demand.id,
+          aggregationId: open.id,
           organizationId: buyer.organizationId,
-        }),
-      );
+          productId: demand.productId,
+          quantity: demand.quantity,
+          withdrawnBy: buyer.userId,
+          withdrawnAt: view.withdrawnAt,
+        },
+      });
       for (const effect of [repo.withdraw, repo.leave, enqueue, idempotencyKey.updateMany])
         expect(effect).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();

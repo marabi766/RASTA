@@ -1,4 +1,5 @@
 import { eventEnvelopeSchema } from '@rasta/contracts';
+import { DemandRepository } from '../src/demand/demand.repository';
 import { validateProcurementPayload, type ProcurementEventName } from '../src/events/events';
 import { actor, buyer, client, key, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
@@ -183,6 +184,58 @@ describe('demand requests', () => {
       },
     });
     expect(JSON.stringify(last)).not.toContain('ordered elsewhere');
+  });
+
+  it('rolls back a crossed withdrawal reread and allows the same key to retry once', async () => {
+    const a = org();
+    const as = client(api, buyer(a));
+    const own = await as.submit({ quantity: 3, note: 'own private note' }).expect(201);
+    const foreign = await client(api, buyer(org()))
+      .submit({ note: 'foreign private note' })
+      .expect(201);
+    const { id, aggregationId } = own.body;
+    const k = key();
+    const withdraw = () => as.withdraw(id, 1, 'private withdrawal reason', k);
+    const repository = api.app.get(DemandRepository);
+    const write = repository.withdraw.bind(repository);
+    const crossed = jest.spyOn(repository, 'withdraw').mockImplementationOnce(async (...args) => {
+      const after = await write(...args);
+      return {
+        ...after,
+        organizationId: foreign.body.organizationId,
+        id: foreign.body.id,
+        note: foreign.body.note,
+      };
+    });
+    try {
+      const failed = await withdraw().expect(500);
+      expect(failed.body.code).toBe('INTERNAL_ERROR');
+      for (const value of [foreign.body.id, foreign.body.organizationId, foreign.body.note])
+        expect(failed.text).not.toContain(value);
+      expect(crossed).toHaveBeenCalledTimes(1);
+    } finally {
+      crossed.mockRestore();
+    }
+
+    expect((await as.demand(id).expect(200)).body).toMatchObject({
+      status: 'SUBMITTED',
+      version: 1,
+      withdrawnAt: null,
+      withdrawReason: null,
+    });
+    expect((await as.aggregation(aggregationId).expect(200)).body).toMatchObject({
+      demandCount: 1,
+      totalQuantity: 3,
+    });
+    expect((await eventsOf(a)).map((event) => event.name)).toEqual(['DEMAND_SUBMITTED']);
+
+    const result = await withdraw().expect(200);
+    expect(result.body).toMatchObject({ id, organizationId: a, note: own.body.note, version: 2 });
+    await withdraw().expect(200, result.body);
+    expect((await eventsOf(a)).map((event) => event.name)).toEqual([
+      'DEMAND_SUBMITTED',
+      'DEMAND_WITHDRAWN',
+    ]);
   });
 
   it('refuses a second withdrawal (422 DEMAND_NOT_SUBMITTED) and a stale version (409), changing nothing', async () => {
