@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import type { DemoMode } from '@/lib/demo-mode';
@@ -659,6 +659,91 @@ describe('the list', () => {
   const page = (items: Order[]): ReadResult<OrderPage> => ({
     kind: 'OK',
     data: { items, nextCursor: null },
+  });
+
+  it('keeps each supplier picking list and delivery shortcut with its own order', () => {
+    const first = ORDER.lines[0];
+    const dispatch: Order = {
+      ...ORDER,
+      status: 'CONFIRMED',
+      fulfilledAt: null,
+      availableActions: ['FULFILL'],
+    };
+    const second = {
+      ...first,
+      id: 'OLN_2',
+      productName: 'فیلتر روغن موتور',
+      productId: 'PRD_2',
+      offerId: 'OFR_7',
+      quantity: 3,
+      lineTotalMinor: '135000000',
+    };
+    const third = { ...first, id: 'OLN_3', quantity: 12, lineTotalMinor: '540000000' };
+    render(
+      <OrdersScreen
+        demoMode="UNKNOWN"
+        result={page([
+          { ...dispatch, lines: [first, second], totalAmountMinor: '225000000' },
+          { ...dispatch, id: 'ORD_2', lines: [third], totalAmountMinor: third.lineTotalMinor },
+        ])}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
+      />,
+    );
+
+    function pickingSummary(id: string): HTMLElement {
+      const title = screen.getByRole('link', { name: `سفارش ${id}` });
+      const row = within(title.closest('li')!);
+      expect(row.getByRole('link', { name: 'ثبت تحویل' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders/${id}?role=SUPPLIER#command-FULFILL`),
+      );
+      const summary = row.getByText('فهرست اقلام برای ارسال', { selector: 'summary' });
+      expect(summary).toHaveAccessibleDescription(`سفارش ${id}`);
+      return summary;
+    }
+
+    function expectLine(item: HTMLElement, line: Order['lines'][number], quantity: string): void {
+      const part = within(item);
+      expect(part.getByText(line.productName, { selector: 'bdi' })).toBeVisible();
+      expect(part.getByText('شناسهٔ محصول')).toHaveTextContent(`شناسهٔ محصول ${line.productId}`);
+      expect(part.getByText('شناسهٔ پیشنهاد')).toHaveTextContent(`شناسهٔ پیشنهاد ${line.offerId}`);
+      expect(part.getByText(`تعداد: ${quantity}`)).toBeVisible();
+      expect(item).not.toHaveTextContent(/ریال/);
+    }
+
+    const one = pickingSummary('ORD_1');
+    const two = pickingSummary('ORD_2');
+    expect(one.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(one);
+    expect(two.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(two);
+    const items = within(one.closest('details')!).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expectLine(items[0]!, first, '۲');
+    expectLine(items[1]!, second, '۳');
+    expectLine(within(two.closest('details')!).getByRole('listitem'), third, '۱۲');
+    fireEvent.click(one);
+    expect(one.closest('details')).not.toHaveAttribute('open');
+    expect(two.closest('details')).toHaveAttribute('open');
+    expect(document.querySelector('form')).toBeNull();
+  });
+
+  it.each([
+    ['BUYER', 'CONFIRMED', ['FULFILL']],
+    ['SUPPLIER', 'CONFIRMED', []],
+    ['SUPPLIER', 'FUNDS_HELD', ['CONFIRM']],
+    ['SUPPLIER', 'AWAITING_RECEIPT_CONFIRMATION', ['CONFIRM_RECEIPT']],
+  ] as const)('omits dispatch details for %s in %s with %j', (role, status, actions) => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, status, availableActions: [...actions] }])}
+        query={{ context: TEST_CONTEXT, role }}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'ثبت تحویل' })).toBeNull();
+    expect(screen.queryByText('فهرست اقلام برای ارسال')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
   });
 
   it('marks the side being shown, and links to the other', () => {
