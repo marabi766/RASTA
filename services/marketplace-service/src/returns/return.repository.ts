@@ -356,11 +356,12 @@ export class ReturnRepository {
   ): Promise<ReturnRequestRow | null> {
     const client = tx ?? this.prisma.client;
     const scope = organizationId === undefined ? {} : { organizationId };
+    const where = tx ? { id, ...scope } : { ...partyWhere(id), ...scope };
     return runUnscoped(
       'a return request names two organizations and the seller is one of them; the party check follows in access',
       () =>
         client.returnRequest.findUnique({
-          where: { id, ...scope },
+          where,
           include: { lines: { where: scope, orderBy: { id: 'asc' } } },
         }),
     );

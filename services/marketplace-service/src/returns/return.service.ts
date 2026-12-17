@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
-import { RastaError, getContext } from '@rasta/nest-common';
-import { assertOrderVisible, type OrderParties } from '../access/access';
+import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertNotAuditor, assertOrderVisible, type OrderParties } from '../access/access';
 import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { MARKETPLACE_EVENTS } from '../events/events';
@@ -46,6 +46,17 @@ const REQUEST_COMMAND_INDEX = 'ux_return_request_command';
 
 function unverifiedDecision(): RastaError {
   return new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return decision could not be verified');
+}
+
+/** Even on supplier reads, the buyer owns every line of the filing. */
+function hasBoundLines(row: ReturnRequestRow): boolean {
+  return (
+    Array.isArray(row.lines) &&
+    row.lines.length > 0 &&
+    row.lines.every(
+      (line) => line.organizationId === row.organizationId && line.returnRequestId === row.id,
+    )
+  );
 }
 
 /** The database orders lines by generated id, independently of the buyer's submission order. */
@@ -526,10 +537,7 @@ export class ReturnService {
         !before ||
         !isDeepStrictEqual(before, { ...before, ...locked }) ||
         version !== locked.version + 1 ||
-        !before.lines.length ||
-        before.lines.some(
-          (line) => line.organizationId !== locked.organizationId || line.returnRequestId !== id,
-        )
+        !hasBoundLines(before)
       ) {
         throw unverifiedDecision();
       }
@@ -637,7 +645,22 @@ export class ReturnService {
   async list(
     query: ListReturnsQuery,
   ): Promise<{ items: ReturnRequestView[]; nextCursor: string | null }> {
+    assertNotAuditor();
+    const organizationId = getOrganizationId();
+    const side = query.role === 'BUYER' ? 'organizationId' : 'supplierOrganizationId';
     const rows = await this.repository.list(query);
+    // Verify the whole page before projecting private reasons or deriving a cursor.
+    if (
+      rows.some(
+        (row) =>
+          row[side] !== organizationId ||
+          (query.orderId !== undefined && row.orderId !== query.orderId) ||
+          (query.status !== undefined && row.status !== query.status) ||
+          !hasBoundLines(row),
+      )
+    ) {
+      throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return page could not be verified');
+    }
     return {
       items: rows.map(toReturnView),
       nextCursor: rows.length === query.limit ? (rows[rows.length - 1]?.id ?? null) : null,
@@ -753,14 +776,15 @@ export class ReturnService {
 
   private async visibleParties(id: string): Promise<ReturnParties> {
     const row = await this.repository.findReturnParties(id);
-    if (!row) throw RastaError.notFound('ReturnRequest', id);
+    if (!row || row.id !== id) throw RastaError.notFound('ReturnRequest', id);
     assertReturnVisible(row);
     return row;
   }
 
   private async visible(id: string): Promise<ReturnRequestRow> {
     const row = await this.repository.findWithLines(id);
-    if (!row) throw RastaError.notFound('ReturnRequest', id);
+    if (!row || row.id !== id || !hasBoundLines(row))
+      throw RastaError.notFound('ReturnRequest', id);
     assertReturnVisible(row);
     return row;
   }

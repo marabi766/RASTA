@@ -89,6 +89,19 @@ const requested = {
   authorizedAt: null,
   authorizedBy: null,
 };
+
+function readRow(overrides: Partial<typeof row> = {}) {
+  const request = { ...requested, ...row, ...overrides };
+  return {
+    ...request,
+    lines: request.lines.map((line) => ({
+      ...line,
+      organizationId: request.organizationId,
+      returnRequestId: request.id,
+    })),
+  };
+}
+
 const current = {
   ...receipt,
   ...row,
@@ -110,8 +123,8 @@ describe('direct return HTTP access', () => {
   const repo = {
     findOrderParties: jest.fn().mockResolvedValue(order),
     findRecordedReturn: jest.fn(repository.findRecordedReturn.bind(repository)),
-    list: jest.fn().mockResolvedValue([row]),
-    findWithLines: jest.fn().mockResolvedValue(row),
+    list: jest.fn().mockResolvedValue([readRow()]),
+    findWithLines: jest.fn().mockResolvedValue(readRow()),
     findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn(),
     advance: jest.fn(),
@@ -281,6 +294,130 @@ describe('direct return HTTP access', () => {
       )
       .digest('hex');
   }
+
+  describe('private return reads', () => {
+    it.each([
+      [buyer, 'BUYER', row.organizationId],
+      [supplier, 'SUPPLIER', row.supplierOrganizationId],
+    ])(
+      'scopes the lookup and projects the receipt for the named %s',
+      async (actor, role, organizationId) => {
+        const client = request(app.getHttpServer());
+        const auth = 'Bearer ' + actor;
+        findUnique.mockResolvedValueOnce(readRow());
+        repo.findWithLines.mockImplementationOnce(repository.findWithLines.bind(repository));
+        await client.get(item).set('Authorization', auth).expect(200, requested);
+        expect(findUnique).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id, OR: [{ organizationId }, { supplierOrganizationId: organizationId }] },
+          }),
+        );
+        await client
+          .get(base)
+          .query({ role, limit: 1 })
+          .set('Authorization', auth)
+          .expect(200, { items: [requested], nextCursor: id });
+        repo.list.mockResolvedValueOnce([]);
+        await client
+          .get(base)
+          .query({ role, cursor: id })
+          .set('Authorization', auth)
+          .expect(200, { items: [], nextCursor: null });
+      },
+    );
+
+    it.each([{ orderId: 'ORD_' + '0'.repeat(26) }, { status: 'REJECTED' }])(
+      'rejects rows outside the requested filter %p',
+      async (filter) => {
+        const response = await request(app.getHttpServer())
+          .get(base)
+          .query(filter)
+          .set('Authorization', 'Bearer ' + buyer)
+          .expect(500);
+        expect(response.text).not.toContain(requested.reason);
+      },
+    );
+
+    it('hides a matching ID owned by unrelated parties', async () => {
+      repo.findWithLines.mockResolvedValueOnce(readRow({ organizationId: 'OTHER' }));
+      const response = await request(app.getHttpServer())
+        .get(item)
+        .set('Authorization', 'Bearer ' + buyer)
+        .expect(404);
+      expect(response.text).not.toContain(requested.reason);
+    });
+
+    it.each([
+      [buyer, 'BUYER', { organizationId: 'OTHER' }],
+      [supplier, 'SUPPLIER', { supplierOrganizationId: 'OTHER' }],
+      [buyer, 'BUYER', { organizationId: 'OTHER', supplierOrganizationId: row.organizationId }],
+      [
+        supplier,
+        'SUPPLIER',
+        { supplierOrganizationId: 'OTHER', organizationId: row.supplierOrganizationId },
+      ],
+      ['SYSTEM_ADMIN', 'BUYER', { organizationId: 'OTHER' }],
+    ] as const)('rejects the entire mixed page for %s as %s (#%#)', async (actor, role, change) => {
+      const projected = jest.fn(() => requested.reason);
+      const first = {
+        ...readRow(),
+        get reason() {
+          return projected();
+        },
+      };
+      const last = { ...readRow({ ...change, id: 'RET_PRIVATE' }), reason: 'SENTINEL' };
+      repo.list.mockResolvedValueOnce([first, last]);
+      const response = await request(app.getHttpServer())
+        .get(base)
+        .query({ role, limit: 2 })
+        .set('Authorization', 'Bearer ' + actor)
+        .expect(500);
+      expect(projected).not.toHaveBeenCalled();
+      expect(response.text).not.toMatch(/SENTINEL|RET_PRIVATE|stored-private-reason|nextCursor/);
+    });
+
+    it.each([buyer, supplier, 'SYSTEM_ADMIN'])('hides a substituted ID from %s', async (actor) => {
+      repo.findWithLines.mockResolvedValueOnce(readRow({ id: 'RET_PRIVATE' }));
+      const response = await request(app.getHttpServer())
+        .get(item)
+        .set('Authorization', 'Bearer ' + actor)
+        .expect(404);
+      expect(response.text).not.toMatch(/RET_PRIVATE|stored-private-reason/);
+    });
+
+    it.each([{ organizationId: row.supplierOrganizationId }, { returnRequestId: 'RET_PRIVATE' }])(
+      'withholds a request with a foreign second line (%p)',
+      async (change) => {
+        const crossed = readRow();
+        crossed.lines = crossed.lines.map((line, index) =>
+          index === 1 ? { ...line, ...change, productId: 'SENTINEL' } : line,
+        );
+        repo.findWithLines.mockResolvedValueOnce(crossed);
+        repo.list.mockResolvedValueOnce([crossed]);
+        const client = request(app.getHttpServer());
+        const detail = await client
+          .get(item)
+          .set('Authorization', 'Bearer ' + buyer)
+          .expect(404);
+        const page = await client
+          .get(base + '?role=SUPPLIER')
+          .set('Authorization', 'Bearer ' + supplier)
+          .expect(500);
+        for (const response of [detail, page]) {
+          expect(response.text).not.toMatch(/SENTINEL|RET_PRIVATE|stored-private-reason/);
+        }
+      },
+    );
+
+    it('refuses a substituted party lookup before claiming a replay key', async () => {
+      repo.findReturnParties.mockResolvedValueOnce({ ...row, id: 'RET_PRIVATE' });
+      const response = await retry(item + '/decisions', supplier)
+        .send(decision)
+        .expect(404);
+      expect(response.text).not.toMatch(/RET_PRIVATE|stored-private-reason/);
+      expect(store.claim).not.toHaveBeenCalled();
+    });
+  });
 
   it('allows party reads and reauthorizes a stored response with parts alone', async () => {
     const client = request(app.getHttpServer());
