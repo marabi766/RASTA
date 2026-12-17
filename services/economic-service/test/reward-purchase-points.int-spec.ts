@@ -1,6 +1,12 @@
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
-import { decidePurchasePoints, type PurchasePointsReader } from '../src/reward/purchase-points';
+import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { reservePurchasePoints } from '../src/reward/purchase-reservation';
+import {
+  decidePurchasePoints,
+  type PurchasePointsDecision,
+  type PurchasePointsReader,
+} from '../src/reward/purchase-points';
 import { previewPurchasePoints } from '../src/reward/purchase-preview';
 import { purchaseSettlementReader } from '../src/reward/purchase-settlement';
 import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants } from './helpers';
@@ -87,6 +93,7 @@ function preview(tx: Prisma.TransactionClient) {
 }
 
 interface Seed {
+  transaction?: string;
   transactionOwner?: string;
   settlementOwner?: string;
   payer?: string;
@@ -107,7 +114,12 @@ interface Seed {
 
 // Clone only column types in the test session. This permits inconsistent evidence
 // without writing posted records, creating journals or disabling a single trigger.
-async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
+async function seed(
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  change: Seed,
+): Promise<void> {
+  const transactionId = change.transaction ?? ownerOrder.economicTransactionId;
+  const settlementId = change.settlement ?? ownerOrder.economicSettlementId;
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
@@ -131,7 +143,7 @@ async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id,
       payer_organization_id, payee_organization_id,
       gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${change.settlement ?? settlementId}, ${change.settlementOwner ?? buyer},
+    VALUES (${settlementId}, ${change.settlementOwner ?? buyer},
       ${change.linkedTransaction ?? transactionId}, ${change.payer ?? buyer},
       ${change.payee ?? supplier}, ${settlementGross}, ${commission},
       ${settlementGross - commission}, 'IRR')
@@ -161,9 +173,13 @@ async function seed(tx: Prisma.TransactionClient, change: Seed): Promise<void> {
   }
 }
 
-async function seedMonthlyRule(tx: Prisma.TransactionClient): Promise<void> {
+async function seedMonthlyRule(
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  sharedEvaluations = false,
+): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
+  if (!sharedEvaluations)
+    await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
@@ -345,5 +361,180 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
       });
       expect(snapshot).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('purchase entitlement reservation (PostgreSQL)', () => {
+  const service = new PrismaService(ownerDatabaseUrl());
+  afterAll(async () => {
+    await service.stop();
+  });
+  afterEach(async () => {
+    await service.client.$executeRaw`
+      DELETE FROM reward_source_evaluation
+      WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
+    `;
+    await service.client.$executeRaw`
+      DELETE FROM reward_balance WHERE organization_id = ${buyer} AND user_id = ${ITEST_ACTOR}
+    `;
+  });
+
+  // Independent connections share the actual subject lock and source PK.
+  // Only settlement evidence, rule history and prior grants are session fixtures.
+  function reserve(
+    key: string,
+    {
+      change = {},
+      prior = 0,
+      rollback = false,
+      eventId = id('EVT'),
+      placedBy = ITEST_ACTOR,
+    }: {
+      change?: Seed;
+      prior?: number;
+      rollback?: boolean;
+      eventId?: string;
+      placedBy?: string;
+    } = {},
+  ): Promise<PurchasePointsDecision> {
+    const transaction = change.transaction ?? transactionId;
+    const settlement = change.settlement ?? settlementId;
+    const claim = {
+      ...event,
+      eventId,
+      aggregateId: key,
+      payload: { ...event.payload, orderId: key, settlementId: settlement },
+    };
+    const db = {
+      transaction<T>(run: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+        return service.transaction(async (tx) => {
+          await seed(tx, { ...change, reference: key });
+          await seedMonthlyRule(tx, true);
+          if (prior)
+            await tx.$executeRaw`
+            INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)
+            VALUES (${buyer}, ${ITEST_ACTOR}, 'monthly', ${prior}, '2026-03')
+          `;
+          const result = await run(tx);
+          if (rollback) throw new Error('forced rollback');
+          return result;
+        });
+      },
+    };
+    const marketplace = {
+      order: async () => ({
+        ...ownerOrder,
+        id: key,
+        placedBy,
+        economicTransactionId: transaction,
+        economicSettlementId: settlement,
+      }),
+    };
+    return runWithContext(
+      createSystemContext({
+        organizationId: buyer,
+        callerService: 'economic-service',
+        correlationId: event.correlationId,
+      }),
+      () => reservePurchasePoints(claim, { db, profile, marketplace }, at),
+    );
+  }
+
+  function reservations(): Promise<unknown[]> {
+    return service.client.$queryRaw`
+      SELECT source_reference, event_id, outcome, rule_ids, subject_user_id, occurred_at
+      FROM reward_source_evaluation
+      WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName}
+      ORDER BY outcome
+    `;
+  }
+
+  function balances(): Promise<unknown[]> {
+    return service.client.$queryRaw`
+      SELECT total_points::bigint AS points, lifetime_credit_minor AS credit
+      FROM reward_balance WHERE organization_id = ${buyer}
+    `;
+  }
+
+  it('freezes the verified buyer and source across concurrent duplicates and a changed envelope', async () => {
+    const duplicate = (): Promise<PurchasePointsDecision> =>
+      reserve(orderId, { eventId: event.eventId });
+    const results = await Promise.all([duplicate(), duplicate()]);
+    const replay = { eligible: false, reason: 'ALREADY_EVALUATED' };
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ eligible: true, userId: ITEST_ACTOR }),
+        replay,
+      ]),
+    );
+    await expect(reserve(orderId, { placedBy: 'USR-TEST-OTHER' })).resolves.toEqual(replay);
+    expect(await reservations()).toEqual([
+      {
+        source_reference: orderId,
+        event_id: event.eventId,
+        outcome: 'EVALUATED',
+        rule_ids: ['monthly'],
+        subject_user_id: ITEST_ACTOR,
+        occurred_at: at,
+      },
+    ]);
+    expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
+  });
+
+  it('serializes competing orders against grants and the outstanding winner', async () => {
+    const other = id('ORD');
+    const results = await Promise.all([
+      reserve(orderId, { prior: 5 }),
+      reserve(other, { prior: 5, change: { transaction: id('TXN'), settlement: id('STL') } }),
+    ]);
+    const winner = results.findIndex((r) => r.eligible);
+    expect(results[winner]).toMatchObject({
+      eligible: true,
+      candidates: [{ ruleId: 'monthly', points: 15 }],
+    });
+    expect(results[1 - winner]).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+    const keys = [orderId, other];
+    expect(await reservations()).toMatchObject([
+      { source_reference: keys[winner], outcome: 'EVALUATED', rule_ids: ['monthly'] },
+      { source_reference: keys[1 - winner], outcome: 'NO_RULE', rule_ids: [] },
+    ]);
+    expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
+  });
+
+  it('clips the last reservation and refuses further orders in the period', async () => {
+    const next = (): Promise<PurchasePointsDecision> =>
+      reserve(id('ORD'), {
+        change: { transaction: id('TXN'), settlement: id('STL') },
+      });
+    await expect(next()).resolves.toMatchObject({ eligible: true, candidates: [{ points: 15 }] });
+    await expect(next()).resolves.toMatchObject({ eligible: true, candidates: [{ points: 5 }] });
+    await expect(next()).resolves.toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+  });
+
+  it.each<Seed>([
+    { quarantine: { table: 'settlement', rowId: settlementId, reason: 'JOURNAL_MISSING' } },
+    { reversal: 'OPEN' },
+    { reversal: 'PROPOSED' },
+    { reversal: 'APPLIED' },
+    { settlementOwner: foreign },
+    { transactionOwner: foreign },
+    { commission: 2n },
+  ])('refuses unsafe evidence without reserving (case %#)', async (change) => {
+    await expect(reserve(orderId, { change })).resolves.toEqual({
+      eligible: false,
+      reason: 'SOURCE_UNCONFIRMED',
+    });
+    expect(await reservations()).toEqual([]);
+    expect(await balances()).toEqual([]);
+  });
+
+  it('never reports a reservation when commit fails and permits a retry', async () => {
+    await expect(reserve(orderId, { rollback: true })).resolves.toEqual({
+      eligible: false,
+      reason: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(await reservations()).toEqual([]);
+    expect(await balances()).toEqual([]);
+    await expect(reserve(orderId)).resolves.toMatchObject({ eligible: true });
   });
 });
