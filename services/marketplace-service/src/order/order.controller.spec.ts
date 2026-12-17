@@ -608,6 +608,7 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     const tx = {
       ...table.tx,
+      $executeRaw: jest.fn().mockResolvedValue(1),
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
       fulfillment: { create: jest.fn() },
       review: {
@@ -668,7 +669,7 @@ describe('POST /orders — supplier standing at placement', () => {
       lockOffers: jest.fn().mockResolvedValue([offer]),
       lockOrder: jest.fn().mockImplementation(() => ({ ...row })),
       recordHistory: jest.fn(),
-      consumeAvailability: jest.fn(),
+      consumeAvailability: jest.fn(orderRepository.consumeAvailability.bind(orderRepository)),
       findForParty: jest.fn().mockResolvedValue(row),
       findForSaga: jest.fn().mockResolvedValue(row),
       findForReplay: jest.fn().mockResolvedValue(row),
@@ -975,6 +976,70 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.receipt()).toBeUndefined();
     expect(h.saga.start).not.toHaveBeenCalled();
   }
+
+  it.each([
+    { fault: 'foreign supplier', owner: VICTIM_ORG, available: 3 },
+    { fault: 'short stock', owner: seller, available: 1 },
+  ])(
+    'rolls back a second debit with $fault and permits one same-key retry',
+    async ({ owner, available }) => {
+      const h = placement();
+      const second = { ...h.offer, id: 'OFR_2', product_id: 'PRD_2' };
+      h.lines.push({ offerId: second.id, offerVersion: 1, quantity: 2 });
+      h.repository.lockOffers.mockResolvedValue([h.offer, second]);
+      const complete = jest.spyOn(h.tx.idempotencyKey, 'updateMany');
+
+      // Simulate a discrepancy at the write boundary after both offers passed pricing.
+      // Publish staged stock only when the actual placement callback resolves.
+      let stock = [
+        { id: h.offer.id, owner: seller, available: 3 },
+        { id: second.id, owner, available },
+      ];
+      const before = structuredClone(stock);
+      h.transaction.mockImplementation(async (run) => {
+        const staged = structuredClone(stock);
+        h.tx.$executeRaw.mockImplementation(
+          async (
+            _sql: TemplateStringsArray,
+            debit: number,
+            id: string,
+            supplier: string,
+            minimum: number,
+          ) => {
+            const offer = staged.find((item) => item.id === id && item.owner === supplier);
+            if (!offer || offer.available < minimum) return 0;
+            offer.available -= debit;
+            return 1;
+          },
+        );
+        const result = await run(h.tx);
+        stock = staged;
+        return result;
+      });
+
+      h.request.mockResolvedValueOnce(Response.json(approved));
+      await expect(h.place()).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+        message: 'Offer not found',
+      });
+      expect(h.tx.$executeRaw).toHaveBeenCalledTimes(2);
+      expect(stock).toEqual(before);
+      expect(h.events.enqueue).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      expect(h.receipt()).toBeUndefined();
+      expect(h.saga.start).not.toHaveBeenCalled();
+
+      stock[1] = { id: second.id, owner: seller, available: 2 };
+      h.request.mockResolvedValueOnce(Response.json(approved));
+      const placed = await h.place();
+      await expect(h.place()).resolves.toStrictEqual(placed);
+      expect(stock.map((offer) => offer.available)).toEqual([1, 0]);
+      expect(h.tx.$executeRaw).toHaveBeenCalledTimes(4);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(h.receipt().state).toBe('COMPLETED');
+    },
+  );
 
   it('releases the key after a missing order or duplicate line and replays a genuine unordered read', async () => {
     const h = placement();
@@ -2287,7 +2352,11 @@ describe('POST /orders — supplier standing at placement', () => {
         currency: 'IRR',
       });
       expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
-      expect(h.repository.consumeAvailability).toHaveBeenCalledWith(expect.anything(), [line]);
+      expect(h.repository.consumeAvailability).toHaveBeenCalledWith(
+        expect.anything(),
+        [line],
+        seller,
+      );
       expect(h.create).toHaveBeenCalledTimes(1);
       expect(h.create.mock.calls[0]?.[0]).toMatchObject({
         data: {
