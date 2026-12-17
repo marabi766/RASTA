@@ -1145,6 +1145,23 @@ describe('fixture comparison', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
+  function expectGeneralComparisonReturn(): void {
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const link = section.getByRole<HTMLAnchorElement>('link', {
+      name: 'بازگشت به مقایسهٔ عمومی بیمه',
+    });
+    const url = new URL(link.href);
+    expect(url.pathname).toBe('/assets/AST-TEST');
+    expect(url.hash).toBe('#insurance-quotes');
+    expect(url.searchParams.getAll('ctx')).toEqual(['pinned']);
+    expect(url.searchParams.has('renewalPolicyId')).toBe(false);
+    const params = Object.fromEntries(url.searchParams);
+    expect(insuranceComparisonTarget({ kind: 'valid', params }, renewalProps.policies)).toEqual({
+      renewal: undefined,
+      requireSelection: true,
+    });
+  }
+
   it('pins the renewal link, identifies the selected policy and discloses a Tehran-midnight gap', async () => {
     const { container } = render(
       <AssetRecords
@@ -1167,6 +1184,7 @@ describe('fixture comparison', () => {
     expect(section.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeInTheDocument();
     expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
     expect(section.queryByRole('button')).toBeNull();
+    expectGeneralComparisonReturn();
     expect(await axe(container)).toHaveNoViolations();
   });
 
@@ -1334,6 +1352,7 @@ describe('fixture comparison', () => {
     expect(screen.getByText(/بدون هم‌پوشانی/)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
     expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    expectGeneralComparisonReturn();
   });
 
   it.each([null, { ...renewal, validTo: '2027-01-12T00:00:00Z' }])(
