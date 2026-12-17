@@ -15,7 +15,7 @@ import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import AggregationPage from '../aggregations/[id]/page';
-import { submitRfqIssue } from '../aggregations/[id]/issue-actions';
+import { loadRfqSuppliers, submitRfqIssue } from '../aggregations/[id]/issue-actions';
 import { submitRfqCancel } from './cancel-actions';
 import { submitRfqClose } from './close-actions';
 import { submitQuotation } from './quotation-actions';
@@ -955,9 +955,102 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
   });
 
-  it('rechecks tenant, module, roles, signature and CSRF before any write', async () => {
+  function lookup(form: FormData, cursor: string | null = null) {
+    return loadRfqSuppliers({
+      csrfToken: String(form.get(CSRF_FIELD)),
+      baseline: String(form.get(BASELINE_FIELD)),
+      cursor,
+    });
+  }
+
+  it('issues from a qualifying group using distinct organization IDs across directory pages', async () => {
+    const form = await issueForm();
+    const entry = {
+      id: 'SUP-1',
+      organizationId: 'ORG-B',
+      displayName: 'قطعه ساز',
+      status: 'ACTIVE',
+      capabilities: ['GOODS_SUPPLY'],
+      qualifiedFor: ['GOODS_SUPPLY'],
+      registeredAt: ready.openedAt,
+      registeredBy: privateText,
+    };
+    const cursor = 'a+b&status=SUSPENDED';
+    answer({
+      items: [
+        entry,
+        { ...entry, id: 'SUP-2' },
+        { ...entry, organizationId: 'ORG-A' },
+        { ...entry, organizationId: 'ORG-D', qualifiedFor: [] },
+        { ...entry, organizationId: 'ORG-E', status: 'SUSPENDED' },
+        { ...entry, organizationId: 'ORG-F', capabilities: [] },
+        { ...entry, organizationId: 'invalid id' },
+      ],
+      nextCursor: cursor,
+      hasMore: true,
+    });
+    const first = await lookup(form);
+    expect(first).toEqual({
+      kind: 'OK',
+      items: [{ organizationId: 'ORG-B', displayName: entry.displayName }],
+      nextCursor: cursor,
+    });
+    if (first.kind !== 'OK') throw new Error('Expected first directory page');
+    answer({
+      items: [{ ...entry, id: 'SUP-3', organizationId: 'ORG-C' }],
+      nextCursor: null,
+      hasMore: false,
+    });
+    const last = await lookup(form, first.nextCursor);
+    if (last.kind !== 'OK') throw new Error('Expected second directory page');
+    for (const [index, [url, init]] of gateway.mock.calls.entries()) {
+      const { pathname, searchParams } = new URL(String(url));
+      expect(pathname).toBe('/v1/suppliers');
+      expect(searchParams.getAll('status')).toEqual(['ACTIVE']);
+      expect(searchParams.get('capability')).toBe('GOODS_SUPPLY');
+      expect(searchParams.get('cursor')).toBe(index === 0 ? null : cursor);
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe(buyer.organizationId);
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + buyer.accessToken);
+    }
+    const ids = [...first.items, ...last.items].map((row) => row.organizationId);
+    form.set('invitedSupplierOrganizationIds', ids.join('\n'));
+    answer(issued, 201);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'CONFIRMED' });
+    expect(JSON.parse(String(gateway.mock.calls[2]?.[1]?.body))).toMatchObject({
+      invitedSupplierOrganizationIds: ['ORG-B', 'ORG-C'],
+      expectedVersion: ready.version,
+    });
+  });
+
+  it('allows manual issuance for a configured operator without directory access', async () => {
+    mockDemandRoles = 'OPERATOR';
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+    session.mockResolvedValue(member('ORG-A', 'OPERATOR'));
+    const form = await issueForm();
+    expect(await lookup(form)).toEqual({ kind: 'REFUSED' });
+    expect(gateway).not.toHaveBeenCalled();
+    answer(issued, 201);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'CONFIRMED' });
+  });
+
+  it('rejects invalid cursors and withholds malformed or forbidden directory data', async () => {
+    const form = await issueForm();
+    for (const cursor of ['', ' ', 'x'.repeat(513)]) {
+      expect(await lookup(form, cursor)).toEqual({ kind: 'REFUSED' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    answer({ items: [], nextCursor: 'same', hasMore: true });
+    expect(await lookup(form, 'same')).toEqual({ kind: 'UNAVAILABLE' });
+    answer({ items: [], nextCursor: null, hasMore: true });
+    expect(await lookup(form)).toEqual({ kind: 'UNAVAILABLE' });
+    answer({ message: privateText }, 403);
+    expect(await lookup(form)).toEqual({ kind: 'REFUSED' });
+  });
+
+  it('rechecks tenant, module, roles, signature and CSRF before lookup or write', async () => {
     const form = await issueForm();
     const refused = async (): Promise<void> => {
+      expect(await lookup(form)).toEqual({ kind: 'REFUSED' });
       expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
       expect(gateway).not.toHaveBeenCalled();
     };
@@ -1023,6 +1116,7 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     if (first.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
     const headers = new Headers(gateway.mock.calls[0]![1]?.headers);
     jest.setSystemTime(Number(headers.get('idempotency-replay-deadline')));
+    expect(await lookup(form)).toEqual({ kind: 'REFUSED' });
     expect(await submitRfqIssue(first, form)).toEqual(first);
     expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
     expect(gateway).toHaveBeenCalledTimes(1);

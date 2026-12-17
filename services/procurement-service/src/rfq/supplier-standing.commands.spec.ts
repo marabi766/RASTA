@@ -8,9 +8,9 @@ import { DemandRepository } from '../demand/demand.repository';
 import type { DemandAggregation, IdempotencyKey, Rfq } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { QuotationService } from '../quotation/quotation.service';
-import { criteriaDigest } from './dto';
+import { criteriaDigest, type RfqView } from './dto';
 import { EnvKekProvider } from './key-provider';
-import type { NewRfq } from './rfq.repository';
+import { RfqRepository, type NewRfq, type RfqRecord } from './rfq.repository';
 import { RfqService } from './rfq.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
 
@@ -128,7 +128,7 @@ function fixture(
     position: index + 1,
   }));
   const rfqs = {
-    invitedRecord: jest.fn(async () => ({ rfq, criteria: rows })),
+    invitedRecord: jest.fn().mockResolvedValue({ rfq, criteria: rows }),
     insertRfq: jest.fn(),
     findRfq: jest.fn(),
     buyerRecord: jest.fn(),
@@ -247,6 +247,7 @@ function fixture(
   };
   return {
     run,
+    issue,
     transaction,
     createProof,
     keys,
@@ -492,6 +493,59 @@ it('accepts the same invitees in storage order and binds the receipt to the issu
     }),
   );
   expect(f.fence.complete).toHaveBeenCalledWith(tx, receipt);
+});
+
+it('allows just the two invited supplier tenants to read the issued group without the invitation list', async () => {
+  const f = issueFixture();
+  await f.run();
+  const record = f.rfqs.buyerRecord.mock.results[0]!.value as RfqRecord;
+  const id = record.rfq.id;
+  // Use the invitations written at issuance to back the supplier-side repository read.
+  const findHeader = jest.fn().mockResolvedValue(record.rfq);
+  const repository = new RfqRepository({
+    client: {
+      rfqInvitation: {
+        findFirst: ({ where }: { where: { rfqId: string; supplierOrganizationId: string } }) =>
+          record.invitations?.find(
+            (row) =>
+              row.rfqId === where.rfqId &&
+              row.supplierOrganizationId === where.supplierOrganizationId,
+          ) ?? null,
+      },
+      rfq: { findFirst: findHeader },
+      rfqCriterion: { findMany: jest.fn().mockResolvedValue(record.criteria) },
+    },
+  } as unknown as PrismaService);
+  f.rfqs.findRfq.mockResolvedValue(null);
+  f.rfqs.invitedRecord.mockImplementation(repository.invitedRecord.bind(repository));
+  const read = (organizationId: string): Promise<RfqView> =>
+    runWithContext(
+      {
+        requestId: 'req',
+        correlationId: 'corr',
+        startedAt: 0,
+        authType: 'USER',
+        userId: 'USR_2',
+        issuer: 'issuer',
+        subject: 'sub',
+        platformUserId: true,
+        roles: ['SUPPLIER'],
+        organizationId,
+        organizationIds: [organizationId],
+      } as RequestContext,
+      () => f.issue.getRfq(id),
+    );
+  await expect(read('ORG-FOREIGN')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  expect(findHeader).not.toHaveBeenCalled();
+  for (const organizationId of [supplier, otherSupplier]) {
+    const view = await read(organizationId);
+    expect(view).toMatchObject({ id, organizationId: buyer, aggregationId, totalQuantity: 9 });
+    expect(view).not.toHaveProperty('invitedSupplierOrganizationIds');
+    expect(view).not.toHaveProperty('cancelReason');
+    expect(view).not.toHaveProperty('wrappedPrivateKey');
+  }
+  expect(findHeader).toHaveBeenCalledTimes(2);
+  expect(findHeader).toHaveBeenCalledWith({ where: { organizationId: buyer, id } });
 });
 
 it('cannot complete issuance without inserting issuer evidence in the same transaction', async () => {
