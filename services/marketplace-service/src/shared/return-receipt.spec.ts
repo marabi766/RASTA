@@ -1,7 +1,12 @@
 import type { ExecutionContext } from '@nestjs/common';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { firstValueFrom, from } from 'rxjs';
-import { base, key, proofs } from '../../../../packages/contracts/testing/return-receipt.json';
+import {
+  base,
+  key,
+  proofs,
+  refreshedProofs,
+} from '../../../../packages/contracts/testing/return-receipt.json';
 import * as placement from '../../../../packages/contracts/testing/order-placement.json';
 import { OrderController } from '../order/order.controller';
 import type { OrderService } from '../order/order.service';
@@ -107,9 +112,15 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
       org_roles: [org + (op === 'PLACE' ? ':PROCUREMENT_USER' : ':OPERATOR')],
     }) +
     '.signature';
-  const invoke = (token = bearer) =>
+  const refreshed = bearer.replace(/signature$/, 'refreshed');
+  const invoke = (
+    token = bearer,
+    project: (value: object) => object = (value) => value,
+    userId = 'test-buyer',
+    organizationId = org,
+  ) =>
     runWithContext(
-      createSystemContext({ correlationId: 'unit', organizationId: org }),
+      createSystemContext({ correlationId: 'unit', organizationId, authType: 'USER', userId }),
       async () => {
         const context = {
           switchToHttp: () => ({
@@ -117,12 +128,65 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
           }),
         } as unknown as ExecutionContext;
         return firstValueFrom(
-          new ReturnReceiptInterceptor().intercept(context, { handle: () => from(call()) }),
+          new ReturnReceiptInterceptor().intercept(context, {
+            handle: () => from(call().then(project)),
+          }),
         );
       },
     );
-  return { invoke, guard, work, view, stored: () => row!, idempotencyKey };
+  return { invoke, refreshed, guard, work, view, stored: () => row!, idempotencyKey };
 }
+
+// Model the parts controller's spread. Its own proof is opaque to the core signer.
+const returnProof = 'a'.repeat(64);
+const decorate = (value: object): object => ({ ...value, returnProof });
+
+it.each(operations)(
+  'preserves both proofs for %s on creation and authorized replay',
+  async (op) => {
+    const { invoke, refreshed, guard, work, view, stored } = harness(op);
+    const expected = { ...view, returnProof, receiptProof: proofs[op] };
+    await expect(invoke(undefined, decorate)).resolves.toStrictEqual(expected);
+    await expect(invoke(undefined, decorate)).resolves.toStrictEqual(expected);
+    await expect(invoke(refreshed, decorate)).resolves.toStrictEqual({
+      ...expected,
+      receiptProof: refreshedProofs[op],
+    });
+    expect(stored().responseBody).toEqual({
+      ...view,
+      binding: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    await expect(invoke(refreshed, decorate, 'other-actor')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(invoke(refreshed, decorate, undefined, 'ORG-DEH-0003')).rejects.toThrow();
+    guard.mockRejectedValueOnce(new Error('access revoked'));
+    await expect(invoke(refreshed, decorate)).rejects.toThrow('access revoked');
+    expect(work).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('refuses to sign a changed controller copy', async () => {
+  const { invoke } = harness('AUTHORIZE');
+  await expect(
+    invoke(undefined, (value) => ({
+      ...decorate(value),
+      reason: 'علت متفاوت برای مرجوعی',
+    })),
+  ).rejects.toThrow('Invalid write completion');
+});
+
+it('rejects an unused completion copied from a previous request even on an authorized retry', async () => {
+  const { invoke } = harness('AUTHORIZE');
+  let captured: object = {};
+  await expect(
+    invoke(undefined, (value) => {
+      captured = decorate(value);
+      throw new Error('interrupted');
+    }),
+  ).rejects.toThrow('interrupted');
+  await expect(invoke(undefined, () => captured)).rejects.toThrow('Invalid write completion');
+});
 
 it.each(operations)(
   'binds %s once and rechecks access before signing a genuine replay',

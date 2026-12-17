@@ -19,5 +19,11 @@
     "CANCEL": "-ZGgUX3UUZXnx5ML5oN3oGsoU8xgNT4IE3e9093bnss",
     "AUTHORIZE": "Wq6asWRd_3YYA4bJQAEjbTctn23wmmXaqJ4fC5YtrfU",
     "REJECT": "FnSkIsKQ0GumzIMC5cPJwDRejdT9-uJnYZ89Tx9lFuY"
+  },
+  "refreshedProofs": {
+    "REQUEST": "BZHU4dJuxCvAjyaD7X51RnDbhY_p_L9Pr8pL2HuThSc",
+    "CANCEL": "OSW2eBVg0UM4Emr2hu9cr6ZxvI6EYuYqux9qBWHtlng",
+    "AUTHORIZE": "dzoxMy8jAnKqmbJ37JdFpecpIzX8KM_yhjxHbDYurks",
+    "REJECT": "SaWv5w3VNtmiAIg2bQIiz886D1rcra5an3nXADTns90"
   }
 }

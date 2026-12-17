@@ -11,12 +11,41 @@ import {
   RETURN_WRITE,
   returnReceiptMessage,
 } from '@rasta/contracts';
-import { getOrganizationId, RastaError } from '@rasta/nest-common';
+import { getContext, getOrganizationId, RastaError, type RequestContext } from '@rasta/nest-common';
 import { map, type Observable } from 'rxjs';
 
 // Only a verified completion is eligible for signing. Neither the stored digest
 // nor the credential is a serializable property of the returned view.
-const verified = new WeakMap<object, string>();
+const placements = new WeakMap<object, string>();
+
+// An enumerable symbol survives the parts controller's object spread, but never JSON.
+// Only the opaque handle travels with the view. A copy cannot change the confirmed
+// response, move to another authenticated request or authorize a second emission.
+const returnHandle = Symbol('return completion');
+const returns = new WeakMap<
+  object,
+  { request: RequestContext; binding: string; snapshot: string }
+>();
+
+function consumeReturn(value: object & { [returnHandle]: unknown }): {
+  binding: string;
+  view: object;
+} {
+  const { [returnHandle]: handle, ...view } = value;
+  if (!handle || typeof handle !== 'object') throw RastaError.internal('Invalid write completion');
+  const evidence = returns.get(handle);
+  returns.delete(handle);
+  const original = { ...view };
+  Reflect.deleteProperty(original, 'returnProof');
+  if (
+    !evidence ||
+    evidence.request !== getContext() ||
+    evidence.snapshot !== JSON.stringify(original)
+  ) {
+    throw RastaError.internal('Invalid write completion');
+  }
+  return { binding: evidence.binding, view };
+}
 
 export class WriteCompletion {
   static appliesTo(endpoint: string): boolean {
@@ -66,8 +95,13 @@ export class WriteCompletion {
     }
     const result = { ...view };
     if ('binding' in result) Reflect.deleteProperty(result, 'binding');
-    verified.set(result, binding);
-    return result;
+    if (this.endpoint === ORDER_PLACEMENT) {
+      placements.set(result, binding);
+      return result;
+    }
+    const handle = Object.freeze({});
+    returns.set(handle, { request: getContext(), binding, snapshot: JSON.stringify(result) });
+    return Object.assign(result, { [returnHandle]: handle });
   }
 
   replay<T>(stored: T, status: number): T {
@@ -85,7 +119,10 @@ export class ReturnReceiptInterceptor implements NestInterceptor {
     return next.handle().pipe(
       map((value: unknown) => {
         if (!value || typeof value !== 'object') return value;
-        const binding = verified.get(value);
+        const { binding, view } =
+          returnHandle in value
+            ? consumeReturn(value)
+            : { binding: placements.get(value), view: value };
         if (!binding) return value;
         const { headers } = context
           .switchToHttp()
@@ -93,7 +130,7 @@ export class ReturnReceiptInterceptor implements NestInterceptor {
         const token = headers.authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
         if (!token) throw RastaError.unauthenticated();
         return {
-          ...value,
+          ...view,
           receiptProof: createHmac('sha256', token).update(binding).digest('base64url'),
         };
       }),
