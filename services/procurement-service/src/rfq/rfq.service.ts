@@ -279,6 +279,8 @@ export class RfqService {
         };
         await this.repository.insertRfq(tx, {
           ...expected,
+          issuedAt: new Date(expected.issuedAt),
+          quotationClosingAt: new Date(expected.quotationClosingAt),
           invitedSupplierOrganizationIds: [...invitees],
         });
         await recordIssuer(tx, this.keys, { ...issuance, kekId: key.wrapped.kekId });
