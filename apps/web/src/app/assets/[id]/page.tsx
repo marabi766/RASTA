@@ -184,7 +184,17 @@ export default async function AssetDossierPage({
     result.kind === 'OK' &&
     result.data.asset.status !== 'DECOMMISSIONED';
 
-  const quotes = recordForms && policies ? await fetchInsuranceQuotes(session, id) : undefined;
+  const quoteLinks =
+    recordForms && policies ? { context: pageContext(session), assetId: id } : undefined;
+  // Resolve only within the pinned dossier. An unknown selection must never open a generic quote.
+  const renewal =
+    query.renewalPolicyId === undefined
+      ? undefined
+      : policies?.kind === 'OK'
+        ? (policies.data.find((item) => item.id === query.renewalPolicyId) ?? null)
+        : null;
+  const quotes =
+    quoteLinks && renewal !== null ? await fetchInsuranceQuotes(session, id, renewal) : undefined;
 
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
@@ -243,6 +253,8 @@ export default async function AssetDossierPage({
           <AssetRecords
             policies={policies}
             quotes={quotes}
+            quoteLinks={quoteLinks}
+            renewal={renewal}
             inspections={inspections}
             now={now}
             policyForm={

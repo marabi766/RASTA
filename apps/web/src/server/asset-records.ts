@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { amountMinorSchema, legacyParse } from '@rasta/contracts';
+import { amountMinorSchema, ID_PREFIXES, legacyParse, seedIdSchema } from '@rasta/contracts';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
-import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
+import { EnvValidationError } from '@rasta/config';
 import {
   insuranceComparisonSchema,
   type InsuranceComparison,
@@ -38,6 +38,7 @@ import {
 import { readFromGateway, type ReadResult } from './assets';
 import { BIDI_CONTROL, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
+import { moduleEnabled } from './province';
 import { renderableDate } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -193,30 +194,55 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
+const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
+
+// The service also checks ownership, the configured warning period and overlapping policies.
+export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
+  return (
+    policyId.safeParse(policy.id).success &&
+    policy.status === 'ACTIVE' &&
+    policy.coverage === 'THIRD_PARTY' &&
+    validityWindowOf(policy.validFrom, policy.validTo, now) === 'CURRENT'
+  );
+}
+
 // ADR-046. Read the server clock at validation time, including on requests spanning midnight.
-export function insuranceComparisonSchemaFor(clock: () => Date): typeof insuranceComparisonSchema {
+export function insuranceComparisonSchemaFor(
+  clock: () => Date,
+  renewal?: InsurancePolicySummary,
+): typeof insuranceComparisonSchema {
   return insuranceComparisonSchema.refine(({ window }) => {
-    const tomorrow = new Date(clock());
-    return Date.parse(window.validFrom) === tomorrow.setUTCHours(24, 0, 0, 0);
+    const now = clock();
+    if (renewal && !canPreviewRenewal(renewal, now)) return false;
+    const start = new Date(renewal?.validTo ?? now);
+    const midnight = new Date(start).setUTCHours(0, 0, 0, 0);
+    const expected =
+      renewal && midnight === start.getTime() ? midnight : start.setUTCHours(24, 0, 0, 0);
+    return Date.parse(window.validFrom) === expected;
   });
 }
 
 function insuranceEnabled(): boolean {
-  return (
-    parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules.includes('insurance') ===
-    true
-  );
+  try {
+    return moduleEnabled('insurance');
+  } catch (error) {
+    if (error instanceof EnvValidationError) return false;
+    throw error;
+  }
 }
 
 export async function fetchInsuranceQuotes(
   session: WebSession,
   assetId: string,
+  renewal?: InsurancePolicySummary,
 ): Promise<ReadResult<InsuranceComparison> | undefined> {
   if (!insuranceEnabled()) return undefined;
+  if (renewal && !canPreviewRenewal(renewal, new Date())) return { kind: 'NOT_FOUND' };
+  const query = renewal ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}` : '';
   return readFromGateway(
     session,
-    `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes`,
-    insuranceComparisonSchemaFor(() => new Date()),
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes${query}`,
+    insuranceComparisonSchemaFor(() => new Date(), renewal),
   );
 }
 
@@ -613,12 +639,7 @@ function policyReceiptSchema(
   // Unlike the read view, a receipt must explicitly account for both amounts.
   const organizationId = actingOrganizationId(session);
   if (organizationId === null) return z.never();
-  return scopedPolicyReceiptSchema(
-    organizationId,
-    assetId,
-    submissionId,
-    session.accessToken,
-  )
+  return scopedPolicyReceiptSchema(organizationId, assetId, submissionId, session.accessToken)
     .refine(
       (receipt) =>
         receipt.policyNumber === canonicalAssetIdentifier(body.policyNumber) &&

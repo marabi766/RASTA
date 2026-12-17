@@ -11,10 +11,17 @@ import {
   StatusBadge,
 } from '@/ui';
 import type { ValidityWindow } from '@/lib/asset-record-fields';
-import { formatJalaliDateLong, formatMoney, toPersianDigits } from '@/lib/format';
+import {
+  formatJalaliDateLong,
+  formatJalaliDateTime,
+  formatMoney,
+  toPersianDigits,
+} from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import {
+  canPreviewRenewal,
   insuranceComparisonSchemaFor,
   validityWindowOf,
   type InspectionSummary,
@@ -38,6 +45,8 @@ import { ownValue } from '@/lib/own-key';
 
 export interface AssetRecordsProps {
   readonly quotes?: ReadResult<InsuranceComparison> | undefined;
+  readonly quoteLinks?: { readonly context: string; readonly assetId: string } | undefined;
+  readonly renewal?: InsurancePolicySummary | null | undefined;
   readonly policies: ReadResult<InsurancePolicySummary[]> | null | undefined;
   readonly inspections: ReadResult<InspectionSummary[]>;
   /** The server's clock when the page was drawn. */
@@ -111,7 +120,19 @@ function Failure({
   }
 }
 
-function PolicyList({ policies, now }: { policies: readonly InsurancePolicySummary[]; now: Date }) {
+function comparisonPath(assetId: string): string {
+  return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
+}
+
+function PolicyList({
+  policies,
+  now,
+  quoteLinks,
+}: {
+  policies: readonly InsurancePolicySummary[];
+  now: Date;
+  quoteLinks: AssetRecordsProps['quoteLinks'];
+}) {
   if (policies.length === 0) {
     return (
       <EmptyState
@@ -158,6 +179,16 @@ function PolicyList({ policies, now }: { policies: readonly InsurancePolicySumma
                 <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
               ) : null}
             </dl>
+            {quoteLinks && canPreviewRenewal(policy, now) ? (
+              <a
+                className="self-start text-sm font-medium underline underline-offset-4"
+                href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
+                  renewalPolicyId: policy.id,
+                })}
+              >
+                بررسی پیشنهادهای تمدید آزمایشی
+              </a>
+            ) : null}
           </li>
         );
       })}
@@ -263,11 +294,16 @@ function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
 export function AssetRecords({
   policies,
   quotes,
+  renewal,
+  quoteLinks,
   inspections,
   now,
   policyForm,
   inspectionForm,
 }: AssetRecordsProps) {
+  const showComparison = quotes
+    ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND'
+    : renewal === null && !!quoteLinks;
   return (
     <>
       {policies ? (
@@ -277,7 +313,11 @@ export function AssetRecords({
           description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
         >
           {policies.kind === 'OK' ? (
-            <PolicyList policies={policies.data} now={now} />
+            <PolicyList
+              policies={policies.data}
+              now={now}
+              quoteLinks={showComparison ? quoteLinks : undefined}
+            />
           ) : (
             <Failure result={policies} what="بیمه‌نامه‌های" />
           )}
@@ -285,18 +325,47 @@ export function AssetRecords({
         </Section>
       ) : null}
 
-      {policies && quotes && quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' ? (
+      {policies && showComparison ? (
         <Section
           headingId="insurance-quotes"
-          title="مقایسهٔ آزمایشی بیمه"
+          title={renewal === undefined ? 'مقایسهٔ آزمایشی بیمه' : 'مقایسهٔ آزمایشی تمدید'}
           description="همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود."
         >
-          {quotes.kind === 'OK' &&
-          insuranceComparisonSchemaFor(() => now).safeParse(quotes.data).success ? (
-            <InsuranceQuotes data={quotes.data} />
+          {renewal && (
+            <p>
+              پایان ثبت‌شدهٔ بیمه‌نامهٔ <Identifier>{renewal.policyNumber}</Identifier> در{' '}
+              <Identifier>{formatJalaliDateTime(renewal.validTo)}</Identifier> به وقت تهران
+            </p>
+          )}
+          {renewal !== null &&
+          quotes?.kind === 'OK' &&
+          insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success ? (
+            <>
+              {renewal && Date.parse(renewal.validTo) < Date.parse(quotes.data.window.validFrom) ? (
+                <Alert tone="info">
+                  فاصلهٔ پایان بیمه‌نامه تا شروع دورهٔ نمونه در{' '}
+                  <Identifier>{formatJalaliDateTime(quotes.data.window.validFrom)}</Identifier> در
+                  این مقایسه پوشش داده نمی‌شود.
+                </Alert>
+              ) : null}
+              <InsuranceQuotes data={quotes.data} />
+            </>
+          ) : renewal && quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? (
+            <Alert tone="info">
+              مقایسهٔ تمدید فقط برای بیمهٔ شخص ثالث معتبر در بازهٔ هشدار انقضا و بدون هم‌پوشانی با
+              بیمه‌نامهٔ دیگر امکان‌پذیر است.
+            </Alert>
           ) : (
             <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
           )}
+          {renewal !== undefined && quoteLinks ? (
+            <a
+              className="text-sm underline underline-offset-4"
+              href={comparisonPath(quoteLinks.assetId)}
+            >
+              بازگشت به مقایسهٔ عمومی بیمه
+            </a>
+          ) : null}
         </Section>
       ) : null}
 

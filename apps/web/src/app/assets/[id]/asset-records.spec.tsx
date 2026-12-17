@@ -331,6 +331,72 @@ describe('fixture comparison', () => {
     },
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
+  const renewal = policy({
+    id: 'INS_01J00000000000000000000000',
+    coverage: 'THIRD_PARTY',
+    validTo: '2027-01-10T20:30:00Z',
+    daysUntilExpiry: 1,
+  });
+  const quoteLinks = { context: 'pinned', assetId: 'AST-TEST' };
+  const renewalProps = {
+    policies: ok([renewal]),
+    inspections: ok([]),
+    now: NOW,
+    renewal,
+    quoteLinks,
+    quotes: ok(comparison),
+  };
+
+  it('pins the renewal link, identifies the selected policy and discloses a Tehran-midnight gap', async () => {
+    const { container } = render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([
+          renewal,
+          policy(),
+          { ...renewal, id: 'INS-CANCELLED', status: 'CANCELLED' },
+          { ...renewal, id: 'INS-ENDED', validTo: NOW.toISOString() },
+        ])}
+      />,
+    );
+    expect(screen.getByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toHaveAttribute(
+      'href',
+      `/assets/AST-TEST?renewalPolicyId=${renewal.id}&ctx=pinned#insurance-quotes`,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByText(renewal.policyNumber)).toBeInTheDocument();
+    expect(section.getByText(/پوشش داده نمی‌شود/)).toBeInTheDocument();
+    expect(section.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeInTheDocument();
+    expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('offers no renewal link or prices when forbidden', () => {
+    render(<AssetRecords {...renewalProps} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it('explains an ineligible period without a price', () => {
+    render(
+      <AssetRecords
+        {...renewalProps}
+        quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+      />,
+    );
+    expect(screen.getByText(/بدون هم‌پوشانی/)).toBeInTheDocument();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it.each([null, { ...renewal, validTo: '2027-01-12T00:00:00Z' }])(
+    'never shows general prices for an unknown or mismatched selection %j',
+    (selection) => {
+      render(<AssetRecords {...renewalProps} renewal={selection} />);
+      expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
 
   it('labels fixtures, shows exact rials and offers no transaction', async () => {
     const { container } = render(
