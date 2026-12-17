@@ -33,6 +33,8 @@ function appPathsFor(modules) {
     '/login/page': 'app/login/page.js',
     '/auth/login/route': 'app/auth/login/route.js',
     '/auth/callback/route': 'app/auth/callback/route.js',
+    '/auth/session/route': 'app/auth/session/route.js',
+    '/auth/logout/route': 'app/auth/logout/route.js',
   };
   if (modules.includes('parts')) {
     paths['/marketplace/page'] = 'app/marketplace/page.js';

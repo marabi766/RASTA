@@ -22,7 +22,13 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
-const REQUIRED_AUTH_PATHS = ['/login/page', '/auth/login/route', '/auth/callback/route'];
+const REQUIRED_AUTH_PATHS = [
+  '/login/page',
+  '/auth/login/route',
+  '/auth/callback/route',
+  '/auth/session/route',
+  '/auth/logout/route',
+];
 const REQUIRED_MODULE_PATHS = {
   parts: [
     '/marketplace/page',
