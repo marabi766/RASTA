@@ -1,7 +1,7 @@
 import { cleanup, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
-import type { OrderListRole } from '@/lib/order-fields';
+import type { OrderCommand, OrderListRole } from '@/lib/order-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { ORDERS_PER_PAGE } from '@/server/orders';
@@ -10,6 +10,7 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
 import OrdersPage from './page';
+import OrderPage from './[id]/page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
@@ -17,6 +18,7 @@ jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
 }));
 
@@ -120,7 +122,7 @@ describe.each(['SUPPLIER', 'BUYER'] as const)('orders as %s', (role) => {
     expect(filters().getByRole('link', { current: true })).toHaveTextContent(name);
     expect(screen.getByText(match.id)).toBeInTheDocument();
     expect(screen.queryByText(other.id)).toBeNull();
-    expect(screen.queryByText('اقدامی از سوی شما لازم است')).toBeNull();
+    expect(document.querySelector('a[href*="#command-"]')).toBeNull();
     const next = href(screen.getByRole('link', { name: 'صفحهٔ بعد' }));
     expect(next).toBe(pageHref(session, '/orders', { role, status, cursor: 'more' }));
     await visit(next, `${first}&status=${status}&cursor=more`, [match]);
@@ -148,13 +150,117 @@ describe.each(['SUPPLIER', 'BUYER'] as const)('orders as %s', (role) => {
   });
 });
 
-it('drops the previous organization’s queue on a switch and withholds an out-of-scope result', async () => {
-  const prior = row('SUPPLIER', 'FUNDS_HELD');
+async function followShortcut(
+  url: string,
+  current: ReturnType<typeof row> & { availableActions: OrderCommand[] },
+  simulated = true,
+): Promise<HTMLElement | null> {
+  const target = new URL(url, 'http://portal.test');
+  const id = decodeURIComponent(target.pathname.slice('/orders/'.length));
+  const gateway = jest.mocked(callGateway).mockClear();
+  gateway
+    .mockResolvedValueOnce({ data: current, correlationId: 'detail-test' })
+    .mockResolvedValueOnce({ data: { items: [], nextCursor: null }, correlationId: 'returns-test' })
+    .mockResolvedValueOnce({ data: { simulated }, correlationId: 'disclosure-test' });
+  const page = await OrderPage({
+    params: Promise.resolve({ id }),
+    searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+  });
+  expect(gateway.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual([
+    'GET',
+    'GET',
+    'GET',
+  ]);
+  const [[request], , [disclosure]] = gateway.mock.calls;
+  expect(request.path).toBe(`/v1/orders/${encodeURIComponent(current.id)}`);
+  expect(disclosure.path).toBe('/v1/wallets/provider/disclosure');
+  const { children } = page.props as { children: ReactNode };
+  cleanup();
+  render(<>{children}</>);
+  expect(screen.getByText(current.id)).toBeVisible();
+  return document.getElementById(target.hash.slice(1));
+}
+
+it.each([
+  ['SUPPLIER', 'FUNDS_HELD', 'CONFIRM', 'پذیرش سفارش'],
+  ['SUPPLIER', 'CONFIRMED', 'FULFILL', 'ثبت تحویل'],
+  ['BUYER', 'AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT', 'تأیید دریافت'],
+] as const)('opens each %s order’s own %s form for %s', async (role, status, command, name) => {
+  const orders = ['ORD_FIRST', 'ORD_SECOND'].map((id) => ({
+    ...row(role, status),
+    id,
+    availableActions: [command],
+  }));
+  await visit(
+    pageHref(session, '/orders', { role }),
+    `role=${role}&limit=${ORDERS_PER_PAGE}`,
+    orders,
+  );
+  expect(document.querySelector('form')).toBeNull();
+  const links = orders.map(({ id }) => {
+    const link = screen.getByRole('link', { name, description: `سفارش ${id}` });
+    expect(href(link)).toBe(`/orders/${id}#command-${command}`);
+    return href(link);
+  });
+  for (const [index, order] of orders.entries()) {
+    const heading = await followShortcut(links[index], order);
+    expect(heading?.closest('form')).toHaveFormValues({ command });
+  }
+});
+
+it('cannot execute stale acceptance after the supplier order has advanced', async () => {
+  const prior = { ...row('SUPPLIER', 'FUNDS_HELD'), availableActions: ['CONFIRM'] };
   await visit(
     pageHref(session, '/orders', { role: 'SUPPLIER' }),
     `role=SUPPLIER&limit=${ORDERS_PER_PAGE}`,
     [prior],
   );
+  const url = href(screen.getByRole('link', { name: 'پذیرش سفارش' }));
+  expect(
+    await followShortcut(url, { ...prior, status: 'CONFIRMED', availableActions: ['FULFILL'] }),
+  ).toBeNull();
+  expect(document.querySelector('input[value="CONFIRM"]')).toBeNull();
+  expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toHaveFormValues({ command: 'FULFILL' });
+});
+
+it('drops fulfilment when the service withdraws permission without a status change', async () => {
+  const prior = { ...row('SUPPLIER', 'CONFIRMED'), availableActions: ['FULFILL'] };
+  await visit(
+    pageHref(session, '/orders', { role: 'SUPPLIER' }),
+    `role=SUPPLIER&limit=${ORDERS_PER_PAGE}`,
+    [prior],
+  );
+  const url = href(screen.getByRole('link', { name: 'ثبت تحویل' }));
+  expect(await followShortcut(url, { ...prior, availableActions: [] })).toBeNull();
+  expect(document.querySelector('form')).toBeNull();
+});
+
+it('withholds the receipt form when the fresh disclosure no longer permits settlement', async () => {
+  const order = {
+    ...row('BUYER', 'AWAITING_RECEIPT_CONFIRMATION'),
+    availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] as OrderCommand[],
+  };
+  await visit(
+    pageHref(session, '/orders', { role: 'BUYER' }),
+    `role=BUYER&limit=${ORDERS_PER_PAGE}`,
+    [order],
+  );
+  const url = href(screen.getByRole('link', { name: 'تأیید دریافت' }));
+  expect(await followShortcut(url, order, false)).toBeNull();
+  expect(document.querySelector('input[value="CONFIRM_RECEIPT"]')).toBeNull();
+  expect(screen.getByRole('form', { name: 'ثبت اختلاف' })).toHaveFormValues({
+    command: 'RAISE_DISPUTE',
+  });
+});
+
+it('drops the previous organization’s queue on a switch and withholds an out-of-scope result', async () => {
+  const prior = { ...row('SUPPLIER', 'FUNDS_HELD'), availableActions: ['CONFIRM'] };
+  await visit(
+    pageHref(session, '/orders', { role: 'SUPPLIER' }),
+    `role=SUPPLIER&limit=${ORDERS_PER_PAGE}`,
+    [prior],
+  );
+  expect(screen.getByRole('link', { name: 'پذیرش سفارش' })).toBeVisible();
   const link = href(filters().getByRole('link', { name: 'در انتظار تأیید فروشنده' }));
   await visit(link, `role=BUYER&limit=${ORDERS_PER_PAGE}`, [row('BUYER', 'PENDING')], null, {
     ...session,
@@ -162,5 +268,6 @@ it('drops the previous organization’s queue on a switch and withholds an out-o
   });
   expect(screen.getByText(/فهرست سفارش‌ها خوانده نشد/)).toBeInTheDocument();
   expect(screen.queryByText(/ORD_/)).toBeNull();
+  expect(document.querySelector('a[href*="#command-"]')).toBeNull();
   expect(screen.queryByText('۵۰٬۰۰۰', { exact: false })).toBeNull();
 });

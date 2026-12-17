@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import type { DemoMode } from '@/lib/demo-mode';
@@ -586,21 +586,43 @@ describe('the list', () => {
   });
 
   it.each([
-    ['SIMULATED', ['CONFIRM_RECEIPT'], true],
-    ['REAL', ['CONFIRM_RECEIPT'], false],
-    ['UNKNOWN', ['CANCEL'], false],
-    ['REAL', ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'], true],
-    ['UNKNOWN', ['RAISE_DISPUTE'], true],
-  ] as const)('flags only actionable orders in %s for %s', (demoMode, actions, actionable) => {
+    ['SIMULATED', 'BUYER', ['CONFIRM', 'FULFILL']],
+    ['SIMULATED', 'SUPPLIER', ['CONFIRM_RECEIPT']],
+    ['SIMULATED', 'BUYER', []],
+    ['SIMULATED', 'SUPPLIER', []],
+    ['REAL', 'BUYER', ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE']],
+    ['UNKNOWN', 'BUYER', ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE']],
+  ] as const)('withholds shortcuts in %s for %s with %j', (demoMode, role, actions) => {
     render(
       <OrdersScreen
         demoMode={demoMode}
         result={page([{ ...ORDER, availableActions: [...actions] }])}
-        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        query={{ context: TEST_CONTEXT, role }}
       />,
     );
-    expect(screen.queryAllByText('اقدامی از سوی شما لازم است')).toHaveLength(actionable ? 1 : 0);
-    expect(screen.queryAllByRole('form')).toHaveLength(0);
+    expect(document.querySelector('a[href*="#command-"]')).toBeNull();
+    expect(screen.queryByText(/پذیرش سفارش|ثبت تحویل|تأیید دریافت$|لغو سفارش/)).toBeNull();
+    if (demoMode !== 'SIMULATED')
+      expect(screen.getByText(/در جزئیات سفارش: ثبت اختلاف/)).toBeVisible();
+  });
+
+  it.each([
+    ['REAL', 'FUNDS_HELD', 'CONFIRM', 'پذیرش سفارش'],
+    ['UNKNOWN', 'CONFIRMED', 'FULFILL', 'ثبت تحویل'],
+  ] as const)('keeps supplier navigation available in %s', (demoMode, status, command, name) => {
+    const order = { ...ORDER, id: 'ORD_1#2?', status, availableActions: [command] };
+    render(
+      <OrdersScreen
+        demoMode={demoMode}
+        result={page([order])}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
+      />,
+    );
+    expect(screen.getByRole('link', { name })).toHaveAttribute(
+      'href',
+      `/orders/ORD_1%232%3F#command-${command}`,
+    );
+    expect(document.querySelector('form')).toBeNull();
   });
 
   describe.each([
@@ -715,12 +737,19 @@ describe('an order that was just placed', () => {
 });
 
 describe('accessibility', () => {
+  async function checkAccessibility(container: HTMLElement): Promise<void> {
+    // Next links update their visibility during the asynchronous axe scan.
+    await act(async () => {
+      expect(await axe(container)).toHaveNoViolations();
+    });
+  }
+
   it('has no violations on the detail screen with every form a buyer can see', async () => {
     const { container } = renderDetail({
       ...ORDER,
       availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
     });
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 
   it('has no violations on the dispute resolution form', async () => {
@@ -729,18 +758,19 @@ describe('accessibility', () => {
       status: 'DISPUTED',
       availableActions: ['RESOLVE_DISPUTE'],
     });
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 
   it('has no violations on the list', async () => {
+    const order: Order = { ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] };
     const { container } = render(
       <OrdersScreen
-        demoMode="REAL"
-        result={{ kind: 'OK', data: { items: [ORDER], nextCursor: null } }}
+        demoMode="SIMULATED"
+        result={{ kind: 'OK', data: { items: [order], nextCursor: null } }}
         query={{ context: TEST_CONTEXT, role: 'BUYER' }}
       />,
     );
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 });
 
