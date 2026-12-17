@@ -924,6 +924,17 @@ it.each([403, 503])(
 );
 
 describe('READY aggregation cancellation', () => {
+  function asIssuer(subject: string, userId: string): WebSession {
+    return {
+      ...buyer,
+      subject,
+      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
+        sub: subject,
+        rasta_uid: userId,
+      }),
+    };
+  }
+  const issuer = asIssuer('user', 'USR_1');
   const ready: AggregationRecord = {
     ...issued,
     organizationId: 'ORG-A',
@@ -932,7 +943,7 @@ describe('READY aggregation cancellation', () => {
     setting: { ...windowRecord.setting, shortfallPolicy: 'EXTEND' },
   };
   const reason = 'synthetic-reason';
-  const receipt = {
+  const receipt: AggregationRecord = {
     ...ready,
     version: ready.version + 1,
     status: 'CANCELLED',
@@ -940,12 +951,13 @@ describe('READY aggregation cancellation', () => {
     cancelledAt: '2026-12-17T08:00:00.000Z',
   };
   beforeEach(() => {
+    session.mockResolvedValue(issuer);
     process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'PROCUREMENT_USER';
   });
 
-  function form(row = ready, now?: number): FormData {
-    const fields = mintAggregationCancel(buyer, row, now);
+  function form(row = ready, now?: number, actor = issuer): FormData {
+    const fields = mintAggregationCancel(actor, row, now);
     if (!fields) throw new Error('Missing cancellation baseline');
     const data = new FormData();
     data.set(BASELINE_FIELD, fields.baseline);
@@ -954,10 +966,159 @@ describe('READY aggregation cancellation', () => {
     return data;
   }
 
+  const command = {
+    userId: 'USR_1',
+    subject: issuer.subject,
+    organizationId: ready.organizationId,
+    id: ready.id,
+    expectedVersion: ready.version,
+    reason,
+  };
+
+  function signedCancellation(
+    view: typeof issued | AggregationRecord,
+    submissionId: string,
+    binding = command,
+    credential = issuer.accessToken,
+  ) {
+    const key = createHmac('sha256', credential)
+      .update('aggregation-cancellation-receipt:v1')
+      .digest();
+    const tuple = [
+      binding.userId,
+      binding.subject,
+      binding.organizationId,
+      submissionId,
+      binding.id,
+      binding.expectedVersion,
+      binding.reason,
+      view.id,
+      view.productId,
+      view.status,
+      view.openedAt,
+      view.closesAt,
+      view.totalQuantity,
+      view.demandCount,
+      view.extensionCount,
+      view.setting.windowHours,
+      view.setting.minQuantity,
+      view.setting.shortfallPolicy,
+      view.setting.settingVersion,
+      view.closedAt,
+      view.cancelledAt,
+      view.cancelReason,
+      view.rfqId,
+      view.version,
+    ];
+    return {
+      ...view,
+      receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
+    };
+  }
+
+  function submissionKey(init?: RequestInit): string {
+    const key = new Headers(init?.headers).get('idempotency-key');
+    if (!key) throw new Error('Missing idempotency key');
+    return key;
+  }
+
+  function answerCancellation(
+    view: typeof issued | AggregationRecord,
+    binding = command,
+    credential = issuer.accessToken,
+  ): void {
+    gateway.mockImplementationOnce(async (_url: unknown, init: RequestInit) => {
+      return Response.json(signedCancellation(view, submissionKey(init), binding, credential));
+    });
+  }
+
+  it('matches the service cancellation receipt vector', () => {
+    expect(signedCancellation(receipt, 'sub-key-0001').receiptTag).toBe(
+      '8eb052753d278adfa7fde0089c5f2203802a8203469d72c353bb8940f0af5c31',
+    );
+  });
+
+  it('accepts a captured response only for its original issuer and submission', async () => {
+    const post = form();
+    answerCancellation(receipt);
+    expect(await submitAggregationCancel(null, post)).toEqual({ kind: 'CONFIRMED' });
+    const firstKey = submissionKey(gateway.mock.calls[0]?.[1]);
+    const captured = signedCancellation(receipt, firstKey);
+    for (const caller of [issuer, asIssuer('other', 'USR_2')]) {
+      session.mockResolvedValue(caller);
+      const crossed = form(ready, undefined, caller);
+      answer(captured);
+      const result = await submitAggregationCancel(null, crossed);
+      if (result.kind !== 'UNCONFIRMED') throw new Error('Expected uncertain result');
+      expect(result.digest).toBeTruthy();
+      answer(captured);
+      expect(await submitAggregationCancel(result, crossed)).toEqual(result);
+      for (const value of [
+        firstKey,
+        caller.accessToken,
+        command.userId,
+        reason,
+        captured.receiptTag,
+      ])
+        expect(JSON.stringify(result)).not.toContain(value);
+    }
+    const keys = gateway.mock.calls.map(([, init]) => submissionKey(init));
+    expect(new Set(keys).size).toBe(3);
+    expect(keys).toEqual([firstKey, keys[1], keys[1], keys[3], keys[3]]);
+    session.mockResolvedValue(issuer);
+    answer(captured);
+    expect(await submitAggregationCancel(null, post)).toEqual({ kind: 'CONFIRMED' });
+  });
+
+  it.each([
+    { userId: 'USR_2' },
+    { subject: 'other' },
+    { organizationId: 'ORG-B' },
+    { id: 'AGG-2' },
+    { expectedVersion: ready.version + 1 },
+    { reason: 'different-reason' },
+  ])('refuses a proof for a different request field %# under the same key', async (patch) => {
+    answerCancellation(receipt, { ...command, ...patch });
+    expect(await submitAggregationCancel(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+  });
+
+  it('keeps an uncertain cancellation private until a renewed credential authenticates the retry', async () => {
+    const post = form();
+    answer(receipt);
+    const first = await submitAggregationCancel(null, post);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected uncertain result');
+    expect(first.digest).toBeTruthy();
+    const key = submissionKey(gateway.mock.calls[0]?.[1]);
+    const signed = signedCancellation(receipt, key);
+    for (const response of [
+      { ...receipt, receiptTag: 'invalid' },
+      { ...signed, cancelledAt: '2026-12-17T09:00:00.000Z' },
+      { ...signed, cancelledBy: command.userId },
+      { ...signed, setting: { ...receipt.setting, privateNote: reason } },
+    ]) {
+      answer(response);
+      expect(await submitAggregationCancel(first, post)).toEqual(first);
+    }
+    const renewed = { ...issuer, accessToken: issuer.accessToken + '2' };
+    session.mockResolvedValue(renewed);
+    answer(signed);
+    expect(await submitAggregationCancel(first, post)).toEqual(first);
+    answerCancellation(receipt, command, renewed.accessToken);
+    expect(await submitAggregationCancel(first, post)).toEqual({ kind: 'CONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(7);
+  });
+
   it('withholds issuer forms and signed baselines from a supplier with admin grants', async () => {
     process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'ORGANIZATION_ADMIN';
-    const mixed = member('ORG-A', 'PROCUREMENT_USER', 'ORGANIZATION_ADMIN', 'SUPPLIER');
+    const mixed = {
+      ...issuer,
+      accessToken: actingAccessToken(
+        'ORG-A',
+        ['PROCUREMENT_USER', 'ORGANIZATION_ADMIN', 'SUPPLIER'],
+        { sub: issuer.subject, rasta_uid: 'USR_1' },
+      ),
+    };
     session.mockResolvedValue(mixed);
     answer(ready);
     expect(await aggregation()).not.toMatch(/issue-rfq|cancel-aggregation/);
@@ -1027,8 +1188,8 @@ describe('READY aggregation cancellation', () => {
   ])('withholds issuer actions for an invalid READY response %j', async (fields) => {
     process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
     const invalid = { ...ready, ...fields };
-    expect(mintRfqIssue(buyer, invalid)).toBeNull();
-    expect(mintAggregationCancel(buyer, invalid)).toBeNull();
+    expect(mintRfqIssue(issuer, invalid)).toBeNull();
+    expect(mintAggregationCancel(issuer, invalid)).toBeNull();
     answer(invalid);
     const html = await aggregation();
     expect(html).toContain('پنجره تجمیع خوانده نشد');
@@ -1048,16 +1209,18 @@ describe('READY aggregation cancellation', () => {
       { cancelledAt: rfq.issuedAt },
       { cancelReason: reason },
     ] as const)
-      expect(mintAggregationCancel(buyer, { ...ready, ...patch })).toBeNull();
+      expect(mintAggregationCancel(issuer, { ...ready, ...patch })).toBeNull();
   });
 
   it('rechecks tenant pin, issuer and configured grants on submission', async () => {
     const post = form();
+    expect(mintAggregationCancel(buyer, ready)).toBeNull();
     for (const actor of [
       platformMember(),
+      buyer,
       member('ORG-B', 'PROCUREMENT_USER'),
-      { ...buyer, organizationId: 'ORG-B' },
-      { ...buyer, subject: 'other' },
+      { ...issuer, organizationId: 'ORG-B' },
+      { ...issuer, subject: 'other' },
     ]) {
       session.mockResolvedValueOnce(actor);
       expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
@@ -1119,12 +1282,12 @@ describe('READY aggregation cancellation', () => {
     { ...receipt, cancelReason: 'other-reason' },
     { ...receipt, rfqId: rfq.id },
   ])('does not confirm inconsistent receipt %#', async (response) => {
-    answer(response);
+    answerCancellation(response);
     expect(await submitAggregationCancel(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
   });
 
   const original = { ...snapshot(48, 7), totalQuantity: 10 };
-  const cancelled = {
+  const cancelled: AggregationRecord = {
     ...original,
     status: 'CANCELLED',
     version: original.version + 1,
@@ -1145,15 +1308,15 @@ describe('READY aggregation cancellation', () => {
   ])('keeps the original key on fresh and replayed window substitution %#', async (patch) => {
     const substituted = aggregationSchema.parse({ ...cancelled, ...patch });
     const post = form(original);
-    answer(substituted);
+    answerCancellation(substituted);
     const first = await submitAggregationCancel(null, post);
     if (first.kind !== 'UNCONFIRMED') throw new Error(`Unexpected result: ${first.kind}`);
     expect(first.digest).toBeTruthy();
     expect(JSON.stringify(first)).not.toContain(reason);
-    answer(substituted);
+    answerCancellation(substituted);
     const retry = await submitAggregationCancel(first, post);
     expect(retry).toEqual(first);
-    answer(cancelled);
+    answerCancellation(cancelled);
     expect(await submitAggregationCancel(first, post)).toEqual({ kind: 'CONFIRMED' });
     expect(gateway).toHaveBeenCalledTimes(3);
     const keys = gateway.mock.calls.map(([, init]) =>
@@ -1165,7 +1328,11 @@ describe('READY aggregation cancellation', () => {
 
   it('confirms a matching fresh cancellation with default settings', async () => {
     const defaults = snapshot(48, null);
-    answer({ ...cancelled, totalQuantity: defaults.totalQuantity, setting: defaults.setting });
+    answerCancellation({
+      ...cancelled,
+      totalQuantity: defaults.totalQuantity,
+      setting: defaults.setting,
+    });
     expect(await submitAggregationCancel(null, form(defaults))).toEqual({
       kind: 'CONFIRMED',
     });
@@ -1216,7 +1383,7 @@ describe('READY aggregation cancellation', () => {
       digest: first.digest,
     });
     if (second.kind !== 'UNCONFIRMED') throw new Error('Expected pending digest');
-    answer(receipt);
+    answerCancellation(receipt);
     expect(await submitAggregationCancel(second, post)).toEqual({ kind: 'CONFIRMED' });
     expect(gateway).toHaveBeenCalledTimes(3);
     const initial = new Headers(gateway.mock.calls[0]![1].headers);
@@ -1225,7 +1392,7 @@ describe('READY aggregation cancellation', () => {
       expect(init.method).toBe('POST');
       expect(JSON.parse(init.body)).toEqual({ expectedVersion: ready.version, reason });
       const headers = new Headers(init.headers);
-      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('authorization')).toBe('Bearer ' + issuer.accessToken);
       expect(headers.get('x-organization-id')).toBe('ORG-A');
       for (const header of ['idempotency-key', 'idempotency-replay-deadline']) {
         expect(headers.get(header)).toBeTruthy();
