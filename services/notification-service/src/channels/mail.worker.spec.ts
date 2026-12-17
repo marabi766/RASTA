@@ -90,7 +90,7 @@ function fakeRepository(options: { quiet?: boolean; leaseLost?: boolean } = {}) 
 
   const repository = {
     claimSendable: jest.fn(async () => []),
-    hasLiveMailClaim: jest.fn(async () => true),
+    renewMailClaim: jest.fn(async () => true),
     quietWindowFor: jest.fn(async () => (options.quiet ? quietAroundNow('Asia/Tehran') : null)),
     releaseUntil: jest.fn(async (_d: unknown, at: Date) => {
       released.push({ at });
@@ -492,7 +492,7 @@ describe('quiet hours are re-checked at the moment of sending', () => {
     },
   );
 
-  it.each(['template lookup', 'claim check', 'neither'])(
+  it.each(['template lookup', 'claim renewal', 'neither'])(
     'honours the resolved window when %s crosses 22:00 in Tehran',
     async (crossing) => {
       const repo = fakeRepository();
@@ -507,8 +507,8 @@ describe('quiet hours are re-checked at the moment of sending', () => {
         if (crossing === 'template lookup') now = start;
         return TEMPLATE;
       });
-      jest.mocked(repo.repository.hasLiveMailClaim).mockImplementationOnce(async () => {
-        if (crossing === 'claim check') now = start;
+      jest.mocked(repo.repository.renewMailClaim).mockImplementationOnce(async () => {
+        if (crossing === 'claim renewal') now = start;
         return true;
       });
       const current = new MailWorker(
@@ -656,14 +656,16 @@ describe('claim admission and abandonment', () => {
   it.each([
     ['expiry', 'quiet window'],
     ['takeover', 'fallback template'],
-    ['read failure', 'fallback template'],
-    ['live claim', 'quiet window'],
+    ['renewal failure', 'fallback template'],
+    ['foreign tenant', 'quiet window'],
+    ['near expiry', 'quiet window'],
   ])('checks for %s after a slow %s lookup', async (scenario, lookup) => {
     const repo = fakeRepository();
     const mail = fakeMail({});
     const claimed = delivery({ locale: 'en-US' });
     const logger = { ...silent(), warn: jest.fn(), error: jest.fn() };
-    const delayMs = scenario === 'expiry' ? options.leaseSeconds * 1000 : 100;
+    const leaseMs = options.leaseSeconds * 1000;
+    const delayMs = scenario === 'expiry' ? leaseMs : leaseMs - 1;
     const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, delayMs));
     if (lookup === 'quiet window') {
       jest.mocked(repo.repository.quietWindowFor).mockImplementationOnce(async () => {
@@ -676,7 +678,7 @@ describe('claim admission and abandonment', () => {
       if (lookup === 'fallback template') await delay();
       return TEMPLATE;
     };
-    const check = jest.mocked(repo.repository.hasLiveMailClaim);
+    const renew = jest.mocked(repo.repository.renewMailClaim);
     jest.mocked(repo.repository.claimSendable).mockResolvedValueOnce([claimed]);
     const current = new MailWorker(
       repo.repository,
@@ -688,41 +690,42 @@ describe('claim admission and abandonment', () => {
     );
     const running = current.tick();
     await jest.advanceTimersByTimeAsync(delayMs - 1);
-    expect(check).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
     expect(mail.channel.send).not.toHaveBeenCalled();
 
     // The claim was valid when loaded. Change its state while the lookup is pending.
-    if (scenario === 'read failure') check.mockRejectedValueOnce(new Error('private read detail'));
-    else check.mockResolvedValueOnce(scenario === 'live claim');
+    if (scenario === 'renewal failure')
+      renew.mockRejectedValueOnce(new Error('private renewal detail'));
+    else renew.mockResolvedValueOnce(scenario === 'near expiry');
     await jest.advanceTimersByTimeAsync(1);
     await running;
 
-    expect(check).toHaveBeenCalledTimes(1);
-    expect(check).toHaveBeenCalledWith(claimed);
-    const sends = scenario === 'live claim' ? 1 : 0;
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledWith(claimed, options.leaseSeconds);
+    const sends = scenario === 'near expiry' ? 1 : 0;
     expect(mail.channel.send).toHaveBeenCalledTimes(sends);
     expect(repo.repository.settleAttempt).toHaveBeenCalledTimes(sends);
     expect(repo.published).toHaveLength(sends);
     expect(repo.released).toHaveLength(0);
     expect(logger.error).not.toHaveBeenCalled();
     const warnings = JSON.stringify(logger.warn.mock.calls);
-    expect(warnings).not.toContain('private read detail');
+    expect(warnings).not.toContain('private renewal detail');
     expect(warnings).not.toContain(claimed.claimToken);
     expect(warnings).not.toContain(claimed.email);
   });
 
-  it('refuses a live claim confirmed after the shutdown deadline', async () => {
+  it('refuses a renewal acknowledged after the shutdown deadline', async () => {
     const repo = fakeRepository();
     const mail = fakeMail({});
     const current = worker(repo, mail);
-    const check = jest.mocked(repo.repository.hasLiveMailClaim);
-    check.mockImplementationOnce(
+    const renew = jest.mocked(repo.repository.renewMailClaim);
+    renew.mockImplementationOnce(
       () => new Promise((resolve) => setTimeout(() => resolve(true), 100)),
     );
     jest.mocked(repo.repository.claimSendable).mockResolvedValueOnce([delivery()]);
     const refused = expect(current.tick()).rejects.toThrow('Worker abandoned');
     await jest.advanceTimersByTimeAsync(0);
-    expect(check).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(1);
     const stopping = current.stop({ deadlineAt: Date.now() + 50 });
     await jest.advanceTimersByTimeAsync(50);
     await stopping;
@@ -733,6 +736,32 @@ describe('claim admission and abandonment', () => {
     expect(repo.released).toHaveLength(0);
     expect(repo.published).toHaveLength(0);
   });
+
+  it.each([0, 1, options.leaseSeconds * 1000])(
+    'waits for renewal and requires the full send budget after acknowledgement (+%s ms)',
+    async (extra) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const delayMs = options.leaseSeconds * 1000 - options.processingBudgetMs + extra;
+      jest
+        .mocked(repo.repository.renewMailClaim)
+        .mockImplementationOnce(
+          () => new Promise((resolve) => setTimeout(() => resolve(true), delayMs)),
+        );
+
+      const running = worker(repo, mail).sendOne(delivery());
+      await jest.advanceTimersByTimeAsync(delayMs - 1);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await running;
+
+      const sends = extra === 0 ? 1 : 0;
+      expect(mail.channel.send).toHaveBeenCalledTimes(sends);
+      expect(repo.settled).toHaveLength(sends);
+      expect(repo.published).toHaveLength(sends);
+      expect(repo.released).toHaveLength(0);
+    },
+  );
 
   it.each([0, 1, options.leaseSeconds * 1000])(
     'checks remaining lease after claim acknowledgement (+%s)',
