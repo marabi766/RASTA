@@ -778,8 +778,8 @@ export class CatalogueService {
     }
   }
 
-  /** A supplier's own offers, optionally restricted to one status. */
-  async listOwnOffers({ status, cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
+  /** Filter a supplier's offers against the shared catalogue before pagination. */
+  async listOwnOffers({ status, q, cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
     const organizationId = getOrganizationId();
     // Read the anchor and one extra row in the same tenant-scoped snapshot.
@@ -787,8 +787,15 @@ export class CatalogueService {
     const start = cursor ? 1 : 0;
     const end = start + limit;
     const take = end + 1;
+    // PostgreSQL ILIKE treats %, _ and backslash specially, even in a bound parameter.
+    const match = q && { contains: q.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const };
     const rows = await this.prisma.client.offer.findMany({
-      where: { organizationId, ...(status && { status }), ...(cursor && { id: { lte: cursor } }) },
+      where: {
+        organizationId,
+        ...(status && { status }),
+        ...(match && { product: { OR: [{ name: match }, { sku: match }] } }),
+        ...(cursor && { id: { lte: cursor } }),
+      },
       orderBy: { id: 'desc' },
       take,
     });

@@ -39,6 +39,7 @@ describe('enrichOpenApiDocument', () => {
         required: false,
         schema: { type: 'string', enum: ['DRAFT', 'PUBLISHED', 'WITHDRAWN'] },
       },
+      { name: 'q', required: false, schema: { type: 'string' } },
       { name: 'cursor', required: false, schema: { type: 'string' } },
       { name: 'limit', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } },
     ]);

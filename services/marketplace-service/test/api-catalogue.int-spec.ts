@@ -358,6 +358,52 @@ describe('catalogue API', () => {
   });
 
   describe('GET /v1/offers', () => {
+    it('finds a later-page draft by name or SKU within the seller and status', async () => {
+      const marker = sku();
+      const createDraft = async (part: string, code: string) => {
+        const name = `فیلتر ${part} ${marker}`;
+        const productSku = `${marker}-${code}-01`;
+        const product = await createProduct(otherSupplierOrg, { name, sku: productSku });
+        expect(product.status).toBe(201);
+        const draft = await publish(product.body.id, supplierOrg, { publish: false });
+        expect(draft.status).toBe(201);
+        return { id: String(draft.body.id), productId: String(product.body.id), part, code };
+      };
+      const oil = await createDraft('روغن', 'OIL');
+      const air = await createDraft('هوا', 'AIR');
+      const [first, later] = oil.id > air.id ? ([oil, air] as const) : ([air, oil] as const);
+      const rival = await publish(later.productId, otherSupplierOrg, { publish: false });
+      const published = await publish(later.productId);
+      expect(rival.status).toBe(201);
+      expect(published.status).toBe(201);
+
+      const read = (q: string) =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'DRAFT', q, limit: 1 })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      const page = await read(marker).expect(200);
+      expect(page.body).toMatchObject({ items: [{ id: first.id }], nextCursor: first.id });
+      const target = {
+        items: [{ id: later.id, supplierOrganizationId: supplierOrg }],
+        nextCursor: null,
+      };
+      const next = await read(marker).query({ cursor: first.id }).expect(200);
+      expect(next.body).toMatchObject(target);
+      const byName = `${later.part} ${marker}`;
+      const bySku = `${marker}-${later.code}`.toLowerCase();
+      for (const q of [byName, bySku]) {
+        expect((await read(q).expect(200)).body).toMatchObject(target);
+      }
+      for (const cursor of [first.id, rival.body.id, published.body.id]) {
+        await read(byName).query({ cursor }).expect(400);
+      }
+      expect((await read(`${marker}-%_`).expect(200)).body).toEqual({
+        items: [],
+        nextCursor: null,
+      });
+    });
+
     it('restricts filtered rows and cursors to the same seller and status', async () => {
       const product = await createProduct();
       const draft = await publish(product.body.id, supplierOrg, { publish: false });

@@ -294,6 +294,93 @@ it('keeps status on pagination but starts each newly selected status at the firs
   expect(new Headers(requests.mock.calls[8]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
 });
 
+it('searches past the first 100 drafts from a fresh cursor and keeps the filters on navigation', async () => {
+  const items = Array.from({ length: 100 }, (_, i) => ({ ...draft, id: 'OFR_' + (200 - i) }));
+  const target = { ...draft, id: 'OFR_100', productId: 'PRD_OIL' };
+  const requests = jest.mocked(fetch);
+  for (const page of [
+    { items, nextCursor: 'OFR_101' },
+    { items: [target], nextCursor: null },
+    { items: [target], nextCursor: target.id },
+    { items: [{ ...draft, id: 'OFR_099' }], nextCursor: null },
+    { items: [], nextCursor: null },
+  ]) {
+    requests
+      .mockResolvedValueOnce(response(page))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+  const status = 'DRAFT';
+  const first = await renderPage(session, boundQuery(session, { status }));
+  expect(first.html).not.toContain(target.id);
+  const later = await renderPage(session, linkParams(first.html, 'صفحهٔ بعد'));
+  expect(later.html).toContain(target.id);
+  const form =
+    later.html.match(
+      /<form [^>]*aria-label="جست‌وجوی پیشنهادهای فروش"[^>]*>[\s\S]*?<\/form>/,
+    )?.[0] ?? '';
+  expect(form).toContain('method="get"');
+  expect(form).toContain('name="offerQ"');
+  expect(form).not.toMatch(/name="(cursor|q)"/);
+  const hidden = Object.fromEntries(
+    [...form.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map(([, name, value]) => [
+      name,
+      value,
+    ]),
+  );
+  expect(hidden).toEqual(boundQuery(session, { status }));
+
+  const offerQ = 'فیلتر & OIL%_01';
+  const found = await renderPage(session, { ...hidden, offerQ: '  ' + offerQ + '  ' });
+  expect(found.html).toContain(target.id);
+  expect(found.html).not.toContain('صفحهٔ نخست');
+  const url = new URL(String(requests.mock.calls[4]?.[0]));
+  expect(url.pathname).toBe('/v1/offers');
+  expect(Object.fromEntries(url.searchParams)).toEqual({ status, q: offerQ });
+  const next = linkParams(found.html, 'صفحهٔ بعد');
+  expect(next).toEqual(boundQuery(session, { status, offerQ, cursor: target.id }));
+  const last = await renderPage(session, next);
+  expect(linkParams(last.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, { status, offerQ }));
+  expect(linkParams(last.html, 'منتشرشده')).toEqual(
+    boundQuery(session, { status: 'PUBLISHED', offerQ }),
+  );
+  expect(linkParams(last.html, 'پاک کردن جست‌وجو')).toEqual(boundQuery(session, { status }));
+  expect(Object.fromEntries(new URL(String(requests.mock.calls[6]?.[0])).searchParams)).toEqual({
+    status,
+    q: offerQ,
+    cursor: target.id,
+  });
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, next);
+  expect(switched.html).not.toMatch(/OFR_|OIL|صفحهٔ نخست/);
+  expect(String(requests.mock.calls[8]?.[0])).toBe('http://gateway.test/v1/offers');
+  expect(requests).toHaveBeenCalledTimes(10);
+});
+
+it.each([
+  { offerQ: ['too', 'many'] },
+  { offerQ: 'AB\u202eCD' },
+  { offerQ: 'AB\u0000CD' },
+  { offerQ: 'x'.repeat(201) },
+])('rejects malformed offer searches before calling the gateway (case %#)', async (params) => {
+  const { html } = await renderPage(session, boundQuery(session, params));
+  expect(html).toContain('عبارت جست‌وجوی پیشنهادها معتبر نیست');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('clears a blank search without losing the draft filter', async () => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage(
+    session,
+    boundQuery(session, { status: 'DRAFT', offerQ: '  ' }),
+  );
+  expect(String(jest.mocked(fetch).mock.calls[0]?.[0])).toBe(
+    'http://gateway.test/v1/offers?status=DRAFT',
+  );
+  expect(html).toContain('پیشنهادی با این وضعیت پیدا نشد');
+});
+
 it.each([{ status: 'PRIVATE' }, { status: ['PUBLISHED', 'DRAFT'] }])(
   'rejects malformed seller status locally (case %#)',
   async (params) => {
@@ -308,7 +395,10 @@ it.each([published, { ...draft, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_
   'withholds the whole filtered page for an out-of-scope offer (case %#)',
   async (row) => {
     jest.mocked(fetch).mockResolvedValueOnce(response({ items: [draft, row], nextCursor: null }));
-    const { html } = await renderPage(session, boundQuery(session, { status: 'DRAFT' }));
+    const { html } = await renderPage(
+      session,
+      boundQuery(session, { status: 'DRAFT', offerQ: 'OIL' }),
+    );
     expect(html).toContain('CONTRACT_MISMATCH');
     expect(html).not.toMatch(/OFR_|PRD_|<table/);
     expect(fetch).toHaveBeenCalledTimes(1);

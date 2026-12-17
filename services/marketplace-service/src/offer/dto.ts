@@ -105,6 +105,7 @@ export const updateOfferSchema = z
 export type UpdateOfferPriceDto = z.infer<typeof updateOfferSchema>;
 
 const MAX_OWN_OFFERS = 100;
+const MAX_CATALOGUE_QUERY = 200;
 const offerId = z
   .string()
   .max(64)
@@ -112,6 +113,11 @@ const offerId = z
 export const listOwnOffersQuerySchema = z
   .object({
     status: z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN']).optional(),
+    q: plainText()
+      .min(1)
+      .max(MAX_CATALOGUE_QUERY)
+      .refine((value) => !/\p{Cc}/u.test(value))
+      .optional(),
     cursor: offerId.optional(),
     limit: numberInput(z.number().int().min(1).max(MAX_OWN_OFFERS)).prefault(MAX_OWN_OFFERS),
   })
@@ -121,7 +127,7 @@ export type ListOwnOffersQuery = z.infer<typeof listOwnOffersQuerySchema>;
 export const searchProductsQuerySchema = z
   .object({
     /** Free text, matched against the trigram index (ADR-042). */
-    q: z.string().trim().min(1).max(200).optional(),
+    q: z.string().trim().min(1).max(MAX_CATALOGUE_QUERY).optional(),
     category: z.string().trim().min(1).max(100).optional(),
     sort: z.enum(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC']).prefault('PRICE_ASC'),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),

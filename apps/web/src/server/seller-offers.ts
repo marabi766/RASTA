@@ -8,6 +8,7 @@ import { writeThroughGateway } from './write';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
+import { catalogueQuery } from './marketplace';
 import type { WebSession } from './session';
 import { sessionAuthority, tenantCredential } from './session-organization';
 
@@ -39,6 +40,13 @@ const sellerOffer = z.object({
 });
 
 export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN']);
+const sellerOfferQuery = catalogueQuery.refine((value) => !/\p{Cc}/u.test(value)).optional();
+
+export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<string | undefined> {
+  const blank = typeof value === 'string' && !value.trim();
+  return sellerOfferQuery.safeParse(blank ? undefined : value);
+}
+
 const MAX_PAGE_SIZE = 100;
 const sellerPage = z
   .object({ items: z.array(sellerOffer).max(MAX_PAGE_SIZE), nextCursor: catalogueId.nullable() })
@@ -47,6 +55,7 @@ export type SellerOffer = z.infer<typeof sellerOffer>;
 type SellerOffersResult =
   | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
   | { kind: 'INVALID_CURSOR' }
+  | { kind: 'INVALID_SEARCH' }
   | { kind: 'INVALID_STATUS' };
 
 function sellerOrganization(session: WebSession): string | null {
@@ -65,16 +74,20 @@ export async function listSellerOffers(
   session: WebSession,
   cursor?: string | string[],
   status?: string | string[],
+  offerQ?: string | string[],
 ): Promise<SellerOffersResult> {
   const organizationId = sellerOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
 
   const filter = sellerOfferFilter.optional().safeParse(status);
   if (!filter.success) return { kind: 'INVALID_STATUS' };
+  const search = parseSellerOfferQuery(offerQ);
+  if (!search.success) return { kind: 'INVALID_SEARCH' };
   const anchor = catalogueId.optional().safeParse(cursor);
   if (!anchor.success) return { kind: 'INVALID_CURSOR' };
   const query = new URLSearchParams();
   if (filter.data) query.set('status', filter.data);
+  if (search.data) query.set('q', search.data);
   if (anchor.data) query.set('cursor', anchor.data);
   try {
     const response = await callGateway<unknown>({
