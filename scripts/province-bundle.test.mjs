@@ -23,8 +23,17 @@ const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
 const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
 const ordersPage = 'app/orders/page.js';
+const demandsPage = 'app/procurement/demands/page.js';
 const routeCode = 'throw Error("must not load route");';
-const appPaths = JSON.stringify({ '/orders/page': ordersPage });
+
+/** @param {string[]} modules @returns {Record<string, string>} */
+function appPathsFor(modules) {
+  /** @type {Record<string, string>} */
+  const paths = {};
+  if (modules.includes('parts')) paths['/orders/page'] = ordersPage;
+  if (modules.includes('procurement')) paths['/procurement/demands/page'] = demandsPage;
+  return paths;
+}
 
 /** @param {string} name */
 function workspaceVersion(name) {
@@ -138,8 +147,10 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
         'upload-limit.cjs',
       ])
         put(join(dir, file));
-      put(join(build, appPathsManifest), appPaths);
-      put(join(build, dirname(appPathsManifest), ordersPage), routeCode);
+      const paths = appPathsFor(buildModules);
+      put(join(build, appPathsManifest), JSON.stringify(paths));
+      for (const page of Object.values(paths))
+        put(join(build, dirname(appPathsManifest), page), routeCode);
       put(join(dir, '.next/cache/fixture'), marker);
       put(join(deps, 'next/dist/bin/next'), sentinel);
     } else {
@@ -187,10 +198,13 @@ for (const [modules, services] of [
     assert.equal(result.status, 0, result.stderr);
     const relocatedManifest = join(runtime, appPathsManifest);
     assert.ok(lstatSync(relocatedManifest).isFile());
-    assert.equal(readFileSync(relocatedManifest, 'utf8'), appPaths);
-    const relocatedPage = join(dirname(relocatedManifest), ordersPage);
-    assert.ok(lstatSync(relocatedPage).isFile());
-    assert.equal(readFileSync(relocatedPage, 'utf8'), routeCode);
+    const paths = appPathsFor(modules);
+    assert.equal(readFileSync(relocatedManifest, 'utf8'), JSON.stringify(paths));
+    for (const page of Object.values(paths)) {
+      const relocatedPage = join(dirname(relocatedManifest), page);
+      assert.ok(lstatSync(relocatedPage).isFile());
+      assert.equal(readFileSync(relocatedPage, 'utf8'), routeCode);
+    }
     const next = join(runtime, 'web/node_modules/next/package.json');
     const web = resolve(import.meta.dirname, '../apps/web/package.json');
     assert.equal(
@@ -518,6 +532,30 @@ for (const [app, dependency] of [
   }
 }
 
+for (const { module, route } of [
+  { module: 'parts', route: '/orders/page' },
+  { module: 'procurement', route: '/procurement/demands/page' },
+]) {
+  for (const modules of [[module], ['parts', 'procurement', 'rfq']]) {
+    test(`${modules.join('+')} rejects a pinned manifest missing ${route}`, (t) => {
+      const { pack, output } = fixture(t, modules, (build) => {
+        // Keep the compiled page and a valid nonempty manifest before measuring the pin.
+        const paths = appPathsFor(modules);
+        delete paths[route];
+        const discovery = 'app/procurement/discovery/page.js';
+        paths['/procurement/discovery/page'] = discovery;
+        put(join(build, dirname(appPathsManifest), discovery), routeCode);
+        put(join(build, appPathsManifest), JSON.stringify(paths));
+      });
+      const result = pack();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
+
 /** @param {unknown} target @returns {string} */
 function withSecondRoute(target) {
   return JSON.stringify({ '/orders/page': ordersPage, '/procurement/demands/page': target });
@@ -547,7 +585,7 @@ const invalidAppPaths = [
   ['invalid route key', JSON.stringify({ '': ordersPage })],
   ['non-string target', withSecondRoute([ordersPage])],
   ['blank target', withSecondRoute(' ')],
-  ['missing target', withSecondRoute('app/procurement/demands/page.js')],
+  ['missing target', withSecondRoute('app/procurement/demands/missing.js')],
   ['directory target', withSecondRoute('app/orders')],
   ['absolute target', withSecondRoute('/' + ordersPage)],
   ['escaping target', withSecondRoute('../static/fixture.js')],
@@ -555,7 +593,7 @@ const invalidAppPaths = [
 
 for (const [problem, change] of invalidAppPaths) {
   test(`web rejects app paths manifest with matching pin: ${problem}`, (t) => {
-    const { pack, output } = fixture(t, ['procurement'], (build) => {
+    const { pack, output } = fixture(t, ['parts', 'procurement'], (build) => {
       const path = join(build, appPathsManifest);
       if (typeof change === 'string') put(path, change);
       else change(path);
