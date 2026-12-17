@@ -2,6 +2,11 @@
  * @jest-environment node
  */
 import { createHmac } from 'node:crypto';
+import { submitOrderCommand } from '@/app/orders/[id]/actions';
+import { IDLE_ORDER_COMMAND_FORM } from '@/app/orders/[id]/form-state';
+import { CSRF_FIELD } from './csrf';
+import { currentSession } from './current-session';
+import { mintSubmissionId, SUBMISSION_FIELD } from './submission';
 import { GENERIC_FIELD_MESSAGE } from '@/lib/form-issues';
 import { EMPTY_ORDER_COMMAND_FORM, type OrderCommandFormValues } from '@/lib/order-fields';
 
@@ -19,6 +24,9 @@ import {
 } from './orders';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('./money-gate', () => ({ mayDispatch: async () => true }));
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_BUYER');
@@ -701,7 +709,10 @@ describe('issuing a command', () => {
   const supplier = {
     ...SESSION,
     organizationId: ORDER.supplierOrganizationId,
-    accessToken: actingAccessToken(ORDER.supplierOrganizationId),
+    accessToken: actingAccessToken(ORDER.supplierOrganizationId, ['SUPPLIER'], {
+      sub: 'subject',
+      rasta_uid: 'USR_SELLER',
+    }),
   };
   const operator = {
     ...SESSION,
@@ -754,6 +765,35 @@ describe('issuing a command', () => {
   const settle = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'SETTLE' } } as const;
   const rate = { command: 'REVIEW', body: { rating: review.rating } } as const;
 
+  const delivery = { trackingReference: 'WAYBILL-1', note: 'تحویل به انبار' };
+  const tracked = { command: 'FULFILL', body: delivery } as const;
+
+  function commandReceipt<T extends { id: string; status: string }>(
+    order: T,
+    path: string,
+    terms: readonly (string | null)[],
+    submission = key,
+  ): T & { commandProof: string } {
+    const seller = path === 'confirm' || path === 'fulfill';
+    const commandProof = createHmac('sha256', submission)
+      .update(
+        JSON.stringify([
+          `POST /v1/orders/:id/${path}`,
+          seller ? ORDER.supplierOrganizationId : ORDER.buyerOrganizationId,
+          'USER',
+          seller ? 'USR_SELLER' : 'USR_BUYER',
+          null,
+          order.id,
+          ORDER.buyerOrganizationId,
+          ORDER.supplierOrganizationId,
+          order.status,
+          ...terms,
+        ]),
+      )
+      .digest('hex');
+    return { ...order, commandProof };
+  }
+
   function disputeReceipt<T extends { id: string; status: string }>(
     order: T,
     action: 'FILE' | 'SETTLE' | 'REFUND',
@@ -788,12 +828,76 @@ describe('issuing a command', () => {
     body: { ...settle.body, ...change },
   });
 
+  const accepted = commandReceipt(confirmed, 'confirm', []);
+  const delivered = commandReceipt(fulfilled, 'fulfill', [null, null]);
+  const shipped = commandReceipt(fulfilled, 'fulfill', [delivery.trackingReference, delivery.note]);
+  const acknowledged = commandReceipt(received, 'confirm-receipt', [null]);
+  const cancellation = commandReceipt(cancelling, 'cancel', [reason]);
+
+  it.each([
+    [supplier, confirm, confirmed, 'confirm', []],
+    [supplier, tracked, fulfilled, 'fulfill', [delivery.trackingReference, delivery.note]],
+    [buyer, receipt, received, 'confirm-receipt', [null]],
+    [buyer, cancel, cancelling, 'cancel', [reason]],
+  ] as const)(
+    'redirects only after verifying the matching submission %#',
+    async (session, request, order, path, terms) => {
+      const submission = mintSubmissionId(session);
+      const response = commandReceipt(order, path, terms, submission);
+      const { impl } = answering(response);
+      const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+      const org = session.organizationId;
+      const role = session === supplier ? 'SUPPLIER' : 'PROCUREMENT_USER';
+      const actor = session === supplier ? 'USR_SELLER' : 'USR_BUYER';
+      for (const token of [
+        actingAccessToken(org, [role], { sub: 'USR_OTHER' }),
+        actingAccessToken(org, [role]),
+        actingAccessToken(org, ['OPERATOR'], { sub: actor }),
+      ]) {
+        await expect(
+          issueOrderCommand(
+            { ...session, accessToken: token },
+            ORDER.id,
+            request,
+            submission,
+            impl,
+          ),
+        ).resolves.toStrictEqual(unknown);
+      }
+      await expect(
+        issueOrderCommand(session, ORDER.id, request, otherKey, impl),
+      ).resolves.toStrictEqual(unknown);
+
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const form = new FormData();
+      form.set(CSRF_FIELD, session.csrfToken);
+      form.set(SUBMISSION_FIELD, submission);
+      form.set('command', request.command);
+      form.set('acknowledge', 'yes');
+      for (const [field, value] of Object.entries(request.body)) form.set(field, value);
+      const crossed = answering(commandReceipt(order, path, terms, otherKey));
+      const state = await withFetch(crossed.impl, () =>
+        submitOrderCommand(ORDER.id, IDLE_ORDER_COMMAND_FORM, form),
+      );
+      expect(state.kind).toBe('UNCONFIRMED');
+      const retry = answering(response);
+      await expect(
+        withFetch(retry.impl, () => submitOrderCommand(ORDER.id, state, form)),
+      ).rejects.toThrow('NEXT_REDIRECT');
+      for (const call of [crossed, retry]) {
+        expect(call.seen[0]?.headers['idempotency-key']).toBe(submission);
+        expect(call.seen[0]?.body).toEqual(request.body);
+      }
+    },
+  );
+
   it.each<[WebSession, OrderCommandRequest, { id: string }]>([
-    [supplier, confirm, confirmed],
-    [supplier, fulfill, fulfilled],
-    [SESSION, receipt, received],
+    [supplier, confirm, accepted],
+    [supplier, fulfill, delivered],
+    [supplier, tracked, shipped],
+    [buyer, receipt, acknowledged],
     [buyer, raise, filed],
-    [SESSION, cancel, cancelling],
+    [buyer, cancel, cancellation],
     [operator, refund, refunded],
     [operator, settle, disputeReceipt(held, 'SETTLE')],
     [operator, settle, settled],
@@ -818,16 +922,60 @@ describe('issuing a command', () => {
   );
 
   it.each<[string, WebSession, OrderCommandRequest, unknown]>([
-    ['id alone', SESSION, receipt, { id: ORDER.id }],
-    ['another order', SESSION, receipt, { ...received, id: 'ORD_2' }],
-    ['empty id', SESSION, receipt, { ...received, id: '' }],
-    ['another buyer', SESSION, receipt, { ...received, buyerOrganizationId: 'ORG_OTHER' }],
-    ['another supplier', supplier, fulfill, { ...fulfilled, supplierOrganizationId: 'ORG_OTHER' }],
-    ['buyer accepting as supplier', SESSION, confirm, confirmed],
-    ['confirmation as settlement', operator, settle, confirmed],
-    ['cancellation as refund', operator, refund, cancelling],
+    ['id alone', buyer, receipt, { id: ORDER.id }],
+    ['another order', buyer, receipt, { ...acknowledged, id: 'ORD_2' }],
+    [
+      'proof for another order',
+      buyer,
+      receipt,
+      { ...commandReceipt({ ...received, id: 'ORD_2' }, 'confirm-receipt', [null]), id: ORDER.id },
+    ],
+    ['proof for another command', supplier, confirm, commandReceipt(confirmed, 'fulfill', [])],
+    [
+      'same buyer in another organization',
+      {
+        ...buyer,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['PROCUREMENT_USER'], { sub: 'USR_BUYER' }),
+      },
+      receipt,
+      { ...acknowledged, buyerOrganizationId: 'ORG_OTHER' },
+    ],
+    [
+      'swapped counterparty',
+      buyer,
+      receipt,
+      { ...acknowledged, supplierOrganizationId: 'ORG_OTHER' },
+    ],
+    ['empty id', buyer, receipt, { ...acknowledged, id: '' }],
+    ['another buyer', buyer, receipt, { ...acknowledged, buyerOrganizationId: 'ORG_OTHER' }],
+    ['another supplier', supplier, fulfill, { ...delivered, supplierOrganizationId: 'ORG_OTHER' }],
+    ['buyer accepting as supplier', SESSION, confirm, accepted],
+    ['confirmation as settlement', operator, settle, accepted],
+    ['cancellation as refund', operator, refund, cancellation],
     ['settlement as confirmation', supplier, confirm, settled],
-    ['refund as cancellation', SESSION, cancel, refunded],
+    ['refund as cancellation', buyer, cancel, refunded],
+    [
+      'changed tracking',
+      supplier,
+      { ...tracked, body: { ...delivery, trackingReference: 'WAYBILL-2' } },
+      shipped,
+    ],
+    [
+      'omitted note',
+      supplier,
+      { ...tracked, body: { trackingReference: delivery.trackingReference } },
+      shipped,
+    ],
+    [
+      'changed cancellation terms',
+      buyer,
+      cancel,
+      commandReceipt(cancelling, 'cancel', ['علت دیگر']),
+    ],
+    ['missing command proof', supplier, confirm, confirmed],
+    ['mixed proofs', supplier, confirm, { ...accepted, disputeProof: settled.disputeProof }],
+    ['malformed proof', buyer, receipt, { ...acknowledged, commandProof: 'x'.repeat(64) }],
     ['missing filing proof', buyer, raise, disputed],
     ['short proof', operator, settle, { ...settled, disputeProof: 'aa' }],
     ['invalid proof', buyer, raise, { ...filed, disputeProof: 'z'.repeat(64) }],
@@ -915,23 +1063,23 @@ describe('issuing a command', () => {
       { ...refunded, supplierOrganizationId: 'ORG_OTHER' },
     ],
     ['another resumed stage', operator, settle, { ...held, disputeProof: settled.disputeProof }],
-    ['numeric money', SESSION, receipt, { ...received, totalAmountMinor: 123 }],
+    ['numeric money', buyer, receipt, { ...acknowledged, totalAmountMinor: 123 }],
     [
       'inconsistent total',
-      SESSION,
+      buyer,
       receipt,
-      { ...received, totalAmountMinor: '18014398509482084' },
+      { ...acknowledged, totalAmountMinor: '18014398509482084' },
     ],
-    ['wrong status', SESSION, receipt, fulfilled],
-    ['no receipt', SESSION, receipt, { ...received, receiptConfirmedAt: null }],
-    ['bad instant', SESSION, receipt, { ...received, receiptConfirmedAt: '2026-02-31' }],
-    ['missing confirmation', supplier, confirm, { ...confirmed, confirmedAt: undefined }],
-    ['missing fulfillment', supplier, fulfill, { ...fulfilled, fulfilledAt: null }],
-    ['unexpected dispute', SESSION, receipt, { ...received, openDisputeId: disputeId }],
+    ['wrong status', buyer, receipt, commandReceipt(fulfilled, 'confirm-receipt', [null])],
+    ['no receipt', buyer, receipt, { ...acknowledged, receiptConfirmedAt: null }],
+    ['bad instant', buyer, receipt, { ...acknowledged, receiptConfirmedAt: '2026-02-31' }],
+    ['missing confirmation', supplier, confirm, { ...accepted, confirmedAt: undefined }],
+    ['missing fulfillment', supplier, fulfill, { ...delivered, fulfilledAt: null }],
+    ['unexpected dispute', buyer, receipt, { ...acknowledged, openDisputeId: disputeId }],
     ['missing dispute', buyer, raise, { ...filed, openDisputeId: null }],
     ['invalid dispute', buyer, raise, { ...filed, openDisputeId: review.id }],
-    ['different reason', SESSION, cancel, { ...cancelling, cancellationReason: 'علت دیگری' }],
-    ['already cancelled', SESSION, cancel, { ...cancelling, status: 'CANCELLED' }],
+    ['different reason', buyer, cancel, { ...cancellation, cancellationReason: 'علت دیگری' }],
+    ['already cancelled', buyer, cancel, { ...cancellation, status: 'CANCELLED' }],
     ['different resolution', operator, refund, { ...refunded, cancellationReason: 'تصمیم دیگری' }],
     ['refund resumed', operator, refund, disputeReceipt(received, 'REFUND')],
     ['settle refunded', operator, settle, disputeReceipt(cancelling, 'SETTLE')],

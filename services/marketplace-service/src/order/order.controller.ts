@@ -44,6 +44,8 @@ import {
   type SubmitReviewDto,
 } from './dto';
 
+const COMMAND_RECEIPT =
+  ' The commandProof field correlates the result with the caller, parties, order, action, submitted terms and idempotency key.';
 const PLACEMENT_ENDPOINT = 'POST /v1/orders';
 const REVIEW_ENDPOINT = 'POST /v1/orders/:id/reviews';
 type ReviewReceipt = { id: string; rating: number };
@@ -169,11 +171,12 @@ export class OrderController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'Accept an order',
-    description: 'The supplier accepts. Only the supplying organization may.',
+    description: 'The supplier accepts. Only the supplying organization may.' + COMMAND_RECEIPT,
   })
   async confirm(@Param('id') id: string, @Headers('idempotency-key') idempotencyKey?: string) {
     return this.command('POST /v1/orders/:id/confirm', id, idempotencyKey, undefined, {
       command: 'confirm',
+      terms: () => [],
       work: (record) => this.orders.confirm(id, record),
       signal: ['orderConfirmed'],
     });
@@ -186,7 +189,8 @@ export class OrderController {
     summary: 'Record fulfilment',
     description:
       'The supplier records delivery. The order then waits for the buyer — nothing here ' +
-      'releases money, and no timer will.',
+      'releases money, and no timer will.' +
+      COMMAND_RECEIPT,
   })
   async fulfill(
     @Param('id') id: string,
@@ -195,6 +199,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/fulfill', id, idempotencyKey, dto, {
       command: 'fulfill',
+      terms: () => [dto.trackingReference ?? null, dto.note ?? null],
       work: (record) => this.orders.fulfill(id, dto, record),
       signal: ['orderFulfilled'],
     });
@@ -208,7 +213,8 @@ export class OrderController {
     description:
       'The only command that permits settlement. Only the **buying** organization may ' +
       'issue it — not the supplier, who would be confirming their own delivery, and not ' +
-      'a platform operator, who was not there.',
+      'a platform operator, who was not there.' +
+      COMMAND_RECEIPT,
   })
   async confirmReceipt(
     @Param('id') id: string,
@@ -217,6 +223,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/confirm-receipt', id, idempotencyKey, dto, {
       command: 'confirmReceipt',
+      terms: () => [dto.note ?? null],
       work: (record) => this.orders.confirmReceipt(id, dto, record),
       signal: ['receiptConfirmed'],
     });
@@ -239,7 +246,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes', id, idempotencyKey, dto, {
       command: 'raiseDispute',
-      disputeTerms: (order) => [order.openDisputeId, dto.reason],
+      terms: (order) => [order.openDisputeId, dto.reason],
       work: (record) => this.orders.raiseDispute(id, dto, record),
       signal: ['orderDisputed', dto.reason],
     });
@@ -270,7 +277,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes/resolve', id, idempotencyKey, dto, {
       command: 'resolveDispute',
-      disputeTerms: () => [dto.disputeId, dto.outcome, dto.resolution, dto.responsibility],
+      terms: () => [dto.disputeId, dto.outcome, dto.resolution, dto.responsibility],
       work: (record) => this.orders.resolveDispute(id, dto, record),
       signal: ['disputeResolved', dto.outcome],
     });
@@ -283,7 +290,8 @@ export class OrderController {
     summary: 'Cancel an order',
     description:
       "Moves the order to CANCELLING. The refund is the saga's compensation step, so " +
-      'the order is not CANCELLED until the money has actually come back.',
+      'the order is not CANCELLED until the money has actually come back.' +
+      COMMAND_RECEIPT,
   })
   async cancel(
     @Param('id') id: string,
@@ -292,6 +300,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/cancel', id, idempotencyKey, dto, {
       command: 'cancel',
+      terms: () => [dto.reason],
       work: (record) => this.orders.cancel(id, dto, record),
       signal: ['orderCancelled', dto.reason],
     });
@@ -369,14 +378,10 @@ export class OrderController {
     step: {
       work: (record: RecordResponse<OrderView>) => Promise<OrderView>;
       signal: [name: string, ...args: unknown[]];
-    } & (
-      | { command: Exclude<OrderCommand, 'place' | 'review' | 'raiseDispute' | 'resolveDispute'> }
-      | {
-          command: 'raiseDispute' | 'resolveDispute';
-          disputeTerms: (order: OrderView) => readonly (string | null)[];
-        }
-    ),
-  ): Promise<OrderView & { disputeProof?: string }> {
+      command: Exclude<OrderCommand, 'place' | 'review'>;
+      terms: (order: OrderView) => readonly (string | null)[];
+    },
+  ): Promise<OrderView & { disputeProof?: string; commandProof?: string }> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     const buyer = await this.orders.assertReplayVisible(id, step.command);
@@ -390,12 +395,11 @@ export class OrderController {
         this.orders.replayCommand(id, step.command, body, stored, buyer, resultId),
     );
     if (executed) await this.saga.signal(id, ...step.signal);
-    if (!('disputeTerms' in step)) return result;
 
     // Correlate only committed or revalidated responses. Never persist the proof
-    // or echo the key, actor or dispute text in an additional receipt field.
+    // or echo the key, actor or submitted text in an additional receipt field.
     const actor = getContext();
-    const disputeProof = createHmac('sha256', key)
+    const proof = createHmac('sha256', key)
       .update(
         JSON.stringify([
           endpoint,
@@ -407,10 +411,12 @@ export class OrderController {
           result.buyerOrganizationId,
           result.supplierOrganizationId,
           result.status,
-          ...step.disputeTerms(result),
+          ...step.terms(result),
         ]),
       )
       .digest('hex');
-    return { ...result, disputeProof };
+    return step.command === 'raiseDispute' || step.command === 'resolveDispute'
+      ? { ...result, disputeProof: proof }
+      : { ...result, commandProof: proof };
   }
 }

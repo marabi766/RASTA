@@ -17,6 +17,7 @@ import {
   type RecordResponse,
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
+import type { OrderView } from './dto';
 import { OrderService, toView } from './order.service';
 import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
@@ -834,6 +835,35 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
   });
 
+  function expectCommandProof(
+    first: OrderView & { commandProof?: string },
+    stored: unknown,
+    organization: string,
+    path: string,
+    terms: readonly (string | null)[],
+  ): void {
+    const { commandProof, ...snapshot } = first;
+    expect(stored).toStrictEqual(snapshot);
+    expect(commandProof).toBe(
+      createHmac('sha256', KEY)
+        .update(
+          JSON.stringify([
+            `POST /v1/orders/:id/${path}`,
+            organization,
+            'USER',
+            `USR-${organization}`,
+            null,
+            OWN_ORDER,
+            BUYER_ORG,
+            seller,
+            first.status,
+            ...terms,
+          ]),
+        )
+        .digest('hex'),
+    );
+  }
+
   it.each(['confirm', 'fulfill'] as const)(
     'replays %s with exactly its committed reminders and no duplicate effects',
     async (command) => {
@@ -854,12 +884,23 @@ describe('POST /orders — supplier standing at placement', () => {
           seller,
           () =>
             fulfillment
-              ? h.controller.fulfill(OWN_ORDER, { trackingReference: 'WAYBILL-1' }, KEY)
+              ? h.controller.fulfill(
+                  OWN_ORDER,
+                  { trackingReference: 'WAYBILL-1', note: 'تحویل به انبار' },
+                  KEY,
+                )
               : h.controller.confirm(OWN_ORDER, KEY),
           undefined,
           ['SUPPLIER'],
         );
       const first = await send();
+      expectCommandProof(
+        first,
+        h.receipt().responseBody,
+        seller,
+        command,
+        fulfillment ? ['WAYBILL-1', 'تحویل به انبار'] : [],
+      );
       expect(first).toMatchObject({ reminderCount: 1, lastReminderAt: instant });
       await expect(send()).resolves.toStrictEqual(first);
       const later = new Date(
@@ -1051,6 +1092,13 @@ describe('POST /orders — supplier standing at placement', () => {
     const first = await send();
     expect(first).toMatchObject({ reminderCount: 1, lastReminderAt: instant });
     const receipt = h.receipt();
+    expectCommandProof(
+      first,
+      receipt.responseBody,
+      BUYER_ORG,
+      command === 'cancel' ? 'cancel' : 'confirm-receipt',
+      command === 'cancel' ? ['Ordered against the wrong asset.'] : [null],
+    );
     expect(receipt.claimToken).toMatch(/^result:v1:/);
     // Matching the current row alone must not replace the locked snapshot.
     const changed = { reminderCount: 2, lastReminderAt: '2026-01-02T00:00:00.000Z' };
