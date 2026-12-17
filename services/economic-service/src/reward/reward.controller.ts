@@ -131,7 +131,9 @@ export class RewardController {
       'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
       'grants only. Optional Tehran grant dates also limit purchaseSummary.grossPoints and ' +
       'purchaseSummary.orderCount (distinct rewarded orders) across every page, including ' +
-      'zero totals for empty histories. Reset the cursor when changing filters. The balance ' +
+      'zero totals for empty histories. purchaseSummary.byRule lists grossPoints and grantCount ' +
+      'per earning rule across the same range, highest points first. Positions are local to ' +
+      'the filter and reveal no rule metadata. Reset the cursor when changing filters. The balance ' +
       'remains independent of the filter. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +

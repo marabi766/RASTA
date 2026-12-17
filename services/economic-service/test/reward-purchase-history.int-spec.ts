@@ -10,19 +10,17 @@ it('counts every purchase grant but each member order once across cursor pages',
   const order = () => `ORD_${ulid()}`;
   const sharedOrder = order();
 
-  async function seed(
+  async function createRule(
     owner: typeof member,
     points: number,
-    sourceReference = order(),
     trigger = triggerEvent,
-    grantedAt = at,
   ): Promise<string> {
-    const id = `RWD_${ulid()}`;
-    await asActor(owner, async () => {
-      const ruleId = `RWR_${ulid()}`;
-      await prisma.client.rewardRule.create({
+    const ruleId = `RWR_${ulid()}`;
+    await asActor(owner, () =>
+      prisma.client.rewardRule.create({
         data: {
           id: ruleId,
+          label: `private-${ruleId}`,
           organizationId: owner.organizationId,
           triggerEvent: trigger,
           points,
@@ -30,7 +28,22 @@ it('counts every purchase grant but each member order once across cursor pages',
           createdBy: ITEST_ACTOR,
           updatedBy: ITEST_ACTOR,
         },
-      });
+      }),
+    );
+    return ruleId;
+  }
+
+  async function seed(
+    owner: typeof member,
+    points: number,
+    sourceReference = order(),
+    trigger = triggerEvent,
+    grantedAt = at,
+    existingRuleId?: string,
+  ): Promise<string> {
+    const id = `RWD_${ulid()}`;
+    const ruleId = existingRuleId ?? (await createRule(owner, points, trigger));
+    await asActor(owner, async () => {
       await prisma.client.reward.create({
         data: {
           ...owner,
@@ -52,14 +65,25 @@ it('counts every purchase grant but each member order once across cursor pages',
     const { rewards } = wire(prisma);
     const start = new Date('2026-01-15T20:30:00Z');
     const end = new Date('2026-01-16T20:30:00Z');
-    const before = await seed(member, 5, order(), triggerEvent, new Date(start.getTime() - 1));
-    await seed(member, 7, sharedOrder, triggerEvent, start);
-    await seed(member, 11, sharedOrder, triggerEvent, new Date(end.getTime() - 1));
-    const after = await seed(member, 19, order(), triggerEvent, end);
-    await seed(member, 13);
+    const foreign = { ...member, organizationId: org.b };
+    const localRule = await createRule(member, 7);
+    // Legacy references can point outside the reader's visible rules. Only
+    // the member's saved grants are authoritative for historical points.
+    const hiddenRule = await createRule(foreign, 11);
+    const before = await seed(
+      member,
+      5,
+      order(),
+      triggerEvent,
+      new Date(start.getTime() - 1),
+      localRule,
+    );
+    await seed(member, 7, sharedOrder, triggerEvent, start, localRule);
+    await seed(member, 11, sharedOrder, triggerEvent, new Date(end.getTime() - 1), hiddenRule);
+    const after = await seed(member, 19, order(), triggerEvent, end, hiddenRule);
+    await seed(member, 13, order(), triggerEvent, at, localRule);
     await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED', start);
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
-    const foreign = { ...member, organizationId: org.b };
     const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start);
     const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start);
     await asActor(member, () =>
@@ -85,6 +109,10 @@ it('counts every purchase grant but each member order once across cursor pages',
         triggerEvent,
         grossPoints: 55,
         orderCount: 4,
+        byRule: [
+          { grossPoints: 30, grantCount: 2 },
+          { grossPoints: 25, grantCount: 3 },
+        ],
       });
     }
     const range = { grantedFrom: '2026-01-16', grantedThrough: '2026-01-16' };
@@ -104,6 +132,10 @@ it('counts every purchase grant but each member order once across cursor pages',
         triggerEvent,
         grossPoints: 18,
         orderCount: 1,
+        byRule: [
+          { grossPoints: 11, grantCount: 1 },
+          { grossPoints: 7, grantCount: 1 },
+        ],
       });
     }
     for (const id of [before, after, peerId, foreignId]) {

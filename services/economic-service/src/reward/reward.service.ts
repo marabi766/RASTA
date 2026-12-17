@@ -58,10 +58,18 @@ export interface PurchaseDetail extends RewardOwner {
   })[];
 }
 
-export interface PurchaseSummary<Points = number> extends RewardOwner {
+export interface PurchaseSummary extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
-  grossPoints: Points;
-  orderCount: Points;
+  grossPoints: number;
+  orderCount: number;
+  byRule: { grossPoints: number; grantCount: number }[];
+}
+
+interface PurchaseAggregate extends RewardOwner {
+  triggerEvent: typeof PURCHASE_TRIGGER;
+  isTotal: boolean;
+  grossPoints: bigint;
+  count: bigint;
 }
 
 type GrantBounds = { gte?: Date; lt?: Date };
@@ -95,26 +103,52 @@ async function purchaseTotals(
   owner: RewardOwner,
   bounds: GrantBounds,
 ): Promise<PurchaseSummary> {
-  const rows = await tx.$queryRaw<PurchaseSummary<bigint>[]>(Prisma.sql`
+  // Number rules by contribution within this filter. Never read mutable rule
+  // labels (including inaccessible legacy metadata) or project rule IDs.
+  const rows = await tx.$queryRaw<PurchaseAggregate[]>(Prisma.sql`
     SELECT organization_id AS "organizationId", user_id AS "userId", trigger_event AS "triggerEvent",
-           SUM(points) AS "grossPoints", COUNT(DISTINCT source_reference) AS "orderCount"
+           GROUPING(rule_id) = 1 AS "isTotal", SUM(points) AS "grossPoints",
+           CASE WHEN GROUPING(rule_id) = 1 THEN COUNT(DISTINCT source_reference)
+                ELSE COUNT(*) END AS "count"
       FROM reward
      WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
        AND trigger_event = ${PURCHASE_TRIGGER}
        ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
        ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}
-     GROUP BY organization_id, user_id, trigger_event
+     GROUP BY organization_id, user_id, trigger_event, GROUPING SETS ((), (rule_id))
+     ORDER BY "isTotal" DESC, "grossPoints" DESC, rule_id
   `);
-  if (rows.length > 1) throw RastaError.forbidden();
-  const [row] = rows;
-  if (!row) return { ...owner, triggerEvent: PURCHASE_TRIGGER, grossPoints: 0, orderCount: 0 };
-  const grossPoints = Number(row.grossPoints);
-  const orderCount = Number(row.orderCount);
-  if (!Number.isSafeInteger(grossPoints) || !Number.isSafeInteger(orderCount)) {
+  const summary = { ...owner, triggerEvent: PURCHASE_TRIGGER } as const;
+  if (!rows.length) return { ...summary, grossPoints: 0, orderCount: 0, byRule: [] };
+  assertOwnRewardRows(rows);
+  const [total, ...rules] = rows;
+  if (total?.isTotal !== true || rows.some((row) => row.triggerEvent !== PURCHASE_TRIGGER)) {
     throw RastaError.forbidden();
   }
-  const { organizationId, userId, triggerEvent } = row;
-  return { organizationId, userId, triggerEvent, grossPoints, orderCount };
+  const grossPoints = Number(total.grossPoints);
+  const orderCount = Number(total.count);
+  if (!Number.isSafeInteger(grossPoints) || !Number.isSafeInteger(orderCount) || orderCount < 1) {
+    throw RastaError.forbidden();
+  }
+  let points = 0n;
+  let grants = 0n;
+  const byRule = rules.map((row) => {
+    // A rule grants at most once per source. Positive subtotals are bounded
+    // by the checked grand total once the exact sums reconcile.
+    if (
+      row.isTotal !== false ||
+      row.count < 1n ||
+      row.count > total.count ||
+      row.grossPoints < row.count
+    ) {
+      throw RastaError.forbidden();
+    }
+    points += row.grossPoints;
+    grants += row.count;
+    return { grossPoints: Number(row.grossPoints), grantCount: Number(row.count) };
+  });
+  if (points !== total.grossPoints || grants < total.count) throw RastaError.forbidden();
+  return { ...summary, grossPoints, orderCount, byRule };
 }
 
 function rewardReader(): RewardOwner {
