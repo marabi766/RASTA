@@ -1060,6 +1060,65 @@ describe('fixture comparison', () => {
     renewalUnavailableReason: 'TOO_EARLY' as const,
   };
 
+  it('names only authorized renewal blockers with their Tehran dates and keeps renewal closed', () => {
+    const first = {
+      ...renewal,
+      renewalEligible: false,
+      id: 'INS-A',
+      policyNumber: 'BLOCK-A',
+      validFrom: '2027-01-11T00:00:00Z',
+      validTo: '2027-06-11T00:00:00Z',
+    };
+    const last = {
+      ...first,
+      id: 'INS-B',
+      policyNumber: 'BLOCK-B',
+      validFrom: '2028-01-10T23:59:59Z',
+      validTo: '2028-04-10T00:00:00Z',
+    };
+    const before = {
+      ...first,
+      id: 'INS-BEFORE',
+      policyNumber: 'BEFORE',
+      validFrom: renewal.validTo,
+      validTo: first.validFrom,
+    };
+    const after = {
+      ...last,
+      id: 'INS-AFTER',
+      policyNumber: 'AFTER',
+      validFrom: '2028-01-11T00:00:00Z',
+    };
+    const priorOwner = { ...first, id: 'INS-OLD', policyNumber: 'OLD' };
+    const selected = {
+      ...early,
+      renewalUnavailableReason: 'OVERLAP' as const,
+      // Stale references at the two boundaries must not be presented as overlaps.
+      renewalBlockingPolicyIds: [first.id, last.id, before.id, after.id],
+    };
+    const props = {
+      ...renewalProps,
+      policies: ok([selected, first, last, before, after, priorOwner]),
+      renewal: selected,
+    };
+    const { rerender } = render(<AssetRecords {...props} />);
+    const group = { name: 'بیمه‌نامه‌های مانع تمدید' };
+    const blockers = within(screen.getByRole('list', group));
+    const items = blockers.getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    for (const [index, row] of [first, last].entries()) {
+      const item = within(items[index]!);
+      expect(item.getByText(row.policyNumber)).toBeInTheDocument();
+      expect(item.getByText(formatJalaliDateTime(row.validFrom))).toBeInTheDocument();
+      expect(item.getByText(formatJalaliDateTime(row.validTo))).toBeInTheDocument();
+    }
+    expect(blockers.queryByText(/OLD|BEFORE|AFTER|ریال/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('list', group)).toBeNull();
+  });
+
   it('explains a blocked direct selection and offers renewal only on fresh eligibility', () => {
     const opening = new Date(renewalOpensAt);
     const { rerender } = render(

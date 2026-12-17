@@ -21,9 +21,11 @@ import { contextHref } from '@/lib/page-context';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import {
+  activeOverlaps,
   canPreviewRenewal,
   insuranceComparisonSchemaFor,
   POLICY_COMPARISON_FIELDS,
+  renewalBlockers,
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
@@ -102,6 +104,15 @@ function Pair({ term, children }: { term: string; children: ReactNode }) {
       <dt className="text-xs text-content-subtle">{term}</dt>
       <dd className="text-sm text-content">{children}</dd>
     </div>
+  );
+}
+
+function PolicyPeriod({ policy }: { policy: InsurancePolicySummary }): ReactNode {
+  return (
+    <span>
+      از <Identifier>{formatJalaliDateTime(policy.validFrom)}</Identifier> تا{' '}
+      <Identifier>{formatJalaliDateTime(policy.validTo)}</Identifier> به وقت تهران
+    </span>
   );
 }
 
@@ -232,6 +243,8 @@ function PolicyList({
           window === 'EXPIRED' && policy.renewalOpensAt
             ? 'EXPIRED'
             : policy.renewalUnavailableReason;
+        const blockers =
+          showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
         return (
           <li
             key={policy.id}
@@ -263,6 +276,24 @@ function PolicyList({
               {showRenewalDetails && reason ? (
                 <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">
                   {RENEWAL_REASON[reason]}
+                </Pair>
+              ) : null}
+              {blockers.length > 0 ? (
+                <Pair term="بیمه‌نامه‌های مانع تمدید">
+                  <ul
+                    dir="rtl"
+                    aria-label="بیمه‌نامه‌های مانع تمدید"
+                    className="flex flex-col gap-2"
+                  >
+                    {blockers.map((blocker) => (
+                      <li key={blocker.id} className="flex flex-col gap-1">
+                        <span>
+                          شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
+                        </span>
+                        <PolicyPeriod policy={blocker} />
+                      </li>
+                    ))}
+                  </ul>
                 </Pair>
               ) : null}
               {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
@@ -427,14 +458,7 @@ function NewSaleOverlap({
   const start = Date.parse(period.validFrom);
   const end = Date.parse(period.validTo);
   const matches =
-    policies?.kind === 'OK'
-      ? policies.data.filter((policy) => {
-          if (policy.status !== 'ACTIVE' || policy.coverage !== period.coverage) return false;
-          const from = Date.parse(policy.validFrom);
-          const to = Date.parse(policy.validTo);
-          return from < to && from < end && start < to;
-        })
-      : [];
+    policies?.kind === 'OK' ? activeOverlaps(policies.data, period.coverage, start, end) : [];
 
   return (
     <Alert tone="warning">
@@ -452,10 +476,7 @@ function NewSaleOverlap({
                   <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
                   <Identifier>{policy.policyNumber}</Identifier>
                 </span>
-                <span>
-                  از <Identifier>{formatJalaliDateTime(policy.validFrom)}</Identifier> تا{' '}
-                  <Identifier>{formatJalaliDateTime(policy.validTo)}</Identifier> به وقت تهران
-                </span>
+                <PolicyPeriod policy={policy} />
                 {renewalLink(policy, quoteLinks, now)}
               </li>
             ))}
