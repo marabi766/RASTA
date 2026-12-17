@@ -2187,6 +2187,94 @@ describe('buyer quotation review', () => {
   const review = { rfqId: rfq.id, count: 1, opened: true, items: [bid] };
   const query = (): Query => ({ ctx: pageContext(buyer), side: 'BUYER', review: '1' });
 
+  describe('opened quotation comparison', () => {
+    const quality = { ...rfq.criteria[0]!, weightBp: 5000 };
+    const delivery = { ...quality, code: 'DELIVERY', label: 'زمان تحویل' };
+    const items = [
+      {
+        ...bid,
+        content: {
+          ...bid.content,
+          answers: [...bid.content.answers, { criterionCode: delivery.code, answer: 'سه روز' }],
+        },
+      },
+      {
+        ...bid,
+        quotationId: 'QOT-2',
+        supplierOrganizationId: 'ORG-C',
+        content: {
+          unitPriceMinor: '12345',
+          answers: [
+            { criterionCode: delivery.code, answer: 'پنج روز' },
+            { criterionCode: quality.code, answer: 'second-quality' },
+          ],
+        },
+      },
+    ];
+    const source = { ...openedRfq, criteria: [quality, delivery] };
+    const competingContent = /مقایسه پیشنهادها|QOT-2|second-quality|پنج روز|۱۲٬۳۴۵|12345|ORG-C/;
+
+    it('aligns answers by code in the original quotation columns with only the audited reads', async () => {
+      answer(source);
+      answer({ ...review, count: items.length, items });
+      const html = await detail(query());
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+        'http://gateway.test:3000/v1/rfqs/RFQ-1',
+        'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations',
+      ]);
+      const table = html.match(
+        /<table\b[^>]*><caption[^>]*>مقایسه پیشنهادها[\s\S]*?<\/table>/,
+      )?.[0];
+      expect(table).toBeDefined();
+      expect(table).not.toMatch(/private-note|ORG-B|ORG-C/);
+      const rows = Array.from(table!.matchAll(/<tr\b[^>]*>(.*?)<\/tr>/gs), ([, row]) =>
+        Array.from(row!.matchAll(/<t[hd]\b[^>]*>(.*?)<\/t[hd]>/gs), ([, cell]) =>
+          cell!.replace(/<[^>]*>/g, ''),
+        ),
+      );
+      expect(rows).toEqual([
+        ['شناسه پیشنهاد', 'QOT-1', 'QOT-2'],
+        ['قیمت واحد', '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال', '۱۲٬۳۴۵ ریال'],
+        ['کیفیت کالاQUALITY', '&lt;private-answer&gt;', 'second-quality'],
+        ['زمان تحویلDELIVERY', 'سه روز', 'پنج روز'],
+      ]);
+    });
+
+    it('ignores embedded bids until the buyer explicitly requests review', async () => {
+      answer({ ...source, quotations: items });
+      expect(await detail()).not.toMatch(competingContent);
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows only receipts for two sealed bids', async () => {
+      answer({ ...rfq, quotations: items });
+      answer({ ...review, opened: false, count: 2, items: [{ receivedAt }, { receivedAt }] });
+      const html = await detail(query());
+      expect(html).toContain('زمان دریافت پیشنهاد');
+      expect(html).not.toMatch(competingContent);
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it('limits supplier review links to the supplier’s own receipt', async () => {
+      session.mockResolvedValueOnce(supplier);
+      answer({ ...source, quotations: items });
+      answerNoQuotation();
+      const html = await detail({ ...query(), ctx: pageContext(supplier), side: 'SUPPLIER' });
+      expect(html).not.toMatch(competingContent);
+      expectSupplierDetailReads(0);
+    });
+
+    it('rejects review for a buyer in another organization before reading bids', async () => {
+      const foreign = member('ORG-D', 'PROCUREMENT_USER');
+      session.mockResolvedValueOnce(foreign);
+      answer({ ...source, quotations: items });
+      const html = await detail({ ...query(), ctx: pageContext(foreign) });
+      expect(html).toContain('استعلام یافت نشد');
+      expect(html).not.toMatch(competingContent);
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('evaluation commands', () => {
     const evaluatorId = 'USR_ONE';
     function evaluatorSession(organizationId: string, ...roles: string[]): WebSession {
@@ -2871,6 +2959,7 @@ describe('buyer quotation review', () => {
     answer(openedRfq);
     answer(review);
     const html = await detail(query());
+    expect(html).not.toContain('مقایسه پیشنهادها');
     expect(html).toContain('ORG-B');
     expect(html).toContain('&lt;private-answer&gt;');
     expect(html).toContain('private-note');
