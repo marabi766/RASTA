@@ -131,9 +131,9 @@ export class RfqEvidenceClient implements RfqEvidenceSource {
   }
 }
 
-export const rfqEvidenceClientProvider: FactoryProvider<RfqEvidenceClient> = {
+export const rfqEvidenceClientProvider = {
   provide: RfqEvidenceClient,
   inject: [InternalTokenService],
   useFactory: (tokens: InternalTokenService): RfqEvidenceClient =>
     new RfqEvidenceClient(loadEnv(evidenceEnvSchema), tokens),
-};
+} satisfies FactoryProvider<RfqEvidenceClient>;

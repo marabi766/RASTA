@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import type { DemandAggregation } from '../generated/prisma';
 import { QuotationService } from '../quotation/quotation.service';
 import { criteriaDigest } from './dto';
 import { EnvKekProvider } from './key-provider';
@@ -48,6 +49,7 @@ function fixture(
     membershipAgeMs = 0,
     lockWaitMs = env.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS + 1,
     issueDeadline = closing,
+    lockedChanges = {} as Partial<DemandAggregation>,
     ownRevision = command === 'revise' ? 1 : null,
   } = {},
 ) {
@@ -74,8 +76,8 @@ function fixture(
     version: 1,
     status: 'READY',
     productId: 'PRD_1',
-    totalQuantity: 1n,
-    demandIdsSha256: 'digest',
+    totalQuantity: 9n,
+    demandIdsSha256: 'a'.repeat(64),
   };
   const criteria = [
     {
@@ -120,10 +122,10 @@ function fixture(
   const demands = {
     issueRfq: jest.fn(),
     findAggregation: async () => window,
-    lockWindow: async () => {
+    lockWindow: jest.fn(async () => {
       wait();
-      return window;
-    },
+      return { ...window, ...lockedChanges };
+    }),
   };
   const quotations = {
     lockCriteria: async () => rows,
@@ -205,6 +207,7 @@ function fixture(
   const assertNoWrites = (): void => {
     expect(fetchStanding).toHaveBeenCalledWith(supplier);
     for (const write of [
+      createProof,
       demands.issueRfq,
       rfqs.insertRfq,
       quotations.insert,
@@ -230,6 +233,26 @@ function fixture(
   };
 }
 
+it.each([
+  ['tenant', { organizationId: 'ORG_OTHER' }, 'NOT_FOUND'],
+  ['aggregation', { id: 'AGG_OTHER' }, 'NOT_FOUND'],
+  ['product', { productId: 'PRD_OTHER' }, 'INTERNAL_ERROR'],
+  ['quantity', { totalQuantity: 88n }, 'INTERNAL_ERROR'],
+  ['frozen demands', { demandIdsSha256: 'b'.repeat(64) }, 'INTERNAL_ERROR'],
+  ['unfinished digest', { demandIdsSha256: null }, 'CONFLICT'],
+  ['stale foreign window', { organizationId: 'ORG_OTHER', version: 2 }, 'NOT_FOUND'],
+  ['concurrent cancellation', { status: 'CANCELLED', version: 2 }, 'OPTIMISTIC_LOCK_FAILED'],
+] as const)(
+  'rejects a substituted %s at the issue lock before any writes',
+  async (_, lockedChanges, code) => {
+    const f = fixture('issue', {}, { lockWaitMs: 0, lockedChanges });
+    await expect(f.run()).rejects.toMatchObject({ code });
+    expect(f.fence.hold).toHaveBeenCalledTimes(1);
+    expect(f.demands.lockWindow).toHaveBeenCalledWith(expect.anything(), buyer, 'AGG_1');
+    f.assertNoWrites();
+  },
+);
+
 it('cannot complete issuance without inserting issuer evidence in the same transaction', async () => {
   const f = fixture('issue', {}, { lockWaitMs: 0 });
   const failure = new Error('proof insert failed');
@@ -237,6 +260,12 @@ it('cannot complete issuance without inserting issuer evidence in the same trans
   await expect(f.run()).rejects.toBe(failure);
   expect(f.transaction).toHaveBeenCalledTimes(1);
   const [tx, issued] = f.rfqs.insertRfq.mock.calls[0]!;
+  expect(issued).toMatchObject({
+    organizationId: buyer,
+    aggregationId: 'AGG_1',
+    productId: 'PRD_1',
+    totalQuantity: 9,
+  });
   expect(tx.idempotencyKey.create).toBe(f.createProof);
   expect(f.createProof.mock.calls[0]?.[0].data).toMatchObject({
     organizationId: buyer,
