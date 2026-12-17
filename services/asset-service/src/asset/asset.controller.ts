@@ -8,7 +8,6 @@ import {
 } from '@nestjs/swagger';
 import {
   insurancePolicyReceiptSchema,
-  type InsurancePolicyCompletion,
   type InsurancePolicyReceipt,
 } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
@@ -21,7 +20,7 @@ import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
-import { InsuranceService } from '../insurance/insurance.service';
+import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
 import { ClaimService } from '../insurance/claim.service';
 import {
   activateAssetSchema,
@@ -381,7 +380,7 @@ export class AssetController {
     const key = requiredIdempotencyKey(idempotencyKey);
     const token = /^Bearer ([^\s]+)$/i.exec(authorization ?? '')?.[1];
     if (!token) throw RastaError.unauthenticated('Missing bearer token');
-    const { result } = await this.idempotency.execute<InsurancePolicyCompletion>(
+    const { result } = await this.idempotency.execute<RecordedPolicy>(
       RECORD_POLICY_ENDPOINT,
       key,
       // The asset is part of the request: the same key and body on another
@@ -390,10 +389,7 @@ export class AssetController {
       201,
       (fence) => this.insurance.recordPolicy(id, dto, fence),
       // The asset may have been transferred to another organization since.
-      async (stored) => {
-        await this.assets.assertVisible(id);
-        await this.insurance.verifyPolicyReplay(id, dto, stored);
-      },
+      () => this.assets.assertVisible(id),
     );
     return this.insurance.signPolicyReceipt(id, key, dto, result, token);
   }

@@ -13,7 +13,7 @@ import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insuranc
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
-import { AssetController } from '../src/asset/asset.controller';
+import { AssetController, RECORD_POLICY_ENDPOINT } from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { ClaimService } from '../src/insurance/claim.service';
@@ -379,6 +379,25 @@ describe('recording an insurance policy, an inspection or a document reference u
     expect(await rows(route, assetId)).toEqual([view.id]);
     expect(await events(route, assetId)).toEqual({ [route.recordedEvent]: 1 });
     expect(await timeline(assetId, route.recordedEvent)).toBe(1);
+  });
+
+  it('refuses to sign altered remaining days without replaying the policy write', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY();
+    const first = await post(path, body, k).expect(201);
+    const before = await footprint(route);
+    const updated = await prisma.client.$executeRaw`
+      UPDATE idempotency_key SET response_body = jsonb_set(response_body, '{daysUntilExpiry}', '9999999'::jsonb)
+      WHERE organization_id = ${org.a} AND endpoint = ${RECORD_POLICY_ENDPOINT}
+        AND key = ${k} AND state = 'COMPLETED'`;
+    expect(updated).toBe(1);
+    const refused = await post(path, body, k, { credential: 'synthetic-renewed' }).expect(500);
+    expect(refused.text).not.toMatch(/9999999|synthetic|receiptProof|recordedAt/);
+    expect(await footprint(route)).toEqual(before);
+    expect(await rows(route, assetId)).toEqual([first.body.id]);
   });
 
   describe.each(ROUTES)('$name', (route) => {
