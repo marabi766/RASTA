@@ -73,7 +73,8 @@ const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
 const registration = '/marketplace/products/new';
 const selling = [...purchase, offers, registration];
-const confirmationQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?"]';
+const confirmationQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=SUPPLIER&"]';
+const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const supplier = '/procurement/discovery?view=supplier';
@@ -126,6 +127,7 @@ it.each([
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
   const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
   expect(home.querySelectorAll(confirmationQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
+  expect(home.querySelectorAll(receiptQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
   expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 1 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
     modules.includes('parts') ? 1 : 0,
@@ -189,32 +191,61 @@ it.each([
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('opens the home supplier queue only in the organization that issued the link', async () => {
+it.each([
+  {
+    role: 'SUPPLIER',
+    status: 'FUNDS_HELD',
+    label: 'سفارش‌های در انتظار تأیید فروشنده',
+    filter: 'در انتظار تأیید فروشنده',
+    selector: confirmationQueue,
+  },
+  {
+    role: 'BUYER',
+    status: 'AWAITING_RECEIPT_CONFIRMATION',
+    label: 'سفارش‌های در انتظار تأیید دریافت',
+    filter: 'در انتظار تأیید دریافت از سوی خریدار',
+    selector: receiptQueue,
+  },
+])('opens the home $role queue only in the issuing organization', async ({ role, status, label, filter, selector }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const isBuyer = role === 'BUYER';
+  const activeRole = isBuyer ? 'PROCUREMENT_USER' : 'SUPPLIER';
+  const otherRole = isBuyer ? 'SUPPLIER' : 'PROCUREMENT_USER';
   const actor = {
-    ...session(['SUPPLIER']),
+    ...session([activeRole]),
     accessToken: actingAccessToken('ORG-B', [], {
       org_ids: ['ORG-A', 'ORG-B'],
-      org_roles: ['ORG-A:SUPPLIER', 'ORG-B:PROCUREMENT_USER'],
+      org_roles: [`ORG-A:${activeRole}`, `ORG-B:${otherRole}`],
     }),
   };
-  const { home } = await portal(actor, selling);
-  const link = home.querySelector(confirmationQueue);
-  expect(link?.getAttribute('aria-label')).toBe('سفارش‌های در انتظار تأیید فروشنده');
+  const { callGateway } = await import('@/server/gateway');
+  const { ORDERS_PER_PAGE } = await import('@/server/orders');
+  // The search catalog reads the buyer's first page. Home queues need no additional reads.
+  if (isBuyer) {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'search-orders',
+    });
+  }
+  const { home } = await portal(actor, isBuyer ? purchase : selling);
+  expect(jest.mocked(callGateway).mock.calls.map(([{ path, credential }]) => [
+    path, credential.organizationId,
+  ])).toEqual(isBuyer ? [[`/v1/orders?role=BUYER&limit=${ORDERS_PER_PAGE}`, actor.organizationId]] : []);
+  expect(home.querySelector(isBuyer ? confirmationQueue : receiptQueue)).toBeNull();
+  const link = home.querySelector(selector);
+  expect(link?.getAttribute('aria-label')).toBe(label);
   const href = link?.getAttribute('href') ?? '';
-  expect(href).toMatch(/^\/orders\?role=SUPPLIER&status=FUNDS_HELD&ctx=[A-Za-z0-9_-]+$/);
+  expect(href.split('&ctx=')[0]).toBe(`/orders?role=${role}&status=${status}`);
+  expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
   expect(href).not.toContain(actor.organizationId);
   const target = new URL(href, 'http://portal.test');
-  const { callGateway } = await import('@/server/gateway');
-  expect(callGateway).not.toHaveBeenCalled();
-  const { ORDERS_PER_PAGE } = await import('@/server/orders');
   const { default: OrdersPage } = await import('./orders/page');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const order = {
-    id: 'ORD_HELD',
-    status: 'FUNDS_HELD',
-    buyerOrganizationId: 'ORG-OTHER',
-    supplierOrganizationId: actor.organizationId,
+    id: 'ORD_QUEUE',
+    status,
+    buyerOrganizationId: isBuyer ? actor.organizationId : 'ORG-OTHER',
+    supplierOrganizationId: isBuyer ? 'ORG-OTHER' : actor.organizationId,
     createdAt: '2026-09-19T08:00:00.000Z',
     totalAmountMinor: '50000',
     currency: 'IRR',
@@ -244,15 +275,16 @@ it('opens the home supplier queue only in the organization that issued the link'
     return queue;
   }
 
-  const queue = await follow(actor, `role=SUPPLIER&limit=${ORDERS_PER_PAGE}&status=FUNDS_HELD`);
-  expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe('در انتظار تأیید فروشنده');
+  const queue = await follow(actor, `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}`);
+  expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe(filter);
   expect(queue.textContent).toContain(order.id);
   const switched = { ...actor, organizationId: 'ORG-B' };
   const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
   expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
   expect(other.textContent).not.toContain(order.id);
   expect(other.textContent).not.toContain('۵۰٬۰۰۰');
-  expect((await portal(switched, purchase)).home.querySelector(confirmationQueue)).toBeNull();
+  const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
+  expect(switchedHome.querySelector(selector)).toBeNull();
 });
 
 it('takes a supplier to its own offer editor with the provider disclosure', async () => {
@@ -452,13 +484,13 @@ it.each([
   { reason: 'auditor', actor: session(['AUDITOR']), modules: ['parts'], links: [] },
   {
     reason: 'mixed auditor',
-    actor: session(['SUPPLIER', 'AUDITOR']),
+    actor: session(['SUPPLIER', 'PROCUREMENT_USER', 'AUDITOR']),
     modules: ['parts'],
     links: [],
   },
   {
     reason: 'no organization',
-    actor: { ...session(['SUPPLIER']), organizationId: null },
+    actor: { ...session(['SUPPLIER', 'PROCUREMENT_USER']), organizationId: null },
     modules: ['parts'],
     links: [],
   },
@@ -469,6 +501,7 @@ it.each([
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
     const { home } = await portal(actor, links);
     expect(home.querySelector(confirmationQueue)).toBeNull();
+    expect(home.querySelectorAll(receiptQueue)).toHaveLength(links.includes('/orders') ? 1 : 0);
   },
 );
 

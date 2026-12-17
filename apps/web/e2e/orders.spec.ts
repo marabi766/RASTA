@@ -469,12 +469,32 @@ test.describe('direct parts order through receipt', () => {
     lines: z.tuple([z.object({ offerId: z.literal('OFR_SEED_HOSE_D1'), quantity: z.literal(1) })]),
   });
 
+  async function openReceiptQueue(page: Page): Promise<void> {
+    await page.goto('/');
+    const main = page.getByRole('main');
+    const shortcut = main.getByRole('link', {
+      name: 'سفارش‌های در انتظار تأیید دریافت',
+      exact: true,
+    });
+    await expect(shortcut).toHaveAttribute(
+      'href',
+      /^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=[A-Za-z0-9_-]+$/,
+    );
+    await shortcut.click();
+    await expect(
+      main.getByRole('navigation', { name: 'سمت سفارش' })
+        .getByRole('link', { name: 'سفارش‌هایی که ثبت کرده‌ایم' }),
+    ).toHaveAttribute('aria-current', 'page');
+    await expect(
+      main.getByRole('link', { name: 'در انتظار تأیید دریافت از سوی خریدار', exact: true }),
+    ).toHaveAttribute('aria-current', 'true');
+  }
+
   async function checkControls(
     page: Page,
     stage: SpineStatus,
     allowed: readonly OrderCommand[],
   ): Promise<void> {
-    await page.goto(`/orders/${id}`);
     const main = page.getByRole('main');
     await expect(main.getByText(/پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست/)).toBeVisible();
     await expect(
@@ -539,10 +559,22 @@ test.describe('direct parts order through receipt', () => {
       const supplier = await installLiveSession(supplierContext, 'orgAdmin');
       expect(supplier.organizationId).toBe('ORG-DEH-0001');
       const supplierPage = await supplierContext.newPage();
+      const detailPath = `/orders/${id}`;
+      const buyerMain = buyerPage.getByRole('main');
+      const queuedOrder = buyerMain.locator(`a[href="${detailPath}"]`);
 
       for (const { from, command, path, success, to, milestone } of steps) {
         const receipt = command === 'CONFIRM_RECEIPT';
+        await supplierPage.goto(detailPath);
         await checkControls(supplierPage, from, receipt ? [] : [command]);
+        if (receipt) {
+          await openReceiptQueue(buyerPage);
+          await expect(queuedOrder).toContainText(id);
+          await queuedOrder.click();
+          await expect(buyerPage).toHaveURL(detailPath);
+        } else {
+          await buyerPage.goto(detailPath);
+        }
         await checkControls(
           buyerPage,
           from,
@@ -592,8 +624,13 @@ test.describe('direct parts order through receipt', () => {
         before = persisted;
       }
 
+      await buyerPage.goto(detailPath);
       await checkControls(buyerPage, 'RECEIPT_CONFIRMED', ['RAISE_DISPUTE']);
+      await supplierPage.goto(detailPath);
       await checkControls(supplierPage, 'RECEIPT_CONFIRMED', []);
+      await openReceiptQueue(buyerPage);
+      await expect(buyerMain.getByText('سفارشی با این وضعیت پیدا نشد', { exact: true })).toBeVisible();
+      await expect(queuedOrder).toHaveCount(0);
     } finally {
       await supplierContext.close();
     }
