@@ -20,6 +20,7 @@
  * provider being asked at all.
  */
 
+import { createHmac } from 'node:crypto';
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import { CSRF_FIELD } from '@/server/csrf';
 import { sealRepairOrderBaseline } from '@/server/repair-order-commands';
@@ -324,14 +325,18 @@ describe.each(GATED)('$name', (action) => {
   });
 });
 
-function orderReceipt(offer: typeof ORDER_OFFER): Answer {
+function orderReceipt(offer: typeof ORDER_OFFER, submission: string): Answer {
+  const orderId = 'ORD_00000000000000000000000001';
   const { id, version, productId, supplierOrganizationId, unitPriceMinor, currency } = offer;
   const quantity = 3;
   const totalAmountMinor = String(BigInt(unitPriceMinor) * BigInt(quantity));
   return {
     status: 201,
     body: {
-      id: 'ORD_00000000000000000000000001',
+      id: orderId,
+      placementProof: createHmac('sha256', submission)
+        .update(JSON.stringify(['POST /v1/orders', SESSION.organizationId, orderId]))
+        .digest('hex'),
       status: 'PENDING',
       buyerOrganizationId: SESSION.organizationId,
       supplierOrganizationId,
@@ -366,9 +371,10 @@ describe('a retry of an unconfirmed order is the same hold, and is gated too', (
     const offerId = ORDER_OFFER.id;
     const offerStamp = stampOffer(SESSION, ORDER_OFFER);
     const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
+    const submission = String(form.get(SUBMISSION_FIELD));
     for (const [field, value] of Object.entries(changes)) form.set(field, value);
     answers[DISCLOSURE] = disclosed;
-    answers[PLACE_ORDER_PATH] = orderReceipt({ ...ORDER_OFFER, ...changes });
+    answers[PLACE_ORDER_PATH] = orderReceipt({ ...ORDER_OFFER, ...changes }, submission);
 
     const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
     expect(first).toMatchObject({
@@ -379,7 +385,7 @@ describe('a retry of an unconfirmed order is the same hold, and is gated too', (
     const retry = await submitPlaceOrder(first, form);
     expect(retry).toEqual({ ...first, retryUnknown: true });
 
-    answers[PLACE_ORDER_PATH] = orderReceipt(ORDER_OFFER);
+    answers[PLACE_ORDER_PATH] = orderReceipt(ORDER_OFFER, submission);
     await expect(submitPlaceOrder(retry, form)).rejects.toThrow(
       /NEXT_REDIRECT:\/orders\/ORD_00000000000000000000000001/,
     );
