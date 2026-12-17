@@ -46,6 +46,7 @@ const MOVEMENT_COLUMNS = Prisma.sql`
   "reserved_delta" AS "reservedDelta", "on_hand_after" AS "onHandAfter",
   "reserved_after" AS "reservedAfter", "item_version" AS "itemVersion",
   "reservation_id" AS "reservationId", "source_reference" AS "sourceReference",
+  "command_key_hash" AS "commandKeyHash", "correlation_id" AS "correlationId",
   "created_at" AS "createdAt", "created_by" AS "createdBy"`;
 
 /**
@@ -193,7 +194,7 @@ export class StockRepository {
       at: Date;
     },
   ): Promise<StockMovementRow> {
-    const rows = await tx.$queryRaw<StockMovementRow[]>`
+    const rows = await tx.$queryRaw<StockMovement[]>`
       INSERT INTO "stock_movement" ("id", "organization_id", "warehouse_id", "stock_item_id",
                                     "type", "on_hand_delta", "reserved_delta",
                                     "on_hand_after", "reserved_after", "item_version",
@@ -206,7 +207,32 @@ export class StockRepository {
               ${input.item.version}::integer, ${input.reservationId}, ${input.sourceReference},
               ${input.commandKeyHash}, ${input.correlationId}, ${input.at}, ${input.actor})
       RETURNING ${MOVEMENT_COLUMNS}`;
-    return rows[0] as StockMovementRow;
+    const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
+    if (
+      !row ||
+      row.id !== input.id ||
+      row.organizationId !== input.item.organizationId ||
+      row.warehouseId !== input.item.warehouseId ||
+      row.stockItemId !== input.item.id ||
+      row.type !== input.type ||
+      row.onHandDelta !== input.onHandDelta ||
+      row.reservedDelta !== input.reservedDelta ||
+      row.onHandAfter !== input.item.onHandQuantity ||
+      row.reservedAfter !== input.item.reservedQuantity ||
+      row.itemVersion !== input.item.version ||
+      row.reservationId !== input.reservationId ||
+      row.sourceReference !== input.sourceReference ||
+      row.commandKeyHash !== input.commandKeyHash ||
+      row.correlationId !== input.correlationId ||
+      row.createdBy !== input.actor ||
+      !(row.createdAt instanceof Date) ||
+      row.createdAt.getTime() !== input.at.getTime()
+    ) {
+      throw RastaError.internal('Stock movement insert could not be verified');
+    }
+    // Internal command references are only needed to verify the write.
+    const { commandKeyHash: _hash, correlationId: _correlation, ...movement } = row;
+    return movement;
   }
 
   // -- reads (tenant-guarded) --------------------------------------------------------------

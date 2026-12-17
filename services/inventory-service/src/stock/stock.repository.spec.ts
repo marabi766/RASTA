@@ -2,7 +2,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
 import type { InventoryEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type StockMovement } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { reserveStockSchema } from '../reservation/dto';
 import { ReservationExpiry } from '../reservation/expiry';
@@ -42,10 +42,15 @@ const receipt = receiveStockSchema.parse({
   warehouseId: locked.warehouseId,
   productId: locked.productId,
   quantity: 3,
+  sourceReference: 'PO_00000000000000000000000001',
 });
 const reservation = reserveStockSchema.parse({ lines: [{ stockItemId: locked.id, quantity: 4 }] });
 
-function setup(type: 'RECEIPT' | 'RESERVE', rows: unknown[]) {
+function setup(
+  type: 'RECEIPT' | 'RESERVE',
+  rows: unknown[],
+  movementRows: (row: StockMovement) => unknown = (row) => [row],
+) {
   const update = jest.fn(async (strings: TemplateStringsArray, ...args: unknown[]) => {
     const sql = Prisma.sql(strings, ...args);
     expect(sql.sql).toMatch(
@@ -62,7 +67,7 @@ function setup(type: 'RECEIPT' | 'RESERVE', rows: unknown[]) {
     return rows;
   });
   const tx = {
-    $queryRaw: jest.fn().mockResolvedValueOnce([]).mockImplementation(update), // lock timeout, then move
+    $queryRaw: jest.fn().mockResolvedValueOnce([]).mockImplementationOnce(update),
     $queryRawUnsafe: jest.fn().mockResolvedValue([{ now }]),
   };
   const prisma = {
@@ -110,17 +115,35 @@ function setup(type: 'RECEIPT' | 'RESERVE', rows: unknown[]) {
     endedBy: null,
     version: 1,
   }));
-  const movement = jest.spyOn(stock, 'insertMovement').mockImplementation(async (_, input) => ({
-    ...input,
-    organizationId: input.item.organizationId,
-    warehouseId: input.item.warehouseId,
-    stockItemId: input.item.id,
-    onHandAfter: input.item.onHandQuantity,
-    reservedAfter: input.item.reservedQuantity,
-    itemVersion: input.item.version,
-    createdAt: now,
-    createdBy: input.actor,
-  }));
+  const movement = jest.spyOn(stock, 'insertMovement');
+  tx.$queryRaw.mockImplementationOnce(async (strings: TemplateStringsArray, ...args: unknown[]) => {
+    const sql = Prisma.sql(strings, ...args);
+    expect(sql.sql).toMatch(/INSERT INTO "stock_movement".*RETURNING/s);
+    const projection = sql.sql.split('RETURNING')[1];
+    expect(projection).toContain('"command_key_hash" AS "commandKeyHash"');
+    expect(projection).toContain('"correlation_id" AS "correlationId"');
+    const [, input] = movement.mock.calls[0];
+    const row: StockMovement = {
+      id: input.id,
+      organizationId: locked.organizationId,
+      warehouseId: locked.warehouseId,
+      stockItemId: locked.id,
+      type,
+      onHandDelta: type === 'RECEIPT' ? 3 : 0,
+      reservedDelta: type === 'RESERVE' ? 4 : 0,
+      onHandAfter: input.item.onHandQuantity,
+      reservedAfter: input.item.reservedQuantity,
+      itemVersion: input.item.version,
+      reservationId: type === 'RESERVE' ? insert.mock.calls[0][1].id : null,
+      sourceReference: type === 'RECEIPT' ? (receipt.sourceReference ?? null) : null,
+      commandKeyHash: 'test-hash',
+      correlationId: context.correlationId,
+      createdAt: new Date(now),
+      createdBy: input.actor,
+    };
+    expect(sql.values).toEqual(Object.values(row));
+    return movementRows(row);
+  });
   const enqueue = jest.spyOn(publisher, 'enqueue').mockResolvedValue(undefined);
   const complete = jest.fn().mockImplementation(async (_tx: unknown, result: unknown) => result);
   const command = { fence: { hold: jest.fn(), complete }, keyHash: 'test-hash' };
@@ -140,7 +163,7 @@ describe.each([
     type: 'RESERVE' as const,
     moved: { ...locked, reservedQuantity: 6, availableQuantity: 4, version: 6 },
   },
-])('StockRepository.move during $type', ({ type, moved }) => {
+])('StockRepository during $type', ({ type, moved }) => {
   it('records the verified balance exactly once', async () => {
     const p = setup(type, [moved]);
     const result = await p.execute();
@@ -148,10 +171,57 @@ describe.each([
     expect(p.insert).toHaveBeenCalledTimes(type === 'RESERVE' ? 1 : 0);
     expect(p.movement).toHaveBeenCalledTimes(1);
     expect(p.movement).toHaveBeenCalledWith(p.tx, expect.objectContaining({ type, item: moved }));
+    const verified = await p.movement.mock.results[0].value;
+    expect(verified).not.toHaveProperty('commandKeyHash');
+    expect(verified).not.toHaveProperty('correlationId');
     expect(p.enqueue).toHaveBeenCalledTimes(1);
+    expect(p.enqueue.mock.calls[0][1].payload).toMatchObject({
+      organizationId: locked.organizationId,
+      movementId: p.movement.mock.calls[0][1].id,
+      itemVersion: moved.version,
+    });
     expect(p.complete).toHaveBeenCalledTimes(1);
     expect(p.complete).toHaveBeenCalledWith(p.tx, result);
   });
+
+  it.each<[string, (row: StockMovement) => unknown]>([
+    ['missing result', () => undefined],
+    ['non-array result', (row) => ({ 0: row, length: 1 })],
+    ['missing row', () => []],
+    ['null row', () => [null]],
+    ['duplicate rows', (row) => [row, { ...row }]],
+    ['different movement', (row) => [{ ...row, id: 'other-movement' }]],
+    ['foreign tenant', (row) => [{ ...row, organizationId: 'ORG-B' }]],
+    ['different warehouse', (row) => [{ ...row, warehouseId: 'other-warehouse' }]],
+    ['different item', (row) => [{ ...row, stockItemId: 'other-item' }]],
+    ['different type', (row) => [{ ...row, type: 'ADJUSTMENT' }]],
+    ['on-hand delta', (row) => [{ ...row, onHandDelta: row.onHandDelta + 1 }]],
+    ['reserved delta', (row) => [{ ...row, reservedDelta: row.reservedDelta + 1 }]],
+    ['on-hand balance', (row) => [{ ...row, onHandAfter: row.onHandAfter + 1 }]],
+    ['reserved balance', (row) => [{ ...row, reservedAfter: row.reservedAfter + 1 }]],
+    ['stale position', (row) => [{ ...row, itemVersion: locked.version }]],
+    ['skipped position', (row) => [{ ...row, itemVersion: moved.version + 1 }]],
+    ['non-numeric position', (row) => [{ ...row, itemVersion: String(moved.version) }]],
+    ['reservation', (row) => [{ ...row, reservationId: 'other-reservation' }]],
+    ['source', (row) => [{ ...row, sourceReference: 'other-source' }]],
+    ['command hash', (row) => [{ ...row, commandKeyHash: 'other-hash' }]],
+    ['correlation', (row) => [{ ...row, correlationId: 'other-correlation' }]],
+    ['actor', (row) => [{ ...row, createdBy: 'other-actor' }]],
+    ['timestamp', (row) => [{ ...row, createdAt: new Date(now.getTime() + 1) }]],
+    ['malformed timestamp', (row) => [{ ...row, createdAt: now.toISOString() }]],
+  ])(
+    'rejects an unverified movement (%s) before enqueue or replay completion',
+    async (_, result) => {
+      const p = setup(type, [moved], result);
+      await expect(p.execute()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Stock movement insert could not be verified',
+      });
+      expect(p.movement).toHaveBeenCalledTimes(1);
+      expect(p.enqueue).not.toHaveBeenCalled();
+      expect(p.complete).not.toHaveBeenCalled();
+    },
+  );
 
   it.each<[string, unknown[]]>([
     ['missing row', []],
