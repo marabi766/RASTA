@@ -6,6 +6,7 @@ import { currentSession } from '@/server/current-session';
 import { pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
+  PURCHASE_HISTORY,
   RECENT_GRANT_LIMIT,
   fetchMyParticipation,
   fetchMyRecognition,
@@ -203,11 +204,18 @@ export default async function RewardsPage({
   if (!sessionOrganization(session)) notFound();
   const params = await pageParams(session, searchParams);
   const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
-  const historyHref = (cursor?: string): string =>
-    pageHref(session, '/rewards', { limit: String(EXPANDED_GRANT_LIMIT), cursor }) +
-    '#recent-grants';
+  const purchases = params.history === PURCHASE_HISTORY;
+  const historyHref = (expand: boolean, cursor?: string): string =>
+    pageHref(session, '/rewards#recent-grants', {
+      history: purchases ? PURCHASE_HISTORY : undefined,
+      limit: expand ? String(EXPANDED_GRANT_LIMIT) : undefined,
+      cursor,
+    });
+  const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
+    history: purchases ? undefined : PURCHASE_HISTORY,
+  });
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, expanded, params.cursor),
+    fetchMyRewards(session, expanded, params.cursor, params.history),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -258,17 +266,28 @@ export default async function RewardsPage({
             </Section>
             <Section
               headingId="recent-grants"
-              title={params.cursor ? 'امتیازهای پیشین' : 'امتیازهای اخیر'}
+              title={
+                purchases
+                  ? 'امتیاز خریدهای تکمیل‌شده'
+                  : params.cursor
+                    ? 'امتیازهای پیشین'
+                    : 'امتیازهای اخیر'
+              }
               actions={
-                expanded ? (
-                  <ButtonLink href="/rewards#recent-grants" tone="quiet">
-                    نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                <div className="flex flex-wrap gap-2">
+                  <ButtonLink href={toggleHistoryHref} tone="quiet">
+                    {purchases ? 'نمایش همهٔ امتیازها' : 'فقط خریدهای تکمیل‌شده'}
                   </ButtonLink>
-                ) : result.data.nextCursor ? (
-                  <ButtonLink href={historyHref()} tone="quiet">
-                    نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
-                  </ButtonLink>
-                ) : null
+                  {expanded ? (
+                    <ButtonLink href={historyHref(false)} tone="quiet">
+                      نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                    </ButtonLink>
+                  ) : result.data.nextCursor ? (
+                    <ButtonLink href={historyHref(true)} tone="quiet">
+                      نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
+                    </ButtonLink>
+                  ) : null}
+                </div>
               }
             >
               {result.data.rewards.length === 0 ? (
@@ -292,13 +311,13 @@ export default async function RewardsPage({
                 </ol>
               )}
               {expanded && result.data.nextCursor && (
-                <ButtonLink href={historyHref(result.data.nextCursor)} tone="quiet">
+                <ButtonLink href={historyHref(true, result.data.nextCursor)} tone="quiet">
                   نمایش امتیازهای قدیمی‌تر
                 </ButtonLink>
               )}
             </Section>
           </>
-        ) : result.kind === 'INVALID_CURSOR' ? (
+        ) : result.kind === 'INVALID_HISTORY' ? (
           <div className="space-y-3">
             {result.correlationId ? (
               <ErrorState
@@ -309,7 +328,7 @@ export default async function RewardsPage({
             ) : (
               <p role="alert">{invalidHistoryLink}</p>
             )}
-            <ButtonLink href="/rewards#recent-grants" tone="quiet">
+            <ButtonLink href={historyHref(false)} tone="quiet">
               بازگشت به امتیازهای اخیر
             </ButtonLink>
           </div>
@@ -318,8 +337,11 @@ export default async function RewardsPage({
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
             <ButtonLink
               href={
-                expanded
-                  ? historyHref(typeof params.cursor === 'string' ? params.cursor : undefined)
+                expanded || purchases
+                  ? historyHref(
+                      expanded,
+                      typeof params.cursor === 'string' ? params.cursor : undefined,
+                    )
                   : '/rewards'
               }
               tone="quiet"
