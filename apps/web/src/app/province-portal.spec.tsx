@@ -73,7 +73,9 @@ const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
 const registration = '/marketplace/products/new';
 const selling = [...purchase, offers, registration];
-const confirmationQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=SUPPLIER&"]';
+const supplierQueues = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=SUPPLIER&"]';
+const confirmationQueue = `${supplierQueues}[href*="&status=FUNDS_HELD&"]`;
+const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
@@ -126,7 +128,8 @@ it.each([
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
   const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
-  expect(home.querySelectorAll(confirmationQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
+  expect(Array.from(home.querySelectorAll(supplierQueues), link => link.getAttribute('aria-label')))
+    .toEqual(modules.includes('parts') ? ['سفارش‌های در انتظار تأیید فروشنده', 'سفارش‌های آمادهٔ ارسال'] : []);
   expect(home.querySelectorAll(receiptQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
   expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 1 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
@@ -200,13 +203,20 @@ it.each([
     selector: confirmationQueue,
   },
   {
+    role: 'SUPPLIER',
+    status: 'CONFIRMED',
+    label: 'سفارش‌های آمادهٔ ارسال',
+    filter: 'پذیرفته‌شده توسط فروشنده',
+    selector: dispatchQueue,
+  },
+  {
     role: 'BUYER',
     status: 'AWAITING_RECEIPT_CONFIRMATION',
     label: 'سفارش‌های در انتظار تأیید دریافت',
     filter: 'در انتظار تأیید دریافت از سوی خریدار',
     selector: receiptQueue,
   },
-])('opens the home $role queue only in the issuing organization', async ({ role, status, label, filter, selector }) => {
+])('opens the home $role $status queue only in the issuing organization', async ({ role, status, label, filter, selector }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const isBuyer = role === 'BUYER';
   const activeRole = isBuyer ? 'PROCUREMENT_USER' : 'SUPPLIER';
@@ -231,7 +241,7 @@ it.each([
   expect(jest.mocked(callGateway).mock.calls.map(([{ path, credential }]) => [
     path, credential.organizationId,
   ])).toEqual(isBuyer ? [[`/v1/orders?role=BUYER&limit=${ORDERS_PER_PAGE}`, actor.organizationId]] : []);
-  expect(home.querySelector(isBuyer ? confirmationQueue : receiptQueue)).toBeNull();
+  expect(home.querySelector(isBuyer ? supplierQueues : receiptQueue)).toBeNull();
   const link = home.querySelector(selector);
   expect(link?.getAttribute('aria-label')).toBe(label);
   const href = link?.getAttribute('href') ?? '';
@@ -278,6 +288,8 @@ it.each([
   const queue = await follow(actor, `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}`);
   expect(queue.querySelector('[aria-current="true"]')?.textContent).toBe(filter);
   expect(queue.textContent).toContain(order.id);
+  expect(queue.querySelector(`a[href^="/orders/${order.id}?"]`)?.getAttribute('href'))
+    .toBe(`/orders/${order.id}${target.search}`);
   const switched = { ...actor, organizationId: 'ORG-B' };
   const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
   expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
@@ -496,11 +508,11 @@ it.each([
   },
   { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
 ])(
-  'hides seller tools and the home supplier queue for $reason',
+  'hides seller tools and both home supplier queues for $reason',
   async ({ actor, modules, links }) => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
     const { home } = await portal(actor, links);
-    expect(home.querySelector(confirmationQueue)).toBeNull();
+    expect(home.querySelector(supplierQueues)).toBeNull();
     expect(home.querySelectorAll(receiptQueue)).toHaveLength(links.includes('/orders') ? 1 : 0);
   },
 );
