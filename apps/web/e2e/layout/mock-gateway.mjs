@@ -14,6 +14,8 @@
  */
 /* global process, console */
 import { createServer } from 'node:http';
+import { URLSearchParams } from 'node:url';
+import { loadProvinceProfile } from '@rasta/config';
 
 const PORT = Number(process.env.LAYOUT_GATEWAY_PORT ?? 3291);
 
@@ -23,7 +25,7 @@ const ID = (prefix, n) => `${prefix}_01J9ZK4W8Q2M6R1T5V7X3C${String(n).padStart(
 const ISO = (day) => new Date(Date.UTC(2026, 8, 10 + day, 8, 30)).toISOString();
 
 const wallet = {
-  id: ID('WAL', 1),
+  id: ID('WLT', 1),
   organizationId: ORG,
   currency: 'IRR',
   status: 'ACTIVE',
@@ -34,10 +36,10 @@ const wallet = {
   updatedAt: ISO(5),
 };
 
-const holds = Array.from({ length: 3 }, (_, i) => ({
+const holds = [4_150_000_000n, 4_150_000_000n, 4_200_000_000n].map((amount, i) => ({
   id: ID('HLD', i + 1),
   walletId: wallet.id,
-  amountMinor: String(4_150_000_000 + i * 125_000_000),
+  amountMinor: amount.toString(),
   currency: 'IRR',
   status: 'ACTIVE',
   reference: ID('ORD', i + 1),
@@ -47,17 +49,39 @@ const holds = Array.from({ length: 3 }, (_, i) => ({
   resolutionNote: null,
 }));
 
+// With no override the layout portal selects all fixture modules (web-servers.ts).
+const modules =
+  process.env.RASTA_PROVINCE_PROFILE === undefined ? ['parts'] : loadProvinceProfile().modules;
+const transaction = modules.includes('parts')
+  ? {
+      transactionType: 'MARKETPLACE_ORDER',
+      businessLine: 'PARTS',
+      sourceType: 'ORDER',
+      prefix: 'ORD',
+    }
+  : modules.includes('rfq')
+    ? {
+        transactionType: 'PROCUREMENT_ORDER',
+        businessLine: 'PROCUREMENT',
+        sourceType: 'PURCHASE_ORDER',
+        prefix: 'PO',
+      }
+    : { transactionType: 'WALLET_TOP_UP', businessLine: null, sourceType: null, prefix: null };
+
 const STATUSES = ['HELD', 'SETTLED', 'PENDING_SETTLEMENT', 'CREATED', 'HELD', 'DISPUTED'];
 const transactions = STATUSES.map((status, i) => ({
   id: ID('TXN', i + 1),
-  transactionType: i % 2 === 0 ? 'MARKETPLACE_ORDER' : 'MAINTENANCE_SERVICE',
+  organizationId: ORG,
+  counterpartyOrganizationId: transaction.prefix ? SUPPLIERS[0] : null,
+  transactionType: transaction.transactionType,
+  businessLine: transaction.businessLine,
   status,
-  grossAmountMinor: String(4_150_000_000 + i * 125_000_000),
+  grossAmountMinor: (4_150_000_000n + BigInt(i) * 125_000_000n).toString(),
   netAmountMinor: status === 'SETTLED' ? '4000000000' : '0',
   currency: 'IRR',
   occurredAt: ISO(i),
-  sourceType: 'ORDER',
-  sourceReference: ID('ORD', i + 1),
+  sourceType: transaction.sourceType,
+  sourceReference: transaction.prefix ? ID(transaction.prefix, i + 10) : null,
   disputeReason: null,
   settledAt: status === 'SETTLED' ? ISO(i + 1) : null,
   failureReason: null,
@@ -67,7 +91,7 @@ const offer = (productId, i) => ({
   id: ID('OFR', i + 1),
   productId,
   supplierOrganizationId: SUPPLIERS[i % SUPPLIERS.length],
-  unitPriceMinor: String(1_850_000 + i * 75_000),
+  unitPriceMinor: (1_850_000n + BigInt(i) * 75_000n).toString(),
   currency: 'IRR',
   availableQuantity: 1200 + i * 35,
   leadTimeDays: 3 + i,
@@ -115,23 +139,29 @@ const drivers = Array.from({ length: 5 }, (_, i) => ({
   status: 'ACTIVE',
 }));
 
+const lines = products.slice(0, 3).map((product, i) => {
+  const quantity = 25 + i;
+  const unitPrice = 1_850_000n;
+  return {
+    id: ID('OLN', i + 1),
+    offerId: ID('OFR', i + 1),
+    productId: product.id,
+    productName: product.name,
+    quantity,
+    unitPriceMinor: unitPrice.toString(),
+    lineTotalMinor: (BigInt(quantity) * unitPrice).toString(),
+    currency: 'IRR',
+  };
+});
+
 const order = {
   id: ID('ORD', 1),
   status: 'CONFIRMED',
   buyerOrganizationId: ORG,
   supplierOrganizationId: SUPPLIERS[0],
-  totalAmountMinor: '9250000000',
+  totalAmountMinor: lines.reduce((sum, line) => sum + BigInt(line.lineTotalMinor), 0n).toString(),
   currency: 'IRR',
-  lines: Array.from({ length: 3 }, (_, i) => ({
-    id: ID('OLN', i + 1),
-    offerId: ID('OFR', i + 1),
-    productId: ID('PRD', i + 1),
-    productName: `شیلنگ هیدرولیک صنعتی فشار قوی نوع ${i + 1} با اتصال دوسر فلزی`,
-    quantity: 25 + i,
-    unitPriceMinor: '1850000',
-    lineTotalMinor: String((25 + i) * 1_850_000),
-    currency: 'IRR',
-  })),
+  lines,
   confirmedAt: ISO(1),
   fulfilledAt: null,
   receiptConfirmedAt: null,
@@ -143,9 +173,80 @@ const order = {
   availableActions: [],
 };
 
-/** Exact path → body. Query strings are ignored: the fixtures are the whole set. */
+const aggregations = products.slice(0, 3).map((product, i) => ({
+  id: ID('AGG', i + 1),
+  organizationId: ORG,
+  productId: product.id,
+  status: 'OPEN',
+  openedAt: ISO(i),
+  closesAt: ISO(i + 1),
+  totalQuantity: 78,
+  demandCount: 3,
+  extensionCount: 0,
+  setting: { windowHours: 24, minQuantity: 100, shortfallPolicy: 'CLOSE', settingVersion: 1 },
+  closedAt: null,
+  cancelledAt: null,
+  cancelReason: null,
+  rfqId: null,
+  version: 1,
+}));
+
+const demands = aggregations.map((group, i) => ({
+  id: ID('DMD', i + 1),
+  organizationId: ORG,
+  productId: group.productId,
+  quantity: 25 + i,
+  status: 'SUBMITTED',
+  aggregationId: group.id,
+  note: null,
+  submittedAt: group.openedAt,
+  withdrawnAt: null,
+  withdrawReason: null,
+  version: 1,
+}));
+
+// Supplier summaries only, newest first. No bids or invitee lists.
+const invitations = products
+  .slice(3)
+  .map((product, i) => ({
+    id: ID('RFQ', i + 1),
+    organizationId: ID('ORG', 100),
+    aggregationId: ID('AGG', i + 4),
+    productId: product.id,
+    status: 'PUBLISHED',
+    totalQuantity: 120,
+    issuedAt: ISO(i),
+    quotationClosingAt: ISO(i + 1),
+    closedAt: null,
+    cancelledAt: null,
+    version: 1,
+  }))
+  .reverse();
+
+const directory = SUPPLIERS.slice(0, 3).map((organizationId, i) => ({
+  id: ID('SUP', i + 1),
+  organizationId,
+  displayName: `تأمین‌کننده قطعات ماشین‌آلات راهسازی ${i + 1}`,
+  status: 'ACTIVE',
+  capabilities: ['GOODS_SUPPLY'],
+  qualifiedFor: [],
+  registeredAt: ISO(0),
+}));
+
 const ROUTES = new Map([
   ['/health', { ok: true }],
+  [
+    `/v1/organizations/${ORG}`,
+    {
+      id: ORG,
+      name: 'شرکت پشتیبانی ماشین‌آلات راهسازی و خدمات عمرانی',
+      type: 'COMPANY',
+      status: 'ACTIVE',
+      createdAt: ISO(0),
+      updatedAt: ISO(0),
+    },
+  ],
+  ['/v1/suppliers', { items: directory, nextCursor: null, hasMore: false }],
   ['/v1/wallets/me', wallet],
   [`/v1/wallets/${wallet.id}/holds`, { items: holds }],
   ['/v1/transactions', { items: transactions, nextCursor: null, hasMore: false }],
@@ -156,13 +257,20 @@ const ROUTES = new Map([
   [`/v1/products/${PRODUCT_ID}/offers`, { items: products[0].offers }],
   ['/v1/maintenance-requests', { items: requests, nextCursor: null, hasMore: false }],
   ['/v1/drivers', { items: drivers, nextCursor: null, hasMore: false }],
+  ['/v1/aggregations', { items: aggregations, nextCursor: null }],
+  ['/v1/demand-requests', { items: demands, nextCursor: null }],
+  ['/v1/rfqs?side=SUPPLIER', { items: invitations, nextCursor: null }],
+  ['/v1/returns', { items: [], nextCursor: null, hasMore: false }],
   [`/v1/orders/${order.id}`, order],
 ]);
 
 createServer((request, response) => {
-  // The path only: no URL parsing, the fixtures ignore the query.
-  const pathname = (request.url ?? '/').split('?')[0];
-  const body = request.method === 'GET' ? ROUTES.get(pathname) : undefined;
+  const [pathname, query] = (request.url ?? '/').split('?');
+  const key =
+    pathname === '/v1/rfqs'
+      ? pathname + '?side=' + new URLSearchParams(query).getAll('side').join(',')
+      : pathname;
+  const body = request.method === 'GET' ? ROUTES.get(key) : undefined;
   response.setHeader('content-type', 'application/json');
   response.setHeader('x-correlation-id', 'COR_LAYOUT_FIXTURE');
   if (body === undefined) {
