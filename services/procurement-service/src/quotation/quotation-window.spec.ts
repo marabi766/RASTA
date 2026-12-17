@@ -70,9 +70,15 @@ function fixture(command: Command, offset: number, revision = 2) {
   const repository = Object.assign(new QuotationRepository(), {
     lockCriteria: jest.fn(async () => locked),
     lockInvitedRfq: async () => rfq,
-    lockOwnQuotation: async () => (command === 'submit' ? null : own),
+    lockOwnQuotation: jest.fn(async () => (command === 'submit' ? null : own)),
     insertReceipt: jest.fn(),
-    findOwn: jest.fn().mockResolvedValue({ ...own, receivedAt: now }),
+    findOwn: jest
+      .fn()
+      .mockResolvedValue(
+        command === 'withdraw'
+          ? { ...own, status: 'WITHDRAWN', withdrawnAt: now }
+          : { ...own, receivedAt: now },
+      ),
   });
   const receiptOf = jest.spyOn(repository, 'receiptOf').mockResolvedValue('a'.repeat(64));
   const rfqs = { invitedRecord: async () => seen };
@@ -120,9 +126,9 @@ function fixture(command: Command, offset: number, revision = 2) {
       } as RequestContext,
       () =>
         command === 'withdraw'
-          ? service.withdraw(rfq.id, { expectedRevision: revision }, fence)
+          ? service.withdraw(rfqId, { expectedRevision: revision }, fence)
           : service.put(
-              rfq.id,
+              rfqId,
               {
                 ...(command === 'revise' ? { expectedRevision: revision } : {}),
                 content: {
@@ -471,6 +477,35 @@ describe('receipt evidence under the RFQ append lock', () => {
 });
 
 describe.each(['submit', 'revise', 'withdraw'] as const)('quotation %s', (command) => {
+  it('rejects an invitation for another RFQ before holding the claim', async () => {
+    const f = fixture(command, 3);
+    f.seen.rfq.id = 'RFQ_OTHER';
+    await expect(f.run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'RFQ identity is inconsistent',
+    });
+    expect(f.fence.hold).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
+
+  it.each([
+    ['RFQ', { id: 'RFQ_OTHER' }],
+    ['buyer', { organizationId: 'ORG_OTHER_BUYER' }],
+  ] as const)('rejects a different locked %s even with a matching quotation', async (_, change) => {
+    const f = fixture(command, 3);
+    Object.assign(f.rfq, change);
+    f.own.rfqId = f.rfq.id;
+    f.own.organizationId = f.rfq.organizationId;
+    await expect(f.run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'RFQ identity is inconsistent',
+    });
+    expect(f.repository.lockOwnQuotation).not.toHaveBeenCalled();
+    expect(f.repository.lockCriteria).not.toHaveBeenCalled();
+    expect(f.tx.$queryRaw).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
+
   it.each([-1, 10])('refuses outside the locked window at offset %i ms', async (offset) => {
     const f = fixture(command, offset);
     await f.expectRefusal();
@@ -497,6 +532,38 @@ describe.each(['submit', 'revise', 'withdraw'] as const)('quotation %s', (comman
   });
 });
 
+it('withdraws the invited supplier’s locked quotation and completes its claim once', async () => {
+  const f = fixture('withdraw', 3);
+  const scope = {
+    rfqId,
+    organizationId: f.seen.rfq.organizationId,
+    supplierOrganizationId: supplier,
+  };
+  const receipt = await f.run();
+  expect(receipt).toMatchObject({
+    quotationId: f.own.id,
+    rfqId,
+    status: 'WITHDRAWN',
+    withdrawnAt: at(3).toISOString(),
+  });
+  expect(f.tx.quotation.updateMany).toHaveBeenCalledTimes(1);
+  expect(f.tx.quotation.updateMany).toHaveBeenCalledWith({
+    where: expect.objectContaining({ ...scope, id: f.own.id, revision: f.own.revision }),
+    data: expect.objectContaining({ status: 'WITHDRAWN', withdrawnAt: at(3) }),
+  });
+  expect(f.publisher.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.publisher.enqueue).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({
+      eventName: 'QUOTATION_WITHDRAWN',
+      payload: expect.objectContaining({ ...scope, quotationId: f.own.id }),
+    }),
+  );
+  expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+  expect(f.fence.complete).toHaveBeenCalledTimes(1);
+  expect(f.fence.complete).toHaveBeenCalledWith(f.tx, receipt);
+});
+
 it('aborts withdrawal before completing the client claim when proof insertion fails', async () => {
   const f = fixture('withdraw', 3);
   const conflict = new Error('proof already exists');
@@ -509,7 +576,23 @@ it('aborts withdrawal before completing the client claim when proof insertion fa
   expect(f.fence.complete).not.toHaveBeenCalled();
 });
 
-describe.each(['revise', 'withdraw'] as const)('chronology on %s', (command) => {
+describe.each(['revise', 'withdraw'] as const)('locked quotation on %s', (command) => {
+  it.each([
+    ['rfqId', 'RFQ_OTHER'],
+    ['organizationId', 'ORG_OTHER_BUYER'],
+    ['supplierOrganizationId', 'ORG_OTHER_SUPPLIER'],
+  ] as const)('rejects a locked quotation with a different %s', async (field, value) => {
+    const f = fixture(command, 3);
+    f.own[field] = value;
+    await expect(f.run()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Quotation identity is inconsistent',
+    });
+    expect(f.tx.$queryRaw).not.toHaveBeenCalled();
+    expect(f.receiptOf).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
+
   it('refuses rollback between the first and most recent receipts', async () => {
     const f = fixture(command, 1);
     await f.expectRefusal();
