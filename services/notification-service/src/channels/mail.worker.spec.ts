@@ -462,6 +462,7 @@ describe('quiet hours are re-checked at the moment of sending', () => {
       expect(lookup.mock.calls).toEqual([
         [blocked.organizationId, blocked.userId],
         [next.organizationId, next.userId],
+        [next.organizationId, next.userId],
       ]);
       expect(release).toHaveBeenCalledTimes(1);
       const retryAt = release.mock.calls[0]![1];
@@ -492,6 +493,70 @@ describe('quiet hours are re-checked at the moment of sending', () => {
     },
   );
 
+  it.each(['enabled', 'removed', 'unavailable', 'critical'])(
+    'refreshes quiet hours after a delayed template read (%s)',
+    async (change) => {
+      jest.useFakeTimers({ now: new Date('2026-12-17T18:29:59Z') });
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const claimed = delivery({
+        severity: change === 'critical' ? 'CRITICAL' : 'WARNING',
+        attemptCount: 2,
+        maxAttempts: 3,
+      });
+      const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+      const lookup = jest.mocked(repo.repository.quietWindowFor);
+      if (change === 'removed') lookup.mockResolvedValue(window);
+      const renew = jest.mocked(repo.repository.renewMailClaim);
+      const delayMs = 1_000;
+      const read = jest.fn(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        return TEMPLATE;
+      });
+      const running = worker(repo, mail, read).sendOne(claimed);
+      await jest.advanceTimersByTimeAsync(delayMs - 1);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(renew).not.toHaveBeenCalled();
+
+      if (change === 'unavailable') lookup.mockRejectedValue(new Error('private read detail'));
+      else lookup.mockResolvedValue(change === 'removed' ? null : window);
+      await jest.advanceTimersByTimeAsync(1);
+      await running;
+
+      expect(lookup.mock.calls).toEqual([
+        [claimed.organizationId, claimed.userId],
+        [claimed.organizationId, claimed.userId],
+      ]);
+      if (change !== 'unavailable') {
+        expect(renew).toHaveBeenCalledTimes(1);
+        expect(lookup.mock.invocationCallOrder[1]!).toBeLessThan(
+          renew.mock.invocationCallOrder[0]!,
+        );
+      }
+      if (change === 'removed' || change === 'critical') {
+        expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+        expect(mail.sent).toMatchObject([{ to: claimed.email }]);
+        expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+        return;
+      }
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+      const release = jest.mocked(repo.repository.releaseUntil);
+      expect(release).toHaveBeenCalledTimes(1);
+      if (change === 'unavailable') {
+        expect(renew).not.toHaveBeenCalled();
+        const retryAt = release.mock.calls[0]![1];
+        expect(release).toHaveBeenCalledWith(claimed, retryAt, null);
+        expect(retryAt.getTime()).toBeGreaterThan(Date.now());
+      } else {
+        const end = new Date('2026-12-18T03:30:00Z');
+        expect(release).toHaveBeenCalledWith(claimed, end, end);
+      }
+    },
+  );
+
   it.each(['template lookup', 'claim renewal', 'neither'])(
     'honours the resolved window when %s crosses 22:00 in Tehran',
     async (crossing) => {
@@ -502,7 +567,7 @@ describe('quiet hours are re-checked at the moment of sending', () => {
       const start = new Date('2026-12-17T18:30:00Z');
       const end = new Date('2026-12-18T03:30:00Z');
       let now = new Date('2026-12-17T18:29:59Z');
-      jest.mocked(repo.repository.quietWindowFor).mockResolvedValueOnce(window);
+      jest.mocked(repo.repository.quietWindowFor).mockResolvedValue(window);
       const read = jest.fn(async () => {
         if (crossing === 'template lookup') now = start;
         return TEMPLATE;
@@ -522,7 +587,7 @@ describe('quiet hours are re-checked at the moment of sending', () => {
 
       await current.sendOne(claimed);
 
-      expect(repo.repository.quietWindowFor).toHaveBeenCalledTimes(1);
+      expect(repo.repository.quietWindowFor).toHaveBeenCalledTimes(2);
       expect(repo.repository.quietWindowFor).toHaveBeenCalledWith(
         claimed.organizationId,
         claimed.userId,
@@ -655,6 +720,7 @@ describe('claim admission and abandonment', () => {
 
   it.each([
     ['expiry', 'quiet window'],
+    ['takeover', 'quiet window refresh'],
     ['takeover', 'fallback template'],
     ['renewal failure', 'fallback template'],
     ['foreign tenant', 'quiet window'],
@@ -667,8 +733,10 @@ describe('claim admission and abandonment', () => {
     const leaseMs = options.leaseSeconds * 1000;
     const delayMs = scenario === 'expiry' ? leaseMs : leaseMs - 1;
     const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, delayMs));
-    if (lookup === 'quiet window') {
-      jest.mocked(repo.repository.quietWindowFor).mockImplementationOnce(async () => {
+    if (lookup === 'quiet window' || lookup === 'quiet window refresh') {
+      const preference = jest.mocked(repo.repository.quietWindowFor);
+      if (lookup === 'quiet window refresh') preference.mockResolvedValueOnce(null);
+      preference.mockImplementationOnce(async () => {
         await delay();
         return null;
       });

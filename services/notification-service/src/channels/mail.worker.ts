@@ -74,7 +74,8 @@ export const MAIL_ERROR_CLASSES = {
  *      catalogue. The delivery cites `(templateKey, version)`, and rendering
  *      from anything else would make that citation a lie the moment the
  *      catalogue moved on.
- *   3. **renews the lease, rechecks quiet hours, sends, then records.** A row marked sent
+ *   3. **refreshes preferences, renews the lease, checks quiet hours, then sends
+ *      and records.** A row marked sent
  *      before the send is a message this platform claims to have delivered
  *      without evidence. The cost of this order is stated in `claimSendable` —
  *      a crash between the two sends the message twice.
@@ -206,13 +207,8 @@ export class MailWorker implements OnApplicationShutdown {
     const now = this.options.now?.() ?? new Date();
 
     // 1 — is this person asleep?
-    let window: QuietWindow | null;
-    try {
-      window = await this.repository.quietWindowFor(delivery.organizationId, delivery.userId);
-    } catch {
-      // Only a successful read can establish that no window is configured.
-      return this.deferUnavailableLookup(delivery, 'quiet window');
-    }
+    const window = await this.readQuietWindowOrDefer(delivery);
+    if (window === undefined) return;
     const quiet = applyQuietHours(now, delivery.severity, window);
     if (quiet.deferred && quiet.scheduledFor) {
       return this.deferForQuietHours(delivery, quiet.scheduledFor);
@@ -261,6 +257,11 @@ export class MailWorker implements OnApplicationShutdown {
       return;
     }
 
+    // The recipient may have changed preferences while the template was loading.
+    // Finish this read before renewal so the claim check covers its latency too.
+    const refreshedWindow = await this.readQuietWindowOrDefer(delivery);
+    if (refreshedWindow === undefined) return;
+
     // The lookups can consume almost the entire lease. Budget from before
     // renewal so a slow acknowledgement cannot admit a stale send either.
     const renewalStarted = performance.now();
@@ -279,10 +280,9 @@ export class MailWorker implements OnApplicationShutdown {
       return;
     }
 
-    // Template loading or claim renewal may have crossed the window start.
-    // Reuse the resolved preference so no further I/O separates this check from SMTP.
+    // Renewal itself can cross a window boundary. Check the clock just before SMTP.
     const sendTime = this.options.now?.() ?? new Date();
-    const beforeSend = applyQuietHours(sendTime, delivery.severity, window);
+    const beforeSend = applyQuietHours(sendTime, delivery.severity, refreshedWindow);
     if (beforeSend.deferred && beforeSend.scheduledFor) {
       return this.deferForQuietHours(delivery, beforeSend.scheduledFor);
     }
@@ -370,6 +370,20 @@ export class MailWorker implements OnApplicationShutdown {
             })
         : undefined,
     });
+  }
+
+  /** null means no window is configured. On a failed read, defer and return undefined. */
+  private async readQuietWindowOrDefer(
+    delivery: SendableDelivery,
+  ): Promise<QuietWindow | null | undefined> {
+    try {
+      return await workerOperation(() =>
+        this.repository.quietWindowFor(delivery.organizationId, delivery.userId),
+      );
+    } catch {
+      await this.deferUnavailableLookup(delivery, 'quiet window');
+      return undefined;
+    }
   }
 
   private async deferForQuietHours(delivery: SendableDelivery, scheduledFor: Date): Promise<void> {
