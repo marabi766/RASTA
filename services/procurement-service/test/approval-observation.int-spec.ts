@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
+import { PROCUREMENT_APPROVAL_EVENTS, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
 import http from 'supertest';
@@ -7,6 +7,8 @@ import { ulid } from 'ulid';
 import type { ProcurementEnv } from '../src/config/env';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { createEnqueueDecisionAudit } from '../src/purchase-order/approval-decision-audit';
+import { createRecordApprovalDecision } from '../src/purchase-order/approval-decision-store';
 import type { ApprovalObservationRepository } from '../src/purchase-order/approval-observation';
 import { createApprovalObservationRepository } from '../src/purchase-order/approval-observation.repository';
 import { recordApprovalRequest } from '../src/purchase-order/approval-request';
@@ -130,7 +132,11 @@ describe('observation guards', () => {
       /JOIN rfq f[\s\S]*JOIN purchase_order_approval_request r[\s\S]*FOR SHARE OF f, r/,
     );
     expect(sql[3]).not.toMatch(/current_step_order|PENDING/);
+    expect(sql[3]).toContain('r.organization_id = o.organization_id');
+    expect(sql[3]).toContain('r.id = o.approval_id AND r.rfq_id = o.rfq_id');
     expect(write).toHaveBeenCalledTimes(1);
+    const [insert] = write.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    expect(insert.join('?')).toContain('ON CONFLICT (approval_id, key_hash) DO NOTHING');
     expect(write.mock.calls[0]).toContain(createHash('sha256').update(scope.key).digest('hex'));
     expectNotDisclosed(write.mock.calls, [unitPriceMinor]);
     expectNotDisclosed([query.mock.calls, write.mock.calls], [scope.key]);
@@ -191,6 +197,7 @@ describe('observation guards', () => {
 const SUBMISSION_WINDOW_MS = 5000;
 const POLL_MS = 50;
 const nextStepOrder = 2;
+const protectedHistory = /Code: `(?:23514|42501)`/;
 
 async function pending(h: RfqHarness): Promise<ApprovalDetail> {
   const { prisma, app } = h.api;
@@ -342,6 +349,34 @@ describe('PostgreSQL approval observations', () => {
     expect(original[0]?.correlationId).toBe(winner?.correlationId);
     expect(original[0]?.observedAt).toBeInstanceOf(Date);
 
+    // Probe the database independently of appendOnce's validation and ON CONFLICT.
+    const db = prisma.client;
+    const copy = (buyer: string, rfq: string, reviewKey: string) => db.$executeRaw`
+      INSERT INTO purchase_order_approval_observation
+        (organization_id, rfq_id, approval_id, key_hash, authority_organization_id,
+         actor, roles, step_order, step_role, terms_hash, observed_at, request_id, correlation_id)
+      SELECT ${buyer}, ${rfq}, approval_id, ${createHash('sha256').update(reviewKey).digest('hex')},
+        authority_organization_id, actor, roles, step_order, step_role, terms_hash,
+        clock_timestamp(), ${randomUUID()}, ${randomUUID()}
+      FROM purchase_order_approval_observation
+      WHERE organization_id = ${terms.organizationId} AND rfq_id = ${terms.rfqId}
+        AND approval_id = ${approvalId}`;
+    await expect(copy(terms.organizationId, terms.rfqId, scope.key)).rejects.toThrow(
+      /Code: `23505`/,
+    );
+    await expect(copy(newOrganizationId(), terms.rfqId, key())).rejects.toThrow(/Code: `23503`/);
+    await expect(copy(terms.organizationId, 'RFQ_' + ulid(), key())).rejects.toThrow(
+      /Code: `23503`/,
+    );
+    await expect(db.$executeRaw`
+      UPDATE purchase_order_approval_observation SET request_id = ${randomUUID()}
+      WHERE organization_id = ${terms.organizationId} AND rfq_id = ${terms.rfqId}
+        AND approval_id = ${approvalId}`).rejects.toThrow(protectedHistory);
+    await expect(db.$executeRaw`
+      DELETE FROM purchase_order_approval_observation
+      WHERE organization_id = ${terms.organizationId} AND rfq_id = ${terms.rfqId}
+        AND approval_id = ${approvalId}`).rejects.toThrow(protectedHistory);
+
     for (const changed of [
       { ...scope, actor: { ...reviewer, userId: 'USR_OTHER' } },
       { ...scope, actor: { ...reviewer, subject: 'other' } },
@@ -369,7 +404,7 @@ describe('PostgreSQL approval observations', () => {
     await expect(audits()).resolves.toEqual(original);
   });
 
-  it('recovers the original step after advancement and refuses a stale new review', async () => {
+  it('rejects direct advancement and replays only the original review after a recorded decision', async () => {
     const detail = await pending(h);
     const { approvalId, terms } = detail;
     const { prisma } = h.api;
@@ -379,13 +414,73 @@ describe('PostgreSQL approval observations', () => {
     await runWithContext(caller, async () => {
       const original = await prisma.transaction((tx) => repo.appendOnce(tx, scope, detail, caller));
       expect(original).toHaveLength(1);
-      // Requires the transition-capable request schema. Never disable history guards.
-      expect(
-        await prisma.client.$executeRaw`UPDATE purchase_order_approval_request
+      await expect(prisma.client.$executeRaw`UPDATE purchase_order_approval_request
         SET current_step_order = ${nextStepOrder} WHERE organization_id = ${terms.organizationId}
         AND rfq_id = ${terms.rfqId} AND id = ${approvalId} AND status = 'PENDING'
-        AND current_step_order = ${step.stepOrder}`,
-      ).toBe(1);
+        AND current_step_order = ${step.stepOrder}`).rejects.toThrow(protectedHistory);
+
+      const { organizationId, rfqId } = terms;
+      const decisionCaller = context(scope);
+      const record = createRecordApprovalDecision();
+      const enqueue = createEnqueueDecisionAudit(h.api.app.get<ProcurementEnv>(ENV));
+      await runWithContext(decisionCaller, () =>
+        prisma.transaction(async (tx) => {
+          const locked = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM rfq WHERE organization_id = ${organizationId} AND id = ${rfqId}
+              AND status = 'EVALUATED' AND version = ${terms.rfqVersion} FOR UPDATE`;
+          expect(locked).toEqual([{ id: rfqId }]);
+          const decidedAt = (await h.clock.now(tx)).toISOString();
+          const target = {
+            id: approvalId,
+            organizationId,
+            rfqId,
+            authorityOrganizationId,
+            roles: scope.roles,
+            actor: scope.actor,
+            currentStepOrder: detail.currentStepOrder,
+          };
+          const decision = { stepOrder: step.stepOrder, decision: 'APPROVED', decidedAt } as const;
+          const changed = await record(tx, target, {
+            status: 'PENDING',
+            currentStepOrder: nextStepOrder,
+            step: { ...decision, actor: scope.actor, reason: null },
+          });
+          expect(changed).toBe(1);
+          await enqueue(tx, {
+            ...decision,
+            organizationId,
+            rfqId,
+            approvalId,
+            authorityOrganizationId,
+            actorId: scope.actor.userId,
+            requestId: decisionCaller.requestId,
+            correlationId: decisionCaller.correlationId,
+          });
+        }),
+      );
+      await expect(prisma.client.$queryRaw`
+        SELECT r.current_step_order, d.decision
+        FROM purchase_order_approval_request r
+        JOIN purchase_order_approval_decision d ON d.organization_id = r.organization_id
+          AND d.rfq_id = r.rfq_id AND d.approval_id = r.id
+        WHERE r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId}
+          AND r.id = ${approvalId} AND r.status = 'PENDING' AND d.step_order = ${step.stepOrder}
+          AND d.request_id = ${decisionCaller.requestId}`).resolves.toEqual([
+        { current_step_order: nextStepOrder, decision: 'APPROVED' },
+      ]);
+      const events = await h.events(
+        organizationId,
+        PROCUREMENT_APPROVAL_EVENTS.PURCHASE_ORDER_APPROVAL_ACTION,
+      );
+      expect(events.filter((event) => event.action === 'DECIDED')).toEqual([
+        expect.objectContaining({
+          approvalId,
+          rfqId,
+          stepOrder: step.stepOrder,
+          decision: 'APPROVED',
+          requestId: decisionCaller.requestId,
+        }),
+      ]);
       await expect(repo.read(scope)).resolves.toEqual(original);
       await expect(
         prisma.transaction((tx) => repo.appendOnce(tx, { ...scope, key: key() }, detail, caller)),
