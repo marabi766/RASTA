@@ -57,7 +57,7 @@ import {
   type RefundSource,
 } from './payment-replay';
 import { REFUND_MARKERS } from './payment-reconciliation.decision';
-import type { ListPaymentsQuery, TopUpDto } from './dto';
+import type { ListPaymentsQuery, RefundJournalStatus, TopUpDto } from './dto';
 import {
   TerminalRefusalError,
   type IdempotentAnswer,
@@ -1735,8 +1735,51 @@ export class PaymentService {
     }
   }
 
-  async get(intentId: string): Promise<PaymentIntent> {
-    return this.ownIntent(intentId);
+  async get(intentId: string): Promise<{
+    intent: PaymentIntent;
+    refundJournal: RefundJournalStatus;
+  }> {
+    const intent = await this.ownIntent(intentId);
+    const refundJournal = intent.status === 'REFUNDED' ? await this.refundJournal(intent) : null;
+    return { intent, refundJournal };
+  }
+
+  // ADR-064. A provider outcome alone cannot attest to a ledger reversal.
+  private async refundJournal(intent: PaymentIntent): Promise<NonNullable<RefundJournalStatus>> {
+    if (
+      !intent.capturedAt ||
+      !intent.refundedAt ||
+      intent.failedAt !== null ||
+      intent.createdAt > intent.capturedAt ||
+      intent.capturedAt > intent.refundedAt ||
+      !isMockReference(intent.id, intent.providerReference)
+    )
+      return 'UNVERIFIED';
+
+    const wallet = await this.prisma.client.wallet.findUnique({
+      where: { id: intent.walletId, organizationId: intent.organizationId },
+      select: { id: true, organizationId: true, currency: true, ledgerAccountId: true },
+    });
+    if (!wallet) return 'UNVERIFIED';
+    const platformId = this.ledger.ownerOf('PAYMENT_CLEARING', intent.organizationId);
+    try {
+      assertTopUpOutcome(intent, { providerReference: intent.providerReference });
+      const { reversalJournalId } = await captureEvidence(
+        this.prisma.client,
+        wallet,
+        intent,
+        this.provider,
+        platformId,
+        'REFUNDED',
+      );
+      return reversalJournalId ? 'POSTED' : 'UNVERIFIED';
+    } catch (error) {
+      // Inconsistent evidence blocks replay, but the owner may still read the intent.
+      if (error instanceof RastaError && error.code === ERROR_CODES.INTERNAL_ERROR) {
+        return 'UNVERIFIED';
+      }
+      throw error;
+    }
   }
 
   /**

@@ -233,6 +233,50 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .set('authorization', asOrg(organization))
       .expect(200);
 
+  it('verifies one owned reversal after a simulated refund, replay and repeated reads', async () => {
+    const first = await topUp(id('verified-top-up'));
+    const { paymentIntentId, journalId, transactionId } = first.body;
+    expect(first.body).toMatchObject({ status: 'CAPTURED', simulated: true });
+    const key = id('verified-refund');
+    const asked = provider.asked;
+    const refund = () =>
+      request(http)
+        .post(`/v1/payment-intents/${paymentIntentId}/refund`)
+        .set('authorization', asPlatform())
+        .set('idempotency-key', key)
+        .send({ reason: 'sample refund' })
+        .expect(200);
+    const { body } = await refund();
+    expect(body).toMatchObject({ simulated: true, reversalJournalId: expect.any(String) });
+    const check = async (): Promise<void> => {
+      const detail = await intentOf(paymentIntentId);
+      expect(detail.body).toMatchObject({
+        id: paymentIntentId,
+        status: 'REFUNDED',
+        refundJournal: 'POSTED',
+        amountMinor: '4000',
+      });
+      expect(detail.text).not.toContain(journalId);
+      expect(detail.text).not.toContain(body.reversalJournalId);
+      expect(detail.text).not.toContain('sample refund');
+    };
+    await check();
+    expect((await refund()).body).toEqual(body);
+    await check();
+    await request(http)
+      .get(`/v1/payment-intents/${paymentIntentId}`)
+      .set('authorization', asPlatform(foreignOrg))
+      .expect(404);
+    expect(provider.asked).toBe(asked + 1);
+    const reversals = await runUnscoped('verify the test tenant’s reversal after replay', () =>
+      harness.prisma.client.journal.findMany({
+        where: { organizationId: org, transactionId, journalType: 'REVERSAL' },
+        select: { id: true, reversesId: true },
+      }),
+    );
+    expect(reversals).toEqual([{ id: body.reversalJournalId, reversesId: journalId }]);
+  });
+
   it('preserves both historical snapshots after another credit on the same wallet', async () => {
     const firstKey = id('first-credit');
     const nextKey = id('next-credit');
