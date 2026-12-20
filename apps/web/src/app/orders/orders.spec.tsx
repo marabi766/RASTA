@@ -252,6 +252,29 @@ describe('recorded times on the buyer’s order', () => {
   };
   const summary = () => within(screen.getByRole('region', { name: 'وضعیت سفارش' }));
 
+  it('uses the displayed order identifier as the buyer receipt form target', () => {
+    renderDetail({ ...dispatched, availableActions: ['CONFIRM_RECEIPT'] }, true);
+
+    const displayedOrder = summary().getByText(dispatched.id);
+    expect(displayedOrder).toBeVisible();
+    expect(summary().getByText('TRACK-SAMPLE')).toBeVisible();
+
+    const receipt = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+    const target = new URL(receipt.action);
+    expect(target.pathname).toBe(`/orders/${displayedOrder.textContent}`);
+
+    const submittedValues = Array.from(new FormData(receipt).values());
+    const lineIdentifiers = dispatched.lines.flatMap(({ id, productId, offerId }) => [
+      id,
+      productId,
+      offerId,
+    ]);
+    for (const identifier of ['TRACK-SAMPLE', ...lineIdentifiers]) {
+      expect(receipt.action).not.toContain(identifier);
+      expect(submittedValues).not.toContain(identifier);
+    }
+  });
+
   it('keeps tracking, receipt and completion distinct as the same order progresses', () => {
     const { rerender } = renderDetail(dispatched, true);
     const dispatch = '۱۴۰۵/۰۶/۳۰ ۱۱:۳۰';
