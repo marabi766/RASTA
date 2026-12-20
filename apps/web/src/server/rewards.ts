@@ -459,7 +459,10 @@ export async function fetchMyRewards(
       pair.length !== 2)
   )
     return { kind: 'INVALID_HISTORY' };
-  if (review !== undefined && (!purchases || detail !== undefined || comparison === 'INVALID'))
+  if (
+    review !== undefined &&
+    (!purchases || typeof review !== 'string' || comparison === 'INVALID')
+  )
     return { kind: 'INVALID_HISTORY' };
   if (discrepancy !== undefined && (!purchases || !isPurchaseDiscrepancy(discrepancy)))
     return { kind: 'INVALID_HISTORY' };
@@ -515,23 +518,33 @@ export async function fetchMyRewards(
     },
   );
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
+  // The detail and its refresh reference must not travel between review batches.
+  const detailScope =
+    review === undefined
+      ? purpose
+      : 'reward-reviewed-purchase:' + JSON.stringify([owner.userId.value, purpose, review]);
+  // Validate both user-supplied links before any history read or retry link.
+  const requestedLink =
+    detail !== undefined && purchases && verifyPayload(session, detailScope, detail, purchaseLink);
+  if (detail !== undefined && !requestedLink) return { kind: 'INVALID_HISTORY' };
+  const reversalScope =
+    'reward-reversal-comparison:' + JSON.stringify([owner.userId.value, detail]);
+  let previousReversal: z.infer<typeof purchaseReversal> | undefined;
+  if (reversalRef !== undefined) {
+    const ref = verifyPayload(session, reversalScope, reversalRef, comparisonReference);
+    if (!ref) return { kind: 'INVALID_HISTORY' };
+    const snapshot = open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reversalSnapshot);
+    if (!snapshot) return { kind: 'INVALID_HISTORY' };
+    previousReversal = snapshot.reversal;
+  }
   const readDetail = async (
     token: string | string[],
     comparedIds?: Set<string>,
+    reviewedRows?: readonly { id: string; sourceReference: unknown }[],
   ): Promise<HistoryRead> => {
-    const link = purchases && verifyPayload(session, purpose, token, purchaseLink);
+    const link =
+      token === detail ? requestedLink : verifyPayload(session, detailScope, token, purchaseLink);
     if (!link) return { kind: 'INVALID_HISTORY' };
-    // Bind to the exact signed selection (including its return filters) and buyer.
-    // Verification never extends the original detail link or authorizes another read.
-    const scope = 'reward-reversal-comparison:' + JSON.stringify([owner.userId.value, token]);
-    let previousReversal: z.infer<typeof purchaseReversal> | undefined;
-    if (reversalRef !== undefined) {
-      const ref = verifyPayload(session, scope, reversalRef, comparisonReference);
-      if (!ref) return { kind: 'INVALID_HISTORY' };
-      const snapshot = open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reversalSnapshot);
-      if (!snapshot) return { kind: 'INVALID_HISTORY' };
-      previousReversal = snapshot.reversal;
-    }
     const detailSchema = z
       .object({
         ...owner,
@@ -618,6 +631,19 @@ export async function fetchMyRewards(
     if (result.kind !== 'OK') return result;
     const { totalPoints, grossPoints, outstandingRuleCount, outstandingPoints, grants } =
       result.data;
+    // Detail may include grants outside the filters. Every visible grant must
+    // still be on exactly the purchase to which the history assigned it.
+    if (reviewedRows) {
+      const anchor = reviewedRows.find(({ id }) => id === link.grantId);
+      const ids = new Set(grants.map(({ id }) => id));
+      if (
+        reviewedRows.some(
+          ({ id, sourceReference }) =>
+            ids.has(id) !== (anchor?.sourceReference === sourceReference),
+        )
+      )
+        return { kind: 'INVALID_HISTORY' };
+    }
     // Filtered history signs the one grant for this rule on this purchase.
     // The rule filter itself may refer to a grant on another page.
     const selectedGrant = selected ? grants.find(({ id }) => id === link.grantId) : undefined;
@@ -640,7 +666,7 @@ export async function fetchMyRewards(
         rewards,
         ...(detail !== undefined &&
           result.data.reversal && {
-            reversalRef: signReversal(session, scope, result.data.reversal),
+            reversalRef: signReversal(session, reversalScope, result.data.reversal),
           }),
         purchaseGroups: [
           {
@@ -672,7 +698,8 @@ export async function fetchMyRewards(
       },
     };
   };
-  if (detail !== undefined) return readDetail(detail);
+  // A reviewed detail must also match the current signed history page.
+  if (detail !== undefined && review === undefined) return readDetail(detail);
   const schema = z
     .object({
       balance: z
@@ -899,19 +926,39 @@ export async function fetchMyRewards(
     outstandingPurchases,
     outstandingSummary,
   } = result.data;
-  const purchaseGroups = purchaseSummary ? groupPurchases(session, purpose, rewards) : [];
+  // Both comparisons and reviews depend on ordered purchase membership, even
+  // when the same grant IDs appear in the same order after a regrouping.
+  const snapshot =
+    purchaseSummary && rewards.length
+      ? createHash('sha256')
+          .update(
+            JSON.stringify([
+              owner.userId.value,
+              purpose,
+              rewards.map(({ id, sourceReference }) => [id, sourceReference]),
+            ]),
+          )
+          .digest('base64url')
+      : undefined;
+  const reviewScope = 'reward-reversal-review:' + snapshot;
+  const selection =
+    review === undefined ? { start: 0 } : verifyPayload(session, reviewScope, review, reviewLink);
+  if (!selection || (review !== undefined && !snapshot)) return { kind: 'INVALID_HISTORY' };
+  const purchaseGroups = purchaseSummary ? groupPurchases(session, detailScope, rewards) : [];
+  if (review !== undefined && selection.start >= purchaseGroups.length)
+    return { kind: 'INVALID_HISTORY' };
+  if (detail !== undefined && requestedLink) {
+    // Outstanding purchases may be outside the visible history window.
+    if (
+      !rewards.some(({ id }) => id === requestedLink.grantId) &&
+      !outstandingPurchases?.some(({ matchedGrantId }) => matchedGrantId === requestedLink.grantId)
+    )
+      return { kind: 'INVALID_HISTORY' };
+    return readDetail(detail, undefined, rewards);
+  }
   let purchaseComparison: PurchaseComparison | undefined;
   if (purchaseGroups.length >= 2 && comparison !== 'INVALID') {
-    // Bind positions to this buyer, filters and ordered grouping. Only positions
-    // leave the server. Validate both choices before either detail request.
-    const snapshot = JSON.stringify([
-      owner.userId.value,
-      purpose,
-      rewards.map(({ id, sourceReference }) => [id, sourceReference]),
-    ]);
-    // Hash the full page once, regardless of how many choices are signed.
-    const scope =
-      'reward-purchase-pair:' + createHash('sha256').update(snapshot).digest('base64url');
+    const scope = 'reward-purchase-pair:' + snapshot;
     const options = purchaseGroups.map((_, index) =>
       signPayload(session, scope, { index }, purchaseLinkSeconds),
     );
@@ -947,21 +994,21 @@ export async function fetchMyRewards(
   let reversalReview: ReversalReview | undefined;
   if (purchaseGroups.length) {
     // Bind the batch to this ordered page and its filters. Only the position is readable.
-    const scope =
-      'reward-reversal-review:' + JSON.stringify([purpose, rewards.map(({ id }) => id)]);
     const sign = (start: number): string =>
-      signPayload(session, scope, { start }, purchaseLinkSeconds);
-    const selection =
-      review === undefined ? { start: 0 } : verifyPayload(session, scope, review, reviewLink);
-    if (!selection || selection.start >= purchaseGroups.length) return { kind: 'INVALID_HISTORY' };
+      signPayload(session, reviewScope, { start }, purchaseLinkSeconds);
     const { start } = selection;
     const batch = purchaseGroups.slice(start, start + reviewBatchSize);
     reversalReview = { start, size: batch.length, token: sign(start) };
     if (review !== undefined) {
+      const ids = new Set<string>();
       const reads = await Promise.all(
-        batch.map(({ detailToken }) => (detailToken ? readDetail(detailToken) : undefined)),
+        batch.map(({ detailToken }) =>
+          detailToken ? readDetail(detailToken, ids, rewards) : undefined,
+        ),
       );
       if (reads.some((read) => read?.kind === 'FORBIDDEN')) return { kind: 'FORBIDDEN' };
+      if (reads.some((read) => read?.kind === 'INVALID_HISTORY'))
+        return { kind: 'INVALID_HISTORY' };
       reversalReview = {
         ...reversalReview,
         ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
@@ -973,7 +1020,7 @@ export async function fetchMyRewards(
         ),
       };
     }
-  } else if (review !== undefined) return { kind: 'INVALID_HISTORY' };
+  }
   return {
     kind: 'OK',
     data: {
@@ -1004,7 +1051,13 @@ export async function fetchMyRewards(
                   matchedGrantId && purchaseToken(session, matchedGrantId, purpose);
                 return {
                   ...row,
-                  ...(detailToken && { detailToken }),
+                  ...(matchedGrantId &&
+                    detailToken && {
+                      detailToken:
+                        review === undefined
+                          ? detailToken
+                          : purchaseToken(session, matchedGrantId, detailScope),
+                    }),
                   recheckToken: signPayload(
                     session,
                     recheckPurpose,
