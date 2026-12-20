@@ -29,6 +29,10 @@ describe('purchase reversal review boundary', () => {
       query: { reservationPointMismatchOnly: true },
       invalid: { reservationPointMismatchOnly: 'false' },
     },
+    {
+      query: { missingReservationDetailOnly: true },
+      invalid: { missingReservationDetailOnly: 'false' },
+    },
   ])('restricts $query to tenant SYSTEM review', async ({ query, invalid }) => {
     const db = { $queryRaw: jest.fn().mockResolvedValue([]) };
     await asActor({ organizationId: buyer }, async () => {
@@ -351,8 +355,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await tx.$executeRaw`
         INSERT INTO pg_temp.reward_purchase_reservation_detail
           (organization_id, trigger_event, source_reference, rule_id, points, period_key)
-        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'global', 5, '2026-01'),
-               (${buyer}, 'ORDER_COMPLETED', ${order}, 'local', 3, '2026-01'),
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'local', 3, '2026-01'),
                (${foreign}, 'ORDER_COMPLETED', ${order}, 'global', 3, '2026-01')
       `;
       const totals = {
@@ -387,7 +390,6 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           },
         ],
       };
-      const before = await writes(tx);
       const filter = { reservationPointMismatchOnly: true, limit: 1 };
       const page = {
         items: [
@@ -401,6 +403,18 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           },
         ],
       };
+      // The local rule differs. Only the foreign tenant has global detail.
+      const both = { ...filter, missingReservationDetailOnly: true };
+      const beforeRepair = await writes(tx);
+      await expect(applications(tx, buyer, both)).resolves.toStrictEqual(page);
+      expect(await writes(tx)).toBe(beforeRepair);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'global', 5, '2026-01')
+      `;
+      const before = await writes(tx);
+      await expect(applications(tx, buyer, both)).resolves.toStrictEqual({ items: [] });
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual(page);
       await expect(applications(tx, foreign, filter)).resolves.toStrictEqual({ items: [] });
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual(page);
@@ -520,6 +534,10 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const beforePartial = await writes(tx);
       const mismatch = { reservationPointMismatchOnly: true };
       const mismatched = scenario.label === 'mismatched';
+      const missing = { missingReservationDetailOnly: true };
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({
+        items: scenario.points === null ? [application] : [],
+      });
       await expect(applications(tx, buyer, mismatch)).resolves.toStrictEqual({
         items: mismatched ? [application] : [],
       });
@@ -578,6 +596,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       `;
       const after = await writes(tx);
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [] });
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({
+        items: scenario.points === null ? [full] : [],
+      });
       await expect(applications(tx, buyer, mismatch)).resolves.toStrictEqual({
         items: mismatched ? [full] : [],
       });
@@ -1048,6 +1069,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         WHERE organization_id = ${buyer} AND id = ${replayId}
       `;
       const afterReplay = await writes(tx);
+      const missing = { missingReservationDetailOnly: true, limit: 1 };
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({ items: [second] });
       await expect(applications(tx, buyer, { outstandingOnly: true })).resolves.toStrictEqual({
         items: [second, last],
       });
@@ -1059,6 +1082,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         VALUES (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${mixed.orderId}, 3, false, 0, NULL, 'IRR', 'member-a')
       `;
       const afterGrant = await writes(tx);
+      const missingPage = { items: [second], nextCursor: full.settlementId };
+      const nextMissing = { ...missing, cursor: full.settlementId };
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual(missingPage);
+      await expect(applications(tx, buyer, nextMissing)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual(missingPage);
+      await expect(applications(tx, buyer, { ...missing, ...filter })).resolves.toStrictEqual({
+        items: [second],
+      });
+      await expect(applications(tx, foreign, missing)).resolves.toStrictEqual({ items: [] });
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [second] });
       const mismatches = { reservationPointMismatchOnly: true, limit: 1 };
       await expect(applications(tx, buyer, mismatches)).resolves.toStrictEqual({ items: [] });
@@ -1075,10 +1107,30 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         INSERT INTO pg_temp.reward_purchase_reservation_detail
           (organization_id, trigger_event, source_reference, rule_id, points, period_key)
         VALUES (${foreign}, 'ORDER_COMPLETED', ${partial.orderId}, 'global', 4, '2026-01'),
-               (${buyer}, 'ORDER_COMPLETED', ${full.orderId}, 'global', 2, '2026-01'),
-               (${buyer}, 'ORDER_COMPLETED', ${mixed.orderId}, 'global', 4, '2026-01')
+               (${buyer}, 'ORDER_COMPLETED', ${full.orderId}, 'global', 2, '2026-01')
+      `;
+      // Supplying detail removes the full reversal even when the points differ.
+      // Its cursor can still advance to the partial reversal.
+      const afterDetail = await writes(tx);
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, nextMissing)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, mismatches)).resolves.toStrictEqual({ items: [second] });
+      await expect(applications(tx, buyer, { ...missing, ...mismatches })).resolves.toStrictEqual({
+        items: [],
+      });
+      expect(await writes(tx)).toBe(afterDetail);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${mixed.orderId}, 'global', 4, '2026-01')
       `;
       const beforePages = await writes(tx);
+      await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({ items: [] });
+      await expect(
+        applications(tx, buyer, { missingReservationDetailOnly: false }),
+      ).resolves.toStrictEqual({
+        items: [first, second, last],
+      });
       await expect(applications(tx, buyer, mismatches)).resolves.toStrictEqual({
         items: [second],
         nextCursor: full.settlementId,
