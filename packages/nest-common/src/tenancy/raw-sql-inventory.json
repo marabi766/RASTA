@@ -2646,6 +2646,34 @@
     "decision": "platform-wide: FU-234 operator backfill gives legacy order rows of every tenant a hold deadline and records each in its tenant's append-only audit row with the operator and ticket (organization_id copied from the order)"
   },
   {
+    "file": "services/notification-service/src/api/in-app.repository.ts",
+    "line": 241,
+    "hash": "3bc07bc1afe0608be4df3e5575cdff52dbc158f1ddf379bc72be94e3c9828bd9",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/notification-service/src/api/in-app.repository.ts",
+    "line": 269,
+    "hash": "bfbec34e2fd976b060cb2e46da487f072c4dca07f2ff9a1c0d2717bc0ef4b3e8",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/notification-service/src/api/in-app.repository.ts",
+    "line": 296,
+    "hash": "8d0c2e6936890c6f4cb63205cb0debdc5a6921878e92866366aa47fdcffe41d6",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/notification-service/src/api/in-app.repository.ts",
+    "line": 409,
+    "hash": "2ba1d0bf6e0b98e7bf37daa488e8fbec5ee369df95e2dadd612eec90ba23f706",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
     "file": "services/notification-service/src/notification/notification.repository.ts",
     "line": 159,
     "hash": "fb249fe3dac5b48761658d7b5fd36538feab40572abb5c8babba21f5db3b29c1",
