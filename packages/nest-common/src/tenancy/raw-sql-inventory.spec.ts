@@ -119,6 +119,66 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
+describe('asset insurance', () => {
+  const insurance = 'services/asset-service/src/insurance/';
+
+  it.each([
+    {
+      name: 'claim.service.ts',
+      count: 1,
+      record: 'id = ${claimId}',
+      tenant: 'organization_id = ${asset.organizationId}',
+      lock: 'FOR UPDATE',
+    },
+    {
+      name: 'insurance.service.ts',
+      count: 2,
+      record: 'id = ${id}',
+      tenant: 'organization_id = ${organizationId}',
+      lock: 'FOR SHARE',
+    },
+  ])(
+    'requires tenant, asset and record bindings on the transaction locks in $name',
+    ({ name, count, record, tenant, lock }) => {
+      const file = insurance + name;
+      const source = readFileSync(join(root, file), 'utf8');
+      const reviewed = inventory.filter((row) => row.file === file);
+      expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+      expect(reviewed.map((row) => row.decision)).toEqual(
+        Array(count).fill('has bound organization predicate'),
+      );
+
+      // The policy and inspection locks must each lose their own review.
+      for (const [guard, replacement] of [
+        [tenant, 'TRUE'],
+        [tenant, 'organization_id = ${assetId}'],
+        ['asset_id = ${assetId}', 'TRUE'],
+        [record, 'TRUE'],
+        [lock, ''],
+        ['tx.$queryRaw', 'this.repository.client.$queryRaw'],
+      ] as const) {
+        const changed = sites(source.replaceAll(guard, replacement), file);
+        expect(changed).toHaveLength(count);
+        expect(unclassified(changed, reviewed)).toEqual(changed);
+      }
+    },
+  );
+
+  it('does not authorize SQL execution through either expiry sweep mock reference', () => {
+    const file = insurance + 'insurance.service.spec.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    expect(reviewed).toHaveLength(2);
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    for (const reference of ['tx.$queryRaw', 'tx?.$queryRaw']) {
+      const changed = source.replace(reference, reference + '(sql)');
+      expect(unclassified(sites(changed, file), reviewed)).toHaveLength(1);
+    }
+  });
+});
 describe('economic purchase rewards', () => {
   const reward = 'services/economic-service/src/reward/';
   const bound = 'has bound organization predicate';
