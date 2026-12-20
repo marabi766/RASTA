@@ -153,10 +153,12 @@ const evaluationLookup = z.object({
   evaluationRef,
   evaluatedAt: z.iso.datetime({ precision: 3 }),
 });
-const recheckLink = evaluationLookup.extend({
+const recheckPage = z.object({
   limit: z.int().min(1).max(EXPANDED_GRANT_LIMIT).optional(),
   outstandingCursor: z.string().optional(),
 });
+const recheckLink = recheckPage.extend(evaluationLookup.shape);
+const postedRecheckLink = recheckPage.extend({ detail: z.string() });
 
 function rewardOwner(session: WebSession): {
   organizationId: z.ZodLiteral<string>;
@@ -204,9 +206,11 @@ export async function recheckPurchase(
   session: WebSession,
   token: unknown,
 ): Promise<LookupResult & { limit?: string; outstandingCursor?: string }> {
-  const link = verifyPayload(session, recheckPurpose, token, recheckLink);
+  const link =
+    verifyPayload(session, recheckPurpose, token, recheckLink) ??
+    verifyPayload(session, recheckPurpose, token, postedRecheckLink);
   if (!link) return { lookup: 'stale' };
-  const { limit, outstandingCursor, evaluationRef, evaluatedAt } = link;
+  const { limit, outstandingCursor } = link;
   // The page link may expire before the form. Keep its original signature and expiry.
   if (
     outstandingCursor !== undefined &&
@@ -214,12 +218,19 @@ export async function recheckPurchase(
   ) {
     return { lookup: 'stale' };
   }
-  const result = await readPurchaseLookup(session, { evaluationRef, evaluatedAt });
-  return {
-    ...result,
+  const page = {
     ...(limit !== undefined && { limit: String(limit) }),
     ...(outstandingCursor !== undefined && { outstandingCursor }),
   };
+  if ('detail' in link) {
+    // The detail GET resolves all current grants from one owned grant. Keep its original expiry.
+    if (!verifyPayload(session, purchasePurpose, link.detail, purchaseLink))
+      return { lookup: 'stale' };
+    if (!rewardOwner(session)) return { lookup: 'unavailable' };
+    return { ...page, detail: link.detail };
+  }
+  const { evaluationRef, evaluatedAt } = link;
+  return { ...page, ...(await readPurchaseLookup(session, { evaluationRef, evaluatedAt })) };
 }
 
 async function readPurchaseLookup(
@@ -612,24 +623,25 @@ export async function fetchMyRewards(
       ...(outstandingPurchases
         ? {
             outstandingPurchases: outstandingPurchases.map(
-              ({ evaluatedAt, outstandingRuleCount, matchedGrantId, evaluationRef }) => ({
-                evaluatedAt,
-                outstandingRuleCount,
-                ...(matchedGrantId ? { detailToken: purchaseToken(session, matchedGrantId) } : {}),
-                ...(evaluationRef && {
+              ({ evaluatedAt, outstandingRuleCount, matchedGrantId, evaluationRef }) => {
+                const row = { evaluatedAt, outstandingRuleCount };
+                if (!matchedGrantId && !evaluationRef) return row;
+                const detailToken = matchedGrantId && purchaseToken(session, matchedGrantId);
+                return {
+                  ...row,
+                  ...(detailToken && { detailToken }),
                   recheckToken: signPayload(
                     session,
                     recheckPurpose,
                     {
-                      evaluationRef,
-                      evaluatedAt,
+                      ...(detailToken ? { detail: detailToken } : { evaluationRef, evaluatedAt }),
                       limit: requestedLimit,
                       ...(continuation && { outstandingCursor }),
                     },
                     purchaseLinkSeconds,
                   ),
-                }),
-              }),
+                };
+              },
             ),
           }
         : {}),

@@ -768,29 +768,23 @@ export default async function RewardsPage({
                                 امتیازهای ثبت‌شدهٔ این خرید
                               </ButtonLink>
                             ) : (
-                              <>
-                                <span className="text-sm text-content-muted">
-                                  برای این ارزیابی هنوز امتیازی ثبت نشده است.
-                                </span>
-                                {recheckToken && (
-                                  <form action={findPurchasePoints}>
-                                    <input
-                                      type="hidden"
-                                      name={CSRF_FIELD}
-                                      value={session.csrfToken}
-                                    />
-                                    <input
-                                      type="hidden"
-                                      name={SUBMISSION_FIELD}
-                                      value={mintSubmissionId(session)}
-                                    />
-                                    <input type="hidden" name="recheck" value={recheckToken} />
-                                    <Button type="submit" tone="quiet">
-                                      بررسی دوبارهٔ امتیاز این خرید
-                                    </Button>
-                                  </form>
-                                )}
-                              </>
+                              <span className="text-sm text-content-muted">
+                                برای این ارزیابی هنوز امتیازی ثبت نشده است.
+                              </span>
+                            )}
+                            {recheckToken && (
+                              <form action={findPurchasePoints}>
+                                <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+                                <input
+                                  type="hidden"
+                                  name={SUBMISSION_FIELD}
+                                  value={mintSubmissionId(session)}
+                                />
+                                <input type="hidden" name="recheck" value={recheckToken} />
+                                <Button type="submit" tone="quiet">
+                                  بررسی دوبارهٔ امتیاز این خرید
+                                </Button>
+                              </form>
                             )}
                           </li>
                         ),

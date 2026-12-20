@@ -594,6 +594,10 @@ describe('exact purchase lookup', () => {
     if (params.evaluation) {
       expect(html).toContain('در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.');
     }
+    return renderedRecheck(html);
+  }
+
+  function renderedRecheck(html: string): FormData {
     const markup =
       html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="recheck"')) ?? '';
     const form = new FormData();
@@ -606,6 +610,79 @@ describe('exact purchase lookup', () => {
     gateway.mockClear();
     return form;
   }
+
+  async function partialForm(params: Record<string, string>): Promise<FormData> {
+    answer({
+      balance,
+      rewards: [purchaseGrant],
+      purchaseSummary: singlePurchase,
+      outstandingPurchases: [
+        { ...pendingPurchase, outstandingRuleCount: 1, matchedGrantId: purchaseGrant.id },
+      ],
+    });
+    const html = await render(params);
+    const row = html.match(/id="outstanding-purchases"[\s\S]*?<\/li>/)?.[0] ?? '';
+    expect(row).toContain('امتیازهای ثبت‌شدهٔ این خرید');
+    expect(row).toContain('بررسی دوبارهٔ امتیاز این خرید');
+    expect(row).not.toContain('برای این ارزیابی هنوز امتیازی ثبت نشده است.');
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).not.toContain('۱٬۲۱۵');
+    const form = renderedRecheck(row);
+    const payload = String(form.get('recheck')).split('.')[0] ?? '';
+    expect(JSON.parse(Buffer.from(payload, 'base64url').toString())).toEqual({
+      detail: detailToken(row),
+      limit: 1,
+      outstandingCursor: params.outstandingCursor,
+      exp: expect.any(Number),
+    });
+    return form;
+  }
+
+  function historyReturn(detail: string): Record<string, string> {
+    const back = detail.match(/href="([^"]+)"[^>]*>بازگشت به سابقهٔ خریدها<\/a>/)?.[1];
+    if (!back) throw new Error('Missing history return link');
+    return Object.fromEntries(
+      new URL(back.replaceAll('&amp;', '&'), 'http://portal.test').searchParams,
+    );
+  }
+
+  it('reads a second posting on replayable partial rechecks and keeps the outstanding page', async () => {
+    const older = await olderHistory();
+    const form = await partialForm(older);
+    const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+    const row = { ...owner, id, triggerEvent, points, grantedAt, matchesEvaluation: true };
+    answer({
+      ...owner,
+      totalPoints: 1249,
+      grossPoints: 1215,
+      grants: [{ ...row, id: rewardId(1), points: 15 }, row],
+      outstandingRuleCount: 0,
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const url = await submit(form);
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({ ...older, detail: expect.any(String) });
+      const detail = await render(params);
+      expect(detail).toContain('>۱٬۲۴۹</dd>');
+      expect(detail).toMatch(
+        /جمع ناخالص امتیازهای این خرید.*۱٬۲۱۵ امتیاز.*تعداد قواعدی.*>۰<\/strong>.*۱۵ امتیاز.*۱٬۲۰۰ امتیاز/,
+      );
+      expect(historyReturn(detail)).toEqual(older);
+      expectNotDisclosed([url.href, detail], [rawCursor, orderId, id, rewardId(1), 'private-']);
+    }
+    const reads = [
+      rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true',
+      rewardsUrl + '/participation',
+      rewardsUrl + '/recognition',
+    ];
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([...reads, ...reads]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+    }
+  });
 
   it('rechecks an empty evaluation without awarding points and opens a later grant in the same history', async () => {
     let form = await pendingForm();
@@ -692,10 +769,7 @@ describe('exact purchase lookup', () => {
     });
     const detail = await render(Object.fromEntries(posted.searchParams));
     expect(detail).toContain('۱٬۲۰۰ امتیاز');
-    const back = detail.match(/href="([^"]+)"[^>]*>بازگشت به سابقهٔ خریدها<\/a>/)?.[1];
-    if (!back) throw new Error('Missing history return link');
-    const returnUrl = new URL(back.replaceAll('&amp;', '&'), 'http://portal.test');
-    const returned = Object.fromEntries(returnUrl.searchParams);
+    const returned = historyReturn(detail);
     expect(returned).toEqual(older);
     gateway.mockClear();
     answer({
@@ -737,6 +811,7 @@ describe('exact purchase lookup', () => {
   it('rejects altered, ambiguous and foreign rechecks before lookup even with fresh submission IDs', async () => {
     const older = await olderHistory();
     const token = String((await pendingForm(older)).get('recheck'));
+    const partial = await partialForm(older);
     function recheckForm(session = member()): FormData {
       const form = formFor(orderId, session);
       form.delete('orderId');
@@ -754,6 +829,8 @@ describe('exact purchase lookup', () => {
     for (const form of [altered, mixed, duplicate, forged]) {
       expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
     }
+    jest.mocked(currentSession).mockResolvedValue(member(['DRIVER', 'AUDITOR']));
+    expect((await submit(partial)).searchParams.get('lookup')).toBe('unavailable');
     const otherTenant = {
       ...member(),
       organizationId: 'ORG-B',
@@ -764,6 +841,13 @@ describe('exact purchase lookup', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(otherTenant);
     expect((await submit(recheckForm(otherTenant))).searchParams.get('lookup')).toBe('stale');
+    const stale = recheckForm(otherTenant);
+    stale.set('recheck', String(partial.get('recheck')));
+    expect(Object.fromEntries((await submit(stale)).searchParams)).toEqual({
+      ctx: pageContext(otherTenant),
+      history: 'purchases',
+      lookup: 'stale',
+    });
     const switched = recheckForm(otherTenant);
     switched.set(
       'recheck',
