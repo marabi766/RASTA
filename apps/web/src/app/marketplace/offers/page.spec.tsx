@@ -667,6 +667,42 @@ it('formats a partial stock shortfall with grouped Persian digits', async () => 
   expect(html).toContain('کسری تا حداقل سفارش: ۱٬۲۳۴ واحد');
 });
 
+it('counts only published offers below their minimum on the current page', async () => {
+  const atMinimum = {
+    ...published,
+    id: 'OFR_EQUAL',
+    availableQuantity: published.minimumQuantity,
+  };
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(
+      response({
+        items: [
+          published,
+          atMinimum,
+          { ...suspended, availableQuantity: 0 },
+          { ...published, id: 'OFR_WITHDRAWN', status: 'WITHDRAWN' },
+          { ...draft, availableQuantity: 0 },
+        ],
+        nextCursor: draft.id,
+      }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(
+      response({
+        items: [{ ...atMinimum, id: 'OFR_EQUAL_OLDER' }],
+        nextCursor: null,
+      }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const label = 'پیشنهادهای فعال با موجودی کمتر از حداقل سفارش';
+  const first = await renderPage();
+  expect(first.html).toContain(`${label}: ۱</p>`);
+  const next = await renderPage(session, linkParams(first.html, 'صفحهٔ بعد'));
+  expect(next.html).toContain(`${label}: ۰</p>`);
+});
+
 it('keeps the published low-stock worklist and product search across pages', async () => {
   const query = { status: 'LOW_STOCK', offerQ: 'OIL' };
   const next = { ...published, id: 'OFR_2', availableQuantity: 2 };
