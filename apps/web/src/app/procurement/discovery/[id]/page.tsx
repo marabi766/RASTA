@@ -136,6 +136,10 @@ export default async function RfqPage(props: {
       ...origin,
       ...panel,
     });
+  const approvalHref =
+    result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data)
+      ? buyerPanelHref({ approvals: '1' }) + '#rfq-approvals'
+      : null;
   return (
     <AppShell
       key={actingScope(session)}
@@ -231,6 +235,7 @@ export default async function RfqPage(props: {
                 query.assess === undefined ? (
                   await evaluationView({
                     buyerPanelHref,
+                    approvalHref,
                     session,
                     rfq: result.data,
                     selection: query.ranked,
@@ -249,7 +254,7 @@ export default async function RfqPage(props: {
                 )}
               </Section>
             )}
-            {side === 'BUYER' && canReadRfqApprovalStatus(session, result.data) && (
+            {approvalHref && (
               <Section
                 headingId="rfq-approvals"
                 title="پیگیری تأیید سفارش خرید"
@@ -263,9 +268,7 @@ export default async function RfqPage(props: {
                 query.ranked === undefined ? (
                   await approvalProgress(session, result.data)
                 ) : (
-                  <ButtonLink href={buyerPanelHref({ approvals: '1' }) + '#rfq-approvals'}>
-                    مشاهده مراحل تأیید
-                  </ButtonLink>
+                  <ButtonLink href={approvalHref}>مشاهده مراحل تأیید</ButtonLink>
                 )}
               </Section>
             )}
@@ -482,12 +485,14 @@ function SelectedAnswers({
 
 async function evaluationView({
   buyerPanelHref,
+  approvalHref,
   session,
   rfq,
   selection,
   compare,
 }: {
   buyerPanelHref: BuyerPanelHref;
+  approvalHref: string | null;
   session: WebSession;
   rfq: RfqDetail;
   selection: unknown;
@@ -669,6 +674,7 @@ async function evaluationView({
                     <div className="my-3 grid gap-4 lg:grid-cols-2" dir="rtl">
                       <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
                       <RfqSelectionDraft
+                        approvalHref={approvalHref}
                         context={pageContext(session)}
                         quotationTag={rankedQuotationTag(rfq, row.quotationId)}
                         version={rfq.version}

@@ -1,15 +1,25 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
 import * as capabilities from '@/server/rfq-capability';
-import type { RfqDetail } from '@/server/rfqs';
+import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './page';
+import {
+  submitRfqApprovalPreview,
+  submitRfqApprovalReceiptLookup,
+  submitRfqApprovalRequest,
+} from './selection-actions';
 
+jest.mock('./selection-actions', () => ({
+  submitRfqApprovalPreview: jest.fn(),
+  submitRfqApprovalReceiptLookup: jest.fn(),
+  submitRfqApprovalRequest: jest.fn(),
+}));
 jest.mock('next/navigation', () => ({
   ...jest.requireActual('next/navigation'),
   useRouter: () => ({ refresh: jest.fn() }),
@@ -83,6 +93,9 @@ beforeEach(() => {
   });
   read.mockReset();
   write.mockReset();
+  jest.mocked(submitRfqApprovalPreview).mockReset();
+  jest.mocked(submitRfqApprovalReceiptLookup).mockReset();
+  jest.mocked(submitRfqApprovalRequest).mockReset();
   // Exercise the future GET contract with the real role and tenant checks.
   jest.spyOn(capabilities, 'rfqApprovalStatusRegistered').mockReturnValue(true);
   jest.mocked(currentSession).mockResolvedValue(buyer);
@@ -130,6 +143,111 @@ it('keeps the unregistered GET out of buyer links, deep links and direct reads',
   expect(await fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root]);
 });
+
+function selectedBid(): string {
+  const quotationId = 'QOT_01J00000000000000000000001';
+  const supplierOrganizationId = 'ORG-B';
+  const unitPriceMinor = '9007199254740993';
+  reply(rfq);
+  reply({
+    rfqId: rfq.id,
+    ready: true,
+    readinessBlockedBy: null,
+    ownScoring: [],
+    rows: [{ quotationId, rank: 1, tied: false, totalScaled: '10000000' }],
+  });
+  reply({
+    rfqId: rfq.id,
+    opened: true,
+    count: 1,
+    items: [
+      {
+        quotationId,
+        supplierOrganizationId,
+        status: 'SUBMITTED',
+        receivedAt: '2026-12-12T08:00:00.000Z',
+        content: { unitPriceMinor, answers: [{ criterionCode: 'QUALITY', answer: 'مناسب' }] },
+      },
+    ],
+  });
+  jest.mocked(submitRfqApprovalPreview).mockResolvedValueOnce({
+    kind: 'PREVIEW',
+    confirmation: 'signed-review',
+    data: {
+      rfqId: rfq.id,
+      rfqVersion: rfq.version,
+      quotationId,
+      revision: 2,
+      supplierOrganizationId,
+      quantity: 3,
+      unitPriceMinor,
+      amountMinor: '27021597764222979',
+      steps: [step],
+    },
+  });
+  return rankedQuotationTag(rfq, quotationId);
+}
+
+it.each(['submitted', 'recovered'])(
+  'opens buyer progress from a %s receipt without replay',
+  async (path) => {
+    const issuer = {
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(issuer);
+    const approvalId = 'POA_01J00000000000000000000000';
+    const origin = { ctx: pageContext(issuer), side: 'BUYER', status: rfq.status };
+    const view = render(
+      await page({
+        ...origin,
+        evaluation: '1',
+        ranked: selectedBid(),
+        next: '/private',
+      }),
+    );
+    const recovered = path === 'recovered';
+    jest
+      .mocked(submitRfqApprovalRequest)
+      .mockResolvedValueOnce(
+        recovered ? { kind: 'UNKNOWN_OUTCOME' } : { kind: 'PENDING', approvalId },
+      );
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش دلیل' }));
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: /شرایط ثابت پیشنهاد/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'ارسال درخواست تأیید خرید' }));
+    const name = 'پیگیری مراحل تأیید این استعلام';
+    if (recovered) {
+      const lookup = await screen.findByRole('button', { name: 'بررسی رسید درخواست' });
+      expect(screen.queryByRole('link', { name })).toBeNull();
+      jest
+        .mocked(submitRfqApprovalReceiptLookup)
+        .mockResolvedValueOnce({ kind: 'SUBMITTED', approvalId });
+      fireEvent.click(lookup);
+    }
+    const link = await screen.findByRole('link', { name });
+    expect(screen.getByText(approvalId)).toBeInTheDocument();
+    const url = new URL(link.getAttribute('href') ?? '', window.location.href);
+    expect(url.pathname).toBe('/procurement/discovery/' + rfq.id);
+    expect(url.hash).toBe('#rfq-approvals');
+    expect(Array.from(url.searchParams)).toHaveLength(4);
+    expect(Object.fromEntries(url.searchParams)).toEqual({ ...origin, approvals: '1' });
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+      root,
+      root + '/evaluation',
+      root + '/quotations',
+    ]);
+    reply(rfq);
+    if (recovered) read.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-test'));
+    else reply({ items: [pending] });
+    view.rerender(await page(Object.fromEntries(url.searchParams)));
+    expect(screen.getByText(recovered ? unavailable : step.label)).toBeInTheDocument();
+    expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
+    expect(read.mock.calls.slice(3).map(([request]) => request.path)).toEqual([root, endpoint]);
+    expect(submitRfqApprovalRequest).toHaveBeenCalledTimes(1);
+    expect(submitRfqApprovalReceiptLookup).toHaveBeenCalledTimes(recovered ? 1 : 0);
+  },
+);
 
 it('opens a context-bound panel for a buyer reader without reading bids or renumbering steps', async () => {
   reply(rfq);
@@ -327,6 +445,7 @@ it('keeps a supplier from opening approval progress or fetching a bid through th
   expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
   expect(screen.getByRole('link', { name: 'بازگشت به دعوت‌های تأمین‌کننده' })).toBeInTheDocument();
   expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
+  expect(screen.queryByRole('link', { name: /مراحل تأیید/ })).toBeNull();
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
 });
 

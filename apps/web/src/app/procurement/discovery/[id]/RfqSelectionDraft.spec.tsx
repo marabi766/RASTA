@@ -15,7 +15,14 @@ jest.mock('./selection-actions', () => ({
   submitRfqApprovalRequest: jest.fn(),
 }));
 
-const draft = { context: 'tenant-A', quotationTag: 'ranked-A', version: 4, required: true };
+const draft = {
+  context: 'tenant-A',
+  quotationTag: 'ranked-A',
+  version: 4,
+  required: true,
+  approvalHref: null,
+};
+const unavailable = 'پیگیری مراحل تأیید این استعلام در دسترس نیست.';
 const reason = 'تحویل زودتر قطعات';
 
 function editor(): HTMLElement {
@@ -225,6 +232,8 @@ describe('buyer approval preview', () => {
     await act(async () => finish());
     expect(screen.getByText(approvalId)).toBeInTheDocument();
     expect(screen.getByText(/در انتظار تأیید است.*سفارش خریدی صادر نشده است/)).toBeInTheDocument();
+    expect(screen.getByText(unavailable)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /پیگیری مراحل تأیید/ })).toBeNull();
     expect(
       screen.queryByRole('button', { name: 'ارسال درخواست تأیید خرید' }),
     ).not.toBeInTheDocument();
@@ -267,6 +276,8 @@ describe('buyer approval preview', () => {
     expect(bid).not.toBeInTheDocument();
     expect(screen.getByText(approvalId)).toBeInTheDocument();
     expect(screen.getByText(/به معنی تأیید خرید یا صدور سفارش نیست/)).toBeInTheDocument();
+    expect(screen.getByText(unavailable)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /پیگیری مراحل تأیید/ })).toBeNull();
     expect(screen.queryByText(/در انتظار تأیید|تأیید شد|صادر شد|نتیجه ارسال مشخص نیست/)).toBeNull();
     expect(document.body.textContent).not.toContain(formatMoney(data.amountMinor));
     expect(document.body.textContent).not.toContain(formatMoney(data.unitPriceMinor));

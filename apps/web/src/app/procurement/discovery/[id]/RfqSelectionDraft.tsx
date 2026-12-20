@@ -7,7 +7,7 @@ import { formatMoney } from '@/lib/format';
 import { roleLabel } from '@/lib/organization-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { ApprovalRequestState, ApprovalReview } from '@/server/rfq-approval-request';
-import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import { Alert, Button, ButtonLink, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount } from '../../ProcurementFacts';
 import {
   submitRfqApprovalReceiptLookup,
@@ -25,6 +25,7 @@ const justification = plainText()
   );
 
 interface DraftProps {
+  approvalHref: string | null;
   context: string;
   quotationTag: string;
   version: number;
@@ -125,7 +126,29 @@ function BidFacts({ bid }: { bid: ReviewedBid }): React.JSX.Element {
 
 type UncertainSubmission = { kind: 'UNKNOWN_OUTCOME'; form: FormData; bid: ReviewedBid };
 
-function ReceiptCheck({ form, bid }: UncertainSubmission): React.JSX.Element {
+function RequestReceipt({
+  approvalHref,
+  children,
+}: Pick<DraftProps, 'approvalHref'> & { children: React.ReactNode }): React.JSX.Element {
+  return (
+    <div className="flex flex-col items-start gap-3">
+      <p role="status">{children}</p>
+      {approvalHref ? (
+        <ButtonLink tone="quiet" href={approvalHref}>
+          پیگیری مراحل تأیید این استعلام
+        </ButtonLink>
+      ) : (
+        <p>پیگیری مراحل تأیید این استعلام در دسترس نیست.</p>
+      )}
+    </div>
+  );
+}
+
+function ReceiptCheck({
+  form,
+  bid,
+  approvalHref,
+}: UncertainSubmission & Pick<DraftProps, 'approvalHref'>): React.JSX.Element {
   const [status, setStatus] = useState<'IDLE' | 'CHECKING' | 'MISSING' | { approvalId: string }>(
     'IDLE',
   );
@@ -164,10 +187,10 @@ function ReceiptCheck({ form, bid }: UncertainSubmission): React.JSX.Element {
 
   if (typeof status === 'object')
     return (
-      <p role="status">
+      <RequestReceipt approvalHref={approvalHref}>
         رسید ثبت درخواست <Identifier>{status.approvalId}</Identifier> دریافت شد. این رسید فقط ثبت
         درخواست را نشان می‌دهد و به معنی تأیید خرید یا صدور سفارش نیست.
-      </p>
+      </RequestReceipt>
     );
   return (
     <div className="flex flex-col gap-3">
@@ -195,6 +218,7 @@ type Submission =
 
 // Editing the reason unmounts this panel, including any pending reply.
 function ApprovalPreview({
+  approvalHref,
   context,
   quotationTag,
   version,
@@ -273,12 +297,13 @@ function ApprovalPreview({
   if (request?.kind === 'SENDING') return <p role="status">در حال ارسال درخواست تأیید…</p>;
   if (request?.kind === 'PENDING')
     return (
-      <p role="status">
+      <RequestReceipt approvalHref={approvalHref}>
         درخواست <Identifier>{request.approvalId}</Identifier> در انتظار تأیید است. سفارش خریدی صادر
         نشده است.
-      </p>
+      </RequestReceipt>
     );
-  if (request?.kind === 'UNKNOWN_OUTCOME') return <ReceiptCheck {...request} />;
+  if (request?.kind === 'UNKNOWN_OUTCOME')
+    return <ReceiptCheck {...request} approvalHref={approvalHref} />;
 
   return (
     <div className="flex flex-col gap-3">
