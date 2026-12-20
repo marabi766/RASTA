@@ -3585,6 +3585,7 @@ describe('buyer quotation review', () => {
           kind: 'UNCONFIRMED',
           correlationId: expect.any(String),
           submissionId: expect.any(String),
+          ...(decision === 'RECUSED' ? { evaluationCheck: expect.any(String) } : {}),
         });
         const key = lastKey(body);
         const tag = decisionTag(key, decision, reason || null);
@@ -3756,7 +3757,7 @@ describe('buyer quotation review', () => {
           kind: 'UNCONFIRMED',
           correlationId: expect.any(String),
           submissionId: expect.any(String),
-          scoreCheck: expect.any(String),
+          evaluationCheck: expect.any(String),
         });
       },
     );

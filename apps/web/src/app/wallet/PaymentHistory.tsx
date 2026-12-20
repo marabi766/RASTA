@@ -2,7 +2,12 @@ import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import type { PaymentDetail, PaymentHistoryFilter, PaymentPage } from '@/server/payment-intents';
+import type {
+  PaymentDetail,
+  PaymentHistoryFilter,
+  PaymentPage,
+  PaymentSelection,
+} from '@/server/payment-intents';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
@@ -63,11 +68,6 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   );
 }
 
-interface Selection {
-  readonly id: string;
-  readonly result: ReadResult<PaymentDetail>;
-}
-
 function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -83,11 +83,17 @@ function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): J
       );
     case 'UNAVAILABLE':
       return (
-        <ErrorState
-          title="وضعیت فعلی پرداخت دریافت نشد"
-          code={`UPSTREAM_${result.status}`}
-          correlationId={result.correlationId}
-        />
+        <>
+          <ErrorState
+            title="وضعیت فعلی پرداخت دریافت نشد"
+            code={`UPSTREAM_${result.status}`}
+            correlationId={result.correlationId}
+          />
+          <Alert tone="warning">
+            نتیجهٔ پرداخت هنوز مشخص نیست. پیش از ثبت درخواست تازه، وضعیت همین پرداخت را دوباره بررسی
+            کنید.
+          </Alert>
+        </>
       );
     case 'OK': {
       const row = result.data;
@@ -122,7 +128,7 @@ function Rows({
   openHref,
 }: {
   result: ReadResult<PaymentPage>;
-  selected?: Selection;
+  selected?: PaymentSelection;
   openHref: (id: string) => string;
 }): JSX.Element {
   switch (result.kind) {
@@ -186,15 +192,15 @@ function Rows({
 export function PaymentHistory({
   result,
   selection,
-  retryHistory,
+  retryCursor,
   transactions,
   context,
   mode,
   restarted,
 }: {
   result: ReadResult<PaymentPage>;
-  selection?: Selection;
-  retryHistory?: { paymentCursor?: string; paymentId?: string };
+  selection?: PaymentSelection;
+  retryCursor?: string;
   transactions: TransactionListQuery;
   context: string;
   mode: PaymentHistoryFilter;
@@ -210,7 +216,7 @@ export function PaymentHistory({
     unresolved: unresolved ? 'true' : undefined,
     pendingRefund: pendingRefund ? 'true' : undefined,
   };
-  const current = { ...filter, paymentCursor: page?.cursor };
+  const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = selection?.result.kind === 'UNAVAILABLE';
   const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : undefined;
   return (
@@ -246,7 +252,7 @@ export function PaymentHistory({
           </ButtonLink>
           <form method="get" action={HISTORY}>
             <ContextField context={context} />
-            {Object.entries({ ...current, paymentId, ...retryHistory }).map(([name, value]) =>
+            {Object.entries({ ...current, paymentId }).map(([name, value]) =>
               value ? <input key={name} type="hidden" name={name} value={value} /> : null,
             )}
             <Button type="submit" tone="secondary">

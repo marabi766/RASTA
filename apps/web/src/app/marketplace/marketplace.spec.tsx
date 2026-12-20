@@ -253,6 +253,10 @@ describe('ranked marketplace results', () => {
 
     expect(screen.getAllByRole('link')).toHaveLength(25);
     expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    const region = screen.getByRole('group', { name: 'فهرست کالا و خدمت' });
+    expect(region).toHaveAttribute('tabindex', '0');
+    expect(region).toContainElement(screen.getByRole('table', { name: 'فهرست کالا و خدمت' }));
+    expect(region).not.toContainElement(screen.getByText(/محصول بدون پیشنهاد منطبق/));
     expect(
       screen.getByText(/در همین صفحه، ۰ محصول با پیشنهاد منطبق و ۲۵ محصول بدون پیشنهاد منطبق/),
     ).toBeInTheDocument();

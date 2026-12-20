@@ -1262,7 +1262,11 @@ it.each(['removed', 'suspended', 'unavailable', 'malformed'])(
     home.innerHTML = renderToStaticMarkup(await HomePage());
     expect(home.querySelector('nav, #organization-actions, #home-shortcuts, #roles, a')).toBeNull();
     expect(home.innerHTML).not.toContain('private-');
-    expect(home.querySelector('form[action="/"][method="get"]')).not.toBeNull();
+    const { pageContext } = await import('@/server/page-context');
+    const retry = home.querySelector<HTMLFormElement>('form[action="/"][method="get"]');
+    expect(retry).not.toBeNull();
+    if (!retry) throw new Error('Missing membership recovery form');
+    expect([...new FormData(retry).entries()]).toEqual([['ctx', pageContext(actor)]]);
     expect(
       home.querySelector<HTMLInputElement>(
         'form[action="/auth/logout"][method="post"] input[name="csrf"]',

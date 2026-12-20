@@ -525,7 +525,9 @@ describe('semantic deduplication against PostgreSQL', () => {
       failures.map((event) => event.aggregateId).sort(),
     );
     for (const intent of rows.intents) {
-      expect(intent.contextData).toEqual({});
+      expect(intent.contextData).toEqual(
+        intent.subjectId === first.aggregateId ? { reason: 'COMPENSATED' } : {},
+      );
       expect(
         rows.deliveries.find((row) => row.intentId === intent.id && row.userId === userId),
       ).toMatchObject({
@@ -541,7 +543,10 @@ describe('semantic deduplication against PostgreSQL', () => {
         subjectType: 'PaymentIntent',
         actionPath: '/wallet',
         title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
-        body: 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+        body:
+          notice.subjectId === first.aggregateId
+            ? 'در شبیه‌سازی، مبلغ پرداخت به پرداخت‌کننده بازگردانده شد. وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.'
+            : 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
       });
     }
     expect(rows.emailDeliveries).toHaveLength(4);

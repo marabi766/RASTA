@@ -29,6 +29,18 @@ const award = identity.extend({
   ruleId: identifier,
   frozenPoints: createRewardRuleSchema.shape.points,
 });
+const checkpoint = z.strictObject({
+  original: award,
+  offsets: z
+    .array(
+      issuanceReversalScope.extend({
+        ruleId: identifier,
+        revokedAt: instant,
+        points: z.number().int().negative(),
+      }),
+    )
+    .max(1),
+});
 const confirmed = identity.extend({ verified: z.literal(true), simulated: z.literal(false) });
 const evidence = z.discriminatedUnion('status', [
   confirmed.extend({ status: z.literal('REVOKED'), revokedAt: instant }),
@@ -133,6 +145,51 @@ export class IssuanceReversalSimulation {
       entries.set(original.issuanceId, { original });
     }
     return new IssuanceReversalSimulation(owner, entries);
+  }
+
+  /** Detached points-only fixture for trusted storage. Never accept event data as a checkpoint. */
+  checkpoint(input: unknown): z.infer<typeof checkpoint> | null {
+    const scope = issuanceReversalScope.safeParse(input).data;
+    if (!scope) return null;
+    const entry = this.lookup(scope);
+    if (!entry) return null;
+    return {
+      original: { ...entry.original },
+      offsets: entry.offset ? [{ ...scope, ...entry.offset }] : [],
+    };
+  }
+
+  /** Reopen one grant for reconciliation without reissuing it or recomputing its cap. */
+  static restore(
+    owner: Owner,
+    input: unknown,
+    snapshot: unknown,
+    asOf: Date,
+  ): IssuanceReversalSimulation | null {
+    const scope = issuanceReversalScope.safeParse(input).data;
+    if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
+    const saved = checkpoint.safeParse(snapshot).data;
+    const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
+    if (!saved || !(Date.parse(saved.original.issuedAt) <= cutoff)) return null;
+    const simulation = this.seed(owner, [saved.original]);
+    const entry = simulation?.lookup(scope);
+    if (!entry) return null;
+    const [offset] = saved.offsets;
+    if (offset) {
+      const { organizationId, beneficiaryUserId, ...linked } = offset;
+      const revokedAt = Date.parse(linked.revokedAt);
+      if (
+        organizationId !== scope.organizationId ||
+        beneficiaryUserId !== scope.beneficiaryUserId ||
+        linked.issuanceId !== scope.issuanceId ||
+        linked.ruleId !== entry.original.ruleId ||
+        linked.points !== -entry.original.frozenPoints ||
+        !(Date.parse(entry.original.issuedAt) <= revokedAt && revokedAt <= cutoff)
+      )
+        return null;
+      entry.offset = linked;
+    }
+    return simulation;
   }
 
   private lookup(scope: Scope): Entry | undefined {

@@ -234,7 +234,7 @@ function ProductRows({
     });
   }
   return (
-    <TableScroll label="فهرست کالا و خدمت">
+    <>
       {quantity !== undefined ? (
         <p dir="rtl" className="mb-2 text-start text-sm text-content-muted">
           برای تعداد درخواستی در همین صفحه، {toPersianDigits(String(matchingProducts))} محصول با
@@ -245,60 +245,62 @@ function ProductRows({
             : null}
         </p>
       ) : null}
-      <table className="w-full border-collapse text-sm">
-        <caption className="sr-only">فهرست کالا و خدمت</caption>
-        <thead>
-          <tr className="border-b border-border text-start text-content-muted">
-            <th scope="col" className="p-3 text-start font-medium">
-              نام
-            </th>
-            <th scope="col" className="p-3 text-start font-medium">
-              دسته
-            </th>
-            <th scope="col" className="p-3 text-start font-medium">
-              نوع
-            </th>
-            <th scope="col" className="p-3 text-start font-medium">
-              {query.quantity ? 'کمترین قیمت واحد' : 'شروع قیمت'}
-            </th>
-            <th scope="col" className="p-3 text-start font-medium">
-              کوتاه‌ترین زمان تحویل
-            </th>
-            <th scope="col" className="p-3 text-start font-medium">
-              تعداد پیشنهاد
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(({ product, terms }) => (
-            <tr key={product.id} className="border-b border-border">
-              <td className="p-3">
-                <a
-                  href={comparisonHref(product.id, query)}
-                  className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                >
-                  {product.name}
-                </a>
-                <div className="text-content-muted">
-                  <Identifier>{product.id}</Identifier>
-                </div>
-                {terms?.splitTerms ? (
-                  <p dir="rtl" className="mt-1 text-start text-sm text-content-muted">
-                    کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.
-                  </p>
-                ) : null}
-              </td>
-              <td className="p-3 text-content-muted">{product.category}</td>
-              <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <OfferSummary terms={terms} />
-              <td className="p-3 text-content-muted">
-                {toPersianDigits(String(product.offers.length))}
-              </td>
+      <TableScroll label="فهرست کالا و خدمت">
+        <table className="w-full border-collapse text-sm">
+          <caption className="sr-only">فهرست کالا و خدمت</caption>
+          <thead>
+            <tr className="border-b border-border text-start text-content-muted">
+              <th scope="col" className="p-3 text-start font-medium">
+                نام
+              </th>
+              <th scope="col" className="p-3 text-start font-medium">
+                دسته
+              </th>
+              <th scope="col" className="p-3 text-start font-medium">
+                نوع
+              </th>
+              <th scope="col" className="p-3 text-start font-medium">
+                {query.quantity ? 'کمترین قیمت واحد' : 'شروع قیمت'}
+              </th>
+              <th scope="col" className="p-3 text-start font-medium">
+                کوتاه‌ترین زمان تحویل
+              </th>
+              <th scope="col" className="p-3 text-start font-medium">
+                تعداد پیشنهاد
+              </th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </TableScroll>
+          </thead>
+          <tbody>
+            {rows.map(({ product, terms }) => (
+              <tr key={product.id} className="border-b border-border">
+                <td className="p-3">
+                  <a
+                    href={comparisonHref(product.id, query)}
+                    className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    {product.name}
+                  </a>
+                  <div className="text-content-muted">
+                    <Identifier>{product.id}</Identifier>
+                  </div>
+                  {terms?.splitTerms ? (
+                    <p dir="rtl" className="mt-1 text-start text-sm text-content-muted">
+                      کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.
+                    </p>
+                  ) : null}
+                </td>
+                <td className="p-3 text-content-muted">{product.category}</td>
+                <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
+                <OfferSummary terms={terms} />
+                <td className="p-3 text-content-muted">
+                  {toPersianDigits(String(product.offers.length))}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableScroll>
+    </>
   );
 }
 

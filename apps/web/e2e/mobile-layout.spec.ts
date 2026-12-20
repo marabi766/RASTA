@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import {
   loadProvinceProfile,
   PROVINCE_MODULE_REGISTRY,
@@ -138,6 +140,66 @@ async function pageOverflow(page: Page) {
     html: document.documentElement.scrollWidth,
     body: document.body.scrollWidth,
   }));
+}
+
+// A fixture pin must match the configured province. A plan is a download,
+// never a server action or a modification to the currently enabled modules.
+if (fullProfile) {
+  for (const width of [360, 1280]) {
+    test.describe('province module planner ' + width, () => {
+      test.use({
+        viewport: { width, height: 800 },
+        isMobile: width === 360,
+        hasTouch: width === 360,
+      });
+      test('checks dependencies and exports the selected change', async ({ context, page }) => {
+        await installLayoutSession(context, 'platform');
+        trackBrowserErrors(page);
+        const response = await page.goto('/platform');
+        expect(response?.status()).toBe(200);
+        await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
+        const inventory = page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' });
+        const returns = page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' });
+        const link = page.getByRole('link', { name: 'دریافت فایل طرح' });
+        await inventory.uncheck();
+        await expect(link).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeVisible();
+        await returns.uncheck();
+        await expect(link).toBeVisible();
+        const size = await pageOverflow(page);
+        expect(Math.max(size.body, size.html)).toBeLessThanOrEqual(size.innerWidth);
+        const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+        expect(download.suggestedFilename()).toBe('rasta-province-change.json');
+        const raw = await readFile(await download.path(), 'utf8');
+        expect(JSON.parse(raw)).toEqual({
+          format: 'province-change-v1',
+          source: createHash('sha256')
+            .update(JSON.stringify([profile.provinceId, [...allModules].sort()]))
+            .digest('hex'),
+          modules: allModules
+            .filter((key) => key !== 'inventory' && key !== 'return-shipments')
+            .sort(),
+        });
+        await page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }).click();
+        await expect(inventory).toBeChecked();
+        await expect(returns).toBeChecked();
+        await expect(link).toHaveCount(0);
+        expect(browserErrors.get(page)).toEqual([]);
+      });
+    });
+  }
+
+  test('province planner is absent even for an administrator with audit authority', async ({
+    context,
+    page,
+  }) => {
+    await installLayoutSession(context, 'platform-auditor');
+    const response = await page.goto('/platform');
+    expect(response?.status()).toBe(200);
+    await expect(page.getByRole('heading', { name: 'مدیریت سامانه', level: 1 })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'پیکربندی استان' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' })).toHaveCount(0);
+  });
 }
 
 for (const width of PHONES) {
@@ -287,6 +349,19 @@ for (const width of PHONES) {
       await expect(toggle).toBeVisible();
       await expect(toggle).toHaveAttribute('aria-expanded', 'false');
       await expect(nav.getByRole('link')).toHaveCount(0);
+
+      const tenant = page.locator('[data-workspace-tenant]');
+      await expect(tenant).toHaveText('شرکت پشتیبانی ماشین‌آلات راهسازی و خدمات عمرانی');
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const bounds = await tenant.evaluate((el) => ({
+        width: el.clientWidth,
+        height: el.clientHeight,
+        lineHeight: parseFloat(getComputedStyle(el).lineHeight),
+        overflow: el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight,
+      }));
+      expect(bounds.width).toBeGreaterThan(width * 0.8);
+      expect(bounds.height).toBeLessThanOrEqual(bounds.lineHeight * 2 + 10);
+      expect(bounds.overflow).toBe(false);
 
       // The page's own heading is on the first screen, not pushed below sixteen links.
       const heading = await page.getByRole('heading', { level: 1 }).boundingBox();

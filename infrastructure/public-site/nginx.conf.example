@@ -1,13 +1,41 @@
     location = /admin { proxy_pass http://127.0.0.1:3288; }
     location = /admin/ { return 302 /admin; }
     location = /site/manage { return 302 /admin; }
-  location = / {
-      set $landing_port 3288;
-      if ($cookie_rasta_session != "") { set $landing_port 3200; }
-      if ($http_rsc = "1") { set $landing_port 3200; }
-      if ($request_method = POST) { set $landing_port 3200; }
-      proxy_pass http://127.0.0.1:$landing_port;
-      proxy_redirect https://localhost:3200/ https://$host/;
+    # Domain site. Normal document visits are public, including with a stale
+    # or valid session. Portal-only requests are still authorized by the portal.
+    location = / {
+        set $landing_port 3288;
+        if ($http_rsc = "1") { set $landing_port 3200; }
+        if ($request_method = POST) { set $landing_port 3200; }
+
+        # The existing portal renders native Home links to /. Redirect only
+        # same-site portal navigation, never a bookmark, an external link, a
+        # public-site anchor or a Server Action. Not an authentication check.
+        set $rasta_from_portal "$request_method:$http_rsc:$http_sec_fetch_site:$http_referer";
+        if ($rasta_from_portal ~ "^GET::(same-origin|):https://iranrasta[.]com/(?!site(?:/|[?]|$)|admin(?:/|[?]|$))[^/?#]+") {
+            return 307 /portal$is_args$args;
+        }
+        proxy_pass http://127.0.0.1:$landing_port;
+        proxy_redirect https://localhost:3200/ https://$host/;
+    }
+    location = /portal {
+        proxy_pass http://127.0.0.1:3200/;
+        proxy_redirect https://localhost:3200/ https://$host/;
+    }
+    location = /portal/ { return 308 /portal$is_args$args; }
+
+    # Only the exact default portal landing changes. A deeper returnTo stays
+    # intact, as do the issuer callback, CSRF protections and CMS session.
+    location = /auth/callback {
+        error_log /var/log/nginx/rasta-error.log crit;
+        proxy_pass http://127.0.0.1:3200;
+        proxy_redirect "~^(/|https://(iranrasta[.]com|localhost:3200)/)$" https://iranrasta.com/portal;
+        proxy_redirect https://localhost:3200/ https://$host/;
+    }
+    location ~ ^/(login|account/(no-organization|recovery))$ {
+        proxy_pass http://127.0.0.1:3200;
+        proxy_redirect "~^(/|https://(iranrasta[.]com|localhost:3200)/)$" https://iranrasta.com/portal;
+        proxy_redirect https://localhost:3200/ https://$host/;
     }
     location = /site/upload { client_max_body_size 5m; proxy_pass http://127.0.0.1:3288; }
     location ^~ /site/ {

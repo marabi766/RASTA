@@ -60,6 +60,22 @@ const shipmentPath = `/v1/shipments/${delivered.id}`;
 const dispatched = { ...delivered, status: 'DISPATCHED', deliveredAt: null, version: 2 };
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const linkName = 'مشاهدهٔ سفارش';
+const retryName = 'تلاش دوباره برای پیگیری محموله';
+const trackingEvents = [
+  { id: 'T1', type: 'CREATED', occurredAt: delivered.createdAt, recordedAt: delivered.createdAt },
+  {
+    id: 'T2',
+    type: 'DISPATCHED',
+    occurredAt: delivered.dispatchedAt,
+    recordedAt: delivered.dispatchedAt,
+  },
+  {
+    id: 'T3',
+    type: 'DELIVERED',
+    occurredAt: delivered.deliveredAt,
+    recordedAt: delivered.deliveredAt,
+  },
+];
 const gateway = jest.mocked(callGateway);
 
 function actAs(organizationId: string, roles = ['ORGANIZATION_ADMIN']): WebSession {
@@ -77,12 +93,17 @@ function actAs(organizationId: string, roles = ['ORGANIZATION_ADMIN']): WebSessi
   return session;
 }
 
-function reads(shipment: object = delivered, order: object = awaitingReceipt): void {
+function reads(
+  shipment: object = delivered,
+  order: object = awaitingReceipt,
+  tracking: object = { events: [] },
+): void {
   gateway.mockImplementation(async ({ path }) => {
     const correlationId = 'test-read';
     if (path === shipmentPath) return { data: shipment, correlationId };
     if (path === `${shipmentPath}/tracking`) {
-      return { data: { ...shipment, shipmentId: delivered.id, events: [] }, correlationId };
+      if (tracking instanceof GatewayRequestError) throw tracking;
+      return { data: { ...shipment, shipmentId: delivered.id, ...tracking }, correlationId };
     }
     if (path === orderPath) {
       if (order instanceof GatewayRequestError) throw order;
@@ -164,14 +185,7 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-it('uses only the shipment reference and buyer credentials on a tagged visit', async () => {
-  const buyer = actAs(BUYER);
-  const view = await visit(ShipmentPage, delivered.id, {
-    [CONTEXT_PARAM]: pageContext(buyer),
-    orderReference: 'ORD_01J0000000000000000000000B',
-    organizationId: STRANGER,
-  });
-  expect(screen.getByRole('link', { name: linkName })).toBeVisible();
+function expectBuyerReads(buyer: WebSession): void {
   expect(gateway.mock.calls.map(([request]) => request.path).sort()).toEqual(
     [shipmentPath, `${shipmentPath}/tracking`, orderPath].sort(),
   );
@@ -182,6 +196,78 @@ it('uses only the shipment reference and buyer credentials on a tagged visit', a
       'x-organization-id': BUYER,
     });
   }
+}
+
+function trackingRegion(): HTMLElement {
+  return screen.getByRole('region', { name: 'پیگیری محموله' });
+}
+
+it('retries unavailable tracking with GETs for the same shipment and buyer', async () => {
+  const buyer = actAs(BUYER);
+  reads(delivered, awaitingReceipt, new GatewayRequestError(503, 'tracking-unavailable'));
+  const first = await visit(ShipmentPage, delivered.id, {
+    [CONTEXT_PARAM]: pageContext(buyer),
+    organizationId: STRANGER,
+  });
+  expectBuyerReads(buyer);
+  const unavailable = within(trackingRegion());
+  expect(unavailable.getByRole('alert')).toHaveTextContent('tracking-unavailable');
+  expect(unavailable.queryByRole('list')).toBeNull();
+  const retry = unavailable.getByRole('link', { name: retryName });
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(retry).toHaveAttribute('href', `/inventory/shipments/${delivered.id}`);
+  const url = new URL((retry as HTMLAnchorElement).href);
+  first.unmount();
+  gateway.mockClear();
+  reads(delivered, awaitingReceipt, { events: trackingEvents });
+  await visit(
+    ShipmentPage,
+    url.pathname.slice('/inventory/shipments/'.length),
+    Object.fromEntries(url.searchParams),
+  );
+  expectBuyerReads(buyer);
+  const recovered = within(trackingRegion());
+  expect(recovered.queryByRole('alert')).toBeNull();
+  expect(recovered.queryByRole('link')).toBeNull();
+  const events = recovered.getAllByRole('listitem');
+  expect(events).toHaveLength(3);
+  expect(events[0]).toHaveTextContent('ایجادشده');
+  expect(events[1]).toHaveTextContent('ارسال‌شده');
+  expect(events[2]).toHaveTextContent('تحویل‌شده');
+});
+
+it.each([
+  [
+    'denied',
+    new GatewayRequestError(403, 'private-reason'),
+    'پیگیری این محموله در اختیار شما نیست.',
+  ],
+  ['missing', new GatewayRequestError(404, 'private-reason'), 'پیگیری یافت نشد'],
+  [
+    'different consignee',
+    { consigneeOrganizationId: STRANGER, events: trackingEvents },
+    'پیگیری محموله خوانده نشد',
+  ],
+] as const)('exposes neither events nor retry for %s tracking', async (_, result, message) => {
+  reads(delivered, awaitingReceipt, result);
+  const view = await visit(ShipmentPage, delivered.id);
+  const tracking = within(trackingRegion());
+  expect(tracking.getByText(message, { exact: false })).toBeVisible();
+  expect(tracking.queryByRole('list')).toBeNull();
+  expect(tracking.queryByRole('link')).toBeNull();
+  expect(tracking.queryByRole('button')).toBeNull();
+  expect(view.container).not.toHaveTextContent('private-reason');
+});
+
+it('uses only the shipment reference and buyer credentials on a tagged visit', async () => {
+  const buyer = actAs(BUYER);
+  const view = await visit(ShipmentPage, delivered.id, {
+    [CONTEXT_PARAM]: pageContext(buyer),
+    orderReference: 'ORD_01J0000000000000000000000B',
+    organizationId: STRANGER,
+  });
+  expect(screen.getByRole('link', { name: linkName })).toBeVisible();
+  expectBuyerReads(buyer);
   expect(view.container.innerHTML).not.toMatch(/totalAmountMinor|unitPriceMinor|۱۴۶٬۰۰۰٬۰۰۰|ریال/);
 });
 

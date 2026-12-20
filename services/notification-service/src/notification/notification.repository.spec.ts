@@ -384,7 +384,7 @@ describe('notification dedupe window', () => {
           { resolution: 'REFUND_NOT_REACHED' },
         ],
         ['org-e', 'payment.refund-unreconciled', 'PENDING', null, {}],
-        ['org-f', 'payment.failed', 'PENDING', null, {}],
+        ['org-f', 'payment.failed', 'PENDING', null, { reason: 'COMPENSATED' }],
         [
           'org-a',
           'payment.reconciliation-escalated',
@@ -818,6 +818,7 @@ describe('notification dispatch transaction', () => {
     ['escalated', undefined],
     ['uncreditedEscalated', undefined],
     ['capture', undefined],
+    ['compensated', undefined],
     ['declined', undefined],
     ['refunded', undefined],
     ['resolved', 'مبلغ پرداخت به پرداخت‌کننده بازگردانده شد.'],
@@ -837,7 +838,8 @@ describe('notification dispatch transaction', () => {
           enabled: true,
         });
       }
-      const muteSecond = outcome === 'capture' || resolutionBody !== undefined;
+      const muteSecond =
+        outcome === 'capture' || outcome === 'compensated' || resolutionBody !== undefined;
       if (muteSecond) {
         h.preferences.push({
           userId: 'two',
@@ -882,6 +884,13 @@ describe('notification dispatch transaction', () => {
               severity: 'WARNING',
               title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
               body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
+            }),
+            ...(outcome === 'compensated' && {
+              ruleKey: 'payment.failed',
+              severity: 'WARNING',
+              subjectId: event.aggregateId,
+              title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
+              body: 'در شبیه‌سازی، مبلغ پرداخت به پرداخت‌کننده بازگردانده شد. وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
             }),
           }),
         ),

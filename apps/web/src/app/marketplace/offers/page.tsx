@@ -408,7 +408,8 @@ async function focusedOffer(
   { focus, resume }: PageParams,
 ): Promise<ReactElement> {
   const saved = readSavedOfferLink(session, focus);
-  if (!saved || typeof focus !== 'string') return sellerShell(session, null, <NoAccessState />);
+  if (!saved || typeof focus !== 'string' || Array.isArray(resume))
+    return sellerShell(session, null, <NoAccessState />);
   const result = await findSavedOffer(session, saved, resume);
   if (result.kind === 'FORBIDDEN') return sellerShell(session, null, <NoAccessState />);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
@@ -451,6 +452,16 @@ async function focusedOffer(
       ) : result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE' ? (
         <ErrorState
           title="دریافت پیشنهاد ممکن نشد"
+          description={
+            result.kind === 'UNAVAILABLE' ? (
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers', { focus, resume })}
+                tone="secondary"
+              >
+                جست‌وجوی دوبارهٔ پیشنهاد ذخیره‌شده
+              </ButtonLink>
+            ) : undefined
+          }
           correlationId={result.correlationId}
           code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
         />
@@ -473,8 +484,10 @@ export default async function SellerOffersPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
-  const params = await pageParams(session, searchParams);
-  if (params.focus !== undefined || params.resume !== undefined)
+  const query = await searchParams;
+  const params = await pageParams(session, query);
+  // A rejected continuation must not fall through to the unfiltered seller list.
+  if (params.focus !== undefined || query.resume !== undefined)
     return focusedOffer(session, params);
   const { cursor } = params;
   const result = await listSellerOffers(

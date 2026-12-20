@@ -103,6 +103,11 @@ export interface PaymentPage {
   readonly nextCursor?: string;
 }
 
+export interface PaymentSelection {
+  readonly id: string;
+  readonly result: ReadResult<PaymentDetail>;
+}
+
 function canRead(session: WebSession, wallet: PaymentWallet): boolean {
   const reader = financialReader(session);
   return (
@@ -202,6 +207,28 @@ export async function fetchPaymentIntent(
   } catch (error) {
     return readFailure(error);
   }
+}
+
+const SERVER_ERROR_STATUS = 500;
+
+export async function fetchPaymentSelection(
+  session: WebSession,
+  wallet: PaymentWallet,
+  history: ReadResult<PaymentPage>,
+  requestedId: unknown,
+): Promise<PaymentSelection | undefined> {
+  // A filtered row may disappear on settlement, or the list may be down.
+  // Keep the independent owner read closed on rejected or inconsistent lists.
+  if (
+    history.kind !== 'OK' &&
+    !(history.kind === 'UNAVAILABLE' && history.status >= SERVER_ERROR_STATUS)
+  )
+    return undefined;
+  const id = paymentId.safeParse(requestedId).data;
+  if (!id) return undefined;
+  const listed =
+    history.kind === 'OK' ? history.data.items.find((row) => row.id === id) : undefined;
+  return { id, result: await fetchPaymentIntent(session, wallet, id, listed) };
 }
 
 export async function fetchPaymentIntents(

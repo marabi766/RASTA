@@ -164,19 +164,21 @@ const economicDelivery = eventEnvelopeSchema.extend({
   tenantId: organizationIdSchema,
   eventVersion: z.literal(1),
 });
+export const purchaseSettlementDelivery = economicDelivery.extend({
+  eventName: z.literal(ECONOMIC_EVENTS.SETTLEMENT_COMPLETED),
+  aggregateType: z.literal('Settlement'),
+  payload: settlementClaim,
+});
 // Local fixture signal only. Never accept a buyer, order or amount on a reversal:
 // the economic case reader resolves the affected settlement in the SYSTEM tenant.
+export const purchaseReversalSignal = economicDelivery.extend({
+  eventName: z.literal('SETTLEMENT_REVERSAL_APPLIED'),
+  aggregateType: z.literal('SettlementReversal'),
+  payload: z.strictObject({ reversalId: z.string().min(1), status: z.literal('APPLIED') }),
+});
 const fixtureEvent = z.discriminatedUnion('eventName', [
-  economicDelivery.extend({
-    eventName: z.literal(ECONOMIC_EVENTS.SETTLEMENT_COMPLETED),
-    aggregateType: z.literal('Settlement'),
-    payload: settlementClaim,
-  }),
-  economicDelivery.extend({
-    eventName: z.literal('SETTLEMENT_REVERSAL_APPLIED'),
-    aggregateType: z.literal('SettlementReversal'),
-    payload: z.strictObject({ reversalId: z.string().min(1), status: z.literal('APPLIED') }),
-  }),
+  purchaseSettlementDelivery,
+  purchaseReversalSignal,
 ]);
 type DeliveryResult = { addedPoints: number } | { compensatedGrants: number } | null;
 

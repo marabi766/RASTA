@@ -45,6 +45,75 @@ function setup(rows = [award]) {
 }
 
 describe('isolated issuance reversal', () => {
+  it('recovers the frozen grant and keeps a committed offset terminal across restarts', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      const owner = { profile, readIssuance };
+      const original = simulation.checkpoint(scope);
+      expect(original).toStrictEqual({ original: award, offsets: [] });
+      const reopened = IssuanceReversalSimulation.restore(owner, scope, original, asOf);
+      expect(reopened?.balance(scope)).toStrictEqual(opening);
+      for (const invalid of [null, { ...revoked, ...foreign }, { ...revoked, ...reassigned }]) {
+        readIssuance.mockResolvedValueOnce(invalid);
+        expect(await reopened?.reconcile(scope, asOf)).toStrictEqual(refused);
+        expect(reopened?.checkpoint(scope)).toStrictEqual(original);
+      }
+      expect(await reopened?.reconcile(scope, asOf)).toStrictEqual(offset);
+      const saved = reopened?.checkpoint(scope);
+      expect(saved).toStrictEqual({
+        original: award,
+        offsets: [{ ...scope, ...closed.offsets[0] }],
+      });
+      const fresh = IssuanceReversalSimulation.restore(owner, scope, saved, asOf);
+      if (!saved) throw new Error('missing fixture checkpoint');
+      saved.original.frozenPoints++;
+      saved.offsets.length = 0;
+      expect(await fresh?.simulate(revoke, asOf)).toStrictEqual(replay);
+      readIssuance.mockResolvedValueOnce(issued);
+      expect(await fresh?.reconcile(scope, asOf)).toStrictEqual(refused);
+      expect(fresh?.balance(scope)).toStrictEqual(closed);
+      expect(fresh?.checkpoint(scope)).toStrictEqual(reopened?.checkpoint(scope));
+      expect(simulation.balance(scope)).toStrictEqual(opening);
+    }));
+
+  it('rejects inaccessible, ambiguous or inconsistent persisted evidence before lookup', async () => {
+    const readIssuance = jest.fn();
+    const owner = { profile, readIssuance };
+    const linked = { ...scope, ...closed.offsets[0] };
+    const saved = { original: award, offsets: [linked] };
+    const restore = (value: unknown) =>
+      IssuanceReversalSimulation.restore(owner, scope, value, asOf);
+    expect(restore(saved)).toBeNull();
+    await runWithContext(principal, async () => {
+      const simulation = restore(saved);
+      expect(simulation?.checkpoint(scope)).toStrictEqual(saved);
+      expect(simulation?.checkpoint(foreign)).toBeNull();
+      expect(simulation?.checkpoint(reassigned)).toBeNull();
+      expect(restore({ ...saved, offsets: [linked, linked] })).toBeNull();
+      for (const change of [
+        foreign,
+        reassigned,
+        { issuanceId: 'test-other' },
+        { ruleId: 'test-other' },
+        { points: -16 },
+        { revokedAt: '2026-03-01T00:00:00Z' },
+        { revokedAt: '2026-04-03T00:00:00Z' },
+        { creditAmountMinor: '1' },
+      ])
+        expect(restore({ ...saved, offsets: [{ ...linked, ...change }] })).toBeNull();
+      for (const change of [
+        foreign,
+        reassigned,
+        { issuanceId: 'test-other' },
+        { frozenPoints: 18 },
+        { issuedAt: '2026-04-03T00:00:00Z' },
+        { source: 'EVENT' },
+      ])
+        expect(restore({ ...saved, original: { ...award, ...change } })).toBeNull();
+      expect(readIssuance).not.toHaveBeenCalled();
+    });
+  });
+
   it('reports ACTIVE only for reconciliation and never accepts a caller-supplied action', () =>
     runWithContext(principal, async () => {
       const { simulation, readIssuance } = setup();

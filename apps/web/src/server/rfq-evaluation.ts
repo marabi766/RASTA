@@ -224,13 +224,20 @@ function decisionCommandTag(
 
 export type EvaluationResult =
   | typeof RELOAD
-  | { kind: 'UNCONFIRMED'; correlationId: string; scoreCheck?: string }
+  | { kind: 'UNCONFIRMED'; correlationId: string; evaluationCheck?: string }
   | { kind: 'RECORDED'; decision: Input['decision']; scoreRevision: number | null };
 
-const checkSchema = baselineSchema.extend({ criterionCode: z.string().min(1).max(50) });
-const checkPurpose = (actorId: string): string => `rfq-score-check:${actorId}`;
-export type ScoreCheck =
-  { status: 'UNAVAILABLE' } | { status: 'UNCHANGED' | 'ADVANCED'; revision: number };
+const checkSchema = baselineSchema.extend({
+  target: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('SCORE'), criterionCode: z.string().min(1).max(50) }),
+    z.strictObject({ kind: z.literal('RECUSAL') }),
+  ]),
+});
+const checkPurpose = (actorId: string): string => `rfq-evaluation-check:${actorId}`;
+export type EvaluationCheck =
+  | { status: 'UNAVAILABLE' }
+  | { status: 'RECUSED' | 'NOT_SEEN' }
+  | { status: 'UNCHANGED' | 'ADVANCED'; revision: number };
 
 async function loadEvaluation(
   session: WebSession,
@@ -255,7 +262,10 @@ async function loadEvaluation(
   return { rfq: current.data, replayDeadline };
 }
 
-export async function readScoreRevision(session: WebSession, form: FormData): Promise<ScoreCheck> {
+export async function readEvaluationStatus(
+  session: WebSession,
+  form: FormData,
+): Promise<EvaluationCheck> {
   const unavailable = { status: 'UNAVAILABLE' } as const;
   if (Array.from(form.keys()).length !== 2 || !verifyCsrf(session, form).ok) return unavailable;
   const evaluator = tokenPerson(session.accessToken);
@@ -269,16 +279,19 @@ export async function readScoreRevision(session: WebSession, form: FormData): Pr
   if (!stamp) return unavailable;
   const current = await loadEvaluation(session, stamp);
   if (!current) return unavailable;
-  const index = current.rfq.criteria.findIndex(({ code }) => code === stamp.criterionCode);
-  const before = stamp.revisions[index];
-  if (before === undefined) return unavailable;
-  // Only the audited read can establish live access. A revision alone cannot identify a write.
+  // Only the audited read can establish live access. Ranks can come from other evaluators.
   const matrix = await fetchBuyerEvaluation(session, current.rfq);
   if (matrix.kind !== 'OK' || Date.now() >= current.replayDeadline) return unavailable;
   const own = matrix.data.ownScoring.find((row) => row.quotationId === stamp.quotationId);
+  if (stamp.target.kind === 'RECUSAL')
+    return { status: own?.revisions === null ? 'RECUSED' : 'NOT_SEEN' };
+  const { criterionCode } = stamp.target;
+  const index = current.rfq.criteria.findIndex(({ code }) => code === criterionCode);
+  const before = stamp.revisions[index];
+  if (before === undefined) return unavailable;
   if (own?.revisions === null) return unavailable;
   const revision =
-    own?.revisions.find((cell) => cell.criterionCode === stamp.criterionCode)?.revision ?? 0;
+    own?.revisions.find((cell) => cell.criterionCode === criterionCode)?.revision ?? 0;
   if (revision < before) return unavailable;
   return { status: revision === before ? 'UNCHANGED' : 'ADVANCED', revision };
 }
@@ -350,16 +363,20 @@ export async function evaluateQuotation(
       };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
-      if (operation.kind === 'SCORE') {
-        // Bind the selected cell only after dispatch, without signing the score or extending TTL.
-        const scoreCheck = signPayload(
+      if (operation.kind === 'SCORE' || operation.kind === 'RECUSAL') {
+        // Bind the read after dispatch, omitting scores and reasons and preserving the deadline.
+        const target =
+          operation.kind === 'SCORE'
+            ? { kind: operation.kind, criterionCode: operation.criterionCode }
+            : { kind: operation.kind };
+        const evaluationCheck = signPayload(
           session,
           checkPurpose(actorId),
-          { ...stamp, criterionCode: operation.criterionCode },
+          { ...stamp, target },
           (stamp.deadline - stamp.issuedAt) / 1000,
           stamp.issuedAt,
         );
-        return { kind: 'UNCONFIRMED', correlationId: result.correlationId, scoreCheck };
+        return { kind: 'UNCONFIRMED', correlationId: result.correlationId, evaluationCheck };
       }
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     default:
