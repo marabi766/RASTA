@@ -1,7 +1,15 @@
 // @ts-check
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -195,4 +203,215 @@ test('failed command stops the drill and keeps diagnostics private', async (t) =
     message: 'Province restore drill failed during archive restore.',
   });
   assert.deepEqual(state.restores, [first]);
+});
+
+// Inject only the transport into the guarded CLI. No executable on PATH, daemon,
+// socket, credentials or inherited CLI configuration are needed for these tests.
+const inject = `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const spawn = child.spawn;
+child.spawn = (command, args, options) => {
+  if (command === 'docker') return spawn(process.execPath, ['transport.cjs', ...args], options);
+  if (command !== process.execPath || !args[0].endsWith('/province-bundle-plan.mjs')) throw Error();
+  return spawn(command, args, options);
+};
+syncBuiltinESMExports();
+`;
+const transport = `
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
+const report = read('report.json');
+const { project, temporary, recoveryId } = report;
+assert.equal(report.passed, false);
+assert.equal(process.env.RASTA_DRILL_RECOVERY_ID, recoveryId);
+assert.ok(report.processGroups.includes(process.pid));
+const args = process.argv.slice(2);
+const trace = line => fs.appendFileSync('trace', line + '\\n');
+if (args[0] === 'compose') {
+  const file = join(temporary, 'compose.json');
+  assert.deepEqual(args.slice(1,5), ['--project-name', project, '--file', file]);
+  const restored = read(file).services.restored;
+  const init = join(temporary, 'infrastructure/docker/postgres');
+  assert.equal(restored.volumes[1], init + ':/docker-entrypoint-initdb.d:ro');
+  assert.deepEqual(fs.readdirSync(init), []);
+  assert.equal(fs.readFileSync(restored.env_file[0], 'utf8'), '');
+  if (args[5] === 'up') {
+    assert.deepEqual(args.slice(6), ['-d','--wait','--wait-timeout','300','restored']);
+  } else assert.deepEqual(args.slice(5), ['down','--volumes','--timeout','15']);
+  trace(args[5]);
+} else if (args[0] === 'exec') {
+  assert.deepEqual(args.slice(1,3), ['-i', project + '-restored']);
+  const db = args.at(-1);
+  const path = join('db', db);
+  const input = fs.readFileSync(0);
+  if (args[3] === 'createdb') {
+    assert.deepEqual(args.slice(4,-1), ['--no-password','-U','rasta','--template=template0','--']);
+    trace('create ' + db);
+    fs.writeFileSync(path, '', { flag: 'wx' });
+  } else if (args[3] === 'pg_restore') {
+    trace('restore ' + db);
+    if (db === 'rasta_audit' && fs.existsSync('fail')) {
+      process.stderr.write('private synthetic failure');
+      process.exit(1);
+    }
+    assert.equal(fs.statSync(path).size, 0);
+    fs.writeFileSync(path, require('node:zlib').gunzipSync(input));
+  } else {
+    assert.equal(args[3], 'psql');
+    let result;
+    if (input.includes('pg_database')) {
+      assert.equal(db, 'postgres');
+      result = fs.readdirSync('db');
+    } else if (input.includes('pg_class')) result = [db, fs.statSync(path).size === 0];
+    else {
+      assert.ok(input.includes('public.province_restore_marker'));
+      const rows = read(path);
+      for (const [id, value] of rows) {
+        assert.ok(input.includes(id));
+        trace('marker ' + value);
+      }
+      result = [db, rows];
+    }
+    process.stdout.write(JSON.stringify(result));
+  }
+} else {
+  assert.equal(args[1], 'ls');
+  assert.equal(args.at(-1), 'label=com.docker.compose.project=' + project);
+  trace(args[0]);
+  if (args[0] === 'volume' && fs.existsSync('leftover')) process.stdout.write('private synthetic volume');
+}
+`;
+
+/** @param {import('node:test').TestContext} t */
+function guardedFixture(t) {
+  const { root, bundle } = fixture(t);
+  const trusted = join(root, 'trusted');
+  mkdirSync(trusted, { mode: 0o700 });
+  mkdirSync(join(root, 'db'));
+  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest, { mode: 0o600 });
+  writeFileSync(join(trusted, 'dump-manifest.json'), bundle.dumpManifest, { mode: 0o600 });
+  writeFileSync(join(root, 'inject.mjs'), inject);
+  writeFileSync(join(root, 'transport.cjs'), transport);
+  writeFileSync(
+    join(root, 'docker-compose.yml'),
+    JSON.stringify({
+      services: { postgres: { image: 'fixture@sha256:' + 'a'.repeat(64), healthcheck: {} } },
+    }),
+  );
+  const cli = fileURLToPath(new URL('./backup-restore-drill.mjs', import.meta.url));
+  const reportPath = join(root, 'report.json');
+  const execute = (trustedDir = trusted) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        './inject.mjs',
+        cli,
+        '--report',
+        reportPath,
+        '--province-fixtures',
+        bundle.directory,
+        '--trusted-manifests',
+        trustedDir,
+      ],
+      {
+        cwd: root,
+        env: {
+          TMPDIR: root,
+          HOME: root,
+          PATH: root,
+          RASTA_DRILL_ROOT: root,
+          RASTA_PROVINCE_PROFILE: profile,
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+    assert.ifError(result.error);
+    const raw = readFileSync(reportPath, 'utf8');
+    assert.doesNotMatch(raw + result.stdout + result.stderr, /ORG-DRILL-|private synthetic|آزمایش/);
+    const report = JSON.parse(raw);
+    const leftover = existsSync(join(root, 'leftover'));
+    assert.equal(report.cleanup.passed, !leftover, result.stderr);
+    assert.equal(existsSync(report.temporary), leftover);
+    assert.ok(!result.stdout.includes(root));
+    assert.deepEqual(report.processGroups ?? [], []);
+    const trace = join(root, 'trace');
+    const operations = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [];
+    // Resource probes run concurrently, after Compose down.
+    if (operations.length) {
+      assert.deepEqual(operations.splice(-3).sort(), ['container', 'network', 'volume']);
+      assert.equal(operations.pop(), 'down');
+    }
+    return { report, operations, status: result.status, stderr: result.stderr };
+  };
+  return { root, trusted, bundle, execute };
+}
+
+const created = databases.map((db) => 'create ' + db);
+const restored = databases.flatMap((db) => [
+  'restore ' + db,
+  'marker ' + db + '/ORG-DRILL-A',
+  'marker ' + db + '/ORG-DRILL-B',
+]);
+
+test('guarded provincial CLI journals only selected restores and verifies both tenants per database', (t) => {
+  const { execute } = guardedFixture(t);
+  const { report, operations, status, stderr } = execute();
+  assert.equal(status, 0, stderr);
+  assert.equal(report.passed, true);
+  assert.deepEqual(report.province, { databases });
+  assert.deepEqual(report.databases, []);
+  assert.deepEqual(operations, ['up', ...created, ...restored]);
+});
+
+test('guarded provincial CLI stops on second restore and cleans without publishing a pass', (t) => {
+  const { root, execute } = guardedFixture(t);
+  writeFileSync(join(root, 'fail'), '');
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.deepEqual(operations, ['up', ...created, ...restored.slice(0, 4)]);
+});
+
+test('guarded provincial CLI refuses an existing database before creating or restoring any', (t) => {
+  const { root, execute } = guardedFixture(t);
+  writeFileSync(join(root, 'db', first), '');
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.deepEqual(operations, ['up']);
+});
+
+test('guarded provincial CLI rejects redirected trust before startup', (t) => {
+  const { root, trusted, execute } = guardedFixture(t);
+  const alias = join(root, 'alias');
+  symlinkSync(trusted, alias);
+  const { report, operations, status } = execute(alias);
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.deepEqual(operations, []);
+});
+
+test('guarded provincial CLI never regenerates a trusted digest for changed archives', (t) => {
+  const { bundle, execute } = guardedFixture(t);
+  writeFileSync(join(bundle.directory, last + '.dump'), gzipSync('[]'));
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.deepEqual(operations, []);
+});
+
+test('guarded provincial CLI rejects an unconfirmed cleanup even after all readbacks', (t) => {
+  const { root, execute } = guardedFixture(t);
+  writeFileSync(join(root, 'leftover'), '');
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.cleanup.leftovers, ['volume']);
+  assert.deepEqual(operations, ['up', ...created, ...restored]);
 });

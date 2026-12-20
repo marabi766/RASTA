@@ -6,8 +6,16 @@
 // report write for the run, a journal write for recovery; milliseconds) can leave that one group
 // unrecorded. Reserving before the spawn is impossible: the group id is the child's pid.
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import {
@@ -22,6 +30,7 @@ import {
   schemaDiffSummary,
   checkServiceCoverage,
   ForeignArtifact,
+  readRegularFile,
   identityAt,
   serializeIdentity,
   OBJECT_STATE_SQL,
@@ -72,10 +81,23 @@ const args = process.argv.slice(2);
 // --cleanup-from recovers what an earlier --report run recorded (a scheduled CI job's last
 // step, after a cancelled or timed-out run). It starts nothing, writes no report and refuses
 // (exit 2) any record it cannot prove: see backup-restore-drill-recovery.mjs.
-const cleanupOnly = args.length === 2 && args[0] === '--cleanup-from';
-if (!cleanupOnly && (args.length !== 2 || args[0] !== '--report')) {
+const pathArgument = (value) => Boolean(value) && !value.startsWith('--');
+const cleanupOnly = args.length === 2 && args[0] === '--cleanup-from' && pathArgument(args[1]);
+const reporting = args[0] === '--report' && pathArgument(args[1]);
+// Explicit, separate fixture verdict. RASTA_PROVINCE_PROFILE alone never changes a full drill.
+// Supply a trusted operator directory containing restore-manifest.json and dump-manifest.json,
+// provisioned independently of the synthetic archive delivery. Never create either here.
+const province =
+  reporting &&
+  args.length === 6 &&
+  args[2] === '--province-fixtures' &&
+  pathArgument(args[3]) &&
+  args[4] === '--trusted-manifests' &&
+  pathArgument(args[5]);
+if (!cleanupOnly && !province && (!reporting || args.length !== 2)) {
   console.error(
     'Usage: scripts/backup-restore-drill --report /path/to/new-report.json\n' +
+      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR (requires RASTA_PROVINCE_PROFILE)\n' +
       '       scripts/backup-restore-drill --cleanup-from /path/to/that-report.json',
   );
   process.exit(2);
@@ -206,7 +228,9 @@ const report = {
   signals: [],
   startedAt: new Date().toISOString(),
   passed: false,
-  fixture: 'existing demo seeds plus synthetic 9007199254740993 IRR journal and wallet',
+  fixture: province
+    ? 'synthetic provincial tenant markers'
+    : 'existing demo seeds plus synthetic 9007199254740993 IRR journal and wallet',
   databases: [],
   cleanup: { passed: false },
 };
@@ -619,58 +643,36 @@ if (cleanupOnly) {
   process.exit(foreignFound ? status || 1 : status);
 }
 
-try {
-  // Only a normal run needs these (a failure to load one is a failed run with a private report).
-  const { default: YAML } = await import('yaml');
-  const { readUrl } = await import('../packages/config/src/url-reader.js');
-  const { servicesFromLibrary } = await import('./infra-preflight-lib.mjs');
-  temporary = mkdtempSync(join(temporaryRoot, 'rasta-restore-drill-'));
-  temporaryIdentity = identityAt(temporary);
-  project = `restore-drill-${randomBytes(8).toString('hex')}`;
-  // The directory's own marker comes first, so a report that names it can be checked against it.
-  writeRecoveryMarker(temporary, { project, id: recoveryId });
-  report.project = project;
-  report.temporary = temporary;
-  report.recoveryId = recoveryId;
-  // Outside the tree it guards: a later --cleanup-from holds the directory to this object.
-  report.temporaryIdentity = serializeIdentity(temporaryIdentity);
-  writeReport({ durable: true });
-  composeFile = join(temporary, 'compose.json');
-  services = servicesFromLibrary(
-    readFileSync(join(ROOT, 'infrastructure/docker/postgres/lib/role-passwords.bash'), 'utf8'),
-  );
-  report.schemaServices = discoverSchemaServices(ROOT);
-  checkServiceCoverage(report.schemaServices, services);
-  report.envServices = discoverEnvServices(readFileSync(join(ROOT, '.env.example'), 'utf8'));
-  checkEnvServiceCoverage(report.schemaServices, report.envServices);
-  for (const path of [
-    join(ROOT, '.env'),
-    join(ROOT, '.env.migrator'),
-    ...services.flatMap((s) => [
-      join(ROOT, 'services', `${s}-service`, '.env'),
-      join(ROOT, 'services', `${s}-service`, 'prisma', '.env'),
-    ]),
-  ]) {
-    if (existsSync(path)) throw new Error('Use a clean worktree without local env files');
-  }
+function prepareCompose(YAML) {
   // Extract just postgres from the existing stack. Resolve only committed development defaults;
   // never evaluate the whole stack or load its optional .env.migrator/Kafka credentials.
   const original = YAML.parse(readFileSync(join(ROOT, 'docker-compose.yml'), 'utf8')).services
     .postgres;
   const defaults = (value) => String(value).replace(/\$\{[^}:]+:-([^}]*)\}/g, '$1');
+  // Keep the recovery-validated Compose shape. Mount an empty init directory so
+  // the normal role, extension and all-service database bootstrap never runs.
+  const bootstrap = province ? temporary : ROOT;
+  if (province) {
+    mkdirSync(join(bootstrap, 'infrastructure/docker/postgres'), { recursive: true });
+    writeFileSync(join(bootstrap, '.env.migrator.example'), '', { flag: 'wx', mode: 0o600 });
+  }
   const definition = {
     image: original.image,
     restart: 'no',
     mem_limit: '512m',
     cpus: 1,
-    environment: Object.fromEntries(
-      Object.entries(original.environment).map(([k, v]) => [k, defaults(v)]),
-    ),
-    env_file: [join(ROOT, '.env.migrator.example')],
+    environment: province
+      ? {
+          POSTGRES_USER: 'rasta',
+          POSTGRES_DB: 'postgres',
+          POSTGRES_PASSWORD: randomBytes(32).toString('hex'),
+        }
+      : Object.fromEntries(Object.entries(original.environment).map(([k, v]) => [k, defaults(v)])),
+    env_file: [join(bootstrap, '.env.migrator.example')],
     ports: ['127.0.0.1::5432'],
     volumes: [
       'data:/var/lib/postgresql/data',
-      `${join(ROOT, 'infrastructure/docker/postgres')}:/docker-entrypoint-initdb.d:ro`,
+      `${join(bootstrap, 'infrastructure/docker/postgres')}:/docker-entrypoint-initdb.d:ro`,
     ],
     healthcheck: {
       ...original.healthcheck,
@@ -698,7 +700,102 @@ try {
     }),
     { mode: 0o600 },
   );
+  if (province) assertOwnedCompose(composeFile, project);
   composeReady = true;
+}
+
+async function runProvince(YAML) {
+  const { restoreProvinceDrill, MAX_MANIFEST_BYTES } = await import('./province-restore-drill.mjs');
+  progress('verify provincial fixtures');
+  const [, , , archives, , manifests] = args;
+  if ([archives, manifests].some((path) => path.split(sep).includes('..'))) throw new Error();
+  // Planner children run from ROOT. Pin the caller's directory before switching cwd.
+  const directory = resolve(archives);
+  const trusted = assertPrivateDirectory(manifests, { what: 'manifest' });
+  if (
+    trusted !== resolve(manifests) ||
+    trusted === directory ||
+    trusted.startsWith(directory + sep)
+  )
+    throw new Error();
+  const manifest = (name) =>
+    readRegularFile(join(trusted, name), {
+      maxBytes: MAX_MANIFEST_BYTES,
+      noFollow: true,
+      inspect: ({ uid, mode, nlink }) => {
+        if ((uid !== process.getuid() && uid !== 0) || mode & 0o022 || nlink !== 1)
+          throw new Error();
+      },
+    });
+  const result = await restoreProvinceDrill(
+    {
+      directory,
+      profile: process.env.RASTA_PROVINCE_PROFILE,
+      restoreManifest: manifest('restore-manifest.json'),
+      dumpManifest: manifest('dump-manifest.json'),
+    },
+    {
+      project,
+      run,
+      runPlanner: (command, argv, options) =>
+        run(command, argv, {
+          ...options,
+          env: { ...options.env, [RECOVERY_ENV]: recoveryId },
+        }),
+      startFresh: async () => {
+        progress('start disposable provincial PostgreSQL');
+        prepareCompose(YAML);
+        await compose(['up', '-d', '--wait', '--wait-timeout', '300', 'restored'], {
+          privateOutput: true,
+        });
+        progress('restore provincial fixtures');
+      },
+    },
+  );
+  report.province = result;
+  report.passed = true;
+}
+
+async function runDrill() {
+  // Only a normal run needs these (a failure to load one is a failed run with a private report).
+  const { default: YAML } = await import('yaml');
+  temporary = mkdtempSync(join(temporaryRoot, 'rasta-restore-drill-'));
+  temporaryIdentity = identityAt(temporary);
+  project = `restore-drill-${randomBytes(8).toString('hex')}`;
+  // The directory's own marker comes first, so a report that names it can be checked against it.
+  writeRecoveryMarker(temporary, { project, id: recoveryId });
+  report.project = project;
+  report.temporary = temporary;
+  report.recoveryId = recoveryId;
+  // Outside the tree it guards: a later --cleanup-from holds the directory to this object.
+  report.temporaryIdentity = serializeIdentity(temporaryIdentity);
+  writeReport({ durable: true });
+  composeFile = join(temporary, 'compose.json');
+  if (province) {
+    if (existsSync(join(ROOT, '.env')) || existsSync(join(ROOT, '.env.migrator')))
+      throw new Error();
+    return runProvince(YAML);
+  }
+  const { readUrl } = await import('../packages/config/src/url-reader.js');
+  const { servicesFromLibrary } = await import('./infra-preflight-lib.mjs');
+  services = servicesFromLibrary(
+    readFileSync(join(ROOT, 'infrastructure/docker/postgres/lib/role-passwords.bash'), 'utf8'),
+  );
+  report.schemaServices = discoverSchemaServices(ROOT);
+  checkServiceCoverage(report.schemaServices, services);
+  report.envServices = discoverEnvServices(readFileSync(join(ROOT, '.env.example'), 'utf8'));
+  checkEnvServiceCoverage(report.schemaServices, report.envServices);
+  for (const path of [
+    join(ROOT, '.env'),
+    join(ROOT, '.env.migrator'),
+    ...services.flatMap((s) => [
+      join(ROOT, 'services', `${s}-service`, '.env'),
+      join(ROOT, 'services', `${s}-service`, 'prisma', '.env'),
+    ]),
+  ]) {
+    if (existsSync(path)) throw new Error('Use a clean worktree without local env files');
+  }
+  prepareCompose(YAML);
   progress('build seed dependencies serially');
   await run('pnpm', [
     'exec',
@@ -832,11 +929,17 @@ try {
     report.sourceLedger,
     report.restoredLedger,
   );
+}
+
+try {
+  await runDrill();
 } catch (error) {
   // A foreign artifact met here (the marker's publication, say) is classified, not just a message.
   noteForeign(error);
   // Command failures retain bounded diagnostics with database URLs redacted.
-  report.error = error.privateFailure ?? { stage, message: error.message };
+  report.error = province
+    ? { stage, message: 'Provincial fixture drill failed' }
+    : (error.privateFailure ?? { stage, message: error.message });
   report.passed = false;
 } finally {
   cleaning = true;
@@ -909,12 +1012,15 @@ try {
 }
 console.log(
   JSON.stringify({
-    report: reportPath,
+    report: province ? undefined : reportPath,
     passed: report.passed,
-    databases: report.databases.length,
-    tables: report.databases.reduce((total, db) => total + Object.keys(db.before.tables).length, 0),
+    databases: report.province?.databases.length ?? report.databases.length,
+    tables: province
+      ? undefined
+      : report.databases.reduce((total, db) => total + Object.keys(db.before.tables).length, 0),
+    ...(province ? { fixture: report.fixture } : {}),
     restoredLedger: report.restoredLedger,
-    cleanup: report.cleanup,
+    cleanup: province ? { passed: report.cleanup.passed } : report.cleanup,
   }),
 );
 process.exitCode = report.passed ? 0 : 1;
