@@ -1,6 +1,7 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import {
   readPurchaseReversalImpact,
+  readPurchaseReversalRuleBreakdown,
   readPurchaseReversalSummary,
 } from './purchase-reversal-impact';
 
@@ -40,6 +41,9 @@ describe('internal purchase reversal impact', () => {
     const summary = (): ReturnType<typeof readPurchaseReversalSummary> =>
       readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement');
     await expect(caller ? runWithContext(caller, summary) : summary()).resolves.toBeNull();
+    const breakdown = (): ReturnType<typeof readPurchaseReversalRuleBreakdown> =>
+      readPurchaseReversalRuleBreakdown(db, buyer, 'test-order', 'test-settlement');
+    await expect(caller ? runWithContext(caller, breakdown) : breakdown()).resolves.toBeNull();
     expect(db.$queryRaw).not.toHaveBeenCalled();
   });
 
@@ -95,7 +99,78 @@ describe('internal purchase reversal impact', () => {
       ),
     ).resolves.toStrictEqual(expected);
     expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    if (expected === null) {
+      await expect(
+        runWithContext(principal, () =>
+          readPurchaseReversalRuleBreakdown(db, buyer, 'test-order', 'test-settlement'),
+        ),
+      ).resolves.toBeNull();
+    }
   });
+});
+
+describe('internal reversal rule breakdown', () => {
+  const matched = [
+    { ruleId: second.ruleId, matchedGrossPoints: 7n, outstandingFrozenGrantCount: 1 },
+    { ruleId: first.ruleId, matchedGrossPoints: 2_147_483_647n, outstandingFrozenGrantCount: 0 },
+    { ruleId: 'test-rule-c', matchedGrossPoints: 2_147_483_647n, outstandingFrozenGrantCount: 0 },
+  ];
+  it.each([
+    {
+      row: { ...evidence, status: 'PARTIALLY_REVERSED', cases: ['APPLIED', 'REJECTED'] },
+      status: 'PARTIALLY_APPLIED',
+      rules: matched,
+    },
+    { row: { ...evidence, cases: ['REJECTED'] }, status: 'REJECTED', rules: [] },
+    {
+      row: { ...evidence, grants: [] },
+      status: 'PENDING',
+      rules: [second.ruleId, first.ruleId].map((ruleId) => ({
+        ruleId,
+        matchedGrossPoints: 0n,
+        outstandingFrozenGrantCount: 1,
+      })),
+    },
+    {
+      row: {
+        ...evidence,
+        grants: [...evidence.grants, { ...first, id: 'test-fourth', ruleId: second.ruleId }],
+        status: 'REVERSED',
+        fullyReversed: true,
+        cases: ['APPLIED'],
+      },
+      status: 'APPLIED',
+      rules: [
+        {
+          ruleId: second.ruleId,
+          matchedGrossPoints: 2_147_483_654n,
+          outstandingFrozenGrantCount: 0,
+        },
+        ...matched.slice(1),
+      ],
+    },
+  ])(
+    'reconciles $status rows on replay without changing grants',
+    async ({ row, status, rules }) => {
+      const before = row.grants.map((grant) => ({ ...grant }));
+      const db = { $queryRaw: jest.fn().mockResolvedValue([row]) };
+      const args = [db, buyer, 'test-order', 'test-settlement'] as const;
+      const summary = await runWithContext(principal, () => readPurchaseReversalSummary(...args));
+      const read = (): ReturnType<typeof readPurchaseReversalRuleBreakdown> =>
+        runWithContext(principal, () => readPurchaseReversalRuleBreakdown(...args));
+      const result = await read();
+      expect(result).toStrictEqual({ ...summary, status, rules });
+      expect(result?.rules.reduce((sum, rule) => sum + rule.matchedGrossPoints, 0n)).toBe(
+        summary?.matchedGrossPoints,
+      );
+      expect(result?.rules.reduce((sum, rule) => sum + rule.outstandingFrozenGrantCount, 0)).toBe(
+        summary?.outstandingFrozenGrantCount,
+      );
+      await expect(read()).resolves.toStrictEqual(result);
+      expect(db.$queryRaw).toHaveBeenCalledTimes(3);
+      expect(row.grants).toStrictEqual(before);
+    },
+  );
 });
 
 describe('internal order reversal summary', () => {

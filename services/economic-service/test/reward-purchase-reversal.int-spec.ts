@@ -3,6 +3,7 @@ import { type Prisma, PrismaClient, type TransactionStatus } from '../src/genera
 import { readPurchaseReversal } from '../src/reward/purchase-reversal';
 import {
   readPurchaseReversalImpact,
+  readPurchaseReversalRuleBreakdown,
   readPurchaseReversalSummary,
 } from '../src/reward/purchase-reversal-impact';
 import { asActor, id, ownerDatabaseUrl, tenants } from './helpers';
@@ -145,6 +146,21 @@ function summary(tx: Tx, organizationId = buyer): ReturnType<typeof readPurchase
   );
 }
 
+function breakdown(
+  tx: Tx,
+  organizationId = buyer,
+  settlementId = settlement,
+): ReturnType<typeof readPurchaseReversalRuleBreakdown> {
+  return runWithContext(reviewer(organizationId), () =>
+    readPurchaseReversalRuleBreakdown(tx, organizationId, order, settlementId),
+  );
+}
+
+const originalRules = [
+  { ruleId: 'global', matchedGrossPoints: 3n, outstandingFrozenGrantCount: 0 },
+  { ruleId: 'local', matchedGrossPoints: 5n, outstandingFrozenGrantCount: 0 },
+];
+
 function balances(tx: Tx, organizationId: string): Promise<unknown[]> {
   return tx.$queryRaw`
     SELECT user_id, total_points, lifetime_credit_minor FROM pg_temp.reward_balance
@@ -259,6 +275,16 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await expect(summary(tx)).resolves.toStrictEqual(review);
       await expect(summary(tx, foreign)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toStrictEqual(review);
+      const byRule = {
+        ...review,
+        rules: [
+          ...originalRules,
+          { ruleId: 'waiting', matchedGrossPoints: 7n, outstandingFrozenGrantCount: 1 },
+        ],
+      };
+      await expect(breakdown(tx)).resolves.toStrictEqual(byRule);
+      await expect(breakdown(tx, foreign)).resolves.toBeNull();
+      await expect(breakdown(tx)).resolves.toStrictEqual(byRule);
       await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toStrictEqual({
         status: 'APPLIED',
         rewardIds: [...rewardIds, otherGrant].sort(),
@@ -282,6 +308,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         ...review,
         matchedGrossPoints: 19n,
         outstandingFrozenGrantCount: 0,
+      });
+      await expect(breakdown(tx)).resolves.toStrictEqual({
+        ...review,
+        matchedGrossPoints: 19n,
+        outstandingFrozenGrantCount: 0,
+        rules: [
+          ...originalRules,
+          { ruleId: 'waiting', matchedGrossPoints: 11n, outstandingFrozenGrantCount: 0 },
+        ],
       });
       expect(await writes(tx)).toBe(after);
     });
@@ -309,6 +344,26 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('excludes a foreign settlement even with matching order, amounts and reversal', async () => {
+    await check('SETTLED', async (tx) => {
+      const foreignSettlement = id('STL');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
+          payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+        VALUES (${foreignSettlement}, ${foreign}, ${transaction}, ${buyer}, ${supplier},
+                ${gross}, 1, ${gross - 1n}, 'IRR')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${foreignSettlement}, 'OPEN')
+      `;
+      const before = await writes(tx);
+      await expect(breakdown(tx, buyer, foreignSettlement)).resolves.toBeNull();
+      await expect(breakdown(tx)).resolves.toBeNull();
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('reveals no members for rejection and counts each pending grant once for the buyer', async () => {
     await check('SETTLED', async (tx) => {
       await seedMemberAndReplay(tx);
@@ -319,12 +374,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED')
       `;
       const rejected = await writes(tx);
-      await expect(summary(tx)).resolves.toStrictEqual({
+      const review = {
         status: 'REJECTED',
         matchedGrossPoints: 0n,
         affectedMemberCount: 0,
         outstandingFrozenGrantCount: 0,
-      });
+      };
+      await expect(summary(tx)).resolves.toStrictEqual(review);
+      await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: [] });
       await expect(impact(tx)).resolves.toStrictEqual({
         status: 'REJECTED',
         members: [],
@@ -357,12 +414,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     await check('PARTIALLY_REVERSED', async (tx) => {
       await applied(tx, 1n, 0n);
       const before = await writes(tx);
-      await expect(summary(tx)).resolves.toStrictEqual({
+      const review = {
         status: 'PARTIALLY_APPLIED',
         matchedGrossPoints: 8n,
         affectedMemberCount: 1,
         outstandingFrozenGrantCount: 0,
-      });
+      };
+      await expect(summary(tx)).resolves.toStrictEqual(review);
+      await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: originalRules });
       await expect(impact(tx)).resolves.toStrictEqual({
         status: 'PARTIALLY_APPLIED',
         members: [members[0]],
@@ -374,6 +433,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         WHERE organization_id = ${buyer} AND status = 'APPLIED'
       `;
       await expect(impact(tx)).resolves.toBeNull();
+      await expect(breakdown(tx)).resolves.toBeNull();
     });
   });
 
