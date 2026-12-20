@@ -23,7 +23,33 @@ function points(value: string): string {
     : toPersianDigits(groupDigits(value));
 }
 
-function PurchaseStatement({ result }: { result: PurchaseStatementResult }): React.JSX.Element {
+type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
+type Statement = { result: PurchaseStatementResult | { kind: 'loading' }; previous: Totals | null };
+
+function statementLabel(statement: Statement | null): string {
+  switch (statement?.result.kind) {
+    case 'loading':
+      return 'در حال دریافت…';
+    case 'unavailable':
+      return 'تلاش دوباره برای دریافت صورت‌حساب';
+    case 'found':
+      return 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
+    default:
+      return 'صورت‌حساب امتیاز آزمایشی';
+  }
+}
+
+function comparison(previous: Totals, current: Totals): string {
+  const offset = BigInt(previous.compensationPoints) - BigInt(current.compensationPoints);
+  if (offset > 0n)
+    return `از آخرین بررسی موفق، ${points(offset.toString())} امتیاز آزمایشی بابت اصلاح این سفارش کسر شده است.`;
+  if (offset === 0n && previous.originalPoints === current.originalPoints)
+    return 'امتیازهای این سفارش از آخرین بررسی موفق تغییری نکرده‌اند.';
+  return 'صورت‌حساب این سفارش از آخرین بررسی موفق تغییر کرده است.';
+}
+
+function PurchaseStatement({ result, previous }: Statement): React.JSX.Element | null {
+  if (result.kind === 'loading') return null;
   if (result.kind !== 'found')
     return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{messages[result.kind]}</p>;
   const { originalPoints, compensationPoints, netPoints } = result.totals;
@@ -33,6 +59,7 @@ function PurchaseStatement({ result }: { result: PurchaseStatementResult }): Rea
       <p className="text-sm">
         این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.
       </p>
+      {previous && <p className="font-bold">{comparison(previous, result.totals)}</p>}
       <dl className="grid gap-3 tabular-nums sm:grid-cols-3">
         <div>
           <dt>امتیاز اولیه</dt>
@@ -61,23 +88,27 @@ export function PurchaseLookup({
   children: ReactNode;
 }): React.JSX.Element {
   const { pending } = useFormStatus();
-  const [loading, setLoading] = useState(false);
   const [edited, setEdited] = useState(false);
-  const [result, setResult] = useState<PurchaseStatementResult | null>(null);
-  const busy = loading || pending;
+  const [statement, setStatement] = useState<Statement | null>(null);
+  const busy = statement?.result.kind === 'loading' || pending;
 
   async function readStatement(form: FormData): Promise<void> {
-    setLoading(true);
+    if (busy) return;
+    const previous =
+      statement?.result.kind === 'found' ? statement.result.totals : (statement?.previous ?? null);
+    const request: Statement = { result: { kind: 'loading' }, previous };
+    setStatement(request);
     setEdited(true);
-    setResult(null);
+    let result: PurchaseStatementResult;
     try {
-      setResult(await findPurchasePoints(form, 'statement'));
+      result = await findPurchasePoints(form, 'statement');
     } catch (error) {
       unstable_rethrow(error);
-      setResult({ kind: 'unavailable' });
-    } finally {
-      setLoading(false);
+      result = { kind: 'unavailable' };
     }
+    // Only a transient failure can carry the last successful read into a retry.
+    const baseline = result.kind === 'found' || result.kind === 'unavailable' ? previous : null;
+    setStatement((current) => (current === request ? { result, previous: baseline } : current));
   }
 
   return (
@@ -101,7 +132,7 @@ export function PurchaseLookup({
           className={controlClassName}
           readOnly={busy}
           onChange={() => {
-            setResult(null);
+            setStatement(null);
             setEdited(true);
           }}
         />
@@ -118,17 +149,13 @@ export function PurchaseLookup({
               if (form?.reportValidity()) void readStatement(new FormData(form));
             }}
           >
-            {loading
-              ? 'در حال دریافت…'
-              : result?.kind === 'unavailable'
-                ? 'تلاش دوباره برای دریافت صورت‌حساب'
-                : 'صورت‌حساب امتیاز آزمایشی'}
+            {statementLabel(statement)}
           </Button>
         )}
       </div>
 
       {!edited && children}
-      {statements && !busy && result && <PurchaseStatement result={result} />}
+      {statements && !busy && statement && <PurchaseStatement {...statement} />}
     </>
   );
 }
