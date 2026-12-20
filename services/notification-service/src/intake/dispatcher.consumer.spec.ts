@@ -3,6 +3,7 @@ import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import {
   disputeResolutions,
+  orderCancelled,
   orderCompleted,
   orderDisputes,
   orderFailed,
@@ -12,6 +13,7 @@ import {
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
+  ORDER_CANCELLED_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
@@ -251,6 +253,74 @@ describe('DispatcherConsumer.handle', () => {
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [supplier, 'USR_PRIVATE', '918273645'], {
         input: receipt.payload,
+      });
+    });
+
+    it('alerts the buyer once per final cancellation without disclosing cancellation or payment data', async () => {
+      const cancellation = orderCancelled(event);
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(cancellation, marketplace);
+      await consumer.handle(
+        {
+          ...cancellation,
+          eventId: ulid(),
+          payload: { ...cancellation.payload, cancellationCause: undefined },
+        },
+        retry,
+      );
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.cancelled',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(ingest.mock.calls[1]![0].dedupeKey).toBe(intent.dedupeKey);
+      expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+      expect(ORDER_CANCELLED_RULE.recipientRoles).toEqual([
+        'ORGANIZATION_ADMIN',
+        'PROCUREMENT_USER',
+      ]);
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_CANCELLED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'سفارش قطعات لغو شد',
+        body: 'برای بررسی جزئیات لغو، صفحه سفارش را ببینید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [supplier, 'PRIVATE-REASON', 'PRIVATE-ACTOR', '918273645', 'IRR'],
+        { input: cancellation.payload },
+      );
+    });
+
+    it('rejects misbound or malformed cancellations before creating an intent', async () => {
+      const cancellation = orderCancelled(event);
+      const { consumer, ingest, logger } = setup();
+      const { payload } = cancellation;
+      for (const override of [
+        { tenantId: supplier },
+        { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Settlement' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, totalAmountMinor: '1.50' } },
+        { payload: { ...payload, cancelledAt: null } },
+        { payload: { ...payload, reason: '  ' } },
+        { payload: { ...payload, cancellationCause: 'UNKNOWN' } },
+      ]) {
+        await expect(
+          consumer.handle({ ...cancellation, ...override }, marketplace),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, ['PRIVATE-REASON', 'PRIVATE-ACTOR', '918273645'], {
+        input: payload,
       });
     });
 

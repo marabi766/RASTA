@@ -6,6 +6,7 @@ import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import {
+  ORDER_CANCELLED_RULE as cancelled,
   ORDER_FULFILLED_RULE as fulfilled,
   ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
@@ -177,21 +178,22 @@ export class InAppRepository {
     )`;
   }
 
-  // Receipt is terminal for this order, even when fulfillment arrives later.
-  // Keep the delivery history so dismissing the receipt cannot revive the prompt.
+  // Receipt and final cancellation retire the prompt even if fulfillment arrives late.
+  // Use delivery history so dismissing the outcome cannot revive the prompt.
   private activeOrderFilter(): Prisma.Sql {
     return Prisma.sql`AND (rule_key <> ${fulfilled.ruleKey} OR NOT EXISTS (
-      SELECT 1 FROM notification_intent receipt
+      SELECT 1 FROM notification_intent outcome
       JOIN notification_delivery delivery
-        ON delivery.organization_id = receipt.organization_id AND delivery.intent_id = receipt.id
-      WHERE receipt.organization_id = in_app_notification.organization_id
-        AND receipt.subject_type = ${confirmed.subjectType}
-        AND receipt.subject_type = in_app_notification.subject_type
-        AND receipt.subject_id = in_app_notification.subject_id
-        AND receipt.source_topic = ${confirmed.topic}
-        AND receipt.source_partition_key = receipt.subject_id
-        AND receipt.rule_key = ${confirmed.ruleKey} AND receipt.source_event_name = ${confirmed.eventName}
-        AND receipt.status = 'DISPATCHED'
+        ON delivery.organization_id = outcome.organization_id AND delivery.intent_id = outcome.id
+      WHERE outcome.organization_id = in_app_notification.organization_id
+        AND outcome.subject_type = ${confirmed.subjectType}
+        AND outcome.subject_type = in_app_notification.subject_type
+        AND outcome.subject_id = in_app_notification.subject_id
+        AND outcome.source_topic = ${confirmed.topic}
+        AND outcome.source_partition_key = outcome.subject_id
+        AND ((outcome.rule_key = ${confirmed.ruleKey} AND outcome.source_event_name = ${confirmed.eventName})
+          OR (outcome.rule_key = ${cancelled.ruleKey} AND outcome.source_event_name = ${cancelled.eventName}))
+        AND outcome.status = 'DISPATCHED'
         AND delivery.user_id = in_app_notification.user_id
         AND delivery.channel = 'IN_APP' AND delivery.status = 'SENT'
     ))`;

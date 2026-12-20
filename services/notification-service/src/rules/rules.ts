@@ -345,6 +345,17 @@ const orderFailurePayload = orderWithAmount
     path: ['supplierOrganizationId'],
   });
 
+const orderCancelledPayload = orderWithAmount
+  .extend({
+    reason: keptTextWithin(z.string().trim(), TRANSACTION_TEXT_BOUNDS.closingReason),
+    cancelledBy: plainText().min(1).max(128),
+    cancelledAt: z.iso.datetime(),
+    cancellationCause: z.enum(['SUPPLIER', 'BUYER', 'PLATFORM', 'UNDETERMINED']).optional(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 const orderReceiptConfirmedPayload = orderWithAmount
   .extend({
     confirmedBy: plainText().min(1).max(128),
@@ -415,6 +426,21 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
     key: 'order.receipt-confirmed.in-app',
     title: 'دریافت سفارش قطعات تأیید شد',
     body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_CANCELLED_RULE: NotificationRule<z.infer<typeof orderCancelledPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.cancelled',
+  eventName: 'ORDER_CANCELLED',
+  eventVersion: 1,
+  payloadSchema: orderCancelledPayload,
+  dedupeBucket: () => 'cancelled',
+  template: {
+    ...orderTemplate,
+    key: 'order.cancelled.in-app',
+    title: 'سفارش قطعات لغو شد',
+    body: 'برای بررسی جزئیات لغو، صفحه سفارش را ببینید.',
   },
 };
 
@@ -773,6 +799,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
+  [ORDER_CANCELLED_RULE.eventName, ORDER_CANCELLED_RULE as NotificationRule],
   [ORDER_COMPLETED_RULE.eventName, ORDER_COMPLETED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],

@@ -6,6 +6,7 @@ import { NotificationRepository } from '../src/notification/notification.reposit
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
 import {
+  orderCancelled,
   orderCompleted,
   orderFulfilled,
   orderReceiptConfirmed,
@@ -224,54 +225,80 @@ describe('semantic deduplication against PostgreSQL', () => {
     });
   });
 
-  it.each([true, false])(
-    'keeps one buyer receipt across retries, receipt first = %s',
-    async (first) => {
-      const buyer = 'ORG_' + ulid();
-      const supplier = 'ORG_' + ulid();
-      organizations.push(buyer, supplier);
-      const userId = newUserId();
-      const actor = { organizationId: buyer, userId };
-      const rules = rulesForProfile(
-        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
-      );
-      const current = wire(undefined, {}, rules, w.prisma);
-      current.recipients.answers.set(buyer, [{ userId, role: 'PROCUREMENT_USER' }]);
-      current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
-      const prompt = orderFulfilled(buyer, supplier);
-      const receipt = orderReceiptConfirmed(prompt);
-      for (const event of first ? [receipt, prompt] : [prompt, receipt]) {
-        await deliver(current, event, SOURCE_TOPICS.marketplace);
-        await current.worker.tick();
-      }
-      for (const replay of [receipt, { ...receipt, eventId: ulid() }]) {
-        await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
-          'SKIPPED',
-        );
-      }
+  it.each(
+    [
+      { key: 'order.receipt-confirmed', make: orderReceiptConfirmed },
+      { key: 'order.cancelled', make: orderCancelled },
+    ].flatMap((outcome) => [true, false].map((first) => ({ ...outcome, first }))),
+  )('keeps one buyer $key across retries, outcome first = $first', async ({ first, key, make }) => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const userId = newUserId();
+    const actor = { organizationId: buyer, userId };
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    current.recipients.answers.set(buyer, [{ userId, role: 'PROCUREMENT_USER' }]);
+    current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    const prompt = orderFulfilled(buyer, supplier);
+    const outcome = make(prompt);
+    for (const event of first ? [outcome, prompt] : [prompt, outcome]) {
+      await deliver(current, event, SOURCE_TOPICS.marketplace);
       await current.worker.tick();
-      const rows = await rowsFor(w.prisma, buyer);
-      expect(rows.inApp).toHaveLength(first ? 1 : 2);
-      expect(rows.emailDeliveries).toHaveLength(rows.inApp.length);
-      for (const delivery of rows.emailDeliveries) {
-        expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
-      }
-      expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
-      const inbox = new InAppRepository(
-        w.prisma,
-        { enqueue: jest.fn() } as unknown as EventPublisher,
-        rules,
+    }
+    for (const replay of [
+      prompt,
+      outcome,
+      { ...prompt, eventId: ulid() },
+      { ...outcome, eventId: ulid() },
+    ]) {
+      await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
+        'SKIPPED',
       );
-      await asUser(buyer, userId, async () => {
-        const now = new Date();
-        const page = await inbox.listPage({ actor, now, limit: 1 });
-        expect(page.hasMore).toBe(false);
-        expect(page.rows.map((row) => row.ruleKey)).toEqual(['order.receipt-confirmed']);
-        expect(await inbox.unreadCount(actor, 3, now)).toBe(1);
-        expect(await inbox.markAllRead(actor, now)).toBe(1);
+    }
+    await current.worker.tick();
+    const rows = await rowsFor(w.prisma, buyer);
+    expect(rows.inApp).toHaveLength(first ? 1 : 2);
+    expect(rows.emailDeliveries).toHaveLength(rows.inApp.length);
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
+    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+    const inbox = new InAppRepository(
+      w.prisma,
+      { enqueue: jest.fn() } as unknown as EventPublisher,
+      rules,
+    );
+    const now = new Date();
+    const alertId = rows.inApp.find((row) => row.ruleKey === key)!.id;
+    for (const other of [
+      { organizationId: supplier, userId },
+      { organizationId: buyer, userId: newUserId() },
+    ]) {
+      await asUser(other.organizationId, other.userId, async () => {
+        expect((await inbox.listPage({ actor: other, now, limit: 1 })).rows).toEqual([]);
+        expect(await inbox.unreadCount(other, 3, now)).toBe(0);
+        expect(await inbox.findOwned(other, alertId, now)).toBeNull();
       });
-    },
-  );
+    }
+    await asUser(buyer, userId, async () => {
+      const page = await inbox.listPage({ actor, now, limit: 1 });
+      expect(page.hasMore).toBe(false);
+      expect(page.rows.map((row) => row.ruleKey)).toEqual([key]);
+      expect(await inbox.findOwned(actor, alertId, now)).toMatchObject({
+        ruleKey: key,
+        subjectId: prompt.aggregateId,
+      });
+      if (!first) {
+        const promptId = rows.inApp.find((row) => row.ruleKey === 'order.fulfilled')!.id;
+        expect(await inbox.findOwned(actor, promptId, now)).toBeNull();
+      }
+      expect(await inbox.unreadCount(actor, 3, now)).toBe(1);
+      expect(await inbox.markAllRead(actor, now)).toBe(1);
+    });
+  });
 
   it('reopens the refund warning once for a new attempt within retention', async () => {
     const organizationId = organization();
