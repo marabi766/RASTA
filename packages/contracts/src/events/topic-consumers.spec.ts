@@ -55,7 +55,12 @@ describe('TOPIC_CONSUMERS', () => {
       },
       'notification-service': {
         groups: ['notification-service.dispatcher'],
-        subscribes: ['rasta.insurance.v1', 'rasta.maintenance.v1', 'rasta.marketplace.v1'],
+        subscribes: [
+          'rasta.economic.v1',
+          'rasta.insurance.v1',
+          'rasta.maintenance.v1',
+          'rasta.marketplace.v1',
+        ],
         deadLetterTopic: 'rasta.notification.v1.dlq',
       },
       // Q-83: an ORGANIZATION_MOVED re-checks the policies unions wrote. CON-002:
@@ -162,9 +167,21 @@ describe('consumerDeclarationProblem', () => {
     expect(consumerDeclarationProblem('notification-service', dispatcher)).toBeUndefined();
   });
 
+  it('accepts the dispatcher with refund notifications enabled or disabled', () => {
+    const inspection = ['rasta.insurance.v1'];
+    const withRefunds = [...inspection, 'rasta.economic.v1'];
+    for (const topics of [inspection, withRefunds]) {
+      expect(
+        consumerDeclarationProblem('notification-service', { ...dispatcher, topics }),
+      ).toBeUndefined();
+    }
+  });
+
   it.each([
     'rasta.procurement.v1',
     'rasta.procurement.v1.retry',
+    'rasta.economic.v1.dlq',
+    'rasta.economic.v1.retry.retry',
     'rasta.marketplace.v1.dlq',
     'rasta.marketplace.v1.retry.retry',
   ])('refuses the dispatcher if its marketplace subscription also includes %s', (topic) => {
