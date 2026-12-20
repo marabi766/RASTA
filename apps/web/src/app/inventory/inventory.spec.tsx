@@ -100,7 +100,18 @@ const OK_WAREHOUSE: ReadResult<WarehouseSummary> = { kind: 'OK', data: WAREHOUSE
 const UNAVAILABLE = { kind: 'UNAVAILABLE', status: 503, correlationId: 'corr-1' } as const;
 const MALFORMED = { kind: 'MALFORMED', correlationId: 'corr-1' } as const;
 
-describe('shipment counts on the current page', () => {
+function followReadLink(name: string, href: string, context: string): void {
+  const link = screen.getByRole('link', { name });
+  expect(link).toHaveAttribute('href', withContext(context, href));
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link.closest('form')).toBeNull();
+  // Let React handle the click, stopping only jsdom's document navigation.
+  document.addEventListener('click', (event) => event.preventDefault(), { once: true });
+  fireEvent.click(link);
+  expect(submitInventoryCommand).not.toHaveBeenCalled();
+}
+
+describe('shipments on the current page', () => {
   const props = {
     warehouses: warehouses([WAREHOUSE]),
     selection: null,
@@ -127,6 +138,55 @@ describe('shipment counts on the current page', () => {
     within(screen.getByRole('list', { name: 'وضعیت محموله‌های این صفحه' }))
       .getAllByRole('listitem')
       .map((item) => item.textContent);
+  const retry = 'تلاش دوباره برای خواندن فهرست محموله‌ها';
+
+  it.each([UNAVAILABLE, MALFORMED])(
+    'reopens the same outbound page after $kind without submitting a command',
+    (failure) => {
+      const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+      const shipmentCursor = 'SHP_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+      const query = {
+        ...props.query,
+        warehouse: WAREHOUSE_ID,
+        productId,
+        warehouseCursor: 'WHS_PREVIOUS',
+        movementCursor: 'MOV_PREVIOUS',
+        shipmentSide: 'origin' as const,
+      };
+      const view = {
+        ...props,
+        query,
+        selection: selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])),
+        shipmentSides: ['origin', 'consignee'] as const,
+      };
+      const { rerender } = render(
+        <InventoryScreen
+          {...view}
+          shipments={page([shipment('SHP_1', 'DISPATCHED')], shipmentCursor)}
+        />,
+      );
+      const href = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&wcursor=WHS_PREVIOUS&mcursor=MOV_PREVIOUS&side=origin&scursor=${shipmentCursor}`;
+      expect(screen.getByRole('link', { name: 'محموله‌های بعدی' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, href),
+      );
+
+      const later = { ...view, query: { ...query, shipmentCursor } };
+      rerender(<InventoryScreen {...later} shipments={failure} />);
+      expect(screen.getByRole('alert')).toHaveTextContent(failure.correlationId);
+      expect(screen.getByRole('link', { name: 'خروجی' })).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByRole('link', { name: 'SHP_1' })).toBeNull();
+      expect(screen.queryByText(/شمار محموله‌های این صفحه/)).toBeNull();
+      expect(screen.queryByRole('link', { name: 'محموله‌های بعدی' })).toBeNull();
+      followReadLink(retry, href, TEST_CONTEXT);
+
+      rerender(<InventoryScreen {...later} shipments={page([shipment('SHP_2', 'DELIVERED')])} />);
+      expect(screen.getByRole('link', { name: 'SHP_2' })).toBeInTheDocument();
+      expect(statusCounts()).toEqual(['تحویل‌شده: ۱']);
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      expect(screen.queryByText(failure.correlationId)).toBeNull();
+    },
+  );
 
   it('counts mixed rows by the same status labels shown on their badges', () => {
     render(
@@ -184,11 +244,21 @@ describe('shipment counts on the current page', () => {
     expect(screen.queryByRole('list', { name: 'وضعیت محموله‌های این صفحه' })).toBeNull();
   });
 
-  it('omits shipment counts when the read is forbidden', () => {
-    render(<InventoryScreen {...props} shipments={{ kind: 'FORBIDDEN' }} />);
+  it('removes shipment rows, counts and navigation when access is denied on retry', () => {
+    const { rerender } = render(
+      <InventoryScreen {...props} shipments={page([shipment('SHP_1', 'CREATED')], 'SHP_NEXT')} />,
+    );
+    expect(screen.getByRole('link', { name: 'SHP_1' })).toBeInTheDocument();
+    rerender(<InventoryScreen {...props} shipments={UNAVAILABLE} />);
+    followReadLink(retry, '/inventory', TEST_CONTEXT);
+    rerender(<InventoryScreen {...props} shipments={{ kind: 'FORBIDDEN' }} />);
 
     expect(screen.getByText('محموله‌های این سازمان در اختیار شما نیست.')).toBeInTheDocument();
+    expect(screen.queryByText('SHP_1')).toBeNull();
     expect(screen.queryByText(/شمار محموله‌های این صفحه/)).toBeNull();
+    expect(screen.queryByRole('list', { name: 'وضعیت محموله‌های این صفحه' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'محموله‌های بعدی' })).toBeNull();
+    expect(screen.queryByRole('link', { name: retry })).toBeNull();
   });
 });
 
@@ -410,23 +480,12 @@ describe('seller offers from warehouse stock', () => {
   const retryHref = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&side=origin`;
   const changeHref = `/inventory?productId=${productId}&side=origin`;
 
-  function followReadLink(name: string, href: string): void {
-    const link = screen.getByRole('link', { name });
-    expect(link).toHaveAttribute('href', withContext(context, href));
-    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
-    expect(link.closest('form')).toBeNull();
-    // Let React handle the click, stopping only jsdom's document navigation.
-    document.addEventListener('click', (event) => event.preventDefault(), { once: true });
-    fireEvent.click(link);
-    expect(submitInventoryCommand).not.toHaveBeenCalled();
-  }
-
   it('retries the selected balance and removes its quantities when a later read fails', () => {
     const { rerender } = render(
       inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
     );
     expect(screen.queryByRole('link', { name: changeWarehouse })).toBeNull();
-    followReadLink(retry, retryHref);
+    followReadLink(retry, retryHref, context);
 
     const fresh = { ...filtered, query: { ...firstPage, warehouse: WAREHOUSE_ID } };
     rerender(
@@ -450,21 +509,21 @@ describe('seller offers from warehouse stock', () => {
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.queryByText(/شمار ردیف‌های موجودی|۱٬۲۳۴٬۵۳۳/)).toBeNull();
     expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
-    followReadLink(retry, retryHref);
+    followReadLink(retry, retryHref, context);
   });
 
   it('keeps the product through an empty retry and starts warehouse selection on page one', () => {
     const { rerender } = render(
       inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
     );
-    followReadLink(retry, retryHref);
+    followReadLink(retry, retryHref, context);
     rerender(
       inventoryView({ ...filtered, query: { ...firstPage, warehouse: WAREHOUSE_ID } }, seller),
     );
     expect(screen.getByText('موجودی این محصول ثبت نشده است')).toBeInTheDocument();
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.queryByRole('link', { name: retry })).toBeNull();
-    followReadLink(changeWarehouse, changeHref);
+    followReadLink(changeWarehouse, changeHref, context);
 
     const other = { ...WAREHOUSE, id: `WHS_${'A'.repeat(26)}`, name: 'انبار دوم' };
     rerender(
@@ -880,6 +939,10 @@ describe('accessibility', () => {
     ['warehouse not found', chosen(selection({ kind: 'NOT_FOUND' }, null))],
     ['warehouse unavailable', chosen(selection(UNAVAILABLE, null))],
     ['warehouse malformed', chosen(selection(MALFORMED, null))],
+    [
+      'shipments unavailable',
+      { warehouses: warehouses([]), selection: null, query, shipments: UNAVAILABLE },
+    ],
   ])('has no violations (%s)', async (_name, props) => {
     const { container } = render(<InventoryScreen {...props} />);
     expect(await axe(container)).toHaveNoViolations();

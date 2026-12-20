@@ -397,8 +397,9 @@ describe('the shipments', () => {
       `/inventory/shipments/${SHIPMENT_ID}?from=inventory&ctx=${TEST_CONTEXT}`,
     );
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
-    expect(screen.getByText('ارسال‌شده، در راه')).toBeInTheDocument();
-    expect(screen.getByText('ORG-DEH-0002')).toBeInTheDocument();
+    const row = within(link.closest('li')!);
+    expect(row.getByText('ارسال‌شده، در راه')).toBeInTheDocument();
+    expect(row.getByText('ORG-DEH-0002')).toBeInTheDocument();
   });
 
   it('pages, keeping everything else in the query', () => {
