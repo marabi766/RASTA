@@ -23,7 +23,11 @@ import {
   type VerificationState,
 } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
+import {
+  MAX_VERIFICATION_SELECTIONS,
+  NEW_SALE_STATUS_FIELD,
+  RENEWAL_STATUS_FIELD,
+} from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({
@@ -160,6 +164,152 @@ describe('the policies', () => {
     afterEach(() => {
       action.mockReset();
       batch.mockReset();
+    });
+
+    const overflow = Array.from({ length: MAX_VERIFICATION_SELECTIONS + 1 }, (_, index) => {
+      const id = `INS_OVERFLOW_${index}`;
+      return {
+        ...row,
+        id,
+        policyNumber: `POL-${index}`,
+        verificationRefresh: { ...refresh, policyId: id, token: `signed-selection-${index}` },
+      };
+    });
+    const picker = () =>
+      within(screen.getByRole('group', { name: 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده' }));
+    const submit = () => picker().getByRole('button', { name: /بررسی گروهی نمونه/ });
+    const match = {
+      kind: 'CHECKED',
+      result: 'MATCH',
+      message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+    } as const;
+
+    it('caps the visible selection and retries only outstanding picks even below the limit', async () => {
+      const targets = overflow.slice(1).map(({ verificationRefresh: { policyId, token } }) => ({
+        policyId,
+        token,
+      }));
+      const outage = {
+        kind: 'CHECKED',
+        result: 'UNAVAILABLE',
+        message: 'اطلاعات نمونه در دسترس نیست.',
+      } as const;
+      batch
+        .mockResolvedValueOnce({
+          kind: 'RESULTS',
+          // One check is missing, another still has no fixture.
+          checks: targets
+            .slice(1)
+            .map(({ policyId }, i) => ({ policyId, state: i ? match : outage })),
+        })
+        .mockResolvedValueOnce({
+          kind: 'RESULTS',
+          checks: [{ policyId: targets[0]!.policyId, state: match }],
+        });
+      action.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      render(<AssetRecords {...props} policies={ok(overflow)} />);
+      expect(submit()).toBeDisabled();
+      const boxes = picker().getAllByRole('checkbox');
+      expect(boxes).toHaveLength(overflow.length);
+      fireEvent.click(picker().getByRole('button', { name: /مورد اول/ }));
+      expect(boxes.at(-1)).toBeDisabled();
+      fireEvent.click(boxes[0]!);
+      fireEvent.click(boxes.at(-1)!);
+      expect(boxes[0]).toBeDisabled();
+      await act(async () => {
+        fireEvent.click(submit());
+      });
+      expect(batch).toHaveBeenNthCalledWith(1, refresh.assetId, targets, expect.any(FormData));
+      expect(Array.from(batch.mock.calls[0]![2].entries())).toEqual([
+        [CSRF_FIELD, refresh.csrfToken],
+      ]);
+      expect(picker().getAllByRole('checkbox', { checked: true })).toHaveLength(2);
+      expect(picker().getByRole('checkbox', { name: /POL-0/ })).not.toBeChecked();
+      const list = within(screen.getByTestId('policy-list'));
+      expect(list.getAllByText(match.message)).toHaveLength(targets.length - 2);
+      expect(list.getAllByText('مقایسهٔ شبیه‌سازی‌شده')).toHaveLength(overflow.length);
+      expect(list.getAllByText('تأیید نشده است')).toHaveLength(overflow.length);
+      await act(async () => {
+        fireEvent.click(submit());
+      });
+      expect(batch).toHaveBeenNthCalledWith(
+        2,
+        refresh.assetId,
+        targets.slice(0, 2),
+        expect.any(FormData),
+      );
+      expect(submit()).toHaveTextContent('(۱)');
+      await act(async () => {
+        fireEvent.click(submit());
+      });
+      expect(action).toHaveBeenCalledWith(
+        refresh.assetId,
+        targets[1]!.policyId,
+        targets[1]!.token,
+        expect.any(FormData),
+      );
+      expect(submit()).toBeDisabled();
+      expect(picker().getAllByRole('checkbox')).toHaveLength(1);
+      expect(button()).toBeEnabled();
+      expect(submitInsuranceReview).not.toHaveBeenCalled();
+    });
+
+    it('drops filtered picks and excludes pending, unsigned, foreign and forbidden policies', async () => {
+      let finish!: (value: VerificationState) => void;
+      action.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      let finishBatch!: (value: VerificationResults) => void;
+      batch.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishBatch = resolve;
+        }),
+      );
+      const policies = ok([
+        row,
+        second,
+        { ...overflow[0]!, policyNumber: row.policyNumber },
+        { ...overflow[1]!, policyNumber: row.policyNumber, verificationRefresh: undefined },
+        {
+          ...overflow[2]!,
+          policyNumber: row.policyNumber,
+          verificationRefresh: { ...overflow[2]!.verificationRefresh, assetId: 'AST-B' },
+        },
+        ...overflow.slice(3),
+      ]);
+      const view = render(<AssetRecords {...props} policies={policies} />);
+      fireEvent.click(picker().getByRole('button', { name: /مورد اول/ }));
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: row.policyNumber } });
+      expect(picker().getAllByRole('checkbox')).toHaveLength(3);
+      const list = within(screen.getByTestId('policy-list'));
+      fireEvent.click(list.getAllByRole('button', { name: 'بررسی دوبارهٔ نمونه' })[0]!);
+      expect(picker().getAllByRole('checkbox')[0]).toBeDisabled();
+      fireEvent.click(submit());
+      expect(submit()).toBeDisabled();
+      fireEvent.click(submit());
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(batch).toHaveBeenCalledWith(
+        refresh.assetId,
+        [
+          { policyId: second.id, token: 'two' },
+          { policyId: overflow[0]!.id, token: overflow[0]!.verificationRefresh.token },
+        ],
+        expect.any(FormData),
+      );
+      await act(async () => {
+        finishBatch({ kind: 'UNAVAILABLE' });
+        finish(match);
+      });
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } });
+      expect(picker().getAllByRole('checkbox', { checked: true })).toHaveLength(2);
+      fireEvent.click(picker().getByRole('button', { name: 'پاک کردن انتخاب‌ها' }));
+      expect(submit()).toBeDisabled();
+      view.rerender(<AssetRecords {...props} policies={policies} quotes={{ kind: 'FORBIDDEN' }} />);
+      expect(group()).toBeNull();
+      expect(button()).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
     });
 
     it('retries only visible eligible cards once and keeps the remaining outage individually retryable', async () => {
