@@ -47,10 +47,22 @@ import styles from './workspace-home.module.css';
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
+const BUYER_RETURNS = 'buyer-returns';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SUPPLIER_RETURNS = 'supplier-returns';
-const RETURN_FILTER = { role: 'SUPPLIER', status: 'REQUESTED' } as const;
+const RETURN_QUEUES = [
+  {
+    destination: SUPPLIER_RETURNS,
+    filter: { role: 'SUPPLIER', status: 'REQUESTED' },
+    label: 'بازگشت‌های در انتظار بررسی فروشنده',
+  },
+  {
+    destination: BUYER_RETURNS,
+    filter: { role: 'BUYER', status: 'RESOLVED' },
+    label: 'بازگشت‌های تعیین تکلیف‌شده',
+  },
+] as const;
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const EVALUATED_RFQS = 'evaluated-rfqs';
 const PUBLISHED_INVITATIONS = 'published-invitations';
@@ -63,7 +75,7 @@ const PURCHASE_FILTERS = [
   { destination: OUTSIDE_EVALUATION, discrepancy: EVALUATION_DISCREPANCY, label: 'خریدهای دارای پاداش خارج از ارزیابی' },
 ] as const;
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
+  '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   PURCHASE_REWARDS, OUTSTANDING_PURCHASES, ...PURCHASE_FILTERS.map(filter => filter.destination),
@@ -84,6 +96,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
+  [BUYER_RETURNS]: 'برای پیگیری اعتبار، جزئیات بازگشت را ببینید. تعیین تکلیف کالا به معنی بازپرداخت وجه نیست.',
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
   [SUPPLIER_RETURNS]: 'بررسی درخواست‌های خریداران برای بازگشت قطعات',
@@ -131,6 +144,10 @@ export default async function HomePage() {
   const navigation = visiblePortalNavigation(session);
   const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
   const seller = visibleDestinations.has(SELLER_OFFERS);
+  const buyer = canPlaceOrder(roles);
+  const returnQueues = actingOrganization && visibleDestinations.has('/returns')
+    ? RETURN_QUEUES.filter(({ filter }) => filter.role === 'BUYER' ? buyer : seller)
+    : [];
   const canReadPurchaseRewards = actingOrganization && visibleDestinations.has(PURCHASE_REWARDS);
   const overviewRequests = actingOrganization ? [
     {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
@@ -145,9 +162,19 @@ export default async function HomePage() {
       if (response.kind !== 'OK') return null;
       return { href, label, count: response.data.items.length, more: response.data.hasMore };
     })),
-    actingOrganization && seller && visibleDestinations.has('/returns')
-      ? fetchReturns(session, { side: RETURN_FILTER.role, status: RETURN_FILTER.status })
-      : null,
+    Promise.all(returnQueues.map(async ({ destination, filter, label }) => {
+      const response = await fetchReturns(session, { side: filter.role, status: filter.status });
+      if (response.kind !== 'OK') return null;
+      const { items, nextCursor } = response.data;
+      if (destination === BUYER_RETURNS && !items.length) return null;
+      // One page bounds dashboard work. A cursor means the count is a lower bound.
+      const count = items.length.toLocaleString('fa-IR');
+      return {
+        destination,
+        href: pageHref(session, '/returns', filter),
+        label: `${label} (${nextCursor ? 'دست‌کم ' : ''}${count})`,
+      };
+    })),
     canReadPurchaseRewards
       ? fetchMyRewards(session, undefined, undefined, PURCHASE_HISTORY)
       : null,
@@ -174,7 +201,7 @@ export default async function HomePage() {
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const queues = new Map<string, { href: string; label: string }>();
   if (actingOrganization && visibleDestinations.has('/orders')) {
-    if (canPlaceOrder(roles)) {
+    if (buyer) {
       queues.set(BUYER_RECEIPTS, {
         href: pageHref(session, '/orders', { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' }),
         label: 'سفارش‌های در انتظار تأیید دریافت',
@@ -191,16 +218,10 @@ export default async function HomePage() {
       });
     }
   }
+  for (const queue of returns) {
+    if (queue) queues.set(queue.destination, queue);
+  }
   if (actingOrganization && seller) {
-    if (returns?.kind === 'OK') {
-      // One page bounds dashboard work. A cursor means the count is a lower bound.
-      const { items, nextCursor } = returns.data;
-      const count = items.length.toLocaleString('fa-IR');
-      queues.set(SUPPLIER_RETURNS, {
-        href: pageHref(session, '/returns', RETURN_FILTER),
-        label: `بازگشت‌های در انتظار بررسی فروشنده (${nextCursor ? 'دست‌کم ' : ''}${count})`,
-      });
-    }
     queues.set(SELLER_LOW_STOCK, {
       href: pageHref(session, SELLER_OFFERS, { status: 'LOW_STOCK' }),
       label: 'کمبود موجودی قطعات',

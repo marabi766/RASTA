@@ -10,7 +10,7 @@ import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { portalNavForSession } from '@/server/portal-nav';
 import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
-import { BUYER, REQUESTED, STRANGER, SUPPLIER } from '@/test/return-fixtures';
+import { AUTHORIZED, BUYER, REQUESTED, STRANGER, SUPPLIER } from '@/test/return-fixtures';
 import {
   AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, SELLER_OFFERS, SUPPLIER_INVITATIONS, type PortalItem,
 } from './nav';
@@ -291,9 +291,106 @@ describe('organization purchasing shortcuts', () => {
   });
 });
 
+const buyerReturnsPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`;
+const emptyReturns = { data: { items: [], nextCursor: null }, correlationId: 'empty' };
+
+describe('buyer return credit follow-up', () => {
+  const gateway = jest.mocked(callGateway);
+  const selector = '[aria-labelledby="home-shortcuts"] a[href^="/returns?role=BUYER"]';
+  const resolved = { ...AUTHORIZED, status: 'RESOLVED', resolvedAt: '2026-10-12T08:00:00.000Z' };
+  const match = { data: { items: [resolved], nextCursor: null }, correlationId: 'resolved' };
+
+  beforeEach(() => {
+    mockPartsEnabled = true;
+    mockToken.current = tokens.actingAccessToken(BUYER, ['PROCUREMENT_USER']);
+    user = makeUser();
+    gateway.mockClear();
+  });
+  afterEach(() => { mockPartsEnabled = false; });
+
+  it('opens the same buyer list and distinguishes resolution from reimbursement without disclosing details', async () => {
+    gateway.mockResolvedValueOnce(match).mockResolvedValueOnce(match);
+    const home = await renderHome();
+    const link = home.container.querySelector<HTMLAnchorElement>(selector)!;
+    expect(link.getAttribute('aria-label')).toBe('بازگشت‌های تعیین تکلیف‌شده (۱)');
+    expect(link).toHaveAccessibleDescription(
+      'برای پیگیری اعتبار، جزئیات بازگشت را ببینید. تعیین تکلیف کالا به معنی بازپرداخت وجه نیست.',
+    );
+    expect(link.getAttribute('href')).toBe(pageHref((await currentSession())!, '/returns', {
+      role: 'BUYER', status: 'RESOLVED',
+    }));
+    for (const value of [resolved.id, resolved.orderId, resolved.reason, resolved.supplierOrganizationId]) {
+      expect(home.container.innerHTML).not.toContain(value);
+    }
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    home.unmount();
+    const page = await ReturnsPage({ searchParams: Promise.resolve(params) });
+    const { children } = page.props as { children: React.ReactNode };
+    expect(render(<>{children}</>).container.textContent).toContain(resolved.id);
+    expect(gateway.mock.calls.map(([request]) => [request.method ?? 'GET', request.path, request.credential.organizationId]))
+      .toEqual([['GET', buyerReturnsPath, BUYER], ['GET', buyerReturnsPath, BUYER]]);
+  });
+
+  it('omits the shortcut for an empty queue while keeping the full list', async () => {
+    gateway.mockResolvedValueOnce(emptyReturns);
+    const { container } = await renderHome();
+    expect(container.querySelector(selector)).toBeNull();
+    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/returns"]')).not.toBeNull();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([buyerReturnsPath]);
+  });
+
+  it.each([403, 503])('withholds the shortcut after a failed read (%i)', async status => {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'failed'));
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ buyerOrganizationId: STRANGER }, { status: 'INSPECTED' }])(
+    'rejects the entire count for a mixed page containing %j', async mismatch => {
+      const other = { ...resolved, id: 'RET_01J0000000000000000000000C', ...mismatch };
+      gateway.mockResolvedValueOnce({ data: { items: [resolved, other], nextCursor: null }, correlationId: 'mixed' });
+      expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    },
+  );
+
+  it.each([['DRIVER'], ['AUDITOR', 'PROCUREMENT_USER']])(
+    'skips the read and shortcut for %s despite stale membership grants', async (...roles) => {
+      mockToken.current = tokenFor(roles);
+      expect((await renderHome()).container.querySelector(selector)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it('skips the read and shortcut when parts are disabled', async () => {
+    mockPartsEnabled = false;
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('pins a partial count to the acting buyer and rejects the old link after switching buyers', async () => {
+    mockToken.current = tokens.actingAccessToken(STRANGER, [], {
+      org_ids: [BUYER, STRANGER],
+      org_roles: [`${BUYER}:PROCUREMENT_USER`, `${STRANGER}:PROCUREMENT_USER`],
+    });
+    gateway.mockResolvedValueOnce({ ...match, data: { items: [resolved], nextCursor: resolved.id } })
+      .mockResolvedValueOnce(emptyReturns);
+    const home = await renderHome();
+    const link = home.container.querySelector<HTMLAnchorElement>(selector)!;
+    expect(link.textContent).toContain('دست‌کم ۱');
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    home.unmount();
+    mockToken.organizationId = STRANGER;
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({ kind: 'rejected', params: {} });
+    await ReturnsPage({ searchParams: Promise.resolve(params) });
+    expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId]))
+      .toEqual([[buyerReturnsPath, BUYER], [buyerReturnsPath, STRANGER]]);
+  });
+});
+
 describe('supplier return queue', () => {
   const gateway = jest.mocked(callGateway);
-  const selector = '[aria-labelledby="home-shortcuts"] a[href^="/returns?"]';
+  const selector = '[aria-labelledby="home-shortcuts"] a[href^="/returns?role=SUPPLIER"]';
   const path = `/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`;
   const second = { ...REQUESTED, id: 'RET_01J0000000000000000000000C' };
   beforeEach(() => {
@@ -328,21 +425,24 @@ describe('supplier return queue', () => {
       .toEqual([[path, SUPPLIER], [path, SUPPLIER]]);
   });
 
-  it('labels a partial page as a lower bound for a seller administrator', async () => {
+  it('keeps the seller lower bound when the administrator’s buyer read is denied', async () => {
     mockToken.current = tokens.actingAccessToken(SUPPLIER, ['ORGANIZATION_ADMIN']);
     gateway.mockResolvedValueOnce({
       data: { items: [REQUESTED], nextCursor: REQUESTED.id }, correlationId: 'more',
-    });
+    }).mockRejectedValueOnce(new GatewayRequestError(403, 'denied'));
     const { container } = await renderHome();
     expect(container.querySelector(selector)?.textContent).toContain('دست‌کم ۱');
-    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('a[href^="/returns?role=BUYER"]')).toBeNull();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([path, buyerReturnsPath]);
   });
 
   it.each([['PROCUREMENT_USER'], ['DRIVER'], ['AUDITOR', 'SUPPLIER']])(
     'does not read or show the queue for %s despite stale membership roles', async (...roles) => {
       mockToken.current = tokens.actingAccessToken(SUPPLIER, roles);
+      const buyer = roles.includes('PROCUREMENT_USER');
+      if (buyer) gateway.mockResolvedValueOnce(emptyReturns);
       expect((await renderHome()).container.querySelector(selector)).toBeNull();
-      expect(gateway).not.toHaveBeenCalled();
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual(buyer ? [buyerReturnsPath] : []);
     },
   );
 
@@ -378,13 +478,14 @@ describe('supplier return queue', () => {
     const params = Object.fromEntries(new URL(link.href).searchParams);
     home.unmount();
     mockToken.organizationId = BUYER;
+    gateway.mockResolvedValueOnce(emptyReturns);
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
       kind: 'rejected', params: {},
     });
     await ReturnsPage({ searchParams: Promise.resolve(params) });
     expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId]))
-      .toEqual([[path, SUPPLIER]]);
+      .toEqual([[path, SUPPLIER], [buyerReturnsPath, BUYER]]);
   });
 });
 
