@@ -30,6 +30,7 @@ import {
   isOutstandingStatus,
   isPurchaseDiscrepancy,
   purchaseDiscrepancies,
+  purchaseStatementsEnabled,
   readPurchaseEvaluation,
   rewardsEnabled,
 } from '@/server/rewards';
@@ -49,6 +50,7 @@ import {
   TopBar,
 } from '@/ui';
 import { ReviewedPurchases } from './ReviewedPurchases';
+import { PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -1188,6 +1190,7 @@ export default async function RewardsPage({
       : undefined;
   const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
+  const lookupSubmission = purchases && !detail ? mintSubmissionId(session) : undefined;
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   const notice =
     purchases && !detail && params.lookup === undefined
@@ -1551,46 +1554,30 @@ export default async function RewardsPage({
                   )}
                 </form>
               )}
-              {purchases && !detail && (
+              {lookupSubmission && (
                 <form action={findPurchasePoints} className="mb-4 space-y-2">
                   <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
-                  <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
-                  <Label id="order-label" htmlFor="orderId">
-                    شناسهٔ سفارش
-                  </Label>
-                  <p id="order-hint" className="text-sm text-content-muted">
-                    شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر
-                    می‌گیرد.
-                  </p>
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      id="orderId"
-                      name="orderId"
-                      dir="ltr"
-                      required
-                      autoComplete="off"
-                      spellCheck={false}
-                      aria-labelledby="order-label"
-                      aria-describedby="order-hint"
-                      className={controlClassName}
-                    />
-                    <Button type="submit">جست‌وجوی امتیاز خرید</Button>
-                  </div>
-                  {lookupMessage && <p role="alert">{lookupMessage}</p>}
-                  {notice?.evaluation === 'NO_RULE' && (
-                    <p role="status">
-                      هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.
-                    </p>
-                  )}
-                  {notice?.evaluation === 'EVALUATED' && (
-                    <p role="status">
-                      {notice.outstandingRuleCount === undefined
-                        ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
-                        : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
-                      {notice.outstandingPoints !== undefined &&
-                        ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
-                    </p>
-                  )}
+                  <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
+                  <PurchaseLookup
+                    key={lookupSubmission}
+                    statements={purchaseStatementsEnabled(session)}
+                  >
+                    {lookupMessage && <p role="alert">{lookupMessage}</p>}
+                    {notice?.evaluation === 'NO_RULE' && (
+                      <p role="status">
+                        هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.
+                      </p>
+                    )}
+                    {notice?.evaluation === 'EVALUATED' && (
+                      <p role="status">
+                        {notice.outstandingRuleCount === undefined
+                          ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
+                          : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
+                        {notice.outstandingPoints !== undefined &&
+                          ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
+                      </p>
+                    )}
+                  </PurchaseLookup>
                 </form>
               )}
               {rule &&
