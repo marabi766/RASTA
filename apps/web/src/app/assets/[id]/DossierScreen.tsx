@@ -53,6 +53,7 @@ export interface DossierScreenProps {
   readonly context: string;
   readonly result: ReadResult<AssetDossier>;
   readonly assetId: string;
+  readonly dossierRetryHref?: string | undefined;
   /**
    * The edit form, when this person may use it. Built by the page from the
    * read this screen renders, so its pre-filled values are the ones on show.
@@ -212,6 +213,7 @@ export function DossierScreen({
   context,
   result,
   assetId,
+  dossierRetryHref,
   editForm,
   lifecycle,
   records,
@@ -248,7 +250,16 @@ export function DossierScreen({
     return (
       <>
         <PageHeader title="پروندهٔ دارایی" />
-        <ErrorState correlationId={result.correlationId} code={`UPSTREAM_${result.status}`} />
+        <ErrorState
+          title="دریافت پروندهٔ دارایی انجام نشد"
+          correlationId={result.correlationId}
+          code={`UPSTREAM_${result.status}`}
+        />
+        {dossierRetryHref && (
+          <ButtonLink href={dossierRetryHref} tone="secondary">
+            تلاش دوباره برای دریافت پروندهٔ دارایی
+          </ButtonLink>
+        )}
       </>
     );
   }

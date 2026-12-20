@@ -21,13 +21,10 @@ jest.mock('@/server/gateway', () => ({
   callGateway: jest.fn(),
 }));
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
-jest.mock('@/server/assets', () => ({
-  ...jest.requireActual('@/server/assets'),
-  fetchDossier: jest.fn(async () => ({
-    kind: 'OK',
-    data: { asset: { status: 'ACTIVE' }, documents: [] },
-  })),
-}));
+jest.mock('@/server/assets', () => {
+  const actual = jest.requireActual<typeof import('@/server/assets')>('@/server/assets');
+  return { ...actual, fetchDossier: jest.fn(actual.fetchDossier) };
+});
 jest.mock('@/server/asset-records', () => {
   const actual =
     jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
@@ -48,7 +45,10 @@ jest.mock('@/server/fleet-availability', () => {
   };
 });
 jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => false }));
-jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
+jest.mock('@/server/province', () => ({
+  moduleEnabled: () => true,
+  provincePageEnabled: () => false,
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     WEB_SESSION_SECRET: 'test-only'.repeat(5),
@@ -98,9 +98,36 @@ const claimsPath = `/v1/assets/${assetId}/insurance-claims`;
 const gateway = jest.mocked(callGateway);
 const retryName = 'تلاش دوباره برای بررسی مدارک پرونده';
 
-function answer(status: number, claims = [other, selected], policies = [policy]): void {
+function answer(
+  status: number,
+  claims = [other, selected],
+  policies = [policy],
+  dossierStatus = 200,
+): void {
   gateway.mockClear().mockImplementation(async ({ path }) => {
     const correlationId = 'test';
+    if (path.endsWith('/dossier')) {
+      if (dossierStatus !== 200) throw new GatewayRequestError(dossierStatus, correlationId);
+      return {
+        correlationId,
+        data: {
+          asset: {
+            id: assetId,
+            organizationId,
+            status: 'ACTIVE',
+            name: 'لودر نمونه',
+            type: 'LOADER',
+          },
+          compliance: { operable: true },
+          costs: {
+            totalMinor: '0',
+            maintenanceMinor: '0',
+            partsAndOrdersMinor: '0',
+            entryCount: 0,
+          },
+        },
+      };
+    }
     if (path.endsWith('/insurance-policies')) {
       if (status !== 200) throw new GatewayRequestError(status, correlationId);
       return { data: policies, correlationId };
@@ -122,15 +149,23 @@ function claimReads(): string[] {
     .filter((path) => path.startsWith(claimsPath));
 }
 
+async function dossier(
+  searchParams: Record<string, string | string[]> = {},
+  id = assetId,
+): Promise<ReactElement> {
+  const shell: ReactElement<{ children: ReactNode }> = await AssetDossierPage({
+    params: Promise.resolve({ id }),
+    searchParams: Promise.resolve(searchParams),
+  });
+  const content = shell.props.children;
+  return isValidElement(content) ? content : <>{content}</>;
+}
+
 // Render the records slot or the route's rejection message without the portal shell.
 async function records(
   searchParams: Record<string, string | string[]> = {},
 ): Promise<ReactElement> {
-  const shell: ReactElement<{ children: ReactNode }> = await AssetDossierPage({
-    params: Promise.resolve({ id: assetId }),
-    searchParams: Promise.resolve(searchParams),
-  });
-  const content = shell.props.children;
+  const content = await dossier(searchParams);
   if (isValidElement<{ records: ReactElement }>(content) && content.type === DossierScreen) {
     return content.props.records;
   }
@@ -196,10 +231,11 @@ describe('activity center claim link', () => {
   });
 });
 
-describe('policy history retry', () => {
+describe('dossier and policy history retry', () => {
   const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
   const eligible = { ...policy, coverage: 'THIRD_PARTY', renewalEligible: true };
   const historyRetry = 'تلاش دوباره برای دریافت سوابق بیمه‌نامه‌ها';
+  const dossierRetry = 'تلاش دوباره برای دریافت پروندهٔ دارایی';
   const renewal = /بررسی پیشنهادهای تمدید آزمایشی/;
   const path = `/assets/${assetId}`;
 
@@ -215,8 +251,11 @@ describe('policy history retry', () => {
   });
 
   // jsdom does not navigate. Follow the clicked anchor through the real page loader.
-  async function clickRetry(rerender: (ui: ReactElement) => void): Promise<URL> {
-    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: historyRetry });
+  async function clickRetry(
+    rerender: (ui: ReactElement) => void,
+    name = historyRetry,
+  ): Promise<URL> {
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name });
     anchor.addEventListener(
       'click',
       (event) => {
@@ -229,11 +268,13 @@ describe('policy history retry', () => {
     fireEvent.click(anchor);
     const url = new URL(window.location.href);
     expect(url.pathname).toBe(path);
-    expect(url.hash).toBe('#policies');
+    expect(url.hash).toBe(name === dossierRetry ? '#insurance-quotes' : '#policies');
     expect(url.search).not.toBe(previous);
-    rerender(await records(Object.fromEntries(url.searchParams)));
+    const load = name === dossierRetry ? dossier : records;
+    rerender(await load(Object.fromEntries(url.searchParams)));
     expect(writeThroughGateway).not.toHaveBeenCalled();
     const requests = gateway.mock.calls.map(([request]) => request);
+    expect(requests.filter((request) => request.path === `/v1${path}/dossier`)).toHaveLength(1);
     expect(
       requests.filter((request) => request.path === `/v1${path}/insurance-policies`),
     ).toHaveLength(1);
@@ -243,6 +284,95 @@ describe('policy history retry', () => {
     }
     return url;
   }
+
+  function quoteReads(): string[] {
+    return gateway.mock.calls
+      .map(([request]) => request.path)
+      .filter((url) => url.startsWith(`/v1${path}/insurance-quotes`));
+  }
+
+  it('re-reads the same dossier and restores the selected renewal without issuing a policy', async () => {
+    const query = { ctx: pageContext(manager), renewalPolicyId: policy.id };
+    answer(200, [], [eligible], 503);
+    const { rerender } = render(
+      await dossier({ ...query, policyRecorded: '1', unrelated: 'private' }),
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('test');
+    expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+    expect(quoteReads()).toEqual([]);
+    answer(200, [], [eligible], 429);
+    const again = await clickRetry(rerender, dossierRetry);
+    expect(Object.fromEntries(again.searchParams)).toEqual({ ...query, dossierRetry: '1' });
+    expect(quoteReads()).toEqual([]);
+
+    answer(200, [], [eligible]);
+    const restored = await clickRetry(rerender, dossierRetry);
+    expect(Object.fromEntries(restored.searchParams)).toEqual({ ...query, dossierRetry: '2' });
+    expect(quoteReads()).toEqual([
+      `/v1${path}/insurance-quotes?renewalPolicyId=${policy.id}&bindOwnership=true`,
+    ]);
+    expect(screen.getByRole('heading', { name: 'مقایسهٔ آزمایشی تمدید' })).toBeVisible();
+    const history = within(screen.getByTestId('policy-list'));
+    expect(history.getByRole('link', { name: renewal })).toHaveAttribute(
+      'href',
+      `${path}?renewalPolicyId=${policy.id}&ctx=${query.ctx}#insurance-quotes`,
+    );
+    expect(screen.queryByRole('link', { name: dossierRetry })).toBeNull();
+  });
+
+  it('rechecks the current role before restoring a renewal on the recovered dossier', async () => {
+    answer(200, [], [eligible], 503);
+    const { rerender } = render(
+      await dossier({ ctx: pageContext(manager), renewalPolicyId: policy.id }),
+    );
+    jest.mocked(currentSession).mockResolvedValue(session);
+    answer(200, [], [eligible]);
+    await clickRetry(rerender, dossierRetry);
+    expect(screen.getByTestId('policy-list')).toHaveTextContent(policy.policyNumber);
+    expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+    expect(quoteReads()).toEqual([]);
+  });
+
+  it.each([401, 403, 404])(
+    'hides renewal and policy details when the dossier retry returns %i',
+    async (status) => {
+      answer(200, [], [eligible], 408);
+      const { rerender, container } = render(
+        await dossier({ ctx: pageContext(manager), renewalPolicyId: policy.id }),
+      );
+      answer(200, [], [eligible], status);
+      await clickRetry(rerender, dossierRetry);
+      expect(screen.queryByRole('link', { name: dossierRetry })).toBeNull();
+      expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+      expect(container.querySelector('form')).toBeNull();
+      expect(container.innerHTML).not.toContain(policy.policyNumber);
+      expect(container.innerHTML).not.toContain(policy.id);
+      expect(quoteReads()).toEqual([]);
+      expect(claimReads()).toEqual([]);
+    },
+  );
+
+  it('drops ambiguous selections, rejects invalid asset IDs and blocks retries after a tenant switch', async () => {
+    const ctx = pageContext(manager);
+    const query = { ctx, renewalPolicyId: policy.id };
+    answer(200, [], [eligible], 503);
+    const { rerender } = render(await dossier(query, 'invalid/asset'));
+    expect(screen.queryByRole('link', { name: dossierRetry })).toBeNull();
+    rerender(await dossier({ ctx, renewalPolicyId: [policy.id, policy.id], recompare: 'private' }));
+    expect(Object.fromEntries(link(dossierRetry).searchParams)).toEqual({ ctx, dossierRetry: '1' });
+    rerender(await dossier(query));
+    const retry = link(dossierRetry);
+    jest.mocked(currentSession).mockResolvedValue({
+      ...manager,
+      organizationId: 'ORG_2',
+      accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+    });
+    gateway.mockClear();
+    rerender(await dossier(Object.fromEntries(retry.searchParams)));
+    expect(gateway).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', { name: dossierRetry })).toBeNull();
+    expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+  });
 
   it('keeps the scoped selection through another outage and restores eligible renewal on a fresh GET', async () => {
     const ctx = pageContext(manager);
