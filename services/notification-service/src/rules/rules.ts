@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@rasta/config';
 import {
   assetIdSchema,
@@ -80,8 +81,10 @@ export interface NotificationRule<TPayload = unknown> {
   readonly eventName: string;
   readonly eventVersion?: number;
   readonly topic: SourceTopic;
-  /** When set, the producer must publish the subject as the envelope aggregate. */
+  /** When set, validate the producer, aggregate and stream against the payload. */
   readonly subjectProducer?: string;
+  /** Required source identifiers when the public subject differs from the aggregate. */
+  sourceIdentity?(payload: TPayload): { aggregateId: string; streamKey: string };
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
   matches?(payload: TPayload): boolean;
@@ -799,6 +802,12 @@ const simulatedPaymentPayload = z.object({
   paymentIntentId: paymentIdentifier,
   simulated: z.literal(true),
 });
+const paymentCompletedPayload = simulatedPaymentPayload.extend({
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+  journalId: prefixedIdSchema(ID_PREFIXES.journal),
+  completedAt: z.iso.datetime(),
+});
 const paymentFailedPayload = simulatedPaymentPayload.extend({
   reason: z.enum([
     'PROVIDER_DECLINED',
@@ -911,6 +920,30 @@ const walletTemplate = {
   requiredVariables: [],
   actionPath: '/wallet',
 } as const;
+
+export const PAYMENT_COMPLETED_RULE: NotificationRule<z.infer<typeof paymentCompletedPayload>> = {
+  ...paymentScope,
+  ruleKey: 'payment.completed',
+  eventName: 'PAYMENT_COMPLETED',
+  eventVersion: 1,
+  payloadSchema: paymentCompletedPayload,
+  // The ledger partitions completed payments by transaction, not payment intent.
+  sourceIdentity: ({ paymentIntentId, transactionId }) => ({
+    aggregateId: paymentIntentId,
+    streamKey: transactionId,
+  }),
+  // The inbox exposes subjectId. Keep it opaque and stable across replays within a tenant.
+  subjectId: ({ organizationId, paymentIntentId }) =>
+    createHash('sha256').update([organizationId, paymentIntentId].join('|')).digest('hex'),
+  dedupeBucket: () => 'completed',
+  severity: 'INFO',
+  template: {
+    ...walletTemplate,
+    key: 'payment.completed.in-app',
+    title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد',
+    body: 'برای مشاهدهٔ جزئیات، گردش کیف پول سازمان را بررسی کنید.',
+  },
+};
 
 export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedPayload>> = {
   ...paymentScope,
@@ -1070,6 +1103,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
+  [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],
   [
     PAYMENT_REFUND_UNRECONCILED_RULE.eventName,

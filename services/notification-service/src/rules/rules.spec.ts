@@ -23,6 +23,7 @@ import {
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_COMPLETED_RULE,
   PAYMENT_FAILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
@@ -84,6 +85,7 @@ const RULES = [
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
+  PAYMENT_COMPLETED_RULE,
   PAYMENT_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
@@ -99,6 +101,7 @@ const RULES = [
 
 const financeEvents = [
   'INSPECTION_EXPIRING',
+  'PAYMENT_COMPLETED',
   'PAYMENT_FAILED',
   'PAYMENT_REFUND_UNRECONCILED',
   'PAYMENT_REFUNDED',
@@ -181,6 +184,7 @@ describe('rule catalogue', () => {
       'ORDER_SETTLEMENT_FAILED',
       'ORDER_SETTLEMENT_STARTED',
       'PAYMENT_CAPTURE_UNRECONCILED',
+      'PAYMENT_COMPLETED',
       'PAYMENT_FAILED',
       'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
@@ -361,6 +365,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    [PAYMENT_COMPLETED_RULE, 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد'],
     [PAYMENT_FAILED_RULE, 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود'],
     [PAYMENT_CAPTURE_UNRECONCILED_RULE, 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد'],
     [PAYMENT_REFUND_UNRECONCILED_RULE, 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است'],
@@ -376,6 +381,33 @@ describe('rule catalogue', () => {
       body: expect.stringContaining('کیف پول سازمان'),
       actionPath: '/wallet',
     });
+  });
+
+  describe.each([PAYMENT_COMPLETED_RULE, PAYMENT_FAILED_RULE])('$ruleKey preferences', (rule) => {
+    it.each([
+      ['RULE', rule.ruleKey],
+      ['CATEGORY', 'FINANCE'],
+      ['GLOBAL', null],
+    ] as const)('honours %s opt-outs', (scope, scopeKey) => {
+      const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
+      expect(resolvePreference([], rule, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(true);
+      expect(resolvePreference([disabled], rule, 'IN_APP', CHANNEL_DEFAULTS)).toMatchObject({
+        enabled: false,
+        layer: scope,
+        suppressionReason: 'PREFERENCE_OPT_OUT',
+      });
+    });
+  });
+
+  it('describes only a simulated top-up and keeps email off by default', () => {
+    expect(renderInApp(PAYMENT_COMPLETED_RULE.template, {})).toStrictEqual({
+      title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد',
+      body: 'برای مشاهدهٔ جزئیات، گردش کیف پول سازمان را بررسی کنید.',
+      actionPath: '/wallet',
+    });
+    expect(resolvePreference([], PAYMENT_COMPLETED_RULE, 'EMAIL', CHANNEL_DEFAULTS).enabled).toBe(
+      false,
+    );
   });
 
   describe('simulated top-up failure', () => {
@@ -443,24 +475,6 @@ describe('rule catalogue', () => {
       expect(decideIntake(event, delivery, disabled)).toEqual({ kind: 'IGNORED' });
       const payload = { ...event.payload, reason: 'CAPTURE_NOT_CREDITED' };
       expect(decideIntake({ ...event, payload }, delivery, rules)).toEqual({ kind: 'IGNORED' });
-    });
-
-    it.each([
-      ['RULE', 'payment.failed'],
-      ['CATEGORY', 'FINANCE'],
-      ['GLOBAL', null],
-    ] as const)('honours %s opt-outs', (scope, scopeKey) => {
-      const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
-      expect(resolvePreference([], PAYMENT_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(
-        true,
-      );
-      expect(
-        resolvePreference([disabled], PAYMENT_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS),
-      ).toMatchObject({
-        enabled: false,
-        layer: scope,
-        suppressionReason: 'PREFERENCE_OPT_OUT',
-      });
     });
 
     it('deduplicates retries per intent even when different attempts share a timestamp', () => {
@@ -640,6 +654,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['paymentCompletedPayload', PAYMENT_COMPLETED_RULE],
     ['paymentFailedPayload', PAYMENT_FAILED_RULE],
     ['paymentReconciliationEscalatedPayload', PAYMENT_RECONCILIATION_ESCALATED_RULE],
     ['paymentReconciliationResolvedPayload', PAYMENT_RECONCILIATION_RESOLVED_RULE],

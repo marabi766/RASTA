@@ -122,6 +122,7 @@ export function decideIntake(
 
   const organizationId = envelope.tenantId;
   const subjectId = rule.subjectId(payload);
+  const source = rule.sourceIdentity?.(payload);
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
@@ -129,8 +130,10 @@ export function decideIntake(
     (rule.subjectProducer !== undefined &&
       (envelope.producer !== rule.subjectProducer ||
         envelope.aggregateType !== rule.subjectType ||
-        envelope.aggregateId !== subjectId ||
-        (envelope.streamKey !== undefined && envelope.streamKey !== subjectId)))
+        envelope.aggregateId !== (source?.aggregateId ?? subjectId) ||
+        (source
+          ? envelope.streamKey !== source.streamKey
+          : envelope.streamKey !== undefined && envelope.streamKey !== subjectId)))
   ) {
     throw new PoisonEventError(
       POISON_REASONS.PAYLOAD_INVALID,
