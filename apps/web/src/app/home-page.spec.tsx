@@ -5,7 +5,9 @@ import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import type { CurrentUser } from '@/server/identity';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
-import { AGGREGATIONS, BUYER_RFQS, type PortalItem } from './nav';
+import { portalNavForSession } from '@/server/portal-nav';
+import type { WebSession } from '@/server/session';
+import { AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, type PortalItem } from './nav';
 
 /**
  * The home page (`/`): who you are, which organisation, what it granted you.
@@ -36,8 +38,15 @@ jest.mock('next/navigation', () => ({
 }));
 jest.mock('@/server/env', () => {
   const { randomBytes } = jest.requireActual<typeof import('node:crypto')>('node:crypto');
-  const WEB_SESSION_SECRET = randomBytes(32).toString('hex');
-  return { webServerEnv: () => ({ WEB_SESSION_SECRET }) };
+  const { loadWebServerEnv } = jest.requireActual<typeof import('@/server/env')>('@/server/env');
+  const env = loadWebServerEnv({
+    WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  });
+  return { webServerEnv: () => env };
 });
 jest.mock('@/server/current-session', () => ({
   currentSession: async () => ({
@@ -62,11 +71,15 @@ const mockNavigation: PortalItem[] = [];
 beforeEach(() => { mockNavigation.length = 0; });
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
-  visiblePortalNavigation: () => mockNavigation,
+  visiblePortalNavigation: (session: WebSession) => [
+    ...mockNavigation,
+    ...portalNavForSession(session).filter(item => item.destination === PURCHASE_REWARDS),
+  ],
 }));
 let mockRewardsEnabled = false;
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
+  provincePageEnabled: () => true,
   moduleEnabled: (name: string) => name === 'rewards' && mockRewardsEnabled,
 }));
 jest.mock('@/server/credential-fetch', () => ({

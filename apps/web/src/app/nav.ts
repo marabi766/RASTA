@@ -1,5 +1,6 @@
 import {
   Activity,
+  Award,
   Banknote,
   Bell,
   CalendarDays,
@@ -87,6 +88,7 @@ export const AGGREGATIONS = '/procurement/discovery';
 export const BUYER_RFQS = 'buyer-rfqs';
 export const INCOMING_SHIPMENTS = 'incoming-shipments';
 export const SUPPLIER_INVITATIONS = 'supplier-invitations';
+export const PURCHASE_REWARDS = '/rewards';
 
 /** Stable destination for presentation and search, including views sharing the same route. */
 export type PortalItem = SidebarItem & { readonly destination?: string };
@@ -124,6 +126,7 @@ export function portalNavFor(options: {
   readonly canReadSuppliers?: boolean;
   readonly canReadReturns?: boolean;
   readonly canManageSellerOffers?: boolean;
+  readonly purchaseRewardsHref?: string;
   readonly canReadDemands?: boolean;
   readonly discoveryContext?: string;
   readonly canReadBuyerRfqs?: boolean;
@@ -141,6 +144,15 @@ export function portalNavFor(options: {
       ? [
           { href: SELLER_OFFERS, label: 'پیشنهادهای فروش سازمان' },
           { href: SELLER_NEW_PRODUCT, label: 'ثبت کالا یا خدمت جدید' },
+        ]
+      : []),
+    ...(options.purchaseRewardsHref
+      ? [
+          {
+            destination: PURCHASE_REWARDS,
+            href: options.purchaseRewardsHref,
+            label: 'پاداش خریدهای تکمیل‌شده',
+          },
         ]
       : []),
     ...(options.canReadProjects ? [PROJECTS_ITEM] : []),
@@ -215,6 +227,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/fleet-insights': { icon: ChartNoAxesCombined, group: FLEET_GROUP },
   '/maintenance': { icon: Wrench, group: FLEET_GROUP },
   '/orders': { icon: ShoppingCart, group: PROCUREMENT_GROUP },
+  [PURCHASE_REWARDS]: { icon: Award, group: PROCUREMENT_GROUP },
   '/returns': { icon: Undo2, group: PROCUREMENT_GROUP },
   '/marketplace': { icon: Store, group: PROCUREMENT_GROUP },
   [SELLER_OFFERS]: { icon: Tags, group: PROCUREMENT_GROUP },
