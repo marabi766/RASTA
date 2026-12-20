@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import {
+  fetchMyIssuance,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
@@ -16,6 +17,7 @@ jest.mock('@/server/env', () => ({
 }));
 jest.mock('@/server/rewards', () => ({
   ...jest.requireActual<typeof import('@/server/rewards')>('@/server/rewards'),
+  fetchMyIssuance: jest.fn(),
   fetchMyRewards: jest.fn(),
   fetchMyParticipation: jest.fn(),
   fetchMyRecognition: jest.fn(),
@@ -34,11 +36,12 @@ const session = {
   csrfToken: 'csrf',
   issuedAt: 1900000000,
 };
-const rewards = [10, 20, 30, 40, 50, 60].map((points) => ({
-  points,
+const grant = {
   grantedAt: '2026-04-04T10:00:00.000Z',
   triggerEvent: 'ORDER_COMPLETED' as const,
-}));
+};
+const purchases = [10, 20, 30, 40, 50, 60].map((points) => ({ ...grant, points }));
+const extraGrant = { ...grant, points: 5 };
 const first: ReversalReview = {
   token: 'first',
   start: 0,
@@ -55,16 +58,21 @@ const first: ReversalReview = {
 
 async function page(review: ReversalReview): Promise<React.JSX.Element> {
   jest.mocked(currentSession).mockResolvedValue(session);
+  jest.mocked(fetchMyIssuance).mockResolvedValue(null);
   jest.mocked(fetchMyParticipation).mockResolvedValue({ kind: 'NOT_FOUND' });
   jest.mocked(fetchMyRecognition).mockResolvedValue({ kind: 'NOT_FOUND' });
   jest.mocked(fetchMyRewards).mockResolvedValue({
     kind: 'OK',
     data: {
       balance: 1234,
-      rewards,
+      rewards: [...purchases, extraGrant],
       review,
-      purchaseSummary: { grossPoints: 210, orderCount: 6, byRule: [] },
-      purchaseGroups: rewards.map((grant) => ({ subtotal: grant.points, grants: [grant] })),
+      purchaseSummary: { grossPoints: 225, orderCount: 7, byRule: [] },
+      purchaseGroups: purchases.map((grant, index) =>
+        index === 0
+          ? { subtotal: 15, grants: [grant, extraGrant] }
+          : { subtotal: grant.points, grants: [grant] },
+      ),
     },
   });
   return RewardsPage({
@@ -77,7 +85,7 @@ async function page(review: ReversalReview): Promise<React.JSX.Element> {
 }
 
 const all = 'همهٔ خریدهای این صفحه';
-function select(name: string, numbers: string[]): void {
+function select(name: string, numbers: string[], summary: string): void {
   const button = screen.getByRole('button', { name });
   expect(button).toHaveAttribute('type', 'button');
   fireEvent.click(button);
@@ -85,30 +93,34 @@ function select(name: string, numbers: string[]): void {
   expect(screen.queryAllByText(/^جمع امتیازهای خرید /).map((row) => row.textContent)).toEqual(
     numbers.map((number) => `جمع امتیازهای خرید ${number}`),
   );
+  expect(screen.getByText(summary)).toBeVisible();
   expect(screen.getByText('کل امتیازهای کسب‌شده از خرید').nextElementSibling).toHaveTextContent(
-    '۲۱۰',
+    '۲۲۵',
   );
   expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
 }
 
-it('filters overlapping evidence locally, including zero matches, and restores unreviewed purchases', async () => {
+it('counts visible grants once per cohort, including overlap, unavailable evidence and empty filters', async () => {
   render(await page(first));
-  select('در دست بررسی (۲)', ['۱', '۲']);
-  select('برگشت ثبت‌شده (۲)', ['۲', '۳']);
-  select('وضعیت گزارش‌نشده (۱)', ['۴']);
-  select('جزئیات در دسترس نیست (۱)', ['۵']);
-  select('درخواست ردشده (۰)', []);
+  const allSummary = '۶ خرید متمایز در فهرست فعلی، ۲۱۵ امتیاز ناخالص';
+  expect(screen.getByText(allSummary)).toBeVisible();
+  expect(screen.getByText(/موجودی حساب یا میزان کسر امتیاز را نشان نمی‌دهد/)).toBeVisible();
+  select('در دست بررسی (۲)', ['۱', '۲'], '۲ خرید متمایز در فهرست فعلی، ۳۵ امتیاز ناخالص');
+  select('برگشت ثبت‌شده (۲)', ['۲', '۳'], '۲ خرید متمایز در فهرست فعلی، ۵۰ امتیاز ناخالص');
+  select('وضعیت گزارش‌نشده (۱)', ['۴'], '۱ خرید متمایز در فهرست فعلی، ۴۰ امتیاز ناخالص');
+  select('جزئیات در دسترس نیست (۱)', ['۵'], '۱ خرید متمایز در فهرست فعلی، ۵۰ امتیاز ناخالص');
+  select('درخواست ردشده (۰)', [], '۰ خرید متمایز در فهرست فعلی، ۰ امتیاز ناخالص');
   expect(screen.getByText('در این نوبت بررسی، خریدی با این وضعیت پیدا نشد.')).toBeVisible();
-  select(all, ['۱', '۲', '۳', '۴', '۵', '۶']);
+  select(all, ['۱', '۲', '۳', '۴', '۵', '۶'], allSummary);
   expect(screen.getByText('در این نوبت بررسی نشده است.')).toBeVisible();
-  for (const read of [fetchMyRewards, fetchMyParticipation, fetchMyRecognition]) {
+  for (const read of [fetchMyRewards, fetchMyParticipation, fetchMyRecognition, fetchMyIssuance]) {
     expect(read).toHaveBeenCalledTimes(1);
   }
 });
 
 it('resets the selection on batch change and keeps page numbering for the last purchase', async () => {
   const view = render(await page(first));
-  select('در دست بررسی (۲)', ['۱', '۲']);
+  select('در دست بررسی (۲)', ['۱', '۲'], '۲ خرید متمایز در فهرست فعلی، ۳۵ امتیاز ناخالص');
   view.rerender(
     await page({
       token: 'last',
@@ -119,7 +131,8 @@ it('resets the selection on batch change and keeps page numbering for the last p
     }),
   );
   expect(screen.getByRole('button', { name: all, pressed: true })).toBeVisible();
-  select('درخواست ردشده (۱)', ['۶']);
+  expect(screen.getByText('۶ خرید متمایز در فهرست فعلی، ۲۱۵ امتیاز ناخالص')).toBeVisible();
+  select('درخواست ردشده (۱)', ['۶'], '۱ خرید متمایز در فهرست فعلی، ۶۰ امتیاز ناخالص');
   expect(screen.getByText('درخواست ردشده (۱)')).toBeVisible();
   expect(fetchMyRewards).toHaveBeenCalledTimes(2);
 });

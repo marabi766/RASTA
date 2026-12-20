@@ -347,10 +347,12 @@ function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | n
 
 function PurchaseList({
   review,
+  groups,
   children,
   href,
 }: {
   review: ReversalReview | undefined;
+  groups: PurchaseGroup[];
   children: React.ReactElement[];
   href: (token?: string) => string;
 }): React.JSX.Element {
@@ -375,14 +377,23 @@ function PurchaseList({
     );
 
   const { start, size, token, previous, next, evidence } = review;
-  // Only pass page positions to the client. A purchase can match more than one count.
+  // Detail reads can include grants outside this page. Only sum the displayed purchase rows.
+  const summary = (rows: PurchaseGroup[]): string => {
+    const gross = rows.reduce((sum, row) => sum + row.subtotal, 0);
+    return `${points(rows.length)} خرید متمایز در فهرست فعلی، ${points(gross)} امتیاز ناخالص`;
+  };
   const option = (label: string, matches: (item: (typeof evidence)[number]) => boolean) => {
     const indices = evidence.flatMap((item, offset) => (matches(item) ? [start + offset] : []));
-    return { label: `${label} (${points(indices.length)})`, indices };
+    return {
+      label: `${label} (${points(indices.length)})`,
+      indices,
+      summary: summary(groups.filter((_, index) => indices.includes(index))),
+    };
   };
   return (
     <ReviewedPurchases
       key={token}
+      pageSummary={summary(groups)}
       options={[
         option('در دست بررسی', (item) => typeof item !== 'string' && item.hasPendingCase),
         option(
@@ -650,7 +661,7 @@ function PurchaseHistory({
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
-      <PurchaseList review={review} href={reviewHref}>
+      <PurchaseList review={review} groups={groups} href={reviewHref}>
         {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
