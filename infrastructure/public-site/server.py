@@ -30,7 +30,7 @@ if os.getenv('RASTA_IP_HOST'):
     HOSTS[os.environ['RASTA_IP_HOST']] = 3201
 FILES = {'/': 'index.html', '/site/': 'index.html', '/admin': 'admin.html',
          **{'/site/'+f: f for f in ('style.css','app.js','font.woff2','scene.svg','admin.css','admin.js','desk.css','desk.js','builder.js','builder.css','stories.js','stories.css','parts.svg','group.svg','quote.svg','fleet.svg')}}
-FILES.update({'/site/'+f:f for f in ('studio.js','studio.css','hub.js','hub.css')})
+FILES.update({'/site/'+f:f for f in ('library.js','library.css','editorial.js','editorial.css','studio.js','studio.css','hub.js','hub.css')})
 MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}

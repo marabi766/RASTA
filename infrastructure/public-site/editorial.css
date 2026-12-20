@@ -1,0 +1,147 @@
+.builder .editorial {
+  margin-block: 20px;
+  border: 1px solid #c8dfd7;
+  border-radius: 16px;
+  background: #f3f9f6;
+  color: #173c38;
+  font-size: 14px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+}
+
+.editorial .ed-summary {
+  padding: 12px 16px;
+  min-height: 48px;
+  cursor: pointer;
+  font-size: 16px;
+  font-weight: 700;
+  color: #104f45;
+  border-radius: 15px;
+}
+
+.editorial .ed-status {
+  display: inline-block;
+  margin-inline-start: 12px;
+  padding: 2px 10px;
+  background: #dcefe7;
+  border-radius: 16px;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.editorial .ed-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  align-items: start;
+  gap: 16px;
+  padding-inline: 16px;
+}
+
+.editorial .ed-preview {
+  background: white;
+  padding: 16px;
+  border: 1px solid #d6e5df;
+  border-radius: 12px;
+}
+
+.editorial .ed-heading {
+  font-size: 15px;
+  margin: 0 0 12px;
+}
+
+.editorial .ed-address {
+  display: block;
+  text-align: right;
+  font-size: 13px;
+  color: #356455;
+}
+
+.editorial .ed-title {
+  color: #193ca0;
+  font-size: 20px;
+  line-height: 1.65;
+  margin-block: 4px;
+}
+
+.editorial .ed-snippet {
+  color: #39434c;
+}
+
+.editorial .ed-note,
+.editorial .ed-foot {
+  font-size: 13px;
+  color: #456460;
+  margin: 12px 0 0;
+}
+
+.editorial .ed-foot {
+  padding: 0 16px 14px;
+}
+
+.editorial .ed-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.editorial .ed-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-block: 5px;
+}
+
+.editorial .ed-item + .ed-item {
+  border-block-start: 1px solid #d2e5de;
+}
+
+.editorial .ed-label {
+  flex: 0 0 5.5em;
+  color: #095847;
+  font-weight: 650;
+  text-align: start;
+}
+
+.editorial button.ed-label {
+  min-height: 44px;
+  padding: 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
+
+.editorial .ed-summary:focus-visible,
+.editorial .ed-label:focus-visible {
+  outline: 3px solid #125a9e;
+  outline-offset: 2px;
+}
+
+.editorial .ed-message {
+  min-width: 0;
+}
+
+.editorial .ed-review .ed-message {
+  color: #83410b;
+}
+
+@media (max-width: 480px) {
+  .editorial .ed-grid,
+  .editorial .ed-summary,
+  .editorial .ed-foot {
+    padding-inline: 10px;
+  }
+
+  .editorial .ed-preview {
+    padding: 12px;
+  }
+
+  .editorial .ed-item {
+    gap: 6px;
+  }
+
+  .editorial .ed-status {
+    margin-inline-start: 5px;
+  }
+}
