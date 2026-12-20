@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ID_PREFIXES, seedIdSchema, ULID_REGEX } from '@rasta/contracts';
 import { z } from 'zod';
 import { PLATFORM_ROLES } from '@/lib/transaction-dispute-fields';
@@ -12,9 +13,12 @@ import { signPayload, verifyPayload } from './signed-payload';
 
 const PAGE_SIZE = 10;
 const CURSOR_PURPOSE = 'wallet-refund-escalations';
-const CURSOR_TTL_SECONDS = 15 * 60;
+const LINK_TTL_SECONDS = 15 * 60;
+const SELECTION_PURPOSE = 'wallet-refund-detail';
+const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const TASK_PREFIX = 'PRT_';
+const PROPOSAL_PREFIX = 'PRR_';
 // Older tasks used the payment identifier as the suffix.
 const taskId = z
   .string()
@@ -39,13 +43,127 @@ const queuePage = z.strictObject({
   nextCursor: taskId.nullable(),
 });
 
-type QueueItem = Omit<z.infer<typeof escalation>, 'lastOutcome' | 'status'>;
+const proposal = z.strictObject({
+  id: z
+    .string()
+    .startsWith(PROPOSAL_PREFIX)
+    .refine((id) => ULID_REGEX.test(id.slice(PROPOSAL_PREFIX.length))),
+  paymentIntentId: paymentId,
+  taskId,
+  status: z.enum(['PENDING_APPROVAL', 'REJECTED', 'APPROVED']),
+  providerOutcome: z.enum(['REFUNDED', 'DECLINED', 'NOT_REACHED']),
+  evidenceReference: z.string(),
+  reason: z.string(),
+  fourEyes: z.boolean(),
+  proposedBy: z.string(),
+  proposedAt: utcInstant,
+  decidedBy: z.string().nullable(),
+  decidedAt: utcInstant.nullable(),
+  decisionReason: z.string().nullable(),
+});
+const reconciliation = z.strictObject({
+  paymentIntentId: paymentId,
+  failureReason: z.string().nullable(),
+  task: escalation
+    .omit({ paymentIntentId: true })
+    .extend({
+      status: z.enum(['PENDING', 'ESCALATED', 'DONE']),
+      escalatedAt: utcInstant.nullable(),
+      nextAttemptAt: utcInstant,
+      resolution: z.string().nullable(),
+      resolvedBy: z.string().nullable(),
+      doneAt: utcInstant.nullable(),
+      createdAt: utcInstant,
+    })
+    .nullable(),
+  resolutions: z.array(proposal),
+  requeues: z.array(
+    z.strictObject({
+      id: z.string(),
+      taskId,
+      reason: z.string(),
+      requestedBy: z.string(),
+      createdAt: utcInstant,
+    }),
+  ),
+});
+
+type Escalation = z.infer<typeof escalation>;
+type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
+export type RefundDetail = {
+  paymentIntentId: string;
+  proposals: {
+    status: 'PENDING_APPROVAL' | 'REJECTED';
+    proposedAt: string;
+    decidedAt: string | null;
+  }[];
+};
 export type RefundQueue =
-  | { kind: 'OK'; items: QueueItem[]; nextCursor: string | null }
+  | { kind: 'OK'; items: QueueItem[]; nextCursor: string | null; detail: RefundDetail | null }
   | { kind: 'FORBIDDEN' }
   | { kind: 'STALE' }
   | { kind: 'MALFORMED'; correlationId: string }
   | { kind: 'UNAVAILABLE'; status: number; correlationId: string };
+
+// Signed URLs are readable. Bind the selection to this escalation without putting
+// payment identifiers, task identifiers or provider observations in the selection.
+function snapshot({ id, paymentIntentId, kind, attempts, escalatedAt }: Escalation): string {
+  return createHash('sha256')
+    .update(JSON.stringify([id, paymentIntentId, kind, attempts, Date.parse(escalatedAt)]))
+    .digest('base64url');
+}
+
+async function readDetail(
+  session: WebSession,
+  row: Escalation,
+): Promise<{ kind: 'OK'; detail: RefundDetail } | Exclude<RefundQueue, { kind: 'OK' }>> {
+  const response = await callGateway<unknown>({
+    baseUrl: webServerEnv().API_GATEWAY_URL,
+    path: `/v1/payment-intents/${encodeURIComponent(row.paymentIntentId)}/reconciliation`,
+    method: 'GET',
+    credential: tenantCredential(session),
+  });
+  const parsed = reconciliation.safeParse(response.data);
+  const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
+  if (!parsed.success) return malformed;
+  const { paymentIntentId, task, resolutions, requeues } = parsed.data;
+  const since = Date.parse(row.escalatedAt);
+  if (
+    paymentIntentId !== row.paymentIntentId ||
+    task?.id !== row.id ||
+    task.kind !== row.kind ||
+    task.status !== 'ESCALATED' ||
+    !task.escalatedAt ||
+    Date.parse(task.escalatedAt) !== since ||
+    task.attempts !== row.attempts ||
+    task.lastOutcome !== row.lastOutcome ||
+    task.doneAt !== null ||
+    task.resolution !== null ||
+    task.resolvedBy !== null ||
+    requeues.some((entry) => entry.taskId === row.id && Date.parse(entry.createdAt) >= since)
+  )
+    return { kind: 'STALE' };
+
+  // The endpoint includes older tasks. A requeue can also reuse the same task ID.
+  const proposals: RefundDetail['proposals'] = [];
+  const seen = new Set<string>();
+  for (const entry of resolutions) {
+    if (entry.paymentIntentId !== paymentIntentId || seen.has(entry.id)) return malformed;
+    seen.add(entry.id);
+    if (entry.taskId !== row.id || Date.parse(entry.proposedAt) < since) continue;
+    const { status, proposedAt, decidedAt } = entry;
+    // Approval closes the task. Never present a mixed read as an open case.
+    if (status === 'APPROVED') return { kind: 'STALE' };
+    if (
+      status === 'PENDING_APPROVAL'
+        ? decidedAt !== null || entry.decidedBy !== null || !entry.fourEyes || proposals.length > 0
+        : !decidedAt || !entry.decidedBy || Date.parse(decidedAt) < Date.parse(proposedAt)
+    )
+      return malformed;
+    proposals.push({ status, proposedAt, decidedAt });
+  }
+  return { kind: 'OK', detail: { paymentIntentId, proposals } };
+}
 
 export function mayReadRefundQueue(session: WebSession): boolean {
   const authority = sessionAuthority(session);
@@ -67,6 +185,9 @@ export async function fetchRefundQueue(
     query.set('cursor', payload.cursor);
     seen.add(payload.cursor);
   }
+  const purpose = `${SELECTION_PURPOSE}:${query.get('cursor') ?? ''}`;
+  const selection = verifyPayload(session, purpose, page.params.selection, selectionPayload);
+  if (page.params.selection !== undefined && !selection) return { kind: 'STALE' };
 
   try {
     // The operator scopes both cursor lookup and rows to the acting tenant.
@@ -89,22 +210,33 @@ export async function fetchRefundQueue(
       if (seen.has(row.id)) return malformed;
       seen.add(row.id);
     }
+    let detail: RefundDetail | null = null;
+    if (selection) {
+      const selected = items.find((row) => snapshot(row) === selection.snapshot);
+      if (!selected) return { kind: 'STALE' };
+      const result = await readDetail(session, selected);
+      if (result.kind !== 'OK') return result;
+      detail = result.detail;
+    }
     return {
       kind: 'OK',
-      items: items.map(({ id, paymentIntentId, kind, attempts, escalatedAt }) => ({
-        id,
-        paymentIntentId,
-        kind,
-        attempts,
-        escalatedAt,
+      detail,
+      items: items.map((row) => ({
+        id: row.id,
+        paymentIntentId: row.paymentIntentId,
+        kind: row.kind,
+        attempts: row.attempts,
+        escalatedAt: row.escalatedAt,
+        selection: signPayload(session, purpose, { snapshot: snapshot(row) }, LINK_TTL_SECONDS),
       })),
       nextCursor: nextCursor
-        ? signPayload(session, CURSOR_PURPOSE, { cursor: nextCursor }, CURSOR_TTL_SECONDS)
+        ? signPayload(session, CURSOR_PURPOSE, { cursor: nextCursor }, LINK_TTL_SECONDS)
         : null,
     };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
+    if (error.status === 404 && selection) return { kind: 'STALE' };
     if (error.status === 400 && query.has('cursor')) return { kind: 'STALE' };
     return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
   }
