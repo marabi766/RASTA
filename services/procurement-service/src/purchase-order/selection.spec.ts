@@ -27,7 +27,12 @@ import { approvalPreviewSchema } from './approval-preview';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
-import { IdempotencyStore, idempotentRequest } from '../shared/idempotency';
+import {
+  completedTargetToken,
+  hashRequest,
+  IdempotencyStore,
+  idempotentRequest,
+} from '../shared/idempotency';
 import { type ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { criteriaDigest, type Criterion } from '../rfq/dto';
 import { readQualification, recordQualification } from '../rfq/qualification-record';
@@ -1192,9 +1197,10 @@ describe('internal buyer approval terms', () => {
           const org = token === 'foreign' ? first.supplierOrganizationId : organizationId;
           const roles = token === 'reader' ? ['PROCUREMENT_USER'] : buyer.roles;
           return {
-            sub: buyer.subject,
+            sub: token === 'other-subject' ? 'other' : buyer.subject,
             issuer: token === 'no-issuer' ? undefined : buyer.issuer,
-            rastaUserId: token === 'unlinked' ? undefined : buyer.userId,
+            rastaUserId:
+              token === 'unlinked' ? undefined : token === 'peer' ? 'USR_PEER' : buyer.userId,
             organizationId: org,
             organizationIds: [org],
             organizationRoles: roles.map((role) => org + ':' + role),
@@ -1234,11 +1240,206 @@ describe('internal buyer approval terms', () => {
       await app.close();
     });
 
-    const post = (token = 'buyer') =>
+    const post = (token = 'buyer', route = path) =>
       http(app.getHttpServer())
-        .post(path)
+        .post(route)
         .set('Authorization', 'Bearer ' + token)
         .set('Idempotency-Key', key);
+
+    describe('receipt recovery', () => {
+      const recover = (token = 'buyer', id = rfqId) =>
+        post(token, '/v1/rfqs/' + id + '/purchase-order/receipt');
+      const lookup = jest.fn();
+
+      beforeEach(() => {
+        lookup.mockReset().mockResolvedValue([]);
+        Object.assign(f.deps.prisma.client, { $queryRaw: lookup });
+      });
+
+      // Discard the HTTP response. Seed the read double only from the actual writes.
+      async function submit(): Promise<{ id: string; token: string; expiresAt: Date }> {
+        await post().send(choice).expect(202);
+        const [, org, id, parent, quote, , requester] = f.insert.mock.calls[0]!;
+        const [, endpoint, storedKey, , status, body, , targetId] = f.complete.mock.calls[0]!;
+        expect(body).toStrictEqual({ approvalId: id });
+        expect(targetId).toBe(id);
+        const digest = hashRequest({ caller: buyer.userId, body: f.claim.mock.calls[0]![2] });
+        const row = {
+          id,
+          token: completedTargetToken(org, endpoint, storedKey, id),
+          expiresAt: new Date(rfq.updatedAt.getTime() + 60_000),
+        };
+        const expected = [org, endpoint, storedKey, digest, status, org, parent, quote, requester];
+        lookup.mockImplementation(async (_sql: TemplateStringsArray, ...values: unknown[]) => {
+          const organizations = values.at(-1);
+          return expected.every((value, i) => value === values[i]) &&
+            Array.isArray(organizations) &&
+            !organizations.includes(first.supplierOrganizationId)
+            ? [row]
+            : [];
+        });
+        return row;
+      }
+
+      it('recovers the exact receipt repeatedly without a new claim, audit, bid read or write', async () => {
+        const { id } = await submit();
+        const effects = [
+          f.claim,
+          f.complete,
+          f.release,
+          f.lockRfq,
+          f.query,
+          f.insert,
+          f.enqueue,
+          f.enqueueAudit,
+          f.fetchStanding,
+          f.lookup,
+          f.receipt,
+          verifyEnvelopes,
+        ];
+        const counts = () => effects.map((fn) => jest.mocked(fn).mock.calls.length);
+        const before = counts();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await recover()
+            .send(choice)
+            .expect(200, { approvalId: id })
+            .expect('Cache-Control', 'private, no-store');
+        }
+        expect(counts()).toEqual(before);
+        expect(lookup).toHaveBeenCalledTimes(2);
+        const [parts, ...values] = lookup.mock.calls[0]!;
+        const sql = parts.join('?').replace(/\s+/g, ' ');
+        expect(sql).toContain("k.response_body = jsonb_build_object('approvalId', a.id)");
+        expect(sql).toContain("k.state = 'COMPLETED' AND k.response_status = ?");
+        expect(sql).toContain(
+          'k.organization_id = ? AND k.endpoint = ? AND k.key = ? AND k.request_hash = ?',
+        );
+        expect(sql).toContain(
+          'a.organization_id = ? AND a.rfq_id = ? AND a.quotation_id = ? AND a.requester = ?::jsonb',
+        );
+        expect(sql).toContain('q.organization_id = a.organization_id AND q.rfq_id = a.rfq_id');
+        expect(sql).toContain('q.supplier_organization_id = ANY(?::text[])');
+        expect(values.at(-1)).toEqual([organizationId]);
+        expect(sql).not.toMatch(/UPDATE|INSERT|DELETE|terms|policy_snapshot/i);
+      });
+
+      it('hides another requester, RFQ, selection, key and supplier conflict like a missing receipt', async () => {
+        const { id } = await submit();
+        const other = 'RFQ_' + '8'.repeat(26);
+        f.findRfq.mockResolvedValueOnce({ ...rfq, id: other });
+        const responses = [
+          await recover('buyer', other).send(choice).expect(404),
+          await recover('peer').send(choice).expect(404),
+          await recover('other-subject').send(choice).expect(404),
+          await recover().set('Idempotency-Key', 'missing-receipt').send(choice).expect(404),
+          await recover()
+            .send({ ...choice, quotationId: second.id })
+            .expect(404),
+          await recover()
+            .send({ ...choice, expectedVersion: rfq.version + 1 })
+            .expect(404),
+          await recover()
+            .send({ ...choice, justification: confidential[2] })
+            .expect(404),
+        ];
+        f.read.mockResolvedValueOnce({
+          ...live,
+          memberships: [membership, { organizationId: first.supplierOrganizationId, roles: [] }],
+        });
+        responses.push(await recover().send(choice).expect(404));
+        expectNotDisclosed(
+          responses.map((response) => response.body),
+          [...confidential, id, key],
+        );
+        expect(f.claim).toHaveBeenCalledTimes(1);
+        expect(f.insert).toHaveBeenCalledTimes(1);
+      });
+
+      it('rejects foreign, revoked and unauthenticated callers before looking up any key', async () => {
+        const { id } = await submit();
+        f.read
+          .mockResolvedValueOnce({ ...live, memberships: [] })
+          .mockResolvedValueOnce({
+            ...live,
+            memberships: [{ organizationId, roles: ['PROCUREMENT_USER'] }],
+          })
+          .mockResolvedValueOnce({
+            ...live,
+            memberships: [{ organizationId, roles: [...buyer.roles, 'UNION_ADMIN'] }],
+          })
+          .mockRejectedValueOnce(new Error(id));
+        const denied = [
+          await recover('foreign').send(choice).expect(404),
+          await recover('reader').send(choice).expect(403),
+          await recover('unlinked').send(choice).expect(403),
+          await recover().unset('Authorization').send(choice).expect(401),
+          await recover().send(choice).expect(403),
+          await recover().send(choice).expect(403),
+          await recover().send(choice).expect(403),
+          await recover().send(choice).expect(503),
+        ];
+        f.env.RASTA_PROVINCE_PROFILE = { provinceId: 'test', modules: ['procurement'] };
+        denied.push(await recover().send(choice).expect(403));
+        expectNotDisclosed(
+          denied.map((response) => response.body),
+          [...confidential, id, key],
+        );
+        expect(lookup).not.toHaveBeenCalled();
+        expect(f.claim).toHaveBeenCalledTimes(1);
+      });
+
+      it('never creates a missing receipt or accepts an invalid request', async () => {
+        await recover().unset('Idempotency-Key').send(choice).expect(400);
+        await recover()
+          .send({ ...choice, amountMinor })
+          .expect(400);
+        await recover().set('Idempotency-Replay-Deadline', '1').send(choice).expect(409);
+        expect(lookup).not.toHaveBeenCalled();
+        await recover().send(choice).expect(404);
+        expect(f.claim).not.toHaveBeenCalled();
+        expect(f.insert).not.toHaveBeenCalled();
+        expect(f.enqueueAudit).not.toHaveBeenCalled();
+        expect(f.enqueue).not.toHaveBeenCalled();
+      });
+
+      it('honors the original replay deadline even if it passes during the lookup', async () => {
+        const row = await submit();
+        const deadline = rfq.updatedAt.getTime();
+        jest
+          .spyOn(f.clock, 'now')
+          .mockResolvedValueOnce(rfq.updatedAt)
+          .mockResolvedValueOnce(new Date(deadline + 1));
+        const expired = await recover()
+          .set('Idempotency-Replay-Deadline', String(deadline))
+          .send(choice)
+          .expect(409);
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expectNotDisclosed(expired.body, [...confidential, row.id]);
+      });
+
+      it('fails closed on expired, inconsistent or unavailable storage and stale membership after the read', async () => {
+        const row = await submit();
+        lookup
+          .mockResolvedValueOnce([{ ...row, expiresAt: rfq.updatedAt }])
+          .mockResolvedValueOnce([{ ...row, token: randomUUID() }])
+          .mockResolvedValueOnce([row, row])
+          .mockRejectedValueOnce(new Error(row.id));
+        for (const status of [404, 404, 404, 500]) {
+          const response = await recover().send(choice).expect(status);
+          expectNotDisclosed(response.body, [...confidential, row.id, row.token]);
+        }
+        const stale = new Date(
+          rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1,
+        );
+        jest
+          .spyOn(f.clock, 'now')
+          .mockResolvedValueOnce(rfq.updatedAt)
+          .mockResolvedValueOnce(stale);
+        const denied = await recover().send(choice).expect(503);
+        expectNotDisclosed(denied.body, [...confidential, row.id]);
+        expect(f.claim).toHaveBeenCalledTimes(1);
+      });
+    });
 
     it('returns one pending receipt on replay, rechecks the round and never issues an order', async () => {
       const accepted = await post()
