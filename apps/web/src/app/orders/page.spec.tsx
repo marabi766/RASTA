@@ -7,6 +7,7 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { OrderCommand, OrderListRole } from '@/lib/order-fields';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { offerStampField } from '@/lib/place-order-fields';
+import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { currentSession } from '@/server/current-session';
 import { flashHref } from '@/server/flash';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
@@ -43,6 +44,7 @@ jest.mock('@/server/orders', () => ({
   issueOrderCommand: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
@@ -874,7 +876,58 @@ it('withholds the receipt form when the fresh disclosure no longer permits settl
   });
 });
 
-it('drops the previous organization’s queue on a switch and withholds an out-of-scope result', async () => {
+async function expectOrdersRestart(
+  query: Record<string, string | string[]>,
+  active: WebSession,
+): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValue(active);
+  const gateway = jest.mocked(callGateway).mockReset();
+  gateway.mockResolvedValue({ data: {}, correlationId: 'unexpected' });
+  jest.mocked(callGatewayWrite).mockReset();
+  cleanup();
+  const page = await OrdersPage({ searchParams: Promise.resolve(query) });
+  render(page);
+  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([]);
+  expect(jest.mocked(callGatewayWrite).mock.calls).toHaveLength(0);
+  gateway.mockReset();
+  expect(document.querySelector('form[action="/auth/logout"]')).toHaveFormValues({
+    [CSRF_FIELD]: active.csrfToken,
+  });
+  const main = within(screen.getByRole('main'));
+  expect(main.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(main.queryByRole('navigation', { name: 'فیلتر وضعیت سفارش' })).toBeNull();
+  const restart = href(main.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' }));
+  expect(restart).toBe('/orders');
+  return restart;
+}
+
+it('rejects a buyer’s dispute fallback after switching to the same order’s authorized supplier', async () => {
+  const buyer = { ...session, organizationId: 'ORG_B' };
+  const order = { ...row('SUPPLIER', 'CONFIRMED'), buyerOrganizationId: buyer.organizationId };
+  const fallback = disputeOrderHref(pageContext(buyer), null);
+  const first = `role=BUYER&limit=${ORDERS_PER_PAGE}`;
+  await visit(fallback, first, [order], null, buyer);
+  expect(screen.getByText(order.id)).toBeVisible();
+
+  const target = new URL(fallback, 'http://portal.test');
+  const restart = await expectOrdersRestart(Object.fromEntries(target.searchParams), session);
+  expect(document.body).not.toHaveTextContent(order.id);
+  const own = row('BUYER', 'PENDING');
+  await visit(restart, first, [own]);
+  expect(screen.getByText(own.id)).toBeVisible();
+  await visit(
+    pageHref(session, '/orders', { role: 'SUPPLIER' }),
+    `role=SUPPLIER&limit=${ORDERS_PER_PAGE}`,
+    [order],
+  );
+  expect(screen.getByText(order.id)).toBeVisible();
+});
+
+it('rejects duplicate organization tags even when the first one matches', async () => {
+  await expectOrdersRestart({ [CONTEXT_PARAM]: [pageContext(session), 'invalid'] }, session);
+});
+
+it('rejects the previous organization’s queue and withholds out-of-scope results on restart', async () => {
   const prior = { ...row('SUPPLIER', 'FUNDS_HELD'), availableActions: ['CONFIRM'] };
   await visit(
     pageHref(session, '/orders', { role: 'SUPPLIER' }),
@@ -883,10 +936,16 @@ it('drops the previous organization’s queue on a switch and withholds an out-o
   );
   expect(screen.getByRole('link', { name: 'پذیرش سفارش' })).toBeVisible();
   const link = href(filters().getByRole('link', { name: 'در انتظار تأیید فروشنده' }));
-  await visit(link, `role=BUYER&limit=${ORDERS_PER_PAGE}`, [row('BUYER', 'PENDING')], null, {
-    ...session,
-    organizationId: 'ORG_B',
-  });
+  const buyer = { ...session, organizationId: 'ORG_B' };
+  const target = new URL(link, 'http://portal.test');
+  const restart = await expectOrdersRestart(Object.fromEntries(target.searchParams), buyer);
+  await visit(
+    restart,
+    `role=BUYER&limit=${ORDERS_PER_PAGE}`,
+    [row('BUYER', 'PENDING')],
+    null,
+    buyer,
+  );
   expect(screen.getByText(/فهرست سفارش‌ها خوانده نشد/)).toBeInTheDocument();
   expect(screen.queryByText(/ORD_/)).toBeNull();
   expect(document.querySelector('a[href*="#command-"]')).toBeNull();
