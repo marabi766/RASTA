@@ -2605,6 +2605,12 @@ describe('reading', () => {
 
   describe('incident policy and claim evidence', () => {
     const expired = { ...POLICY, id: 'INS-OLD', status: 'EXPIRED' };
+    const coveragePeriod = { validFrom: expired.validFrom, validTo: expired.validTo };
+    const renewalPeriod = {
+      validFrom: '2027-09-30T20:30:00.001Z',
+      validTo: '2028-09-30T20:30:00.000Z',
+    };
+    const renewal = { ...POLICY, id: 'INS-NEW', ...renewalPeriod };
     const other = { ...POLICY, id: 'INS-OTHER', policyNumber: 'POL-2' };
     const claim = {
       id: 'CLM-ONE',
@@ -2671,6 +2677,7 @@ describe('reading', () => {
       for (const rows of [
         await history([other]),
         await history([{ ...expired, status: 'CANCELLED' }]),
+        await history([{ ...expired, validTo: expired.validFrom }]),
         policies.map((row) => ({
           ...row,
           historyAnchor: policyHistoryAnchor(SESSION, 'AST-OTHER', row.id),
@@ -2712,14 +2719,14 @@ describe('reading', () => {
     });
 
     async function selected(extra: Record<string, unknown>, status = 200) {
-      const policies = await history([expired], manager);
+      const policies = await history([renewal, expired], manager);
       const list = answering([claim, { ...claim, id: 'CLM-TWO', status: 'UNDER_REVIEW' }]);
       const read = (focus?: string) => fetchInsuranceClaims(manager, ASSET, policies, focus);
       const first = await withFetch(list.impl, () => read());
       if (first?.kind !== 'OK' || !first.data[0]) throw new Error('expected claim');
       const { anchor, evidenceHref } = first.data[0];
       expect(evidenceHref).toContain(`claimFocus=${anchor}&ctx=`);
-      const detail = answering({ ...claim, ...extra }, status);
+      const detail = answering({ ...claim, coveragePeriod, ...extra }, status);
       const result = await withFetch(
         (url, init) =>
           String(url).endsWith('/insurance-claims') ? list.impl(url, init) : detail.impl(url, init),
@@ -2739,25 +2746,45 @@ describe('reading', () => {
         evidence: expect.any(Object),
       });
       expect(JSON.stringify(result.data)).not.toMatch(
-        /CLM-ONE|CLD-ONE|private description|private document|removed document/,
+        /CLM-ONE|CLD-ONE|INS-OLD|INS-NEW|claimedAmountMinor|"123456789"|private description|private document|removed document/,
       );
       expect(result.data[1]?.canStartReview).toBe(false);
       return result.data[0];
     }
 
-    it('projects only counts and permits review guidance for a submitted claim and manager', async () => {
-      expect(await selected({ documents: [document, removed] })).toMatchObject({
-        canStartReview: true,
-        evidence: { kind: 'OK', data: { attached: 1, removed: 1 } },
+    it('keeps the original term after renewal and exposes only dates and counts', async () => {
+      const row = await selected({
+        coveragePeriod: { ...coveragePeriod, validFrom: '2026-10-01T00:00:00+03:30' },
+        documents: [document, removed],
+      });
+      expect(row?.canStartReview).toBe(true);
+      expect(row?.evidence).toEqual({
+        kind: 'OK',
+        data: { coveragePeriod, attached: 1, removed: 1 },
       });
     });
 
     it('distinguishes confirmed empty documents from denied detail', async () => {
       expect((await selected({ documents: [] }))?.evidence).toEqual({
         kind: 'OK',
-        data: { attached: 0, removed: 0 },
+        data: { coveragePeriod, attached: 0, removed: 0 },
       });
       expect((await selected({ documents: [] }, 403))?.evidence).toEqual({ kind: 'FORBIDDEN' });
+    });
+
+    it.each([
+      undefined,
+      null,
+      renewalPeriod,
+      { ...coveragePeriod, validFrom: '2026-09-30T20:29:59.999Z' },
+      { ...coveragePeriod, validTo: '2027-09-30T20:30:00.001Z' },
+      { ...coveragePeriod, validTo: '2027-09-30T20:30:00.0001Z' },
+      { ...coveragePeriod, validFrom: '2026-09-30T20:30:00' },
+      { ...coveragePeriod, organizationId: 'ORG-OTHER' },
+      { ...coveragePeriod, policyId: renewal.id },
+    ])('withholds all evidence for an unconfirmed coverage period %#', async (period) => {
+      const row = await selected({ coveragePeriod: period, documents: [document] });
+      expect(row?.evidence).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
     });
 
     it.each([
@@ -2767,6 +2794,7 @@ describe('reading', () => {
       { documents: [{ ...removed, documentRemovedAt: null }] },
       { documents: [{ ...document, organizationId: 'ORG-OTHER' }] },
       { documents: [{ ...document, claimId: 'CLM-TWO' }] },
+      { documents: [], organizationId: 'ORG-OTHER' },
       { documents: [], assetId: 'AST-OTHER' },
       { documents: [], id: 'CLM-TWO' },
       { documents: [], status: 'SETTLED' },
