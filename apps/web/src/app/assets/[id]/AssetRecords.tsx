@@ -197,6 +197,44 @@ function comparisonPath(assetId: string): string {
   return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
 }
 
+const RETRYABLE_QUOTE_ERRORS = new Set([408, 429]);
+
+function comparisonRetryHref(
+  quotes: InsuranceQuoteRead | undefined,
+  links: NonNullable<AssetRecordsProps['quoteLinks']>,
+  policies: AssetRecordsProps['policies'],
+  renewal: AssetRecordsProps['renewal'],
+  now: Date,
+): string | undefined {
+  if (
+    quotes?.kind !== 'UNAVAILABLE' ||
+    !(quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status)) ||
+    policies?.kind !== 'OK' ||
+    renewal === null
+  )
+    return undefined;
+
+  // A stale selection must never silently become a general comparison.
+  const { context, assetId, expiredPolicyId } = links;
+  const id = renewal?.id ?? expiredPolicyId;
+  if (id === undefined) return freshInsuranceComparisonHref(context, assetId, null);
+  const matches = policies.data.filter((policy) => policy.id === id);
+  const [policy] = matches;
+  if (!policy || matches.length !== 1) return undefined;
+  if (renewal) {
+    if (
+      expiredPolicyId !== undefined ||
+      !canPreviewRenewal(renewal, now) ||
+      !canPreviewRenewal(policy, now)
+    )
+      return undefined;
+    return freshInsuranceComparisonHref(context, assetId, id);
+  }
+  return links.requireSelection && canCompareAfterExpiry(policy, now)
+    ? freshInsuranceComparisonHref(context, assetId, { expiredPolicyId: id })
+    : undefined;
+}
+
 const RENEWAL_REASON: Record<
   NonNullable<InsurancePolicySummary['renewalUnavailableReason']>,
   string
@@ -1030,6 +1068,9 @@ export function AssetRecords({
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
+  const retryHref = canCompareHistory
+    ? comparisonRetryHref(quotes, quoteLinks, policies, renewal, now)
+    : undefined;
   // The reviewed or recovered window may differ from the comparison. Exclude
   // the renewal source by ID before dropping IDs and financial details.
   const overlapCandidates =
@@ -1195,7 +1236,14 @@ export function AssetRecords({
               بیمه‌نامهٔ دیگر امکان‌پذیر است.
             </Alert>
           ) : (
-            <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
+            <Alert tone="info">
+              مقایسهٔ بیمه در دسترس نیست.
+              {retryHref && (
+                <a className="mt-2 block font-medium underline underline-offset-4" href={retryHref}>
+                  تلاش دوباره برای مقایسهٔ بیمه
+                </a>
+              )}
+            </Alert>
           )}
           {quoteLinks && review && (validComparison || recoveryOnly) ? (
             <InsuranceReview

@@ -1249,6 +1249,18 @@ describe('fixture comparison', () => {
     },
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
+  const retryComparison = { name: 'تلاش دوباره برای مقایسهٔ بیمه' };
+  const outage = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } as const;
+  const managerSession = (organizationId: string) => ({
+    subject: 'USR_1',
+    username: 'manager',
+    organizationId,
+    accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  });
   const premiumStatus = { name: 'تفاوت حق بیمهٔ تمدید' };
   const differences = 'تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش';
   const bothAvailable = {
@@ -2680,6 +2692,119 @@ describe('fixture comparison', () => {
     };
     const selectedLinks = { ...quoteLinks, expiredPolicyId: second.id, requireSelection: true };
 
+    it.each([
+      ['renewal', 503, { renewalPolicyId: renewal.id }],
+      ['expired', 429, { expiredPolicyId: second.id }],
+      ['general', 408, {}],
+    ] as const)(
+      'retries a transient %s comparison with fresh offers only',
+      async (_, status, selection) => {
+        jest.useFakeTimers({ now: NOW });
+        try {
+          const session = managerSession('ORG_1');
+          const assetId = 'AST_01J00000000000000000000000';
+          const policies = ok([renewal, second]);
+          const action = jest.mocked(submitInsuranceReview).mockClear();
+          const fresh = { ...comparison.offers.sampleA, premiumMinor: '1234567' };
+          const gateway = jest.mocked(readFromGateway).mockClear();
+          const binding =
+            'renewalPolicyId' in selection ? { ownershipBinding: 'x'.repeat(43) } : {};
+          gateway
+            .mockResolvedValueOnce(ok({ ...comparison, ...binding }))
+            .mockResolvedValueOnce({ ...outage, status })
+            .mockResolvedValueOnce({ ...outage, status })
+            .mockResolvedValueOnce(
+              ok({ ...comparison, ...binding, offers: { ...comparison.offers, sampleA: fresh } }),
+            );
+
+          async function load(params: Record<string, string>): Promise<AssetRecordsProps> {
+            const target = insuranceComparisonTarget({ kind: 'valid', params }, policies);
+            if (!target || target.renewal === null) throw new Error('Invalid comparison target');
+            return {
+              ...props,
+              policies,
+              renewal: target.renewal,
+              quoteLinks: { ...quoteLinks, assetId, ...target },
+              quotes: await fetchInsuranceQuotes(session, assetId, target.renewal),
+            };
+          }
+
+          let params: Record<string, string> = {
+            ...selection,
+            ctx: quoteLinks.context,
+            recompare: 'c3cf98dd-9574-4270-bdd5-549703ab00db',
+          };
+          const section = () =>
+            within(
+              screen.getByRole('region', {
+                name: 'renewalPolicyId' in selection ? 'مقایسهٔ آزمایشی تمدید' : title,
+              }),
+            );
+          const previous = formatMoney(comparison.offers.sampleA.premiumMinor);
+          const { rerender } = render(<AssetRecords {...await load(params)} />);
+          expect(section().getAllByText(previous)[0]).toBeVisible();
+          fireEvent.click(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+          expect(section().getByRole('button', { name: /بررسی پیشنهاد/ })).toBeEnabled();
+          for (let attempt = 0; attempt < 2; attempt++) {
+            rerender(<AssetRecords {...await load(params)} />);
+            expect(section().queryByText(previous)).toBeNull();
+            expect(section().queryByRole('radio')).toBeNull();
+            expect(section().queryByRole('button')).toBeNull();
+            const link = section().getByRole<HTMLAnchorElement>('link', retryComparison);
+            const url = new URL(link.href);
+            expect(url.pathname).toBe(`/assets/${assetId}`);
+            expect(url.hash).toBe('#insurance-quotes');
+            expect(url.searchParams.get('recompare')).not.toBe(params.recompare);
+            params = Object.fromEntries(url.searchParams);
+            expect(params).toEqual({
+              ctx: quoteLinks.context,
+              ...selection,
+              recompare: expect.any(String),
+            });
+            expect(
+              insuranceComparisonTarget({ kind: 'rejected', params }, policies),
+            ).toBeUndefined();
+          }
+          rerender(<AssetRecords {...await load(params)} />);
+          expect(gateway).toHaveBeenCalledTimes(4);
+          expect(gateway.mock.calls[3]?.[1]).toBe(gateway.mock.calls[0]?.[1]);
+          expect(section().getAllByText(formatMoney(fresh.premiumMinor))[0]).toBeVisible();
+          expect(section().queryByText(previous)).toBeNull();
+          expect(section().queryByRole('link', retryComparison)).toBeNull();
+          expect(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toBeChecked();
+          expect(section().queryByRole('button', { name: /بررسی پیشنهاد/ })).toBeNull();
+          expect(action).not.toHaveBeenCalled();
+        } finally {
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it('never retries a missing, ambiguous or ineligible comparison selection', () => {
+      const { rerender } = render(
+        <AssetRecords {...props} quotes={outage} quoteLinks={selectedLinks} />,
+      );
+      for (const records of [
+        [expired],
+        [second, second],
+        [{ ...second, renewalUnavailableReason: 'INACTIVE' as const }],
+      ]) {
+        rerender(
+          <AssetRecords
+            {...props}
+            policies={ok(records)}
+            quotes={outage}
+            quoteLinks={selectedLinks}
+          />,
+        );
+        expect(screen.queryByRole('link', retryComparison)).toBeNull();
+      }
+      for (const selected of [null, expired, { ...renewal, renewalEligible: false }]) {
+        rerender(<AssetRecords {...renewalProps} renewal={selected} quotes={outage} />);
+        expect(screen.queryByRole('link', retryComparison)).toBeNull();
+      }
+    });
+
     describe('simulation links in the history comparison', () => {
       const current = { ...renewal, historyAnchor: 'current-record' };
       const past = { ...second, historyAnchor: 'past-record' };
@@ -3874,16 +3999,7 @@ describe('fixture comparison', () => {
       assetId: string,
       renewalPolicyId?: string,
     ): Promise<AssetRecordsProps> {
-      const session = {
-        subject: 'USR_1',
-        username: 'manager',
-        organizationId,
-        accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
-        accessTokenExpiresAt: 2_000_000_000,
-        refreshToken: 'test',
-        csrfToken: 'csrf',
-        issuedAt: 1_900_000_000,
-      };
+      const session = managerSession(organizationId);
       jest.mocked(readFromGateway).mockResolvedValueOnce(ok([renewal]));
       const policies = await fetchInsurancePolicies(session, assetId);
       if (policies?.kind !== 'OK') throw new Error('Missing fixture policy');
@@ -4566,6 +4682,25 @@ describe('fixture comparison', () => {
     render(<AssetRecords {...renewalProps} quotes={{ kind: 'FORBIDDEN' }} />);
     expect(screen.queryByRole('link')).toBeNull();
     expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it.each([
+    ['denied', { kind: 'FORBIDDEN' }],
+    ['missing', { kind: 'NOT_FOUND' }],
+    ['malformed', { kind: 'MALFORMED', correlationId: 'test' }],
+    ['unauthorized', { ...outage, status: 401 }],
+    ['ineligible', { ...outage, status: 422 }],
+    ['wrong policy', { ...outage, review: selectable.review }],
+    [
+      'wrong asset',
+      {
+        ...outage,
+        review: { ...selectable.review, assetId: 'AST-OTHER', renewalPolicyId: renewal.id },
+      },
+    ],
+  ] as const)('withholds comparison retry for %s responses', (_, quotes) => {
+    render(<AssetRecords {...renewalProps} quotes={quotes} />);
+    expect(screen.queryByRole('link', retryComparison)).toBeNull();
   });
 
   it('explains an ineligible period without a price', () => {
