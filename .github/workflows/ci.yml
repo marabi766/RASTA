@@ -876,7 +876,7 @@ jobs:
           DATABASE_URL_MAINTENANCE_MIGRATOR: postgresql://rasta_maintenance_migrator:rasta_maintenance_migrator_dev_password@localhost:5432/rasta_maintenance?schema=public
           DATABASE_URL_DOCUMENT: postgresql://rasta_document:rasta_document_dev_password@localhost:5432/rasta_document?schema=public
           DATABASE_URL_DOCUMENT_MIGRATOR: postgresql://rasta_document_migrator:rasta_document_migrator_dev_password@localhost:5432/rasta_document?schema=public
-          DATABASE_URL_MARKETPLACE: postgresql://rasta_marketplace:rasta_marketplace_dev_password@localhost:5432/rasta_marketplace?schema=public
+          DATABASE_URL_MARKETPLACE: &live_marketplace_runtime postgresql://rasta_marketplace:rasta_marketplace_dev_password@localhost:5432/rasta_marketplace?schema=public
           DATABASE_URL_MARKETPLACE_MIGRATOR: postgresql://rasta_marketplace_migrator:rasta_marketplace_migrator_dev_password@localhost:5432/rasta_marketplace?schema=public
           DATABASE_URL_ECONOMIC: &live_economic_runtime postgresql://rasta_economic:rasta_economic_dev_password@localhost:5432/rasta_economic?schema=public
           DATABASE_URL_ECONOMIC_MIGRATOR: postgresql://rasta_economic_migrator:rasta_economic_migrator_dev_password@localhost:5432/rasta_economic?schema=public
@@ -1398,7 +1398,11 @@ jobs:
         env:
           RASTA_PROVINCE_PROFILE: *live_province_profile
           WEB_LIVE_STACK_E2E: 'true'
+          # Credited returns use the same economic target as wallet funding
+          # and pass only the owning runtime URL to each fixture process.
           WEB_E2E_ECONOMIC_DATABASE_URL: *live_economic_runtime
+          DATABASE_URL_ECONOMIC: *live_economic_runtime
+          DATABASE_URL_MARKETPLACE: *live_marketplace_runtime
           RASTA_PROVINCIAL_E2E: 'true'
           WEB_LIVE_STACK_E2E_EXP004: 'true'
           # EXP-003 returns: the fixture's completed orders are loaded and
