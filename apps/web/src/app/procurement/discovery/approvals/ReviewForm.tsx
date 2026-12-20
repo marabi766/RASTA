@@ -8,6 +8,8 @@ import { Alert, Button, Field, controlClassName } from '@/ui';
 import { submitReview, submitDecision, submitDecisionReceipt } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
+const GRANT_LABEL = 'تأیید این گام';
+const REJECT_LABEL = 'رد این گام';
 
 async function confirmReview(previous: ReviewResult | null, form: FormData): Promise<ReviewResult> {
   try {
@@ -95,6 +97,8 @@ async function confirmDecision(
 }
 
 function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.JSX.Element {
+  const grantId = useId();
+  const rejectId = useId();
   const [result, action, pending] = useActionState(confirmDecision, null);
   const [choice, setChoice] = useState<'GRANT' | 'REJECT'>();
   const [reason, setReason] = useState('');
@@ -133,8 +137,10 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
           <input type="hidden" name="proof" value={proof} />
           <fieldset disabled={pending} className="flex flex-col gap-2">
             <legend>تصمیم شما برای این گام</legend>
-            <label className="flex items-center gap-2">
+            <label htmlFor={grantId} className="flex items-center gap-2">
               <input
+                id={grantId}
+                aria-label={GRANT_LABEL}
                 type="radio"
                 name="decision"
                 value="GRANT"
@@ -142,10 +148,12 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
                 checked={choice === 'GRANT'}
                 onChange={() => setChoice('GRANT')}
               />
-              تأیید این گام
+              {GRANT_LABEL}
             </label>
-            <label className="flex items-center gap-2">
+            <label htmlFor={rejectId} className="flex items-center gap-2">
               <input
+                id={rejectId}
+                aria-label={REJECT_LABEL}
                 type="radio"
                 name="decision"
                 value="REJECT"
@@ -153,7 +161,7 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
                 checked={choice === 'REJECT'}
                 onChange={() => setChoice('REJECT')}
               />
-              رد این گام
+              {REJECT_LABEL}
             </label>
             {choice === 'REJECT' && (
               <Field label="دلیل رد" required hint="حداکثر ۵۰۰ نویسه">

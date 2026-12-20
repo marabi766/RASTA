@@ -49,9 +49,14 @@ it('requires a decision after review and only recovers the original rejection af
   fireEvent.click(screen.getByRole('button'));
   const button = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
   expect(button.hasAttribute('disabled')).toBe(true);
-  fireEvent.click(screen.getByRole('radio', { name: 'تأیید این گام' }));
+  const grant = screen.getByRole('radio', { name: 'تأیید این گام' });
+  const reject = screen.getByRole('radio', { name: 'رد این گام' });
+  expect(grant.id).not.toBe(reject.id);
+  expect(screen.getByText('تأیید این گام').getAttribute('for')).toBe(grant.id);
+  expect(screen.getByText('رد این گام').getAttribute('for')).toBe(reject.id);
+  fireEvent.click(grant);
   expect(button.hasAttribute('disabled')).toBe(false);
-  fireEvent.click(screen.getByRole('radio', { name: 'رد این گام' }));
+  fireEvent.click(reject);
   expect(button.hasAttribute('disabled')).toBe(true);
   fireEvent.change(screen.getByRole('textbox', { name: /دلیل رد/ }), {
     target: { value: 'نیاز به بازبینی' },
