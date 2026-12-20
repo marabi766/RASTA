@@ -2982,6 +2982,13 @@
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
   },
   {
+    "file": "services/procurement-service/src/purchase-order/approver-inbox.ts",
+    "line": 145,
+    "hash": "507eec9cfa1151036e9d75301d77226e46b2b62dd1295ed2a283ecfc76fb6e8b",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 §6 cross-buyer inbox reads only pending requests whose current step matches the signed authority organization and a role held in both the token and live membership. Quotation lookups stay within each buyer and RFQ."
+  },
+  {
     "file": "services/procurement-service/src/quotation/quotation.repository.ts",
     "line": 52,
     "hash": "88327ddf15c3b94282545225c756e3dbb0853a7f2481fff6e2136d058692b7a0",
