@@ -3,6 +3,10 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EnvValidationError } from '@rasta/config';
 import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { verifyCsrf } from './csrf';
+import { currentSession } from './current-session';
+import { isBoundSubmissionId } from './submission';
 import { readFromGateway, type ReadResult } from './assets';
 import { localDateFromIso } from './drivers';
 import { webServerEnv } from './env';
@@ -498,6 +502,96 @@ export async function lookupPurchaseStatement(
   return reply.data.statement
     ? { kind: 'found', totals: reply.data.statement }
     : { kind: 'missing' };
+}
+
+const historyPurpose = 'reward-personal-purchase-history';
+const historyLimit = 5;
+const historyFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'continuation']);
+const historyItem = statementTotals.safeExtend({ orderId: purchaseOrderId });
+const historyResponse = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    items: z.array(historyItem).max(historyLimit),
+    nextCursor: purchaseOrderId.optional(),
+  })
+  .refine(
+    ({ items, nextCursor }) =>
+      new Set(items.map((item) => item.orderId)).size === items.length &&
+      (!nextCursor || nextCursor === items.at(-1)?.orderId),
+  );
+
+export type PurchaseHistoryResult =
+  | { kind: 'page'; items: (z.infer<typeof statementTotals> & { suffix: string })[]; next?: string }
+  | { kind: 'forbidden' | 'stale' | 'unavailable' };
+
+export async function readPurchaseHistory(form: FormData): Promise<PurchaseHistoryResult> {
+  const session = await currentSession();
+  if (
+    !session ||
+    !purchaseStatementsEnabled(session) ||
+    !(form instanceof FormData) ||
+    Array.from(form.keys()).some((field) => !historyFields.has(field)) ||
+    [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
+    !verifyCsrf(session, form).ok ||
+    !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
+  )
+    return { kind: 'forbidden' };
+
+  const secret = webServerEnv().WEB_SESSION_SECRET;
+  const actor = tokenPerson(session.accessToken)?.actorId;
+  if (!actor) return { kind: 'forbidden' };
+  let cursor: string | undefined;
+  if (form.has('continuation')) {
+    if (form.getAll('continuation').length !== 1) return { kind: 'stale' };
+    const link = verifyPayload(
+      session,
+      historyPurpose,
+      form.get('continuation'),
+      z.object({ sealed: z.string() }),
+    );
+    const position =
+      link &&
+      open(
+        link.sealed,
+        secret,
+        z.strictObject({ actor: z.literal(actor), cursor: purchaseOrderId }),
+      );
+    if (!position) return { kind: 'stale' };
+    cursor = position.cursor;
+  }
+
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/history',
+    idempotency: 'NONE',
+    body: cursor ? { limit: historyLimit, cursor } : { limit: historyLimit },
+    schema: historyResponse,
+    mapping: { paths: {}, fallback: 'دریافت سابقهٔ آزمایشی خرید انجام نشد.' },
+  });
+  if (reply.kind === 'FORBIDDEN') return { kind: 'forbidden' };
+  if (reply.kind === 'INVALID') return { kind: 'stale' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  const { items, nextCursor } = reply.data;
+  if (items.some((item) => item.orderId === cursor)) return { kind: 'unavailable' };
+  // The last order ID doubles as the upstream cursor. Never return it to the browser.
+  const suffixLength = 6;
+  return {
+    kind: 'page',
+    items: items.map(({ orderId, ...totals }) => ({
+      ...totals,
+      suffix: orderId.slice(-suffixLength),
+    })),
+    ...(nextCursor && {
+      next: signPayload(
+        session,
+        historyPurpose,
+        {
+          sealed: seal({ actor, cursor: nextCursor }, secret),
+        },
+        purchaseLinkSeconds,
+      ),
+    }),
+  };
 }
 
 export async function recheckPurchase(
