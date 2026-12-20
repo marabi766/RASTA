@@ -1,7 +1,9 @@
 import Link from 'next/link';
 
 import {
+  Button,
   ButtonLink,
+  controlClassName,
   EmptyState,
   ErrorState,
   Identifier,
@@ -18,7 +20,13 @@ import {
   type ReturnListSide,
 } from '@/lib/return-fields';
 import type { ReadResult } from '@/server/assets';
-import type { ReturnListQuery, ReturnPage, ReturnRequest } from '@/server/returns';
+import { ContextField } from '@/app/ContextField';
+import {
+  RETURN_ORDER_ID_PATTERN,
+  type ReturnListQuery,
+  type ReturnPage,
+  type ReturnRequest,
+} from '@/server/returns';
 import { withContext, type InContext } from '@/lib/page-context';
 
 /**
@@ -28,7 +36,7 @@ import { withContext, type InContext } from '@/lib/page-context';
  * orders, so the screen asks too: a tab per side.
  *
  * A pure function of what the server read: every state is renderable in a
- * test. Side, status and paging live in the URL, so a filtered list is a link
+ * test. Side, order, status and paging live in the URL, so a filtered list is a link
  * somebody can send. Nothing here is a refund, and nothing says one happened.
  */
 
@@ -43,6 +51,7 @@ function hrefWith(query: InContext<ReturnListQuery>, changes: Partial<ReturnList
   const merged = { ...query, ...changes };
   const params = new URLSearchParams({ role: merged.side });
   if (merged.status) params.set('status', merged.status);
+  if (merged.orderId) params.set('orderId', merged.orderId);
   if (merged.cursor) params.set('cursor', merged.cursor);
   return withContext(query.context, `/returns?${params.toString()}`);
 }
@@ -53,7 +62,7 @@ function SideTabs({ query }: { query: InContext<ReturnListQuery> }) {
       {RETURN_LIST_SIDES.map((side: ReturnListSide) => (
         <Link
           key={side}
-          href={hrefWith(query, { side, cursor: undefined, status: undefined })}
+          href={hrefWith(query, { side, cursor: undefined })}
           aria-current={side === query.side ? 'page' : undefined}
           className={
             side === query.side
@@ -65,6 +74,52 @@ function SideTabs({ query }: { query: InContext<ReturnListQuery> }) {
         </Link>
       ))}
     </nav>
+  );
+}
+
+function OrderFilter({ query }: { query: InContext<ReturnListQuery> }): React.JSX.Element {
+  return (
+    <form
+      action="/returns"
+      method="get"
+      aria-label="جست‌وجوی بازگشت کالا بر اساس سفارش"
+      className="flex flex-wrap items-end gap-2"
+    >
+      <ContextField context={query.context} />
+      <input type="hidden" name="role" value={query.side} />
+      {query.status && <input type="hidden" name="status" value={query.status} />}
+      <label htmlFor="return-order" className="flex w-full max-w-sm flex-col gap-1">
+        <span id="return-order-label" className="text-sm font-medium">
+          شناسهٔ سفارش
+        </span>
+        <span id="return-order-hint" className="text-sm text-content-muted">
+          شناسهٔ کامل سفارش را با پیشوند <bdi dir="ltr">ORD_</bdi> وارد کنید.
+        </span>
+        <input
+          key={query.orderId ?? ''}
+          id="return-order"
+          name="orderId"
+          className={controlClassName}
+          aria-labelledby="return-order-label"
+          aria-describedby="return-order-hint"
+          dir="ltr"
+          autoComplete="off"
+          spellCheck={false}
+          defaultValue={query.orderId}
+          pattern={RETURN_ORDER_ID_PATTERN.source}
+          required
+        />
+      </label>
+      <Button type="submit">جست‌وجو</Button>
+      {query.orderId && (
+        <ButtonLink
+          tone="secondary"
+          href={hrefWith(query, { orderId: undefined, cursor: undefined })}
+        >
+          پاک کردن فیلتر سفارش
+        </ButtonLink>
+      )}
+    </form>
   );
 }
 
@@ -126,6 +181,7 @@ export function ReturnsScreen({ result, query, actionable }: ReturnsScreenProps)
     <div className="flex flex-col gap-4">
       <SideTabs query={query} />
       <StatusFilter query={query} />
+      <OrderFilter query={query} />
       <ReturnsBody result={result} query={query} actionable={actionable} />
     </div>
   );
@@ -154,9 +210,11 @@ function ReturnsBody({ result, query, actionable }: ReturnsScreenProps) {
         <EmptyState
           title="درخواست بازگشتی نیست"
           description={
-            query.side === 'SUPPLIER'
-              ? 'هنوز درخواست بازگشتی به این سازمان داده نشده است.'
-              : 'این سازمان هنوز درخواست بازگشتی ثبت نکرده است. بازگشت کالا از صفحهٔ سفارش تکمیل‌شده درخواست می‌شود.'
+            query.orderId || query.status
+              ? 'درخواستی با این فیلترها پیدا نشد.'
+              : query.side === 'SUPPLIER'
+                ? 'هنوز درخواست بازگشتی به این سازمان داده نشده است.'
+                : 'این سازمان هنوز درخواست بازگشتی ثبت نکرده است. بازگشت کالا از صفحهٔ سفارش تکمیل‌شده درخواست می‌شود.'
           }
         />
       ) : (
