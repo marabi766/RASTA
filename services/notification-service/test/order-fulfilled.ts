@@ -120,3 +120,28 @@ export function orderReceiptConfirmed(
     },
   };
 }
+
+export function orderCompleted(
+  order: ReturnType<typeof orderFulfilled>,
+): ReturnType<typeof orderFulfilled> {
+  const occurredAt = '2026-09-17T08:00:00.000Z';
+  const { orderId, buyerOrganizationId, supplierOrganizationId } = order.payload;
+  return {
+    ...order,
+    eventId: ulid(),
+    eventName: 'ORDER_COMPLETED',
+    occurredAt,
+    streamSeq: 3,
+    payload: {
+      orderId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      totalAmountMinor: '918273645',
+      commissionAmountMinor: '12123456',
+      netAmountMinor: '906150189',
+      currency: 'IRR',
+      settlementId: 'STL_' + ulid(),
+      completedAt: occurredAt,
+    },
+  };
+}

@@ -2,6 +2,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import {
+  orderCompleted,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -10,6 +11,7 @@ import {
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
+  ORDER_COMPLETED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
@@ -131,6 +133,7 @@ describe('DispatcherConsumer.handle', () => {
     const supplier = 'ORG-SUPPLIER';
     const event = orderFulfilled(buyer, supplier);
     const receipt = orderReceiptConfirmed(event);
+    const completion = orderCompleted(receipt);
     const failed = orderFailed(buyer, supplier);
     const failure = {
       ...failed,
@@ -249,6 +252,80 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
+    it('deduplicates completion per buyer order independently of receipt and hides settlement data', async () => {
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(receipt, marketplace);
+      await consumer.handle(completion, marketplace);
+      await consumer.handle(completion, retry);
+      await consumer.handle({ ...completion, eventId: ulid() }, retry);
+      await consumer.handle(orderCompleted(orderFulfilled(buyer, supplier)), marketplace);
+      const intent = ingest.mock.calls[1]![0];
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(1, 4)).toEqual(Array(3).fill(intent.dedupeKey));
+      expect(new Set(keys).size).toBe(3);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.completed',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+      expect(ORDER_COMPLETED_RULE.recipientRoles).toEqual([
+        'ORGANIZATION_ADMIN',
+        'PROCUREMENT_USER',
+      ]);
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_COMPLETED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'سفارش قطعات تکمیل شد',
+        body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [
+          supplier,
+          String(completion.payload.settlementId),
+          '918273645',
+          '12123456',
+          '906150189',
+          'IRR',
+        ],
+        { input: completion.payload },
+      );
+    });
+
+    it('rejects misbound or malformed completions before creating an intent', async () => {
+      const { consumer, ingest, logger } = setup();
+      const { payload } = completion;
+      for (const override of [
+        { tenantId: supplier },
+        { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Settlement' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, commissionAmountMinor: '1.50' } },
+        { payload: { ...payload, netAmountMinor: '-1' } },
+        { payload: { ...payload, settlementId: 'PRIVATE-INVALID' } },
+        { payload: { ...payload, completedAt: null } },
+      ]) {
+        await expect(
+          consumer.handle({ ...completion, ...override }, marketplace),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      await expect(consumer.handle(completion, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [supplier, String(payload.settlementId), '918273645', '12123456', '906150189'],
+        { input: payload },
+      );
+    });
+
     it('links only the failed buyer order and deduplicates retries and reissued events', async () => {
       const { consumer, ingest, logger } = setup();
       await consumer.handle(failure, marketplace);
@@ -319,35 +396,27 @@ describe('DispatcherConsumer.handle', () => {
 
     it('keeps the warning about the earlier attempt when a retry completes before rendering', async () => {
       const { consumer, ingest, logger } = setup();
-      const completedAt = '2026-09-17T06:01:00.000Z';
-      const completed = {
-        ...settlement,
-        eventId: ulid(),
-        eventName: 'ORDER_COMPLETED',
-        occurredAt: completedAt,
-        streamSeq: 2,
-        payload: {
-          orderId: settlement.aggregateId,
-          buyerOrganizationId: buyer,
-          supplierOrganizationId: supplier,
-          totalAmountMinor: '918273645',
-          commissionAmountMinor: '12123456',
-          netAmountMinor: '906150189',
-          currency: 'IRR',
-          settlementId: 'SET_' + ulid(),
-          completedAt,
-        },
-      };
+      const completed = orderCompleted(settlement);
       await consumer.handle(settlement, marketplace);
-      await expect(consumer.handle(completed, marketplace)).resolves.toBe('SKIPPED');
-      expect(ingest).toHaveBeenCalledTimes(1);
+      await consumer.handle(completed, marketplace);
+      expect(ingest.mock.calls.map(([entry]) => entry.ruleKey)).toEqual([
+        'order.settlement-failed',
+        'order.completed',
+      ]);
       const [intent] = ingest.mock.calls[0]!;
       expect(intent.ruleKey).toBe('order.settlement-failed');
       const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
       expect(notice).toMatchObject(settlementNotice);
       expectNotDisclosed(
         [notice, logger.lines],
-        [supplier, completed.payload.settlementId, '918273645', '12123456', '906150189', 'IRR'],
+        [
+          supplier,
+          String(completed.payload.settlementId),
+          '918273645',
+          '12123456',
+          '906150189',
+          'IRR',
+        ],
         { input: completed.payload },
       );
     });
@@ -471,6 +540,7 @@ describe('DispatcherConsumer.handle', () => {
       for (const source of [marketplace, retry]) {
         await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(completion, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(settlement, source)).resolves.toBe('SKIPPED');
         for (const { makeEvent } of orderDisputes) {
