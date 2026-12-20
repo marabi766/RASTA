@@ -47,7 +47,9 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
-      if (!canRetry(response) && response.kind !== 'invalid') form.reset();
+      if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
+        form.reset();
+      }
       setResult(response);
     } catch (error) {
       unstable_rethrow(error);
