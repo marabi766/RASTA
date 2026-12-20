@@ -67,6 +67,7 @@ const reversalLabels = {
   APPLIED: 'برگشت کل مبلغ تسویه ثبت شده است.',
 };
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
+const oldestRecheckFormId = 'oldest-outstanding-recheck';
 const discrepancyLabels = {
   points: {
     show: 'فقط خریدهای دارای مغایرت امتیاز',
@@ -798,6 +799,13 @@ export default async function RewardsPage({
   const outstandingStatus = isOutstandingStatus(params.outstandingStatus)
     ? params.outstandingStatus
     : undefined;
+  const outstanding = result.kind === 'OK' ? result.data.outstandingPurchases : undefined;
+  const earliest = Math.min(
+    ...(outstanding ?? []).map(({ evaluatedAt }) => Date.parse(evaluatedAt)),
+  );
+  // Keep server order for ties, preferring a usable action over a legacy read-only row.
+  const tied = outstanding?.filter(({ evaluatedAt }) => Date.parse(evaluatedAt) === earliest);
+  const oldest = tied?.find((row) => row.detailToken || row.recheckToken) ?? tied?.[0];
   const outstandingCursor =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE') &&
     typeof params.outstandingCursor === 'string'
@@ -1129,10 +1137,8 @@ export default async function RewardsPage({
                   </p>
                 </div>
               )}
-              {result.data.outstandingPurchases &&
-                (result.data.outstandingPurchases.length > 0 ||
-                  outstandingCursor ||
-                  outstandingStatus) && (
+              {outstanding &&
+                (outstanding.length > 0 || outstandingCursor || outstandingStatus) && (
                   <div
                     id="outstanding-purchases"
                     className="mb-4 rounded-lg border border-border bg-surface-base p-4"
@@ -1172,7 +1178,35 @@ export default async function RewardsPage({
                         ),
                       )}
                     </nav>
-                    {result.data.outstandingPurchases.length === 0 && (
+                    {oldest ? (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-sunken p-3">
+                        <div>
+                          <h4 className="font-semibold">قدیمی‌ترین ارزیابی خرید در این صفحه</h4>
+                          <p className="text-sm text-content-muted">
+                            <time dateTime={oldest.evaluatedAt} dir="ltr">
+                              {formatJalaliDateTime(oldest.evaluatedAt)}
+                            </time>{' '}
+                            به وقت تهران
+                          </p>
+                        </div>
+                        {oldest.detailToken ? (
+                          <ButtonLink
+                            tone="secondary"
+                            href={historyHref(expanded, returnCursor, oldest.detailToken)}
+                          >
+                            مشاهدهٔ امتیازهای ثبت‌شدهٔ این خرید
+                          </ButtonLink>
+                        ) : oldest.recheckToken ? (
+                          <Button type="submit" form={oldestRecheckFormId} tone="secondary">
+                            بررسی دوبارهٔ این خرید
+                          </Button>
+                        ) : (
+                          <span className="text-sm text-content-muted">
+                            بررسی دوباره برای این خرید در دسترس نیست.
+                          </span>
+                        )}
+                      </div>
+                    ) : (
                       <p className="mt-2">
                         {outstandingStatus
                           ? 'در این صفحه خریدی با وضعیت انتخاب‌شده وجود ندارد.'
@@ -1180,7 +1214,7 @@ export default async function RewardsPage({
                       </p>
                     )}
                     <ol className="mt-2 divide-y divide-border">
-                      {result.data.outstandingPurchases.map(
+                      {outstanding.map(
                         (
                           { evaluatedAt, outstandingRuleCount, detailToken, recheckToken },
                           index,
@@ -1204,7 +1238,14 @@ export default async function RewardsPage({
                               </span>
                             )}
                             {recheckToken && (
-                              <form action={findPurchasePoints}>
+                              <form
+                                id={
+                                  !detailToken && outstanding[index] === oldest
+                                    ? oldestRecheckFormId
+                                    : undefined
+                                }
+                                action={findPurchasePoints}
+                              >
                                 <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
                                 <input
                                   type="hidden"
