@@ -1,11 +1,18 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import type { ReactElement } from 'react';
-import { policyHistoryAnchor } from '@/server/asset-records';
+import { isValidElement, type ReactElement, type ReactNode } from 'react';
+import {
+  fetchInspections,
+  fetchInsurancePolicies,
+  policyHistoryAnchor,
+} from '@/server/asset-records';
+import { fetchDossier } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
+import { fetchAvailability, fetchAvailabilityWindows } from '@/server/fleet-availability';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
+import { DossierScreen } from './DossierScreen';
 import AssetDossierPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -16,8 +23,30 @@ jest.mock('@/server/gateway', () => ({
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
 jest.mock('@/server/assets', () => ({
   ...jest.requireActual('@/server/assets'),
-  fetchDossier: async () => ({ kind: 'OK', data: { asset: { status: 'ACTIVE' }, documents: [] } }),
+  fetchDossier: jest.fn(async () => ({
+    kind: 'OK',
+    data: { asset: { status: 'ACTIVE' }, documents: [] },
+  })),
 }));
+jest.mock('@/server/asset-records', () => {
+  const actual =
+    jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
+  return {
+    ...actual,
+    fetchInspections: jest.fn(actual.fetchInspections),
+    fetchInsurancePolicies: jest.fn(actual.fetchInsurancePolicies),
+  };
+});
+jest.mock('@/server/fleet-availability', () => {
+  const actual = jest.requireActual<typeof import('@/server/fleet-availability')>(
+    '@/server/fleet-availability',
+  );
+  return {
+    ...actual,
+    fetchAvailability: jest.fn(actual.fetchAvailability),
+    fetchAvailabilityWindows: jest.fn(actual.fetchAvailabilityWindows),
+  };
+});
 jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => false }));
 jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
 jest.mock('@/server/env', () => ({
@@ -93,16 +122,19 @@ function claimReads(): string[] {
     .filter((path) => path.startsWith(claimsPath));
 }
 
-// Exercise the route's actual server reads and render just its records slot.
+// Render the records slot or the route's rejection message without the portal shell.
 async function records(
   searchParams: Record<string, string | string[]> = {},
 ): Promise<ReactElement> {
-  const shell: ReactElement<{ children: ReactElement<{ records: ReactElement }> }> =
-    await AssetDossierPage({
-      params: Promise.resolve({ id: assetId }),
-      searchParams: Promise.resolve(searchParams),
-    });
-  return shell.props.children.props.records;
+  const shell: ReactElement<{ children: ReactNode }> = await AssetDossierPage({
+    params: Promise.resolve({ id: assetId }),
+    searchParams: Promise.resolve(searchParams),
+  });
+  const content = shell.props.children;
+  if (isValidElement<{ records: ReactElement }>(content) && content.type === DossierScreen) {
+    return content.props.records;
+  }
+  return <>{content}</>;
 }
 
 function link(name: string): URL {
@@ -119,6 +151,50 @@ async function openList() {
   const url = new URL(choice.href);
   return { ...view, query: Object.fromEntries(url.searchParams), url };
 }
+
+describe('activity center claim link', () => {
+  const ctx = pageContext(session);
+  const readers = [
+    fetchDossier,
+    fetchInsurancePolicies,
+    fetchInspections,
+    fetchAvailability,
+    fetchAvailabilityWindows,
+  ];
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    answer(200);
+  });
+
+  it('opens the claims section for a matching context with no other query state', async () => {
+    render(await records({ ctx }));
+    for (const read of readers) expect(read).toHaveBeenCalledWith(session, assetId);
+    expect(claimReads()).toEqual([claimsPath]);
+    expect(screen.getByRole('heading', { name: 'پیگیری پرونده‌های خسارت' })).toHaveAttribute(
+      'id',
+      'insurance-claims',
+    );
+  });
+
+  it('stops before any asset read after an organization switch and offers a clean way back', async () => {
+    jest.mocked(currentSession).mockResolvedValue({
+      ...session,
+      organizationId: 'ORG_2',
+      accessToken: actingAccessToken('ORG_2'),
+    });
+    const { container } = render(await records({ ctx }));
+    for (const read of readers) expect(read).not.toHaveBeenCalled();
+    expect(gateway).not.toHaveBeenCalled();
+    expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'بازگشت به فهرست دارایی‌ها' })).toHaveAttribute(
+      'href',
+      '/assets',
+    );
+    expect(container.innerHTML).not.toContain(assetId);
+    expect(container.innerHTML).not.toContain(ctx);
+  });
+});
 
 describe('policy history retry', () => {
   const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
