@@ -391,7 +391,7 @@ function issuancePoints({
   return { originalPoints, compensationPoints, remainingPoints };
 }
 
-function issuanceAccessDenied(result: ReadResult<unknown> | WriteResult<unknown, string>): boolean {
+function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, string>): boolean {
   return (
     result.kind === 'FORBIDDEN' ||
     result.kind === 'NOT_FOUND' ||
@@ -422,7 +422,7 @@ export async function lookupIssuance(
     }),
     mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
   });
-  if (issuanceAccessDenied(result)) return { kind: 'forbidden' };
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') return { kind: 'unavailable' };
   const { statement } = result.data;
   return statement ? { kind: 'found', points: statement } : { kind: 'missing' };
@@ -444,7 +444,7 @@ export function issuanceRefresh(
   result: ReadResult<IssuanceHistory>,
 ): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
   const owner = rewardOwner(session);
-  if (!owner || !moduleEnabled('insurance') || issuanceAccessDenied(result)) return null;
+  if (!owner || !moduleEnabled('insurance') || personalReadDenied(result)) return null;
 
   const scope = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
     .update(
@@ -533,7 +533,7 @@ export async function lookupPurchaseStatement(
     schema: z.strictObject({ source: z.literal('FIXTURE'), statement: statementTotals.nullable() }),
     mapping: { paths: {}, fallback: 'دریافت صورت‌حساب امتیاز خرید انجام نشد.' },
   });
-  if (reply.kind === 'FORBIDDEN') return { kind: 'forbidden' };
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   return reply.data.statement
     ? { kind: 'found', totals: reply.data.statement }
@@ -541,8 +541,8 @@ export async function lookupPurchaseStatement(
 }
 
 const historyPurpose = 'reward-personal-purchase-history';
+const statementPurpose = 'reward-personal-purchase-statement';
 const historyLimit = 5;
-const historyFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'continuation']);
 const historyItem = statementTotals.safeExtend({ orderId: purchaseOrderId });
 const historyResponse = z
   .strictObject({
@@ -557,25 +557,62 @@ const historyResponse = z
   );
 
 export type PurchaseHistoryResult =
-  | { kind: 'page'; items: (z.infer<typeof statementTotals> & { suffix: string })[]; next?: string }
+  | {
+      kind: 'page';
+      items: (z.infer<typeof statementTotals> & { suffix: string; refreshRef: string })[];
+      next?: string;
+    }
   | { kind: 'forbidden' | 'stale' | 'unavailable' };
 
-export async function readPurchaseHistory(form: FormData): Promise<PurchaseHistoryResult> {
-  const session = await currentSession();
+function historyActor(
+  session: WebSession | null,
+  form: FormData,
+  field: 'continuation' | 'refreshRef',
+): string | null {
+  const allowed = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, field]);
   if (
     !session ||
     !purchaseStatementsEnabled(session) ||
     !(form instanceof FormData) ||
-    Array.from(form.keys()).some((field) => !historyFields.has(field)) ||
+    Array.from(form.keys()).some((key) => !allowed.has(key)) ||
     [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
     !verifyCsrf(session, form).ok ||
     !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
   )
-    return { kind: 'forbidden' };
+    return null;
+  return tokenPerson(session.accessToken)?.actorId ?? null;
+}
 
-  const secret = webServerEnv().WEB_SESSION_SECRET;
-  const actor = tokenPerson(session.accessToken)?.actorId;
+export async function refreshHistoryStatement(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseStatementResult> {
+  const actor = historyActor(session, form, 'refreshRef');
   if (!actor) return { kind: 'forbidden' };
+  const references = form.getAll('refreshRef');
+  if (references.length !== 1) return { kind: 'invalid' };
+  const link = verifyPayload(
+    session,
+    statementPurpose,
+    references[0],
+    z.object({ sealed: z.string() }),
+  );
+  const target =
+    link &&
+    open(
+      link.sealed,
+      webServerEnv().WEB_SESSION_SECRET,
+      z.strictObject({ actor: z.literal(actor), orderId: purchaseOrderId }),
+    );
+  if (!target) return { kind: 'invalid' };
+  return lookupPurchaseStatement(session, target.orderId);
+}
+
+export async function readPurchaseHistory(form: FormData): Promise<PurchaseHistoryResult> {
+  const session = await currentSession();
+  const actor = historyActor(session, form, 'continuation');
+  if (!session || !actor) return { kind: 'forbidden' };
+  const secret = webServerEnv().WEB_SESSION_SECRET;
   let cursor: string | undefined;
   if (form.has('continuation')) {
     if (form.getAll('continuation').length !== 1) return { kind: 'stale' };
@@ -604,7 +641,7 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
     schema: historyResponse,
     mapping: { paths: {}, fallback: 'دریافت سابقهٔ آزمایشی خرید انجام نشد.' },
   });
-  if (reply.kind === 'FORBIDDEN') return { kind: 'forbidden' };
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind === 'INVALID') return { kind: 'stale' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   const { items, nextCursor } = reply.data;
@@ -616,6 +653,12 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
     items: items.map(({ orderId, ...totals }) => ({
       ...totals,
       suffix: orderId.slice(-suffixLength),
+      refreshRef: signPayload(
+        session,
+        statementPurpose,
+        { sealed: seal({ actor, orderId }, secret) },
+        purchaseLinkSeconds,
+      ),
     })),
     ...(nextCursor && {
       next: signPayload(

@@ -14,10 +14,19 @@ import {
   type PurchaseStatementResult,
   PURCHASE_HISTORY,
   recheckPurchase,
+  refreshHistoryStatement,
   rewardsEnabled,
 } from '@/server/rewards';
 import { sessionOrganization } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
+
+export async function submitPurchaseStatementRefresh(
+  form: FormData,
+): Promise<PurchaseStatementResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return refreshHistoryStatement(session, form);
+}
 
 export async function submitIssuanceLookup(
   form: FormData,

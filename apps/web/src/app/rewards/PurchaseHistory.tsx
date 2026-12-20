@@ -4,12 +4,15 @@ import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
-import type { PurchaseHistoryResult } from '@/server/rewards';
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
+import type { PurchaseHistoryResult, PurchaseStatementResult } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
+import { submitPurchaseStatementRefresh } from './actions';
 
 const messages = {
+  ...SESSION_REFUSAL_MESSAGES,
   forbidden: 'دسترسی به سابقهٔ آزمایشی خرید ممکن نیست. صفحه را تازه کنید.',
-  stale: 'ادامهٔ این فهرست معتبر نیست. از ابتدا شروع کنید.',
+  stale: 'این سابقه دیگر معتبر نیست. از ابتدا شروع کنید.',
   unavailable: 'دریافت این صفحه از سابقهٔ خرید انجام نشد.',
 };
 
@@ -17,6 +20,78 @@ function points(value: string): string {
   return value.startsWith('-')
     ? MINUS_SIGN + toPersianDigits(groupDigits(value.slice(1)))
     : toPersianDigits(groupDigits(value));
+}
+
+type HistoryItem = Extract<PurchaseHistoryResult, { kind: 'page' }>['items'][number];
+
+function HistoryRow({
+  item,
+  position,
+  busy,
+  refresh,
+}: {
+  item: HistoryItem;
+  position: number;
+  busy: boolean;
+  refresh: (ref: string) => Promise<PurchaseStatementResult>;
+}): React.JSX.Element {
+  const [statement, setStatement] = useState<PurchaseStatementResult | 'loading'>({
+    kind: 'found',
+    totals: item,
+  });
+
+  async function update(): Promise<void> {
+    setStatement('loading');
+    setStatement(await refresh(item.refreshRef));
+  }
+
+  const label =
+    statement !== 'loading' && statement.kind === 'unavailable'
+      ? 'تلاش دوباره'
+      : 'به‌روزرسانی صورت‌حساب';
+  return (
+    <li className="space-y-2 border-t pt-2">
+      <strong>
+        پایان شناسهٔ سفارش <bdi dir="ltr">{item.suffix}</bdi>
+      </strong>
+      <div role="status" aria-atomic="true">
+        {statement === 'loading' ? (
+          'در حال دریافت صورت‌حساب…'
+        ) : statement.kind === 'found' ? (
+          <dl className="grid gap-2 tabular-nums sm:grid-cols-3">
+            <div>
+              <dt>امتیاز اولیه</dt>
+              <dd>{points(statement.totals.originalPoints)}</dd>
+            </div>
+            <div>
+              <dt>اصلاح امتیاز</dt>
+              <dd>
+                <bdi dir="ltr">{points(statement.totals.compensationPoints)}</bdi>
+              </dd>
+            </div>
+            <div>
+              <dt>امتیاز خالص</dt>
+              <dd className="font-bold">{points(statement.totals.netPoints)}</dd>
+            </div>
+          </dl>
+        ) : statement.kind === 'missing' ? (
+          'صورت‌حساب آزمایشی این سفارش پیدا نشد.'
+        ) : (
+          'دریافت صورت‌حساب انجام نشد.'
+        )}
+      </div>
+      <Button
+        type="button"
+        tone="secondary"
+        className="min-h-11"
+        disabled={busy}
+        aria-label={label + ' برای سفارش ردیف ' + toPersianDigits(String(position))}
+        onClick={() => void update()}
+      >
+        {label}
+      </Button>
+    </li>
+  );
 }
 
 export function PurchaseHistory({
@@ -28,15 +103,44 @@ export function PurchaseHistory({
   submission: string;
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
 }): React.JSX.Element {
-  const [result, setResult] = useState<PurchaseHistoryResult | 'loading' | null>(null);
+  const [result, setResult] = useState<
+    PurchaseHistoryResult | { kind: SessionRefusal } | 'loading' | null
+  >(null);
   const [retry, setRetry] = useState<string>();
+  const [busy, setBusy] = useState(false);
+
+  function historyForm(): FormData {
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(SUBMISSION_FIELD, submission);
+    return form;
+  }
+
+  async function refresh(ref: string): Promise<PurchaseStatementResult> {
+    setBusy(true);
+    const form = historyForm();
+    form.set('refreshRef', ref);
+    try {
+      const statement = await submitPurchaseStatementRefresh(form);
+      if (statement.kind === 'REFUSED') {
+        setResult({ kind: statement.reason });
+        return { kind: 'forbidden' };
+      }
+      if (statement.kind === 'forbidden') setResult({ kind: 'forbidden' });
+      if (statement.kind === 'invalid') setResult({ kind: 'stale' });
+      return statement;
+    } catch (error) {
+      unstable_rethrow(error);
+      return { kind: 'unavailable' };
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function load(continuation?: string): Promise<void> {
     setResult('loading');
     setRetry(continuation);
-    const form = new FormData();
-    form.set(CSRF_FIELD, csrf);
-    form.set(SUBMISSION_FIELD, submission);
+    const form = historyForm();
     if (continuation) form.set('continuation', continuation);
     try {
       setResult(await loadAction(form));
@@ -70,51 +174,57 @@ export function PurchaseHistory({
               : 'سفارش آزمایشی ثبت نشده است.'}
           </p>
           <ol className="space-y-3">
-            {page.items.map(({ suffix, originalPoints, compensationPoints, netPoints }, index) => (
-              <li key={index} className="space-y-2 border-t pt-2">
-                <strong>
-                  پایان شناسهٔ سفارش <bdi dir="ltr">{suffix}</bdi>
-                </strong>
-                <dl className="grid gap-2 tabular-nums sm:grid-cols-3">
-                  <div>
-                    <dt>امتیاز اولیه</dt>
-                    <dd>{points(originalPoints)}</dd>
-                  </div>
-                  <div>
-                    <dt>اصلاح امتیاز</dt>
-                    <dd>
-                      <bdi dir="ltr">{points(compensationPoints)}</bdi>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>امتیاز خالص</dt>
-                    <dd className="font-bold">{points(netPoints)}</dd>
-                  </div>
-                </dl>
-              </li>
+            {page.items.map((item, index) => (
+              <HistoryRow
+                key={item.refreshRef}
+                item={item}
+                position={index + 1}
+                busy={busy}
+                refresh={refresh}
+              />
             ))}
           </ol>
         </>
       )}
-      {result !== 'loading' && error !== 'forbidden' && (
-        <div className="flex flex-wrap gap-2">
-          {page?.next && (
-            <Button type="button" className="min-h-11" onClick={() => void load(page.next)}>
-              صفحهٔ بعدی خریدها
-            </Button>
-          )}
-          {error === 'unavailable' && (
-            <Button type="button" className="min-h-11" onClick={() => void load(retry)}>
-              تلاش دوباره
-            </Button>
-          )}
-          {(error !== 'unavailable' || retry) && (
-            <Button type="button" tone="secondary" className="min-h-11" onClick={() => void load()}>
-              {result ? 'نمایش از ابتدا' : 'نمایش سابقهٔ آزمایشی خرید'}
-            </Button>
-          )}
-        </div>
-      )}
+      {result !== 'loading' &&
+        (!error ||
+          error === 'stale' ||
+          error === 'unavailable' ||
+          error === 'SESSION_UNAVAILABLE') && (
+          <div className="flex flex-wrap gap-2">
+            {page?.next && (
+              <Button
+                type="button"
+                className="min-h-11"
+                disabled={busy}
+                onClick={() => void load(page.next)}
+              >
+                صفحهٔ بعدی خریدها
+              </Button>
+            )}
+            {error === 'unavailable' && (
+              <Button
+                type="button"
+                className="min-h-11"
+                disabled={busy}
+                onClick={() => void load(retry)}
+              >
+                تلاش دوباره
+              </Button>
+            )}
+            {(error !== 'unavailable' || retry) && (
+              <Button
+                type="button"
+                tone="secondary"
+                className="min-h-11"
+                disabled={busy}
+                onClick={() => void load()}
+              >
+                {result ? 'نمایش از ابتدا' : 'نمایش سابقهٔ آزمایشی خرید'}
+              </Button>
+            )}
+          </div>
+        )}
     </section>
   );
 }

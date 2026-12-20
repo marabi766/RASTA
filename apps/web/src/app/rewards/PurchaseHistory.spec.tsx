@@ -1,15 +1,20 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { currentSession } from '@/server/current-session';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { purchaseStatementsEnabled, readPurchaseHistory } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
+import { submitPurchaseStatementRefresh } from './actions';
 import { PurchaseHistory } from './PurchaseHistory';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -59,9 +64,9 @@ function reply(data: unknown): void {
   gateway.mockResolvedValueOnce({ correlationId: 'test', data });
 }
 
-async function showFirst(): Promise<void> {
+async function showFirst(data = first): Promise<void> {
   const owner = member();
-  reply(first);
+  reply(data);
   render(
     <PurchaseHistory
       csrf={owner.csrfToken}
@@ -223,4 +228,166 @@ it.each([
 ])('rejects malformed or non-fixture pages (#%#)', async (data) => {
   reply(data);
   expect(await readPurchaseHistory(request())).toEqual({ kind: 'unavailable' });
+});
+
+const refresh = 'به‌روزرسانی صورت‌حساب';
+const otherId = 'ORD_' + '2'.repeat(20) + orderId.slice(-6);
+const sameSuffix = {
+  ...first,
+  items: [
+    item,
+    { orderId: otherId, originalPoints: '50', compensationPoints: '-1', netPoints: '49' },
+  ],
+  nextCursor: otherId,
+};
+
+it('reads just the selected order across later reversals even with identical masked suffixes', async () => {
+  await showFirst(sameSuffix);
+  expect(screen.getAllByText('111111')).toHaveLength(2);
+  for (const [compensationPoints, netPoints, expected] of [
+    ['-10', '40', '−۱۰'],
+    ['-50', '0', '−۵۰'],
+  ] as const) {
+    reply({
+      source: 'FIXTURE',
+      statement: { originalPoints: '50', compensationPoints, netPoints },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: /به‌روزرسانی صورت‌حساب برای سفارش ردیف ۲/ }),
+    );
+    expect(screen.getByText(more)).toBeDisabled();
+    expect(screen.queryByText('۵۰')).toBeNull();
+    expect(await screen.findByText(expected)).toBeInTheDocument();
+    expect(screen.getByText('−۴')).toBeInTheDocument();
+  }
+  expect(screen.getByText('۰')).toBeInTheDocument();
+  expect(screen.queryByText('۴۰')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(3);
+  for (const [call] of gateway.mock.calls.slice(1)) {
+    expect(call.path).toBe('/v1/rewards/me/purchase/statement');
+    expect(call.method).toBe('POST');
+    expect(call.body).toEqual({ orderId: otherId });
+    expect(call.idempotencyKey).toBeUndefined();
+    expect(credentialHeaders(call.credential)).toEqual({
+      authorization: 'Bearer ' + member().accessToken,
+      'x-organization-id': 'ORG-A',
+    });
+  }
+  for (const id of [orderId, otherId]) expect(document.body.innerHTML).not.toContain(id);
+});
+
+it.each([
+  [401, 'UNAUTHENTICATED'],
+  [403, 'FORBIDDEN'],
+] as const)('clears every row on a denied retry (%i)', async (status, code) => {
+  await showFirst(sameSuffix);
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getAllByText(refresh)[0]!);
+  const retry = await screen.findByText('تلاش دوباره');
+  expect(screen.queryByText('−۴')).toBeNull();
+  expect(screen.getByText('۴۹')).toBeInTheDocument();
+  gateway.mockRejectedValueOnce(
+    new GatewayRequestError(status, 'test', { code, message: orderId }),
+  );
+  fireEvent.click(retry);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(document.body.innerHTML).not.toContain(orderId);
+  expect(gateway.mock.calls.slice(1).map(([call]) => [call.path, call.body])).toEqual(
+    Array(2).fill(['/v1/rewards/me/purchase/statement', { orderId }]),
+  );
+});
+
+it('removes expired history without dispatching a statement read', async () => {
+  await showFirst();
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+  fireEvent.click(screen.getByText(refresh));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/معتبر نیست/);
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.getByText('نمایش از ابتدا')).toBeEnabled();
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it('never substitutes zero or old totals when the owner no longer returns a statement', async () => {
+  await showFirst();
+  reply({ source: 'FIXTURE', statement: null });
+  fireEvent.click(screen.getByText(refresh));
+  await screen.findByText(/پیدا نشد/);
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+});
+
+async function historyLinks(): Promise<{ ref: string; next: string }> {
+  reply(first);
+  const page = await readPurchaseHistory(request());
+  if (page.kind !== 'page' || !page.next || !page.items[0])
+    throw new Error('Expected history links');
+  return { ref: page.items[0].refreshRef, next: page.next };
+}
+
+function refreshForm(ref: string, owner = member()): FormData {
+  const form = request(owner);
+  form.set('refreshRef', ref);
+  return form;
+}
+
+it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fields', async () => {
+  const { ref, next } = await historyLinks();
+  const body = Buffer.from(ref.split('.')[0]!, 'base64url').toString();
+  expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+  expect(body).not.toContain(orderId);
+  expect(await readPurchaseHistory(request(member(), ref))).toEqual({ kind: 'stale' });
+  for (const token of [orderId, next, ref + 'x']) {
+    expect(await submitPurchaseStatementRefresh(refreshForm(token))).toEqual({ kind: 'invalid' });
+  }
+  const repeated = refreshForm(ref);
+  repeated.append('refreshRef', ref);
+  expect(await submitPurchaseStatementRefresh(repeated)).toEqual({ kind: 'invalid' });
+  for (const field of [
+    CSRF_FIELD,
+    SUBMISSION_FIELD,
+    'orderId',
+    'organizationId',
+    'userId',
+    'continuation',
+  ]) {
+    const form = refreshForm(ref);
+    form.set(field, orderId);
+    expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+  }
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  member('ORG-B'),
+  member('ORG-A', ['DRIVER'], 'USR-B'),
+  { ...member(), csrfToken: 'new-session' },
+])('rejects a row in another tenant, actor or session with a fresh form (#%#)', async (other) => {
+  const { ref } = await historyLinks();
+  session.mockResolvedValue(other);
+  expect(await submitPurchaseStatementRefresh(refreshForm(ref, other))).toEqual({
+    kind: 'invalid',
+  });
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)('clears history on %s', async (reason) => {
+  await showFirst();
+  session.mockResolvedValueOnce(null);
+  jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
+  fireEvent.click(screen.getByText(refresh));
+  expect(await screen.findByRole('alert')).toHaveTextContent(SESSION_REFUSAL_MESSAGES[reason]);
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it('rechecks the fixture and current role on refresh', async () => {
+  const { ref } = await historyLinks();
+  const form = refreshForm(ref);
+  delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+  expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+  process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+  session.mockResolvedValueOnce(member('ORG-A', ['DRIVER', 'AUDITOR']));
+  expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+  expect(gateway).toHaveBeenCalledTimes(1);
 });
