@@ -1,6 +1,6 @@
 import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
-import { formatJalaliDateTime, formatMoney } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import type { PaymentPage } from '@/server/payment-intents';
 import type { ReadResult } from '@/server/wallet';
@@ -17,7 +17,8 @@ import {
 } from '@/ui';
 
 const HISTORY = '/wallet#payment-history';
-const labels: Record<PaymentPage['items'][number]['progress'], string> = {
+type Progress = PaymentPage['items'][number]['progress'];
+const labels: Record<Progress, string> = {
   CREATED: 'درخواست افزایش موجودی ثبت شد',
   AUTHORIZED: 'در انتظار تعیین نتیجهٔ پرداخت',
   CAPTURED: 'موجودی افزایش یافت',
@@ -28,6 +29,39 @@ const labels: Record<PaymentPage['items'][number]['progress'], string> = {
   REFUND_DECLINED_RELEASE_PENDING: 'بازپرداخت رد شد و مبلغ هنوز آزاد نشده است',
   REFUNDED: 'بازپرداخت تکمیل شد',
 };
+
+function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
+  function count(...states: Progress[]): number {
+    return items.filter(({ progress }) => states.includes(progress)).length;
+  }
+
+  const groups = [
+    // ADR-064: both states await a definitive provider outcome. Keep their row labels distinct.
+    ['در انتظار نتیجهٔ قطعی از ارائه‌دهنده', count('REFUND_REQUESTED', 'REFUND_UNKNOWN')],
+    ['در انتظار ثبت سند برگشت در دفتر کل', count('REFUNDED_NOT_REVERSED')],
+    ['در انتظار آزادسازی مبلغ مسدودشده', count('REFUND_DECLINED_RELEASE_PENDING')],
+  ] as const;
+
+  return (
+    <div dir="rtl" className="space-y-2">
+      <h3 className="font-semibold">بازپرداخت‌های ناتمام این صفحه</h3>
+      <p className="text-sm text-content-muted">
+        این تعداد فقط مربوط به ردیف‌های همین صفحه است و کل سوابق کیف پول را پوشش نمی‌دهد.
+      </p>
+      <dl className="grid gap-2 text-sm lg:grid-cols-3">
+        {groups.map(([label, total]) => (
+          <div
+            key={label}
+            className="flex items-center justify-between gap-2 rounded-lg border border-border p-3"
+          >
+            <dt>{label}</dt>
+            <dd className="font-semibold">{toPersianDigits(String(total))}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
 
 function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
   switch (result.kind) {
@@ -118,6 +152,7 @@ export function PaymentHistory({
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
+      {page && page.items.length > 0 && <RefundSummary items={page.items} />}
       <Rows result={result} />
       {page?.cursor || page?.nextCursor ? (
         <nav className="flex flex-wrap gap-2" aria-label="صفحه‌های سوابق افزایش موجودی">
