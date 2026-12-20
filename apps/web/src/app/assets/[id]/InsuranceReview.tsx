@@ -286,7 +286,7 @@ const CEILINGS = [
   ['premium', 'سقف حق بیمه (ریال)'],
   ['deductible', 'سقف فرانشیز (ریال)'],
 ] as const;
-type Limits = Record<(typeof CEILINGS)[number][0], string>;
+type Limits = Record<(typeof CEILINGS)[number][0], string> & { fromPolicy?: boolean };
 const EMPTY_LIMITS: Limits = { premium: '', deductible: '' };
 const MAX_CEILING_LENGTH = formatMoney(MAX_AMOUNT_MINOR, undefined, { withLabel: false }).length;
 type Comparison = {
@@ -339,12 +339,14 @@ function OfferCeilings({
   limits,
   comparison,
   samples,
+  recordedPremium = null,
   onChange,
   disabled,
 }: {
   limits: Limits;
   comparison: Comparison;
   samples: Labels;
+  recordedPremium?: string | null;
   onChange: (limits: Limits) => void;
   disabled?: boolean;
 }): ReactElement {
@@ -355,6 +357,25 @@ function OfferCeilings({
       <p className="text-content-muted">
         مبلغ برابر با سقف هم پذیرفته می‌شود. برای برداشتن هر محدودیت، کادر آن را خالی بگذارید.
       </p>
+      {recordedPremium !== null && (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => onChange({ ...limits, premium: recordedPremium, fromPolicy: true })}
+          >
+            استفاده از حق بیمهٔ فعلی به‌عنوان سقف
+          </Button>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={!limits.premium}
+            onClick={() => onChange({ ...limits, premium: '', fromPolicy: false })}
+          >
+            پاک کردن سقف حق بیمه
+          </Button>
+        </div>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         {CEILINGS.map(([key, label]) => (
           <Field
@@ -375,7 +396,13 @@ function OfferCeilings({
                 autoComplete="off"
                 dir="ltr"
                 value={limits[key]}
-                onChange={(event) => onChange({ ...limits, [key]: event.target.value })}
+                onChange={(event) =>
+                  onChange({
+                    ...limits,
+                    [key]: event.target.value,
+                    fromPolicy: key === 'deductible' && limits.fromPolicy === true,
+                  })
+                }
               />
             )}
           </Field>
@@ -450,7 +477,8 @@ export function ReadOnlyOfferCeilings({
 type Selection = {
   picked: keyof Labels | undefined;
   revision: number;
-  limits: Limits;
+  // Only an untouched renewal may use the initial default offer.
+  limits: Limits | undefined;
   focus: boolean;
 };
 type SelectionChange = Selection['picked'] | Limits;
@@ -465,7 +493,9 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
     () => false,
   );
   if (props.review.recoveryKey && !hydrated) return <p dir="rtl">در حال بررسی درخواست قبلی…</p>;
-  return <ScopedReview key={props.review.recoveryKey} {...props} />;
+  const { recoveryKey, assetId, renewalPolicyId } = props.review;
+  const scope = JSON.stringify([recoveryKey, assetId, renewalPolicyId]);
+  return <ScopedReview key={scope} {...props} />;
 }
 
 function ScopedReview(props: ReviewProps): ReactElement {
@@ -475,8 +505,13 @@ function ScopedReview(props: ReviewProps): ReactElement {
       typeof change === 'object'
         ? { ...current, limits: change, picked: undefined, focus: false }
         : { ...current, picked: change, revision: current.revision + 1, focus: true },
-    { picked: undefined, revision: 0, limits: EMPTY_LIMITS, focus: false },
+    { picked: undefined, revision: 0, limits: undefined, focus: false },
   );
+  // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
+  const { limits } = selection;
+  if (limits?.fromPolicy && limits.premium !== props.review.preview?.current.premiumMinor) {
+    select({ premium: '', deductible: limits.deductible });
+  }
   return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
 }
 
@@ -1281,9 +1316,9 @@ function OfferReview({
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
   const quote = renewal ? preview : newSale;
-  const comparison = compareOffers(quote?.offers, limits);
+  const comparison = compareOffers(quote?.offers, limits ?? EMPTY_LIMITS);
   const choices = comparison.matches.filter((id) => review.tokens[id]);
-  const explicit = requireSelection || (renewal && comparison.active);
+  const explicit = requireSelection || (renewal && limits !== undefined);
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const selected = reopened
     ? state.sample
@@ -1349,7 +1384,8 @@ function OfferReview({
         !reviewed &&
         (choices.length > 0 || comparison.active) && (
           <OfferCeilings
-            limits={limits}
+            limits={limits ?? EMPTY_LIMITS}
+            recordedPremium={renewal ? (preview?.current.premiumMinor ?? null) : null}
             comparison={comparison}
             samples={samples}
             onChange={select}
