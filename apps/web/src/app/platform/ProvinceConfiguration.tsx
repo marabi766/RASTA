@@ -9,6 +9,7 @@ import type { ReactElement } from 'react';
 
 import { provinceProfile } from '@/server/province';
 import { StatusBadge } from '@/ui';
+import { ProvinceBackup } from './ProvinceBackup';
 import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
 
 const labels: Record<ProvinceModule, string> = {
@@ -102,6 +103,13 @@ export function ProvinceConfiguration(): ReactElement {
           </div>
         ))}
       </div>
+      <ProvinceBackup
+        source={source}
+        services={[...provinceServices(profile)].sort().map((service) => ({
+          service,
+          label: serviceLabels[service],
+        }))}
+      />
     </ProvincePlanner>
   );
 }
