@@ -50,8 +50,7 @@ export function isPurchaseDiscrepancy(value: unknown): value is PurchaseDiscrepa
 }
 
 const purchaseTrigger = 'ORDER_COMPLETED';
-// Settlement evidence belongs to the requested grant. Validate it at the boundary
-// without projecting it into the points view or changing the member's balance.
+// Only an applied reversal can coexist with a separate pending case.
 const purchaseReversal = z.union([
   z.strictObject({ status: z.literal('PENDING'), hasPendingCase: z.literal(true) }),
   z.strictObject({ status: z.literal('REJECTED'), hasPendingCase: z.literal(false) }),
@@ -127,6 +126,7 @@ function purchaseRuleToken(session: WebSession, grantId: string): string {
 
 export interface PurchaseGroup {
   readonly detailToken?: string;
+  readonly reversal?: z.infer<typeof purchaseReversal>;
   readonly outstandingRuleCount?: number;
   readonly outstandingPoints?: number;
   subtotal: number;
@@ -519,6 +519,7 @@ export async function fetchMyRewards(
         purchaseGroups: [
           {
             subtotal: grossPoints,
+            reversal: result.data.reversal,
             outstandingRuleCount,
             outstandingPoints,
             grants: grants.map(
