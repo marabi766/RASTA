@@ -17,7 +17,14 @@ interface Evidence {
   calculatedAt: Date;
   eligibleSampleCount: number;
   coverageBp: number;
+  /** Combined ADR-052 §8 ordering, retained for existing private readers. */
   sourceEventIds: string[];
+  provenance: {
+    kind: 'PRIVATE_REPLAY';
+    organizationId: string;
+    performanceEventIds: string[];
+    concludedOutcomeEventIds: string[];
+  };
 }
 
 /** Private replay only. Source IDs must never enter a directory or public DTO. */
@@ -130,7 +137,7 @@ export function replayPerformance(
     fact.occurredAt >= windowStart && fact.occurredAt < windowEnd;
   const facts = events.filter(inWindow);
   // Each store enforces uniqueness separately. Cross-store collisions break provenance.
-  const sourceIds = new Set<string>();
+  const completionIds = new Set<string>();
   for (const conclusion of completions.filter(inWindow)) {
     if (
       conclusion.outcomeKind !== 'ORDER' ||
@@ -138,11 +145,14 @@ export function replayPerformance(
       orders.has(conclusion.outcomeKey)
     )
       return incompatible;
-    if (sourceIds.has(conclusion.sourceEventId) || concludedOutcomeProblems(conclusion).length)
+    if (completionIds.has(conclusion.sourceEventId) || concludedOutcomeProblems(conclusion).length)
       return incompatible;
-    sourceIds.add(conclusion.sourceEventId);
+    completionIds.add(conclusion.sourceEventId);
     orders.set(conclusion.outcomeKey, { conclusion, disputes: new Map() });
   }
+  // Classify by the store read, never by a prefix or the presence of a
+  // component. Cancellations conclude orders but live in performance_event.
+  const sourceIds = new Set(completionIds);
   for (const event of facts) {
     if (
       event.outcomeKind !== 'ORDER' ||
@@ -207,7 +217,8 @@ export function replayPerformance(
     (sum, weight) => sum + (totals.has(weight.component) ? weight.weightBp : 0),
     0,
   );
-  const evidence = {
+  const sourceEventIds = sources.sort(compareFacts).map((fact) => fact.sourceEventId);
+  const evidence: Evidence = {
     formulaVersionId: formula.id,
     formulaVersion: formula.formulaVersion,
     windowStart,
@@ -215,7 +226,13 @@ export function replayPerformance(
     calculatedAt: windowEnd,
     eligibleSampleCount: orders.size,
     coverageBp,
-    sourceEventIds: sources.sort(compareFacts).map((fact) => fact.sourceEventId),
+    sourceEventIds,
+    provenance: {
+      kind: 'PRIVATE_REPLAY',
+      organizationId,
+      performanceEventIds: sourceEventIds.filter((id) => !completionIds.has(id)),
+      concludedOutcomeEventIds: sourceEventIds.filter((id) => completionIds.has(id)),
+    },
   };
   if (orders.size < formula.minSampleCount)
     return { ...evidence, status: 'UNAVAILABLE', reason: 'INSUFFICIENT_DATA' };

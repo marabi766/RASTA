@@ -179,6 +179,12 @@ describe('snapshot database transaction clock', () => {
         calculatedAt: expect.any(Date),
         components: expect.arrayContaining(components),
         sourceEvents: sourceEventIds.map((sourceEventId) => ({ sourceEventId })),
+        provenance: {
+          kind: 'LEGACY_EVENT_ONLY',
+          organizationId: input.organizationId,
+          performanceEventIds: sourceEventIds,
+          concludedOutcomeEventIds: null,
+        },
       });
       expect(stored?.components).toHaveLength(components.length);
     });
