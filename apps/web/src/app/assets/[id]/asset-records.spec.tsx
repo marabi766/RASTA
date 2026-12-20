@@ -462,6 +462,113 @@ describe('fixture comparison', () => {
     const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
     const matched = another(1, { verification: { ...fixture, result: 'MATCH' } });
 
+    describe('recorded third-party coverage at expiry', () => {
+      const label = 'پوشش شخص ثالث پس از انقضا در سوابق قابل مشاهده';
+      const next = another(2, {
+        validFrom: '2027-01-10T20:30:00.000Z',
+        validTo: '2028-01-10T20:30:00Z',
+        renewalEligible: false,
+        premiumMinor: null,
+        insuredValueMinor: null,
+      });
+      const current = {
+        ...matched,
+        renewalEligible: false,
+        premiumMinor: null,
+        insuredValueMinor: null,
+      };
+      const history = () => within(screen.getByTestId('policy-list'));
+
+      it.each([
+        [next.validFrom, 'از لحظهٔ انقضا'],
+        ['2027-01-10T20:29:59.999Z', 'هم‌پوشانی دوره‌ها'],
+      ])(
+        'shows continuity for a period starting at %s without granting renewal',
+        (validFrom, wording) => {
+          render(
+            <AssetRecords
+              now={NOW}
+              inspections={ok([])}
+              quoteLinks={quoteLinks}
+              renewal={null}
+              policies={ok([current, { ...next, validFrom }])}
+            />,
+          );
+          const detail = history().getByText(label).nextElementSibling!;
+          expect(detail).toHaveTextContent(wording);
+          expect(detail).toHaveTextContent('پوشش ثبت‌شده');
+          expect(detail).toHaveTextContent('بدون وقفه');
+          expect(detail.closest('li')).toHaveTextContent('تأیید نشده است');
+          expect(history().queryByText(/ریال/)).toBeNull();
+          expect(history().queryByRole('link')).toBeNull();
+        },
+      );
+
+      it('uses the earliest later start in unsorted history and keeps the eligible link pinned', () => {
+        const delayed = { ...next, validFrom: '2027-01-11T21:35:00Z' };
+        const rows = [
+          another(3, { validFrom: '2027-03-01T00:00:00Z', validTo: '2028-03-01T00:00:00Z' }),
+          { ...next, id: 'INS-CANCELLED', status: 'CANCELLED' as const },
+          { ...next, id: 'INS-EXPIRED', status: 'EXPIRED' as const },
+          { ...next, id: 'INS-OTHER', coverage: 'COMPREHENSIVE' },
+          { ...next, id: 'INS-EMPTY', validTo: next.validFrom },
+          delayed,
+          renewal,
+        ];
+        render(
+          <AssetRecords
+            now={NOW}
+            inspections={ok([])}
+            policies={ok(rows)}
+            quoteLinks={quoteLinks}
+            renewal={null}
+          />,
+        );
+        const detail = history().getByText(label).nextElementSibling!;
+        expect(detail).toHaveTextContent('فاصله تا شروع بیمه‌نامهٔ بعدی');
+        expect(detail).toHaveTextContent('۱ روز و ۱ ساعت و ۵ دقیقه');
+        expect(detail).toHaveTextContent(formatJalaliDateTime(delayed.validFrom));
+        expect(Array.from(detail.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+          next.validFrom,
+          new Date(delayed.validFrom).toISOString(),
+        ]);
+        fireEvent.click(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' }));
+        const ready = within(
+          screen.getByRole('list', { name: 'تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا' }),
+        );
+        expect(ready.getByText(label).nextElementSibling).toHaveTextContent(detail.textContent!);
+        expect(ready.getByRole('link')).toHaveAttribute(
+          'href',
+          `/assets/AST-TEST?renewalPolicyId=${renewal.id}&ctx=pinned#insurance-quotes`,
+        );
+      });
+
+      it('keeps a sub-minute gap visible and drops it with the previous organization’s records', () => {
+        const delayed = { ...next, validFrom: '2027-01-10T20:30:00.001Z' };
+        const tied = another(3, { validTo: next.validFrom, renewalEligible: false });
+        const props = { now: NOW, inspections: ok([]), quoteLinks, renewal: null };
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([current, delayed, tied])} />,
+        );
+        for (const term of history().getAllByText(label)) {
+          expect(term.nextElementSibling).toHaveTextContent('فاصله');
+          expect(term.nextElementSibling).toHaveTextContent('٫۰۰۱');
+        }
+        rerender(
+          <AssetRecords
+            {...props}
+            quoteLinks={{ ...quoteLinks, context: 'other-org' }}
+            policies={ok([tied, current])}
+          />,
+        );
+        expect(
+          history().getAllByText(/در این سوابق دوره‌ای پس از انقضا دیده نمی‌شود/),
+        ).toHaveLength(2);
+        expect(screen.queryByText(/٫۰۰۱/)).toBeNull();
+        expect(screen.queryByText(delayed.policyNumber)).toBeNull();
+      });
+    });
+
     describe('exact policy number lookup', () => {
       const later = another(2, {
         policyNumber: 'POL-007',
@@ -732,6 +839,10 @@ describe('fixture comparison', () => {
           expect(card.getByText(row.insurerName)).toBeVisible();
           expect(card.getByText('آغاز بازهٔ بررسی تمدید')).toBeVisible();
           expect(card.getByText('انقضای بیمه‌نامه')).toBeVisible();
+          expect(card.getByText('تأیید نشده است')).toBeVisible();
+          expect(rows[index]).toHaveTextContent(
+            row === first ? 'دوره‌ای پس از انقضا دیده نمی‌شود' : 'هم‌پوشانی دوره‌ها',
+          );
           for (const instant of [row.renewalOpensAt!, row.validTo]) {
             expect(card.getByText(formatJalaliDateTime(instant)).closest('time')).toHaveAttribute(
               'datetime',

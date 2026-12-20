@@ -236,7 +236,57 @@ function PolicyTime({ instant }: { instant: string }): ReactNode {
 
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 
-function upcomingRenewals(policies: readonly InsurancePolicySummary[], now: Date): PolicyCard[] {
+/** For each expiry, find the earliest start among records ending strictly later. */
+function continuityByExpiry(
+  policies: readonly InsurancePolicySummary[],
+  now: Date,
+): ReadonlyMap<number, ReactNode> {
+  const periods = activeOverlaps(policies, 'THIRD_PARTY', now.getTime(), Infinity)
+    .map((policy) => ({ start: Date.parse(policy.validFrom), end: Date.parse(policy.validTo) }))
+    .sort((a, b) => b.end - a.end);
+  const continuity = new Map<number, ReactNode>();
+  let earliest: number | undefined;
+  for (const { start, end } of periods) {
+    // Freeze the answer before including any periods sharing this exclusive end.
+    if (!continuity.has(end)) {
+      continuity.set(end, <RecordedContinuity expiry={end} nextStart={earliest} />);
+    }
+    if (earliest === undefined || start < earliest) earliest = start;
+  }
+  return continuity;
+}
+
+function RecordedContinuity({
+  expiry,
+  nextStart,
+}: {
+  expiry: number;
+  nextStart: number | undefined;
+}): ReactNode {
+  // Visible history can span owners. Compare dates only, independently of renewal decisions.
+  return (
+    <Pair term="پوشش شخص ثالث پس از انقضا در سوابق قابل مشاهده">
+      {nextStart === undefined ? (
+        'در این سوابق دوره‌ای پس از انقضا دیده نمی‌شود.'
+      ) : nextStart > expiry ? (
+        <span dir="rtl">
+          فاصله تا شروع بیمه‌نامهٔ بعدی{' '}
+          <CoveragePeriod start={expiry} end={nextStart} showDuration />
+        </span>
+      ) : nextStart === expiry ? (
+        'پوشش ثبت‌شده بدون وقفه، از لحظهٔ انقضا ادامه دارد.'
+      ) : (
+        'پوشش ثبت‌شده به دلیل هم‌پوشانی دوره‌ها بدون وقفه ادامه دارد.'
+      )}
+    </Pair>
+  );
+}
+
+function upcomingRenewals(
+  policies: readonly InsurancePolicySummary[],
+  now: Date,
+  continuity: ReadonlyMap<number, ReactNode>,
+): PolicyCard[] {
   // Only the authorized list can supply a card. Passing the opening time never grants eligibility.
   return policies
     .filter(
@@ -276,6 +326,8 @@ function upcomingRenewals(policies: readonly InsurancePolicySummary[], now: Date
             <Pair term="انقضای بیمه‌نامه">
               <PolicyTime instant={policy.validTo} />
             </Pair>
+            {continuity.get(Date.parse(policy.validTo))}
+            <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
           </dl>
         </li>
       ),
@@ -303,6 +355,7 @@ function PolicyList({
       />
     );
   }
+  const continuity = continuityByExpiry(policies, now);
   // Count exactly the links this snapshot can offer, including a late rejection.
   const rows = policies.map((policy) => ({
     policy,
@@ -374,6 +427,9 @@ function PolicyList({
                 ) : null}
               </Pair>
             )}
+            {window === 'CURRENT' && policy.coverage === 'THIRD_PARTY'
+              ? continuity.get(Date.parse(policy.validTo))
+              : null}
             <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
             {policy.verification ? (
               <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
@@ -426,7 +482,10 @@ function PolicyList({
       history={policyItems(rows, 'history')}
       renewals={
         quoteLinks
-          ? { ready: policyItems(ready, 'ready'), upcoming: upcomingRenewals(policies, now) }
+          ? {
+              ready: policyItems(ready, 'ready'),
+              upcoming: upcomingRenewals(policies, now, continuity),
+            }
           : null
       }
       hasVerification={hasVerification}
