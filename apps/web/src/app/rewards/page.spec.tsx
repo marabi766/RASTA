@@ -796,6 +796,7 @@ describe('exact purchase lookup', () => {
       nextOutstandingCursor: rawCursor,
     });
     const first = await render(params);
+    expect(first).toContain('۱۴۰۵/۰۱/۱۵ ۱۳:۳۰</time> به وقت تهران');
     const outstandingCursor = first.match(/outstandingCursor=([\w.-]+)/)?.[1];
     if (!outstandingCursor) throw new Error('Missing older evaluations link');
     expect(first).not.toContain(rawCursor);
@@ -865,6 +866,78 @@ describe('exact purchase lookup', () => {
     });
     return form;
   }
+
+  it('links to the first actionable oldest purchase across posting states and equivalent instants', async () => {
+    const older = await olderHistory();
+    const evaluatedAt = '2026-03-31T21:30:00.000Z';
+    answer({
+      balance,
+      rewards: [purchaseGrant],
+      purchaseSummary: singlePurchase,
+      outstandingSummary: {
+        ...owner,
+        triggerEvent: purchaseGrant.triggerEvent,
+        orderCount: 9,
+        outstandingPoints: null,
+      },
+      outstandingPurchases: [
+        { ...pendingPurchase, evaluatedAt: '2026-03-31T21:30:00.001Z', evaluationRef },
+        { ...pendingPurchase, evaluatedAt },
+        {
+          ...pendingPurchase,
+          evaluatedAt: '2026-04-01T01:00:00.000+03:30',
+          matchedGrantId: purchaseGrant.id,
+        },
+        { ...pendingPurchase, evaluatedAt, evaluationRef: 'b'.repeat(64) },
+      ],
+    });
+    const html = await render(older);
+    expect(html).toMatch(/تعداد خریدهای با امتیاز ثبت‌نشده.*?>۹<\/dd>/);
+    expect(html).toContain('نامشخص');
+    expect(html.match(/قدیمی‌ترین ارزیابی خرید در این صفحه/g)).toHaveLength(1);
+    expect(html).toContain('۱۴۰۵/۰۱/۱۲ ۰۱:۰۰</time> به وقت تهران');
+    const shortcut = purchaseFilterQuery(html, 'مشاهدهٔ امتیازهای ثبت‌شدهٔ این خرید');
+    expect(shortcut).toEqual({ ...older, detail: expect.any(String) });
+    expect(shortcut).toEqual(purchaseFilterQuery(html, 'امتیازهای ثبت‌شدهٔ این خرید'));
+    expectNotDisclosed(html, [purchaseGrant.id, rawCursor, evaluationRef, orderId]);
+  });
+
+  it('reuses the oldest row form on a filtered continuation and keeps its scope on retry', async () => {
+    const older = await olderHistory('unposted');
+    const evaluatedAt = '2026-03-31T21:30:00.000Z';
+    const rows = [
+      { ...pendingPurchase, evaluationRef: 'b'.repeat(64) },
+      { ...pendingPurchase, evaluatedAt, evaluationRef },
+      { ...pendingPurchase, evaluatedAt, evaluationRef: 'c'.repeat(64) },
+    ];
+    answer({ ...emptyHistory, outstandingPurchases: rows });
+    const html = await render(older);
+    expect(html).toContain('۱۴۰۵/۰۱/۱۲ ۰۱:۰۰</time> به وقت تهران');
+    expect(html.match(/name="recheck"/g)).toHaveLength(rows.length);
+    expect(html).toContain('form="oldest-outstanding-recheck"');
+    const forms = html.match(/<form\b[^>]*id="oldest-outstanding-recheck"[^>]*>[\s\S]*?<\/form>/g);
+    expect(forms).toHaveLength(1);
+    const form = renderedRecheck(forms?.[0] ?? '');
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const failed = await submit(form);
+    expect(Object.fromEntries(failed.searchParams)).toEqual({ ...older, lookup: 'unavailable' });
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: purchaseGrant.id }));
+    const retried = await submit(form);
+    expect(Object.fromEntries(retried.searchParams)).toEqual({
+      ...older,
+      detail: expect.any(String),
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init?.body).toBe(JSON.stringify({ evaluationRef, evaluatedAt }));
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+    expectNotDisclosed(
+      [html, failed.href, retried.href],
+      [rawCursor, evaluationRef, purchaseGrant.id],
+    );
+  });
 
   it('reads a second posting on replayable partial rechecks and keeps the outstanding page', async () => {
     const older = await olderHistory();
@@ -1054,6 +1127,7 @@ describe('exact purchase lookup', () => {
         rawCursor,
     );
     expect(empty).toContain('در این صفحه خریدی با وضعیت انتخاب‌شده وجود ندارد.');
+    expect(empty).not.toMatch(/قدیمی‌ترین ارزیابی خرید|oldest-outstanding-recheck/);
     expect(empty).toMatch(/تعداد خریدهای با امتیاز ثبت‌نشده.*?>۱<\/dd>/);
     expect(empty).not.toContain('name="recheck"');
     for (const outstandingStatus of [undefined, 'unposted', 'partial']) {
@@ -2544,6 +2618,8 @@ it('shows grantless evaluations without an order ID and counts only points poste
   const empty = await render(query);
   expect(empty).toContain('۲ قاعده بدون امتیاز ثبت‌شده');
   expect(empty).toContain(pendingPurchase.evaluatedAt);
+  expect(empty).toContain('بررسی دوباره برای این خرید در دسترس نیست.');
+  expect(empty).not.toContain('oldest-outstanding-recheck');
   expect(empty).toContain('برای این ارزیابی هنوز امتیازی ثبت نشده است.');
   expect(empty).not.toMatch(/موجودی فعلی امتیازهای من|detail=|private-|name="recheck"/);
   expect(String(gateway.mock.calls[0]?.[0])).toBe(purchasesUrl);
