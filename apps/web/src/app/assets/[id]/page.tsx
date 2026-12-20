@@ -355,23 +355,19 @@ export default async function AssetDossierPage({
             inspections={inspections}
             now={now}
             policyForm={
-              insuranceEnabled && recordForms && policies ? (
+              insuranceEnabled && recordForms && policies?.kind === 'OK' ? (
                 <RecordPolicyForm
                   assetId={id}
                   documents={policyDocumentOptions(result.data.documents)}
-                  policies={
-                    policies.kind === 'OK'
-                      ? policies.data.map(
-                          ({ policyNumber, insurerName, coverage, validFrom, validTo }) => ({
-                            policyNumber,
-                            insurerName,
-                            coverage,
-                            validFrom,
-                            validTo,
-                          }),
-                        )
-                      : []
-                  }
+                  policies={policies.data.map(
+                    ({ policyNumber, insurerName, coverage, validFrom, validTo }) => ({
+                      policyNumber,
+                      insurerName,
+                      coverage,
+                      validFrom,
+                      validTo,
+                    }),
+                  )}
                   csrfToken={session.csrfToken}
                   submissionId={mintSubmissionId(session)}
                   baseline={sealAssetRecordBaseline(session, { assetId: id, record: 'policy' })}
