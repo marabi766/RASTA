@@ -22,7 +22,12 @@ import type { SubmitClaimDto } from '../asset/dto';
 
 const DEH1 = 'ORG-DEH-0001';
 const ASSET_ID = 'AST_01JASSET0000000000000001';
-const POLICY_ID = 'INS_01JPOLICY000000000000001';
+const POLICY_ID = 'INS-SEED-ORIGINAL';
+const SUCCESSOR_ID = 'INS-SEED-SUCCESSOR';
+const simulatedReceipt = {
+  status: 'SIMULATED',
+  reference: 'SIM-00000000-0000-4000-8000-000000000001',
+};
 const CLAIM_ID = 'CLM_01JCLAIM0000000000000001';
 const scope = { organizationId: DEH1, assetId: ASSET_ID, claimId: CLAIM_ID };
 const day = 86_400_000;
@@ -95,6 +100,8 @@ function claimRow(overrides: Partial<ClaimRow> = {}): ClaimRow {
 
 interface Harness {
   service: ClaimService;
+  policyRead: jest.Mock;
+  documentRead: jest.Mock;
   lockedPolicyRead: jest.Mock;
   lockAsset: jest.Mock;
   createClaim: jest.Mock;
@@ -146,9 +153,9 @@ function harness(
     validTo: new Date(Date.now() + 200 * day),
   };
   // Return even a substituted row, independently of the query predicates.
-  const lockedPolicyRead = jest.fn(async () =>
-    options.policy === null ? null : { ...initialPolicy, ...options.policy },
-  );
+  const readPolicy = async () =>
+    options.policy === null ? null : { ...initialPolicy, ...options.policy };
+  const lockedPolicyRead = jest.fn(readPolicy);
   const lockAsset = jest.fn(async () =>
     options.lockedGeneration === null
       ? null
@@ -208,7 +215,7 @@ function harness(
     insuranceClaim,
     insuranceClaimDocument,
     $queryRaw: jest.fn(async () => []),
-    insurancePolicy: { findFirst: jest.fn(async () => initialPolicy) },
+    insurancePolicy: { findFirst: jest.fn(readPolicy) },
     assetTimelineEntry: { findMany: jest.fn(async () => options.history ?? []) },
   };
 
@@ -264,6 +271,8 @@ function harness(
       options.authority ?? authority,
       options.attachment,
     ),
+    policyRead: client.insurancePolicy.findFirst,
+    documentRead: insuranceClaimDocument.findMany,
     lockedPolicyRead,
     lockAsset,
     createClaim: insuranceClaim.create,
@@ -343,6 +352,7 @@ describe('ClaimService', () => {
       expect(h.lockAsset).toHaveBeenCalledWith(expect.anything(), ASSET_ID, DEH1, 'SHARE');
       expect(h.lockedPolicyRead).toHaveBeenCalledWith({
         where: { id: POLICY_ID, assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
+        select: expect.objectContaining({ validFrom: true, validTo: true }),
       });
       expect(h.lockAsset.mock.invocationCallOrder[0]).toBeLessThan(
         h.lockedPolicyRead.mock.invocationCallOrder[0]!,
@@ -432,6 +442,7 @@ describe('ClaimService', () => {
 
     it.each([
       ['missing', null],
+      ['simulated renewal', simulatedReceipt],
       ['different ID', { id: 'INS_OTHER' }],
       ['different asset', { assetId: 'AST_OTHER' }],
       ['different tenant', { organizationId: 'ORG_OTHER', status: 'CANCELLED' }],
@@ -994,6 +1005,112 @@ describe('ClaimService', () => {
       createdBy: 'USR_1',
     };
 
+    it('keeps the filed term and its authorized evidence when a successor is recorded', async () => {
+      const original = {
+        ...asset,
+        id: POLICY_ID,
+        assetId: ASSET_ID,
+        status: 'ACTIVE',
+        validFrom: new Date('2024-01-01T00:00:00.000Z'),
+        validTo: new Date('2024-12-31T23:59:59.999Z'),
+        premiumMinor: 9007199254740993n,
+        documentId: 'DOC_POLICY',
+      };
+      const policies = [original];
+      const lines: Record<string, unknown>[] = [];
+      const h = harness({ claim: null, policy: original, history: lines });
+      h.policyRead.mockImplementation(
+        async ({ where }: { where: { id: string } }) =>
+          policies.find((row) => row.id === where.id) ?? null,
+      );
+      const incidentAt = original.validTo.toISOString();
+      const claim = await run(() => h.service.submitClaim(ASSET_ID, { ...SUBMISSION, incidentAt }));
+      lines.push(h.appended[0]!);
+      const evidence = { documentId: 'DOC_01JDOCUMENT00000000000001' };
+      const attached = await run(() => h.service.attachDocument(ASSET_ID, claim.id, evidence));
+      expect(h.assertDocumentIsTheirs).toHaveBeenCalledWith(DEH1, ASSET_ID, evidence.documentId);
+      const read = () => run(() => h.service.getClaim(ASSET_ID, claim.id));
+      const before = await read();
+      expect(before).toEqual({
+        ...claim,
+        coveragePeriod: { validFrom: original.validFrom.toISOString(), validTo: incidentAt },
+        documents: [attached],
+        history: [expect.objectContaining({ status: 'SUBMITTED' })],
+      });
+
+      policies.unshift({
+        ...original,
+        id: SUCCESSOR_ID,
+        validFrom: new Date('2025-01-01T00:00:00.000Z'),
+        validTo: new Date('2025-12-31T23:59:59.999Z'),
+        documentId: 'DOC_SUCCESSOR',
+      });
+      original.status = 'EXPIRED';
+      expect(await read()).toEqual(before);
+      expect(h.policyRead).toHaveBeenLastCalledWith({
+        where: { id: POLICY_ID, assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
+        select: expect.objectContaining({ validFrom: true, validTo: true }),
+      });
+      expect(h.documentRead).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { organizationId: DEH1, assetId: ASSET_ID, claimId: claim.id },
+        }),
+      );
+      expect(await run(() => h.service.attachDocument(ASSET_ID, claim.id, evidence))).toEqual(
+        attached,
+      );
+      expect(h.documents).toHaveLength(1);
+      h.documents.push({ ...document, claimId: claim.id, assetId: 'AST_OTHER' });
+      await expect(read()).rejects.toMatchObject(missing);
+      expect(h.enqueued).toHaveLength(2);
+      expect(h.appended).toHaveLength(2);
+    });
+
+    it.each([
+      null,
+      ...foreign,
+      { id: SUCCESSOR_ID },
+      { deletedAt: new Date() },
+      { status: 'CANCELLED' },
+      simulatedReceipt,
+      { validFrom: new Date(NaN) },
+      { validFrom: new Date('2024-01-01T00:00:00.001Z') },
+      { validTo: new Date('2023-12-31T23:59:59.999Z') },
+    ])(
+      'conceals the claim before evidence reads without its covering record %#',
+      async (override) => {
+        const h = harness({
+          claim: claimRow({ incidentAt: new Date('2024-01-01T00:00:00.000Z') }),
+          policy: override && {
+            validFrom: new Date('2023-01-01T00:00:00.000Z'),
+            validTo: new Date('2025-01-01T00:00:00.000Z'),
+            ...override,
+          },
+        });
+        await expect(run(() => h.service.getClaim(ASSET_ID, CLAIM_ID))).rejects.toMatchObject(
+          missing,
+        );
+        expect(h.documentRead).not.toHaveBeenCalled();
+      },
+    );
+
+    it('never resolves a simulated renewal reference as a policy', async () => {
+      const policyId = simulatedReceipt.reference;
+      const h = harness({ claim: claimRow({ policyId }), policy: { id: policyId } });
+      await expect(run(() => h.service.getClaim(ASSET_ID, CLAIM_ID))).rejects.toMatchObject(
+        missing,
+      );
+      expect(h.policyRead).not.toHaveBeenCalled();
+      expect(h.documentRead).not.toHaveBeenCalled();
+      await expect(
+        run(() => h.service.submitClaim(ASSET_ID, { ...SUBMISSION, policyId })),
+      ).rejects.toMatchObject(missing);
+      expect(h.lockedPolicyRead).not.toHaveBeenCalled();
+      expect(h.createClaim).not.toHaveBeenCalled();
+      expect(h.enqueued).toEqual([]);
+      expect(h.appended).toEqual([]);
+    });
+
     it.each([{ id: 'AST_OTHER' }, { organizationId: 'ORG_OTHER' }, { deletedAt: new Date() }])(
       'hides claims for an invisible asset %#',
       async (override) => {
@@ -1031,6 +1148,8 @@ describe('ClaimService', () => {
       { category: 'DOCUMENT' },
       { sourceEventId: 'CLM_OTHER:SETTLED' },
       { detail: { ...detail, claimId: 'CLM_OTHER' } },
+      { detail: { ...detail, policyId: SUCCESSOR_ID } },
+      { detail: { ...detail, incidentAt: '2024-01-01T00:00:00.000Z' } },
       { detail: { ...detail, status: 'APPROVED' } },
       { detail: null },
     ])('rejects mixed history %#', async (override) => {
