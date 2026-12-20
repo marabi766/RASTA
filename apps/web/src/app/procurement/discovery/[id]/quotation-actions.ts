@@ -5,6 +5,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import {
   checkReceipt,
+  isQuotationCorrelationId,
   writeQuotation,
   type QuotationRefusal,
   type QuotationResult,
@@ -12,7 +13,6 @@ import {
 } from '@/server/rfq-quotation';
 import { isUnresolvedState } from '@/server/unconfirmed-retry';
 
-const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/;
 const RETRY_SEAL = /^[a-f0-9]{64}$/;
 type Unconfirmed = Extract<QuotationResult, { kind: 'UNCONFIRMED' }> & {
   seal?: string;
@@ -25,8 +25,7 @@ function unresolved(previous: unknown): Unconfirmed | null {
   const { correlationId, seal } = previous as { correlationId?: unknown; seal?: unknown };
   return {
     kind: 'UNCONFIRMED',
-    correlationId:
-      typeof correlationId === 'string' && CORRELATION_ID.test(correlationId) ? correlationId : '-',
+    correlationId: isQuotationCorrelationId(correlationId) ? correlationId : '-',
     ...(typeof seal === 'string' && RETRY_SEAL.test(seal) ? { seal } : {}),
   };
 }

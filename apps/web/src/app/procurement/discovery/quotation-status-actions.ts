@@ -36,7 +36,7 @@ export async function checkQuotationStatus(input: unknown): Promise<QuotationSta
     const detail = await fetchRfq(session, rfqId, 'SUPPLIER');
     if (detail.kind !== 'OK') return unavailable;
     const snapshot = await readQuotation(session, detail.data);
-    if (!snapshot) return unavailable;
+    if (!snapshot || 'kind' in snapshot) return unavailable;
     const { receipt } = snapshot;
     if (receipt === null) return { kind: 'ABSENT' };
     return receipt.status === 'SUBMITTED'

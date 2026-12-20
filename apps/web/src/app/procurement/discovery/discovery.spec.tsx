@@ -541,23 +541,28 @@ describe('RFQ detail', () => {
     };
     const detailPath = `/v1/rfqs/${rfq.id}`;
     const minePath = `${detailPath}/quotations/mine`;
+    let query: Record<string, string>;
 
     beforeEach(() => {
       jest.useFakeTimers({ now: Date.parse(rfq.issuedAt) });
+      query = { ctx: pageContext(supplier), side: 'SUPPLIER' };
       jest.mocked(currentSession).mockResolvedValue(supplier);
       mockRefresh.mockReset();
-      respond(published);
-      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
     });
     afterEach(() => {
       jest.useRealTimers();
     });
 
+    function failReceipt(error = new GatewayRequestError(503, 'COR-503')): void {
+      respond(published);
+      gateway.mockRejectedValueOnce(error);
+    }
+
     async function retry(expectedPaths: string[]): Promise<void> {
-      const query = { ctx: pageContext(supplier), side: 'SUPPLIER' };
       const { container, rerender } = render(await page(query));
       const competingBid = /QOT-2|ORG-C|private-note|درجه دو|987654321|۹۸۷٬۶۵۴٬۳۲۱/;
       expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
+      expect(screen.getByText('COR-503')).toBeInTheDocument();
       expect(container.querySelector('[name="operation"]')).toBeNull();
       expect(container.innerHTML).not.toMatch(competingBid);
 
@@ -570,6 +575,7 @@ describe('RFQ detail', () => {
       expect(mockRefresh).toHaveBeenCalledTimes(1);
       if (!refreshed) throw new Error('Expected a fresh RFQ read');
       rerender(await refreshed);
+      expect(container.innerHTML).not.toContain('COR-503');
 
       expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
         detailPath,
@@ -584,6 +590,7 @@ describe('RFQ detail', () => {
     }
 
     it('restores the eligible form only after a fresh read confirms no receipt', async () => {
+      failReceipt();
       respond(published, undefined);
       await retry([detailPath, minePath]);
       expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
@@ -591,22 +598,65 @@ describe('RFQ detail', () => {
     });
 
     it('stops before reading a quotation if the invitation has been revoked', async () => {
+      failReceipt();
       gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'COR-403'));
       await retry([detailPath]);
+      expect(document.body.innerHTML).not.toContain('COR-403');
       expect(screen.getByText(/این استعلام برای نقش شما در دسترس نیست/)).toBeInTheDocument();
       expect(screen.queryByText('پیشنهاد محرمانه')).toBeNull();
       expect(document.querySelector('[name="operation"]')).toBeNull();
     });
 
-    it('never treats a denied receipt read as an empty receipt', async () => {
-      respond(published);
-      gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'COR-403'));
-      await retry([detailPath, minePath]);
-      expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
-      expect(document.querySelector('[name="operation"]')).toBeNull();
+    it.each([401, 403, 404])(
+      'withholds the receipt reference and form after %i',
+      async (status) => {
+        failReceipt();
+        failReceipt(new GatewayRequestError(status, 'COR-DENIED'));
+        await retry([detailPath, minePath]);
+        expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
+        expect(document.body.innerHTML).not.toContain('COR-DENIED');
+        expect(document.querySelector('[name="operation"]')).toBeNull();
+      },
+    );
+
+    it.each([408, 429, 504])('shows the gateway UUID for %i without a form', async (status) => {
+      const id = '00000000-0000-4000-8000-000000000001';
+      failReceipt(new GatewayRequestError(status, id));
+      const { container } = render(await page(query));
+      expect(screen.getByText(id)).toBeInTheDocument();
+      expect(container.querySelector('[name="operation"]')).toBeNull();
+    });
+
+    it.each(['COR-PRIVATE/secret', 'COR-' + 'A'.repeat(65), undefined])(
+      'falls back for an unsafe or missing reference (case %#)',
+      async (id) => {
+        const error = new GatewayRequestError(503, 'COR-ORIGINAL');
+        failReceipt(Object.assign(error, { correlationId: id }));
+        const { container } = render(await page(query));
+        expect(screen.getByText('در دسترس نیست')).toBeInTheDocument();
+        expect(container.innerHTML).not.toContain('COR-');
+        expect(container.querySelector('[name="operation"]')).toBeNull();
+      },
+    );
+
+    it('never reads the quotation for a foreign organization context', async () => {
+      failReceipt();
+      const { container } = render(await page({ ...query, ctx: pageContext(buyer) }));
+      expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([detailPath]);
+      expect(container.innerHTML).not.toMatch(/COR-|rfq-quotation|QOT-2|987654321/);
+      expect(container.querySelector('[name="operation"]')).toBeNull();
+    });
+
+    it('withholds the reference and form for a different RFQ response', async () => {
+      respond({ ...published, id: 'RFQ-2' });
+      const { container } = render(await page(query));
+      expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([detailPath]);
+      expect(container.innerHTML).not.toMatch(/COR-|rfq-quotation|QOT-2|987654321/);
+      expect(container.querySelector('[name="operation"]')).toBeNull();
     });
 
     it('withholds the form when bidding has closed since the failed read', async () => {
+      failReceipt();
       respond(
         { ...published, status: 'CLOSED', version: 2, closedAt: rfq.quotationClosingAt },
         undefined,

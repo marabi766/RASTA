@@ -21,6 +21,13 @@ import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
 
 const PURPOSE = 'rfq-quotation';
+const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/;
+const RETRYABLE_READ_STATUSES = new Set([408, 429]);
+
+export function isQuotationCorrelationId(value: unknown): value is string {
+  return typeof value === 'string' && CORRELATION_ID.test(value);
+}
+
 // procurement-service quotation/dto.ts, ADR-070 §4. Count canonical JSON, not UTF-16.
 const MAX_BODY_BYTES = Math.floor((256 * 1024) / 3);
 const MAX_TEXT = 2000;
@@ -230,19 +237,20 @@ export interface QuotationSnapshot {
   fields: QuotationFields | null;
 }
 
-export async function readQuotation(
-  session: WebSession,
-  rfq: RfqDetail,
-): Promise<QuotationSnapshot | null> {
+type ReadUnavailable = { kind: 'UNAVAILABLE'; correlationId: string };
+export type QuotationRead = QuotationSnapshot | ReadUnavailable | null;
+
+export async function readQuotation(session: WebSession, rfq: RfqDetail): Promise<QuotationRead> {
   const snapshot = await readReceipt(session, rfq);
-  if (!snapshot || 'kind' in snapshot) return null;
+  if (!snapshot) return null;
+  if ('kind' in snapshot) return snapshot.kind === 'UNAVAILABLE' ? snapshot : null;
   return { ...snapshot, fields: mintQuotation(session, rfq, snapshot.receipt) };
 }
 
 async function readReceipt(
   session: WebSession,
   rfq: RfqDetail,
-): Promise<Pick<QuotationSnapshot, 'receipt'> | Refused | null> {
+): Promise<Pick<QuotationSnapshot, 'receipt'> | Refused | ReadUnavailable | null> {
   const org = actingOrganizationId(session);
   if (!org || org === rfq.organizationId || !canAccessQuotation(session)) return null;
   try {
@@ -259,6 +267,10 @@ async function readReceipt(
     if (error instanceof GatewayRequestError) {
       if (error.status === 401) return noSession;
       if (error.status === 403) return staleForm;
+      const { status, correlationId } = error;
+      const transient = RETRYABLE_READ_STATUSES.has(status) || (status >= 500 && status < 600);
+      if (transient && isQuotationCorrelationId(correlationId))
+        return { kind: 'UNAVAILABLE', correlationId };
       return null;
     }
     throw error;
@@ -354,7 +366,7 @@ export async function checkReceipt(session: WebSession, input: unknown): Promise
   if (!validPrevious(stamp.previous, detail.data)) return unavailable;
   const snapshot = await readReceipt(session, detail.data);
   if (!snapshot) return unavailable;
-  if ('kind' in snapshot) return snapshot;
+  if ('kind' in snapshot) return snapshot.kind === 'REFUSED' ? snapshot : unavailable;
   const { receipt } = snapshot;
   const { previous } = stamp;
   if (!receipt) return previous ? unavailable : { kind: 'ABSENT' };
