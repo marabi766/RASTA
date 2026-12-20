@@ -120,6 +120,60 @@ it('preserves every rial above the safe integer range using only the verified re
   for (const [, init] of jest.mocked(fetch).mock.calls) expect(init?.method ?? 'GET').toBe('GET');
 });
 
+it('counts two return credits once each after a fresh read confirms the pending credit', async () => {
+  const secondRequest = {
+    ...request,
+    id: AUTHORIZED.id,
+    returnShipmentId: 'RSP_' + 'B'.repeat(26),
+  };
+  const secondShipment = {
+    ...shipment,
+    id: secondRequest.returnShipmentId,
+    returnRequestId: secondRequest.id,
+  };
+  const secondRecord = { ...record, returnRequestId: secondRequest.id };
+  const actor = session();
+
+  respond(order);
+  respond({ items: [shipment], nextCursor: null });
+  respond({ items: [secondShipment], nextCursor: null });
+  respond(record);
+  respond({ ...secondRecord, outcome: { status: 'PENDING' } });
+  const pending = await readOrderReturnCredit(actor, order.id, {
+    complete: true,
+    items: [request, secondRequest],
+  });
+  expect(pending?.byRequest.get(id)).toMatchObject(record.outcome);
+  expect(pending?.byRequest.get(secondRequest.id)).toEqual({ status: 'PENDING' });
+  expect(pending?.summary).toEqual({
+    originalMinor: '146000000',
+    appliedMinor: '8900000',
+    uncreditedMinor: '137100000',
+  });
+  expect(fetch).toHaveBeenCalledTimes(5);
+
+  respond(order);
+  respond({ items: [shipment], nextCursor: null });
+  respond({ items: [secondShipment], nextCursor: null });
+  respond(record);
+  const secondApplied = { status: 'APPLIED', grossMinor: '5000000' };
+  respond({ ...secondRecord, outcome: secondApplied });
+  const applied = await readOrderReturnCredit(actor, order.id, {
+    complete: true,
+    items: [request, secondRequest, secondRequest],
+  });
+  expect(applied?.byRequest.size).toBe(2);
+  expect(applied?.byRequest.get(id)).toMatchObject(record.outcome);
+  expect(applied?.byRequest.get(secondRequest.id)).toMatchObject(secondApplied);
+  expect(applied?.summary).toEqual({
+    originalMinor: '146000000',
+    appliedMinor: '13900000',
+    uncreditedMinor: '132100000',
+  });
+  expect(fetch).toHaveBeenCalledTimes(10);
+  for (const [, init] of jest.mocked(fetch).mock.calls) expect(init?.method ?? 'GET').toBe('GET');
+});
+
 it('reads only a linked partial credit for one received and disposed unit out of three authorized', async () => {
   respond(order);
   const result = await fetchReturnOrder(session(), order.id);
