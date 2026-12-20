@@ -83,3 +83,41 @@ it('requires a decision after review and only recovers the original rejection af
   expect(submitDecisionReceipt).toHaveBeenCalledTimes(2);
   for (const [form] of jest.mocked(submitDecisionReceipt).mock.calls) expect(form).toBe(original);
 });
+
+it('recovers the original grant after a lost reply and confirms only the reviewed step', async () => {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  const decision = jest.mocked(submitDecision);
+  decision.mockRejectedValueOnce(new Error('offline'));
+  const receipt = jest.mocked(submitDecisionReceipt);
+  receipt.mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'APPROVED' });
+
+  render(<ReviewForm csrf="fixture" review="sealed" />);
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
+  const submit = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
+  fireEvent.click(screen.getByRole('radio', { name: 'تأیید این گام' }));
+  fireEvent.click(submit);
+
+  const recover = await screen.findByRole('button', { name: 'پیگیری رسید تصمیم' });
+  expect(screen.queryByRole('radio')).toBeNull();
+  const confirmation = 'تأیید این گام ثبت شد.';
+  expect(screen.queryByText(confirmation)).toBeNull();
+  expect(receipt).not.toHaveBeenCalled();
+  const original = decision.mock.calls[0]?.[0];
+  if (!original) throw new Error('Missing decision form');
+
+  fireEvent.click(recover);
+  const status = (await screen.findByText(confirmation)).closest('[role="status"]');
+  expect(status?.textContent).toContain(
+    'این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.',
+  );
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(decision).toHaveBeenCalledTimes(1);
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(receipt.mock.calls[0]?.[0]).toBe(original);
+  expect(Object.fromEntries(original)).toEqual({
+    csrf: 'fixture',
+    proof: 'recorded',
+    decision: 'GRANT',
+  });
+});
