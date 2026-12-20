@@ -884,9 +884,10 @@ function RfqDetails({
       {quotation !== undefined && (
         <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
           {quotation === null ? (
-            <Alert tone="warning">
-              وضعیت پیشنهاد خوانده نشد. دسترسی را بررسی و صفحه را تازه کنید.
-            </Alert>
+            <ProcurementReadError
+              description="وضعیت پیشنهاد خوانده نشد. دسترسی خود را بررسی کنید و دوباره تلاش کنید."
+              correlationId="در دسترس نیست"
+            />
           ) : quotation.fields || quotation.receipt ? (
             <QuotationForm
               key={quotation.fields?.baseline ?? quotation.receipt?.receipt}
