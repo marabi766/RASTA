@@ -1255,6 +1255,7 @@ describe('provincial notification claims', () => {
       modules: ['parts', 'insurance'],
       keys: [
         'insurance.expiring',
+        'insurance.expired',
         'inspection.expiring',
         ...paymentKeys,
         'order.created',
