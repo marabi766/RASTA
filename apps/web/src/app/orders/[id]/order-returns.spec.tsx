@@ -95,6 +95,7 @@ const orderPath = `/v1/orders/${order.id}`;
 const settlementPath = `/v1/settlements/${order.economicSettlementId}`;
 const transactionPath = `/v1/transactions/${order.economicTransactionId}`;
 const creditLink = 'مشاهدهٔ اعتبار در تسویه';
+const summaryLabel = 'خلاصهٔ اعتبار بازگشت‌های سفارش';
 const shipmentPath = (id: string): string => `/v1/return-shipments?returnRequestId=${id}&limit=50`;
 const reversalPath = (id: string): string => `${settlementPath}/returns/${id}`;
 
@@ -197,22 +198,62 @@ function rowFor(request: ReturnRequest): HTMLElement {
 
 function expectHidden(): void {
   expect(document.querySelector('a[href^="/settlements/"]')).toBeNull();
-  expect(screen.queryByText(/مجموع اعتبار|ریال/)).not.toBeInTheDocument();
+  expect(screen.queryByLabelText(summaryLabel)).toBeNull();
+  expect(document.body).not.toHaveTextContent(/مبلغ اولیهٔ سفارش|مجموع اعتبار|ماندهٔ سفارش|ریال/);
   expect(screen.getByRole('list', { name: 'درخواست‌های بازگشت این سفارش' })).toBeVisible();
 }
 
-it('shows verified 150 + 50 IRR once in the buyer wallet with the simulation notice', async () => {
+function expectSummary(original: string, applied: string, uncredited: string): void {
+  const summary = screen.getByLabelText(summaryLabel);
+  expect(summary.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  for (const [label, amount] of [
+    ['مبلغ اولیهٔ سفارش', original],
+    ['مجموع اعتبار بازگشت در کیف پول خریدار', applied],
+    ['ماندهٔ سفارش پس از کسر اعتبار بازگشت', uncredited],
+  ] as const) {
+    expect(within(summary).getByText(label).nextElementSibling?.textContent).toBe(amount);
+  }
+  expect(screen.getByText(/ماندهٔ سفارش به معنی تعهد به بازپرداخت نیست/)).toHaveTextContent(
+    'تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است',
+  );
+}
+
+it('counts two applied credits once and keeps an open request separate', async () => {
   await visit({ items: [first, second, { ...first }, REQUESTED] });
-  const summary = screen.getByText(/مجموع اعتبار/);
-  expect(summary).toHaveAttribute('dir', 'rtl');
-  expect(summary).toHaveTextContent('کیف پول خریدار ۲۰۰ ریال');
-  expect(summary).toHaveTextContent('تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است');
+  expectSummary('۱۴۶٬۰۰۰٬۰۰۰ ریال', '۲۰۰ ریال', '۱۴۵٬۹۹۹٬۸۰۰ ریال');
   expect(rowFor(first)).toHaveTextContent('مبلغ اعتبار ۱۵۰ ریال');
   expect(rowFor(second)).toHaveTextContent('مبلغ اعتبار ۵۰ ریال');
   expect(rowFor(REQUESTED)).not.toHaveTextContent(/بازپرداخت|ریال/);
   expect(screen.getAllByRole('link', { name: creditLink })).toHaveLength(2);
   expect(screen.getAllByRole('link')).toHaveLength(5);
   expect(gateway).toHaveBeenCalledTimes(5);
+});
+
+it('excludes a pending reversal alongside two partial credits', async () => {
+  evidence.set(shipmentPath(third.id), { items: [shipment(third)], nextCursor: null });
+  evidence.set(reversalPath(third.id), {
+    ...reversal(third, '50'),
+    outcome: { status: 'PENDING' },
+  });
+  await visit({ items: [first, third, second] });
+  expectSummary('۱۴۶٬۰۰۰٬۰۰۰ ریال', '۲۰۰ ریال', '۱۴۵٬۹۹۹٬۸۰۰ ریال');
+  expect(rowFor(third)).toHaveTextContent('بازپرداخت در انتظار تصمیم است.');
+  expect(rowFor(third)).not.toHaveTextContent('ریال');
+  expect(within(rowFor(third)).queryByRole('link', { name: creditLink })).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(7);
+});
+
+it('shows zero uncredited value after a verified full reversal', async () => {
+  const full = '26700000';
+  evidence.set(orderPath, {
+    ...order,
+    totalAmountMinor: full,
+    lines: [{ ...order.lines[0], quantity: 3, lineTotalMinor: full }],
+  });
+  evidence.set(reversalPath(first.id), { ...reversal(first, full), grossAmountMinor: full });
+  await visit({ items: [first] });
+  expectSummary('۲۶٬۷۰۰٬۰۰۰ ریال', '۲۶٬۷۰۰٬۰۰۰ ریال', '۰ ریال');
+  expect(gateway).toHaveBeenCalledTimes(3);
 });
 
 function destination(request: ReturnRequest): Record<string, string> {
@@ -335,7 +376,7 @@ it('matches mixed outcomes by request with one pair of reads per distinct return
     outcome: { status: 'PENDING' },
   });
   await visit({ items: [second, first, third, { ...first }] });
-  expect(screen.getByText(/مجموع اعتبار/)).toHaveTextContent('۱۵۰ ریال');
+  expectSummary('۱۴۶٬۰۰۰٬۰۰۰ ریال', '۱۵۰ ریال', '۱۴۵٬۹۹۹٬۸۵۰ ریال');
   expect(rowFor(first)).toHaveTextContent(
     'بازپرداخت نمایشی به کیف پول خریدار انجام شد. مبلغ اعتبار ۱۵۰ ریال',
   );
@@ -356,7 +397,7 @@ it('distinguishes an unlinked return from a rejection', async () => {
   expect(rowFor(second)).toHaveTextContent('پروندهٔ بازپرداختی ثبت نشده است.');
   expect(within(rowFor(second)).queryByRole('link', { name: creditLink })).toBeNull();
   expect(rowFor(second)).not.toHaveTextContent('ریال');
-  expect(screen.getByText(/مجموع اعتبار/)).toHaveTextContent('۱۵۰ ریال');
+  expectSummary('۱۴۶٬۰۰۰٬۰۰۰ ریال', '۱۵۰ ریال', '۱۴۵٬۹۹۹٬۸۵۰ ریال');
 });
 
 it('does not imply a wallet credit when none was applied', async () => {

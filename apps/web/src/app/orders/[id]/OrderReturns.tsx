@@ -124,13 +124,35 @@ async function orderWithLinks(
   const items = new Map(requests.items.map((request) => [request.id, request]));
   return (
     <OrderReturnsPanel {...props}>
-      {credit?.totalMinor ? (
+      {credit?.summary ? (
         <Alert tone="info">
-          <p dir="rtl">
-            مجموع اعتبار بازگشت‌های این سفارش در کیف پول خریدار{' '}
-            <bdi>{formatMoney(credit.totalMinor, IRR)}</bdi> است. تسویه نمایشی است و هیچ انتقال
-            بانکی واقعی انجام نشده است.
-          </p>
+          <div dir="rtl" className="flex flex-col gap-3">
+            <dl aria-label="خلاصهٔ اعتبار بازگشت‌های سفارش" className="grid gap-3 lg:grid-cols-3">
+              <div>
+                <dt>مبلغ اولیهٔ سفارش</dt>
+                <dd className="font-semibold">
+                  <bdi>{formatMoney(credit.summary.originalMinor, IRR)}</bdi>
+                </dd>
+              </div>
+              <div>
+                <dt>مجموع اعتبار بازگشت در کیف پول خریدار</dt>
+                <dd className="font-semibold">
+                  <bdi>{formatMoney(credit.summary.appliedMinor, IRR)}</bdi>
+                </dd>
+              </div>
+              <div>
+                <dt>ماندهٔ سفارش پس از کسر اعتبار بازگشت</dt>
+                <dd className="font-semibold">
+                  <bdi>{formatMoney(credit.summary.uncreditedMinor, IRR)}</bdi>
+                </dd>
+              </div>
+            </dl>
+            <p>
+              فقط اعتبارهای تأییدشده و ثبت‌شده از مبلغ سفارش کسر شده‌اند. درخواست‌های در انتظار
+              تصمیم در این محاسبه نمی‌آیند. ماندهٔ سفارش به معنی تعهد به بازپرداخت نیست. تسویه
+              نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است.
+            </p>
+          </div>
         </Alert>
       ) : null}
       <ul aria-label="درخواست‌های بازگشت این سفارش" className="flex flex-col gap-2">
