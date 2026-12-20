@@ -548,6 +548,15 @@ function RenewalReceiptComparison({
   );
 }
 
+function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
+  return (
+    <>
+      از <Identifier>{formatJalaliDateTime(period.validFrom)}</Identifier> تا{' '}
+      <Identifier>{formatJalaliDateTime(period.validTo)}</Identifier> به وقت تهران
+    </>
+  );
+}
+
 function OfferTerms({
   state,
   samples,
@@ -563,11 +572,11 @@ function OfferTerms({
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
   const fresh = quote?.offers[state.sample];
+  const matchingOffer =
+    simulated && fresh?.status === 'AVAILABLE' && quote?.window.coverage === state.window.coverage;
   // Both windows are validated UTC midnights. Equivalent wire formats may differ.
-  const comparable =
-    simulated &&
-    fresh?.status === 'AVAILABLE' &&
-    quote?.window.coverage === state.window.coverage &&
+  const samePeriod =
+    matchingOffer &&
     Date.parse(quote.window.validFrom) === Date.parse(state.window.validFrom) &&
     Date.parse(quote.window.validTo) === Date.parse(state.window.validTo);
   return (
@@ -582,16 +591,36 @@ function OfferTerms({
         </Alert>
       )}
       <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
-      <p>
-        از <Identifier>{formatJalaliDateTime(state.window.validFrom)}</Identifier> تا{' '}
-        <Identifier>{formatJalaliDateTime(state.window.validTo)}</Identifier> به وقت تهران
-      </p>
+      {!renewal && matchingOffer && !samePeriod ? (
+        <div
+          role="group"
+          aria-label={`دوره‌های پیشنهادی ${samples[state.sample]}`}
+          className="flex flex-col gap-2"
+        >
+          <p>
+            <span className="font-medium">دورهٔ روی رسید</span>{' '}
+            <CoveragePeriod period={state.window} />
+          </p>
+          <p>
+            <span className="font-medium">دورهٔ پیشنهاد تازه</span>{' '}
+            <CoveragePeriod period={quote.window} />
+          </p>
+          <Alert tone="info">
+            دوره‌های پوشش متفاوت‌اند، بنابراین نمی‌توان حق بیمهٔ روی رسید را مستقیماً با حق بیمهٔ
+            پیشنهاد تازه مقایسه کرد.
+          </Alert>
+        </div>
+      ) : (
+        <p>
+          <CoveragePeriod period={state.window} />
+        </p>
+      )}
       <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
       {simulated && renewal && source && (
         <RenewalReceiptComparison source={source} receipt={state} />
       )}
-      {comparable && (
+      {samePeriod && (
         <RepricedOffer
           receipt
           samples={samples}
