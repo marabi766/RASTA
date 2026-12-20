@@ -1,16 +1,18 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
 
-import { AppShell, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { ORDER_LIST_ROLES, type OrderListRole } from '@/lib/order-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { fetchOrders, type OrderListQuery } from '@/server/orders';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { OrdersScreen } from './OrdersScreen';
-import { actingScope } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
 
 /**
  * The `/orders` route — سفارش‌ها (docs/16 § ۱۶٫۶, `PROCUREMENT_USER`,
@@ -44,11 +46,14 @@ export default async function OrdersPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/orders');
 
-  const params = await pageParams(session, searchParams);
+  const { kind, params } = await pageParamsWithContext(session, searchParams);
+  // A dispute without an order ID links here with only the buyer's or supplier's context.
+  if (kind === 'rejected') return renderOrdersPage(session, null);
+
   const query: OrderListQuery = {
     role: side(one(params.role)),
     status: one(params.status),
@@ -56,27 +61,44 @@ export default async function OrdersPage({
   };
 
   const result = await fetchOrders(session, query);
-
   const demoMode = await fetchDemoMode(session);
 
+  return renderOrdersPage(
+    session,
+    <OrdersScreen
+      result={result}
+      query={{ ...query, context: pageContext(session) }}
+      demoMode={demoMode}
+    />,
+  );
+}
+
+function renderOrdersPage(session: WebSession, list: ReactElement | null): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={list ? <PortalTenantName session={session} /> : 'سازمان فعال'}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/orders" />}
     >
       <PageHeader
         title="سفارش‌ها"
-        description="سفارش‌هایی که این سازمان ثبت کرده یا به آن داده شده، و مرحله‌ای که هر کدام در آن است."
+        description={
+          list
+            ? 'سفارش‌هایی که این سازمان ثبت کرده یا به آن داده شده، و مرحله‌ای که هر کدام در آن است.'
+            : 'این پیوند برای سازمان فعلی معتبر نیست. فهرست سفارش‌های سازمان فعلی را دوباره باز کنید.'
+        }
       />
       <div className="mt-4">
-        <OrdersScreen
-          result={result}
-          query={{ ...query, context: pageContext(session) }}
-          demoMode={demoMode}
-        />
+        {list ?? (
+          <ButtonLink href="/orders" tone="quiet">
+            بازگشت به فهرست سفارش‌ها
+          </ButtonLink>
+        )}
       </div>
     </AppShell>
   );
