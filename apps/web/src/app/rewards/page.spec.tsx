@@ -2724,6 +2724,7 @@ it('shows outstanding rules separately from posted purchase points and omits una
     'grants=',
   ]);
   expect(unknown).not.toContain(label);
+  expect(unknown).not.toContain('وضعیت برگشت تسویه');
   expect(unknown).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>نامشخص<\/strong>/);
 });
 
@@ -2853,6 +2854,40 @@ it.each([
 });
 
 it.each([
+  ['PENDING', true, 'درخواست برگشت در دست بررسی است.', false],
+  ['REJECTED', false, 'درخواست برگشت رد شده است.', false],
+  ['PARTIALLY_APPLIED', false, 'برگشت بخشی از مبلغ تسویه ثبت شده است.', false],
+  ['PARTIALLY_APPLIED', true, 'برگشت بخشی از مبلغ تسویه ثبت شده است.', true],
+  ['APPLIED', false, 'برگشت کل مبلغ تسویه ثبت شده است.', false],
+  ['APPLIED', true, 'برگشت کل مبلغ تسویه ثبت شده است.', true],
+] as const)(
+  'shows settlement status %s (pending case %s) without reservation differences',
+  async (status, hasPendingCase, label, showSibling) => {
+    const query = { ctx: pageContext(member()), history: 'purchases' };
+    answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+    const history = await render(query);
+    expect(history).not.toContain('وضعیت برگشت تسویه');
+    const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: points,
+      outstandingRuleCount: 0,
+      grants: [{ ...owner, id, triggerEvent, grantedAt, points, matchesEvaluation: true }],
+      reversal: { status, hasPendingCase },
+    });
+    const page = await render({ ...query, detail: detailToken(history) });
+    expect(page).toContain('وضعیت برگشت تسویه');
+    expect(page).toContain(label);
+    expect(page.includes('درخواست دیگری هم در دست بررسی است.')).toBe(showSibling);
+    expect(page).toContain('این وضعیت به معنی کسر امتیاز نیست.');
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۰۰ امتیاز</);
+    expectNotDisclosed(page, [id, status, 'hasPendingCase', 'private-']);
+  },
+);
+
+it.each([
   { status: 'PENDING', hasPendingCase: true },
   { status: 'REJECTED', hasPendingCase: false },
   { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
@@ -2886,6 +2921,7 @@ it.each([
     });
     const page = await render({ ...query, detail });
     expect(page).toContain('>۷</dd>');
+    expect(page).toContain('وضعیت برگشت تسویه');
     expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱۴ امتیاز</);
     expect(page).toContain('جمع کسری امتیاز</dt><dd>۴ امتیاز</dd>');
     expect(page).toContain('جمع امتیاز مازاد</dt><dd>۳ امتیاز</dd>');
@@ -2909,8 +2945,16 @@ it('withholds purchase detail for unverified reservation totals even when differ
     { reversal: { status: 'PENDING', hasPendingCase: false } },
     { reversal: { status: 'REJECTED', hasPendingCase: true } },
     { reversal: { status: 'UNKNOWN', hasPendingCase: false } },
+    { reversal: null },
+    { reversal: { hasPendingCase: false } },
+    { reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: 'false' } },
     { reversal: { status: 'APPLIED' } },
     { reversal: { status: 'APPLIED', hasPendingCase: false, amountMinor: '10' } },
+    {
+      reversal: { status: 'APPLIED', hasPendingCase: true },
+      grants: [{ ...verified, organizationId: 'ORG-B' }],
+    },
+    { reversal: { status: 'PENDING', hasPendingCase: true }, userId: 'USR-B' },
     {
       reversal: { status: 'APPLIED', hasPendingCase: false },
       grants: [

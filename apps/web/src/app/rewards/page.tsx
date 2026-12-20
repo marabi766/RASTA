@@ -60,6 +60,12 @@ const activity = {
   MAINTENANCE_COMPLETED: 'تکمیل تعمیر و نگهداری',
 };
 const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
+const reversalLabels = {
+  PENDING: 'درخواست برگشت در دست بررسی است.',
+  REJECTED: 'درخواست برگشت رد شده است.',
+  PARTIALLY_APPLIED: 'برگشت بخشی از مبلغ تسویه ثبت شده است.',
+  APPLIED: 'برگشت کل مبلغ تسویه ثبت شده است.',
+};
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
 const discrepancyLabels = {
   points: {
@@ -315,12 +321,22 @@ function PurchaseHistory({
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
       <ol className="space-y-3">
-        {groups.map(({ subtotal, grants, detailToken, ...pending }, index) => (
+        {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
               <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
+            {detail && reversal && (
+              <div className="mt-3 space-y-1 rounded-md bg-surface-sunken p-3 text-sm">
+                <h4 className="font-medium">وضعیت برگشت تسویه</h4>
+                <p>{reversalLabels[reversal.status]}</p>
+                {reversal.hasPendingCase && reversal.status !== 'PENDING' && (
+                  <p>درخواست دیگری هم در دست بررسی است.</p>
+                )}
+                <p className="text-content-muted">این وضعیت به معنی کسر امتیاز نیست.</p>
+              </div>
+            )}
             {detail && pending.outstandingRuleCount !== undefined && (
               <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
                 <span>تعداد قواعدی که هنوز امتیازشان ثبت نشده است</span>
