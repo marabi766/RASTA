@@ -6,6 +6,7 @@ import {
   assetIdSchema,
   ID_PREFIXES,
   legacyParse,
+  referenceId,
   seedIdSchema,
 } from '@rasta/contracts';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
@@ -54,7 +55,7 @@ import { renderableDate, utcInstant } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
-import { pageHref, type PageParamsResult } from './page-context';
+import { pageContext, pageHref, type PageParamsResult } from './page-context';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
@@ -421,7 +422,7 @@ const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
 // Separate both public identifiers from the server-only status encryption key.
 function insuranceDigest(
-  purpose: 'slot' | 'status' | 'history' | 'verification',
+  purpose: 'slot' | 'status' | 'history' | 'verification' | 'claim',
   session: WebSession,
   assetId: string,
   recordId: string | null,
@@ -451,6 +452,130 @@ function canReviewInsurance(session: WebSession, assetId: string): boolean {
     assetIdSchema.safeParse(assetId).success &&
     canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
   );
+}
+
+const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
+export interface ClaimFollowUp {
+  anchor: string;
+  incidentAt: string;
+  status: z.infer<typeof claimStatus>;
+  policy: { number: string; href: string } | null;
+  canStartReview: boolean;
+  evidenceHref: string | null;
+  evidence?: ReadResult<{ attached: number; removed: number }>;
+}
+
+/** A missing or inconsistent detail is never an empty file. */
+function claimEvidenceSchema(organizationId: string, assetId: string, claimId: string) {
+  const document = z
+    .object({
+      organizationId: z.literal(organizationId).optional(),
+      assetId: z.literal(assetId).optional(),
+      claimId: z.literal(claimId).optional(),
+      id: referenceId().min(1).max(64),
+      documentId: referenceId().min(1).max(64),
+      state: z.enum(['ATTACHED', 'DOCUMENT_REMOVED']),
+      documentRemovedAt: utcInstant.nullable(),
+    })
+    .refine((row) => (row.state === 'ATTACHED') === (row.documentRemovedAt === null));
+  return z
+    .array(document)
+    .refine(
+      (rows) =>
+        new Set(rows.map((row) => row.id)).size === rows.length &&
+        new Set(rows.map((row) => row.documentId)).size === rows.length,
+    );
+}
+
+export async function fetchInsuranceClaims(
+  session: WebSession,
+  assetId: string,
+  policies: readonly InsurancePolicySummary[],
+  focus: unknown,
+): Promise<ReadResult<ClaimFollowUp[]> | undefined> {
+  const organizationId = actingOrganizationId(session);
+  if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
+    return undefined;
+  const claim = z.object({
+    id: seedIdSchema(ID_PREFIXES.insuranceClaim),
+    organizationId: z.literal(organizationId).optional(),
+    assetId: z.literal(assetId),
+    policyId,
+    incidentAt: utcInstant,
+    status: claimStatus,
+  });
+  const path = `/v1/assets/${encodeURIComponent(assetId)}/insurance-claims`;
+  const list = await readFromGateway(
+    session,
+    path,
+    z.array(claim).refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
+  );
+  if (list.kind !== 'OK') return list;
+
+  const history = new Map(policies.map((policy) => [policy.id, policy]));
+  const context = pageContext(session);
+  const href = (key: 'claimFocus' | 'policyFocus', anchor: string): string =>
+    contextHref(context, `/assets/${encodeURIComponent(assetId)}#${anchor}`, { [key]: anchor });
+  const canReview = canReviewInsurance(session, assetId);
+  const data: ClaimFollowUp[] = [];
+  for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
+    const anchor = `claim-${insuranceDigest('claim', session, assetId, id).toString('base64url')}`;
+    const policy = history.get(recordedId);
+    // Same inclusive instants as claim submission, even after expiry. Never substitute a renewal.
+    const incident = Date.parse(incidentAt);
+    if (
+      !policy ||
+      history.size !== policies.length ||
+      policy.status === 'CANCELLED' ||
+      policy.historyAnchor !== policyHistoryAnchor(session, assetId, recordedId) ||
+      !utcInstant.safeParse(policy.validFrom).success ||
+      !utcInstant.safeParse(policy.validTo).success ||
+      incident < Date.parse(policy.validFrom) ||
+      incident > Date.parse(policy.validTo)
+    ) {
+      data.push({
+        anchor,
+        incidentAt,
+        status,
+        policy: null,
+        canStartReview: false,
+        evidenceHref: null,
+      });
+      continue;
+    }
+
+    // The query only selects a row from this fresh authorized list. Never put it in a gateway path.
+    const row: ClaimFollowUp = {
+      anchor,
+      incidentAt,
+      status,
+      policy: { number: policy.policyNumber, href: href('policyFocus', policy.historyAnchor) },
+      canStartReview: canReview && status === 'SUBMITTED',
+      evidenceHref: href('claimFocus', anchor),
+    };
+    if (focus === anchor) {
+      const detail = await readFromGateway(
+        session,
+        `${path}/${encodeURIComponent(id)}`,
+        claim.extend({
+          id: z.literal(id),
+          policyId: z.literal(recordedId),
+          incidentAt: z.literal(incidentAt),
+          status: z.literal(status),
+          documents: claimEvidenceSchema(organizationId, assetId, id),
+        }),
+      );
+      if (detail.kind === 'OK') {
+        const { documents } = detail.data;
+        const attached = documents.filter((document) => document.state === 'ATTACHED').length;
+        row.evidence = { kind: 'OK', data: { attached, removed: documents.length - attached } };
+      } else {
+        row.evidence = detail;
+      }
+    }
+    data.push(row);
+  }
+  return { kind: 'OK', data };
 }
 
 function insuranceRecoveryKey(

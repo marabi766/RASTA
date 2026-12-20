@@ -12,6 +12,7 @@ import {
   canRecordAssetCompliance,
   expiredPolicyBaseline,
   fetchInspections,
+  fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   freshInsuranceComparisonHref,
@@ -2601,6 +2602,180 @@ describe('reading', () => {
     daysUntilExpiry: 362,
     documentId: 'DOC_SECRET',
   };
+
+  describe('incident policy and claim evidence', () => {
+    const expired = { ...POLICY, id: 'INS-OLD', status: 'EXPIRED' };
+    const other = { ...POLICY, id: 'INS-OTHER', policyNumber: 'POL-2' };
+    const claim = {
+      id: 'CLM-ONE',
+      assetId: ASSET,
+      policyId: expired.id,
+      incidentAt: expired.validFrom,
+      status: 'SUBMITTED',
+      description: 'private description',
+      claimedAmountMinor: '123456789',
+    };
+    const document = {
+      id: 'CLD-ONE',
+      documentId: 'private document',
+      state: 'ATTACHED',
+      documentRemovedAt: null,
+    };
+    const removed = {
+      id: 'CLD-TWO',
+      documentId: 'removed document',
+      state: 'DOCUMENT_REMOVED',
+      documentRemovedAt: expired.validTo,
+    };
+    const manager = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']) };
+
+    async function history(rows = [other, expired], session = SESSION) {
+      const read = await withFetch(answering(rows).impl, () =>
+        fetchInsurancePolicies(session, ASSET),
+      );
+      if (read?.kind !== 'OK') throw new Error('expected policy history');
+      return read.data;
+    }
+
+    it('matches only the recorded expired policy, including both endpoints to the millisecond', async () => {
+      const policies = await history();
+      const incidents = [
+        new Date(Date.parse(expired.validFrom) - 1).toISOString(),
+        expired.validFrom,
+        expired.validTo,
+        new Date(Date.parse(expired.validTo) + 1).toISOString(),
+      ];
+      const list = answering(
+        incidents.map((incidentAt, i) => ({ ...claim, id: `CLM-${i}`, incidentAt })),
+      );
+      const result = await withFetch(list.impl, () =>
+        fetchInsuranceClaims(SESSION, ASSET, policies, claim.id),
+      );
+      expect(list.urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-claims`]);
+      if (result?.kind !== 'OK') throw new Error('expected claim list');
+      expect(result.data.map((row) => row.policy?.number)).toEqual([
+        undefined,
+        'POL-1',
+        'POL-1',
+        undefined,
+      ]);
+      expect(result.data[1]?.policy?.href).toContain(
+        `policyFocus=${policies[1]?.historyAnchor}&ctx=`,
+      );
+      expect(result.data[1]?.canStartReview).toBe(false);
+      expect(result.data[0]?.evidenceHref).toBeNull();
+    });
+
+    it('never substitutes an overlapping policy or links a cancelled or differently scoped record', async () => {
+      const policies = await history();
+      for (const rows of [
+        await history([other]),
+        await history([{ ...expired, status: 'CANCELLED' }]),
+        policies.map((row) => ({
+          ...row,
+          historyAnchor: policyHistoryAnchor(SESSION, 'AST-OTHER', row.id),
+        })),
+      ]) {
+        expect(
+          await withFetch(answering([claim]).impl, () =>
+            fetchInsuranceClaims(SESSION, ASSET, rows, undefined),
+          ),
+        ).toMatchObject({
+          kind: 'OK',
+          data: [{ policy: null, canStartReview: false, evidenceHref: null }],
+        });
+      }
+    });
+
+    it.each(
+      [
+        [{ ...claim, assetId: 'AST-OTHER' }],
+        [{ ...claim, organizationId: 'ORG-OTHER' }],
+        [claim, claim],
+      ].map((rows) => ({ rows })),
+    )('rejects foreign or ambiguous lists %#', async ({ rows }) => {
+      const policies = await history();
+      expect(
+        await withFetch(answering(rows).impl, () =>
+          fetchInsuranceClaims(SESSION, ASSET, policies, undefined),
+        ),
+      ).toMatchObject({ kind: 'MALFORMED' });
+    });
+
+    it('keeps list denial separate from an empty list', async () => {
+      const policies = await history();
+      expect(
+        await withFetch(answering([], 403).impl, () =>
+          fetchInsuranceClaims(SESSION, ASSET, policies, undefined),
+        ),
+      ).toEqual({ kind: 'FORBIDDEN' });
+    });
+
+    async function selected(extra: Record<string, unknown>, status = 200) {
+      const policies = await history([expired], manager);
+      const list = answering([claim, { ...claim, id: 'CLM-TWO', status: 'UNDER_REVIEW' }]);
+      const read = (focus?: string) => fetchInsuranceClaims(manager, ASSET, policies, focus);
+      const first = await withFetch(list.impl, () => read());
+      if (first?.kind !== 'OK' || !first.data[0]) throw new Error('expected claim');
+      const { anchor, evidenceHref } = first.data[0];
+      expect(evidenceHref).toContain(`claimFocus=${anchor}&ctx=`);
+      const detail = answering({ ...claim, ...extra }, status);
+      const result = await withFetch(
+        (url, init) =>
+          String(url).endsWith('/insurance-claims') ? list.impl(url, init) : detail.impl(url, init),
+        () => read(anchor),
+      );
+      expect(detail.urls).toEqual([
+        `http://gateway.test:3000/v1/assets/${ASSET}/insurance-claims/${claim.id}`,
+      ]);
+      if (result?.kind !== 'OK') throw new Error('expected claim list');
+      expect(result.data[0]).toEqual({
+        anchor,
+        evidenceHref,
+        incidentAt: claim.incidentAt,
+        status: claim.status,
+        policy: { number: expired.policyNumber, href: expect.stringContaining('policyFocus=') },
+        canStartReview: true,
+        evidence: expect.any(Object),
+      });
+      expect(JSON.stringify(result.data)).not.toMatch(
+        /CLM-ONE|CLD-ONE|private description|private document|removed document/,
+      );
+      expect(result.data[1]?.canStartReview).toBe(false);
+      return result.data[0];
+    }
+
+    it('projects only counts and permits review guidance for a submitted claim and manager', async () => {
+      expect(await selected({ documents: [document, removed] })).toMatchObject({
+        canStartReview: true,
+        evidence: { kind: 'OK', data: { attached: 1, removed: 1 } },
+      });
+    });
+
+    it('distinguishes confirmed empty documents from denied detail', async () => {
+      expect((await selected({ documents: [] }))?.evidence).toEqual({
+        kind: 'OK',
+        data: { attached: 0, removed: 0 },
+      });
+      expect((await selected({ documents: [] }, 403))?.evidence).toEqual({ kind: 'FORBIDDEN' });
+    });
+
+    it.each([
+      {},
+      { documents: [{ ...document, state: 'UNKNOWN' }] },
+      { documents: [document, document] },
+      { documents: [{ ...removed, documentRemovedAt: null }] },
+      { documents: [{ ...document, organizationId: 'ORG-OTHER' }] },
+      { documents: [{ ...document, claimId: 'CLM-TWO' }] },
+      { documents: [], assetId: 'AST-OTHER' },
+      { documents: [], id: 'CLM-TWO' },
+      { documents: [], status: 'SETTLED' },
+      { documents: [], policyId: other.id },
+      { documents: [], incidentAt: expired.validTo },
+    ])('treats stale, foreign or unknown evidence as unavailable %#', async (extra) => {
+      expect((await selected(extra))?.evidence).toMatchObject({ kind: 'MALFORMED' });
+    });
+  });
 
   describe('fixture status refresh', () => {
     const manager = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']) };

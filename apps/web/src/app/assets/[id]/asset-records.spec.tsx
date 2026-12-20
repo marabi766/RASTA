@@ -7,6 +7,7 @@ import {
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   insuranceComparisonTarget,
+  type ClaimFollowUp,
   type InspectionSummary,
   type InsurancePolicySummary,
 } from '@/server/asset-records';
@@ -81,6 +82,88 @@ const inspection = (over: Partial<InspectionSummary> = {}): InspectionSummary =>
 const ok = <T,>(data: T) => ({ kind: 'OK' as const, data });
 
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
+
+describe('claim follow-up', () => {
+  const props = { policies: ok([policy()]), inspections: ok([]), now: NOW };
+  const claim: ClaimFollowUp = {
+    anchor: 'claim-selected',
+    incidentAt: '2026-09-30T20:30:00.000Z',
+    status: 'SUBMITTED',
+    policy: { number: 'POL-1405-77', href: '#policy-selected' },
+    canStartReview: false,
+    evidenceHref: '?claimFocus=claim-selected',
+  };
+
+  it('links the policy and requests evidence separately without assuming a decision or missing file', () => {
+    render(<AssetRecords {...props} claims={ok([claim])} />);
+    expect(screen.getByRole('link', { name: /بیمه‌نامهٔ زمان حادثه/ })).toHaveAttribute(
+      'href',
+      '#policy-selected',
+    );
+    expect(screen.getByRole('link', { name: 'بررسی مدارک پرونده' })).toHaveAttribute(
+      'href',
+      claim.evidenceHref,
+    );
+    expect(screen.getByText(formatJalaliDateTime(claim.incidentAt))).toBeInTheDocument();
+    expect(screen.getByText(/به معنی پذیرش بیمه‌گر یا پرداخت واقعی نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(/در سازمان فعلی مدرکی/)).toBeNull();
+  });
+
+  it('shows removed references and a recovery step without promising a replacement or review authority', () => {
+    render(
+      <AssetRecords
+        {...props}
+        claims={ok([{ ...claim, evidence: ok({ attached: 1, removed: 2 }) }])}
+      />,
+    );
+    expect(screen.getByText(/۲ مدرک حذف شده.*جایگزین/)).toBeInTheDocument();
+    expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱.*کامل بودن مدارک مشخص نیست/)).toBeInTheDocument();
+    expect(screen.getByText(/در انتظار آغاز بررسی/)).toBeInTheDocument();
+    expect(screen.queryByText(/می‌توانید بررسی پرونده/)).toBeNull();
+  });
+
+  it('shows confirmed absence and the permitted next step', () => {
+    render(
+      <AssetRecords
+        {...props}
+        claims={ok([{ ...claim, canStartReview: true, evidence: ok({ attached: 0, removed: 0 }) }])}
+      />,
+    );
+    expect(screen.getByText(/در سازمان فعلی مدرکی/)).toBeInTheDocument();
+    expect(screen.getByText(/می‌توانید بررسی پرونده/)).toBeInTheDocument();
+  });
+
+  it.each([
+    { evidence: { kind: 'FORBIDDEN' } as const, message: /اجازهٔ مشاهدهٔ مدارک/ },
+    {
+      evidence: { kind: 'MALFORMED', correlationId: 'test' } as const,
+      message: /وضعیت مدارک نامشخص/,
+    },
+  ])(
+    'does not infer absence or suggest review on a failed detail read %#',
+    ({ evidence, message }) => {
+      render(
+        <AssetRecords {...props} claims={ok([{ ...claim, canStartReview: true, evidence }])} />,
+      );
+      expect(screen.getByText(message)).toBeInTheDocument();
+      expect(
+        screen.queryByText(/در سازمان فعلی مدرکی|مدرک حذف شده|می‌توانید بررسی پرونده/),
+      ).toBeNull();
+    },
+  );
+
+  it('withholds links on mismatch and respects both read denials', () => {
+    const { rerender } = render(
+      <AssetRecords {...props} claims={ok([{ ...claim, policy: null }])} />,
+    );
+    expect(screen.getByText(/تطبیق بیمه‌نامه/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
+    rerender(<AssetRecords {...props} claims={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.getByText(/اجازهٔ دیدن پرونده‌های خسارت/)).toBeInTheDocument();
+    rerender(<AssetRecords {...props} policies={{ kind: 'FORBIDDEN' }} claims={ok([claim])} />);
+    expect(screen.queryByText('پیگیری پرونده‌های خسارت')).toBeNull();
+  });
+});
 
 describe('the policies', () => {
   it('shows coverage, insurer, number, validity window and the amounts, in Persian', () => {
