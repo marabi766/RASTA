@@ -11,10 +11,14 @@ import {
 } from '@/test/return-fixtures';
 import type { WebSession } from './session';
 import { fetchReturnOrder } from './orders';
-import { readReturnRefund } from './return-refund';
+import { readOrderReturnCredit, readReturnRefund } from './return-refund';
 
 jest.mock('./env', () => ({
-  webServerEnv: () => ({ API_GATEWAY_URL: 'http://gateway.test:3000' }),
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
 }));
 
 function session(organizationId: string = BUYER, roles = ['ORGANIZATION_ADMIN']): WebSession {
@@ -81,6 +85,39 @@ beforeEach(() => {
 });
 afterEach(() => {
   jest.restoreAllMocks();
+});
+
+it('preserves every rial above the safe integer range using only the verified reads', async () => {
+  const original = '9007199254740993';
+  respond({
+    ...order,
+    totalAmountMinor: original,
+    lines: [
+      {
+        ...order.lines[0],
+        quantity: 3,
+        unitPriceMinor: '3002399751580331',
+        lineTotalMinor: original,
+      },
+    ],
+  });
+  respond({ items: [shipment], nextCursor: null });
+  respond({
+    ...record,
+    grossAmountMinor: original,
+    outcome: { status: 'APPLIED', grossMinor: '1' },
+  });
+  const credit = await readOrderReturnCredit(session(), order.id, {
+    complete: true,
+    items: [request],
+  });
+  expect(credit?.summary).toEqual({
+    originalMinor: original,
+    appliedMinor: '1',
+    uncreditedMinor: '9007199254740992',
+  });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  for (const [, init] of jest.mocked(fetch).mock.calls) expect(init?.method ?? 'GET').toBe('GET');
 });
 
 it('reads only a linked partial credit for one received and disposed unit out of three authorized', async () => {

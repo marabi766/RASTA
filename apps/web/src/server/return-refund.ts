@@ -208,7 +208,12 @@ export type OrderReturnOutcome =
   | (Extract<Outcome, { status: 'APPLIED' }> & { readonly settlementHref: string });
 
 export interface OrderReturnCredit {
-  readonly totalMinor: string | null;
+  /** Only applied reversals reduce the original value. The difference is not a receivable. */
+  readonly summary: {
+    readonly originalMinor: string;
+    readonly appliedMinor: string;
+    readonly uncreditedMinor: string;
+  } | null;
   readonly byRequest: ReadonlyMap<string, OrderReturnOutcome>;
 }
 
@@ -259,7 +264,7 @@ export async function readOrderReturnCredit(
 
   const settlementId = order.economicSettlementId;
   const byRequest = new Map<string, OrderReturnOutcome>();
-  let total = 0n;
+  let applied = 0n;
   for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
     const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
     const refunds = await Promise.all(
@@ -289,9 +294,20 @@ export async function readOrderReturnCredit(
     for (const refund of refunds) {
       if (!refund) return null;
       byRequest.set(refund.id, refund.outcome);
-      if (refund.outcome.status === 'APPLIED') total += BigInt(refund.outcome.grossMinor);
+      if (refund.outcome.status === 'APPLIED') applied += BigInt(refund.outcome.grossMinor);
     }
   }
-  if (total > BigInt(order.totalAmountMinor)) return null;
-  return { byRequest, totalMinor: total > 0n ? total.toString() : null };
+  const original = BigInt(order.totalAmountMinor);
+  if (applied > original) return null;
+  return {
+    byRequest,
+    summary:
+      applied > 0n
+        ? {
+            originalMinor: order.totalAmountMinor,
+            appliedMinor: applied.toString(),
+            uncreditedMinor: (original - applied).toString(),
+          }
+        : null,
+  };
 }
