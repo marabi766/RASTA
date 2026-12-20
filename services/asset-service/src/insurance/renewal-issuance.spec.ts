@@ -343,6 +343,65 @@ describe('fixture renewal issuance', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  it('withholds renewal proof during the first lookup outage and recovers on the next restart', async () => {
+    const { insurance, record } = setup();
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
+    const attempts = attemptDelegate();
+    const finish = jest.spyOn(attempts, 'updateMany');
+    const repository = { client: { idempotencyKey: attempts } } as unknown as AssetRepository;
+    const shared = new InMemoryFixtureAcknowledgements('FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE');
+    const read = jest.spyOn(shared, 'lookup');
+    const write = jest.spyOn(shared, 'recordIfAbsent');
+    const dispatch = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+    const { assetId, renewalPolicyId, idempotencyKey } = command;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    const body = { receipt: 'BOUND_V1', renewalPolicyId, ownershipBinding, selection };
+    const run = (
+      simulations: InsuranceSimulations,
+      operation: 'RENEWAL_STATUS' | 'RENEWAL_SIMULATION',
+    ) =>
+      runWithContext(actor, () =>
+        simulations.run(
+          assetId,
+          idempotencyKey,
+          simulationRequestSchema.parse({ ...body, operation }),
+          'test-token',
+        ),
+      );
+    const initial = new InsuranceSimulations(
+      insurance,
+      repository,
+      shared,
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
+    const uncertain = { status: 'UNVERIFIED' };
+    await expect(run(initial, 'RENEWAL_SIMULATION')).resolves.toEqual(uncertain);
+    const original = write.mock.calls[0]![0];
+    const first = new InsuranceSimulations(insurance, repository, shared);
+    await expect(run(first, 'RENEWAL_STATUS')).resolves.toEqual(uncertain);
+    await expect(run(first, 'RENEWAL_SIMULATION')).resolves.toEqual(uncertain);
+    expect(read.mock.calls).toEqual([[original.binding]]);
+    expect(finish).toHaveBeenCalledTimes(1);
+
+    const second = new InsuranceSimulations(insurance, repository, shared);
+    const recovered = await run(second, 'RENEWAL_STATUS');
+    expect(recovered).toEqual({
+      status: 'SIMULATED',
+      reference: `SIM-${original.reference}`,
+      receiptProof: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    await expect(run(initial, 'RENEWAL_STATUS')).resolves.toEqual(recovered);
+    expect(read.mock.calls).toEqual([[original.binding], [original.binding]]);
+    expect(finish).toHaveBeenCalledTimes(2);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(record).not.toHaveBeenCalled();
+    expect(JSON.stringify(audit.mock.calls)).not.toContain(original.reference);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('rejects late evidence if the policy expires during reconciliation after restart', async () => {
     const { issue, insurance, store, provider, simulate, lookup, record, loseReply } = setup();
     loseReply();

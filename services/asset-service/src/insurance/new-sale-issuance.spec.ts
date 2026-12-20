@@ -57,7 +57,10 @@ function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>):
   });
 }
 
-function setup(scenario?: FixtureDispatchScenario) {
+function setup(
+  scenario?: FixtureDispatchScenario,
+  acknowledgements = new InMemoryFixtureAcknowledgements(),
+) {
   const findFirst = jest.fn().mockResolvedValue(originalAsset);
   const insurance = createInsuranceService(
     { client: { asset: { findFirst } } } as unknown as AssetRepository,
@@ -69,7 +72,6 @@ function setup(scenario?: FixtureDispatchScenario) {
       ),
     },
   );
-  const acknowledgements = new InMemoryFixtureAcknowledgements();
   const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
@@ -481,6 +483,26 @@ describe('isolated new-sale simulation', () => {
     await expect(new FixtureNewSaleProvider(shared).lookup(binding)).resolves.toEqual(accepted);
   });
 
+  it('fails exactly one lookup per accepted binding even across competing readers', async () => {
+    const shared = new InMemoryFixtureAcknowledgements('FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE');
+    const writer = new FixtureNewSaleProvider(shared);
+    const reader = new FixtureNewSaleProvider(shared);
+    const first = 'a'.repeat(64);
+    const second = 'b'.repeat(64);
+    await expect(reader.lookup(first)).resolves.toBeUndefined();
+    const original = await writer.simulate(first);
+    const other = await writer.simulate(second);
+    const outage = { code: 'UPSTREAM_UNAVAILABLE' };
+    await expect(reader.lookup(second)).rejects.toMatchObject(outage);
+    const failed = reader.lookup(first);
+    const recovered = writer.lookup(first);
+    await expect(failed).rejects.toMatchObject(outage);
+    await expect(recovered).resolves.toEqual(original);
+    await expect(writer.simulate(first)).resolves.toEqual(original);
+    await expect(reader.lookup(first)).resolves.toEqual(original);
+    await expect(reader.lookup(second)).resolves.toEqual(other);
+  });
+
   it('accepts only a snapshot of the strict fixture reply from an independent writer', async () => {
     const shared = new InMemoryFixtureAcknowledgements();
     const reader = new FixtureNewSaleProvider(shared);
@@ -633,6 +655,51 @@ describe('isolated new-sale simulation', () => {
     expect(write).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(lookup.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
+    expect(record).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('recovers the lost sale receipt on the second cold lookup without redispatch', async () => {
+    const shared = new InMemoryFixtureAcknowledgements('FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE');
+    const { issue, simulate, insurance, store } = setup('LOSE_REPLY_AFTER_ACCEPTANCE', shared);
+    const write = jest.spyOn(shared, 'recordIfAbsent');
+    const read = jest.spyOn(shared, 'lookup');
+    const finish = jest.spyOn(store, 'finish');
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const restart = () => {
+      const provider = new FixtureNewSaleProvider(shared);
+      const dispatch = jest.spyOn(provider, 'simulate');
+      const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+      return { adapter, dispatch };
+    };
+    const uncertain = { status: 'UNVERIFIED' };
+    await expect(issue()).resolves.toEqual(uncertain);
+    const original = write.mock.calls[0]![0];
+    const first = restart();
+    await expect(runWithContext(actor, () => first.adapter.status(command))).resolves.toEqual(
+      uncertain,
+    );
+    await expect(runWithContext(actor, () => first.adapter.issue(command))).resolves.toEqual(
+      uncertain,
+    );
+    expect(read.mock.calls).toEqual([[original.binding]]);
+    expect(finish).toHaveBeenCalledTimes(1);
+
+    const second = restart();
+    const receipt = { status: 'SIMULATED', reference: `SIM-${original.reference}` };
+    await expect(runWithContext(actor, () => second.adapter.status(command))).resolves.toEqual(
+      receipt,
+    );
+    await expect(issue()).resolves.toEqual(receipt);
+    expect(finish.mock.calls.map(([, , outcome]) => outcome)).toEqual([
+      { status: 'TIMED_OUT' },
+      receipt,
+    ]);
+    expect(read.mock.calls).toEqual([[original.binding], [original.binding]]);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(first.dispatch).not.toHaveBeenCalled();
+    expect(second.dispatch).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
     expect(record).not.toHaveBeenCalled();
     expect(jest.getTimerCount()).toBe(0);
   });
