@@ -16,6 +16,7 @@ import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
   type OutstandingStatus,
+  type PurchaseComparison,
   type PurchaseDiscrepancy,
   type PurchaseGroup,
   type ReversalReview,
@@ -432,6 +433,126 @@ function ReversalStatus({
   );
 }
 
+function matchedReservations(detail: PurchaseGroup): number | undefined {
+  let total = 0;
+  for (const grant of detail.grants) {
+    if (grant.matchesEvaluation === false) continue;
+    if (grant.reservedPoints === undefined) return undefined;
+    total += grant.reservedPoints;
+  }
+  return total > 0 && Number.isSafeInteger(total) ? total : undefined;
+}
+
+function ComparePurchases({
+  comparison: { options, selected },
+  groups,
+  context,
+  filters,
+}: {
+  comparison: PurchaseComparison;
+  groups: PurchaseGroup[];
+  context: string;
+  filters: Record<string, string | undefined>;
+}): React.JSX.Element {
+  const columns = selected === 'DUPLICATE' ? undefined : selected;
+  const rows = [
+    ['جمع ناخالص امتیازهای ثبت‌شده', (detail: PurchaseGroup) => detail.subtotal],
+    ['امتیاز رزروشده برای پاداش‌های منطبق', matchedReservations],
+    ['امتیاز رزروشده در انتظار ثبت', (detail: PurchaseGroup) => detail.outstandingPoints],
+  ] as const;
+  return (
+    <div id="purchase-comparison" className="mb-4 space-y-3 rounded-lg border border-border p-4">
+      <form method="get" action="/rewards#purchase-comparison" className="space-y-3">
+        <ContextField context={context} />
+        {Object.entries(filters).map(([name, value]) =>
+          value === undefined ? null : <input key={name} type="hidden" name={name} value={value} />,
+        )}
+        <fieldset className="min-w-0 space-y-2">
+          <legend className="font-medium">مقایسهٔ دو خرید</legend>
+          <p className="text-sm text-content-muted">
+            دو خرید متفاوت از این صفحه انتخاب کنید. فهرست، امتیازهای فیلترشده را نشان می‌دهد. مقایسه
+            بر اساس جزئیات کامل هر خرید است.
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {['خرید اول', 'خرید دوم'].map((label, position) => {
+              const index = columns?.[position]?.index;
+              const id = `purchase-choice-${position}`;
+              return (
+                <label key={label} htmlFor={id} className="min-w-0 space-y-1">
+                  <span>{label}</span>
+                  <select
+                    id={id}
+                    name="pair"
+                    required
+                    className={controlClassName}
+                    defaultValue={index === undefined ? '' : options[index]}
+                  >
+                    <option value="" disabled>
+                      انتخاب خرید
+                    </option>
+                    {options.map((token, i) => {
+                      const group = groups[i];
+                      const latest = group?.grants[0];
+                      return group && latest ? (
+                        <option key={token} value={token}>
+                          {`خرید ${points(i + 1)} — ${formatJalaliDateTime(latest.grantedAt)} — ${points(group.subtotal)} امتیاز`}
+                        </option>
+                      ) : null;
+                    })}
+                  </select>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+        {selected === 'DUPLICATE' && <p role="alert">برای مقایسه دو خرید متفاوت انتخاب کنید.</p>}
+        <Button type="submit" tone="secondary">
+          مقایسهٔ خریدها
+        </Button>
+      </form>
+      {columns && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-3 text-center font-medium">
+            {columns.map(({ index }) => (
+              <h3 key={index}>خرید {points(index + 1)}</h3>
+            ))}
+          </div>
+          <dl className="divide-y divide-border text-center text-sm">
+            {rows.map(([label, amount]) => (
+              <div key={label} className="grid grid-cols-2 gap-2 py-2">
+                <dt className="col-span-2 text-content-muted">{label}</dt>
+                {columns.map(({ index, detail }) => {
+                  const value = detail && amount(detail);
+                  return (
+                    <dd key={index} className="font-medium tabular-nums">
+                      <span className="sr-only">خرید {points(index + 1)}، </span>
+                      {value === undefined ? 'نامشخص' : `${points(value)} امتیاز`}
+                    </dd>
+                  );
+                })}
+              </div>
+            ))}
+          </dl>
+          <div className="grid grid-cols-2 gap-3">
+            {columns.map(({ index, detail }) => (
+              <div key={index}>
+                <span className="sr-only">خرید {points(index + 1)}</span>
+                <ReversalStatus
+                  evidence={detail ? (detail.reversal ?? 'MISSING') : 'UNAVAILABLE'}
+                />
+              </div>
+            ))}
+          </div>
+          <p className="text-sm text-content-muted">
+            امتیازهای در انتظار ثبت در جمع ناخالص محاسبه نشده‌اند. اگر اطلاعات رزرو کامل نباشد، جمع
+            آن نامشخص است.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PurchaseHistory({
   groups,
   review,
@@ -466,6 +587,11 @@ function PurchaseHistory({
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
               <span>
+                {!detail && !review?.evidence && groups.length > 1 && (
+                  <span className="me-2 rounded-md bg-surface-sunken px-2 py-1 text-sm">
+                    خرید {points(index + 1)}
+                  </span>
+                )}
                 {detail
                   ? 'جمع ناخالص امتیازهای این خرید'
                   : review?.evidence
@@ -898,6 +1024,7 @@ export default async function RewardsPage({
       requestedComparison,
       params.review,
       params.reversalRef,
+      params.pair,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -1516,6 +1643,14 @@ export default async function RewardsPage({
                     </>
                   )}
                 </div>
+              )}
+              {result.data.purchaseComparison && result.data.purchaseGroups && (
+                <ComparePurchases
+                  comparison={result.data.purchaseComparison}
+                  groups={result.data.purchaseGroups}
+                  context={pageContext(session)}
+                  filters={historyParams(expanded, returnCursor)}
+                />
               )}
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />

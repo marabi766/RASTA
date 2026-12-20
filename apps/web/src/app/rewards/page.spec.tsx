@@ -3283,7 +3283,7 @@ describe('selected purchase reversal recheck', () => {
   });
 });
 
-describe('current page purchase reversal review', () => {
+describe('current page purchase review and comparison', () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   const launch = 'بررسی برگشت تسویهٔ خریدهای این صفحه';
   const purchases = Array.from({ length: 6 }, (_, index) => ({
@@ -3312,6 +3312,7 @@ describe('current page purchase reversal review', () => {
     organizationId = owner.organizationId,
     failure = 503,
     rows = purchases,
+    conflicting?: 'overlap' | 'wrong subtotal' | 'wrong owner' | 'partial reservation',
   ): string[] {
     answer({
       balance: { ...balance, organizationId },
@@ -3338,27 +3339,152 @@ describe('current page purchase reversal review', () => {
       if (index === 4) return Response.json({ message: 'private-error' }, { status: failure });
       const row = rows[index];
       if (!row) throw new Error('Unexpected detail');
-      const grants = [row, extra]
-        .filter((item) => item.sourceReference === row.sourceReference)
-        .map(({ id, triggerEvent, grantedAt, points }) => ({
-          ...owner,
-          id,
-          triggerEvent,
-          grantedAt,
-          points,
-          matchesEvaluation: true,
-        }));
+      const items = [row, extra].filter((item) => item.sourceReference === row.sourceReference);
+      // One grant is outside the visible history page.
+      if (index === 0) items.push({ ...extra, id: rewardId(8), points: 2 });
+      if (index === 1 && conflicting === 'overlap') items.push(extra);
+      const grants = items.map(({ id, triggerEvent, grantedAt, points }) => ({
+        ...owner,
+        id,
+        triggerEvent,
+        grantedAt,
+        points,
+        matchesEvaluation: true,
+        ...(index < 2 &&
+          !(conflicting === 'partial reservation' && id === extra.id) && {
+            reservedPoints: index === 0 ? 8 : 13,
+            matchesReservationPoints: false,
+          }),
+      }));
       return Response.json({
         ...owner,
+        ...(index === 1 && conflicting === 'wrong owner' && { organizationId: 'ORG-B' }),
         totalPoints: 999,
-        outstandingRuleCount: 0,
-        grossPoints: grants.reduce((sum, item) => sum + item.points, 0),
+        outstandingRuleCount: index === 0 ? 1 : 0,
+        outstandingPoints: index === 0 ? 4 : index === 1 ? 0 : undefined,
+        grossPoints: grants.reduce(
+          (sum, item) => sum + item.points,
+          index === 1 && conflicting === 'wrong subtotal' ? 1 : 0,
+        ),
         grants,
         reversal: outcomes[index],
       });
     });
     return reads;
   }
+
+  function choices(history: string): string[] {
+    const selects = [...history.matchAll(/<select\b[^>]*name="pair"[^>]*>(.*?)<\/select>/g)];
+    expect(selects).toHaveLength(2);
+    const options = [...(selects[0]?.[1] ?? '').matchAll(/<option value="([\w.-]+)"/g)].map(
+      ([, token]) => token ?? '',
+    );
+    expect(options).toHaveLength(purchases.length);
+    return options;
+  }
+
+  function amounts(html: string): string[] {
+    const table = html.split('id="purchase-comparison"')[1]?.split('</form>')[1]?.split('</dl>')[0];
+    return table?.match(/[۰-۹]+ امتیاز|نامشخص/g) ?? [];
+  }
+
+  it('compares only the two selected complete details in buyer order without inferring debits', async () => {
+    const reads = fixture();
+    const history = await render(query);
+    expect(history).toContain('>خرید ۶</span>');
+    const pair = choices(history).slice(0, 2).reverse();
+    expect(reads).toEqual([]);
+    pair.forEach((value, position) => {
+      expect(JSON.parse(Buffer.from(value.split('.')[0] ?? '', 'base64url').toString())).toEqual({
+        index: 1 - position,
+        exp: expect.any(Number),
+      });
+    });
+    const page = await render({ ...query, pair });
+    expect(reads).toEqual(
+      purchases
+        .slice(0, 2)
+        .reverse()
+        .map(({ id }) => rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true'),
+    );
+    expect(amounts(page)).toEqual([
+      '۱۰ امتیاز',
+      '۱۷ امتیاز',
+      '۱۳ امتیاز',
+      '۲۴ امتیاز',
+      '۰ امتیاز',
+      '۴ امتیاز',
+    ]);
+    expect(page).toContain('برگشت بخشی از مبلغ تسویه ثبت شده است.');
+    expect(page).toContain('درخواست برگشت در دست بررسی است.');
+    expect(page).toContain('این وضعیت به معنی کسر امتیاز نیست.');
+    expectNotDisclosed(page, ['private-', 'RWD_', 'APPLIED', '۹۹۹', 'ORG-A']);
+  });
+
+  it('distinguishes missing reservation and reversal evidence from an unavailable purchase', async () => {
+    fixture();
+    const page = await render({ ...query, pair: choices(await render(query)).slice(3, 5) });
+    expect(amounts(page)).toEqual(['۱۰ امتیاز', ...Array<string>(5).fill('نامشخص')]);
+    expect(page).toContain('وضعیت برگشت برای این خرید گزارش نشده است.');
+    expect(page).toContain('جزئیات این خرید در دسترس نیست.');
+    expectNotDisclosed(page, ['private-', 'RWD_']);
+  });
+
+  it('never sums an incomplete set of matched reservations', async () => {
+    fixture(owner.organizationId, 503, purchases, 'partial reservation');
+    const page = await render({ ...query, pair: choices(await render(query)).slice(0, 2) });
+    expect(amounts(page).slice(2, 4)).toEqual(['نامشخص', '۱۳ امتیاز']);
+  });
+
+  it.each(['wrong subtotal', 'wrong owner'] as const)(
+    'withholds invalid detail with %s',
+    async (problem) => {
+      fixture(owner.organizationId, 503, purchases, problem);
+      const page = await render({ ...query, pair: choices(await render(query)).slice(0, 2) });
+      expect(amounts(page)).toEqual([
+        '۱۷ امتیاز',
+        'نامشخص',
+        '۲۴ امتیاز',
+        'نامشخص',
+        '۴ امتیاز',
+        'نامشخص',
+      ]);
+      expect(page).not.toContain('برگشت بخشی از مبلغ تسویه ثبت شده است.');
+    },
+  );
+
+  it('rejects overlapping purchases and fails closed on denied access', async () => {
+    fixture(owner.organizationId, 503, purchases, 'overlap');
+    const options = choices(await render(query));
+    expect(await render({ ...query, pair: options.slice(0, 2) })).toContain(
+      'پیوند سابقه امتیازها معتبر نیست',
+    );
+    fixture(owner.organizationId, 403);
+    await expect(render({ ...query, pair: options.slice(3, 5) })).rejects.toThrow('not found');
+  });
+
+  it('rejects duplicate, invalid, mixed and expired selections before either read', async () => {
+    const reads = fixture();
+    const options = choices(await render(query));
+    const pair = options.slice(0, 2);
+    const first = options[0] ?? '';
+    expect(await render({ ...query, pair: [first, first] })).toContain(
+      'دو خرید متفاوت انتخاب کنید',
+    );
+    for (const change of [
+      { pair: first },
+      { pair: options.slice(0, 3) },
+      { pair: [first, first + 'x'] },
+      { pair, limit: '100' },
+      { pair, review: first },
+    ]) {
+      expect(await render({ ...query, ...change })).toContain('پیوند سابقه امتیازها معتبر نیست');
+    }
+    const hour = 60 * 60 * 1000;
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + hour + 1000);
+    expect(await render({ ...query, pair })).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expect(reads).toEqual([]);
+  });
 
   it('only reads the selected batch of distinct purchases and keeps partial evidence separate', async () => {
     const reads = fixture();
@@ -3412,7 +3538,9 @@ describe('current page purchase reversal review', () => {
 
   it('rejects altered, repeated, stale and cross-tenant batches before reading details', async () => {
     const reads = fixture();
-    const first = purchaseFilterQuery(await render(query), launch);
+    const history = await render(query);
+    const first = purchaseFilterQuery(history, launch);
+    const pair = choices(history).slice(0, 2);
     const token = first.review ?? '';
     for (const change of [{ review: token + 'x' }, { review: [token, token] }, { limit: '100' }]) {
       expect(await render({ ...first, ...change })).toContain('پیوند سابقه امتیازها معتبر نیست');
@@ -3420,6 +3548,7 @@ describe('current page purchase reversal review', () => {
     expect(reads).toEqual([]);
     const reordered = fixture(owner.organizationId, 503, [...purchases].reverse());
     expect(await render(first)).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expect(await render({ ...query, pair })).toContain('پیوند سابقه امتیازها معتبر نیست');
     expect(reordered).toEqual([]);
     const switched = {
       ...member(),
@@ -3434,6 +3563,9 @@ describe('current page purchase reversal review', () => {
     const page = await render({ ...first, ctx: pageContext(switched) });
     expect(page).toContain('پیوند سابقه امتیازها معتبر نیست');
     expectNotDisclosed(page, [token, 'private-', 'ORG-A', 'RWD_']);
+    const switchedPage = await render({ ...query, ctx: pageContext(switched), pair });
+    expect(switchedPage).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expectNotDisclosed(switchedPage, [...pair, 'private-', 'ORG-A', 'RWD_']);
     expect(foreignReads).toEqual([]);
   });
 });
