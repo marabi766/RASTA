@@ -2,8 +2,11 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   HttpCode,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -18,8 +21,17 @@ import {
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
-import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { getContext, RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
+import { z } from 'zod';
+import type { EconomicEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { PrismaService } from '../prisma/prisma.service';
+import { ENV } from '../tokens';
+import {
+  type IssuanceHistoryEntry,
+  IssuancePostingSimulation,
+} from './issuance-posting-simulation';
+import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { purchaseReversalStatuses } from './purchase-reversal';
 import { RULE_ENDPOINT } from './rule-reservation';
@@ -71,6 +83,13 @@ import {
   type RewardView,
   type UpdateRewardRuleDto,
 } from './dto';
+
+const issuanceQuery = z.strictObject({});
+interface IssuanceView {
+  source: 'FIXTURE';
+  history: readonly IssuanceHistoryEntry[];
+  summary: Record<'originalPoints' | 'compensationPoints' | 'remainingPoints', string>;
+}
 
 const purchaseReversalSchema = {
   type: 'object',
@@ -126,6 +145,10 @@ export class RewardController {
     private readonly recognition: RecognitionService,
     private readonly idempotency: IdempotencyStore,
     prisma: PrismaService,
+    @Inject(ENV) private readonly env: EconomicEnv,
+    @Optional()
+    @Inject(IssuancePostingSimulation)
+    private readonly issuance?: IssuancePostingSimulation,
   ) {
     this.replays = new RuleReplay(prisma);
   }
@@ -139,6 +162,76 @@ export class RewardController {
   }
 
   // ---- The caller's own standing -------------------------------------------
+
+  @Get('me/issuance')
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated insurance issuance points in the active organization',
+    description:
+      'Local fixtures only. One row per award in posting order, with a signed compensation for revocation. Totals are decimal strings. No spendable balance or credit. Requires insurance, rewards and an explicitly supplied simulation.',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'history', 'summary'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        history: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['issuanceId', 'originalPoints', 'compensationPoints', 'remainingPoints'],
+            properties: {
+              issuanceId: { type: 'string' },
+              originalPoints: { type: 'integer', minimum: 1 },
+              compensationPoints: { type: 'integer', maximum: 0 },
+              remainingPoints: { type: 'integer', minimum: 0 },
+            },
+          },
+        },
+        summary: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['originalPoints', 'compensationPoints', 'remainingPoints'],
+          properties: {
+            originalPoints: { type: 'string', pattern: '^[0-9]+$' },
+            compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
+            remainingPoints: { type: 'string', pattern: '^[0-9]+$' },
+          },
+        },
+      },
+    },
+  })
+  myIssuance(@Query(zodPipe(issuanceQuery)) _query: z.infer<typeof issuanceQuery>): IssuanceView {
+    this.assertAccess();
+    const { authType, organizationId, userId } = getContext();
+    if (
+      authType !== 'USER' ||
+      !organizationId ||
+      !userId ||
+      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance') ||
+      !(this.issuance instanceof IssuancePostingSimulation)
+    )
+      throw RastaError.forbidden();
+
+    const scope = { organizationId, beneficiaryUserId: userId };
+    const history = this.issuance.history(scope);
+    const summary = this.issuance.summary(scope);
+    if (!history || !summary) throw RastaError.forbidden();
+    return {
+      source: 'FIXTURE',
+      history,
+      summary: {
+        originalPoints: summary.originalPoints.toString(),
+        compensationPoints: summary.compensationPoints.toString(),
+        remainingPoints: summary.remainingPoints.toString(),
+      },
+    };
+  }
 
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')

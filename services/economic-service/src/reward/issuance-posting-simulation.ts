@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { previewIssuancePoints } from './issuance-preview';
 import {
+  canReadIssuanceHistory,
   issuanceReversalScope,
   IssuanceReversalSimulation,
   parseIssuanceEvidence,
@@ -44,7 +45,7 @@ interface Award {
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
 
-interface IssuanceHistoryEntry {
+export interface IssuanceHistoryEntry {
   readonly issuanceId: string;
   readonly originalPoints: number;
   /** Signed offset, matching the reversal simulation. */
@@ -93,20 +94,20 @@ export class IssuancePostingFixtureStore {
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
     const scope = historyScope.safeParse(input).data;
-    if (!scope || !this.canAccess(scope.organizationId)) return null;
+    if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
 
     const rows: IssuanceHistoryEntry[] = [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
     if (!awards) return rows;
     for (const [issuanceId, award] of awards) {
       if (award.beneficiaryUserId !== scope.beneficiaryUserId) continue;
-      const balance = award.reversal.balance({ ...scope, issuanceId });
-      if (!balance) return null;
+      const compensationPoints = award.reversal.compensationPoints({ ...scope, issuanceId });
+      if (compensationPoints === null) return null;
       rows.push({
         issuanceId,
         originalPoints: award.frozenPoints,
-        compensationPoints: balance.offsets[0]?.points ?? 0,
-        remainingPoints: balance.netPoints,
+        compensationPoints,
+        remainingPoints: award.frozenPoints + compensationPoints,
       });
     }
     return rows;

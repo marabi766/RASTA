@@ -484,6 +484,31 @@ describe('isolated issuance awards', () => {
     expect(readIssuance).toHaveBeenCalledTimes(3);
   });
 
+  it('limits a verified beneficiary to reading their own points', async () => {
+    const { simulate, simulation, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const reader = {
+      ...principal(),
+      authType: 'USER' as const,
+      roles: ['DRIVER'],
+      userId: beneficiaryUserId,
+      platformUserId: true,
+    };
+    await runWithContext(reader, async () => {
+      expect(simulation.history(historyScope)).toHaveLength(1);
+      expect(simulation.summary({ ...historyScope, beneficiaryUserId: otherUser })).toBeNull();
+      expect(simulation.history({ ...historyScope, organizationId: otherTenant })).toBeNull();
+      expect(simulation.reversal(request)).toBeNull();
+      await expect(simulation.simulate(request, fixture, asOf)).resolves.toMatchObject({
+        status: 'REFUSED',
+      });
+    });
+    runWithContext({ ...reader, platformUserId: false }, () => {
+      expect(simulation.history(historyScope)).toBeNull();
+    });
+    expect(readIssuance).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['history', 'summary'] as const)(
     'denies invalid scopes, callers and withdrawn modules for %s',
     async (method) => {
