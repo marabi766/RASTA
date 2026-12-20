@@ -1,11 +1,26 @@
+import { isDeepStrictEqual } from 'node:util';
 import { presentTransactionStatus } from '@/lib/labels';
 import { CONTEXT_PARAM } from '@/lib/page-context';
+import { isReturnStatus } from '@/lib/return-fields';
+import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
 import { financialReader } from './financial-read';
-import { fetchReturnOrder, type OrderDetail } from './orders';
+import { fetchReturnOrder, type OrderDetail, type ReturnOrder } from './orders';
 import { pageContext } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
+import { readReturnRefund } from './return-refund';
+import {
+  assessShipments,
+  canReadReturns,
+  fetchReturnShipments,
+  returnCallerOf,
+  type OrderReturnRequests,
+  type ReturnRequest,
+} from './returns';
+import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { fetchTransaction } from './transactions';
+
+type CreditCoverage = 'PARTIAL' | 'FULL' | 'INCONSISTENT' | 'UNVERIFIED';
 
 export type OrderFinance =
   | {
@@ -13,11 +28,106 @@ export type OrderFinance =
       readonly status: string;
       readonly label: string;
       readonly transactionHref: string;
+      /** Server component only. Keep the verified references and session off the screen. */
+      readonly readCoverage: (requests: OrderReturnRequests) => Promise<CreditCoverage>;
     }
   | { readonly kind: 'UNVERIFIED' };
 
 const unverified = { kind: 'UNVERIFIED' } as const;
 const settledStatuses = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
+
+// Keep the same bounds as the returns panel. Its summary is a separate read
+// without transaction identity, so verify against the pinned order here.
+const MAX_RESOLVED_RETURNS = 20;
+const REFUND_BATCH_SIZE = 4;
+const SHIPMENT_PAGES_PER_RETURN = 1;
+
+function distinctReturns(
+  order: ReturnOrder,
+  requests: OrderReturnRequests,
+): ReturnRequest[] | null {
+  const seen = new Map<string, ReturnRequest>();
+  const shipments = new Set<string>();
+  const remaining = new Map(order.lines.map((line) => [line.id, line.quantity]));
+  const resolved: ReturnRequest[] = [];
+  for (const request of requests.items) {
+    if (
+      request.orderId !== order.id ||
+      request.buyerOrganizationId !== order.buyerOrganizationId ||
+      request.supplierOrganizationId !== order.supplierOrganizationId ||
+      !isReturnStatus(request.status)
+    )
+      return null;
+    const previous = seen.get(request.id);
+    if (previous) {
+      if (!isDeepStrictEqual(previous, request)) return null;
+      continue;
+    }
+    seen.set(request.id, request);
+    if (request.returnShipmentId) {
+      if (shipments.has(request.returnShipmentId)) return null;
+      shipments.add(request.returnShipmentId);
+    }
+    if (request.status !== 'RESOLVED') continue;
+    if (!request.returnShipmentId || resolved.length >= MAX_RESOLVED_RETURNS) return null;
+    for (const line of request.lines) {
+      const available = remaining.get(line.orderLineId);
+      if (available === undefined || line.quantity > available) return null;
+      remaining.set(line.orderLineId, available - line.quantity);
+    }
+    resolved.push(request);
+  }
+  return resolved;
+}
+
+async function readCoverage(
+  session: WebSession,
+  order: ReturnOrder,
+  status: string,
+  requests: OrderReturnRequests,
+): Promise<CreditCoverage> {
+  const caller = returnCallerOf(session);
+  if (
+    !requests.complete ||
+    !settledStatuses.has(status) ||
+    order.status !== 'COMPLETED' ||
+    !order.completedAt ||
+    caller.organizationId !== order.buyerOrganizationId ||
+    !canReadReturns(caller.roles) ||
+    !rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES) ||
+    !provincePageEnabled('/settlements')
+  )
+    return 'UNVERIFIED';
+  const resolved = distinctReturns(order, requests);
+  if (!resolved?.length) return 'UNVERIFIED';
+
+  let applied = 0n;
+  for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
+    const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
+    const refunds = await Promise.all(
+      batch.map(async (request) => {
+        const listed = await fetchReturnShipments(session, request.id, SHIPMENT_PAGES_PER_RETURN);
+        if (listed.kind !== 'OK' || listed.data.items.length !== 1) return null;
+        return readReturnRefund(
+          session,
+          request.id,
+          request,
+          order,
+          assessShipments(request, listed),
+        );
+      }),
+    );
+    for (const refund of refunds) {
+      if (!refund || refund.status === 'UNVERIFIED') return 'UNVERIFIED';
+      if (refund.status === 'APPLIED') applied += BigInt(refund.grossMinor);
+    }
+  }
+  const original = BigInt(order.totalAmountMinor);
+  if (applied === 0n || applied > original) return 'UNVERIFIED';
+  const full = applied === original;
+  if (status !== (full ? 'REVERSED' : 'PARTIALLY_REVERSED')) return 'INCONSISTENT';
+  return full ? 'FULL' : 'PARTIAL';
+}
 
 /** Only the buyer may see this projection, even for platform-wide transaction readers. */
 export async function readOrderFinance(
@@ -76,5 +186,6 @@ export async function readOrderFinance(
     status: transaction.status,
     label,
     transactionHref: `/transactions/${encodeURIComponent(transaction.id)}?${query}`,
+    readCoverage: (requests) => readCoverage(session, linked.data, transaction.status, requests),
   };
 }

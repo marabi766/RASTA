@@ -23,6 +23,7 @@ import { utcInstant } from '@/server/instant';
 import { shipmentStatusLabel } from '@/lib/inventory-commands';
 import type { OrderShipments } from '@/server/inventory';
 import type { OrderFinance } from '@/server/order-finance';
+import type { OrderReturnRequests } from '@/server/returns';
 import {
   BRANCH_EXPLANATIONS,
   COMMAND_LABELS,
@@ -40,6 +41,36 @@ import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
 import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
 import { ownValue } from '@/lib/own-key';
+
+export async function ReturnCreditCoverage({
+  finance,
+  requests,
+}: {
+  finance: Extract<OrderFinance, { kind: 'VERIFIED' }>;
+  requests: OrderReturnRequests;
+}): Promise<React.JSX.Element | null> {
+  const coverage = await finance.readCoverage(requests);
+  if (coverage === 'INCONSISTENT') {
+    return (
+      <Alert tone="warning" className="mt-2">
+        <p dir="rtl">
+          وضعیت تراکنش با مجموع اعتبارهای ثبت‌شدهٔ بازگشت کالا هم‌خوان نیست. جزئیات تراکنش و
+          اعتبارهای بازگشت را بررسی کنید.
+        </p>
+      </Alert>
+    );
+  }
+  if (coverage === 'UNVERIFIED' && finance.status === 'SETTLED') return null;
+  return (
+    <p dir="rtl" className="mt-2 text-sm text-content-muted">
+      {coverage === 'UNVERIFIED'
+        ? 'اطلاعات کافی برای تطبیق وضعیت تراکنش با اعتبارهای بازگشت کالا در دسترس نیست.'
+        : coverage === 'FULL'
+          ? 'اعتبارهای ثبت‌شدهٔ بازگشت کالا کل مبلغ اولیهٔ سفارش را پوشش می‌دهند.'
+          : 'اعتبارهای ثبت‌شدهٔ بازگشت کالا بخشی از مبلغ اولیهٔ سفارش را پوشش می‌دهند.'}
+    </p>
+  );
+}
 
 /**
  * One order: where it is, what it contains, and what **this viewer** may do
@@ -531,6 +562,13 @@ export function OrderDetailScreen({
                   مبلغ برگشت وجه در این صفحه مشخص نیست.
                 </p>
               )}
+              {returns?.requests?.kind === 'OK' &&
+                returns.requests.data.items.some((request) => request.status === 'RESOLVED') &&
+                (finance.status === 'SETTLED' ||
+                  finance.status === 'PARTIALLY_REVERSED' ||
+                  finance.status === 'REVERSED') && (
+                  <ReturnCreditCoverage finance={finance} requests={returns.requests.data} />
+                )}
               <div className="mt-2 flex flex-wrap gap-2">
                 <ButtonLink
                   href={finance.transactionHref}
