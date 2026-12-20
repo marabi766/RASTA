@@ -1,0 +1,149 @@
+import {
+  ID_PREFIXES,
+  organizationIdSchema,
+  prefixedIdSchema,
+  ULID_REGEX,
+  userIdSchema,
+} from '@rasta/contracts';
+import { z } from 'zod';
+import type { Prisma } from '../generated/prisma';
+import { settlementIdSchema } from '../settlement/dto';
+import { createRewardRuleSchema } from './dto';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
+
+const scopeSchema = z.strictObject({
+  organizationId: organizationIdSchema,
+  userId: userIdSchema,
+  orderId: prefixedIdSchema(ID_PREFIXES.order),
+  settlementId: settlementIdSchema,
+});
+const grantSchema = z.strictObject({
+  id: prefixedIdSchema(ID_PREFIXES.reward),
+  ruleId: z.string().regex(new RegExp(`^RWR_${ULID_REGEX.source.slice(1)}`)),
+  points: createRewardRuleSchema.shape.points,
+});
+type Scope = z.infer<typeof scopeSchema>;
+type Grant = z.infer<typeof grantSchema>;
+type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
+type Balance = {
+  netPoints: bigint;
+  compensations: { grantId: string; points: bigint }[];
+};
+
+function authorized(scope: Scope): Scope | null {
+  const parsed = scopeSchema.safeParse(scope);
+  return parsed.success && canAccessPurchaseReservation(parsed.data.organizationId)
+    ? parsed.data
+    : null;
+}
+
+/** One independently seeded purchase per simulation. Only points in this
+ * fixture can be offset. Reversal evidence can never supply an opening balance. */
+export class PurchaseReversalSimulation {
+  private compensations = new Map<string, bigint>();
+
+  private constructor(
+    private readonly db: Reader,
+    private readonly purchase: Scope,
+    private readonly grants: Grant[],
+  ) {}
+
+  static seed(
+    db: Reader,
+    scope: Scope,
+    grants: readonly Grant[],
+  ): PurchaseReversalSimulation | null {
+    const purchase = authorized(scope);
+    if (!purchase) return null;
+    const parsed = grantSchema.array().nonempty().safeParse(grants);
+    if (!parsed.success) return null;
+    const rows = parsed.data;
+    if (
+      new Set(rows.map((g) => g.id)).size !== rows.length ||
+      new Set(rows.map((g) => g.ruleId)).size !== rows.length
+    )
+      return null;
+    return new PurchaseReversalSimulation(db, purchase, rows);
+  }
+
+  private permits(scope: Scope): boolean {
+    const caller = authorized(scope);
+    return (
+      caller?.organizationId === this.purchase.organizationId &&
+      caller.userId === this.purchase.userId &&
+      caller.orderId === this.purchase.orderId &&
+      caller.settlementId === this.purchase.settlementId
+    );
+  }
+
+  balance(scope: Scope): Balance | null {
+    if (!this.permits(scope)) return null;
+    const compensations = Array.from(this.compensations, ([grantId, points]) => ({
+      grantId,
+      points,
+    }));
+    const gross = this.grants.reduce((total, grant) => total + BigInt(grant.points), 0n);
+    return {
+      netPoints: compensations.reduce((total, row) => total + row.points, gross),
+      compensations,
+    };
+  }
+
+  private async confirmed(reversalId: string): Promise<boolean> {
+    const { organizationId, orderId, settlementId, userId } = this.purchase;
+    const target = await readPurchaseReversalCase(this.db, organizationId, reversalId);
+    if (
+      target?.status !== 'APPLIED' ||
+      target.orderId !== orderId ||
+      target.settlementId !== settlementId
+    )
+      return false;
+
+    const snapshot = await readPurchaseReversalGrants(
+      this.db,
+      organizationId,
+      orderId,
+      settlementId,
+    );
+    if (
+      snapshot?.status !== 'APPLIED' ||
+      snapshot.hasPendingCase ||
+      snapshot.evaluation?.userId !== userId ||
+      snapshot.grants.length !== this.grants.length ||
+      snapshot.evaluation.rules.length !== this.grants.length
+    )
+      return false;
+
+    // Require a bijection across seed, actual grants and frozen reservations.
+    // Equal totals cannot justify offsetting a different grant or rule.
+    const posted = new Map(snapshot.grants.map((grant) => [grant.id, grant]));
+    const frozen = new Map(
+      snapshot.evaluation.rules.map((rule) => [rule.ruleId, rule.reservedPoints]),
+    );
+    return this.grants.every(({ id, ruleId, points }) => {
+      const grant = posted.get(id);
+      return (
+        grant?.userId === userId &&
+        grant.ruleId === ruleId &&
+        grant.points === points &&
+        frozen.get(ruleId) === points
+      );
+    });
+  }
+
+  /** Newly compensated grant count, zero for verified replay, null if unresolved. */
+  async simulate(scope: Scope, reversalId: string): Promise<number | null> {
+    if (!this.permits(scope)) return null;
+    try {
+      if (!(await this.confirmed(reversalId))) return null;
+    } catch {
+      return null;
+    }
+    // Applied siblings share the original grants. Publish the entire set in
+    // one synchronous step after the last await, including on concurrent retries.
+    if (this.compensations.size) return 0;
+    this.compensations = new Map(this.grants.map(({ id, points }) => [id, -BigInt(points)]));
+    return this.compensations.size;
+  }
+}

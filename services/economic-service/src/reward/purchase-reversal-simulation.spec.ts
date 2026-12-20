@@ -1,0 +1,190 @@
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { PurchaseReversalSimulation } from './purchase-reversal-simulation';
+
+const scope = {
+  organizationId: 'ORG-TEST-BUYER',
+  userId: 'USR-TEST-BUYER',
+  orderId: `ORD_${'1'.repeat(26)}`,
+  settlementId: `STL_${'2'.repeat(26)}`,
+};
+const { orderId, settlementId, userId } = scope;
+const principal = createSystemContext({
+  organizationId: scope.organizationId,
+  callerService: 'economic-service',
+  correlationId: 'test-reversal-simulation',
+});
+const first = `SRV_${'3'.repeat(26)}`;
+const sibling = `SRV_${'4'.repeat(26)}`;
+const target = { orderId, settlementId, reversalId: first, status: 'APPLIED' };
+const a = { id: `RWD_${'5'.repeat(26)}`, ruleId: `RWR_${'6'.repeat(26)}`, points: 7 };
+const b = { id: `RWD_${'7'.repeat(26)}`, ruleId: `RWR_${'8'.repeat(26)}`, points: 11 };
+const postedA = { id: a.id, ruleId: a.ruleId, userId, points: 7 };
+const postedB = { id: b.id, ruleId: b.ruleId, userId, points: 11 };
+const ruleA = { ruleId: a.ruleId, reservedPoints: 7 };
+const ruleB = { ruleId: b.ruleId, reservedPoints: 11 };
+const full = {
+  status: 'REVERSED',
+  fullyReversed: true,
+  cases: ['APPLIED', 'REJECTED'],
+  grants: [postedB, postedA],
+  evaluation: { userId, rules: [ruleA, ruleB] },
+};
+const opening = { netPoints: 18n, compensations: [] };
+const closing = {
+  netPoints: 0n,
+  compensations: [
+    { grantId: a.id, points: -7n },
+    { grantId: b.id, points: -11n },
+  ],
+};
+
+function fixture() {
+  const db = { $queryRaw: jest.fn() };
+  const simulation = runWithContext(principal, () =>
+    PurchaseReversalSimulation.seed(db, scope, [a, b]),
+  );
+  if (!simulation) throw new Error('test fixture rejected');
+  return { db, simulation };
+}
+
+describe('purchase reversal simulation', () => {
+  it.each([
+    [first, sibling],
+    [sibling, first],
+  ])(
+    'offsets each grant once across concurrent deliveries and siblings (order %#)',
+    (left, right) =>
+      runWithContext(principal, async () => {
+        const { db, simulation } = fixture();
+        expect(simulation.balance(scope)).toEqual(opening);
+        const ids = [left, right, left];
+        for (const reversalId of ids)
+          db.$queryRaw.mockResolvedValueOnce([{ ...target, reversalId }]);
+        db.$queryRaw.mockResolvedValue([full]);
+        const results = await Promise.all(ids.map((id) => simulation.simulate(scope, id)));
+        expect(results.sort()).toEqual([0, 0, 2]);
+        expect(simulation.balance(scope)).toEqual(closing);
+        db.$queryRaw.mockResolvedValueOnce([{ ...target, reversalId: right }]);
+        await expect(simulation.simulate(scope, right)).resolves.toBe(0);
+        db.$queryRaw
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([{ ...full, grants: [] }]);
+        await expect(simulation.simulate(scope, first)).resolves.toBeNull();
+        expect(simulation.balance(scope)).toEqual(closing);
+      }),
+  );
+
+  it.each([
+    { status: 'OPEN' },
+    { status: 'PROPOSED' },
+    { status: 'REJECTED' },
+    { reversalId: sibling },
+    { orderId: `ORD_${'9'.repeat(26)}` },
+    { settlementId: `STL_${'9'.repeat(26)}` },
+  ])('requires the exact applied case before reading grants (case %#)', (change) =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      db.$queryRaw.mockResolvedValueOnce([{ ...target, ...change }]).mockResolvedValue([full]);
+      await expect(simulation.simulate(scope, first)).resolves.toBeNull();
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(simulation.balance(scope)).toEqual(opening);
+    }),
+  );
+
+  it.each([
+    { status: 'PARTIALLY_REVERSED', fullyReversed: false },
+    { status: 'SETTLED', cases: ['OPEN'], fullyReversed: false },
+    { cases: ['APPLIED', 'PROPOSED'] },
+    { cases: ['APPLIED', 'OPEN'] },
+    { fullyReversed: false },
+    { evaluation: null },
+    { evaluation: { ...full.evaluation, userId: 'USR-TEST-OTHER' } },
+    { evaluation: { userId, rules: [ruleA, ruleB, { ruleId: 'missing', reservedPoints: 1 }] } },
+    { evaluation: { userId, rules: [ruleA, ruleA] } },
+    { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: null }] } },
+    { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: 10 }] } },
+    { grants: [postedA] },
+    { grants: [postedA, { ...postedB, userId: 'USR-TEST-OTHER' }] },
+    { grants: [postedA, { ...postedB, id: `RWD_${'9'.repeat(26)}` }] },
+    { grants: [postedA, { ...postedB, ruleId: a.ruleId }] },
+    {
+      grants: [
+        { ...postedA, points: 11 },
+        { ...postedB, points: 7 },
+      ],
+    },
+    { grants: [postedA, postedB, { ...postedB, id: `RWD_${'9'.repeat(26)}` }] },
+  ])('leaves the entire purchase unresolved until evidence matches (case %#)', (change) =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([{ ...full, ...change }]);
+      await expect(simulation.simulate(scope, first)).resolves.toBeNull();
+      expect(simulation.balance(scope)).toEqual(opening);
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
+      await expect(simulation.simulate(scope, first)).resolves.toBe(2);
+      expect(simulation.balance(scope)).toEqual(closing);
+    }),
+  );
+
+  it('keeps unavailable evidence unresolved and isolates the seed and returned entries', () =>
+    runWithContext(principal, async () => {
+      const db = {
+        $queryRaw: jest.fn().mockResolvedValueOnce([target]).mockRejectedValueOnce(new Error()),
+      };
+      const seed = { ...a };
+      const simulation = PurchaseReversalSimulation.seed(db, scope, [seed, b]);
+      if (!simulation) throw new Error('test fixture rejected');
+      seed.points++;
+      await expect(simulation.simulate(scope, first)).resolves.toBeNull();
+      expect(simulation.balance(scope)).toEqual(opening);
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
+      await expect(simulation.simulate(scope, first)).resolves.toBe(2);
+      simulation.balance(scope)?.compensations.pop();
+      expect(simulation.balance(scope)).toEqual(closing);
+    }));
+
+  it('rejects invalid or ambiguous fixture grants', () =>
+    runWithContext(principal, () => {
+      const db = { $queryRaw: jest.fn() };
+      for (const grants of [
+        [],
+        [a, { ...b, id: a.id }],
+        [a, { ...b, ruleId: a.ruleId }],
+        [{ ...a, points: 0 }],
+      ]) {
+        expect(PurchaseReversalSimulation.seed(db, scope, grants)).toBeNull();
+      }
+    }));
+
+  it.each([
+    undefined,
+    { ...principal, organizationId: 'ORG-TEST-OTHER' },
+    { ...principal, authType: 'USER' as const },
+    { ...principal, roles: [] },
+    { ...principal, callerService: 'marketplace-service' },
+  ])('denies unauthorized seed, balance and replay before reading (case %#)', async (caller) => {
+    const { db, simulation } = fixture();
+    const check = async (): Promise<void> => {
+      expect(PurchaseReversalSimulation.seed(db, scope, [a])).toBeNull();
+      expect(simulation.balance(scope)).toBeNull();
+      await expect(simulation.simulate(scope, first)).resolves.toBeNull();
+    };
+    await (caller ? runWithContext(caller, check) : check());
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('binds the fixture to the original purchase and subject even for SYSTEM', () =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      for (const change of [
+        { userId: 'USR-TEST-OTHER' },
+        { orderId: `ORD_${'9'.repeat(26)}` },
+        { settlementId: `STL_${'9'.repeat(26)}` },
+      ]) {
+        const other = { ...scope, ...change };
+        expect(simulation.balance(other)).toBeNull();
+        await expect(simulation.simulate(other, first)).resolves.toBeNull();
+      }
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+    }));
+});
