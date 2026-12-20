@@ -176,6 +176,45 @@ describe('buyer refund follow-up on the current page', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  it('shows verified credit only on its linked return when two resolved returns share an order', () => {
+    const credited = resolved(2);
+    const unverified = resolved(1);
+    const unverifiedRefund = { status: 'UNVERIFIED', grossMinor: below.grossMinor } as const;
+    const refunds = new Map<string, ListRefund>([
+      [credited.id, applied],
+      [unverified.id, unverifiedRefund],
+    ]);
+    render(
+      <ReturnsScreen
+        query={query}
+        result={page([unverified, credited])}
+        refunds={refunds}
+        actionable={new Set()}
+      />,
+    );
+
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    const [unverifiedRow, creditedRow] = rows;
+    for (const [row, request] of [
+      [unverifiedRow, unverified],
+      [creditedRow, credited],
+    ] as const) {
+      expect(within(row).getByRole('link', { name: /درخواست بازگشت/ })).toHaveAttribute(
+        'href',
+        `/returns/${request.id}?ctx=${TEST_CONTEXT}`,
+      );
+      expect(row).toHaveTextContent(ORDER_ID);
+    }
+    expect(creditedRow).toHaveTextContent(formatMoney(applied.grossMinor));
+    expect(creditedRow).toHaveTextContent('به کیف پول خریدار');
+    expect(unverifiedRow).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست.');
+    expect(unverifiedRow).not.toHaveTextContent('به کیف پول خریدار');
+    expect(unverifiedRow).not.toHaveTextContent(formatMoney(applied.grossMinor));
+    expect(unverifiedRow).not.toHaveTextContent(formatMoney(unverifiedRefund.grossMinor));
+    expect(creditedRow).not.toHaveTextContent(formatMoney(unverifiedRefund.grossMinor));
+  });
+
   it('toggles below-value credits alone and resets the selection on navigation', async () => {
     const items = [resolved(1), resolved(2)];
     const props = {
