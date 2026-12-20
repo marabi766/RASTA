@@ -1534,6 +1534,7 @@ describe('saved new-sale simulation in policy history', () => {
     offer: preview.offers.sampleB,
   } as const;
   const show = { name: 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید' };
+  const saleLimits = { name: 'مقایسهٔ رسید خرید بیمهٔ جدید با سقف‌ها' };
   const earlierWindow = {
     ...coverageWindow,
     validFrom: '2027-01-10T00:00:00Z',
@@ -1556,6 +1557,99 @@ describe('saved new-sale simulation in policy history', () => {
 
   beforeEach(() => {
     sessionStorage.setItem(saved, reference);
+  });
+
+  it('compares the saved sale with current limits independently of fresh prices', async () => {
+    action.mockResolvedValueOnce({
+      ...receipt,
+      offer: { ...receipt.offer, premiumMinor: '510007', deductibleMinor: '35009' },
+    });
+    render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...scope, tokens: review.tokens }}
+      />,
+    );
+    setCeiling(premiumLabel, '۵۱۰٬۰۰۶');
+    setCeiling(deductibleLabel, '35008');
+    fireEvent.click(screen.getByRole('button', reopen));
+    const limits = await screen.findByRole('group', saleLimits);
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۱ ریال');
+    expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۱ ریال');
+    expect(limits).toHaveTextContent('بیشتر است');
+    const fresh = screen.getByRole('table', receiptComparison);
+    expect(fresh).toHaveTextContent('۷ ریال کاهش');
+    expect(fresh).toHaveTextContent('۹ ریال کاهش');
+    setCeiling(premiumLabel, '510007');
+    setCeiling(deductibleLabel, '۳۵٬۰۰۹');
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۰ ریال');
+    expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۰ ریال');
+    expect(limits).toHaveTextContent('در محدودهٔ سقف‌های واردشده');
+    expect(fresh).toHaveTextContent('۷ ریال کاهش');
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' }));
+    expect(screen.queryByRole('group', saleLimits)).toBeNull();
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('510007');
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect([...reviewCall(0)[3].entries()]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [NEW_SALE_STATUS_FIELD, reference],
+    ]);
+    expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+  });
+
+  it('handles absent, invalid and large limits exactly in history without fresh prices', async () => {
+    action.mockResolvedValueOnce({
+      ...receipt,
+      offer: { ...receipt.offer, premiumMinor: '9223372036854775807' },
+    });
+    render(page());
+    fireEvent.click(history().getByRole('button', show));
+    const limits = await history().findByRole('group', saleLimits);
+    expect(limits).not.toHaveTextContent(/مازاد|در محدوده/);
+    expect(within(limits).queryByRole('button', usePremium)).toBeNull();
+    setCeiling(premiumLabel, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶');
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۱ ریال');
+    expect(limits).toHaveTextContent('مازاد فرانشیز رسید بدون سقف');
+    setCeiling(premiumLabel, '0');
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
+    setCeiling(deductibleLabel, '٣٥٠٠٠');
+    setCeiling(premiumLabel, '9223372036854775808');
+    expect(limits).not.toHaveTextContent(/مازاد|در محدوده/);
+    setCeiling(premiumLabel, '');
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید بدون سقف');
+    expect(limits).toHaveTextContent('در محدودهٔ سقف‌های واردشده');
+    setCeiling(deductibleLabel, '');
+    expect(limits).not.toHaveTextContent(/مازاد|در محدوده/);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+  });
+
+  it('requires a new status check if a removed history reference reappears', async () => {
+    action.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    render(page());
+    fireEvent.click(history().getByRole('button', show));
+    const limits = await history().findByRole('group', saleLimits);
+    setCeiling(deductibleLabel, '0');
+    expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳۵٬۰۰۰ ریال');
+    sessionStorage.removeItem(saved);
+    fireEvent(window, new Event('pageshow'));
+    expect(history().queryByRole('group', saleLimits)).toBeNull();
+    sessionStorage.setItem(saved, reference);
+    fireEvent(window, new Event('pageshow'));
+    expect(history().queryByText(/ریال/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    fireEvent.click(await history().findByRole('button', show));
+    expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
+    expect(history().queryByText(/ریال/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(sessionStorage.getItem(saved)).toBeNull();
   });
 
   it('reopens two sales independently through authenticated status checks without replaying either sale', async () => {
@@ -1933,6 +2027,27 @@ describe('saved new-sale simulation in policy history', () => {
     expect(history().queryByRole('button', retryComparison)).toBeNull();
     expect(history().queryByText(/ریال|تأیید رسید فعلاً ممکن نیست/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards both sets of terms when one reference disappears and returns', async () => {
+    sessionStorage.setItem(saved, twoReferences);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(olderReceipt);
+    render(page());
+    await compareSaved();
+    expect(await history().findByRole('table', savedComparison)).toBeVisible();
+    sessionStorage.setItem(saved, reference);
+    await act(async () => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    expect(history().queryByRole('table', savedComparison)).toBeNull();
+    sessionStorage.setItem(saved, twoReferences);
+    fireEvent(window, new Event('pageshow'));
+    expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
+    expect(history().queryByText(/ریال/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
   });
 
   it('drops the comparison during pending recovery and does not restore stale terms afterward', async () => {
