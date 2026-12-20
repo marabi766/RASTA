@@ -19,7 +19,7 @@ import { loadRfqSuppliers, submitRfqIssue } from '../aggregations/[id]/issue-act
 import DiscoveryPage from '../page';
 import { checkQuotationStatus } from '../quotation-status-actions';
 import { submitRfqCancel } from './cancel-actions';
-import { submitRfqClose } from './close-actions';
+import { checkRfqClose, submitRfqClose } from './close-actions';
 import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
 import RfqPage from './page';
 
@@ -158,6 +158,7 @@ function protectedFields(html: string): FormData {
 it('distinguishes a demand reader from a configured issuer and rechecks the grant before posting', async () => {
   const adminForm = await closeForm();
   process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  expect(await checkRfqClose(adminForm)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, adminForm)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
   answer(rfq);
@@ -312,6 +313,108 @@ it.each(['lost reply', 'in progress'])(
   },
 );
 
+const openingQuery = (): Query => ({ side: 'BUYER', opening: '1', ctx: pageContext(buyer) });
+const openingControl = 'درخواست بازگشایی و دریافت کد';
+
+it('reconciles a lost reply through PUBLISHED then CLOSED with one close and a separate audited read', async () => {
+  const form = await closeForm();
+  gateway.mockRejectedValueOnce(new Error(privateText));
+  const first = await submitRfqClose(null, form);
+  expect(first).toMatchObject({ kind: 'UNCONFIRMED' });
+  form.set('id', 'RFQ-2');
+  form.set('organizationId', 'ORG-B');
+  form.set('status', 'CLOSED');
+  answer(rfq);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'PUBLISHED' });
+  expect(await submitRfqClose(first, form)).toEqual(first);
+  answer(closed);
+  const check = await checkRfqClose(form);
+  expect(check).toEqual({
+    kind: 'CLOSED',
+    openingHref:
+      '/procurement/discovery/RFQ-1?side=BUYER&opening=1&ctx=' + pageContext(buyer) + '#rfq-review',
+  });
+  expect(gateway).toHaveBeenCalledTimes(3);
+  if (check.kind !== 'CLOSED') throw new Error('Missing opening link');
+  const url = new URL(check.openingHref, 'https://portal.test');
+  const query = Object.fromEntries(url.searchParams);
+  answer(closed);
+  answer({ rfqId: rfq.id, opened: false, count: 1, items: [{ receivedAt: rfq.issuedAt }] });
+  const html = await detail(query);
+  expect(html).toContain(openingControl);
+  expect(html).not.toContain(privateText);
+  expect(html).not.toContain('بستن استعلام');
+  const path = '/v1/rfqs/RFQ-1';
+  expect(
+    gateway.mock.calls.map(([input, init]) => [
+      init?.method ?? 'GET',
+      new URL(String(input)).pathname,
+    ]),
+  ).toEqual([
+    ['POST', path + '/close'],
+    ['GET', path],
+    ['GET', path],
+    ['GET', path],
+    ['GET', path + '/quotations'],
+  ]);
+  for (const [, init] of gateway.mock.calls) {
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+    expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+  }
+
+  session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
+  expect(gateway).toHaveBeenCalledTimes(5);
+  answer(closed);
+  const switched = await detail(query);
+  expect(switched).not.toContain(openingControl);
+  expect(switched).not.toContain('product-marker');
+  expect(gateway).toHaveBeenCalledTimes(6);
+});
+
+it.each([rfq, { ...closed, status: 'EVALUATING', version: 3 }])(
+  'never follows a saved opening link into a close or a bid read for $status',
+  async (snapshot) => {
+    answer(snapshot);
+    const html = await detail(openingQuery());
+    expect(html).toContain('وضعیت استعلام تغییر کرده است');
+    expect(html).not.toContain(openingControl);
+    expect(html).not.toContain('بستن استعلام');
+    expect(html).not.toContain(privateText);
+    expect(gateway).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('blocks mixed panels and refuses unexpected sealed fields before offering opening controls', async () => {
+  await expect(detail({ ...openingQuery(), review: '1' })).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+  answer(closed);
+  answer({
+    rfqId: rfq.id,
+    opened: false,
+    count: 1,
+    items: [{ receivedAt: rfq.issuedAt, price: privateText }],
+  });
+  const html = await detail(openingQuery());
+  expect(html).not.toContain(openingControl);
+  expect(html).not.toContain(privateText);
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it('withholds the opening link on denied, unavailable or superseded reads', async () => {
+  const form = await closeForm();
+  answer({ message: privateText }, 403);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
+  gateway.mockRejectedValueOnce(new Error(privateText));
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
+  answer({ ...closed, status: 'EVALUATING', version: 3 });
+  expect(await checkRfqClose(form)).toEqual({ kind: 'CHANGED' });
+  answer({ ...closed, status: 'CANCELLED', version: 3, cancelledAt: closed.closedAt });
+  expect(await checkRfqClose(form)).toEqual({ kind: 'CHANGED' });
+  expect(gateway).toHaveBeenCalledTimes(4);
+});
+
 it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS', 'UNCONFIRMED'] as const)(
   'locks queued %s closes and returns only a validated tracking ID',
   async (kind) => {
@@ -379,6 +482,10 @@ it.each([
 ])('does not confirm inconsistent success %j', async (patch) => {
   const form = await closeForm();
   answer({ ...closed, ...patch });
+  expect(await checkRfqClose(form)).toEqual({
+    kind: patch.status === 'CANCELLED' ? 'CHANGED' : 'UNAVAILABLE',
+  });
+  answer({ ...closed, ...patch });
   const result = await submitRfqClose(null, form);
   expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
   expect(JSON.stringify(result)).not.toContain(privateText);
@@ -419,6 +526,7 @@ it.each([
 ])('rejects a stale buyer form after an authority change (case %#)', async (viewer) => {
   const form = await closeForm();
   session.mockResolvedValue(viewer);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -427,11 +535,14 @@ it('refuses disabled discovery, an expired form and a missing session before dis
   jest.useFakeTimers({ now: Date.now() });
   const form = await closeForm();
   process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   jest.setSystemTime(Date.now() + 365 * 24 * 60 * 60 * 1000);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   session.mockResolvedValue(null);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -440,11 +551,14 @@ it.each([CSRF_FIELD, BASELINE_FIELD])('refuses absent, forged and duplicate %s',
   const form = await closeForm();
   const value = String(form.get(field));
   form.delete(field);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   form.set(field, value + 'x');
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   form.set(field, value);
   form.append(field, value);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
 });
