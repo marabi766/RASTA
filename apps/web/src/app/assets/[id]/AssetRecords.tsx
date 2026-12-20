@@ -495,6 +495,9 @@ function PolicyList({
         verification,
         validFrom: policy.validFrom,
         validTo: policy.validTo,
+        period: (
+          <CoveragePeriod start={Date.parse(policy.validFrom)} end={Date.parse(policy.validTo)} />
+        ),
         premium: policy.premiumMinor,
         insuredValue: policy.insuredValueMinor,
         simulationLink,

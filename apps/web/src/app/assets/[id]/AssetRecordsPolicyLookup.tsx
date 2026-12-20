@@ -1,8 +1,19 @@
 'use client';
 
-import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { TZDate } from '@date-fns/tz';
+import {
+  Fragment,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import { POLICY_COVERAGES } from '@/lib/asset-record-fields';
 import {
+  DISPLAY_TIME_ZONE,
+  formatJalaliDateLong,
   formatJalaliDateTime,
   formatMoney,
   normalizePersianLetters,
@@ -10,9 +21,18 @@ import {
   toPersianDigits,
   withoutBidiControls,
 } from '@/lib/format';
+import { canonicalDateInput } from '@/lib/format/jalali-input';
 import { policyCoverageLabel } from '@/lib/labels';
 import { CONTEXT_PARAM } from '@/lib/page-context';
-import { Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import {
+  Button,
+  EmptyState,
+  Field,
+  Identifier,
+  IsolatedText,
+  JalaliDateInput,
+  controlClassName,
+} from '@/ui';
 
 const subscribeNever = () => () => undefined;
 const fa = (value: number): string => toPersianDigits(String(value));
@@ -41,6 +61,7 @@ interface PolicyItem extends PolicyCard {
   readonly verification: string | undefined;
   readonly validFrom: string;
   readonly validTo: string;
+  readonly period: ReactNode;
   readonly premium: string | null;
   readonly insuredValue: string | null;
   readonly simulationLink: ReactNode;
@@ -178,6 +199,116 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
         </Field>
       </div>
       {first && second && <ComparisonTable first={first} second={second} />}
+    </fieldset>
+  );
+}
+
+function HistoryByDate({ history }: { history: readonly PolicyItem[] }): ReactNode {
+  const field = useRef<HTMLDivElement>(null);
+  const [reset, setReset] = useState(0);
+  const [day, setDay] = useState<string | null>('');
+  const applyCalendarDay = useEffectEvent((value: string): void => {
+    if (value && value !== day) setDay(value);
+  });
+
+  useEffect(() => {
+    const canonical = field.current?.querySelector<HTMLInputElement>('input[type="hidden"]');
+    if (!canonical) return;
+    if (reset) field.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
+    // Calendar selection updates the canonical value without a text change event.
+    const observer = new MutationObserver(() => applyCalendarDay(canonical.value));
+    observer.observe(canonical, { attributeFilter: ['value'] });
+    return () => observer.disconnect();
+  }, [reset]);
+
+  // Construct both local midnights independently, including days with offset changes.
+  const midnight = (offset: number): number => {
+    if (!day) return NaN;
+    const date = new Date(day);
+    return new TZDate(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() + offset,
+      0,
+      0,
+      0,
+      DISPLAY_TIME_ZONE,
+    ).getTime();
+  };
+  const start = midnight(0);
+  const end = midnight(1);
+  const matches = day
+    ? history.filter(
+        ({ validFrom, validTo }) =>
+          Math.max(start, Date.parse(validFrom)) < Math.min(end, Date.parse(validTo)),
+      )
+    : [];
+  return (
+    <fieldset
+      dir="rtl"
+      className="min-w-0 space-y-3 rounded-lg border border-border p-3 text-sm text-content"
+    >
+      <legend className="px-1 font-medium">جست‌وجو در سوابق بیمه بر اساس تاریخ</legend>
+      <div className="flex flex-wrap items-start gap-2">
+        <div ref={field} className="min-w-0 flex-1">
+          <Field
+            label="تاریخ شمسی به وقت تهران"
+            hint="همهٔ دوره‌های قابل مشاهده که حتی بخشی از این روز را در بر می‌گیرند، مستقل از فیلترهای فهرست نمایش داده می‌شوند."
+            error={day === null ? 'تاریخ شمسی معتبر وارد کنید.' : undefined}
+          >
+            {(control) => (
+              <JalaliDateInput
+                key={reset}
+                {...control}
+                type="date"
+                className={controlClassName}
+                onChange={({ currentTarget: { value } }) =>
+                  setDay(value.trim() ? canonicalDateInput(value, false) : '')
+                }
+              />
+            )}
+          </Field>
+        </div>
+        {day !== '' && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              setDay('');
+              setReset((value) => value + 1);
+            }}
+          >
+            پاک کردن تاریخ
+          </Button>
+        )}
+      </div>
+      <p aria-live="polite">
+        {day &&
+          (matches.length
+            ? `برای ${formatJalaliDateLong(start)}، ${fa(matches.length)} دوره در سوابق قابل مشاهده پیدا شد.`
+            : `برای ${formatJalaliDateLong(start)} دوره‌ای در سوابق قابل مشاهده پیدا نشد.`)}
+      </p>
+      {day && (
+        <p className="text-content-muted">
+          این جست‌وجو فقط بر اساس تاریخ‌های ثبت‌شده است و پوشش بیمه یا استعلام زنده از بیمه‌گر را
+          تأیید نمی‌کند.
+        </p>
+      )}
+      {matches.length > 0 && (
+        <ul className="divide-y divide-border [overflow-wrap:anywhere]">
+          {matches.map((p) => (
+            <li key={p.id} className="space-y-1 py-2">
+              <p className="font-medium">
+                <Identifier>{p.number}</Identifier> — <IsolatedText>{p.insurer}</IsolatedText> —{' '}
+                {policyCoverageLabel(p.coverage)}
+              </p>
+              <p>{p.period}</p>
+              <p>وضعیت هنگام نمایش صفحه: {p.status}</p>
+              <p>نتیجهٔ ثبت‌شدهٔ مقایسهٔ شبیه‌سازی‌شده: {p.verification ?? UNKNOWN}</p>
+            </li>
+          ))}
+        </ul>
+      )}
     </fieldset>
   );
 }
@@ -357,6 +488,7 @@ export function AssetRecordsPolicyLookup({
           history={history}
         />
       )}
+      {hydrated && <HistoryByDate history={history} />}
       {lookup}
       {filters}
       {rows.length > 0 && (
