@@ -235,6 +235,18 @@ const directory = SUPPLIERS.slice(0, 3).map((organizationId, i) => ({
 
 const ROUTES = new Map([
   ['/health', { ok: true }],
+  // Match the organization pinned by installLayoutSession. Authority still
+  // comes from the portal session, never from the membership fixture.
+  [
+    '/v1/users/me',
+    {
+      id: 'layout-subject',
+      username: 'layout.admin',
+      activeOrganizationId: ORG,
+      status: 'ACTIVE',
+      memberships: [{ organizationId: ORG, status: 'ACTIVE', roles: ['ORGANIZATION_ADMIN'] }],
+    },
+  ],
   [
     `/v1/organizations/${ORG}`,
     {
