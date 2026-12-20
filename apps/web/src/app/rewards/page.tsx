@@ -46,6 +46,7 @@ import {
   Section,
   TopBar,
 } from '@/ui';
+import { ReviewedPurchases } from './ReviewedPurchases';
 import { findPurchasePoints } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -299,81 +300,90 @@ function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | n
   );
 }
 
-function ReviewPanel({
+function PurchaseList({
   review,
-  count,
+  children,
   href,
 }: {
-  review: ReversalReview;
-  count: number;
+  review: ReversalReview | undefined;
+  children: React.ReactElement[];
   href: (token?: string) => string;
 }): React.JSX.Element {
-  const { start, size, token, previous, next, evidence } = review;
-  if (!evidence)
+  const count = children.length;
+  if (!review?.evidence)
     return (
-      <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-content-muted">
-        <ButtonLink tone="secondary" href={href(token)}>
-          بررسی برگشت تسویهٔ خریدهای این صفحه
-        </ButtonLink>
-        {size < count && (
-          <span>
-            هر بار تا {points(size)} خرید از {points(count)} خرید این صفحه
-          </span>
+      <>
+        {review && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-content-muted">
+            <ButtonLink tone="secondary" href={href(review.token)}>
+              بررسی برگشت تسویهٔ خریدهای این صفحه
+            </ButtonLink>
+            {review.size < count && (
+              <span>
+                هر بار تا {points(review.size)} خرید از {points(count)} خرید این صفحه
+              </span>
+            )}
+          </div>
         )}
-      </div>
+        <ol className="space-y-3">{children}</ol>
+      </>
     );
-  const pending = evidence.filter((item) => typeof item !== 'string' && item.hasPendingCase).length;
-  const applied = evidence.filter(
-    (item) =>
-      typeof item !== 'string' &&
-      (item.status === 'APPLIED' || item.status === 'PARTIALLY_APPLIED'),
-  ).length;
-  const rejected = evidence.filter(
-    (item) => typeof item !== 'string' && item.status === 'REJECTED',
-  ).length;
-  const missing = evidence.filter((item) => item === 'MISSING').length;
-  const unavailable = evidence.filter((item) => item === 'UNAVAILABLE').length;
+
+  const { start, size, token, previous, next, evidence } = review;
+  // Only pass page positions to the client. A purchase can match more than one count.
+  const option = (label: string, matches: (item: (typeof evidence)[number]) => boolean) => {
+    const indices = evidence.flatMap((item, offset) => (matches(item) ? [start + offset] : []));
+    return { label: `${label} (${points(indices.length)})`, indices };
+  };
   return (
-    <section className="mb-3 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
-      <h3 className="font-medium">
-        بررسی برگشت تسویه برای{' '}
-        {size === 1
-          ? `خرید ${points(start + 1)}`
-          : `خریدهای ${points(start + 1)} تا ${points(start + size)}`}{' '}
-        از {points(count)} خرید این صفحه
-      </h3>
-      <ul className="flex flex-wrap gap-3 tabular-nums">
-        <li>در دست بررسی ({points(pending)})</li>
-        <li>برگشت ثبت‌شده ({points(applied)})</li>
-        <li>درخواست ردشده ({points(rejected)})</li>
-        <li>وضعیت گزارش‌نشده ({points(missing)})</li>
-        <li>جزئیات در دسترس نیست ({points(unavailable)})</li>
-      </ul>
-      <p className="text-content-muted">
-        یک خرید ممکن است هم برگشت ثبت‌شده و هم درخواست در دست بررسی داشته باشد. این وضعیت به معنی
-        کسر امتیاز نیست.
-      </p>
-      <div className="flex flex-wrap gap-2">
-        {previous && (
-          <ButtonLink href={href(previous)} tone="secondary">
-            بررسی خریدهای قبلی
+    <ReviewedPurchases
+      key={token}
+      options={[
+        option('در دست بررسی', (item) => typeof item !== 'string' && item.hasPendingCase),
+        option(
+          'برگشت ثبت‌شده',
+          (item) =>
+            typeof item !== 'string' &&
+            (item.status === 'APPLIED' || item.status === 'PARTIALLY_APPLIED'),
+        ),
+        option('درخواست ردشده', (item) => typeof item !== 'string' && item.status === 'REJECTED'),
+        option('وضعیت گزارش‌نشده', (item) => item === 'MISSING'),
+        option('جزئیات در دسترس نیست', (item) => item === 'UNAVAILABLE'),
+      ]}
+      heading={
+        <h3 className="font-medium">
+          بررسی برگشت تسویه برای{' '}
+          {size === 1
+            ? `خرید ${points(start + 1)}`
+            : `خریدهای ${points(start + 1)} تا ${points(start + size)}`}{' '}
+          از {points(count)} خرید این صفحه
+        </h3>
+      }
+      navigation={
+        <div className="flex flex-wrap gap-2">
+          {previous && (
+            <ButtonLink href={href(previous)} tone="secondary">
+              بررسی خریدهای قبلی
+            </ButtonLink>
+          )}
+          {next && (
+            <ButtonLink href={href(next)} tone="secondary">
+              بررسی خریدهای بعدی
+            </ButtonLink>
+          )}
+          {evidence.includes('UNAVAILABLE') && (
+            <ButtonLink href={href(token)} tone="secondary">
+              بررسی دوبارهٔ همین خریدها
+            </ButtonLink>
+          )}
+          <ButtonLink href={href()} tone="quiet">
+            بستن بررسی
           </ButtonLink>
-        )}
-        {next && (
-          <ButtonLink href={href(next)} tone="secondary">
-            بررسی خریدهای بعدی
-          </ButtonLink>
-        )}
-        {unavailable > 0 && (
-          <ButtonLink href={href(token)} tone="secondary">
-            بررسی دوبارهٔ همین خریدها
-          </ButtonLink>
-        )}
-        <ButtonLink href={href()} tone="quiet">
-          بستن بررسی
-        </ButtonLink>
-      </div>
-    </section>
+        </div>
+      }
+    >
+      {children}
+    </ReviewedPurchases>
   );
 }
 
@@ -581,8 +591,7 @@ function PurchaseHistory({
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
-      {review && <ReviewPanel review={review} count={groups.length} href={reviewHref} />}
-      <ol className="space-y-3">
+      <PurchaseList review={review} href={reviewHref}>
         {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
@@ -742,7 +751,7 @@ function PurchaseHistory({
             )}
           </li>
         ))}
-      </ol>
+      </PurchaseList>
     </>
   );
 }
