@@ -9,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
+  POINT_DISCREPANCY,
   PURCHASE_HISTORY,
   type PurchaseGroup,
   RECENT_GRANT_LIMIT,
@@ -358,6 +359,8 @@ export default async function RewardsPage({
   if (!sessionOrganization(session)) notFound();
   const params = await pageParams(session, searchParams);
   const purchases = params.history === PURCHASE_HISTORY;
+  const discrepancy =
+    purchases && params.discrepancy === POINT_DISCREPANCY ? POINT_DISCREPANCY : undefined;
   const pageLimit =
     typeof params.limit === 'string' &&
     (params.limit === String(EXPANDED_GRANT_LIMIT) ||
@@ -392,6 +395,7 @@ export default async function RewardsPage({
       range,
       params.rule,
       params.outstandingCursor,
+      params.discrepancy,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -403,7 +407,8 @@ export default async function RewardsPage({
   const clearDatesHref = pageHref(session, '/rewards#recent-grants', {
     history: PURCHASE_HISTORY,
     rule,
-    limit: rule && expanded ? String(pageLimit) : undefined,
+    discrepancy,
+    limit: (rule || discrepancy) && expanded ? String(pageLimit) : undefined,
   });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
   const outstandingCursor =
@@ -429,6 +434,7 @@ export default async function RewardsPage({
       grantedFrom,
       grantedThrough,
       rule,
+      discrepancy,
       cursor,
       outstandingCursor: cursor ? undefined : outstandingCursor,
       detail: token,
@@ -456,14 +462,16 @@ export default async function RewardsPage({
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
-  const ruleHref = (token?: string): string =>
+  const purchaseFilterHref = (token?: string, difference?: typeof POINT_DISCREPANCY): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: PURCHASE_HISTORY,
       limit: expanded ? String(pageLimit) : undefined,
       grantedFrom,
       grantedThrough,
       rule: token,
+      discrepancy: difference,
     });
+  const ruleHref = (token?: string): string => purchaseFilterHref(token, discrepancy);
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
   return (
@@ -553,6 +561,7 @@ export default async function RewardsPage({
                 <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
                   <ContextField context={pageContext(session)} />
                   <input type="hidden" name="history" value={PURCHASE_HISTORY} />
+                  {discrepancy && <input type="hidden" name="discrepancy" value={discrepancy} />}
                   {rule && <input type="hidden" name="rule" value={rule} />}
                   {expanded && <input type="hidden" name="limit" value={pageLimit} />}
                   <fieldset className="space-y-2">
@@ -586,12 +595,25 @@ export default async function RewardsPage({
                   </fieldset>
                   <div className="flex flex-wrap gap-2">
                     <Button type="submit">اعمال بازه</Button>
+                    <ButtonLink
+                      tone="quiet"
+                      href={purchaseFilterHref(rule, discrepancy ? undefined : POINT_DISCREPANCY)}
+                    >
+                      {discrepancy ? 'حذف فیلتر مغایرت امتیاز' : 'فقط خریدهای دارای مغایرت امتیاز'}
+                    </ButtonLink>
                     {(grantedFrom || grantedThrough) && (
                       <ButtonLink tone="quiet" href={clearDatesHref}>
                         پاک کردن بازه
                       </ButtonLink>
                     )}
                   </div>
+                  {discrepancy && (
+                    <p className="text-sm text-content-muted">
+                      فقط خریدهایی نمایش داده می‌شوند که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش با مقدار
+                      رزروشده تفاوت دارد. جمع امتیاز هر خرید همهٔ پاداش‌های آن را در بازه و قاعدهٔ
+                      انتخابی در بر می‌گیرد.
+                    </p>
+                  )}
                 </form>
               )}
               {purchases && !detail && (
@@ -736,7 +758,11 @@ export default async function RewardsPage({
                   <dl className="grid gap-4 sm:grid-cols-2">
                     <div>
                       <dt className="text-sm text-content-muted">
-                        {rule ? 'امتیاز خرید از قاعدهٔ انتخابی' : 'کل امتیازهای کسب‌شده از خرید'}
+                        {discrepancy
+                          ? 'امتیاز خریدهای دارای مغایرت'
+                          : rule
+                            ? 'امتیاز خرید از قاعدهٔ انتخابی'
+                            : 'کل امتیازهای کسب‌شده از خرید'}
                       </dt>
                       <dd className="mt-1 text-xl font-bold tabular-nums">
                         {points(result.data.purchaseSummary.grossPoints)}

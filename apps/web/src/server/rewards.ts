@@ -35,6 +35,7 @@ const maxTotalPoints = 2_147_483_647;
 const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
 const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
 export const PURCHASE_HISTORY = 'purchases';
+export const POINT_DISCREPANCY = 'points';
 const purchaseTrigger = 'ORDER_COMPLETED';
 const maxOutstandingPurchases = 5;
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
@@ -257,6 +258,7 @@ export async function fetchMyRewards(
   } = {},
   rule?: string | string[],
   outstandingCursor?: string | string[],
+  discrepancy?: string | string[],
 ): Promise<
   | ReadResult<MyRewards>
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
@@ -271,6 +273,8 @@ export async function fetchMyRewards(
     return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   const purchases = history === PURCHASE_HISTORY;
+  if (discrepancy !== undefined && (!purchases || discrepancy !== POINT_DISCREPANCY))
+    return { kind: 'INVALID_HISTORY' };
   const selected =
     purchases && typeof rule === 'string'
       ? verifyPayload(session, rulePurpose, rule, purchaseLink)
@@ -292,7 +296,8 @@ export async function fetchMyRewards(
   ) {
     return { kind: 'INVALID_HISTORY' };
   }
-  const canPageOutstanding = purchases && !cursor && !selected && !grantedFrom && !grantedThrough;
+  const canPageOutstanding =
+    purchases && !cursor && !selected && !grantedFrom && !grantedThrough && !discrepancy;
   const continuation = canPageOutstanding
     ? verifyPayload(session, outstandingPurpose, outstandingCursor, outstandingLink)
     : null;
@@ -543,6 +548,7 @@ export async function fetchMyRewards(
   const query = new URLSearchParams();
   if (expanded) query.set('limit', String(limit));
   if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
+  if (discrepancy) query.set('discrepancy', POINT_DISCREPANCY);
   if (grantedFrom) query.set('grantedFrom', grantedFrom);
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
   if (selected) query.set('ruleGrantId', selected.grantId);

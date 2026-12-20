@@ -140,7 +140,8 @@ interface PurchaseAggregate extends RewardOwner {
 }
 
 type GrantBounds = { gte?: Date; lt?: Date };
-type PurchaseFilter = GrantBounds & { rule?: { id: string; grantId: string } };
+type PurchaseFilter = GrantBounds &
+  Pick<MyRewardsQuery, 'discrepancy'> & { rule?: { id: string; grantId: string } };
 const tehranDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' });
 const DAY_MS = 86_400_000;
 
@@ -166,6 +167,12 @@ function inGrantRange(at: Date, bounds: GrantBounds): boolean {
 
 // Only frozen detail records the amount after clipping. Legacy evaluations
 // can establish rule membership without establishing the number of points.
+const frozenDetails = Prisma.sql`
+    FROM reward_source_evaluation e
+    JOIN reward_purchase_reservation_detail d
+      ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+     AND d.source_reference = e.source_reference AND d.rule_id = ANY(e.rule_ids)`;
+
 async function purchaseReservationPoints(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
@@ -176,10 +183,7 @@ async function purchaseReservationPoints(
   const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            d.rule_id AS "ruleId", d.points
-    FROM reward_source_evaluation e
-    JOIN reward_purchase_reservation_detail d
-      ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
-     AND d.source_reference = e.source_reference AND d.rule_id = ANY(e.rule_ids)
+    ${frozenDetails}
     WHERE e.organization_id = ${owner.organizationId} AND e.subject_user_id = ${owner.userId}
       AND e.trigger_event = ${PURCHASE_TRIGGER} AND e.source_reference = ${orderId}
       AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
@@ -321,12 +325,30 @@ async function outstandingPage(
   };
 }
 
+// Qualify the entire order before choosing its head or aggregating grants.
+// The newest grant may match even when a sibling differs from its reservation.
+const differentPurchasePoints = Prisma.sql`AND EXISTS (
+    SELECT 1 ${frozenDetails}
+    JOIN reward posted ON posted.organization_id = e.organization_id
+      AND posted.user_id = e.subject_user_id AND posted.trigger_event = e.trigger_event
+      AND posted.source_reference = e.source_reference AND posted.rule_id = d.rule_id
+    WHERE e.organization_id = reward.organization_id AND e.subject_user_id = reward.user_id
+      AND e.trigger_event = reward.trigger_event AND e.source_reference = reward.source_reference
+      AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
+      AND d.points > 0 AND posted.points > 0 AND posted.points <> d.points
+      AND NOT EXISTS (
+        SELECT 1 FROM unnest(e.rule_ids) AS f(rule_id)
+        WHERE f.rule_id IS NULL OR f.rule_id !~ '^[^[:space:]]+$'
+      )
+  )`;
+
 function purchaseScope(owner: RewardOwner, bounds: PurchaseFilter): Prisma.Sql {
   return Prisma.sql`WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
        AND trigger_event = ${PURCHASE_TRIGGER}
        ${bounds.rule ? Prisma.sql`AND rule_id = ${bounds.rule.id}` : Prisma.empty}
        ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
-       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}`;
+       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}
+       ${bounds.discrepancy ? differentPurchasePoints : Prisma.empty}`;
 }
 
 type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt' | 'ruleId'>;
@@ -1513,7 +1535,7 @@ export class RewardService {
     triggerEvent?: MyRewardsQuery['triggerEvent'],
     range: Pick<
       MyRewardsQuery,
-      'grantedFrom' | 'grantedThrough' | 'ruleGrantId' | 'outstandingCursor'
+      'grantedFrom' | 'grantedThrough' | 'ruleGrantId' | 'outstandingCursor' | 'discrepancy'
     > = {},
   ): Promise<RewardStanding> {
     const scope = this.standingReader();
@@ -1528,7 +1550,7 @@ export class RewardService {
           : Prisma.empty;
         // Ranks change with the date range. Resolve the rule from an owned grant
         // in this snapshot, even when the new range excludes that grant.
-        const filter: PurchaseFilter = { ...bounds };
+        const filter: PurchaseFilter = { ...bounds, discrepancy: range.discrepancy };
         if (range.ruleGrantId) {
           const anchor = await tx.reward.findFirst({
             where: { ...scope, triggerEvent: PURCHASE_TRIGGER, id: range.ruleGrantId },
@@ -1643,6 +1665,7 @@ export class RewardService {
           ...(triggerEvent === PURCHASE_TRIGGER &&
           !cursor &&
           !filter.rule &&
+          !filter.discrepancy &&
           !bounds.gte &&
           !bounds.lt
             ? await outstandingPage(tx, scope, outstandingAfter)

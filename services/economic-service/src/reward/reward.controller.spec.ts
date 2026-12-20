@@ -1568,6 +1568,60 @@ describe('reward module selection', () => {
       expect(tx.reward.findMany).not.toHaveBeenCalled();
     });
 
+    it('requires an owned frozen points difference for both order heads and totals, keeping siblings', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const read = () => api('driver').get(root + '/me');
+      const triggerEvent = 'ORDER_COMPLETED';
+      const query = { triggerEvent, discrepancy: 'points', limit: 1 };
+      await read().query({ discrepancy: 'points' }).expect(400);
+      await read()
+        .query({ ...query, discrepancy: 'unknown' })
+        .expect(400);
+      await read()
+        .query({ ...query, discrepancy: ['points', 'points'] })
+        .expect(400);
+      await read()
+        .query({ ...query, outstandingCursor: 'a'.repeat(96) })
+        .expect(400);
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+
+      const head = { ...grant, id: rewardId(2), triggerEvent, sourceReference: 'ORD_private' };
+      const sibling = { ...head, id: rewardId(1), ruleId: 'RUL_other' };
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints: 99,
+      });
+      tx.$queryRaw.mockResolvedValueOnce([head]).mockResolvedValueOnce(purchaseTotals);
+      tx.reward.findMany.mockResolvedValueOnce([head, sibling]);
+      const { body } = await read().query(query).expect(200);
+      expect(body).toMatchObject({
+        balance: { totalPoints: 99 },
+        purchaseSummary: { grossPoints: 6, orderCount: 1 },
+        rewards: [{ id: head.id }, { id: sibling.id }],
+      });
+      expect(body).not.toHaveProperty('outstandingPurchases');
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      for (const [sql] of tx.$queryRaw.mock.calls) {
+        expect(sql.values.slice(0, 3)).toEqual([owner.organizationId, owner.userId, triggerEvent]);
+        expect(sql.sql).toContain(
+          'e.organization_id = reward.organization_id AND e.subject_user_id = reward.user_id',
+        );
+        expect(sql.sql).toContain('e.source_reference = reward.source_reference');
+        expect(sql.sql).toContain('d.rule_id = ANY(e.rule_ids)');
+        expect(sql.sql).toContain('posted.user_id = e.subject_user_id');
+        expect(sql.sql).toContain('posted.rule_id = d.rule_id');
+        expect(sql.sql).toContain('posted.points <> d.points');
+      }
+      tx.reward.findFirst.mockResolvedValueOnce(head);
+      tx.$queryRaw.mockResolvedValueOnce([]);
+      await read()
+        .query({ ...query, cursor: head.id })
+        .expect(400);
+      expect(tx.reward.findMany).toHaveBeenCalledTimes(1);
+    });
+
     it('applies Tehran grant days to the cursor, lookahead and totals, independent of balance', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;

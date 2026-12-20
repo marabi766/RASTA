@@ -234,6 +234,7 @@ export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
     triggerEvent: z.literal('ORDER_COMPLETED').optional(),
+    discrepancy: z.literal('points').optional(),
     ruleGrantId: prefixedIdSchema(ID_PREFIXES.reward).optional(),
     grantedFrom: grantDay.optional(),
     grantedThrough: grantDay.optional(),
@@ -248,15 +249,29 @@ export const myRewardsQuerySchema = z
   })
   .strict()
   .refine(
-    ({ outstandingCursor, triggerEvent, cursor, grantedFrom, grantedThrough, ruleGrantId }) =>
+    ({
+      outstandingCursor,
+      triggerEvent,
+      cursor,
+      grantedFrom,
+      grantedThrough,
+      ruleGrantId,
+      discrepancy,
+    }) =>
       !outstandingCursor ||
-      (!!triggerEvent && !cursor && !grantedFrom && !grantedThrough && !ruleGrantId),
+      (!!triggerEvent &&
+        !cursor &&
+        !grantedFrom &&
+        !grantedThrough &&
+        !ruleGrantId &&
+        !discrepancy),
     { path: ['outstandingCursor'], message: 'Requires unfiltered purchase history' },
   )
   .refine(
-    ({ triggerEvent, grantedFrom, grantedThrough, ruleGrantId }) =>
-      triggerEvent !== undefined || (!grantedFrom && !grantedThrough && !ruleGrantId),
-    { message: 'Rule and date filters require purchase history' },
+    ({ triggerEvent, grantedFrom, grantedThrough, ruleGrantId, discrepancy }) =>
+      triggerEvent !== undefined ||
+      (!grantedFrom && !grantedThrough && !ruleGrantId && !discrepancy),
+    { message: 'Rule, date and discrepancy filters require purchase history' },
   )
   .refine(
     ({ grantedFrom, grantedThrough }) =>
