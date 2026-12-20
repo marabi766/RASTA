@@ -378,24 +378,51 @@ function ReviewPanel({
 
 function ReversalStatus({
   evidence,
+  previous,
 }: {
   evidence: NonNullable<ReversalReview['evidence']>[number] | undefined;
+  previous?: PurchaseGroup['reversal'];
 }): React.JSX.Element {
-  if (!evidence)
+  if (!evidence && !previous)
     return <p className="mt-2 text-sm text-content-muted">در این نوبت بررسی نشده است.</p>;
+  const current = typeof evidence === 'object' ? evidence : undefined;
+  const changed =
+    previous &&
+    current &&
+    (previous.status !== current.status || previous.hasPendingCase !== current.hasPendingCase);
   return (
     <div className="mt-3 space-y-1 rounded-md bg-surface-sunken p-3 text-sm">
       <h4 className="font-medium">وضعیت برگشت تسویه</h4>
-      {typeof evidence === 'string' ? (
+      {previous && (
+        <p role="status" className="font-medium">
+          {!current
+            ? 'مقایسه با بررسی قبلی ممکن نیست.'
+            : changed
+              ? 'وضعیت برگشت نسبت به بررسی قبلی تغییر کرده است.'
+              : 'وضعیت برگشت نسبت به بررسی قبلی تغییری نکرده است.'}
+        </p>
+      )}
+      {changed && (
+        <p className="text-content-muted">
+          <strong>بررسی قبلی</strong> — {reversalLabels[previous.status]}
+          {previous.hasPendingCase &&
+            previous.status !== 'PENDING' &&
+            ' درخواست دیگری هم در دست بررسی است.'}
+        </p>
+      )}
+      {!current ? (
         <p>
-          {evidence === 'MISSING'
-            ? 'وضعیت برگشت برای این خرید گزارش نشده است.'
-            : 'جزئیات این خرید در دسترس نیست.'}
+          {evidence === 'UNAVAILABLE'
+            ? 'جزئیات این خرید در دسترس نیست.'
+            : 'وضعیت برگشت برای این خرید گزارش نشده است.'}
         </p>
       ) : (
         <>
-          <p>{reversalLabels[evidence.status]}</p>
-          {evidence.hasPendingCase && evidence.status !== 'PENDING' && (
+          <p>
+            {changed && <strong>بررسی کنونی — </strong>}
+            {reversalLabels[current.status]}
+          </p>
+          {current.hasPendingCase && current.status !== 'PENDING' && (
             <p>درخواست دیگری هم در دست بررسی است.</p>
           )}
           <p className="text-content-muted">این وضعیت به معنی کسر امتیاز نیست.</p>
@@ -447,7 +474,9 @@ function PurchaseHistory({
               </span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
-            {detail && reversal && <ReversalStatus evidence={reversal} />}
+            {detail && (reversal || pending.previousReversal) && (
+              <ReversalStatus evidence={reversal} previous={pending.previousReversal} />
+            )}
             {review?.evidence && (
               <ReversalStatus evidence={review.evidence[index - review.start]} />
             )}
@@ -868,6 +897,7 @@ export default async function RewardsPage({
       params.outstandingStatus,
       requestedComparison,
       params.review,
+      params.reversalRef,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -937,6 +967,7 @@ export default async function RewardsPage({
     cursor?: string,
     token?: string,
     grants?: GrantFilter,
+    reversalRef?: string,
   ): Record<string, string | undefined> => ({
     history: purchases ? PURCHASE_HISTORY : undefined,
     limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
@@ -950,6 +981,7 @@ export default async function RewardsPage({
     outstandingCursor: cursor ? undefined : outstandingCursor,
     detail: token,
     grants,
+    reversalRef,
   });
   const historyHref = (...args: Parameters<typeof historyParams>): string =>
     pageHref(session, '/rewards#recent-grants', historyParams(...args));
@@ -1043,7 +1075,13 @@ export default async function RewardsPage({
                       <form method="get" action="/rewards#recent-grants">
                         <ContextField context={pageContext(session)} />
                         {Object.entries(
-                          historyParams(expanded, returnCursor, detailToken, grantView?.active),
+                          historyParams(
+                            expanded,
+                            returnCursor,
+                            detailToken,
+                            grantView?.active,
+                            result.data.reversalRef,
+                          ),
                         ).map(([name, value]) =>
                           value === undefined ? null : (
                             <input key={name} type="hidden" name={name} value={value} />
@@ -1558,7 +1596,13 @@ export default async function RewardsPage({
             <ButtonLink
               href={
                 expanded || purchases
-                  ? historyHref(expanded, returnCursor, detailToken, grantFilter)
+                  ? historyHref(
+                      expanded,
+                      returnCursor,
+                      detailToken,
+                      grantFilter,
+                      typeof params.reversalRef === 'string' ? params.reversalRef : undefined,
+                    )
                   : '/rewards'
               }
               tone="quiet"
