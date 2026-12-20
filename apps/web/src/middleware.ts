@@ -111,6 +111,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 const DISCOVERY_PATH = '/procurement/discovery';
 const ORDERS_PATH = '/orders';
 const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+const AGGREGATION_STATUS_FILTER = z.literal('OPEN').or(z.literal(''));
 const RFQ_STATUS_FILTER = z.enum(RFQ_STATES).or(z.literal(''));
 const ORDER_ROLE = z.enum(ORDER_LIST_ROLES);
 const ORDER_STATUS = z.enum([...ORDER_SPINE, ...BRANCH_STATUSES]);
@@ -170,18 +171,17 @@ function pageResponse(request: NextRequest, headers: Headers): NextResponse {
     let target = DISCOVERY_PATH;
     if (tag && CONTEXT_TAG.test(tag)) {
       const cursor = discoveryCursor(singleParam(searchParams, 'cursor'));
+      const filtered = searchParams.has('status');
+      if ((filtered || cursor) && searchParams.has('view') && !view) return pageNotFound();
+
       let status: string | undefined;
-      if (policy.rfq && view !== 'aggregations' && searchParams.has('status')) {
-        // discoveryStatus uses Next's page-only notFound(). Reject ambiguous
-        // filtered links here before a cursor can resume in a different queue.
-        const parsed = RFQ_STATUS_FILTER.safeParse(singleParam(searchParams, 'status'));
-        if (
-          !parsed.success ||
-          (searchParams.has('view') && !view) ||
-          (searchParams.has('cursor') && !cursor)
-        ) {
-          return pageNotFound();
-        }
+      if (filtered) {
+        // Mirror discoveryFilter without Next's page-only notFound(). With RFQ
+        // disabled, even the default view can only list aggregation windows.
+        const filter =
+          view === 'aggregations' || !policy.rfq ? AGGREGATION_STATUS_FILTER : RFQ_STATUS_FILTER;
+        const parsed = filter.safeParse(singleParam(searchParams, 'status'));
+        if (!parsed.success || (searchParams.has('cursor') && !cursor)) return pageNotFound();
         status = parsed.data;
       }
       target = contextHref(tag, DISCOVERY_PATH, { view, status, cursor });

@@ -104,13 +104,10 @@ describe('anonymous discovery', () => {
     ['GET', `?ctx=${tag}&ctx=${tag}&view=buyer`, ''],
     ['GET', '?ctx=invalid&view=buyer', ''],
     ['GET', '?view=buyer&status=EVALUATED&cursor=next', ''],
+    ['GET', '?view=aggregations&status=OPEN&cursor=next', ''],
+    ['GET', `?ctx=${tag}&%63tx=${tag}&view=aggregations&status=OPEN&cursor=next`, ''],
     ['GET', `?ctx=${tag}&ctx=${tag}&view=supplier&status=PUBLISHED`, ''],
     ['GET', `?ctx=${tag}&view=buyer&status=`, `?view=buyer&ctx=${tag}`],
-    [
-      'GET',
-      `?ctx=${tag}&view=aggregations&status=PUBLISHED&cursor=next`,
-      `?view=aggregations&cursor=next&ctx=${tag}`,
-    ],
     [
       'HEAD',
       `?ctx=${tag}&view=supplier&status=PUBLISHED&returnTo=//other.test&note=omit`,
@@ -132,7 +129,60 @@ describe('anonymous discovery', () => {
     expect(response.headers.has('x-middleware-next')).toBe(false);
   });
 
+  it('validates the default aggregation filter when RFQ is disabled', async () => {
+    restart('procurement');
+    const { middleware } = await import('./middleware');
+    const query = `cursor=AGG-11&ctx=${tag}`;
+    const target = `${path}?status=OPEN&${query}`;
+    const response = await middleware(new NextRequest(origin + target));
+    expect(response.headers.get('location')).toBe(
+      origin + '/login?returnTo=' + encodeURIComponent(target),
+    );
+    const invalid = await middleware(new NextRequest(`${origin}${path}?status=CLOSED&${query}`));
+    expect(invalid.status).toBe(404);
+    expect(invalid.headers.has('location')).toBe(false);
+  });
+
+  describe.each([false, true])('aggregation navigation with RFQ enabled=%s', (rfq) => {
+    beforeEach(() => {
+      if (rfq) restart('procurement', 'rfq');
+      else restart('procurement');
+    });
+
+    it.each(['GET', 'HEAD'])('keeps the tagged OPEN page on %s', async (method) => {
+      const { middleware } = await import('./middleware');
+      const target = `${path}?view=aggregations&status=OPEN&cursor=AGG-11&ctx=${tag}`;
+      const response = await middleware(
+        new NextRequest(`https://proxy.test${target}&returnTo=//other.test&note=omit`, { method }),
+      );
+      expect(response.status).toBe(307);
+      expect(response.headers.get('location')).toBe(
+        origin + '/login?returnTo=' + encodeURIComponent(target),
+      );
+      expect(response.headers.get('cache-control')).toBe('private, no-store');
+    });
+
+    it.each([
+      ['GET', 'status=PUBLISHED'],
+      ['HEAD', 'status=open'],
+      ['GET', 'status=OPEN%26note%3Domit'],
+      ['HEAD', 'status=OPEN&%73tatus=OPEN'],
+      ['GET', 'status=OPEN&status='],
+      ['HEAD', 'status=OPEN&cursor=other'],
+      ['GET', 'status=OPEN&view=buyer'],
+      ['GET', 'view=aggregations'],
+    ])('refuses %s with ambiguous or invalid navigation %s', async (method, query) => {
+      const { middleware } = await import('./middleware');
+      const href = `${origin}${path}?ctx=${tag}&view=aggregations&cursor=AGG-11&${query}`;
+      const response = await middleware(new NextRequest(href, { method }));
+      expect(response.status).toBe(404);
+      expect(response.headers.has('location')).toBe(false);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+    });
+  });
+
   it.each([
+    'view=buyer&status=OPEN',
     'view=buyer&status=evaluated',
     'view=buyer&status=EVALUATED%26note%3Domit',
     'view=supplier&status=PUBLISHED&status=PUBLISHED',
