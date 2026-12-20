@@ -1903,6 +1903,7 @@ describe('seller writes', () => {
 });
 
 const product = { id: 'PRD_1', name: 'لنت', category: 'ترمز', unit: 'جفت', sku: 'A-1' };
+const catalogueRetryLabel = 'جست‌وجوی دوبارهٔ کالا و خدمت';
 
 function prepareCatalogue(): void {
   jest
@@ -1910,6 +1911,62 @@ function prepareCatalogue(): void {
     .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
     .mockResolvedValueOnce(response({ simulated: true }));
 }
+
+it('retries the validated catalogue GET and restores a selectable product without writing', async () => {
+  const search = { q: 'لنت & +', limit: '50' };
+  const filters = { status: draft.status, offerQ: 'لنت', productId: draft.productId };
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503));
+  const failed = await renderPage(
+    session,
+    boundQuery(session, { ...filters, ...search, q: `  ${search.q}  `, saved: 'UNTRUSTED' }),
+  );
+  expect(failed.html).not.toMatch(/PRIVATE_DETAIL|type="radio"|ثبت و انتشار پیشنهاد/);
+  const retry = linkParams(failed.html, catalogueRetryLabel);
+  expect(retry).toEqual(boundQuery(session, { ...filters, ...search }));
+
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({ items: [product] }));
+  const { html } = await renderPage(session, retry);
+  expect(html).not.toContain(catalogueRetryLabel);
+  expect(html).toMatch(/<input [^>]*type="radio"[^>]*name="productId"[^>]*value="PRD_1"/);
+  expect(html).toContain('ثبت و انتشار پیشنهاد');
+  expect(html).not.toContain('درخواست شما ثبت شد');
+  const calls = jest.mocked(fetch).mock.calls;
+  expect(calls).toHaveLength(6);
+  const url = `http://gateway.test/v1/products?${new URLSearchParams(search)}`;
+  expect(String(calls[2]![0])).toBe(url);
+  expect(String(calls[5]![0])).toBe(url);
+  for (const [, init] of calls) {
+    expect(init?.method).toBe('GET');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+  }
+});
+
+it('rechecks seller access and clears catalogue retry parameters across organizations', async () => {
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({}, 503));
+  const search = { q: 'لنت خصوصی', limit: '100' };
+  const failed = await renderPage(session, boundQuery(session, search));
+  const retry = linkParams(failed.html, catalogueRetryLabel);
+  const denied = await renderPage(
+    { ...session, accessToken: actingAccessToken('ORG_A', ['OPERATOR']) },
+    retry,
+  );
+  expect(denied.html).toContain('دسترسی ندارید');
+  expect(denied.html).not.toContain(catalogueRetryLabel);
+  expect(denied.html).not.toContain(search.q);
+  expect(fetch).toHaveBeenCalledTimes(3);
+
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, retry);
+  expect(switched.html).not.toContain(search.q);
+  expect(switched.html).not.toContain(catalogueRetryLabel);
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
 
 it('scopes the encoded catalogue search to the seller and exposes only choice fields', async () => {
   prepareCatalogue();
@@ -1957,6 +2014,8 @@ it.each([
   boundQuery(session, { q: ['one', 'two'] }),
   boundQuery(session, { q: 'a'.repeat(201) }),
   boundQuery(session, { q: '   ' }),
+  boundQuery(session, { q: 'لنت', limit: '51' }),
+  boundQuery(session, { q: 'لنت', limit: ['25', '50'] }),
   boundQuery({ ...session, organizationId: 'ORG_B' }, { q: 'FOREIGN' }),
   { q: 'FOREIGN' },
 ])('skips invalid or unbound seller search %#', async (params) => {
@@ -1964,6 +2023,7 @@ it.each([
   const { html } = await renderPage(session, params);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(html).not.toMatch(/FOREIGN|ثبت و انتشار پیشنهاد/);
+  expect(html).not.toContain(catalogueRetryLabel);
 });
 
 it.each([
@@ -1971,6 +2031,7 @@ it.each([
   [200, [product, product], 'دریافت فهرست کالا و خدمت ممکن نشد'],
   [200, [{ ...product, id: '../x' }], 'دریافت فهرست کالا و خدمت ممکن نشد'],
   [403, [product], 'دسترسی ندارید'],
+  [401, [product], 'دریافت فهرست کالا و خدمت ممکن نشد'],
   [503, [product], 'دریافت فهرست کالا و خدمت ممکن نشد'],
 ] as const)(
   'keeps edits available without offering an unusable choice %#',
@@ -1980,6 +2041,7 @@ it.each([
     const { html } = await renderPage(session, boundQuery(session, { q: 'لنت' }));
     expect(html).toContain(message);
     expect(html).toContain('انتشار پیش‌نویس برای خریداران');
+    expect(html.includes(catalogueRetryLabel)).toBe(status === 503);
     expect(html).not.toMatch(/ثبت و انتشار پیشنهاد|PRD_1/);
   },
 );
