@@ -1,17 +1,18 @@
 import type { EventEnvelope } from '@rasta/contracts';
 import { ulid } from 'ulid';
 
-type RefundEvent = EventEnvelope<Record<string, unknown>>;
+type PaymentEvent = EventEnvelope<Record<string, unknown>>;
 
 /** Two declines can be recorded in the same millisecond, at different positions. */
 export function refundEvents(
   organizationId: string,
   paymentIntentId: string,
 ): {
-  pending: RefundEvent;
-  declined: RefundEvent;
-  nextDecline: RefundEvent;
-  refunded: RefundEvent;
+  capture: PaymentEvent;
+  pending: PaymentEvent;
+  declined: PaymentEvent;
+  nextDecline: PaymentEvent;
+  refunded: PaymentEvent;
 } {
   const occurredAt = '2026-09-17T06:00:00.000Z';
   const common = {
@@ -27,7 +28,7 @@ export function refundEvents(
     eventName: string,
     streamSeq: number,
     fields: Record<string, string>,
-  ): RefundEvent {
+  ): PaymentEvent {
     return {
       eventId: ulid(),
       eventName,
@@ -46,6 +47,11 @@ export function refundEvents(
   }
   const failure = { reason: 'PROVIDER_DECLINED', failedAt: occurredAt };
   return {
+    capture: event('PAYMENT_CAPTURE_UNRECONCILED', 1, {
+      reason: 'CAPTURE_NOT_CREDITED',
+      providerRefund: 'UNKNOWN',
+      detectedAt: occurredAt,
+    }),
     pending: event('PAYMENT_REFUND_UNRECONCILED', 1, {
       reason: 'PROVIDER_DECLINED_RELEASE_PENDING',
       detectedAt: occurredAt,

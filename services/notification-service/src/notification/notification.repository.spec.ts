@@ -178,7 +178,7 @@ describe('notification dedupe window', () => {
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
 
-  it('keeps one notice per recorded refund transition and discards late pending retries per tenant', async () => {
+  it('keeps one notice per recorded payment transition and discards late pending retries per tenant', async () => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
@@ -195,7 +195,7 @@ describe('notification dedupe window', () => {
       const retry = { ...economic, topic: economic.topic + '.retry' };
       const a = refundEvents('org-a', 'PAY_1');
       const b = refundEvents('org-b', 'PAY_1');
-      for (const event of [a.declined, a.nextDecline, a.refunded]) {
+      for (const event of [a.capture, a.declined, a.nextDecline, a.refunded]) {
         await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
@@ -203,6 +203,17 @@ describe('notification dedupe window', () => {
         );
       }
       await consumer.handle(a.pending, retry);
+      await consumer.handle(
+        {
+          ...b.capture,
+          payload: {
+            ...b.capture.payload,
+            reason: 'WALLET_BALANCE_LIMIT',
+            providerRefund: 'DECLINED',
+          },
+        },
+        economic,
+      );
       await consumer.handle(b.pending, economic);
       await consumer.handle(b.declined, economic);
       await consumer.handle({ ...b.pending, eventId: ulid() }, retry);
@@ -215,10 +226,12 @@ describe('notification dedupe window', () => {
           data.contextData,
         ]),
       ).toEqual([
+        ['org-a', 'payment.capture-unreconciled', 'PENDING', null, {}],
         ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
         ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
         ['org-a', 'payment.refunded', 'PENDING', null, {}],
         ['org-a', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
+        ['org-b', 'payment.capture-unreconciled', 'PENDING', null, {}],
         ['org-b', 'payment.refund-unreconciled', 'PENDING', null, {}],
         ['org-b', 'payment.refund-failed', 'PENDING', null, {}],
         ['org-b', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
@@ -473,7 +486,13 @@ describe('notification dispatch transaction', () => {
     const preferences = recipients.flatMap(({ userId }) =>
       ['IN_APP', 'EMAIL']
         .filter((channel) => options.suppressAll || (channel === 'IN_APP' && userId === 'three'))
-        .map((channel) => ({ userId, scope: 'GLOBAL', scopeKey: null, channel, enabled: false })),
+        .map((channel) => ({
+          userId,
+          scope: 'GLOBAL',
+          scopeKey: null as string | null,
+          channel,
+          enabled: false,
+        })),
     );
     const writes: Partial<Record<Batch, number>> = {};
     const table = (batch: Batch) => ({
@@ -551,8 +570,8 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it.each(['declined', 'refunded'] as const)(
-    'routes the %s refund only to opted-in admin inboxes with zero email attempts',
+  it.each(['capture', 'declined', 'refunded'] as const)(
+    'routes the %s payment notice only to opted-in admin inboxes with zero email attempts',
     async (outcome) => {
       const h = fixture();
       for (const recipient of h.recipients) {
@@ -565,13 +584,22 @@ describe('notification dispatch transaction', () => {
           enabled: true,
         });
       }
+      if (outcome === 'capture') {
+        h.preferences.push({
+          userId: 'two',
+          scope: 'CATEGORY',
+          scopeKey: 'FINANCE',
+          channel: 'IN_APP',
+          enabled: false,
+        });
+      }
       const event = refundEvents('org-a', 'PAY_1')[outcome];
       const decision = decideIntake(
         event,
         { topic: 'rasta.economic.v1', partition: 0 },
         rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
       );
-      if (decision.kind !== 'INTENT') throw new Error('Expected a refund intent');
+      if (decision.kind !== 'INTENT') throw new Error('Expected a payment intent');
       Object.assign(h.intent, decision.intent);
       await h.run();
       expect(h.resolve).toHaveBeenCalledWith(
@@ -581,13 +609,22 @@ describe('notification dispatch transaction', () => {
           correlationId: event.correlationId,
         }),
       );
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      const eligible = outcome === 'capture' ? ['one'] : ['one', 'two'];
       expect(h.inbox).toHaveBeenCalledWith({
-        data: ['one', 'two'].map((userId) =>
+        data: eligible.map((userId) =>
           expect.objectContaining({
             organizationId: 'org-a',
             userId,
             actionPath: '/wallet',
-            title: expect.stringContaining('شبیه‌سازی‌شده'),
+            ...(outcome === 'capture'
+              ? {
+                  ruleKey: 'payment.capture-unreconciled',
+                  severity: 'WARNING',
+                  title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
+                  body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
+                }
+              : { title: expect.stringContaining('شبیه‌سازی‌شده') }),
           }),
         ),
       });
@@ -958,12 +995,17 @@ describe('provincial notification claims', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  const refundKeys = ['payment.refund-unreconciled', 'payment.refunded', 'payment.refund-failed'];
+  const paymentKeys = [
+    'payment.refund-unreconciled',
+    'payment.refunded',
+    'payment.refund-failed',
+    'payment.capture-unreconciled',
+  ];
   it.each([
-    { modules: ['parts'], keys: ['inspection.expiring', ...refundKeys] },
+    { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys] },
     {
       modules: ['parts', 'insurance'],
-      keys: ['insurance.expiring', 'inspection.expiring', ...refundKeys],
+      keys: ['insurance.expiring', 'inspection.expiring', ...paymentKeys],
     },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },
