@@ -45,10 +45,12 @@ const grant = z.object({
 const ruleSubtotal = z
   .object({
     grossPoints: z.number().int().positive().safe(),
+    ruleGrantId: grantCursor,
     grantCount: z.number().int().positive().safe(),
   })
   .strict();
 
+const rulePurpose = 'reward-purchase-rule';
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
 const purchaseLink = z.object({ grantId: grantCursor });
@@ -73,7 +75,7 @@ interface MyRewards {
   readonly purchaseSummary?: {
     grossPoints: number;
     orderCount: number;
-    byRule: z.infer<typeof ruleSubtotal>[];
+    byRule: { ruleToken: string; grossPoints: number; grantCount: number }[];
   };
   readonly purchaseGroups?: PurchaseGroup[];
   readonly rewards: z.infer<typeof grant>[];
@@ -190,6 +192,7 @@ export async function fetchMyRewards(
     grantedFrom?: string | string[] | undefined;
     grantedThrough?: string | string[] | undefined;
   } = {},
+  rule?: string | string[],
 ): Promise<
   | ReadResult<MyRewards>
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
@@ -204,6 +207,11 @@ export async function fetchMyRewards(
     return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   const purchases = history === PURCHASE_HISTORY;
+  const selected =
+    purchases && typeof rule === 'string'
+      ? verifyPayload(session, rulePurpose, rule, purchaseLink)
+      : undefined;
+  if (rule !== undefined && !selected) return { kind: 'INVALID_HISTORY' };
   const expanded = requestedLimit !== undefined;
   if (
     expanded &&
@@ -285,6 +293,7 @@ export async function fetchMyRewards(
         grant.extend({
           ...owner,
           id: purchases ? grantCursor : z.string().regex(/^\S+$/u),
+          ruleId: selected ? z.string().min(1) : z.unknown(),
           sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
         }),
       ),
@@ -321,6 +330,16 @@ export async function fetchMyRewards(
       )
         return false;
       const { grossPoints, orderCount, byRule } = purchaseSummary;
+      if (new Set(byRule.map((row) => row.ruleGrantId)).size !== byRule.length) return false;
+      if (
+        selected &&
+        (byRule.length !== (orderCount ? 1 : 0) ||
+          (orderCount &&
+            (byRule[0]?.ruleGrantId !== selected.grantId || byRule[0].grantCount !== orderCount)) ||
+          rewards.length !== heads.size ||
+          rewards.some((row) => row.ruleId !== rewards[0]?.ruleId))
+      )
+        return false;
       let totalPoints = 0;
       let totalGrants = 0;
       let previousPoints = grossPoints;
@@ -360,9 +379,10 @@ export async function fetchMyRewards(
   if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
   if (grantedFrom) query.set('grantedFrom', grantedFrom);
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
+  if (selected) query.set('ruleGrantId', selected.grantId);
   if (cursor) query.set('cursor', cursor);
   const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
-  if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)
+  if ((cursor || selected) && result.kind === 'UNAVAILABLE' && result.status === 400)
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
   const { balance, rewards, nextCursor, purchaseSummary } = result.data;
@@ -376,7 +396,16 @@ export async function fetchMyRewards(
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,
-              byRule: purchaseSummary.byRule,
+              byRule: purchaseSummary.byRule.map(({ ruleGrantId, grossPoints, grantCount }) => ({
+                grossPoints,
+                grantCount,
+                ruleToken: signPayload(
+                  session,
+                  rulePurpose,
+                  { grantId: ruleGrantId },
+                  purchaseLinkSeconds,
+                ),
+              })),
             },
           }
         : {}),

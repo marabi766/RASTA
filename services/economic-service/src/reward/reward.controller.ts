@@ -118,6 +118,13 @@ export class RewardController {
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiQuery({
+    name: 'ruleGrantId',
+    required: false,
+    type: String,
+    description:
+      'Owned purchase grant from purchaseSummary.byRule identifying the rule, independent of dates.',
+  })
+  @ApiQuery({
     name: 'grantedFrom',
     required: false,
     schema: { type: 'string', format: 'date' },
@@ -136,9 +143,9 @@ export class RewardController {
       'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
       'grants only. In this view limit counts distinct orders by newest matching grant. All ' +
       'matching grants for those orders are returned, and the cursor identifies the newest ' +
-      'matching grant of the last order. Optional Tehran grant dates also limit purchaseSummary.grossPoints and ' +
+      'matching grant of the last order. Rule and Tehran date filters also limit purchaseSummary.grossPoints and ' +
       'purchaseSummary.orderCount (distinct rewarded orders) across every page, including ' +
-      'zero totals for empty histories. purchaseSummary.byRule lists grossPoints and grantCount ' +
+      'zero totals for empty histories. purchaseSummary.byRule lists ruleGrantId, grossPoints and grantCount ' +
       'per earning rule across the same range, highest points first. Positions are local to ' +
       'the filter and reveal no rule metadata. Reset the cursor when changing filters. The balance ' +
       'remains independent of the filter. ' +

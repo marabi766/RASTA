@@ -606,10 +606,25 @@ describe('reward module selection', () => {
       grantedAt: at,
     };
 
+    const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
     const purchaseTotals = [
       { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 6n, count: 1n, isTotal: true },
-      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
-      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
+      {
+        ...owner,
+        triggerEvent: 'ORDER_COMPLETED',
+        grossPoints: 3n,
+        count: 1n,
+        isTotal: false,
+        ruleGrantId: rewardId(2),
+      },
+      {
+        ...owner,
+        triggerEvent: 'ORDER_COMPLETED',
+        grossPoints: 3n,
+        count: 1n,
+        isTotal: false,
+        ruleGrantId: rewardId(1),
+      },
     ];
 
     const asDriver = <T>(read: () => T): T =>
@@ -627,8 +642,6 @@ describe('reward module selection', () => {
       );
     const readStanding = (): ReturnType<RewardService['myRewards']> =>
       asDriver(() => harness.app.get(RewardService).myRewards(25));
-
-    const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
 
     it('traverses tied timestamps across two full pages and a tail without skipping grants', async () => {
       harness = await start(profile('rewards'));
@@ -939,8 +952,8 @@ describe('reward module selection', () => {
         grossPoints: 9,
         orderCount: 2,
         byRule: [
-          { grossPoints: 6, grantCount: 2 },
-          { grossPoints: 3, grantCount: 1 },
+          { ruleGrantId: rewardId(2), grossPoints: 6, grantCount: 2 },
+          { ruleGrantId: rewardId(1), grossPoints: 3, grantCount: 1 },
         ],
       };
       const totals = [
@@ -1048,7 +1061,7 @@ describe('reward module selection', () => {
         byRule: [],
       });
       const summary = { ...owner, triggerEvent, grossPoints: 87123n, count: 1n, isTotal: true };
-      const rule = { ...summary, isTotal: false };
+      const rule = { ...summary, isTotal: false, ruleGrantId: rewardId(1) };
       const unsafe = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
       for (const groups of [
         [{ ...summary, organizationId: tenantB }, rule],
@@ -1071,6 +1084,102 @@ describe('reward module selection', () => {
         const response = await read().expect(403);
         expectNotDisclosed(response.body, [tenantB, 'USR_admin', '87123', grant.triggerEvent]);
       }
+    });
+
+    it('scopes both purchase queries and page rows to the owned grant rule before pagination', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const ruleGrantId = rewardId(1);
+      const anchor = { ...grant, triggerEvent, id: ruleGrantId };
+      const row = { ...anchor, id: rewardId(2), sourceReference: 'ORD_other' };
+      const query = { triggerEvent, ruleGrantId, limit: 1 };
+      const read = () =>
+        api('driver')
+          .get(root + '/me')
+          .query(query);
+      tx.reward.findFirst.mockResolvedValue(anchor);
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, levelId: null });
+      tx.reward.findMany.mockResolvedValueOnce([row]);
+      tx.$queryRaw.mockResolvedValueOnce([row, anchor]).mockResolvedValueOnce([
+        { ...purchaseTotals[0], count: 2n },
+        { ...purchaseTotals[1], ruleId: anchor.ruleId, count: 2n, grossPoints: 6n },
+      ]);
+      const page = await read().expect(200);
+      expect(page.body).toMatchObject({
+        purchaseSummary: {
+          grossPoints: 6,
+          orderCount: 2,
+          byRule: [{ ruleGrantId, grossPoints: 6, grantCount: 2 }],
+        },
+        rewards: [{ id: row.id }],
+        nextCursor: row.id,
+      });
+      expectNotDisclosed(page.body.purchaseSummary, [anchor.ruleId, row.sourceReference]);
+      expect(tx.reward.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { ...owner, triggerEvent, id: ruleGrantId },
+        }),
+      );
+      expect(tx.reward.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            ...owner,
+            triggerEvent,
+            ruleId: anchor.ruleId,
+            sourceReference: { in: [row.sourceReference] },
+          },
+        }),
+      );
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      for (const [sql] of tx.$queryRaw.mock.calls) {
+        expect(sql.sql).toContain('AND rule_id = ?');
+        expect(sql.values.slice(0, 4)).toEqual([
+          owner.organizationId,
+          owner.userId,
+          triggerEvent,
+          anchor.ruleId,
+        ]);
+      }
+      const wrong = { ...row, ruleId: 'RUL_other' };
+      tx.reward.findFirst.mockResolvedValueOnce(anchor).mockResolvedValueOnce(wrong);
+      await read().query({ cursor: row.id }).expect(400);
+      tx.$queryRaw.mockResolvedValueOnce([row]);
+      tx.reward.findMany.mockResolvedValueOnce([row, wrong]);
+      await read().expect(403);
+      tx.$queryRaw.mockResolvedValueOnce([wrong]);
+      await read().expect(403);
+    });
+
+    it('rejects foreign, missing or non-purchase rule anchors before reading history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const ruleGrantId = rewardId(1);
+      const triggerEvent = 'ORDER_COMPLETED';
+      const read = () => api('driver').get(root + '/me');
+      await read().query({ ruleGrantId }).expect(400);
+      await read().query({ triggerEvent, ruleGrantId: 'invalid' }).expect(400);
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+      const anchor = { ...grant, triggerEvent, id: ruleGrantId };
+      for (const row of [
+        null,
+        { ...anchor, organizationId: tenantB },
+        { ...anchor, userId: 'USR_admin' },
+        { ...anchor, triggerEvent: grant.triggerEvent },
+        { ...anchor, id: rewardId(2) },
+      ]) {
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        const response = await read().query({ triggerEvent, ruleGrantId }).expect(400);
+        expectNotDisclosed(response.body, [
+          tenantB,
+          'USR_admin',
+          grant.ruleId,
+          grant.sourceReference,
+        ]);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
     });
 
     it('applies Tehran grant days to the cursor, lookahead and totals, independent of balance', async () => {

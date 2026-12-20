@@ -137,9 +137,9 @@ it('counts every purchase grant but each member order once across cursor pages',
         grossPoints: 55,
         orderCount: 3,
         byRule: [
-          { grossPoints: 30, grantCount: 2 },
-          { grossPoints: 20, grantCount: 2 },
-          { grossPoints: 5, grantCount: 1 },
+          { ruleGrantId: [head, after].sort()[0], grossPoints: 30, grantCount: 2 },
+          { ruleGrantId: [other, sibling].sort()[0], grossPoints: 20, grantCount: 2 },
+          { ruleGrantId: before, grossPoints: 5, grantCount: 1 },
         ],
       });
     }
@@ -162,13 +162,57 @@ it('counts every purchase grant but each member order once across cursor pages',
         grossPoints: 31,
         orderCount: 2,
         byRule: [
-          { grossPoints: 20, grantCount: 2 },
-          { grossPoints: 11, grantCount: 1 },
+          { ruleGrantId: [other, sibling].sort()[0], grossPoints: 20, grantCount: 2 },
+          { ruleGrantId: head, grossPoints: 11, grantCount: 1 },
         ],
       });
     }
     for (const id of [before, after, sibling, peerId, foreignId]) {
       await expect(filtered(id)).rejects.toThrow();
+    }
+    const selected = newer.purchaseSummary?.byRule[0];
+    if (!selected) throw new Error('Expected the highest purchase subtotal');
+    const drill = (ruleGrantId: string, cursor?: string) =>
+      asActor(member, () => rewards.myRewards(1, cursor, triggerEvent, { ...range, ruleGrantId }));
+    const firstMatch = await drill(selected.ruleGrantId);
+    expect(firstMatch.nextCursor).toBe(other);
+    const lastMatch = await drill(selected.ruleGrantId, firstMatch.nextCursor);
+    expect(lastMatch.nextCursor).toBeUndefined();
+    expect([firstMatch, lastMatch].map((page) => page.rewards.map((row) => row.id))).toEqual([
+      [other],
+      [sibling],
+    ]);
+    for (const page of [firstMatch, lastMatch]) {
+      expect(page.balance?.totalPoints).toBe(72);
+      expect(page.purchaseSummary).toEqual({
+        ...member,
+        triggerEvent,
+        grossPoints: 20,
+        orderCount: 2,
+        byRule: [selected],
+      });
+    }
+    const narrowed = await drill(after);
+    expect(narrowed.rewards.map((row) => row.id)).toEqual([head]);
+    expect(narrowed.purchaseSummary).toMatchObject({
+      grossPoints: 11,
+      orderCount: 1,
+      byRule: [{ ruleGrantId: after }],
+    });
+    expect((await drill(before)).purchaseSummary).toMatchObject({
+      grossPoints: 0,
+      orderCount: 0,
+      byRule: [],
+    });
+    await expect(drill(selected.ruleGrantId, head)).rejects.toThrow();
+    for (const id of [peerId, foreignId])
+      await expect(drill(id)).rejects.toThrow('Invalid purchase grant');
+    for (const actor of [peer, foreign]) {
+      await expect(
+        asActor(actor, () =>
+          rewards.myRewards(1, undefined, triggerEvent, { ruleGrantId: selected.ruleGrantId }),
+        ),
+      ).rejects.toThrow('Invalid purchase grant');
     }
     const siblings = pages
       .flatMap((page) => page.rewards)
