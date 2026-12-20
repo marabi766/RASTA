@@ -33,6 +33,10 @@ import { PolicyHierarchy } from '../src/policy/policy-hierarchy.client';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import { PrismaService } from '../src/prisma/prisma.service';
 import {
+  APPROVAL_DEPENDENCIES,
+  type ApprovalDependencies,
+} from '../src/purchase-order/approval-command';
+import {
   ApprovalDecisionController,
   APPROVAL_DECISION_TARGET,
   type ResolveApprovalDecisionTarget,
@@ -54,7 +58,7 @@ import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { ENV } from '../src/tokens';
 import { actor, bearer, client, key } from './api-helpers';
 import { cleanup, newOrganizationId } from './helpers';
-import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
+import { barrier, HOUR, startRfqApi, type RfqHarness, waitForLockWaiter } from './rfq-helpers';
 
 const reviewerRole = 'UNION_ADMIN';
 const unitPriceMinor = '9007199254740993';
@@ -114,7 +118,7 @@ async function signedUsers(issuer: string, audience: string) {
 
 async function isolated(
   source: INestApplication,
-  signed?: { verifier: TokenVerifier; lostKey: string },
+  signed?: { verifier: TokenVerifier; lostKey?: string },
 ): Promise<INestApplication> {
   const auth = source.get<AuthGuardOptions>(AUTH_OPTIONS);
   const module = await Test.createTestingModule({
@@ -146,7 +150,7 @@ async function isolated(
   app.useGlobalFilters(module.get(AllExceptionsFilter));
   const context = new RequestContextMiddleware();
   app.use(context.use.bind(context));
-  dropFirstDecisionReply(app, signed?.lostKey);
+  if (!signed || signed.lostKey !== undefined) dropFirstDecisionReply(app, signed?.lostKey);
   await app.init();
   return app;
 }
@@ -616,6 +620,84 @@ it('binds signed reviewer claims to the issuing authority and rejects tenant sub
   }
 });
 
+const grant = { decision: 'GRANT' } as const;
+type Decision = typeof grant | { decision: 'REJECT'; reason: string };
+const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
+
+function expectDenials(
+  audits: Awaited<ReturnType<typeof approvalEvents>>,
+  authority: string,
+  approvalId: string,
+  actorId: string,
+  codes: readonly string[],
+): void {
+  expect(audits).toHaveLength(codes.length);
+  for (const [index, audit] of audits.entries()) {
+    expect(audit).toMatchObject({
+      eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
+      partitionKey: authority,
+    });
+    expect(eventEnvelopeSchema.parse(audit.payload).payload).toStrictEqual({
+      action: 'DECISION',
+      organizationId: authority,
+      actorId,
+      refusalCode: codes[index],
+      requestId: expect.any(String),
+      correlationId: expect.any(String),
+    });
+  }
+  expectNotDisclosed(audits, [approvalId]);
+}
+
+function signedReviewer(
+  http: { app: INestApplication },
+  token: Awaited<ReturnType<typeof signedUsers>>['token'],
+  issuer: string,
+  approvalId: string,
+) {
+  const path = '/v1/purchase-order-approvals/' + approvalId;
+  return (
+    authority: string,
+    userId: string,
+    stepOrder: number,
+    decisionKey: string,
+    command: Decision,
+  ) => {
+    const caller = client(http, token(authority, userId, reviewerRole));
+    const decision: 'APPROVED' | 'REJECTED' =
+      command.decision === 'GRANT' ? 'APPROVED' : 'REJECTED';
+    const receipt = { approvalId, stepOrder, decision };
+    return {
+      decisionKey,
+      receipt,
+      evidence: {
+        stepOrder,
+        authority,
+        role: reviewerRole,
+        actor: { userId, subject: userId, issuer },
+        decision,
+        reason: command.decision === 'REJECT' ? command.reason : null,
+      },
+      async observe() {
+        const response = await caller
+          .get(path)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200);
+        const detail = approvalDetailSchema.parse(response.body);
+        expect(detail).toMatchObject({ approvalId, currentStepOrder: stepOrder });
+        await caller
+          .post(path + '/observation', detail, decisionKey)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(204);
+        return detail.terms;
+      },
+      decide: (body: Decision = command) => caller.post(path + '/decision', body, decisionKey),
+      recover: (body: Decision = command) =>
+        caller.post(path + '/decision/receipt', body, decisionKey),
+    };
+  };
+}
+
 it('recovers both signed GRANTs after final approval and refuses changed or revoked retries without issuing a PO', () =>
   signedRound('APPROVED'));
 
@@ -654,49 +736,8 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     );
     await production.get(path).expect(404);
     await production.post(path + '/observation', {}).expect(404);
-    const grant = { decision: 'GRANT' } as const;
-    type Decision = typeof grant | { decision: 'REJECT'; reason: string };
-    const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
     const changedReason = 'دلیل متفاوت';
-    const reviewer = (
-      authority: string,
-      userId: string,
-      stepOrder: number,
-      decisionKey: string,
-      command: Decision,
-    ) => {
-      const caller = client(http, token(authority, userId, reviewerRole));
-      const decision = command.decision === 'GRANT' ? 'APPROVED' : 'REJECTED';
-      const receipt = { approvalId, stepOrder, decision };
-      return {
-        decisionKey,
-        receipt,
-        evidence: {
-          stepOrder,
-          authority,
-          role: reviewerRole,
-          actor: { userId, subject: userId, issuer },
-          decision,
-          reason: command.decision === 'REJECT' ? command.reason : null,
-        },
-        async observe() {
-          const response = await caller
-            .get(path)
-            .expect('Cache-Control', 'private, no-store')
-            .expect(200);
-          const detail = approvalDetailSchema.parse(response.body);
-          expect(detail).toMatchObject({ approvalId, currentStepOrder: stepOrder });
-          await caller
-            .post(path + '/observation', detail, decisionKey)
-            .expect('Cache-Control', 'private, no-store')
-            .expect(204);
-          return detail.terms;
-        },
-        decide: (body: Decision = command) => caller.post(path + '/decision', body, decisionKey),
-        recover: (body: Decision = command) =>
-          caller.post(path + '/decision/receipt', body, decisionKey),
-      };
-    };
+    const reviewer = signedReviewer(http, token, issuer, approvalId);
     const first = reviewer(authorities[0], 'USR_FIRST', 1, key(), grant);
     const final = reviewer(
       authorities[1],
@@ -836,22 +877,7 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
 
     expect(failures.map((failure) => failure.code)).toStrictEqual(codes);
     const audits = await approvalEvents(db, authority);
-    expect(audits).toHaveLength(failures.length);
-    for (const [index, audit] of audits.entries()) {
-      expect(audit).toMatchObject({
-        eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
-        partitionKey: authority,
-      });
-      expect(eventEnvelopeSchema.parse(audit.payload).payload).toStrictEqual({
-        action: 'DECISION',
-        organizationId: authority,
-        actorId: reviewerActor.userId,
-        refusalCode: codes[index],
-        requestId: expect.any(String),
-        correlationId: expect.any(String),
-      });
-    }
-    expectNotDisclosed(audits, [approvalId]);
+    expectDenials(audits, authority, approvalId, reviewerActor.userId, codes);
     expectNotDisclosed(
       [failures, audits],
       [
@@ -883,3 +909,188 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     }
   }
 }
+
+it.each(['GRANT', 'REJECT'] as const)(
+  'commits only the signed %s when opposite decisions race on one pending step without issuing a PO',
+  async (leading) => {
+    const h = await startApprovalApi();
+    const suppliers: string[] = [];
+    let app: INestApplication | undefined;
+    let users: Awaited<ReturnType<typeof signedUsers>> | undefined;
+    try {
+      const { api } = h;
+      const evaluated = await evaluatedRfq(h, suppliers);
+      const { organizationId, id, selection } = evaluated;
+      const db = api.prisma.client;
+      const { OIDC_ISSUER_URL: issuer, OIDC_AUDIENCE: audience } = api.app.get<ProcurementEnv>(ENV);
+      users = await signedUsers(issuer, audience);
+      const { token, verifier } = users;
+      const authority = newOrganizationId();
+      await activatePolicy(h, organizationId, [authority]);
+      app = await isolated(api.app, { verifier });
+      const buyer = client({ app }, token(organizationId, 'USR_SELECTOR', role));
+      const { approvalId, checkHistory, amountMinor } = await requestRound(
+        buyer,
+        evaluated,
+        suppliers[0]!,
+        [authority],
+      );
+      const reviewer = signedReviewer({ app }, token, issuer, approvalId);
+      const approve = reviewer(authority, 'USR_GRANT', 1, key(), grant);
+      const decline = reviewer(authority, 'USR_REJECT', 1, key(), reject);
+      const winner = leading === 'GRANT' ? approve : decline;
+      const loser = leading === 'GRANT' ? decline : approve;
+      const terms = await winner.observe();
+      expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
+      expect(await loser.observe()).toStrictEqual(terms);
+      const requested = await approvalEvents(db, organizationId);
+      expect(requested).toHaveLength(1);
+
+      // Hold the real transaction after its outbox write until PostgreSQL sees the
+      // second HTTP request waiting on the RFQ lock. Both observations are live.
+      const deps = app.get<ApprovalDependencies>(APPROVAL_DEPENDENCIES);
+      const enqueue = deps.enqueueAudit.bind(deps);
+      const held = barrier();
+      const audit = jest.spyOn(deps, 'enqueueAudit').mockImplementationOnce(async (tx, event) => {
+        await enqueue(tx, event);
+        held.arrive();
+        await held.wait;
+      });
+      const first = winner
+        .decide()
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, winner.receipt)
+        .then((response) => response);
+      await Promise.race([
+        held.reached,
+        first.then(() => {
+          throw new Error('Decision returned before its audit write');
+        }),
+      ]);
+      const responses = Promise.allSettled([first, loser.decide().expect(409)]);
+      try {
+        await waitForLockWaiter(api, /FROM rfq WHERE organization_id .*FOR UPDATE/i);
+      } finally {
+        held.release();
+        await responses;
+      }
+      const [won, lost] = await responses;
+      if (won.status === 'rejected') throw won.reason;
+      if (lost.status === 'rejected') throw lost.reason;
+      const conflict = lost.value;
+
+      const committed = await approvalEvents(db, organizationId);
+      expect(committed).toHaveLength(2);
+      expect(committed[0]).toStrictEqual(requested[0]);
+      expect(committed[1]).toMatchObject({
+        eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+        partitionKey: id,
+      });
+      const decision = purchaseOrderApprovalDecisionPayloadSchema.parse(
+        eventEnvelopeSchema.parse(committed[1]!.payload).payload,
+      );
+      expect(decision).toMatchObject({
+        ...winner.receipt,
+        action: 'DECIDED',
+        organizationId,
+        rfqId: id,
+        actorId: winner.evidence.actor.userId,
+        authorityOrganizationId: authority,
+      });
+      const checkState = async (): Promise<void> => {
+        await checkHistory(winner.receipt.decision, null);
+        expect(
+          await db.$queryRaw`
+          SELECT step_order AS "stepOrder", authority_organization_id AS authority, step_role AS role,
+            actor, decision, reason, request_id AS "requestId", correlation_id AS "correlationId"
+          FROM purchase_order_approval_decision
+          WHERE organization_id=${organizationId} AND rfq_id=${id} AND approval_id=${approvalId}`,
+        ).toStrictEqual([
+          {
+            ...winner.evidence,
+            requestId: decision.requestId,
+            correlationId: decision.correlationId,
+          },
+        ]);
+        expect(
+          await runWithContext(
+            { ...selector(authority), ...winner.evidence.actor, roles: [reviewerRole] },
+            () =>
+              db.idempotencyKey.findMany({
+                where: {
+                  organizationId: authority,
+                  endpoint: 'POST /v1/purchase-order-approvals/{id}/decision',
+                },
+                select: { key: true, state: true, responseStatus: true, responseBody: true },
+              }),
+          ),
+        ).toStrictEqual([
+          {
+            key: winner.decisionKey,
+            state: 'COMPLETED',
+            responseStatus: 200,
+            responseBody: winner.receipt,
+          },
+        ]);
+        expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
+        expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+          status: 'EVALUATED',
+          version: selection.expectedVersion,
+        });
+        expect(audit).toHaveBeenCalledTimes(1);
+      };
+
+      await checkState();
+      await winner
+        .recover()
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, winner.receipt);
+      await winner
+        .decide()
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, winner.receipt);
+      const retry = await loser.decide().expect(409);
+      const missing = await loser.recover().expect(404);
+      await checkState();
+      for (const body of [conflict.body, retry.body])
+        expect(body).toMatchObject({ code: 'CONFLICT', details: [{ code: 'APPROVAL_STALE' }] });
+      expect(missing.body.code).toBe('NOT_FOUND');
+      const refusals = await approvalEvents(db, authority);
+      expectDenials(refusals, authority, approvalId, loser.evidence.actor.userId, [
+        'CONFLICT',
+        'CONFLICT',
+        'NOT_FOUND',
+      ]);
+      const failures = [conflict.body, retry.body, missing.body, refusals];
+      expectNotDisclosed(failures, [
+        organizationId,
+        id,
+        selection.quotationId,
+        ...suppliers,
+        'APPROVED',
+        'REJECTED',
+      ]);
+      expectNotDisclosed(
+        [failures, committed],
+        [
+          winner.decisionKey,
+          loser.decisionKey,
+          reject.reason,
+          answer,
+          label,
+          unitPriceMinor,
+          amountMinor,
+        ],
+      );
+    } finally {
+      jest.restoreAllMocks();
+      try {
+        await app?.close();
+        await cleanup(suppliers);
+      } finally {
+        await users?.close();
+        await h.close();
+      }
+    }
+  },
+);
