@@ -631,14 +631,22 @@ const simulationSelection = reviewSelection.extend({
   submissionId: z.uuidv4(),
   renewalPolicyId: policyId.nullable().prefault(null),
 });
-const renewalTerms = z.strictObject({
+const storedOffer = z.strictObject({
   window: insuranceComparisonSchema.shape.window,
   offer: insuranceOfferSchema,
+});
+const newSaleTerms = storedOffer.extend({
+  coverageOverlap: publicQuoteSchema.shape.coverageOverlap,
+});
+const renewalTerms = storedOffer.extend({
   ownershipBinding: quoteResponseSchema.shape.ownershipBinding.unwrap(),
 });
-type RenewalTerms = z.infer<typeof renewalTerms>;
+type RestoredTerms = z.infer<typeof renewalTerms> | z.infer<typeof newSaleTerms>;
 // Older references only contain a digest and still require a matching quote.
-const recoverySelection = simulationSelection.extend({ renewalTerms: renewalTerms.optional() });
+const recoverySelection = simulationSelection.extend({
+  renewalTerms: renewalTerms.optional(),
+  newSaleTerms: newSaleTerms.optional(),
+});
 const simulationReceipt = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
@@ -770,19 +778,20 @@ export function insuranceComparisonTarget(
 // Bind the disclosed gap or overlap even if dates and prices stay the same.
 // The current policy must still match, including for a restored receipt.
 function termsDigest(
-  data: InsuranceQuoteResponse | RenewalTerms,
+  data: InsuranceQuoteResponse | RestoredTerms,
   sample: Sample,
   renewal?: InsurancePolicySummary,
   original?: SampleAmounts,
 ): string {
   const offer = 'offers' in data ? data.offers[sample] : data.offer;
+  const ownershipBinding = 'ownershipBinding' in data ? data.ownershipBinding : undefined;
   return createHash('sha256')
     .update(
       JSON.stringify([
         data.window,
         original ? { ...offer, ...original } : offer,
         // Keep the two empty date slots for existing new-policy selections.
-        ...(renewal ? [currentTerms(renewal), data.ownershipBinding] : [null, null]),
+        ...(renewal ? [currentTerms(renewal), ownershipBinding] : [null, null]),
         ...('coverageOverlap' in data && data.coverageOverlap ? [data.coverageOverlap] : []),
       ]),
     )
@@ -942,8 +951,9 @@ export async function reviewInsuranceQuote(
   if (termsDigest(result.data, sample, renewal) !== selection.terms) {
     return changedQuote(result.data, selection, renewal);
   }
-  const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
-  if (renewal && !result.data.ownershipBinding) return reviewed;
+  const { window, ownershipBinding, coverageOverlap } = result.data;
+  const reviewed = { kind: 'REVIEWED' as const, sample, window, offer };
+  if (renewal && !ownershipBinding) return reviewed;
   const command = {
     assetId,
     renewalPolicyId,
@@ -962,13 +972,9 @@ export async function reviewInsuranceQuote(
     ),
     recoveryReference: await new EncryptJWT({
       ...command,
-      ...(renewal && {
-        renewalTerms: {
-          window: reviewed.window,
-          offer,
-          ownershipBinding: result.data.ownershipBinding,
-        },
-      }),
+      ...(renewal
+        ? { renewalTerms: { window, offer, ownershipBinding } }
+        : { newSaleTerms: { window, offer, coverageOverlap } }),
     })
       .setProtectedHeader(RECOVERY_HEADER)
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
@@ -983,13 +989,13 @@ export async function confirmInsuranceSimulation(
   token: unknown,
   operation: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS' = 'CONFIRM',
 ): Promise<InsuranceSimulationResult | undefined> {
-  if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
+  if (typeof token !== 'string' || !canReviewInsurance(session, assetId) || !insuranceEnabled())
     return undefined;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
   // Keep signed in-memory status checks working. A restored reference can never authorize dispatch.
   let selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
-  let restored: RenewalTerms | undefined;
+  let restored: RestoredTerms | undefined;
   if (!selection && operation === status && token.length <= RECOVERY_MAX_LENGTH) {
     try {
       const { payload } = await jwtDecrypt(
@@ -1003,7 +1009,13 @@ export async function confirmInsuranceSimulation(
       );
       const recovery = recoverySelection.parse(payload);
       selection = recovery;
-      if (operation === 'RENEWAL_STATUS') restored = recovery.renewalTerms;
+      if (operation === 'RENEWAL_STATUS') {
+        if (recovery.newSaleTerms) return undefined;
+        restored = recovery.renewalTerms;
+      } else {
+        if (recovery.renewalTerms) return undefined;
+        restored = recovery.newSaleTerms;
+      }
     } catch {
       return undefined;
     }
@@ -1017,7 +1029,6 @@ export async function confirmInsuranceSimulation(
   )
     return undefined;
 
-  // Rebuild the command from a scoped read. The signed digest also covers overlap.
   const retry = { kind: 'RETRY' as const, confirmation: token };
   // Only an interrupted pre-dispatch confirmation may offer another confirmation.
   const readFailure =
@@ -1026,8 +1037,8 @@ export async function confirmInsuranceSimulation(
   if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
-  let data: InsuranceQuoteResponse | RenewalTerms;
-  if (restored && renewal) {
+  let data: InsuranceQuoteResponse | RestoredTerms;
+  if (restored) {
     // The asset service checks the live ownership episode and the original
     // attempt hash. A new offer cannot describe an earlier dispatch.
     data = restored;
@@ -1039,7 +1050,7 @@ export async function confirmInsuranceSimulation(
   }
   const { sample, terms, submissionId } = selection;
   const offer = 'offers' in data ? data.offers[sample] : data.offer;
-  const { ownershipBinding } = data;
+  const ownershipBinding = 'ownershipBinding' in data ? data.ownershipBinding : undefined;
   if (
     offer.status !== 'AVAILABLE' ||
     (renewal && !ownershipBinding) ||

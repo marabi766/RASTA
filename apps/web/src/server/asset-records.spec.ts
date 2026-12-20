@@ -3,6 +3,7 @@
  */
 import { createHash, createHmac } from 'node:crypto';
 import { insurancePolicyReceiptMessage, insurancePolicyReceiptProof } from '@rasta/contracts';
+import { EncryptJWT, jwtDecrypt } from 'jose';
 import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import {
   END_NOT_AFTER_START_MESSAGE,
@@ -75,6 +76,7 @@ const SESSION = {
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
 
+const TEST_SESSION_SECRET = 'a-secret-that-is-long-enough-to-be-a-key';
 const previousProfile = process.env.RASTA_PROVINCE_PROFILE;
 afterEach(() => {
   if (previousProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
@@ -88,7 +90,7 @@ beforeEach(() => {
     OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
     OIDC_CLIENT_ID: 'rasta-web',
     WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
-    WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+    WEB_SESSION_SECRET: TEST_SESSION_SECRET,
   });
 });
 
@@ -1169,8 +1171,9 @@ describe('reading', () => {
       async function selection(
         forRenewal = false,
         sample: keyof typeof both.offers = 'sampleB',
+        sale = both,
       ): Promise<FormData> {
-        const page = await withFetch(answering(forRenewal ? renewing : both).impl, () =>
+        const page = await withFetch(answering(forRenewal ? renewing : sale).impl, () =>
           fetchInsuranceQuotes(manager, ASSET, forRenewal ? renewal : undefined),
         );
         const token = page?.review?.tokens[sample];
@@ -1183,9 +1186,10 @@ describe('reading', () => {
 
       async function confirmationForm(
         sample: keyof typeof both.offers = 'sampleB',
+        sale = both,
       ): Promise<FormData & { recoveryReference: string }> {
-        const baseline = await selection(false, sample);
-        const reviewed = await withFetch(answering(both).impl, () => submit(baseline));
+        const baseline = await selection(false, sample, sale);
+        const reviewed = await withFetch(answering(sale).impl, () => submit(baseline));
         if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation || !reviewed.recoveryReference)
           throw new Error('Missing new-sale confirmation');
         const form = new FormData();
@@ -1657,10 +1661,10 @@ describe('reading', () => {
               ...initial,
               offers: { sampleA: unavailable, sampleB: unavailable },
             };
-            for (const [gateway, kind, expected] of [
-              [answering({}, 503), 'UNAVAILABLE', 'RETRY'],
-              [answering({}), 'MALFORMED', 'RETRY'],
-              [answering(withdrawn), 'OK', 'STATUS_TERMS_CHANGED'],
+            for (const [gateway, kind] of [
+              [answering({}, 503), 'UNAVAILABLE'],
+              [answering({}), 'MALFORMED'],
+              [answering(withdrawn), 'OK'],
             ] as const) {
               const methods: (string | undefined)[] = [];
               await withFetch(
@@ -1669,11 +1673,10 @@ describe('reading', () => {
                   if (init?.method === 'POST') {
                     expect(String(url)).toBe(endpoint + '/insurance-simulations');
                     expect(JSON.parse(String(init.body))).toMatchObject({
-                      operation: 'RENEWAL_STATUS',
+                      operation: policy ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS',
                       receipt: 'BOUND_V1',
-                      renewalPolicyId: renewal.id,
-                      ownershipBinding: binding,
-                      selection: { sample: 'sampleB', window: renewing.window, offer: selected },
+                      ...(policy && { renewalPolicyId: renewal.id, ownershipBinding: binding }),
+                      selection: { sample: 'sampleB', window: initial.window, offer: selected },
                     });
                     return answering({ status: 'UNVERIFIED' }).impl(url, init);
                   }
@@ -1692,12 +1695,12 @@ describe('reading', () => {
                     tokens: {},
                   });
                   expect(await submit(form, ASSET, policy)).toEqual({
-                    kind: policy ? 'UNVERIFIED' : expected,
+                    kind: 'UNVERIFIED',
                     confirmation: form.recoveryReference,
                   });
                 },
               );
-              expect(methods).toEqual(policy ? ['GET', 'GET', 'POST'] : ['GET', 'GET']);
+              expect(methods).toEqual(policy ? ['GET', 'GET', 'POST'] : ['GET', 'POST']);
             }
             for (const status of [401, 403, 404]) {
               const denied = await withFetch(answering({}, status).impl, () =>
@@ -2222,6 +2225,107 @@ describe('reading', () => {
             expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
           },
         );
+
+        it.each([
+          ['repricing', repriced],
+          ['withdrawal', comparison],
+        ] as const)(
+          'recovers the original overlapping sale after %s with one fixture dispatch',
+          async (_reason, current) => {
+            const initial = { ...both, coverageOverlap: true };
+            const form = await confirmationForm('sampleB', initial);
+            const dispatch = jest.fn((headers: Headers) => boundReceipt(headers, 'sampleB'));
+            let issued: ReturnType<typeof boundReceipt> | undefined;
+            let transferred = false;
+            const requests: unknown[] = [];
+            await withFetch(
+              async (url, init) => {
+                if (init?.method === 'GET')
+                  return answering(issued ? current : initial).impl(url, init);
+                const headers = new Headers(init?.headers);
+                const body: { operation?: string } = JSON.parse(String(init?.body));
+                requests.push({ key: headers.get('Idempotency-Key'), body });
+                if (body.operation === 'NEW_SALE_STATUS') {
+                  const response = transferred
+                    ? answering({ code: 'NOT_FOUND', message: 'Asset not found' }, 404)
+                    : answering(issued);
+                  return response.impl(url, init);
+                }
+                issued = dispatch(headers);
+                return answering({}, 504).impl(url, init);
+              },
+              async () => {
+                expect(await submit(form)).toEqual({
+                  kind: 'RETRY',
+                  confirmation: form.get(SUBMISSION_FIELD),
+                });
+                const reload = await fetchInsuranceQuotes(manager, ASSET);
+                expect(reload).toMatchObject({ kind: 'OK', data: current });
+                const status = new FormData();
+                status.set(CSRF_FIELD, manager.csrfToken);
+                status.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
+                expect(await submit(status)).toEqual({
+                  kind: 'SIMULATED',
+                  sample: 'sampleB',
+                  window: both.window,
+                  offer: selected,
+                });
+                transferred = true;
+                expect(await submit(status)).toEqual({ kind: 'UNAVAILABLE' });
+              },
+            );
+            expect(dispatch).toHaveBeenCalledTimes(1);
+            const key = dispatch.mock.calls[0]?.[0].get('Idempotency-Key');
+            const body = {
+              receipt: 'BOUND_V1',
+              selection: {
+                kind: 'REVIEWED',
+                sample: 'sampleB',
+                window: both.window,
+                offer: selected,
+              },
+            };
+            const lookup = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };
+            expect(requests).toEqual([{ key, body }, lookup, lookup]);
+          },
+        );
+
+        it('requires a matching live quote for digest-only references and rejects inconsistent overlap', async () => {
+          const form = await confirmationForm();
+          const key = createHmac('sha256', TEST_SESSION_SECRET)
+            .update(
+              JSON.stringify([
+                'rasta-web/insurance/v1',
+                'status',
+                manager.subject,
+                manager.csrfToken,
+                manager.organizationId,
+                ASSET,
+                null,
+              ]),
+            )
+            .digest();
+          const { payload } = await jwtDecrypt(form.recoveryReference, key);
+          const { newSaleTerms, ...legacy } = payload;
+          const snapshot = { window: both.window, offer: selected };
+          expect(newSaleTerms).toEqual(snapshot);
+          form.delete(SUBMISSION_FIELD);
+          const gateway = answering(repriced);
+          for (const claims of [
+            { ...legacy, newSaleTerms: { ...snapshot, coverageOverlap: true } },
+            legacy,
+          ]) {
+            const reference = await new EncryptJWT(claims)
+              .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
+              .encrypt(key);
+            form.set(NEW_SALE_STATUS_FIELD, reference);
+            expect(await withFetch(gateway.impl, () => submit(form))).toEqual({
+              kind: 'STATUS_TERMS_CHANGED',
+              confirmation: reference,
+            });
+          }
+          expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+        });
 
         it('checks a lost reply using only the signed selection and key until a bound receipt arrives', async () => {
           const form = await confirmationForm();
