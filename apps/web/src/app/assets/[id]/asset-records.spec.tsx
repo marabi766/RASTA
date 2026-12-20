@@ -14,7 +14,7 @@ import {
   type InspectionSummary,
   type InsurancePolicySummary,
 } from '@/server/asset-records';
-import { readFromGateway } from '@/server/assets';
+import { fetchDossier, readFromGateway } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
@@ -55,7 +55,10 @@ jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
 jest.mock('@/server/assets', () => ({
   ...jest.requireActual('@/server/assets'),
   readFromGateway: jest.fn(),
-  fetchDossier: async () => ({ kind: 'OK', data: { asset: { status: 'ACTIVE' }, documents: [] } }),
+  fetchDossier: jest.fn(async () => ({
+    kind: 'OK',
+    data: { asset: { status: 'ACTIVE' }, documents: [] },
+  })),
 }));
 jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
 jest.mock('@/server/env', () => ({
@@ -213,7 +216,7 @@ describe('claim follow-up', () => {
     }
   });
 
-  describe('retrying the claim list with readable policy history', () => {
+  describe('opening and retrying the claim list with readable policy history', () => {
     const assetId = 'AST-TEST';
     const path = `/assets/${assetId}`;
     const claimsPath = `/v1${path}/insurance-claims`;
@@ -294,6 +297,59 @@ describe('claim follow-up', () => {
       const anchor = policyHistoryAnchor(session, assetId, recorded.id);
       expect(document.getElementById(anchor)).toHaveTextContent(recorded.policyNumber);
     }
+
+    it('blocks both the claims destination and its evidence link after a manager switches organization', async () => {
+      const manager = (organizationId: string) => ({
+        ...session,
+        organizationId,
+        accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
+      });
+      const original = manager(session.organizationId);
+      jest.mocked(currentSession).mockResolvedValue(original);
+      const destination = new URL(
+        `${path}?ctx=${pageContext(original)}#insurance-claims`,
+        location.origin,
+      );
+      window.history.replaceState(null, '', destination.href);
+      const { rerender } = render(await records(200));
+      expect(fetchDossier).toHaveBeenCalledWith(original, assetId);
+      expectHistory();
+      expect(screen.getByRole('heading', { name: 'پیگیری پرونده‌های خسارت' }).id).toBe(
+        destination.hash.slice(1),
+      );
+      expect(gateway).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: `/v1${path}/insurance-quotes?includeOverlap=true`,
+          credential: expect.objectContaining({ organizationId: original.organizationId }),
+        }),
+      );
+      const evidence = new URL(
+        screen.getByRole<HTMLAnchorElement>('link', { name: 'بررسی مدارک پرونده' }).href,
+      );
+      expect(evidence.searchParams.get('ctx')).toBe(pageContext(original));
+      expect(evidence.searchParams.get('claimFocus')).toBeTruthy();
+
+      jest.mocked(currentSession).mockResolvedValue(manager('ORG_2'));
+      jest.mocked(fetchDossier).mockClear();
+      jest.mocked(readFromGateway).mockClear();
+      gateway.mockClear();
+      for (const url of [destination, evidence]) {
+        expect(url.pathname).toBe(path);
+        const shell: ReactElement<{ children: React.ReactNode }> = await AssetDossierPage({
+          params: Promise.resolve({ id: assetId }),
+          searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+        });
+        expect(fetchDossier).not.toHaveBeenCalled();
+        expect(readFromGateway).not.toHaveBeenCalled();
+        expect(gateway).not.toHaveBeenCalled();
+        expect(callGatewayWrite).not.toHaveBeenCalled();
+        expect(writeThroughGateway).not.toHaveBeenCalled();
+        rerender(<>{shell.props.children}</>);
+        expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+        expect(document.body.innerHTML).not.toContain(recorded.policyNumber);
+        expect(document.body.innerHTML).not.toContain(assetId);
+      }
+    });
 
     it('retries repeated 503s with a fresh scoped GET and restores the original policy link', async () => {
       const { rerender } = render(await records(503));
