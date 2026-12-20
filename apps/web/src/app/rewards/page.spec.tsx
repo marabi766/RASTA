@@ -9,6 +9,7 @@ import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref } from '@/server/page-context';
 import {
+  fetchMyIssuance,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
@@ -295,6 +296,7 @@ it.each([
     expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyRecognition(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyIssuance(member())).toBeNull();
     expect(request).not.toHaveBeenCalled();
   });
 });
@@ -336,6 +338,7 @@ it.each([
 );
 
 it('reads only the active user’s rewards, participation and recognition with uncached tenant GETs', async () => {
+  expect(await fetchMyIssuance(member())).toBeNull();
   answer({ balance, rewards: [grant, { ...secondGrant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
   const html = await render();
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([

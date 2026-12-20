@@ -15,6 +15,7 @@ import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
+  type IssuanceHistory,
   type OutstandingStatus,
   type PurchaseComparison,
   type PurchaseDiscrepancy,
@@ -22,6 +23,7 @@ import {
   type ReversalReview,
   RECENT_GRANT_LIMIT,
   comparisonRange,
+  fetchMyIssuance,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
@@ -756,6 +758,74 @@ function PurchaseHistory({
   );
 }
 
+function IssuancePoints({
+  values,
+}: {
+  values: IssuanceHistory['summary'] | IssuanceHistory['history'][number];
+}): React.JSX.Element {
+  const compensation = String(values.compensationPoints);
+  return (
+    <dl className="grid gap-3 tabular-nums sm:grid-cols-3">
+      <div>
+        <dt className="text-sm text-content-muted">امتیاز اولیه</dt>
+        <dd>{toPersianDigits(groupDigits(String(values.originalPoints)))}</dd>
+      </div>
+      <div>
+        <dt className="text-sm text-content-muted">اصلاح بابت ابطال</dt>
+        <dd>
+          <bdi dir="ltr">
+            {compensation === '0' ? '۰' : '−' + toPersianDigits(groupDigits(compensation.slice(1)))}
+          </bdi>
+        </dd>
+      </div>
+      <div>
+        <dt className="text-sm text-content-muted">امتیاز باقی‌مانده</dt>
+        <dd className="font-bold">
+          {toPersianDigits(groupDigits(String(values.remainingPoints)))}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+function IssuanceDetails({
+  result,
+}: {
+  result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
+}): React.JSX.Element {
+  if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
+    return <p>سابقهٔ شبیه‌سازی در دسترس نیست.</p>;
+  if (result.kind !== 'OK')
+    return (
+      <ErrorState
+        title="دریافت امتیازهای صدور بیمه‌نامه ممکن نشد"
+        correlationId={result.correlationId}
+      />
+    );
+  const { history, summary } = result.data;
+  if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
+  return (
+    <>
+      <h3 className="font-semibold">جمع امتیازهای صدور</h3>
+      <IssuancePoints values={summary} />
+      <details>
+        <summary className="cursor-pointer">جزئیات {points(history.length)} مورد صدور</summary>
+        <ol className="divide-y divide-border">
+          {history.map((row, index) => (
+            <li key={index} className="space-y-2 py-3">
+              <h4 className="font-medium">
+                صدور {points(index + 1)}
+                {row.compensationPoints < 0 && ' (باطل‌شده)'}
+              </h4>
+              <IssuancePoints values={row} />
+            </li>
+          ))}
+        </ol>
+      </details>
+    </>
+  );
+}
+
 function ParticipationDetails({
   result,
 }: {
@@ -1027,7 +1097,7 @@ export default async function RewardsPage({
   const inputDates = comparisonInput === 'INVALID' ? undefined : comparisonInput;
   const requestedComparison =
     comparisonInput && (!grantedFrom || !grantedThrough) ? 'INVALID' : comparisonInput;
-  const [result, participation, recognition] = await Promise.all([
+  const [result, participation, recognition, issuance] = await Promise.all([
     fetchMyRewards(
       session,
       pageLimit,
@@ -1046,6 +1116,7 @@ export default async function RewardsPage({
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
+    fetchMyIssuance(session),
   ]);
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
@@ -1203,6 +1274,15 @@ export default async function RewardsPage({
             <Section headingId="recognition" title="سطح و نشان‌های من">
               <RecognitionDetails result={recognition} />
             </Section>
+            {issuance && (
+              <Section
+                headingId="issuance"
+                title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
+                description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
+              >
+                <IssuanceDetails result={issuance} />
+              </Section>
+            )}
             <Section
               headingId="recent-grants"
               title={

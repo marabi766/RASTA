@@ -281,6 +281,69 @@ function rewardOwner(session: WebSession): {
   };
 }
 
+const issuanceHistory = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    history: z.array(
+      z.strictObject({
+        issuanceId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+        originalPoints: z.int().positive().max(maxGrantPoints),
+        compensationPoints: z.int().nonpositive(),
+        remainingPoints: z.int().nonnegative(),
+      }),
+    ),
+    summary: z.strictObject({
+      originalPoints: z.string(),
+      compensationPoints: z.string(),
+      remainingPoints: z.string(),
+    }),
+  })
+  .refine(({ history, summary }) => {
+    const seen = new Set<string>();
+    let original = 0n;
+    let compensation = 0n;
+    for (const { issuanceId, originalPoints, compensationPoints, remainingPoints } of history) {
+      // Revocation offsets the full frozen award, exactly once.
+      if (
+        seen.has(issuanceId) ||
+        (compensationPoints !== 0 && compensationPoints !== -originalPoints) ||
+        remainingPoints !== originalPoints + compensationPoints
+      )
+        return false;
+      seen.add(issuanceId);
+      original += BigInt(originalPoints);
+      compensation += BigInt(compensationPoints);
+    }
+    return (
+      summary.originalPoints === original.toString() &&
+      summary.compensationPoints === compensation.toString() &&
+      summary.remainingPoints === (original + compensation).toString()
+    );
+  });
+
+type IssuanceResponse = z.infer<typeof issuanceHistory>;
+export interface IssuanceHistory {
+  summary: IssuanceResponse['summary'];
+  history: Omit<IssuanceResponse['history'][number], 'issuanceId'>[];
+}
+
+// The /me response has no owner fields. Only the pinned, uncached gateway GET selects the scope.
+export async function fetchMyIssuance(
+  session: WebSession,
+): Promise<ReadResult<IssuanceHistory> | null> {
+  if (!rewardOwner(session) || !moduleEnabled('insurance')) return null;
+  const result = await readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
+  if (result.kind !== 'OK') return result;
+  const history = result.data.history.map(
+    ({ originalPoints, compensationPoints, remainingPoints }) => ({
+      originalPoints,
+      compensationPoints,
+      remainingPoints,
+    }),
+  );
+  return { kind: 'OK', data: { summary: result.data.summary, history } };
+}
+
 export function readPurchaseEvaluation(
   session: WebSession,
   token: unknown,
