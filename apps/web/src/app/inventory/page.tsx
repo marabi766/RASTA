@@ -32,6 +32,7 @@ import {
   fetchStock,
   fetchWarehouse,
   fetchWarehouses,
+  shipmentFilter,
 } from '@/server/inventory';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -55,7 +56,7 @@ import { pageContext, pageHref, pageParams, type PageParams } from '@/server/pag
  * token roles the service would accept (`mayOperateInventory`, a copy of its
  * check — UX only; the service decides again on every request).
  *
- * The overview leaves read authorization to inventory-service, which decides
+ * The overview limits shipment filters to the viewer's roles. Inventory-service decides
  * who may read (configured roles; the oversight role and the platform
  * administrator are always refused) and a refusal is rendered as an outcome
  * (`docs/16` § ۱۶٫۱۱).
@@ -300,6 +301,7 @@ async function inventoryOverview(
   params: PageParams,
 ): Promise<React.JSX.Element> {
   const chosen = one(params.warehouse);
+  const { side, sides } = shipmentFilter(session, params.side);
   const productId = params.productId;
   const invalidProduct =
     productId !== undefined &&
@@ -313,13 +315,16 @@ async function inventoryOverview(
     warehouseCursor: one(params.wcursor),
     cursor: productId === undefined ? one(params.cursor) : undefined,
     movementCursor: one(params.mcursor),
-    shipmentCursor: one(params.scursor),
+    shipmentSide: side ?? undefined,
+    shipmentCursor: side === null ? undefined : one(params.scursor),
   };
 
   const [warehouses, selection, shipments] = await Promise.all([
     fetchWarehouses(session, query.warehouseCursor),
     readSelection(session, query),
-    fetchShipments(session, { cursor: query.shipmentCursor }),
+    side === null
+      ? ({ kind: 'FORBIDDEN' } as const)
+      : fetchShipments(session, { side, cursor: query.shipmentCursor }),
   ]);
 
   const flash = params[FLASH_PARAM];
@@ -339,6 +344,7 @@ async function inventoryOverview(
       selection={selection}
       query={{ ...query, context: pageContext(session) }}
       shipments={shipments}
+      shipmentSides={sides}
       write={write}
     />
   );

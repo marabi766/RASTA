@@ -40,6 +40,7 @@ import type {
   MovementPage,
   ReadResult,
   ShipmentPage,
+  ShipmentSide,
   StockPage,
   WarehousePage,
   WarehouseSummary,
@@ -53,7 +54,7 @@ import { InventoryCommands, type OfferedInventoryCommand } from './InventoryComm
  * § ۱۶٫۶, `/inventory`), and — when `write` is given — the operator commands
  * of inventory-service (`InventoryCommands`).
  *
- * The chosen warehouse and both cursors live in the
+ * The chosen warehouse, shipment direction and cursors live in the
  * URL, so no JavaScript is involved and a view is a link somebody can send.
  *
  * Quantities are the service's own whole numbers, shown as given; "available"
@@ -72,7 +73,9 @@ export interface InventoryQuery {
   readonly cursor?: string;
   /** Paging of the ledger of the chosen warehouse. */
   readonly movementCursor?: string;
-  /** Paging of the shipments. */
+  /** Omit to show all shipments visible to this viewer. */
+  readonly shipmentSide?: ShipmentSide;
+  /** Paging within the chosen shipment direction. */
   readonly shipmentCursor?: string;
 }
 
@@ -109,6 +112,7 @@ export interface InventoryScreenProps {
   readonly selection: InventorySelection | null;
   readonly query: InContext<InventoryQuery>;
   readonly shipments?: ReadResult<ShipmentPage> | null;
+  readonly shipmentSides?: readonly ShipmentSide[];
   readonly write?: InventoryWriteView;
 }
 
@@ -123,12 +127,14 @@ export function inventoryHref(
     merged.cursor = changes.cursor;
     merged.movementCursor = changes.movementCursor;
   }
+  if (merged.shipmentSide !== query.shipmentSide) merged.shipmentCursor = undefined;
   const params = new URLSearchParams();
   if (merged.warehouse) params.set('warehouse', merged.warehouse);
   if (merged.productId) params.set('productId', merged.productId);
   if (merged.warehouseCursor) params.set('wcursor', merged.warehouseCursor);
   if (merged.cursor && !merged.productId && !query.productId) params.set('cursor', merged.cursor);
   if (merged.movementCursor) params.set('mcursor', merged.movementCursor);
+  if (merged.shipmentSide) params.set('side', merged.shipmentSide);
   if (merged.shipmentCursor) params.set('scursor', merged.shipmentCursor);
   const text = params.toString();
   return withContext(query.context, text ? `/inventory?${text}` : '/inventory');
@@ -150,7 +156,14 @@ export function InventoryScreen(props: InventoryScreenProps): ReactElement | Pro
 }
 
 export function inventoryView(
-  { warehouses, selection, query, shipments = null, write }: InventoryScreenProps,
+  {
+    warehouses,
+    selection,
+    query,
+    shipments = null,
+    shipmentSides = [],
+    write,
+  }: InventoryScreenProps,
   session: WebSession | null,
 ): ReactElement {
   const roles = session && sessionWriteRoles(session);
@@ -195,7 +208,9 @@ export function inventoryView(
       {selection?.movements ? (
         <MovementsSection result={selection.movements} query={query} />
       ) : null}
-      {shipments ? <ShipmentsSection result={shipments} query={query} /> : null}
+      {shipments ? (
+        <ShipmentsSection result={shipments} query={query} sides={shipmentSides} />
+      ) : null}
     </div>
   );
 }
@@ -483,39 +498,68 @@ function formatDelta(delta: number): string {
   return `${delta > 0 ? '+' : '−'}${formatQuantity(Math.abs(delta))}`;
 }
 
+const shipmentSideLabels: Record<ShipmentSide, string> = {
+  consignee: 'ورودی',
+  origin: 'خروجی',
+};
+
 function ShipmentsSection({
   result,
   query,
+  sides,
 }: {
   result: ReadResult<ShipmentPage>;
   query: InContext<InventoryQuery>;
+  sides: readonly ShipmentSide[];
 }) {
-  if (result.kind === 'FORBIDDEN') {
-    return (
-      <Section headingId="shipments" title="محموله‌ها">
-        <NoAccessState description="محموله‌های این سازمان در اختیار شما نیست." />
-      </Section>
-    );
-  }
   if (result.kind === 'NOT_FOUND') return null;
-  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
-    return (
-      <Section headingId="shipments" title="محموله‌ها">
+  return (
+    <Section headingId="shipments" title="محموله‌ها">
+      {sides.length > 0 ? (
+        <nav aria-label="جهت محموله‌ها" className="mb-4 flex flex-wrap gap-2">
+          {[undefined, ...sides].map((side) => {
+            const active = result.kind !== 'FORBIDDEN' && query.shipmentSide === side;
+            return (
+              <ButtonLink
+                key={side ?? 'all'}
+                href={inventoryHref(query, { shipmentSide: side, shipmentCursor: undefined })}
+                referrerPolicy="no-referrer"
+                tone={active ? 'primary' : 'secondary'}
+                aria-current={active ? 'page' : undefined}
+              >
+                {side ? shipmentSideLabels[side] : 'همهٔ محموله‌ها'}
+              </ButtonLink>
+            );
+          })}
+        </nav>
+      ) : null}
+      {result.kind === 'FORBIDDEN' ? (
+        <NoAccessState
+          description={
+            sides.length
+              ? 'این جهت برای نمایش محموله‌ها در دسترس نیست.'
+              : 'محموله‌های این سازمان در اختیار شما نیست.'
+          }
+        />
+      ) : result.kind === 'OK' ? (
+        <ShipmentList page={result.data} query={query} />
+      ) : (
         <ErrorState
           description="فهرست محموله‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
           correlationId={result.correlationId}
         />
-      </Section>
-    );
-  }
+      )}
+    </Section>
+  );
+}
 
-  const page = result.data;
+function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<InventoryQuery> }) {
   return (
-    <Section headingId="shipments" title="محموله‌ها">
+    <>
       {page.items.length === 0 ? (
         <EmptyState
           title="محموله‌ای نیست"
-          description="محموله‌ای از انبارهای این سازمان نرفته و به آن هم فرستاده نشده است. محموله را از بخش انبار موردنظر بسازید."
+          description="در این فهرست محموله‌ای برای نمایش وجود ندارد."
         />
       ) : (
         <ul className="flex flex-col gap-3">
@@ -551,13 +595,14 @@ function ShipmentsSection({
         <div className="mt-4">
           <ButtonLink
             href={inventoryHref(query, { shipmentCursor: page.nextCursor })}
+            referrerPolicy="no-referrer"
             tone="secondary"
           >
             محموله‌های بعدی
           </ButtonLink>
         </div>
       ) : null}
-    </Section>
+    </>
   );
 }
 

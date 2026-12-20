@@ -61,7 +61,8 @@ type Page = (props: {
 }) => Promise<ReactElement>;
 const InventoryPage = (require('./page') as { default: Page }).default;
 const ShipmentPage = (require('./shipments/[id]/page') as { default: Page }).default;
-const { InventoryScreen } = require('./InventoryScreen') as typeof import('./InventoryScreen');
+const { InventoryScreen, inventoryHref } =
+  require('./InventoryScreen') as typeof import('./InventoryScreen');
 const { ShipmentScreen } =
   require('./shipments/[id]/ShipmentScreen') as typeof import('./shipments/[id]/ShipmentScreen');
 const inventoryReads = require('@/server/inventory') as typeof import('@/server/inventory');
@@ -345,6 +346,101 @@ describe('/inventory', () => {
     );
     expect((await inventory({})).write.pageHref).toBe('/inventory');
   });
+});
+
+describe('/inventory shipment directions', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each(['consignee', 'origin'] as const)(
+    'follows the %s cursor to a delivery and withholds an opposite-side page',
+    async (side) => {
+      const actual = jest.requireActual<typeof inventoryReads>('@/server/inventory');
+      jest.spyOn(inventoryReads, 'fetchShipments').mockImplementation(actual.fetchShipments);
+      const incoming = {
+        ...SHIPMENT,
+        organizationId: SHIPMENT.consigneeOrganizationId,
+        consigneeOrganizationId: ORG,
+      };
+      const row = side === 'origin' ? SHIPMENT : incoming;
+      const opposite = side === 'origin' ? incoming : SHIPMENT;
+      const delivery = {
+        ...row,
+        id: 'SHP_2',
+        status: 'DELIVERED',
+        dispatchedAt: '2026-09-20T08:00:00.000Z',
+        deliveredAt: '2026-09-21T08:00:00.000Z',
+      };
+      const gateway = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(Response.json({ items: [row], nextCursor: row.id, hasMore: true }))
+        .mockResolvedValueOnce(
+          Response.json({ items: [delivery], nextCursor: null, hasMore: false }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ items: [delivery, opposite], nextCursor: 'private', hasMore: true }),
+        );
+      const { screen } = await inventory({ side });
+      if (screen.shipments?.kind !== 'OK') throw new Error('Expected first shipment page');
+      const href = inventoryHref(screen.query, {
+        shipmentCursor: screen.shipments.data.nextCursor!,
+      });
+      const search = Object.fromEntries(new URL(href, 'http://localhost').searchParams);
+      const next = async () => {
+        const tree = await InventoryPage({ searchParams: Promise.resolve(search) });
+        return (
+          ofType(tree, InventoryScreen)[0]!
+            .props as import('./InventoryScreen').InventoryScreenProps
+        ).shipments;
+      };
+      expect(await next()).toMatchObject({ kind: 'OK', data: { items: [delivery] } });
+      expect(await next()).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+      expect(
+        gateway.mock.calls.map(([url, init]) => {
+          expect(new Headers(init?.headers).get('x-organization-id')).toBe(ORG);
+          const params = new URL(String(url)).searchParams;
+          return [params.get('side'), params.get('cursor')];
+        }),
+      ).toEqual([
+        [side, null],
+        [side, row.id],
+        [side, row.id],
+      ]);
+    },
+  );
+
+  it.each(['consignee', 'origin'] as const)(
+    'rejects unauthorized %s before listing',
+    async (side) => {
+      process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'OPERATOR';
+      try {
+        mockSession.current = signedInWith([
+          side === 'consignee' ? 'ORGANIZATION_ADMIN' : 'OPERATOR',
+        ]);
+        const { screen } = await inventory({ side, scursor: SHIPMENT_ID });
+        expect(screen.shipmentSides).toEqual([side === 'origin' ? 'consignee' : 'origin']);
+        expect(screen.shipments).toEqual({ kind: 'FORBIDDEN' });
+        expect(screen.query.shipmentCursor).toBeUndefined();
+        expect(mockFetched).not.toContain('fetchShipments');
+      } finally {
+        process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'ORGANIZATION_ADMIN';
+      }
+    },
+  );
+
+  it.each([{ side: '' }, { side: 'other' }, { side: ['origin', 'consignee'] }])(
+    'never widens invalid direction %#',
+    async ({ side }) => {
+      const tree = await InventoryPage({
+        searchParams: Promise.resolve({ ...inContext({ scursor: SHIPMENT_ID }), side }),
+      });
+      expect(ofType(tree, InventoryScreen)[0]!.props).toMatchObject({
+        shipments: { kind: 'FORBIDDEN' },
+      });
+      expect(mockFetched).not.toContain('fetchShipments');
+    },
+  );
 });
 
 describe('/inventory/shipments/[id]', () => {

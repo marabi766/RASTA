@@ -11,6 +11,13 @@ import {
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
+// Each role fixture represents a separate server boot. Parse its configuration
+// without reusing the first test's process-wide role cache.
+jest.mock('./env', () => {
+  const actual = jest.requireActual<typeof import('./env')>('./env');
+  return { ...actual, webServerEnv: actual.loadWebServerEnv };
+});
+
 /**
  * Reading the ledger and the shipments: what is kept (and what is not — a
  * user id never travels into a page), the query each read asks, and the
