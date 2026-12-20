@@ -80,6 +80,45 @@ function amountChange(first: string | null, second: string | null): string {
   return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کمتر' : 'بیشتر'}`;
 }
 
+function comparisonDateTime(instant: string): string {
+  const date = new Date(instant);
+  const seconds = date.getUTCSeconds();
+  const milliseconds = date.getUTCMilliseconds();
+  const suffix = seconds || milliseconds ? `:${String(seconds).padStart(2, '0')}` : '';
+  const fraction = milliseconds ? `٫${String(milliseconds).padStart(3, '0')}` : '';
+  return formatJalaliDateTime(date) + toPersianDigits(suffix + fraction);
+}
+
+function comparisonTime(instant: string): ReactNode {
+  return (
+    <time dir="ltr" dateTime={instant}>
+      {comparisonDateTime(instant)}
+    </time>
+  );
+}
+
+function comparePeriods(first: PolicyItem, second: PolicyItem): ReactNode {
+  const firstStart = Date.parse(first.validFrom);
+  const firstEnd = Date.parse(first.validTo);
+  const secondStart = Date.parse(second.validFrom);
+  const secondEnd = Date.parse(second.validTo);
+  if (!(firstStart < firstEnd && secondStart < secondEnd)) return UNKNOWN;
+
+  // The later start and earlier exclusive end delimit either the intersection or the gap.
+  const start = Math.max(firstStart, secondStart);
+  const end = Math.min(firstEnd, secondEnd);
+  const from = comparisonTime(new Date(Math.min(start, end)).toISOString());
+  if (start === end) {
+    return <>پایان یک دوره و آغاز دورهٔ دیگر در {from} به وقت تهران هم‌زمان‌اند.</>;
+  }
+  const until = comparisonTime(new Date(Math.max(start, end)).toISOString());
+  return (
+    <>
+      {start < end ? 'بازهٔ مشترک' : 'فاصلهٔ بین دو دوره'} از {from} تا پیش از {until} به وقت تهران
+    </>
+  );
+}
+
 function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyItem }): ReactNode {
   const row = (label: string, value: (policy: PolicyItem) => ReactNode): ReactNode => (
     <tr className="border-t border-border">
@@ -119,12 +158,18 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
           {row('بیمه‌گر', (p) => (
             <IsolatedText>{p.insurer}</IsolatedText>
           ))}
-          {row('آغاز به وقت تهران', (p) => (
-            <time dateTime={p.validFrom}>{formatJalaliDateTime(p.validFrom)}</time>
-          ))}
-          {row('پایان به وقت تهران', (p) => (
-            <time dateTime={p.validTo}>{formatJalaliDateTime(p.validTo)}</time>
-          ))}
+          {row('آغاز به وقت تهران', (p) => comparisonTime(p.validFrom))}
+          {row('پایان به وقت تهران', (p) => comparisonTime(p.validTo))}
+          <tr className="border-t border-border">
+            <th scope="row">مقایسهٔ دوره‌ها</th>
+            <td colSpan={2}>
+              {comparePeriods(first, second)}
+              <span className="block text-content-muted">
+                فقط تاریخ‌های دو بیمه‌نامهٔ انتخابی مقایسه شده‌اند. این مقایسه پوشش بیمه را تأیید
+                نمی‌کند.
+              </span>
+            </td>
+          </tr>
           {row('وضعیت بر اساس سوابق', (p) => p.status)}
           {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
           {money('حق بیمه', 'premium')}
@@ -157,7 +202,7 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
     items.map((p) => (
       <option key={p.id} value={selectionKey(p)}>
         {withoutBidiControls(p.number)} — {withoutBidiControls(p.insurer)} —{' '}
-        {policyCoverageLabel(p.coverage)} — پایان {formatJalaliDateTime(p.validTo)}
+        {policyCoverageLabel(p.coverage)} — پایان {comparisonDateTime(p.validTo)}
       </option>
     ));
   return (
