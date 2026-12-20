@@ -611,10 +611,16 @@ describe('POST insurance-simulations', () => {
       );
     });
 
-    it('withholds a stored bound receipt after transfer, a shifted window or expiry', async () => {
+    it('reads the same bound receipt after expiry only for its owner and original window', async () => {
       const body = await review();
       const status = { ...body, operation: 'RENEWAL_STATUS' };
-      await submit().send(body).expect(200);
+      const saved = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
+      expect(saved.status).toBe('SIMULATED');
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      await submit().send(body).expect(422);
+      await submit().set('test-role', 'DRIVER').send(status).expect(403);
+      await submit().set('test-org', 'org-b').send(status).expect(404);
+      await submit().set('test-user', 'another').send(status).expect(404);
       findFirst.mockResolvedValueOnce(returned);
       await submit().send(status).expect(404);
       findFirst.mockResolvedValueOnce({
@@ -625,8 +631,23 @@ describe('POST insurance-simulations', () => {
         })),
       });
       await submit().send(status).expect(422);
+      findFirst.mockResolvedValueOnce(asset).mockResolvedValueOnce(returned);
+      await submit().send(status).expect(404);
+      await submit().send(status).expect(200, saved);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not reconcile an unresolved renewal after expiry', async () => {
+      const body = await review();
+      simulate.mockRejectedValueOnce(new Error('lost fixture reply'));
+      await submit().send(body).expect(200, { status: 'UNVERIFIED' });
       jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
       await submit().send(status).expect(422);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
       expect(lookup).not.toHaveBeenCalled();
       expect(simulate).toHaveBeenCalledTimes(1);
     });

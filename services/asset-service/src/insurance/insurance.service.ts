@@ -286,6 +286,7 @@ export class InsuranceService {
     renewalPolicyId: string,
     reviewedOwnership: string,
     window: InsuranceWindow,
+    purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE',
   ): Promise<void> {
     this.assertInsuranceEnabled();
     const { organizationId } = this.comparisonAccess();
@@ -294,6 +295,7 @@ export class InsuranceService {
       assetId,
       renewalPolicyId,
       reviewedOwnership,
+      purpose,
       includeOverlap: false,
       bindOwnership: false,
     });
@@ -352,6 +354,7 @@ export class InsuranceService {
       reviewedOwnership: number | string | undefined;
       includeOverlap: boolean;
       bindOwnership: boolean;
+      purpose?: 'RECEIPT' | 'RECONCILE';
     },
     expectedGeneration?: number,
   ): Promise<{
@@ -445,10 +448,21 @@ export class InsuranceService {
       return { ...ownership, window, coverageOverlap: warn };
     }
     const policy = policies.find((row) => row.id === renewalPolicyId);
-    const decision =
-      policy && this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
+    if (!policy) throw RastaError.notFound('Asset', assetId);
+    const decision = this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
     if (!decision) throw RastaError.notFound('Asset', assetId);
     if (!decision.eligible) {
+      // A closed sales window does not invalidate an already recorded receipt.
+      if (
+        request.purpose === 'RECEIPT' &&
+        policy.coverage === 'THIRD_PARTY' &&
+        (policy.status === 'ACTIVE' || policy.status === 'EXPIRED') &&
+        (decision.reason === 'EXPIRED' ||
+          decision.reason === 'TOO_EARLY' ||
+          decision.reason === 'OVERLAP')
+      ) {
+        return { ...ownership, window: fixtureWindow(policy.validTo) };
+      }
       throw RastaError.businessRule(
         decision.reason === 'OVERLAP'
           ? 'An existing policy overlaps the renewal window.'

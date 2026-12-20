@@ -43,9 +43,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const scope = hashRequest({ organizationId, key });
     const requestHash = hashRequest({ scope, userId, ...review });
 
-    // Unlike a new sale, even a replay depends on the policy still being
-    // renewable. Check before joining an in-flight call or reading its outcome.
-    const recheck = async (): Promise<void> => {
+    const recheck = async (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> => {
       // Only a bound lookup can use the exact selection hashed into the durable
       // attempt. Every dispatch and legacy replay still needs a fresh offer.
       if (operation === 'lookup' && 'ownershipBinding' in review) {
@@ -54,6 +52,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           renewalPolicyId,
           review.ownershipBinding,
           selection.window,
+          purpose,
         );
       }
       const current = await this.insurance.compareQuotes(
@@ -63,10 +62,14 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       );
       this.assertFresh(current, selection);
     };
-    await recheck();
+    // Only reading a bound receipt can outlive eligibility. Provider lookup
+    // and completion of an unresolved attempt still use the strict recheck.
+    const recheckReceipt = (): Promise<void> => recheck('RECEIPT');
+    await recheckReceipt();
     return {
       request: { key: scope, requestHash, recheckRenewal: recheck },
       beforeDispatch: recheck,
+      recheckReceipt,
     };
   }
 }
