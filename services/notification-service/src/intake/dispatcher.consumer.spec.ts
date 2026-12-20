@@ -15,6 +15,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
+import { returnDecisions } from '../../test/return-decisions';
 import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
@@ -32,6 +33,7 @@ import {
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   RETURN_RESOLVED_RULE,
+  ruleForKey,
   rulesForProfile,
 } from '../rules/rules';
 import type { EventEnvelope } from '@rasta/contracts';
@@ -235,6 +237,85 @@ describe('DispatcherConsumer.handle', () => {
         { input: { ...payload, invalid: 'PRIVATE-INVALID' } },
       );
     });
+
+    it.each(returnDecisions)(
+      'keeps $scenario private and keys retries by buyer, return and outcome',
+      async ({ makeEvent, ruleKey, title }) => {
+        const { consumer, ingest, logger } = setup();
+        const decision = makeEvent(buyer, supplier);
+        const { payload } = decision;
+        await consumer.handle(decision, marketplace);
+        await consumer.handle(decision, retry);
+        await consumer.handle({ ...decision, eventId: ulid(), streamSeq: 3 }, retry);
+        await consumer.handle(makeEvent(buyer, supplier, payload.orderId), marketplace);
+
+        const intent = ingest.mock.calls[0]![0];
+        const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+        expect(keys).toHaveLength(4);
+        expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
+        expect(keys[3]).not.toBe(intent.dedupeKey);
+        expect(intent).toMatchObject({
+          organizationId: buyer,
+          ruleKey,
+          subjectType: 'ReturnRequest',
+          subjectId: payload.returnRequestId,
+          sourceTopic: marketplace.topic,
+          classification: 'ROUTINE',
+        });
+        expect(intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
+        const rule = ruleForKey(ruleKey)!;
+        expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
+        expect(emailTemplateForRule(ruleKey)).toBeUndefined();
+        const notice = renderInApp(rule.template, intent.contextData);
+        expect(notice).toEqual({
+          title,
+          body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+          actionPath: '/returns/' + payload.returnRequestId,
+        });
+        expectNotDisclosed(
+          [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+          [supplier, payload.orderId, 'PRIVATE-ACTOR', 'PRIVATE-LINE', 'PRIVATE-PRODUCT'],
+          { input: payload },
+        );
+      },
+    );
+
+    it.each(returnDecisions)(
+      'refuses a foreign or malformed $scenario before ingest',
+      async ({ makeEvent }) => {
+        const { consumer, ingest, logger } = setup();
+        const decision = makeEvent(buyer, supplier);
+        const { payload } = decision;
+        for (const override of [
+          { tenantId: supplier },
+          { tenantId: 'ORG-FOREIGN' },
+          { producer: 'inventory-service' },
+          { eventVersion: 2 },
+          {
+            eventName:
+              decision.eventName === 'RETURN_AUTHORIZED' ? 'RETURN_REJECTED' : 'RETURN_AUTHORIZED',
+          },
+          { aggregateType: 'Order' },
+          { aggregateId: 'RET_' + ulid() },
+          { streamKey: payload.orderId },
+          { payload: { ...payload, supplierOrganizationId: buyer } },
+          { payload: { ...payload, returnVersion: 1 } },
+          { payload: { ...payload, lines: [] } },
+          { payload: { ...payload, reason: 'PRIVATE-REASON' } },
+        ]) {
+          await expect(consumer.handle({ ...decision, ...override }, retry)).rejects.toBeInstanceOf(
+            PoisonEventError,
+          );
+        }
+        await expect(consumer.handle(decision, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(
+          logger.lines,
+          [supplier, 'PRIVATE-ACTOR', 'PRIVATE-LINE', 'PRIVATE-PRODUCT', 'PRIVATE-REASON'],
+          { input: { ...payload, reason: 'PRIVATE-REASON' } },
+        );
+      },
+    );
 
     it('keys version-six replays by return and reveals only the buyer’s return link', async () => {
       const { consumer, ingest, logger } = setup();

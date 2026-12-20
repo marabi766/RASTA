@@ -29,6 +29,8 @@ import {
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
+  RETURN_AUTHORIZED_RULE,
+  RETURN_REJECTED_RULE,
   RETURN_RESOLVED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
@@ -88,6 +90,8 @@ const RULES = [
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
+  RETURN_AUTHORIZED_RULE,
+  RETURN_REJECTED_RULE,
   RETURN_RESOLVED_RULE,
 ] as const;
 
@@ -118,20 +122,24 @@ describe('rule catalogue', () => {
     });
   });
 
-  it.each([
-    ['RULE', 'return.resolved'],
-    ['CATEGORY', 'ORDERS'],
-    ['GLOBAL', null],
-  ] as const)('honours %s opt-outs for physical return resolution', (scope, scopeKey) => {
-    const rule = RETURN_RESOLVED_RULE;
-    expect(resolvePreference([], rule, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(true);
-    const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
-    expect(resolvePreference([disabled], rule, 'IN_APP', CHANNEL_DEFAULTS)).toMatchObject({
-      enabled: false,
-      layer: scope,
-      suppressionReason: 'PREFERENCE_OPT_OUT',
-    });
-  });
+  describe.each([RETURN_AUTHORIZED_RULE, RETURN_REJECTED_RULE, RETURN_RESOLVED_RULE])(
+    '$ruleKey preferences',
+    (rule) => {
+      it.each([
+        ['RULE', rule.ruleKey],
+        ['CATEGORY', 'ORDERS'],
+        ['GLOBAL', null],
+      ] as const)('honours %s opt-outs', (scope, scopeKey) => {
+        expect(resolvePreference([], rule, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(true);
+        const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
+        expect(resolvePreference([disabled], rule, 'IN_APP', CHANNEL_DEFAULTS)).toMatchObject({
+          enabled: false,
+          layer: scope,
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+        });
+      });
+    },
+  );
 
   it('honours the buyer’s ORDERS opt-out for failed orders', () => {
     const disabled = {
@@ -175,6 +183,8 @@ describe('rule catalogue', () => {
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
+      'RETURN_AUTHORIZED',
+      'RETURN_REJECTED',
       'RETURN_RESOLVED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
@@ -199,6 +209,8 @@ describe('rule catalogue', () => {
         'ORDER_SETTLEMENT_FAILED',
         'ORDER_DISPUTED',
         'ORDER_DISPUTE_RESOLVED',
+        'RETURN_AUTHORIZED',
+        'RETURN_REJECTED',
         'RETURN_RESOLVED',
       ],
     },

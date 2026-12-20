@@ -8,7 +8,11 @@ import {
   prefixedIdSchema,
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
+  returnAuthorizedPayloadSchema,
+  returnRejectedPayloadSchema,
   returnResolvedPayloadSchema,
+  type ReturnAuthorizedPayload,
+  type ReturnRejectedPayload,
   type ReturnResolvedPayload,
   TRANSACTION_TEXT_BOUNDS,
   ULID_REGEX,
@@ -485,27 +489,68 @@ const orderTemplate = {
   actionPath: '/orders/{{orderId}}',
 } as const;
 
-// ADR-048: the physical resolution belongs to one return, independent of any refund.
-export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
+// ADR-048: a supplier decision and a physical resolution are separate facts per return.
+const buyerReturnRule = {
   ...buyerOrderRule,
+  eventVersion: 1,
+  subjectType: RETURN_REQUEST_AGGREGATE,
+  subjectId: (payload: { returnRequestId: string }) => payload.returnRequestId,
+  contextAllowlist: ['returnRequestId'],
+} as const;
+
+const returnTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: ['returnRequestId'],
+  body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+  actionPath: '/returns/{{returnRequestId}}',
+} as const;
+
+function distinctReturnParties(payload: z.infer<typeof orderParties>): boolean {
+  return payload.buyerOrganizationId !== payload.supplierOrganizationId;
+}
+
+export const RETURN_AUTHORIZED_RULE: NotificationRule<ReturnAuthorizedPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.authorized',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_AUTHORIZED,
+  payloadSchema: returnAuthorizedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'authorized',
+  template: {
+    ...returnTemplate,
+    key: 'return.authorized.in-app',
+    title: 'تأمین‌کننده درخواست مرجوعی را پذیرفت',
+  },
+};
+
+export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.rejected',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_REJECTED,
+  payloadSchema: returnRejectedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'rejected',
+  template: {
+    ...returnTemplate,
+    key: 'return.rejected.in-app',
+    title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+  },
+};
+
+export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
+  ...buyerReturnRule,
   ruleKey: 'return.resolved',
   eventName: RETURN_REQUEST_EVENTS.RETURN_RESOLVED,
-  eventVersion: 1,
-  payloadSchema: returnResolvedPayloadSchema.refine(
-    (payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId,
-    { path: ['supplierOrganizationId'] },
-  ),
-  subjectType: RETURN_REQUEST_AGGREGATE,
-  subjectId: (payload) => payload.returnRequestId,
+  payloadSchema: returnResolvedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
   dedupeBucket: () => 'resolved',
-  contextAllowlist: ['returnRequestId'],
   template: {
+    ...returnTemplate,
     key: 'return.resolved.in-app',
-    version: TEMPLATE_CATALOGUE_VERSION,
-    requiredVariables: ['returnRequestId'],
     title: 'تکلیف کالای مرجوعی مشخص شد',
-    body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
-    actionPath: '/returns/{{returnRequestId}}',
   },
 };
 
@@ -1038,6 +1083,8 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
+  [RETURN_AUTHORIZED_RULE.eventName, RETURN_AUTHORIZED_RULE as NotificationRule],
+  [RETURN_REJECTED_RULE.eventName, RETURN_REJECTED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
 ]);
 
