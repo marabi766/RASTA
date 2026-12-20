@@ -24,6 +24,8 @@
 
 import { isValidElement, type ReactElement } from 'react';
 
+import type { ReturnRequest } from '@/server/returns';
+import { AUTHORIZED, REQUESTED } from '@/test/return-fixtures';
 import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
 import { signedTopUp } from '@/test/top-up-receipt';
 import legacyDecline from '../../../../packages/testing/fixtures/legacy-top-up-decline.json';
@@ -87,6 +89,7 @@ const { memoryUnresolvedStore } =
   require('@/server/unresolved-request-store') as typeof import('@/server/unresolved-request-store');
 const { pageContext } = require('@/server/page-context') as typeof import('@/server/page-context');
 const { CONTEXT_PARAM } = require('@/lib/page-context') as typeof import('@/lib/page-context');
+const { ASSETS_PER_PAGE } = require('@/server/assets') as typeof import('@/server/assets');
 const { RETURNS_PER_PAGE } = require('@/server/returns') as typeof import('@/server/returns');
 const { actingAccessToken } =
   require('@/test/session-token') as typeof import('@/test/session-token');
@@ -138,6 +141,7 @@ interface Sent {
 }
 
 let sent: Sent[] = [];
+let returnItems: readonly ReturnRequest[] = [];
 /** Wallets opened, by organization (`GET /v1/wallets/me` opens one, economic wallet.controller). */
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
@@ -163,6 +167,7 @@ const json = (status: number, body: unknown) =>
 beforeEach(() => {
   process.env.WEB_HAS_DISCOVERY_PAGES = 'true';
   sent = [];
+  returnItems = [];
   opened = new Set();
   credits = new Map();
   failedReceipt = undefined;
@@ -256,7 +261,7 @@ beforeEach(() => {
       );
     }
     if (method === 'GET' && url.pathname === '/v1/returns') {
-      return json(200, { items: [], nextCursor: null });
+      return json(200, { items: returnItems, nextCursor: null });
     }
     if (method === 'GET' && url.pathname === '/v1/users/me') {
       return json(200, {
@@ -336,7 +341,9 @@ const propsOf = (tree: ReactElement, type: unknown): Record<string, unknown> => 
 
 /** The sidebar and home shortcuts may both link to the same destination. */
 function purchasingLinks(html: string): Set<string> {
-  const links = html.matchAll(/<a\b[^>]*\bhref="(\/(?:marketplace|orders|returns\?|procurement\/)[^"]*)"/g);
+  const links = html.matchAll(
+    /<a\b[^>]*\bhref="(\/(?:marketplace|orders|returns|procurement\/)[^"]*)"/g,
+  );
   return new Set(Array.from(links, (match) => match[1]!.replaceAll('&amp;', '&')));
 }
 
@@ -610,16 +617,31 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     ).toBe(true);
   });
 
-  it.each([
-    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: 'buyer' },
-    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: 'supplier' },
-    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: null },
-    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: null },
-  ])(
-    'pins $roleA purchasing links to A after renewal with RFQ view $view',
-    async ({ roleA, roleB, view }) => {
+  const buyer = { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER' };
+  const supplier = { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER' };
+  const resolved = {
+    ...AUTHORIZED,
+    buyerOrganizationId: A,
+    supplierOrganizationId: B,
+    status: 'RESOLVED',
+    resolvedAt: '2026-10-12T08:00:00.000Z',
+  };
+  const foreign = { ...resolved, buyerOrganizationId: B, supplierOrganizationId: A };
+  const requested = { ...REQUESTED, buyerOrganizationId: B, supplierOrganizationId: A };
+  it.each(
+    [true, false].flatMap((discovery) => [
+      { ...buyer, discovery, queue: 'empty', items: [] },
+      { ...buyer, discovery, queue: 'resolved', items: [resolved] },
+      { ...buyer, discovery, queue: 'foreign', items: [foreign] },
+      { ...supplier, discovery, queue: 'empty', items: [] },
+      { ...supplier, discovery, queue: 'requested', items: [requested] },
+    ]),
+  )(
+    'pins $roleA purchasing links and reads to A after renewal (discovery=$discovery, returns=$queue)',
+    async ({ roleA, roleB, discovery, queue, items }) => {
       // Next enables discovery only in builds containing both RFQ pages.
-      process.env.WEB_HAS_DISCOVERY_PAGES = String(view !== null);
+      process.env.WEB_HAS_DISCOVERY_PAGES = String(discovery);
+      returnItems = items;
       const before = signedInForA();
       const renewal = await refreshWith(before, token(B, { [A]: [roleA], [B]: [roleB] }));
       expect(renewal.kind).toBe('RENEWED');
@@ -631,6 +653,7 @@ describe('a refresh after the account was switched to B elsewhere', () => {
         new Set([
           '/marketplace',
           '/orders',
+          '/returns',
           ...(seller
             ? [
                 '/marketplace/offers',
@@ -644,16 +667,41 @@ describe('a refresh after the account was switched to B elsewhere', () => {
                 '/procurement/demands',
                 `/orders?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&${context}`,
               ]),
-          ...(view === 'buyer' ? ['/procurement/discovery'] : []),
-          ...(view ? [`/procurement/discovery?view=${view}&${context}`] : []),
-          ...(view === 'supplier'
-            ? [`/procurement/discovery?view=supplier&status=PUBLISHED&${context}`]
+          ...(queue === 'resolved' ? [`/returns?role=BUYER&status=RESOLVED&${context}`] : []),
+          ...(discovery && !seller
+            ? [
+                '/procurement/discovery',
+                `/procurement/discovery?view=buyer&${context}`,
+                `/procurement/discovery?view=buyer&status=EVALUATED&${context}`,
+              ]
+            : []),
+          ...(discovery && seller
+            ? [
+                `/procurement/discovery?view=supplier&${context}`,
+                `/procurement/discovery?view=supplier&status=PUBLISHED&${context}`,
+              ]
             : []),
         ]),
       );
-      expect(sent.filter(({ path }) => path === '/v1/returns').map(({ search }) => search))
-        .toEqual(seller ? [`?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`] : []);
-      expect(sent).toContainEqual(expect.objectContaining({ path: '/v1/users/me' }));
+      if (queue === 'resolved') {
+        expect(html).toContain('بازگشت‌های تعیین تکلیف‌شده (۱)');
+        expect(html).toContain('تعیین تکلیف کالا به معنی بازپرداخت وجه نیست.');
+      } else {
+        expect(html).not.toContain('بازگشت‌های تعیین تکلیف‌شده');
+      }
+      for (const item of items) {
+        expect(html).not.toContain(item.id);
+        expect(html).not.toContain(item.orderId);
+        expect(html).not.toContain(item.reason);
+      }
+      expect(sent.map(({ path, search }) => path + search).sort()).toEqual([
+        `/v1/assets?limit=${ASSETS_PER_PAGE}`,
+        `/v1/organizations/${A}`,
+        seller
+          ? `/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`
+          : `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`,
+        '/v1/users/me',
+      ]);
       for (const request of sent) {
         expect(request).toMatchObject({ method: 'GET', header: A, actedFor: A });
       }
