@@ -179,7 +179,7 @@ it.each([503, 200])(
     refresh();
     view.rerender(await page({ ...mixed, summary: empty.summary }, member(), status));
     expect(comparison()).toBeEmptyDOMElement();
-    expect(screen.getByText('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد')).toBeInTheDocument();
+    expect(screen.getByText('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد')).toBeInTheDocument();
     refresh();
     view.rerender(await page(mixed));
     expectChanges('+۱۵۴', '−۹۹', '+۵۵');
@@ -210,6 +210,7 @@ it.each([401, 403, 404])(
     refresh();
     view.rerender(await page(fixture, member(), status));
     expect(screen.queryByRole('button', button)).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' })).toBeNull();
     expect(view.container).not.toHaveTextContent(/آخرین دریافت موفق|۱۴٬۵۰۰|۱۴٬۳۴۶/);
     view.rerender(await page(fixture, member(), 503));
     refresh();
@@ -291,6 +292,71 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   expect(gateway.mock.calls).toHaveLength(3);
   view.rerender(await page(history, member('ORG-B')));
   expect(screen.queryByText(/نتیجهٔ بررسی دوباره/)).toBeNull();
+});
+
+it('looks up a missing reference, award and subsequent compensation while history is offline', async () => {
+  const session = member();
+  const view = render(await page(fixture, session, 503));
+  const historyComparison = comparison();
+  const field = { name: 'شناسهٔ صدور بیمه‌نامه' };
+  const input = screen.getByRole('textbox', field);
+  expect(input).toHaveAccessibleDescription(/جداگانه بررسی کنید/);
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  const typo = revoked.issuanceId.toUpperCase();
+  const award = { ...reversedStatement, compensationPoints: '0', remainingPoints: '2001' };
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: award }))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedStatement }));
+
+  fireEvent.change(input, { target: { value: typo } });
+  fireEvent.click(lookup.getByRole('button'));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('پیدا نشد');
+  expect(input).toHaveValue(typo);
+  expect(lookup.queryByRole('status')).toBeNull();
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(lookup.getByRole('button'));
+  expect(await lookup.findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۲٬۰۰۱');
+  expect(input).toHaveValue('');
+
+  const recheck = { name: 'بررسی دوبارهٔ امتیاز همین صدور' };
+  fireEvent.click(lookup.getByRole('button', recheck));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+  expect(lookup.queryByRole('status')).toBeNull();
+  fireEvent.click(lookup.getByRole('button', recheck));
+  const result = await lookup.findByRole('status');
+  expect(result).toHaveTextContent('اصلاح بابت ابطال−۲٬۰۰۱');
+  expect(result).toHaveTextContent('امتیاز باقی‌مانده۰');
+  expect(result).toHaveTextContent('از آخرین بررسی موفق تغییر کرده است');
+  expect(screen.getByText('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد')).toBeVisible();
+  expect(historyComparison).toBeEmptyDOMElement();
+  expect(view.container.innerHTML).not.toMatch(
+    /private-revoked|recheckRef|جمع امتیازهای صدور|۱۴٬۳۴۶/i,
+  );
+  expect(window.location.href).not.toMatch(/private-revoked/i);
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(gateway).toHaveBeenCalledTimes(4);
+  gateway.mock.calls.forEach(([url, init], index) => {
+    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: index === 0 ? typo : revoked.issuanceId }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+
+  view.rerender(await page(fixture, member('ORG-B'), 503));
+  expect(screen.getByRole('textbox', field)).toHaveValue('');
+  expect(screen.queryByRole('button', recheck)).toBeNull();
+  expect(view.container).not.toHaveTextContent('۲٬۰۰۱');
 });
 
 it('retries only the private statement without fetching history and clears it on access loss', async () => {

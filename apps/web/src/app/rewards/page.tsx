@@ -884,6 +884,9 @@ function PurchaseHistory({
 
 type IssuanceFilter = 'retained' | 'compensated';
 
+const retryableHistoryClientErrors = new Set([408, 429]);
+const firstServerError = 500;
+
 function IssuanceDetails({
   session,
   result,
@@ -914,7 +917,7 @@ function IssuanceDetails({
   if (result.kind !== 'OK')
     return (
       <ErrorState
-        title="دریافت امتیازهای صدور بیمه‌نامه ممکن نشد"
+        title="دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد"
         correlationId={result.correlationId}
       />
     );
@@ -1305,6 +1308,10 @@ export default async function RewardsPage({
     fetchMyIssuance(session),
   ]);
   const refresh = issuance && issuanceRefresh(session, issuance);
+  // The statement authenticates separately. A failed history read is never proof of access.
+  const historyOutage =
+    issuance?.kind === 'UNAVAILABLE' &&
+    (issuance.status >= firstServerError || retryableHistoryClientErrors.has(issuance.status));
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.rule === 'string'
@@ -1500,9 +1507,10 @@ export default async function RewardsPage({
                     summary={refresh.summary}
                   />
                 )}
-                {issuance.kind === 'OK' && (
+                {refresh && (issuance.kind === 'OK' || historyOutage) && (
                   <IssuanceLookup
-                    key={refresh?.readId}
+                    key={refresh.readId}
+                    historyUnavailable={historyOutage}
                     csrf={session.csrfToken}
                     submission={mintSubmissionId(session)}
                   />
