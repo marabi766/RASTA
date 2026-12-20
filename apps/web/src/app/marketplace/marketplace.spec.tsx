@@ -29,6 +29,8 @@ jest.mock('@/server/env', () => ({
  * Mirrors `assets.spec.tsx`/`maintenance.spec.tsx`.
  */
 
+const SPLIT_TERMS = 'کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.';
+
 const OFFER = {
   id: 'OFR_1',
   productId: 'PRD_1',
@@ -153,6 +155,7 @@ describe('ranked marketplace results', () => {
     const offers = [
       OFFER,
       { ...OFFER, id: 'FAST', unitPriceMinor: '400000', leadTimeDays: 2 },
+      { ...OFFER, id: 'SHORT', availableQuantity: 14, leadTimeDays: 2 },
       { ...cheaper, id: 'OWN', supplierOrganizationId: buyer.organizationId },
       { ...cheaper, id: 'UNKNOWN', supplierQualification: 'UNAVAILABLE' },
     ];
@@ -164,10 +167,32 @@ describe('ranked marketplace results', () => {
     render(await results(query));
     expect(screen.getByRole('table')).toHaveTextContent(formatMoney(300000n));
     expect(screen.getByRole('table')).toHaveTextContent('۲ روز');
+    expect(screen.getByRole('link', { name: PRODUCT.name }).closest('tr')).toHaveTextContent(
+      SPLIT_TERMS,
+    );
     expect(screen.getByRole('link')).toHaveAttribute(
       'href',
       `/marketplace/PRD_1?quantity=15&ctx=${query.ctx}`,
     );
+  });
+
+  it('recognizes a joint leader tied on both terms and ignores a cheaper shortfall', async () => {
+    const offers = [
+      OFFER,
+      { ...OFFER, id: 'FAST', unitPriceMinor: '400000', leadTimeDays: 2 },
+      { ...OFFER, id: 'JOINT', leadTimeDays: 2 },
+      { ...OFFER, id: 'SHORT', unitPriceMinor: '100000', availableQuantity: 14 },
+    ];
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: [{ ...PRODUCT, offers }] },
+      correlationId: 'tied-terms',
+    });
+
+    render(await results(boundQuery(buyer, { quantity: '۱۵' })));
+
+    expect(screen.getByRole('cell', { name: formatMoney(300000n) })).toBeVisible();
+    expect(screen.getByRole('cell', { name: '۲ روز' })).toBeVisible();
+    expect(screen.queryByText(SPLIT_TERMS)).not.toBeInTheDocument();
   });
 
   it('distinguishes missing offers from insufficient offers in the visible rows', async () => {
@@ -188,6 +213,7 @@ describe('ranked marketplace results', () => {
     expect(
       screen.getByText(/در همین صفحه، ۱ محصول با پیشنهاد منطبق و ۱ محصول بدون پیشنهاد منطبق/),
     ).toHaveTextContent('وضعیت پیشنهاد برای ۱ محصول نامشخص است');
+    expect(screen.queryByText(SPLIT_TERMS)).not.toBeInTheDocument();
   });
 
   it('counts duplicate IDs and mismatched products as unknown for the requested quantity', async () => {
@@ -216,6 +242,7 @@ describe('ranked marketplace results', () => {
     );
     expect(summary).toHaveAttribute('dir', 'rtl');
     expect(summary).toHaveTextContent('وضعیت پیشنهاد برای ۲ محصول نامشخص است');
+    expect(screen.queryByText(SPLIT_TERMS)).not.toBeInTheDocument();
     expect(screen.getAllByRole('cell', { name: '—' })).toHaveLength(2);
     expect(screen.getByRole('cell', { name: 'ناموجود برای سفارش' })).toBeVisible();
     expect(screen.getByText(formatMoney(300000n))).toBeVisible();
@@ -450,6 +477,7 @@ describe('the marketplace search', () => {
       { sort: 'LEAD_TIME_ASC', offers: [fastest, cheapest, highest] },
     ] as const)('shows the exact minimum for $sort', ({ sort, offers }) => {
       expectPrice([...offers], formatMoney(cheapest.unitPriceMinor), sort);
+      expect(screen.getByText(SPLIT_TERMS)).toBeVisible();
     });
 
     it.each([
