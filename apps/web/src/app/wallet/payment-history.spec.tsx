@@ -103,7 +103,7 @@ afterEach(() => {
   globalThis.fetch = original;
 });
 
-async function render(query: Record<string, string> = {}): Promise<string> {
+async function render(query: Record<string, string | string[] | undefined> = {}): Promise<string> {
   const shell = await WalletPage({ searchParams: Promise.resolve(query) });
   // Only the wallet body. The shared top bar has its own sign-out POST.
   return renderToStaticMarkup(shell.props.children);
@@ -276,6 +276,7 @@ it.each([
 const pending = { ...payment, status: 'CREATED', capturedAt: null, transactionId: null };
 const refund = { ...payment, failureReason: 'REFUND_UNKNOWN' };
 const filteredSearch = '?limit=11&unresolved=true';
+const refundSearch = '?limit=11&pendingRefund=true';
 
 function detailReads(): string[] {
   return requests
@@ -484,27 +485,75 @@ it('keeps the filtered cursor on older pages and refresh, resetting it on newest
   ]);
 });
 
+it('pages all four pending markers and clears payment state when changing filters', async () => {
+  const ctx = pageContext(session());
+  const query = { ctx, pendingRefund: 'true', cursor: 'TXN-OTHER' };
+  const path = '/wallet?cursor=TXN-OTHER&amp;pendingRefund=true';
+  const all = await render({ ctx, cursor: 'TXN-OTHER', paymentId: payment.id });
+  expect(all).toContain('فقط بازپرداخت‌های ناتمام');
+  expect(all).toContain(`href="${path}&amp;ctx=${ctx}#payment-history"`);
+  items = [
+    { ...refund, id: 'PAY-REQUEST', failureReason: 'REFUND_REQUESTED' },
+    { ...refund, id: 'PAY-LEDGER', failureReason: 'REFUNDED_NOT_REVERSED' },
+    { ...refund, id: 'PAY-RELEASE', failureReason: 'REFUND_DECLINED_RELEASE_PENDING' },
+    ...Array.from({ length: 8 }, (_, i) => ({ ...refund, id: `PAY-${i}` })),
+  ];
+  const first = await render(query);
+  expectRefundCounts(first, '۸', '۱', '۱');
+  expect(first).toContain(`href="${path}&amp;paymentCursor=PAY-6&amp;ctx=${ctx}#payment-history"`);
+  expect(first).not.toMatch(/PAY-7|private-reference|REFUND_|تکمیل شد/);
+  items = items.slice(-1);
+  const older = await render({ ...query, paymentCursor: 'PAY-6' });
+  expectRefundCounts(older, '۱', '۰', '۰');
+  expect(older).toContain(
+    `href="${path}&amp;paymentCursor=PAY-6&amp;paymentId=PAY-7&amp;ctx=${ctx}#payment-history"`,
+  );
+  expect(older).toContain(`href="${path}&amp;ctx=${ctx}#payment-history"`);
+  expect(older).toContain(
+    `href="/wallet?cursor=TXN-OTHER&amp;unresolved=true&amp;ctx=${ctx}#payment-history"`,
+  );
+  expect(older).toContain(`href="/wallet?cursor=TXN-OTHER&amp;ctx=${ctx}#payment-history"`);
+  expect(older).toContain('name="paymentCursor" value="PAY-6"');
+  expect(older).toContain('name="pendingRefund" value="true"');
+  expect(older).not.toContain('پرداخت‌های قدیمی‌تر');
+  expect(historySearches()).toEqual(['?limit=11', refundSearch, `${refundSearch}&cursor=PAY-6`]);
+});
+
+it.each([
+  { pendingRefund: 'true', unresolved: 'true' },
+  { pendingRefund: ['true', 'false'] },
+  { pendingRefund: 'invalid' },
+])('rejects invalid filters before reading any payment %#', async (filters) => {
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id, ...filters });
+  expect(html).toContain('فیلتر سوابق پرداخت معتبر نیست');
+  expect(historySearches()).toEqual([]);
+  expect(detailReads()).toEqual([]);
+});
+
 const invalidCursor = {
   code: 'VALIDATION_FAILED',
   message: 'validation failed',
   details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
 };
 
-it('restarts once within the same filter when the cursor leaves the list', async () => {
+it.each([
+  ['unresolved', filteredSearch],
+  ['pendingRefund', refundSearch],
+])('restarts once within %s when the cursor leaves the list', async (filter, search) => {
   historyResponse = ({ searchParams }) =>
     searchParams.has('cursor')
       ? Response.json(invalidCursor, { status: 400 })
       : Response.json({ items: [refund] });
   const html = await render({
     ctx: pageContext(session()),
-    unresolved: 'true',
+    [filter]: 'true',
     paymentCursor: 'PAY-OLD',
   });
-  expect(historySearches()).toEqual([`${filteredSearch}&cursor=PAY-OLD`, filteredSearch]);
+  expect(historySearches()).toEqual([`${search}&cursor=PAY-OLD`, search]);
   expect(html).toContain('صفحهٔ اول دوباره بارگذاری شد');
   expectRefundCounts(html, '۱', '۰', '۰');
   expect(html).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
-  expect(html).toContain('name="unresolved" value="true"');
+  expect(html).toContain(`name="${filter}" value="true"`);
   expect(html).not.toMatch(/PAY-OLD|paymentCursor|validation failed|cursor is not/);
   for (const { init } of requests) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
@@ -522,7 +571,13 @@ it.each([
 ] as const)('never widens or retries a different failure (%i)', async (status, problem, kind) => {
   historyResponse = () => Response.json(problem, { status });
   expect(await fetchUnresolvedPaymentIntents(session(), wallet, 'PAY-OLD')).toMatchObject({ kind });
-  expect(historySearches()).toEqual([`${filteredSearch}&cursor=PAY-OLD`]);
+  expect(await fetchPaymentIntents(session(), wallet, 'PAY-OLD', 'pendingRefund')).toMatchObject({
+    kind,
+  });
+  expect(historySearches()).toEqual([
+    `${filteredSearch}&cursor=PAY-OLD`,
+    `${refundSearch}&cursor=PAY-OLD`,
+  ]);
 });
 
 it.each([
@@ -534,10 +589,22 @@ it.each([
   { ...refund, amountMinor: '9223372036854775808' },
   { ...refund, simulated: false },
   { ...refund, id: 'PAY-0' },
+  { ...refund, failedAt: createdAt },
   { ...refund, failureReason: 'PRIVATE_CODE' },
 ])('withholds the filtered page for invalid lookahead %#', async (extra) => {
   items = [...Array.from({ length: 10 }, (_, i) => ({ ...pending, id: `PAY-${i}` })), extra];
   expect(await fetchUnresolvedPaymentIntents(session(), wallet)).toMatchObject({
+    kind: 'MALFORMED',
+  });
+  items = [...Array.from({ length: 10 }, (_, i) => ({ ...refund, id: `PAY-${i}` })), extra];
+  expect(await fetchPaymentIntents(session(), wallet, undefined, 'pendingRefund')).toMatchObject({
+    kind: 'MALFORMED',
+  });
+});
+
+it.each(['CREATED', 'AUTHORIZED'])('rejects %s even though it is unresolved', async (status) => {
+  items = [{ ...pending, status }];
+  expect(await fetchPaymentIntents(session(), wallet, undefined, 'pendingRefund')).toMatchObject({
     kind: 'MALFORMED',
   });
 });

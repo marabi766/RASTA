@@ -11,6 +11,16 @@ import { tenantCredential } from './session-organization';
 import type { ReadResult, Wallet } from './wallet';
 
 const PAGE_SIZE = 10;
+const filterFlag = z.enum(['true', 'false']).optional();
+export type PaymentHistoryFilter = 'all' | 'unresolved' | 'pendingRefund';
+export const paymentHistoryFilter = z
+  .object({ unresolved: filterFlag, pendingRefund: filterFlag })
+  .refine(({ unresolved, pendingRefund }) => !(unresolved === 'true' && pendingRefund === 'true'))
+  .transform(({ unresolved, pendingRefund }): PaymentHistoryFilter => {
+    if (pendingRefund === 'true') return 'pendingRefund';
+    return unresolved === 'true' ? 'unresolved' : 'all';
+  });
+
 export const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const walletId = seedIdSchema(ID_PREFIXES.wallet);
 const pendingRefund = z.enum([
@@ -37,6 +47,7 @@ const intent = z
     status: z.enum(['CREATED', 'AUTHORIZED', 'CAPTURED', 'FAILED', 'REFUNDED']),
     failureReason: z.string().nullable(),
     refundedAt: utcInstant.nullable(),
+    failedAt: utcInstant.nullable().optional(),
   })
   .transform(({ status, failureReason, refundedAt, capturedAt, transactionId, ...row }, ctx) => {
     const marker = pendingRefund.safeParse(failureReason);
@@ -126,6 +137,7 @@ export async function fetchPaymentIntents(
   session: WebSession,
   wallet: PaymentWallet,
   cursor?: string,
+  filter: 'all' | 'pendingRefund' = 'all',
 ): Promise<ReadResult<PaymentPage>> {
   if (!canRead(session, wallet) || !paymentId.optional().safeParse(cursor).success)
     return { kind: 'FORBIDDEN' };
@@ -134,6 +146,7 @@ export async function fetchPaymentIntents(
   // from the last visible one so the next page never skips a payment.
   const limit = PAGE_SIZE + 1;
   const query = new URLSearchParams({ limit: String(limit) });
+  if (filter === 'pendingRefund') query.set('pendingRefund', 'true');
   if (cursor) query.set('cursor', cursor);
   try {
     const response = await callGateway<unknown>({
@@ -147,7 +160,12 @@ export async function fetchPaymentIntents(
     const { items } = parsed.data;
     const seen = new Set(cursor ? [cursor] : []);
     for (const row of items) {
-      if (!belongsTo(row, wallet) || seen.has(row.id)) {
+      if (
+        !belongsTo(row, wallet) ||
+        seen.has(row.id) ||
+        (filter === 'pendingRefund' &&
+          (row.failedAt != null || !pendingRefund.safeParse(row.progress).success))
+      ) {
         return { kind: 'MALFORMED', correlationId: response.correlationId };
       }
       seen.add(row.id);
@@ -162,6 +180,18 @@ export async function fetchPaymentIntents(
       },
     };
   } catch (error) {
+    // A reversal can remove the boundary while the user is paging.
+    if (
+      filter === 'pendingRefund' &&
+      cursor &&
+      error instanceof GatewayRequestError &&
+      error.status === 400 &&
+      error.problem?.code === 'VALIDATION_FAILED' &&
+      error.problem.details?.length === 1 &&
+      error.problem.details[0]?.path === 'cursor'
+    ) {
+      return fetchPaymentIntents(session, wallet, undefined, filter);
+    }
     return readFailure(error);
   }
 }
