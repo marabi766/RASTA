@@ -3376,13 +3376,19 @@ describe('current page purchase review and comparison', () => {
     { status: 'REJECTED', hasPendingCase: false },
   ];
 
+  const batchUrl = rewardsUrl + '/purchase/reversals';
+  const firstIds = purchases.slice(0, 5).map(({ id }) => id);
+
   function fixture(
     organizationId = owner.organizationId,
     failure = 503,
     rows = purchases,
     conflicting?:
       'overlap' | 'wrong subtotal' | 'wrong owner' | 'partial reservation' | 'unmatched',
-    statuses = outcomes,
+    {
+      statuses = outcomes,
+      batchReply,
+    }: { statuses?: typeof outcomes; batchReply?: () => Response } = {},
   ): string[] {
     const historyPage = (priorOrders: number) => ({
       balance: { ...balance, organizationId },
@@ -3418,6 +3424,19 @@ describe('current page purchase review and comparison', () => {
       if (url.pathname === '/v1/rewards/me' && url.searchParams.has('cursor')) {
         // The summary includes the purchase on the preceding page.
         return Response.json(historyPage(1));
+      }
+      if (url.href === batchUrl) {
+        reads.push(url.href);
+        if (batchReply) return batchReply();
+        const { grantIds } = JSON.parse(String(args[1].body)) as { grantIds: string[] };
+        return Response.json({
+          ...owner,
+          organizationId,
+          items: grantIds.map((grantId) => ({
+            grantId,
+            reversal: statuses[rows.findIndex(({ id }) => id === grantId)],
+          })),
+        });
       }
       if (url.pathname !== '/v1/rewards/me/purchase') return base(...args);
       reads.push(url.href);
@@ -3651,13 +3670,9 @@ describe('current page purchase review and comparison', () => {
     const updated = [...outcomes];
     updated[0] = outcomes[2];
     updated[4] = outcomes[5];
-    const reads = fixture(owner.organizationId, 200, purchases, undefined, updated);
+    const reads = fixture(owner.organizationId, 200, purchases, undefined, { statuses: updated });
     const page = await render(fields);
-    expect(reads).toEqual(
-      purchases
-        .slice(0, 5)
-        .map(({ id }) => rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true'),
-    );
+    expect(reads).toEqual([batchUrl]);
     expect(page).toContain('وضعیت تغییر کرده (۱)');
     expect(page).toContain('مقایسه ممکن نیست (۲)');
     expect(page).toContain('بررسی قبلی</strong> — درخواست برگشت در دست بررسی است.');
@@ -3749,11 +3764,9 @@ describe('current page purchase review and comparison', () => {
     const restored = await render(returned);
     expect(restored).toContain('درخواست ردشده (۱)');
     expectNotDisclosed(restored, ['برگشت کل مبلغ', 'private-', rewardId(15)]);
-    expect(reads).toEqual(
-      Array(3).fill(
-        rewardsUrl + '/purchase?grantId=' + rewardId(15) + '&includeReservedPoints=true',
-      ),
-    );
+    const detailUrl =
+      rewardsUrl + '/purchase?grantId=' + rewardId(15) + '&includeReservedPoints=true';
+    expect(reads).toEqual([detailUrl, detailUrl, batchUrl]);
   });
 
   it('rejects removed, altered, substituted and cross-session review context before reading evidence', async () => {
@@ -3816,17 +3829,15 @@ describe('current page purchase review and comparison', () => {
     expect(reads).toEqual([]);
   });
 
-  it('withholds review evidence if a detail includes a visible grant of another purchase', async () => {
+  it('rejects a selected review detail that includes a visible grant of another purchase', async () => {
     fixture();
     const first = purchaseFilterQuery(await render(query), launch);
     const batch = await render(first);
     const selected = openPurchase(batch, '۲');
     fixture(owner.organizationId, 503, purchases, 'overlap');
-    for (const stale of [first, selected]) {
-      const page = await render(stale);
-      expect(page).toContain(invalid);
-      expectNotDisclosed(page, ['برگشت بخشی از مبلغ تسویه ثبت شده است.', 'private-']);
-    }
+    const page = await render(selected);
+    expect(page).toContain(invalid);
+    expectNotDisclosed(page, ['برگشت بخشی از مبلغ تسویه ثبت شده است.', 'private-']);
   });
 
   it('only reads the selected batch of distinct purchases and keeps partial evidence separate', async () => {
@@ -3841,21 +3852,28 @@ describe('current page purchase review and comparison', () => {
       exp: expect.any(Number),
     });
     const page = await render(first);
-    const urls = purchases.map(
-      ({ id }) => rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true',
-    );
-    expect(reads).toEqual(urls.slice(0, 5));
+    expect(reads).toEqual([batchUrl]);
+    const request = gateway.mock.calls.find(([url]) => String(url) === batchUrl)?.[1];
+    expect(request).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ grantIds: firstIds }),
+    });
+    const headers = new Headers(request?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(page).not.toContain('وضعیت برگشت برای این خرید گزارش نشده است.');
     for (const text of [
       'خریدهای ۱ تا ۵ از ۶',
       '۶ خرید متمایز در فهرست فعلی، ۶۵ امتیاز ناخالص',
       'در دست بررسی (۲)',
       'برگشت ثبت‌شده (۲)',
-      'وضعیت گزارش‌نشده (۱)',
-      'جزئیات در دسترس نیست (۱)',
+      'وضعیت گزارش‌نشده (۰)',
+      'جزئیات در دسترس نیست (۲)',
       'درخواست دیگری هم در دست بررسی است.',
       'برگشت بخشی از مبلغ تسویه ثبت شده است.',
       'برگشت کل مبلغ تسویه ثبت شده است.',
-      'وضعیت برگشت برای این خرید گزارش نشده است.',
       'جزئیات این خرید در دسترس نیست.',
       'در این نوبت بررسی نشده است.',
       'این وضعیت به معنی کسر امتیاز نیست.',
@@ -3866,15 +3884,69 @@ describe('current page purchase review and comparison', () => {
     expectNotDisclosed(page, ['private-', 'RWD_', 'hasPendingCase', 'APPLIED', '۹۹۹']);
     expect(batchFields(page)).toMatchObject(first);
     const last = await render(purchaseFilterQuery(page, 'بررسی خریدهای بعدی'));
-    expect(reads).toEqual(urls);
+    expect(reads).toEqual([batchUrl, batchUrl]);
+    expect(gateway.mock.calls.filter(([url]) => String(url) === batchUrl).at(-1)?.[1].body).toBe(
+      JSON.stringify({ grantIds: [rewardId(15)] }),
+    );
     expect(last).toContain('درخواست ردشده (۱)');
     expect(last).not.toMatch(/بررسی خریدهای بعدی|برگشت کل مبلغ/);
     expect(purchaseFilterQuery(last, 'بررسی خریدهای قبلی')).toEqual(first);
     expect(purchaseFilterQuery(last, 'بستن بررسی')).toEqual(query);
   });
 
-  it('fails closed on a denied detail even when other reads succeeded', async () => {
-    fixture(owner.organizationId, 403);
+  const items = firstIds.map((grantId) => ({ grantId, reversal: outcomes[0] }));
+  it.each([
+    ['foreign organization', { ...owner, organizationId: 'ORG-B', items }],
+    ['foreign user', { ...owner, userId: 'private-other-user', items }],
+    ['reordered grants', { ...owner, items: [...items].reverse() }],
+    ['duplicate grant', { ...owner, items: [items[1], ...items.slice(1)] }],
+    ['missing grant', { ...owner, items: items.slice(1) }],
+    ['extra grant', { ...owner, items: [...items, { grantId: rewardId(15) }] }],
+    [
+      'unexpected amount',
+      { ...owner, items: [{ ...items[0], amount: 'private-amount' }, ...items.slice(1)] },
+    ],
+  ])('withholds the entire batch for %s', async (_, response) => {
+    const reads = fixture(owner.organizationId, 503, purchases, undefined, {
+      batchReply: () => Response.json(response),
+    });
+    const page = await render(purchaseFilterQuery(await render(query), launch));
+    expect(reads).toEqual([batchUrl]);
+    expect(page).toContain('جزئیات در دسترس نیست (۵)');
+    expectNotDisclosed(page, ['درخواست برگشت در دست بررسی است.', 'private-', 'RWD_']);
+  });
+
+  it('keeps outage and unknown rows unavailable until a signed retry confirms evidence', async () => {
+    const responses = [
+      Response.json({ message: 'private-outage' }, { status: 503 }),
+      Response.json({ ...owner, items: firstIds.map((grantId) => ({ grantId })) }),
+      Response.json({ ...owner, items }),
+    ];
+    const reads = fixture(owner.organizationId, 503, purchases, undefined, {
+      batchReply: () => {
+        const response = responses.shift();
+        if (!response) throw new Error('Unexpected batch');
+        return response;
+      },
+    });
+    const outage = await render(purchaseFilterQuery(await render(query), launch));
+    const unknown = await render(batchFields(outage));
+    for (const page of [outage, unknown]) {
+      expect(page).toContain('جزئیات در دسترس نیست (۵)');
+      expect(page).toContain('وضعیت گزارش‌نشده (۰)');
+      expectNotDisclosed(page, ['جزئیات خرید دوباره در دسترس است.', 'private-', 'RWD_']);
+    }
+    const recovered = await render(batchFields(unknown));
+    expect(recovered).toContain('در دست بررسی (۵)');
+    expect(recovered.match(/جزئیات خرید دوباره در دسترس است/g)).toHaveLength(5);
+    expect(reads).toEqual([batchUrl, batchUrl, batchUrl]);
+  });
+
+  it('fails closed on a denied batch', async () => {
+    fixture(owner.organizationId, 503, purchases, undefined, {
+      batchReply: () =>
+        Response.json({ code: 'FORBIDDEN', message: 'private-error' }, { status: 403 }),
+    });
     await expect(render(purchaseFilterQuery(await render(query), launch))).rejects.toThrow(
       'not found',
     );
