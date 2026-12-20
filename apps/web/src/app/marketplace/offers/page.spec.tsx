@@ -1,7 +1,9 @@
 /** @jest-environment node */
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { InventoryScreen } from '@/app/inventory/InventoryScreen';
 import { currentSession } from '@/server/current-session';
+import { pageContext } from '@/server/page-context';
 import { submitSellerOffer } from './actions';
 import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
@@ -575,7 +577,7 @@ async function checkEditor(row: string, offer: SellerOffer): Promise<string> {
   expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
   expect(init?.method).toBe('PATCH');
   const headers = new Headers(init?.headers);
-  expect(headers.get('x-organization-id')).toBe('ORG_A');
+  expect(headers.get('x-organization-id')).toBe(offer.supplierOrganizationId);
   expect(headers.get('idempotency-key')).toBe(form.get('submission'));
   expect(JSON.parse(String(init?.body))).toEqual({
     unitPriceMinor: '9007199254740995',
@@ -584,6 +586,74 @@ async function checkEditor(row: string, offer: SellerOffer): Promise<string> {
   });
   return String(form.get('submission'));
 }
+
+it('opens each stock row in its own seller scope and drops the previous pin on switch', async () => {
+  const other = { ...draft, id: 'OFR_OTHER', productId: 'PRD_B' };
+  const switched = { ...session, organizationId: 'ORG_B' };
+  const warehouse = { id: 'WHS_1', name: 'انبار مرکزی', createdAt: draft.revision };
+  const items = [draft, other].map(({ productId }) => ({
+    id: 'SKI_' + productId,
+    warehouseId: warehouse.id,
+    productId,
+    onHandQuantity: 10,
+    reservedQuantity: 1,
+    availableQuantity: 9,
+    updatedAt: draft.revision,
+  }));
+  async function stockRows(active: WebSession, source = active): Promise<string[]> {
+    jest.mocked(currentSession).mockResolvedValue(active);
+    const view = await InventoryScreen({
+      warehouses: { kind: 'OK', data: { items: [warehouse], hasMore: false, nextCursor: null } },
+      selection: {
+        warehouse: { kind: 'OK', data: warehouse },
+        stock: { kind: 'OK', data: { items, hasMore: false, nextCursor: null } },
+      },
+      query: { context: pageContext(source), warehouse: warehouse.id, cursor: 'SKI_BEFORE' },
+    });
+    return renderToStaticMarkup(view).split('<tbody>')[1]!.split('</tr>');
+  }
+  const calls = jest.mocked(fetch);
+  const label = 'مدیریت پیشنهادهای فروش';
+  const rows = await stockRows(session);
+  expect(calls).not.toHaveBeenCalled();
+  async function openRow(active: WebSession, row: string, offer: SellerOffer): Promise<void> {
+    const params = linkParams(row, label);
+    expect(params).toEqual(boundQuery(active, { productId: offer.productId }));
+    const index = calls.mock.calls.length;
+    calls
+      .mockResolvedValueOnce(response({ items: [offer], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(active, params);
+    const [url, init] = calls.mock.calls[index]!;
+    expect(String(url)).toBe('http://gateway.test/v1/offers?productId=' + offer.productId);
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(active.organizationId);
+    const table = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+    expect(table.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
+    expect(table).toContain(offer.id);
+    await checkEditor(table, offer);
+  }
+  await openRow(session, rows[0]!, draft);
+  await openRow(session, rows[1]!, other);
+  const foreign = { ...draft, id: 'OFR_PRIVATE_B', supplierOrganizationId: 'ORG_B' };
+  for (const mismatch of [other, foreign]) {
+    calls.mockResolvedValueOnce(response({ items: [draft, mismatch], nextCursor: null }));
+    const mixed = await renderPage(session, linkParams(rows[0]!, label));
+    expect(mixed.html).toContain('CONTRACT_MISMATCH');
+    expect(mixed.html).not.toMatch(/OFR_|<table|name="baseline"/);
+  }
+  expect((await stockRows(switched, session)).join('')).not.toContain(label);
+  const index = calls.mock.calls.length;
+  calls
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const stale = await renderPage(switched, linkParams(rows[0]!, label));
+  expect(stale.html).not.toMatch(/PRD_A|OFR_PRIVATE_A|<summary[^>]*>ویرایش پیشنهاد/);
+  const [url, init] = calls.mock.calls[index]!;
+  expect(String(url)).toBe('http://gateway.test/v1/offers');
+  expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_B');
+  const fresh = await stockRows(switched);
+  await openRow(switched, fresh[0]!, foreign);
+});
 
 it('binds similar parts to their own signed edit across filtered pages', async () => {
   const parts = ['C', 'B', 'A'].map((suffix, index) => ({
