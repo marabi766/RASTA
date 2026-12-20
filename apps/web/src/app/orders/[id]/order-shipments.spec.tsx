@@ -137,7 +137,7 @@ async function visit(
   jest
     .mocked(provincePageEnabled)
     .mockImplementation(
-      (path) => path !== '/transactions' && (enabled || !path.startsWith('/inventory')),
+      (path) => path !== '/transactions' && (enabled || path !== '/inventory/shipments'),
     );
   let index = 0;
   gateway.mockImplementation(async ({ path }) => {
@@ -277,10 +277,15 @@ it.each([
   ['OPERATOR', true],
   ['FLEET_MANAGER', false],
 ] as const)(
-  'opens the shipment with dispatch gated by the origin role %s',
-  async (role, mayDispatch) => {
+  'allows tracking but gates preparation and dispatch by the origin role %s',
+  async (role, canOperate) => {
     const session = await visit([page([created])], { ...supplier, roles: ['SUPPLIER', role] });
+    expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
+    const preparation = screen.queryByRole('link', { name: /انتخاب انبار/ });
+    if (canOperate) expect(preparation).toBeVisible();
+    else expect(preparation).toBeNull();
     const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
+    expect(link).toBeVisible();
     const url = new URL(link.href);
     const path = `/v1/shipments/${created.id}`;
     const orderPath = `/v1/orders/${ORDER_ID}`;
@@ -306,7 +311,7 @@ it.each([
       'href',
       `/orders/${ORDER_ID}?role=SUPPLIER&${CONTEXT_PARAM}=${pageContext(session)}`,
     );
-    if (mayDispatch) {
+    if (canOperate) {
       const form = await detail.findByRole('form', { name: 'ثبت ارسال محموله' });
       const fields = new FormData(form as HTMLFormElement);
       expect(fields.get('csrf')).toBe(session.csrfToken);
@@ -447,13 +452,15 @@ it.each([
   ],
   ['warehouse-only role', { roles: ['OPERATOR'] }],
   ['auditor', { roles: ['ORGANIZATION_ADMIN', 'AUDITOR'] }],
-  ['disabled inventory', { enabled: false }],
+  ['disabled shipment route for a buyer', { enabled: false }],
+  ['disabled shipment route for an operator', { ...supplier, enabled: false }],
   ['rejected context', { context: 'wrong-context' }],
   ['wrong order response', { current: { ...order, id: ORDER_ID + 'X' } }],
 ])('does not request shipments for %s', async (_reason, options) => {
   await visit([page([delivered])], options);
   expect(inventoryReads()).toHaveLength(0);
   expect(screen.queryByText(heading)).toBeNull();
+  expect(screen.queryByRole('link', { name: /انتخاب انبار/ })).toBeNull();
   expect(screen.queryByText(delivered.id)).toBeNull();
 });
 
@@ -654,6 +661,16 @@ it('rejects altered, omitted or repeated bindings and a different origin before 
     if (key !== 'csrf') await send();
     fields.set(key, value);
   }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('refuses a prepared submission if the shipment route has since been disabled', async () => {
+  const { fields } = await prepare();
+  jest.mocked(provincePageEnabled).mockImplementation((path) => path !== '/inventory/shipments');
+  expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
+    kind: 'REFUSED',
+    reason: 'COMMAND',
+  });
   expect(gateway).not.toHaveBeenCalled();
 });
 

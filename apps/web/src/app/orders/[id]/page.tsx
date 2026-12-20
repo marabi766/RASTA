@@ -30,7 +30,11 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { orderQueueParams } from '../OrdersScreen';
-import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScreen';
+import {
+  OrderDetailScreen,
+  type OrderDetailScreenProps,
+  shipmentOperatorOrganization,
+} from './OrderDetailScreen';
 
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
@@ -149,6 +153,12 @@ export default async function OrderPage({
       isBuyer={isBuyer}
       finance={finance}
       shipments={shipments}
+      canPrepareShipment={
+        !isBuyer &&
+        shipments !== null &&
+        result.kind === 'OK' &&
+        shipmentOperatorOrganization(session) === result.data.supplierOrganizationId
+      }
       offerLinks={result.kind === 'OK' ? sellerOfferLinks(session, result.data) : undefined}
       csrfToken={session.csrfToken}
       queueToken={queueToken}
