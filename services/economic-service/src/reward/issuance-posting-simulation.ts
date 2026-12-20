@@ -1,8 +1,10 @@
 import type { FactoryProvider } from '@nestjs/common';
+import { insuranceIssuanceEvidenceSchema, insuranceIssuedEvidenceSchema } from '@rasta/contracts';
 import { RastaError, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { invalidCursor } from '../shared/cursor';
+import { createRewardRuleSchema } from './dto';
 import { previewIssuancePoints } from './issuance-preview';
 import {
   canReadIssuanceHistory,
@@ -13,6 +15,7 @@ import {
   type ResolveRevocation,
 } from './issuance-reversal-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import { periodKeyFor } from './rule-engine';
 
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
 type Owner = Pick<Dependencies, 'profile' | 'readIssuance'>;
@@ -37,12 +40,41 @@ const fixtureSchema = z.strictObject({
   usage: z.looseObject({ usedPoints: z.number() }),
 });
 
+// Keep the cap inputs independent of the reversal evidence. Remaining capacity
+// and both cursor indexes are derived in posting order, never deserialized.
+const fields = createRewardRuleSchema.shape;
+const frozenGrant = issuanceReversalScope.extend({
+  ruleId: issuanceReversalScope.shape.issuanceId,
+  kind: insuranceIssuedEvidenceSchema.shape.kind,
+  issuedAt: insuranceIssuedEvidenceSchema.shape.issuedAt,
+  periodKey: z.string(),
+  opening: z.number().int().nonnegative(),
+  points: fields.points,
+  periodType: fields.periodType.unwrap(),
+  periodCap: fields.periodCap.unwrap(),
+  validFrom: fields.validFrom.unwrap(),
+  validTo: fields.validTo.unwrap().nullable(),
+});
+type FrozenGrant = z.infer<typeof frozenGrant>;
+type ReversalEvidence = NonNullable<ReturnType<IssuanceReversalSimulation['checkpoint']>>;
+const tenantScope = issuanceReversalScope.pick({ organizationId: true });
+const storeCheckpoint = tenantScope.extend({
+  awards: z.array(z.strictObject({ grant: frozenGrant, evidence: z.unknown() })),
+  retained: z.array(insuranceIssuanceEvidenceSchema),
+});
+interface StoreCheckpoint {
+  organizationId: string;
+  awards: { grant: FrozenGrant; evidence: ReversalEvidence }[];
+  retained: ConfirmedRevocation[];
+}
+
 interface Period {
   readonly opening: number;
   readonly remaining: number;
 }
 
 interface Award {
+  readonly grant: FrozenGrant;
   readonly bucket: string;
   readonly beneficiaryUserId: string;
   readonly beneficiaryPosition: number;
@@ -135,7 +167,7 @@ export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
   private readonly issuanceIdsByOrganization = new Map<string, string[]>();
   private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
-  private readonly revokedBeforeAward = new Map<string, string>();
+  private readonly revokedBeforeAward = new Map<string, Map<string, ConfirmedRevocation>>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
@@ -152,17 +184,95 @@ export class IssuancePostingFixtureStore {
     );
   }
 
+  /** Detached SYSTEM-only fixture for trusted local storage. Never an event payload. */
+  checkpoint(input: unknown): StoreCheckpoint | null {
+    const scope = tenantScope.safeParse(input).data;
+    if (!scope || !this.canAccess(scope.organizationId)) return null;
+    const { organizationId } = scope;
+    const awards: StoreCheckpoint['awards'] = [];
+    for (const [issuanceId, award] of this.awardsByOrganization.get(organizationId) ?? []) {
+      const evidence = award.reversal.checkpoint({
+        organizationId,
+        issuanceId,
+        beneficiaryUserId: award.beneficiaryUserId,
+      });
+      if (!evidence) return null;
+      awards.push({ grant: { ...award.grant }, evidence });
+    }
+    const retained = Array.from(
+      this.revokedBeforeAward.get(organizationId)?.values() ?? [],
+      (record) => ({ ...record }),
+    );
+    return { organizationId, awards, retained };
+  }
+
+  /** Construct privately so a bad row cannot publish a partially restored store.
+   * Replays still go through the injected owner, even for compensated grants. */
+  static restore(
+    owner: Owner,
+    input: unknown,
+    snapshot: unknown,
+    asOf: Date,
+    resolveFixture?: ResolveFixture,
+  ): IssuancePostingFixtureStore | null {
+    const scope = tenantScope.safeParse(input).data;
+    const store = new IssuancePostingFixtureStore(owner, resolveFixture);
+    const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
+    if (!scope || !store.canAccess(scope.organizationId) || !Number.isFinite(cutoff)) return null;
+    const saved = storeCheckpoint.safeParse(snapshot).data;
+    if (!saved || saved.organizationId !== scope.organizationId) return null;
+    for (const record of saved.retained) {
+      if (
+        record.organizationId !== scope.organizationId ||
+        record.status !== 'REVOKED' ||
+        !parseIssuanceEvidence(record, record, cutoff) ||
+        store.retain(record) !== 'RETAINED'
+      )
+        return null;
+    }
+    for (const { grant, evidence } of saved.awards) {
+      const { organizationId, issuanceId, beneficiaryUserId, issuedAt, validFrom, validTo } = grant;
+      const at = new Date(issuedAt);
+      if (
+        organizationId !== scope.organizationId ||
+        grant.periodKey !== periodKeyFor(grant.periodType, at) ||
+        !(
+          Date.parse(validFrom) <= at.getTime() &&
+          (validTo === null || at.getTime() < Date.parse(validTo))
+        )
+      )
+        return null;
+      const key = { organizationId, issuanceId, beneficiaryUserId };
+      const reversal = IssuanceReversalSimulation.restore(owner, key, evidence, asOf);
+      const original = reversal?.checkpoint(key)?.original;
+      if (
+        !reversal ||
+        !original ||
+        original.ruleId !== grant.ruleId ||
+        original.kind !== grant.kind ||
+        original.issuedAt !== issuedAt ||
+        store.#apply(grant, { reversal, frozenPoints: original.frozenPoints }).status !==
+          'SIMULATED'
+      )
+        return null;
+    }
+    return store;
+  }
+
   private retain(record: ConfirmedRevocation): 'RETAINED' | 'REPLAY' | null {
-    const key = JSON.stringify([record.organizationId, record.issuanceId]);
-    const identity = JSON.stringify([
-      record.beneficiaryUserId,
-      record.kind,
-      Date.parse(record.issuedAt),
-      Date.parse(record.revokedAt),
-    ]);
-    const prior = this.revokedBeforeAward.get(key);
-    if (prior !== undefined) return prior === identity ? 'REPLAY' : null;
-    this.revokedBeforeAward.set(key, identity);
+    const { organizationId, issuanceId } = record;
+    const retained =
+      this.revokedBeforeAward.get(organizationId) ?? new Map<string, ConfirmedRevocation>();
+    const prior = retained.get(issuanceId);
+    if (prior)
+      return prior.beneficiaryUserId === record.beneficiaryUserId &&
+        prior.kind === record.kind &&
+        Date.parse(prior.issuedAt) === Date.parse(record.issuedAt) &&
+        Date.parse(prior.revokedAt) === Date.parse(record.revokedAt)
+        ? 'REPLAY'
+        : null;
+    retained.set(issuanceId, record);
+    this.revokedBeforeAward.set(organizationId, retained);
     return 'RETAINED';
   }
 
@@ -426,11 +536,34 @@ export class IssuancePostingFixtureStore {
     preview: Extract<Preview, { eligible: true }>,
     terms: z.infer<typeof fixtureSchema>,
   ): SimulationResult {
-    const { organizationId, issuanceId } = preview.replayIdentity;
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
+    const { validFrom, validTo, points, periodType, periodCap } = terms.rule;
+    const grant = frozenGrant.safeParse({
+      ...preview.replayIdentity,
+      ruleId,
+      beneficiaryUserId,
+      periodKey,
+      kind,
+      issuedAt,
+      validFrom,
+      validTo,
+      points,
+      periodType,
+      periodCap,
+      opening: terms.usage.usedPoints,
+    }).data;
+    return grant ? this.#apply(grant) : conflict;
+  }
+
+  #apply(
+    grant: FrozenGrant,
+    restored?: Pick<Award, 'reversal' | 'frozenPoints'>,
+  ): SimulationResult {
+    const { organizationId, issuanceId, ruleId, beneficiaryUserId, periodKey, kind, issuedAt } =
+      grant;
     if (!this.canAccess(organizationId)) return conflict;
     // No await from the first state read through the award.
-    if (this.revokedBeforeAward.has(JSON.stringify([organizationId, issuanceId]))) return conflict;
+    if (this.revokedBeforeAward.get(organizationId)?.has(issuanceId)) return conflict;
     const awards = this.awardsByOrganization.get(organizationId) ?? new Map<string, Award>();
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
@@ -438,24 +571,26 @@ export class IssuancePostingFixtureStore {
     const prior = awards.get(issuanceId);
     if (prior && prior.bucket !== bucket) return conflict;
 
-    const { validFrom, points, periodType, periodCap } = terms.rule;
+    const { validFrom, points, periodType, periodCap, opening } = grant;
     const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
     const pinned = this.ruleTerms.get(ruleKey);
     if (pinned !== undefined && pinned !== signature) return conflict;
 
-    const opening = terms.usage.usedPoints;
     const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
     if (period.opening !== opening) return conflict;
     const scope = { organizationId, issuanceId, beneficiaryUserId };
     if (prior) return replayAward(prior, { ...scope, kind, issuedAt });
 
-    const frozenPoints = Math.min(preview.points, period.remaining);
+    const frozenPoints = Math.min(points, period.remaining);
+    if (restored && restored.frozenPoints !== frozenPoints) return conflict;
     if (frozenPoints <= 0) return exhausted;
     // Capture the actual capped amount before consuming capacity. Reversal has
     // no reference to the period and cannot release it, even on duplicate delivery.
-    const reversal = IssuanceReversalSimulation.seed(this.owner, [
-      { ...scope, source: 'FIXTURE', ruleId, kind, issuedAt, frozenPoints },
-    ]);
+    const reversal =
+      restored?.reversal ??
+      IssuanceReversalSimulation.seed(this.owner, [
+        { ...scope, source: 'FIXTURE', ruleId, kind, issuedAt, frozenPoints },
+      ]);
     if (!reversal) return conflict;
     this.ruleTerms.set(ruleKey, signature);
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
@@ -463,6 +598,7 @@ export class IssuancePostingFixtureStore {
     const ids = this.issuanceIdsByBeneficiary.get(key) ?? [];
     const tenantIds = this.issuanceIdsByOrganization.get(organizationId) ?? [];
     awards.set(issuanceId, {
+      grant,
       bucket,
       beneficiaryUserId,
       beneficiaryPosition: ids.length,
