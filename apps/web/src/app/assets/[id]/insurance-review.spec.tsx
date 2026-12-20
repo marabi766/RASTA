@@ -2,13 +2,30 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime } from '@/lib/format';
-import type { InsuranceQuoteRead } from '@/server/asset-records';
+import {
+  confirmInsuranceSimulation,
+  reviewInsuranceQuote,
+  type InsuranceQuoteRead,
+} from '@/server/asset-records';
+import { verifyCsrf } from '@/server/csrf';
+import { currentSession } from '@/server/current-session';
 import { AssetRecords } from './AssetRecords';
 import { InsuranceReview } from './InsuranceReview';
 import { submitInsuranceReview } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
+jest.mock('@/server/asset-records', () => ({
+  ...jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records'),
+  confirmInsuranceSimulation: jest.fn(),
+  reviewInsuranceQuote: jest.fn(),
+}));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(async () => ({})),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
+jest.mock('@/server/csrf', () => ({ verifyCsrf: jest.fn() }));
+jest.mock('@/server/page-context', () => ({ pageContext: jest.fn() }));
 
 const action = jest.mocked(submitInsuranceReview);
 const samples = { sampleA: 'بیمه‌گر نمونهٔ الف', sampleB: 'بیمه‌گر نمونهٔ ب' };
@@ -64,6 +81,45 @@ beforeEach(() => {
   action.mockReset();
   sessionStorage.clear();
 });
+
+it.each([null, policyId])(
+  'holds the original request across refused retries without dispatch (policy %s)',
+  async (renewalPolicyId) => {
+    const { submitInsuranceReview: submit } =
+      jest.requireActual<typeof import('./insurance-actions')>('./insurance-actions');
+    const submissionId = 'sub_AAAAAAAAAAAAAAAAAAAA';
+    const form = new FormData();
+    form.set(SUBMISSION_FIELD, submissionId);
+    form.set(CSRF_FIELD, review.csrfToken);
+    for (const previous of [
+      { kind: 'UNCONFIRMED', submissionId, correlationId: 'COR-FIRST' },
+      {
+        kind: 'IN_PROGRESS',
+        submissionId,
+        correlationId: 'COR-WAIT',
+        values: {},
+        retryAfterSeconds: 1,
+      },
+    ] as const) {
+      const expected = {
+        kind: 'UNCONFIRMED',
+        submissionId,
+        correlationId: previous.correlationId,
+      };
+      // @ts-expect-error A malformed action call can omit the form at runtime.
+      expect(await submit(review.assetId, renewalPolicyId, previous)).toMatchObject(expected);
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      expect(await submit(review.assetId, renewalPolicyId, previous, form)).toMatchObject(expected);
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+      const held = await submit(review.assetId, renewalPolicyId, previous, form);
+      expect(held).toMatchObject(expected);
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+      expect(await submit(review.assetId, renewalPolicyId, held, form)).toEqual(held);
+    }
+    expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+  },
+);
 
 type SaleOffers = Extract<InsuranceQuoteRead, { kind: 'OK' }>['data']['offers'];
 function salePage(
@@ -310,6 +366,8 @@ it.each([
       })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
       .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation })
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' })
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation });
     render(
       <InsuranceReview
@@ -333,13 +391,17 @@ it.each([
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
-    const recheck = screen.getByRole('button', status);
-    expect(screen.getAllByRole('button')).toEqual([recheck]);
-    fireEvent.click(recheck);
+    for (const guidance of [/نشست شما فعلاً در دسترس نیست/, /با عضویت در همان سازمان/]) {
+      fireEvent.click(screen.getByRole('button', status));
+      expect(await screen.findByText(guidance)).toHaveTextContent('نتیجهٔ شبیه‌سازی مشخص نیست');
+      expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
+      expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+    }
+    fireEvent.click(screen.getByRole('button', status));
     expect(await screen.findByText(/پاسخ شبیه‌ساز تأیید نشد/)).toBeVisible();
     expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
     expect(screen.queryByRole('radio')).toBeNull();
-    expect(action).toHaveBeenCalledTimes(4);
+    expect(action).toHaveBeenCalledTimes(6);
     for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
       expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
       expect(Array.from(form.entries())).toEqual([
@@ -455,6 +517,8 @@ it.each([
         recoveryReference: reference,
       })
       .mockRejectedValueOnce(new Error('lost response'))
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' })
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
       .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
       .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
@@ -496,6 +560,18 @@ it.each([
     const outage = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test-outage' } as const;
     const second = render(reload(outage));
     expect(comparison().getAllByRole('button')).toEqual([comparison().getByRole('button', status)]);
+    for (const guidance of [/نشست شما پایان یافته است/, /فرم معتبر نیست/]) {
+      fireEvent.click(comparison().getByRole('button', status));
+      expect(await comparison().findByText(guidance)).toHaveTextContent(
+        'نتیجهٔ شبیه‌سازی مشخص نیست',
+      );
+      expect(comparison().getAllByRole('button')).toEqual([
+        comparison().getByRole('button', status),
+      ]);
+      expect(comparison().queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(reference);
+      expect(sessionStorage.getItem(slot + ':receipt')).toBeNull();
+    }
     fireEvent.click(comparison().getByRole('button', status));
     expect(await comparison().findByRole('button', status)).toBeVisible();
     expect(sessionStorage.getItem(slot)).toBe(reference);
@@ -526,7 +602,7 @@ it.each([
     expect(await comparison().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
     expect(comparison().getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
     expect(sessionStorage.getItem(slot)).toBeNull();
-    expect(action).toHaveBeenCalledTimes(5);
+    expect(action).toHaveBeenCalledTimes(7);
     expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
     for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
       expect([asset, policy, ...form.entries()]).toEqual([
@@ -545,7 +621,7 @@ it.each([
     action.mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
     fireEvent.click(show);
     expect(await comparison().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
-    expect(Array.from(action.mock.calls[5]?.[3].entries() ?? [])).toEqual([
+    expect(Array.from(action.mock.calls[7]?.[3].entries() ?? [])).toEqual([
       [CSRF_FIELD, scope.csrfToken],
       [field, reference],
     ]);

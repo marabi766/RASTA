@@ -2,7 +2,9 @@
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
+import type { InProgressWriteState } from '@/lib/in-progress-write';
 import type { SessionRefusal } from '@/lib/session-refusal';
+import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
   confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
@@ -13,9 +15,12 @@ import {
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import { isUnresolvedState, keepUnconfirmed } from '@/server/unconfirmed-retry';
 
 export type InsuranceReviewState =
   | { kind: 'IDLE' }
+  | UnconfirmedWriteState
+  | InProgressWriteState<unknown>
   | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
   | (InsuranceSimulationResult & { comparisonHref?: string })
   | Extract<InsuranceReviewResult, { kind: 'REVIEWED' }>;
@@ -23,18 +28,29 @@ export type InsuranceReviewState =
 export async function submitInsuranceReview(
   assetId: string,
   renewalPolicyId: string | null,
-  _previous: InsuranceReviewState,
+  previous: InsuranceReviewState,
+  form: FormData,
+): Promise<InsuranceReviewState> {
+  // A malformed retry has no matching key. Keep the original outcome unresolved.
+  const submitted = form instanceof FormData ? form : new FormData();
+  return keepUnconfirmed(previous, submitted, () =>
+    attemptReview(assetId, renewalPolicyId, previous, submitted),
+  );
+}
+
+async function attemptReview(
+  assetId: string,
+  renewalPolicyId: string | null,
+  previous: InsuranceReviewState,
   form: FormData,
 ): Promise<InsuranceReviewState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  if (
-    !(form instanceof FormData) ||
-    form.getAll(CSRF_FIELD).length !== 1 ||
-    !verifyCsrf(session, form).ok
-  ) {
+  if (form.getAll(CSRF_FIELD).length !== 1 || !verifyCsrf(session, form).ok) {
     return { kind: 'REFUSED', reason: 'CSRF' };
   }
+  // A held submission key is never authority to repeat an insurance confirmation.
+  if (isUnresolvedState(previous)) return { kind: 'UNAVAILABLE' };
 
   const selections = form.getAll(BASELINE_FIELD);
   const confirmations = form.getAll(SUBMISSION_FIELD);

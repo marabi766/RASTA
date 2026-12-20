@@ -166,8 +166,17 @@ function RenewalComparison({
 
 type LocalState =
   | (InsuranceReviewState & { recoveryReference?: string; reopened?: true })
+  | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
+
+type RefusalReason = Extract<InsuranceReviewState, { kind: 'REFUSED' }>['reason'];
+const STATUS_GUIDANCE: Record<RefusalReason, string> = {
+  CSRF: 'فرم معتبر نیست. صفحه را تازه کنید.',
+  NO_SESSION: 'نشست شما پایان یافته است. دوباره وارد شوید.',
+  SESSION_UNAVAILABLE: 'نشست شما فعلاً در دسترس نیست. چند لحظه صبر کنید.',
+  NO_ORGANIZATION: 'با عضویت در همان سازمان دوباره وارد شوید.',
+};
 
 function reviewMessage(state: LocalState): string | null {
   switch (state.kind) {
@@ -175,6 +184,11 @@ function reviewMessage(state: LocalState): string | null {
       return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید.';
     case 'RECOVERY_FAILED':
       return 'شناسهٔ پیگیری معتبر نیست یا مهلت پیگیری پایان یافته است. نتیجهٔ شبیه‌سازی قبلی مشخص نیست.';
+    case 'STATUS_REFUSED':
+      return `نتیجهٔ شبیه‌سازی مشخص نیست. ${STATUS_GUIDANCE[state.reason]} سپس وضعیت همین درخواست را بررسی کنید.`;
+    case 'UNCONFIRMED':
+    case 'IN_PROGRESS':
+      return 'نتیجهٔ شبیه‌سازی مشخص نیست. برای پیگیری همین درخواست صفحه را تازه کنید.';
     case 'STATUS_TERMS_CHANGED':
       return 'شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست. بعداً وضعیت همان درخواست را دوباره بررسی کنید.';
     case 'UNVERIFIED':
@@ -329,15 +343,15 @@ async function submitWithRecovery(
 ): Promise<LocalState> {
   const submit = () =>
     submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
-  if (!slot || form.has(BASELINE_FIELD)) return submit();
-  if (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY')
-    return reopenReceipt(review, slot, previous.reference);
   const sending = form.has(SUBMISSION_FIELD);
+  if (form.has(BASELINE_FIELD) || (!slot && sending)) return submit();
+  if (slot && (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY'))
+    return reopenReceipt(review, slot, previous.reference);
   const reference = sending
     ? 'recoveryReference' in previous && previous.recoveryReference
     : form.get(review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD);
   if (!reference || typeof reference !== 'string') return { kind: 'STORAGE_FAILED' };
-  if (sending) {
+  if (sending && slot) {
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return existing;
     try {
@@ -353,7 +367,13 @@ async function submitWithRecovery(
   } catch {
     return { kind: 'RETRY', confirmation: reference };
   }
-  if (result.kind === 'REFUSED') return result;
+  if (result.kind === 'REFUSED')
+    return sending
+      ? result
+      : { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
+  if (result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS')
+    return { kind: 'RETRY', confirmation: reference };
+  if (!slot) return result;
   if (
     result.kind === 'UNVERIFIED' ||
     result.kind === 'STATUS_TERMS_CHANGED' ||
@@ -423,6 +443,7 @@ function OfferReview({
     (restored || choices.includes(state.sample)) &&
     (!chooseOffer || state.sample === selected);
   const checking =
+    state.kind === 'STATUS_REFUSED' ||
     state.kind === 'STATUS_TERMS_CHANGED' ||
     state.kind === 'UNVERIFIED' ||
     (state.kind === 'RETRY' && !state.retryConfirmation);
