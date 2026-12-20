@@ -34,6 +34,9 @@ export const SOURCE_TOPICS = {
   maintenance: 'rasta.maintenance.v1',
 } as const;
 
+// The consumer declaration scanner checks every possible topic across profiles.
+type SourceTopic = (typeof SOURCE_TOPICS)[keyof typeof SOURCE_TOPICS];
+
 export type Severity = 'INFO' | 'WARNING' | 'CRITICAL';
 export type Classification = 'ROUTINE' | 'MANDATORY';
 
@@ -57,7 +60,7 @@ export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 export interface NotificationRule<TPayload = unknown> {
   readonly ruleKey: string;
   readonly eventName: string;
-  readonly topic: string;
+  readonly topic: SourceTopic;
   /** When set, the producer must publish the subject as the envelope aggregate. */
   readonly subjectProducer?: string;
   /** Validates the fields this rule reads. Failure is a poison event. */
@@ -388,7 +391,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
   );
 }
 
-export function subscribedTopics(rules: ActiveRules): string[] {
+export function subscribedTopics(rules: ActiveRules): SourceTopic[] {
   return [...new Set(Array.from(rules.values(), (rule) => rule.topic))];
 }
 
