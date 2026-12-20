@@ -1,16 +1,21 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
+import { CSRF_FIELD } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchPaymentIntent, fetchPaymentIntents } from '@/server/payment-intents';
+import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { useUnresolvedStore } from '@/server/unresolved-request';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
+import { submitTopUp } from './actions';
+import { IDLE_TOP_UP_FORM } from './form-state';
 import WalletPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/top-up-request', () => ({ restoreTopUp: jest.fn() }));
 jest.mock('./WalletScreen', () => ({ WalletScreen: () => null }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -95,6 +100,7 @@ let requests: Array<{ url: URL; init: RequestInit }>;
 const original = globalThis.fetch;
 
 beforeEach(() => {
+  useUnresolvedStore(memoryUnresolvedStore());
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
   historyResponse = undefined;
@@ -121,6 +127,8 @@ beforeEach(() => {
         });
       case '/v1/wallets/provider':
         return Response.json({ provider: 'mock', simulated: true });
+      case '/v1/wallets/WLT-A/top-up':
+        throw new TypeError('lost response');
       case '/v1/payment-intents':
         return historyResponse?.(url) ?? Response.json({ items });
       case '/v1/payment-intents/PAY-A':
@@ -133,6 +141,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  useUnresolvedStore();
   globalThis.fetch = original;
 });
 
@@ -189,8 +198,8 @@ it('refreshes the same simulated payment without claiming completion before the 
   expectReadOnlyRequests();
 });
 
-function expectReadOnlyRequests(): void {
-  for (const { init } of requests) {
+function expectReadOnlyRequests(reads = requests): void {
+  for (const { init } of reads) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
     expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
@@ -535,18 +544,67 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   expectReadOnlyRequests();
 });
 
+const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
+
+it('rechecks a lost top-up response during a list outage and recovers without another charge', async () => {
+  const actor = session();
+  const submissionId = mintSubmissionId(actor);
+  const form = new FormData();
+  form.set(CSRF_FIELD, actor.csrfToken);
+  form.set(SUBMISSION_FIELD, submissionId);
+  form.set('amountMinor', payment.amountMinor);
+  expect(await submitTopUp(wallet.id, IDLE_TOP_UP_FORM, form)).toMatchObject({
+    kind: 'UNCONFIRMED',
+    submissionId,
+  });
+  const beforeRecheck = requests.length;
+  const query = { ctx: pageContext(actor), unresolved: 'true', paymentCursor: 'PAY-OLD' };
+  items = [pending];
+  expect(await render(query)).toContain('paymentId=PAY-A');
+
+  historyResponse = unavailable;
+  const selected = { ...query, paymentId: payment.id };
+  const outage = await render(selected);
+  expect(outage).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+  expect(outage).toContain('name="paymentId" value="PAY-A"');
+  expect(outage).toContain('name="paymentCursor" value="PAY-OLD"');
+  expect(outage).toContain('name="unresolved" value="true"');
+
+  historyResponse = undefined;
+  items = [];
+  const recovered = await render(selected);
+  expect(recovered).toContain('درخواستی برای نمایش وجود ندارد');
+  for (const html of [outage, recovered]) {
+    expect(html).toContain(creditPosted);
+    expect(html).toContain(formatMoney(payment.amountMinor));
+    expect(html).toContain('method="get"');
+    expect(html).not.toMatch(/PRIVATE_CODE|private-reference|private-actor|method="post"/i);
+  }
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expect(await submitTopUp(wallet.id, IDLE_TOP_UP_FORM, form)).toMatchObject({
+    kind: 'HELD',
+    submissionId,
+  });
+  expectReadOnlyRequests(requests.slice(beforeRecheck));
+  const writes = requests.filter(({ init }) => init.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(new Headers(writes[0]?.init.headers).get('idempotency-key')).toBe(submissionId);
+});
+
 it('retains the selection through unavailable history and detail reads without replaying a payment', async () => {
   const query = { ctx: pageContext(session()), paymentId: payment.id, paymentCursor: 'PAY-OLD' };
-  const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
   historyResponse = unavailable;
   detailResponse = unavailable;
   items = [];
   const failedList = await render(query);
-  expect(detailReads()).toEqual([]);
+  expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
   historyResponse = undefined;
   const failedDetail = await render(query);
-  expect(failedDetail).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
   for (const html of [failedList, failedDetail]) {
+    expect(html).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
+    expect(html).toContain('نتیجهٔ پرداخت هنوز مشخص نیست');
+    expect(html).not.toContain(creditPosted);
     expect(html).toContain('name="paymentId" value="PAY-A"');
     expect(html).toContain('name="paymentCursor" value="PAY-OLD"');
     expect(html).not.toMatch(/PRIVATE_CODE|موجودی افزایش یافت|method="post"/i);
@@ -559,9 +617,35 @@ it('retains the selection through unavailable history and detail reads without r
   expect(retry).toContain('زمان تأیید پرداخت');
   expect(retry).not.toContain('زمان تکمیل بازپرداخت');
   expect(retry).not.toMatch(/موجودی افزایش یافت|بازپرداخت تکمیل شد|REFUND_UNKNOWN/);
-  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
   expectReadOnlyRequests();
 });
+
+it.each([{ id: 'PAY-B' }, { organizationId: 'ORG-B' }, { walletId: 'WLT-B' }])(
+  'rejects foreign payment detail during a history outage %j',
+  async (patch) => {
+    historyResponse = unavailable;
+    detailResponse = () => Response.json({ ...payment, ...patch });
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+    expect(html).not.toMatch(/PAY-A|PAY-B|ORG-B|WLT-B|private-reference|name="paymentId"/);
+    expect(html).not.toContain(formatMoney(payment.amountMinor));
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests();
+  },
+);
+
+it.each([200, 400, 401, 403, 404])(
+  'skips detail for malformed or rejected history (%i)',
+  async (status) => {
+    historyResponse = () =>
+      Response.json({ items: [{ ...payment, walletId: 'WLT-B' }] }, { status });
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(html).not.toMatch(/PAY-A|WLT-B|name="paymentId"/);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+  },
+);
 
 it.each([
   { id: 'PAY-B' },
@@ -589,7 +673,12 @@ it.each([401, 403, 404])('withholds denied or missing payment detail (%i)', asyn
   items = [];
   detailResponse = () =>
     Response.json({ ...reconciled, failureReason: 'PRIVATE_CODE' }, { status });
-  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  const query = { ctx: pageContext(session()), paymentId: payment.id };
+  const listed = await render(query);
+  historyResponse = unavailable;
+  const html = listed + (await render(query));
+  expect(detailReads()).toHaveLength(2);
+  expect(creditReads()).toEqual([]);
   expect(html).toContain('اطلاعات این پرداخت در دسترس نیست');
   expect(html).not.toMatch(/PAY-A|private-reference|موجودی افزایش یافت/);
   expect(html).not.toMatch(

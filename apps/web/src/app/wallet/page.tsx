@@ -15,10 +15,9 @@ import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import {
-  fetchPaymentIntent,
   fetchPaymentIntents,
+  fetchPaymentSelection,
   paymentHistoryFilter,
-  paymentId,
 } from '@/server/payment-intents';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
@@ -147,30 +146,14 @@ export default async function WalletPage({
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
       : await fetchPaymentIntents(session, wallet.data, cursor, filter);
-  // A resolved payment can disappear from the filtered page between visits.
-  // Its own authorized read still determines the outcome.
-  const id = paymentId.safeParse(params.paymentId).data;
-  const selection =
-    payments.kind === 'OK' && id
-      ? {
-          id,
-          result: await fetchPaymentIntent(
-            session,
-            wallet.data,
-            id,
-            payments.data.items.find((row) => row.id === id),
-          ),
-        }
-      : undefined;
+  const selection = await fetchPaymentSelection(session, wallet.data, payments, params.paymentId);
   return shell(
     <>
       {screen}
       <PaymentHistory
         result={payments}
         selection={selection}
-        retryHistory={
-          payments.kind === 'UNAVAILABLE' ? { paymentCursor: cursor, paymentId: id } : undefined
-        }
+        retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         mode={filter}
