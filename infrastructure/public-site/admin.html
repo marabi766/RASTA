@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>مدیریت وب‌سایت رستا</title>
+    <link rel="stylesheet" href="/site/admin.css" />
+    <script defer src="/site/admin.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <img src="/brand/rasta.svg" width="44" height="44" alt="رستا" /><a href="/platform"
+          >مدیریت سامانه</a
+        ><a href="/site/">نمایش سایت ↖</a>
+      </nav>
+    </header>
+    <main>
+      <h1>مدیریت وب‌سایت</h1>
+      <div class="tabs">
+        <button id="inbox" aria-pressed="true">درخواست‌های تماس</button
+        ><button id="edit" aria-pressed="false">محتوای صفحهٔ اصلی</button>
+      </div>
+      <p role="status" id="notice"></p>
+      <section id="contacts">
+        <div class="bar">
+          <button id="refresh">تازه‌سازی</button><small>به ترتیب زمان دریافت</small>
+        </div>
+        <div id="items"></div>
+        <div class="bar">
+          <button id="prev" disabled>قبلی</button><span id="number"></span
+          ><button id="next" disabled>بعدی</button>
+        </div>
+      </section>
+      <form method="post" action="/site/content" hidden id="editor">
+        <p>برای بازگرداندن متن پیش‌فرض، کادر مربوط را خالی بگذارید و تغییرات را ذخیره کنید.</p>
+        <fieldset disabled>
+          <label>عنوان اصلی<input name="headline" maxlength="100" /></label>
+          <label
+            >توضیح کوتاه<textarea rows="3" name="description" maxlength="320"></textarea>
+          </label>
+          <label>دربارهٔ ما<textarea rows="7" name="about" maxlength="1600"></textarea></label>
+          <button class="publish">ذخیره و انتشار</button>
+        </fieldset>
+      </form>
+    </main>
+  </body>
+</html>

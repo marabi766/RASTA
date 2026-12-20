@@ -1,0 +1,23 @@
+[Unit]
+Description=Rasta public website and contact manager
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=rasta-public
+StateDirectoryMode=0700
+WorkingDirectory=/opt/rasta-public
+ExecStart=/usr/bin/python3 -IB /opt/rasta-public/server.py
+Restart=on-failure
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=192M
+TasksMax=80
+
+[Install]
+WantedBy=multi-user.target

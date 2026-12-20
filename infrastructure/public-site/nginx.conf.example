@@ -1,0 +1,12 @@
+  location = / {
+      set $landing_port 3288;
+      if ($cookie_rasta_session != "") { set $landing_port 3200; }
+      if ($http_rsc = "1") { set $landing_port 3200; }
+      if ($request_method = POST) { set $landing_port 3200; }
+      proxy_pass http://127.0.0.1:$landing_port;
+      proxy_redirect https://localhost:3200/ https://$host/;
+    }
+    location ^~ /site/ {
+      client_max_body_size 24k;
+      proxy_pass http://127.0.0.1:3288;
+    }

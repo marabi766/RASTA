@@ -1,0 +1,167 @@
+@font-face {
+  font-family: Vazir;
+  src: url('/site/font.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #f3f8f6;
+  color: #102f35;
+  font:
+    16px/1.95 Vazir,
+    Tahoma,
+    sans-serif;
+}
+main,
+nav {
+  width: min(92%, 960px);
+  margin: auto;
+}
+header {
+  background: #0b3035;
+}
+nav,
+.tabs,
+.bar,
+.line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+nav {
+  min-height: 80px;
+}
+nav a {
+  color: white;
+}
+nav a:last-child {
+  margin-inline-start: auto;
+  color: #95f2d2;
+}
+a {
+  color: #096853;
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+main {
+  padding: 4vh 0 10vh;
+}
+h1 {
+  font-size: clamp(24px, 4vw, 36px);
+  letter-spacing: -0.7px;
+  margin: 0 0 22px;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+  border: 1px solid #b9d1c9;
+  background: white;
+  border-radius: 12px;
+  padding: 8px 15px;
+}
+button,
+select {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button:not(:disabled):hover {
+  background: #ddf6ee;
+  color: #0a473a;
+}
+button[aria-pressed='true'],
+.publish {
+  background: #105e51;
+  color: white;
+  border-color: #105e51;
+}
+:focus-visible {
+  outline: 3px solid #27bb93;
+  outline-offset: 3px;
+}
+.bar {
+  justify-content: space-between;
+  margin: 20px auto;
+  color: #456766;
+}
+.bar button {
+  font-size: 14px;
+}
+article,
+form {
+  padding: clamp(16px, 3vw, 30px);
+  margin: 14px 0;
+  background: white;
+  border: 1px solid #dfeae6;
+  border-radius: 20px;
+  overflow-wrap: anywhere;
+}
+article p {
+  white-space: pre-wrap;
+  margin: 8px 0 0;
+}
+.line {
+  justify-content: space-between;
+}
+article small {
+  color: #50696a;
+}
+select[data-state='new'] {
+  background: #e2fff4;
+  color: #125b46;
+}
+label,
+input,
+textarea {
+  display: block;
+  width: 100%;
+}
+input,
+textarea {
+  background: #fafcfb;
+  margin: 6px 0 20px;
+  resize: vertical;
+}
+fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+#notice:not(:empty) {
+  border-right: 4px solid #00a47a;
+  background: #fff;
+  padding: 10px 16px;
+}
+#notice[data-error='true'] {
+  border-color: #b14620;
+  color: #87391b;
+}
+@media (max-width: 540px) {
+  .tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  .tabs button,
+  nav {
+    font-size: 14px;
+  }
+  .tabs button {
+    padding: 10px 4px;
+  }
+  select {
+    font-size: 15px;
+  }
+}
