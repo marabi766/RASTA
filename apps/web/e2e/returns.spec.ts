@@ -262,13 +262,19 @@ test.describe.serial('returns, live (EXP-003)', () => {
     const { page, session, close } = await as(browser, 'orgAdminB');
     try {
       await page.goto(withContext(session.context, '/returns?role=SUPPLIER'));
-      const row = page
-        .getByRole('listitem')
-        .filter({ has: page.locator(`a[href="${returnPath}"]`) });
+      const returnId = returnPath.split('/').pop()!;
+      const supplierHref = `${returnPath}?${new URLSearchParams({ ctx: session.context })}`;
+      const detailLink = page.getByRole('link', {
+        name: `درخواست بازگشت ${returnId}`,
+        exact: true,
+      });
+      await expect(detailLink).toHaveAttribute('href', supplierHref);
+      const row = page.getByRole('listitem').filter({ has: detailLink });
       await expect(row).toContainText('اقدامی از سوی شما لازم است');
       await expectAccessible(page);
 
-      await page.goto(returnPath);
+      await detailLink.click();
+      await expect(page).toHaveURL(supplierHref);
       await expect(page.getByText(REASON)).toBeVisible();
       await expect(page.getByRole('form', { name: 'لغو درخواست بازگشت' })).toHaveCount(0);
       await page
