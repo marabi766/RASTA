@@ -2,8 +2,8 @@ import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import type { PaymentPage } from '@/server/payment-intents';
-import type { ReadResult } from '@/server/wallet';
+import type { PaymentPage, PaymentRow } from '@/server/payment-intents';
+import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
   Button,
@@ -63,7 +63,60 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   );
 }
 
-function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
+interface Selection {
+  readonly id: string;
+  readonly result: ReadResult<PaymentRow>;
+}
+
+function PaymentDetail({ result }: { result: ReadResult<PaymentRow> }): JSX.Element {
+  switch (result.kind) {
+    case 'FORBIDDEN':
+    case 'NOT_FOUND':
+      return <Alert>اطلاعات این پرداخت در دسترس نیست.</Alert>;
+    case 'MALFORMED':
+      return (
+        <ErrorState
+          title="اطلاعات این پرداخت قابل تأیید نیست"
+          code="CONTRACT_MISMATCH"
+          correlationId={result.correlationId}
+        />
+      );
+    case 'UNAVAILABLE':
+      return (
+        <ErrorState
+          title="وضعیت فعلی پرداخت دریافت نشد"
+          code={`UPSTREAM_${result.status}`}
+          correlationId={result.correlationId}
+        />
+      );
+    case 'OK': {
+      const row = result.data;
+      return (
+        <div dir="rtl" className="space-y-2 rounded-lg border border-border p-3">
+          <h3 className="font-semibold">آخرین وضعیت پرداخت شبیه‌سازی‌شده</h3>
+          <p>
+            شناسهٔ پرداخت <Identifier>{row.id}</Identifier>
+          </p>
+          <p>زمان درخواست {formatJalaliDateTime(row.createdAt)}</p>
+          <p>مبلغ {formatMoney(row.amountMinor)}</p>
+          <p role="status" className="font-semibold">
+            {labels[row.progress]}
+          </p>
+        </div>
+      );
+    }
+  }
+}
+
+function Rows({
+  result,
+  selected,
+  openHref,
+}: {
+  result: ReadResult<PaymentPage>;
+  selected?: Selection;
+  openHref: (id: string) => string;
+}): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -85,11 +138,13 @@ function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
           <table dir="rtl" className="w-full text-start text-sm">
             <thead>
               <tr>
-                {['شناسهٔ پرداخت', 'زمان درخواست', 'مبلغ', 'آخرین وضعیت'].map((title) => (
-                  <th scope="col" className="p-3 text-start" key={title}>
-                    {title}
-                  </th>
-                ))}
+                {['شناسهٔ پرداخت', 'زمان درخواست', 'مبلغ', 'وضعیت در فهرست', 'پیگیری'].map(
+                  (title) => (
+                    <th scope="col" className="p-3 text-start" key={title}>
+                      {title}
+                    </th>
+                  ),
+                )}
               </tr>
             </thead>
             <tbody>
@@ -101,6 +156,16 @@ function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
                   <td className="p-3">{formatJalaliDateTime(row.createdAt)}</td>
                   <td className="p-3">{formatMoney(row.amountMinor)}</td>
                   <td className="p-3">{labels[row.progress]}</td>
+                  <td className="p-3">
+                    <ButtonLink
+                      tone="secondary"
+                      href={openHref(row.id)}
+                      aria-current={selected?.id === row.id ? 'true' : undefined}
+                      aria-label={`مشاهدهٔ پرداخت ${row.id}`}
+                    >
+                      مشاهدهٔ پرداخت
+                    </ButtonLink>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -112,17 +177,28 @@ function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
 
 export function PaymentHistory({
   result,
+  selection,
+  retryHistory,
+  transactions,
   context,
   unresolved,
   restarted,
 }: {
   result: ReadResult<PaymentPage>;
+  selection?: Selection;
+  retryHistory?: { paymentCursor?: string; paymentId?: string };
+  transactions: TransactionListQuery;
   context: string;
   unresolved: boolean;
   restarted: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
-  const filter = { unresolved: unresolved ? 'true' : undefined };
+  const { status, transactionType, cursor } = transactions;
+  const filters = { status, transactionType, cursor };
+  const filter = { ...filters, unresolved: unresolved ? 'true' : undefined };
+  const current = { ...filter, paymentCursor: page?.cursor };
+  const retry = selection?.result.kind === 'UNAVAILABLE';
+  const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : undefined;
   return (
     <Section
       headingId="payment-history"
@@ -136,24 +212,38 @@ export function PaymentHistory({
         <div className="flex flex-wrap gap-2">
           <ButtonLink
             tone="secondary"
-            href={unresolved ? HISTORY : contextHref(context, HISTORY, { unresolved: 'true' })}
+            href={contextHref(context, HISTORY, {
+              ...filters,
+              unresolved: unresolved ? undefined : 'true',
+            })}
           >
             {unresolved ? 'نمایش همهٔ سوابق' : 'فقط موارد تعیین‌تکلیف‌نشده'}
           </ButtonLink>
           <form method="get" action={HISTORY}>
             <ContextField context={context} />
-            {unresolved && <input type="hidden" name="unresolved" value="true" />}
-            {page?.cursor && <input type="hidden" name="paymentCursor" value={page.cursor} />}
+            {Object.entries({ ...current, paymentId, ...retryHistory }).map(([name, value]) =>
+              value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+            )}
             <Button type="submit" tone="secondary">
-              به‌روزرسانی وضعیت
+              {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
             </Button>
           </form>
+          {selection && (
+            <ButtonLink tone="quiet" href={contextHref(context, HISTORY, current)}>
+              بازگشت به فهرست پرداخت‌ها
+            </ButtonLink>
+          )}
         </div>
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
+      {selection && <PaymentDetail result={selection.result} />}
       {page && page.items.length > 0 && <RefundSummary items={page.items} />}
-      <Rows result={result} />
+      <Rows
+        result={result}
+        selected={selection}
+        openHref={(id) => contextHref(context, HISTORY, { ...current, paymentId: id })}
+      />
       {page?.cursor || page?.nextCursor ? (
         <nav className="flex flex-wrap gap-2" aria-label="صفحه‌های سوابق افزایش موجودی">
           {page.cursor && (

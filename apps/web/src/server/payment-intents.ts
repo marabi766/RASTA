@@ -11,7 +11,7 @@ import { tenantCredential } from './session-organization';
 import type { ReadResult, Wallet } from './wallet';
 
 const PAGE_SIZE = 10;
-const paymentId = seedIdSchema(ID_PREFIXES.payment);
+export const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const walletId = seedIdSchema(ID_PREFIXES.wallet);
 const pendingRefund = z.enum([
   'REFUND_REQUESTED',
@@ -54,26 +54,80 @@ const intent = z
     return { ...row, progress: status === 'CAPTURED' && marker.success ? marker.data : status };
   });
 
-type PaymentRow = Pick<z.infer<typeof intent>, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
+type Payment = z.infer<typeof intent>;
+type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
+export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
   readonly cursor?: string;
   readonly nextCursor?: string;
 }
 
+function canRead(session: WebSession, wallet: PaymentWallet): boolean {
+  const reader = financialReader(session);
+  return (
+    !!reader &&
+    reader.organizationId === wallet.organizationId &&
+    walletId.safeParse(wallet.id).success &&
+    wallet.currency === IRR.code
+  );
+}
+
+function belongsTo(row: Payment, wallet: PaymentWallet): boolean {
+  return row.organizationId === wallet.organizationId && row.walletId === wallet.id;
+}
+
+function displayRow({ id, createdAt, amountMinor, progress }: Payment): PaymentRow {
+  return { id, createdAt, amountMinor, progress };
+}
+
+function readFailure(error: unknown): ReadResult<never> {
+  if (!(error instanceof GatewayRequestError)) throw error;
+  if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
+  if (error.status === 404) return { kind: 'NOT_FOUND' };
+  return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+}
+
+export async function fetchPaymentIntent(
+  session: WebSession,
+  wallet: PaymentWallet,
+  id: string,
+  listed?: PaymentRow,
+): Promise<ReadResult<PaymentRow>> {
+  if (!canRead(session, wallet) || !paymentId.safeParse(id).success) return { kind: 'FORBIDDEN' };
+  try {
+    const response = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path: `/v1/payment-intents/${encodeURIComponent(id)}`,
+      method: 'GET',
+      credential: tenantCredential(session),
+    });
+    const parsed = intent.safeParse(response.data);
+    // Progress can change between the two reads. The payment's identity,
+    // original amount and creation time cannot.
+    if (
+      !parsed.success ||
+      parsed.data.id !== id ||
+      !belongsTo(parsed.data, wallet) ||
+      (listed &&
+        (listed.id !== id ||
+          listed.amountMinor !== parsed.data.amountMinor ||
+          listed.createdAt !== parsed.data.createdAt))
+    ) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
+    return { kind: 'OK', data: displayRow(parsed.data) };
+  } catch (error) {
+    return readFailure(error);
+  }
+}
+
 export async function fetchPaymentIntents(
   session: WebSession,
-  wallet: Pick<Wallet, 'id' | 'organizationId' | 'currency'>,
+  wallet: PaymentWallet,
   cursor?: string,
 ): Promise<ReadResult<PaymentPage>> {
-  const reader = financialReader(session);
-  if (
-    !reader ||
-    reader.organizationId !== wallet.organizationId ||
-    !walletId.safeParse(wallet.id).success ||
-    wallet.currency !== IRR.code ||
-    !paymentId.optional().safeParse(cursor).success
-  )
+  if (!canRead(session, wallet) || !paymentId.optional().safeParse(cursor).success)
     return { kind: 'FORBIDDEN' };
 
   // The list has no hasMore field. Validate the extra row too, then advance
@@ -93,21 +147,12 @@ export async function fetchPaymentIntents(
     const { items } = parsed.data;
     const seen = new Set(cursor ? [cursor] : []);
     for (const row of items) {
-      if (
-        row.organizationId !== reader.organizationId ||
-        row.walletId !== wallet.id ||
-        seen.has(row.id)
-      ) {
+      if (!belongsTo(row, wallet) || seen.has(row.id)) {
         return { kind: 'MALFORMED', correlationId: response.correlationId };
       }
       seen.add(row.id);
     }
-    const visible = items.slice(0, PAGE_SIZE).map(({ id, createdAt, amountMinor, progress }) => ({
-      id,
-      createdAt,
-      amountMinor,
-      progress,
-    }));
+    const visible = items.slice(0, PAGE_SIZE).map(displayRow);
     return {
       kind: 'OK',
       data: {
@@ -117,9 +162,6 @@ export async function fetchPaymentIntents(
       },
     };
   } catch (error) {
-    if (!(error instanceof GatewayRequestError)) throw error;
-    if (error.status === 403) return { kind: 'FORBIDDEN' };
-    if (error.status === 404) return { kind: 'NOT_FOUND' };
-    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+    return readFailure(error);
   }
 }
