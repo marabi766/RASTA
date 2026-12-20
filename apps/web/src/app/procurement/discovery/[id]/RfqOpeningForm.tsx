@@ -5,14 +5,24 @@ import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { OpeningFields } from '@/server/rfq-opening';
-import { Alert, Button, Field, controlClassName } from '@/ui';
-import { submitOpening } from './opening-actions';
+import { Alert, Button, ButtonLink, Field, controlClassName } from '@/ui';
+import { checkRfqOpening, submitOpening, type OpeningCheck } from './opening-actions';
+
+async function recheck(_previous: OpeningCheck | null, form: FormData): Promise<OpeningCheck> {
+  try {
+    return await checkRfqOpening(form);
+  } catch {
+    return { kind: 'UNAVAILABLE' };
+  }
+}
 
 export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): React.JSX.Element {
   const [state, action, pending] = useActionState(submitOpening, null);
+  const [status, check, checking] = useActionState(recheck, null);
   const [choice, setChoice] = useState('');
   const [code, setCode] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
+  const uncertain = retry && choice === confirm;
 
   if (state?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>;
@@ -46,7 +56,18 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
       </div>
     );
 
-  return (
+  if (uncertain && status?.kind === 'OPENED')
+    return (
+      <div dir="rtl" className="flex flex-col gap-3" role="status">
+        <p>طبق آخرین بررسی، پیشنهادها باز شده‌اند. کد پیگیری درخواست شما: {state.correlationId}</p>
+        <p>مشاهدهٔ پیشنهادها و دسترسی به اطلاعات ارزیابی ثبت می‌شود.</p>
+        <div>
+          <ButtonLink href={status.evaluationHref}>مشاهدهٔ پیشنهادها و ادامهٔ ارزیابی</ButtonLink>
+        </div>
+      </div>
+    );
+
+  const openingForm = (
     <form
       action={action}
       dir="rtl"
@@ -101,11 +122,15 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
       {retry && (
         <>
           <input type="hidden" name={BASELINE_FIELD} value={choice} />
-          <UnconfirmedWriteAlert correlationId={state.correlationId} />
+          {!uncertain && <UnconfirmedWriteAlert correlationId={state.correlationId} />}
         </>
       )}
       <div>
-        <Button type="submit" disabled={pending || !choice || (choice === confirm && !code.trim())}>
+        <Button
+          type="submit"
+          tone={uncertain ? 'secondary' : 'primary'}
+          disabled={pending || checking || !choice || (choice === confirm && !code.trim())}
+        >
           {pending
             ? 'در حال ارسال…'
             : retry
@@ -116,5 +141,36 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
         </Button>
       </div>
     </form>
+  );
+
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      {uncertain && (
+        <form action={check} className="flex flex-col gap-3">
+          <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
+          <input type="hidden" name={BASELINE_FIELD} value={confirm} />
+          <Alert tone="warning">
+            نتیجهٔ تأیید شما مشخص نیست. بدون ارسال دوبارهٔ کد، وضعیت بازگشایی را بررسی کنید. کد
+            پیگیری: {state.correlationId}
+          </Alert>
+          <div>
+            <Button type="submit" disabled={pending || checking}>
+              {checking ? 'در حال بررسی…' : 'بررسی وضعیت بازگشایی'}
+            </Button>
+          </div>
+          {!pending && !checking && status?.kind === 'CLOSED' && (
+            <p role="status">
+              در آخرین بررسی، پیشنهادها هنوز باز نشده بودند. کمی بعد دوباره بررسی کنید.
+            </p>
+          )}
+          {!pending && !checking && status?.kind === 'UNAVAILABLE' && (
+            <Alert tone="warning">
+              بررسی وضعیت ممکن نشد. دوباره بررسی کنید یا صفحه را تازه کنید.
+            </Alert>
+          )}
+        </form>
+      )}
+      {openingForm}
+    </div>
   );
 }

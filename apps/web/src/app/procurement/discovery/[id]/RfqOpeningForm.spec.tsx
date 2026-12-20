@@ -1,16 +1,64 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 
-import { BASELINE_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { RfqOpeningForm } from './RfqOpeningForm';
-import { submitOpening } from './opening-actions';
+import { checkRfqOpening, submitOpening } from './opening-actions';
 
-jest.mock('./opening-actions', () => ({ submitOpening: jest.fn() }));
+jest.mock('./opening-actions', () => ({ submitOpening: jest.fn(), checkRfqOpening: jest.fn() }));
 
 const submit = jest.mocked(submitOpening);
+const check = jest.mocked(checkRfqOpening);
+const fields = { csrfToken: 'csrf', propose: 'signed-propose', confirm: 'signed-confirm' };
 beforeEach(() => {
   submit.mockReset();
+  check.mockReset();
 });
-const fields = { csrfToken: 'csrf', propose: 'signed-propose', confirm: 'signed-confirm' };
+
+it('rechecks a lost confirmation without resending the handoff and offers an explicit evaluation link', async () => {
+  const evaluationHref = '/procurement/discovery/RFQ-1?side=BUYER&review=1&assess=1#rfq-review';
+  submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'COR-ORIGINAL' });
+  check
+    .mockRejectedValueOnce(new Error('private-error'))
+    .mockResolvedValueOnce({ kind: 'CLOSED' })
+    .mockResolvedValueOnce({ kind: 'OPENED', evaluationHref });
+  render(<RfqOpeningForm {...fields} />);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: fields.confirm } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'temporary-code' } });
+  fireEvent.click(screen.getByRole('button'));
+  const button = await screen.findByRole('button', { name: 'بررسی وضعیت بازگشایی' });
+  fireEvent.click(button);
+  await screen.findByText(/بررسی وضعیت ممکن نشد/);
+  expect(screen.queryByText(/private-error/)).toBeNull();
+  expect(screen.queryByRole('link')).toBeNull();
+  fireEvent.click(button);
+  await screen.findByText(/هنوز باز نشده/);
+  expect(screen.queryByRole('link')).toBeNull();
+  expect(screen.getByText(/COR-ORIGINAL/)).toBeInTheDocument();
+  fireEvent.click(button);
+  const link = await screen.findByRole('link', { name: /ادامهٔ ارزیابی/ });
+  expect(link).toHaveAttribute('href', evaluationHref);
+  expect(link.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(check).toHaveBeenCalledTimes(3);
+  for (const [form] of check.mock.calls) {
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, fields.csrfToken],
+      [BASELINE_FIELD, fields.confirm],
+    ]);
+  }
+});
+
+it('keeps proposal recovery on the original request', async () => {
+  submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'COR-PROPOSE' });
+  render(<RfqOpeningForm {...fields} />);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: fields.propose } });
+  fireEvent.click(screen.getByRole('button'));
+  await screen.findByText(/COR-PROPOSE/);
+  expect(screen.getByRole('button')).toHaveTextContent(/تلاش دوباره/);
+  expect(check).not.toHaveBeenCalled();
+});
 
 it('shows only a read-only handoff after proposing and drops it on navigation', async () => {
   submit.mockResolvedValueOnce({ kind: 'PROPOSED', code: 'temporary-code' });
