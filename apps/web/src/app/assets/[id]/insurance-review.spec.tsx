@@ -68,6 +68,8 @@ const savedDifferences = { name: 'تفاوت مبالغ دو رسید' };
 const renewalComparison = { name: 'مقایسهٔ رسید شبیه‌سازی با بیمه‌نامهٔ فعلی' };
 const premiumLabel = 'سقف حق بیمه (ریال)';
 const deductibleLabel = 'سقف فرانشیز (ریال)';
+const usePremium = { name: 'استفاده از حق بیمهٔ فعلی به‌عنوان سقف' };
+const clearPremium = { name: 'پاک کردن سقف حق بیمه' };
 
 type CoverageWindow = Extract<InsuranceQuoteRead, { kind: 'OK' }>['data']['window'];
 
@@ -187,6 +189,89 @@ function salePage(
   );
 }
 
+describe('recorded renewal premium ceiling', () => {
+  const recorded = '9223372036854775806';
+  const offers = {
+    sampleA: { ...offer, premiumMinor: recorded },
+    sampleB: { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' },
+  };
+  function page(premiumMinor: string | null, renewalPolicyId = policyId): React.ReactElement {
+    return (
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={false}
+        review={{
+          ...review,
+          renewalPolicyId,
+          preview: { ...preview, current: { ...preview.current, premiumMinor }, offers },
+        }}
+      />
+    );
+  }
+
+  function expectNoChoice(): void {
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+  }
+
+  it('keeps the deductible, accepts equality and excludes a one-rial excess without rounding', () => {
+    render(page(recorded));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    setCeiling(deductibleLabel, '۳۴٬۹۹۹');
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', usePremium));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(recorded);
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('۳۴٬۹۹۹');
+    expect(screen.getByText(/هیچ‌یک از پیشنهادهای موجود/)).toBeVisible();
+    expectNoChoice();
+    setCeiling(deductibleLabel, '۳۵٬۰۰۰');
+    expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    expect(screen.queryByRole('radio', { name: samples.sampleB })).toBeNull();
+    expectNoChoice();
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    fireEvent.click(screen.getByRole('button', clearPremium));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('۳۵٬۰۰۰');
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expectNoChoice();
+  });
+
+  it('does not default to the first renewal when the last ceiling is cleared', () => {
+    render(page(recorded));
+    setCeiling(premiumLabel, recorded);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    setCeiling(premiumLabel, '');
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expectNoChoice();
+  });
+
+  it('resets on a policy switch and distinguishes zero from an absent or refreshed premium', () => {
+    const { rerender } = render(page(recorded));
+    fireEvent.click(screen.getByRole('button', usePremium));
+    setCeiling(deductibleLabel, '0');
+    rerender(page(recorded, 'INS-OTHER'));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('');
+    rerender(page('0', 'INS-OTHER'));
+    fireEvent.click(screen.getByRole('button', usePremium));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('0');
+    expectNoChoice();
+    setCeiling(deductibleLabel, '35000');
+    rerender(page(null, 'INS-OTHER'));
+    expect(screen.queryByRole('button', usePremium)).toBeNull();
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('35000');
+    setCeiling(premiumLabel, recorded);
+    rerender(page('0', 'INS-OTHER'));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(recorded);
+    expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    expectNoChoice();
+  });
+});
+
 describe('new-sale choices', () => {
   const second = { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' };
   const offers = { sampleA: offer, sampleB: second };
@@ -233,6 +318,7 @@ describe('new-sale choices', () => {
 
   it('applies both inclusive ceilings exactly, including zero and a one-rial difference above safe integer precision', () => {
     render(salePage(offers, false));
+    expect(screen.queryByRole('button', usePremium)).toBeNull();
     setCeiling(premiumLabel, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶');
     expect(screen.queryByRole('button', reviewB)).toBeNull();
     expect(screen.getByRole('button', reviewA)).toHaveAccessibleDescription(firstTerms);
@@ -361,6 +447,7 @@ describe('new-sale choices', () => {
       />
     );
     const { rerender } = render(page('context-a'));
+    expect(screen.queryByRole('button', usePremium)).toBeNull();
     setCeiling(deductibleLabel, '0');
     const matches = screen.getByText(/پیشنهادهای مطابق با سقف‌ها/);
     expect(matches).toHaveTextContent(samples.sampleB);
@@ -534,7 +621,11 @@ it.each([
     }
     if (requireSelection) {
       expect(screen.queryByRole('radio', { checked: true })).toBeNull();
-      expect(screen.queryByRole('button')).toBeNull();
+      expect(screen.queryAllByRole('button')).toEqual(
+        renewalPolicyId
+          ? [screen.getByRole('button', usePremium), screen.getByRole('button', clearPremium)]
+          : [],
+      );
     }
 
     reviewOffer();
@@ -868,7 +959,7 @@ it('returns to the only renewal offer without enabling confirmation for review-o
   const back = await screen.findByRole('button', discard);
   expect(screen.queryByRole('button', confirm)).toBeNull();
   fireEvent.click(back);
-  expect(screen.getByRole('button')).toHaveFocus();
+  expect(screen.getByRole('button', onlyOffer)).toHaveFocus();
   expect(screen.getByRole('button', onlyOffer)).toBeVisible();
   expect(screen.getByRole('table')).toHaveTextContent('۴۲۰٬۰۰۰ ریال');
   expect(action).toHaveBeenCalledTimes(1);
