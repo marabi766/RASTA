@@ -162,7 +162,13 @@ export function returnDetailHref(id: string, context: string): string {
   return `/returns/${encodeURIComponent(id)}?${query.toString()}`;
 }
 
-function RefundNotice({ refund }: { refund: ListRefund }): React.JSX.Element {
+function RefundNotice({
+  refund,
+  detailHref,
+}: {
+  refund: ListRefund;
+  detailHref: string;
+}): React.JSX.Element {
   const messages = {
     PENDING: 'بازپرداخت در انتظار تصمیم است.',
     REJECTED: 'بازپرداخت رد شده است.',
@@ -170,7 +176,17 @@ function RefundNotice({ refund }: { refund: ListRefund }): React.JSX.Element {
     UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست.',
   };
   return (
-    <Alert tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-2">
+    <Alert
+      tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
+      className="mt-2"
+      actions={
+        refund.status === 'UNVERIFIED' ? (
+          <ButtonLink href={detailHref} tone="secondary" referrerPolicy="no-referrer">
+            بررسی دوبارهٔ وضعیت بازپرداخت
+          </ButtonLink>
+        ) : null
+      }
+    >
       {refund.status === 'APPLIED' ? (
         <>
           در تسویهٔ نمایشی، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> به کیف پول خریدار
@@ -197,7 +213,7 @@ function RefundFilter({
   label,
   exclusive,
 }: {
-  id: 'return-all' | 'return-follow-up' | 'return-below-received';
+  id: 'return-all' | 'return-follow-up' | 'return-unverified' | 'return-below-received';
   label: string;
   exclusive: boolean;
 }): React.JSX.Element {
@@ -227,14 +243,16 @@ function ReturnRow({
   actionable: boolean;
   refund: ListRefund | undefined;
 }>): React.JSX.Element {
+  const detailHref = returnDetailHref(request.id, context);
   return (
     <li
       data-follow-up={needsFollowUp(refund) ? '' : undefined}
+      data-unverified={refund?.status === 'UNVERIFIED' ? '' : undefined}
       data-below-received={belowReceivedValue(refund) ? '' : undefined}
       className="rounded-lg border border-border bg-surface-raised p-4"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link href={returnDetailHref(request.id, context)} className="font-medium underline">
+        <Link href={detailHref} className="font-medium underline">
           درخواست بازگشت <Identifier>{request.id}</Identifier>
         </Link>
         <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
@@ -247,7 +265,7 @@ function ReturnRow({
         {toPersianDigits(String(units(request)))} واحد · ثبت در{' '}
         {formatJalaliDateLong(request.requestedAt)}
       </p>
-      {refund ? <RefundNotice refund={refund} /> : null}
+      {refund ? <RefundNotice refund={refund} detailHref={detailHref} /> : null}
       {actionable ? (
         // A cue, not the action: it is taken on the request's own page.
         <p className="mt-2 text-sm font-medium">اقدامی از سوی شما لازم است</p>
@@ -298,9 +316,13 @@ function ReturnsBody({
         : undefined,
   }));
   const followUpCount = rows.filter(({ refund }) => needsFollowUp(refund)).length;
+  const unverifiedCount = rows.filter(({ refund }) => refund?.status === 'UNVERIFIED').length;
   const belowCount = rows.filter(({ refund }) => belowReceivedValue(refund)).length;
-  // The two groups are disjoint. Offer a single toggle or mutually exclusive choices.
-  const both = followUpCount > 0 && belowCount > 0;
+  // Unverified refunds also need follow-up. Omit the broader choice if it has the same rows.
+  const showFollowUp = followUpCount > unverifiedCount;
+  const showUnverified = unverifiedCount > 0;
+  const showBelow = belowCount > 0;
+  const exclusive = [showFollowUp, showUnverified, showBelow].filter(Boolean).length > 1;
   return (
     <Section headingId="returns" title={RETURN_LIST_SIDE_LABELS[query.side]}>
       {page.items.length === 0 ? (
@@ -316,32 +338,41 @@ function ReturnsBody({
         />
       ) : (
         <div
-          key={`${hrefWith(query, {})}:${followUpCount > 0}:${belowCount > 0}`}
+          key={`${hrefWith(query, {})}:${showFollowUp}:${showUnverified}:${showBelow}`}
           className={cn(
             'flex flex-col gap-3',
-            followUpCount > 0 &&
-              '[&:has(#return-follow-up:checked)_li:not([data-follow-up])]:hidden',
-            belowCount > 0 &&
+            showFollowUp && '[&:has(#return-follow-up:checked)_li:not([data-follow-up])]:hidden',
+            showUnverified &&
+              '[&:has(#return-unverified:checked)_li:not([data-unverified])]:hidden',
+            showBelow &&
               '[&:has(#return-below-received:checked)_li:not([data-below-received])]:hidden',
           )}
         >
-          {both && <RefundFilter id="return-all" label="همهٔ بازگشت‌های این صفحه" exclusive />}
-          {followUpCount > 0 ? (
+          {exclusive && <RefundFilter id="return-all" label="همهٔ بازگشت‌های این صفحه" exclusive />}
+          {showFollowUp && (
             <RefundFilter
               id="return-follow-up"
               label={`فقط بازگشت‌های نیازمند پیگیری بازپرداخت در این صفحه (${toPersianDigits(String(followUpCount))})`}
-              exclusive={both}
+              exclusive={exclusive}
             />
-          ) : rows.some(({ refund }) => refund) ? (
+          )}
+          {showUnverified && (
+            <RefundFilter
+              id="return-unverified"
+              label={`فقط بازگشت‌های این صفحه که وضعیت بازپرداخت آن‌ها قابل تأیید نیست (${toPersianDigits(String(unverifiedCount))})`}
+              exclusive={exclusive}
+            />
+          )}
+          {followUpCount === 0 && rows.some(({ refund }) => refund) && (
             <p className="text-sm text-content-muted">
               در میان بازپرداخت‌های بررسی‌شدهٔ این صفحه موردی برای پیگیری نیست.
             </p>
-          ) : null}
-          {belowCount > 0 && (
+          )}
+          {showBelow && (
             <RefundFilter
               id="return-below-received"
               label={`فقط بازگشت‌های این صفحه با اعتبار کمتر از ارزش کالای دریافت‌شده (${toPersianDigits(String(belowCount))})`}
-              exclusive={both}
+              exclusive={exclusive}
             />
           )}
           <ul className="flex flex-col gap-3">
