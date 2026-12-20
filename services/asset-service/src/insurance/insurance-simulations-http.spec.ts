@@ -408,6 +408,37 @@ describe('POST insurance-simulations', () => {
       } as const;
     }
 
+    it.each(['new sale', 'renewal'] as const)(
+      'isolates a saved %s receipt from the opposite status operation',
+      async (savedOperation) => {
+        const renewal = await review();
+        const sale = { selection, receipt: 'BOUND_V1' } as const;
+        const saleStatus = { ...sale, operation: 'NEW_SALE_STATUS' } as const;
+        const renewalStatus = { ...renewal, operation: 'RENEWAL_STATUS' } as const;
+        const savedBody = savedOperation === 'new sale' ? sale : renewal;
+        const [originalStatus, oppositeStatus] =
+          savedOperation === 'new sale' ? [saleStatus, renewalStatus] : [renewalStatus, saleStatus];
+
+        const saved = await submit().send(savedBody).expect(200);
+        const receipt = simulationResponseSchema.parse(saved.body);
+        if (receipt.status !== 'SIMULATED') throw new Error('Missing receipt');
+        expect(saved.body).toEqual({
+          status: 'SIMULATED',
+          reference: receipt.reference,
+          receiptProof: expectedProof(token, receipt.reference, savedBody),
+        });
+
+        await submit().send(oppositeStatus).expect(200, { status: 'UNVERIFIED' });
+        await submit()
+          .send(originalStatus)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, saved.body);
+        expect(simulate).toHaveBeenCalledTimes(1);
+        expect(lookup).not.toHaveBeenCalled();
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it('recovers one bound renewal receipt only by status after disconnect and a lookup outage', async () => {
       await checkStatusRecovery(await review(), token);
     });
