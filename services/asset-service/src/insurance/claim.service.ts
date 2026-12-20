@@ -17,7 +17,7 @@ import {
   DEFAULT_CLAIM_ATTACHMENT_POLICY,
   type ClaimAttachmentPolicy,
 } from './claim-attachment-policy';
-import { CLAIM_STATUSES } from '../asset/dto';
+import { CLAIM_STATUSES, submitClaimSchema } from '../asset/dto';
 import type { InsuranceService } from './insurance.service';
 import type {
   AttachClaimDocumentDto,
@@ -27,6 +27,7 @@ import type {
   DecideClaimDto,
   InsuranceClaimDetailView,
   InsuranceClaimView,
+  InsurancePolicyView,
   RecordClaimSettlementDto,
   ReviewClaimDto,
   SubmitClaimDto,
@@ -46,6 +47,14 @@ const claimReceiptSchema = z.strictObject({
   updatedAt: z.iso.datetime(),
 });
 export type ClaimReceipt = z.infer<typeof claimReceiptSchema>;
+
+type ClaimDetail = InsuranceClaimDetailView & {
+  coveragePeriod: Pick<InsurancePolicyView, 'validFrom' | 'validTo'>;
+};
+
+function withinTerm(incident: Date, policy: { validFrom: Date; validTo: Date }): boolean {
+  return isValidInstant(incident) && policy.validFrom <= incident && incident <= policy.validTo;
+}
 
 /**
  * Insurance claims (پرونده خسارت) — the basic claim of docs/17 § 17.2:
@@ -102,9 +111,21 @@ export class ClaimService {
     return rows.map(toClaimView);
   }
 
-  async getClaim(assetId: string, claimId: string): Promise<InsuranceClaimDetailView> {
+  async getClaim(assetId: string, claimId: string): Promise<ClaimDetail> {
     const { organizationId } = await this.assertAssetExists(assetId);
     const claim = await this.findClaim(assetId, claimId);
+
+    // Renewal records a separate policy. Resolve the incident against the original
+    // row even after expiry, without consulting current standing or a fixture receipt.
+    const policy = await this.recordedPolicy(
+      this.repository.client,
+      organizationId,
+      assetId,
+      claim.policyId,
+    );
+    if (!policy || policy.status === 'CANCELLED' || !withinTerm(claim.incidentAt, policy)) {
+      throw RastaError.notFound('InsuranceClaim', claimId);
+    }
 
     // The dossier already holds every transition; reading it back is cheaper
     // and more honest than a second history table that could drift from it.
@@ -114,12 +135,21 @@ export class ClaimService {
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
     });
     for (const line of lines) {
-      const detail = line?.detail as { claimId?: unknown; status?: unknown } | null;
+      const detail = line?.detail as {
+        claimId?: unknown;
+        status?: unknown;
+        policyId?: unknown;
+        incidentAt?: unknown;
+      } | null;
       if (
         line?.organizationId !== organizationId ||
         line.assetId !== assetId ||
         line.category !== 'INSURANCE' ||
         detail?.claimId !== claimId ||
+        (detail.policyId !== undefined && detail.policyId !== policy.id) ||
+        (detail.incidentAt !== undefined &&
+          (typeof detail.incidentAt !== 'string' ||
+            Date.parse(detail.incidentAt) !== claim.incidentAt.getTime())) ||
         typeof detail.status !== 'string' ||
         line.sourceEventId !== `${claimId}:${detail.status}` ||
         !sources.includes(line.sourceEventId)
@@ -139,6 +169,10 @@ export class ClaimService {
 
     return {
       ...toClaimView(claim),
+      coveragePeriod: {
+        validFrom: policy.validFrom.toISOString(),
+        validTo: policy.validTo.toISOString(),
+      },
       history: lines.map(toHistoryEntry),
       documents: documents.map(toDocumentView),
     };
@@ -220,15 +254,8 @@ export class ClaimService {
       const locked = await this.repository.lockAsset(tx, assetId, asset.organizationId, 'SHARE');
       if (!locked) throw RastaError.notFound('Asset', assetId);
 
-      const policy = await tx.insurancePolicy.findFirst({
-        where: { id: dto.policyId, assetId, organizationId: asset.organizationId, deletedAt: null },
-      });
-      if (
-        policy?.id !== dto.policyId ||
-        policy.assetId !== assetId ||
-        policy.organizationId !== asset.organizationId ||
-        policy.deletedAt !== null
-      ) {
+      const policy = await this.recordedPolicy(tx, asset.organizationId, assetId, dto.policyId);
+      if (!policy) {
         throw RastaError.notFound('InsurancePolicy', dto.policyId);
       }
 
@@ -249,7 +276,7 @@ export class ClaimService {
 
       // Expired policies still cover incidents within their original term.
       const incidentAt = new Date(dto.incidentAt);
-      if (incidentAt < policy.validFrom || incidentAt > policy.validTo) {
+      if (!withinTerm(incidentAt, policy)) {
         throw RastaError.businessRule('The incident falls outside the policy term', {
           rule: 'INCIDENT_OUTSIDE_POLICY_TERM',
           incidentAt: dto.incidentAt,
@@ -756,6 +783,41 @@ export class ClaimService {
 
   private actor(): string {
     return getContext().userId ?? 'SYSTEM';
+  }
+
+  private async recordedPolicy(
+    client: ExtendedPrismaClient,
+    organizationId: string,
+    assetId: string,
+    id: string,
+  ) {
+    if (!submitClaimSchema.shape.policyId.safeParse(id).success) return null;
+    const policy = await client.insurancePolicy.findFirst({
+      where: { id, assetId, organizationId, deletedAt: null },
+      select: {
+        id: true,
+        assetId: true,
+        organizationId: true,
+        deletedAt: true,
+        status: true,
+        validFrom: true,
+        validTo: true,
+        coverage: true,
+        ownershipGeneration: true,
+      },
+    });
+    if (
+      policy?.id !== id ||
+      policy.assetId !== assetId ||
+      policy.organizationId !== organizationId ||
+      policy.deletedAt !== null ||
+      !['ACTIVE', 'EXPIRED', 'CANCELLED'].includes(policy.status) ||
+      !isValidInstant(policy.validFrom) ||
+      !isValidInstant(policy.validTo) ||
+      policy.validFrom >= policy.validTo
+    )
+      return null;
+    return policy;
   }
 
   private async findClaim(
