@@ -18,6 +18,8 @@ const issued = {
   revokedAt: null,
 };
 const asOf = new Date('2026-04-02T00:00:00Z');
+const revoked = { ...issued, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' };
+const revoke = { ...request, action: 'REVOKE' };
 const rule = {
   organizationId,
   ruleId: 'test-rule',
@@ -75,6 +77,129 @@ function setup(modules = ['insurance', 'rewards']) {
 }
 
 describe('isolated issuance awards', () => {
+  it.each(['NEW_SALE', 'RENEWAL'])(
+    'offsets only the capped %s award once without releasing its period capacity',
+    (kind) =>
+      runWithContext(principal(), async () => {
+        const { simulation, simulate, readIssuance } = setup();
+        const terms = { rule: { ...rule, kind }, usage };
+        readIssuance.mockImplementation(async (_tenant, id) => ({
+          ...issued,
+          kind,
+          issuanceId: id,
+        }));
+        expect(simulation.reversal(request)).toBeNull();
+        await expect(simulate(nextIssuance, terms)).resolves.toStrictEqual(first);
+        await expect(simulate(request, terms)).resolves.toStrictEqual(partial);
+        const reversal = simulation.reversal(request)!;
+        expect(reversal.balance(request)).toStrictEqual({ netPoints: 30, offsets: [] });
+
+        let release!: (value: unknown) => void;
+        readIssuance.mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        );
+        const stale = simulate(request, terms);
+        const evidence = { ...revoked, kind };
+        readIssuance.mockResolvedValueOnce(evidence).mockResolvedValueOnce(evidence);
+        const run = () => simulation.reversal(request)!.simulate(revoke, asOf);
+        const duplicate = { status: 'REPLAY', addedPoints: 0 };
+        expect(await Promise.all([run(), run()])).toEqual(
+          expect.arrayContaining([{ status: 'SIMULATED', addedPoints: -30 }, duplicate]),
+        );
+        release({ ...issued, kind });
+        await expect(stale).resolves.toStrictEqual(refused);
+        readIssuance.mockResolvedValueOnce(evidence);
+        await expect(run()).resolves.toStrictEqual(duplicate);
+        expect(reversal.balance(request)).toStrictEqual({
+          netPoints: 0,
+          offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -30 }],
+        });
+        expect(simulation.reversal(nextIssuance)?.balance(nextIssuance)).toStrictEqual({
+          netPoints: 50,
+          offsets: [],
+        });
+        const third = { ...request, issuanceId: 'test-third' };
+        await expect(simulate(third, terms)).resolves.toStrictEqual(exhausted);
+        expect(simulation.reversal(third)).toBeNull();
+      }),
+  );
+
+  it('retains the award through owner failures, mismatches and module withdrawal until confirmed', () =>
+    runWithContext(principal(), async () => {
+      const modules = ['insurance', 'rewards'];
+      const { simulation, simulate, readIssuance } = setup(modules);
+      await expect(simulate()).resolves.toStrictEqual(first);
+      const run = () => simulation.reversal(request)!.simulate(revoke, asOf);
+      readIssuance.mockRejectedValueOnce(new Error('private owner details'));
+      await expect(run()).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      for (const mismatch of [
+        { organizationId: otherTenant },
+        { beneficiaryUserId: otherUser },
+        { issuanceId: nextIssuance.issuanceId },
+        { kind: 'RENEWAL' },
+      ]) {
+        readIssuance.mockResolvedValueOnce({ ...revoked, ...mismatch });
+        await expect(run()).resolves.toStrictEqual(refused);
+      }
+      readIssuance.mockResolvedValue(revoked);
+      const pending = run();
+      modules.pop();
+      await expect(pending).resolves.toStrictEqual(refused);
+      expect(simulation.reversal(request)).toBeNull();
+      modules.push('rewards');
+      expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 50,
+        offsets: [],
+      });
+      await expect(run()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
+      expect(readIssuance.mock.calls).toEqual(Array(8).fill([organizationId, issuanceId]));
+    }));
+
+  it('guards reversal handles by tenant, beneficiary and role even for identical issuance IDs', async () => {
+    const { simulation, simulate, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const foreign = { ...request, organizationId: otherTenant };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+    await expect(
+      simulate(foreign, {
+        rule: { ...rule, organizationId: otherTenant },
+        usage: { ...usage, organizationId: otherTenant },
+      }),
+    ).resolves.toStrictEqual(first);
+    const reversal = runWithContext(principal(), () => simulation.reversal(request)!);
+    expect(simulation.reversal(request)).toBeNull();
+    runWithContext({ ...principal(), roles: [] }, () => {
+      expect(simulation.reversal(request)).toBeNull();
+    });
+    await runWithContext(principal(otherTenant), async () => {
+      expect(simulation.reversal(request)).toBeNull();
+      expect(reversal.balance(request)).toBeNull();
+      await expect(reversal.simulate(revoke, asOf)).resolves.toStrictEqual(refused);
+    });
+    await runWithContext(principal(), async () => {
+      expect(simulation.reversal(foreign)).toBeNull();
+      expect(simulation.reversal({ ...request, beneficiaryUserId: otherUser })).toBeNull();
+      expect(simulation.reversal({ ...request, frozenPoints: 1 })).toBeNull();
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(reversal.simulate(revoke, asOf)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -50,
+      });
+    });
+    runWithContext(principal(otherTenant), () => {
+      expect(simulation.reversal(foreign)?.balance(foreign)).toStrictEqual({
+        netPoints: 50,
+        offsets: [],
+      });
+    });
+  });
+
   it.each(['NEW_SALE', 'RENEWAL'])(
     'freezes %s points once across concurrent deliveries',
     async (kind) => {

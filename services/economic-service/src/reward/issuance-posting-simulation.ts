@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { previewIssuancePoints } from './issuance-preview';
+import { issuanceReversalScope, IssuanceReversalSimulation } from './issuance-reversal-simulation';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
 type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
@@ -29,7 +31,7 @@ interface Award {
   readonly bucket: string;
   readonly kind: Extract<Preview, { eligible: true }>['kind'];
   readonly issuedAt: string;
-  readonly points: number;
+  readonly reversal: IssuanceReversalSimulation;
 }
 
 const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
@@ -47,6 +49,15 @@ export class IssuancePostingSimulation {
 
   constructor(private readonly owner: Pick<Dependencies, 'profile' | 'readIssuance'>) {}
 
+  /** All deliveries for one award share its offset, independent of period usage. */
+  reversal(input: unknown): IssuanceReversalSimulation | null {
+    const scope = issuanceReversalScope.safeParse(input).data;
+    if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
+    const key = JSON.stringify([scope.organizationId, scope.issuanceId]);
+    const reversal = this.awards.get(key)?.reversal;
+    return reversal?.balance(scope) ? reversal : null;
+  }
+
   async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
     const terms = fixtureSchema.safeParse(fixture).data;
     if (!terms) return exhausted;
@@ -61,9 +72,10 @@ export class IssuancePostingSimulation {
     );
     if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
 
-    // No await or external calls from the first state read through the award.
     const { organizationId, issuanceId } = preview.replayIdentity;
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
+    if (!canAccessPurchaseReservation(organizationId)) return conflict;
+    // No await from the first state read through the award.
     const issuanceKey = JSON.stringify([organizationId, issuanceId]);
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
@@ -80,13 +92,25 @@ export class IssuancePostingSimulation {
     const opening = terms.usage.usedPoints;
     const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
     if (period.opening !== opening) return conflict;
-    if (prior) return { status: 'REPLAY', addedPoints: 0, frozenPoints: prior.points };
+    const scope = { organizationId, issuanceId, beneficiaryUserId };
+    if (prior) {
+      // An ISSUED lookup may have started before a confirmed revocation.
+      const balance = prior.reversal.balance(scope);
+      if (!balance || balance.offsets.length) return conflict;
+      return { status: 'REPLAY', addedPoints: 0, frozenPoints: balance.netPoints };
+    }
 
     const frozenPoints = Math.min(preview.points, period.remaining);
     if (frozenPoints <= 0) return exhausted;
+    // Capture the actual capped amount before consuming capacity. Reversal has
+    // no reference to the period and cannot release it, even on duplicate delivery.
+    const reversal = IssuanceReversalSimulation.seed(this.owner, [
+      { ...scope, source: 'FIXTURE', ruleId, kind, issuedAt, frozenPoints },
+    ]);
+    if (!reversal) return conflict;
     this.ruleTerms.set(ruleKey, signature);
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
-    this.awards.set(issuanceKey, { bucket, kind, issuedAt, points: frozenPoints });
+    this.awards.set(issuanceKey, { bucket, kind, issuedAt, reversal });
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
   }
 }

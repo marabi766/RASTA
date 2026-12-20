@@ -12,13 +12,13 @@ const instant = z
   .string()
   .check(isoDateTime())
   .regex(/^[^.]+(?:\.\d{1,3})?Z$/);
-const scope = z.strictObject({
+export const issuanceReversalScope = z.strictObject({
   organizationId: organizationIdSchema,
   issuanceId: identifier,
   beneficiaryUserId: userIdSchema,
 });
-const command = scope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
-const identity = scope.extend({
+const command = issuanceReversalScope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
+const identity = issuanceReversalScope.extend({
   kind: z.enum(['NEW_SALE', 'RENEWAL']),
   issuedAt: instant,
 });
@@ -33,7 +33,7 @@ const evidence = z.discriminatedUnion('status', [
   confirmed.extend({ status: z.literal('ISSUED'), revokedAt: z.null() }),
 ]);
 
-type Scope = z.infer<typeof scope>;
+type Scope = z.infer<typeof issuanceReversalScope>;
 type Offset = { issuanceId: string; ruleId: string; revokedAt: string; points: number };
 type Entry = { original: z.infer<typeof award>; offset?: Offset };
 type Result =
@@ -80,7 +80,7 @@ export class IssuanceReversalSimulation {
   }
 
   balance(input: unknown): { netPoints: number; offsets: Offset[] } | null {
-    const request = scope.safeParse(input).data;
+    const request = issuanceReversalScope.safeParse(input).data;
     const entry = request && this.lookup(request);
     if (!entry) return null;
     return {
@@ -114,8 +114,9 @@ export class IssuanceReversalSimulation {
     )
       return refused;
 
-    // Check terminal state AFTER the owner read, with no await through the offset.
+    // Recheck access and terminal state after the owner read, with no await through the offset.
     // A delayed ISSUED response cannot reopen the original award.
+    if (this.lookup(request) !== entry) return refused;
     if (request.action === 'REPLAY_AWARD')
       return record.status === 'ISSUED' && !entry.offset ? replay : refused;
     if (record.status !== 'REVOKED') return refused;
