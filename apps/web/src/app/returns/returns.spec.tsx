@@ -23,6 +23,7 @@ import type {
 } from '@/server/returns';
 import {
   AUTHORIZED,
+  BUYER,
   CANCELLED,
   INSPECTED_SHIPMENT,
   LINE_A,
@@ -31,6 +32,7 @@ import {
   REQUESTED,
   RETURN_ID,
 } from '@/test/return-fixtures';
+import { actingAccessToken } from '@/test/session-token';
 
 import { OrderReturns } from '../orders/[id]/OrderReturns';
 import { ReturnDetailScreen } from './[id]/ReturnDetailScreen';
@@ -51,7 +53,7 @@ jest.mock('./return-actions', () => ({
   submitReturnRequest: jest.fn(),
   submitReturnCommand: jest.fn(),
 }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn(async () => ({})) }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/page-context', () => ({ pageContext: () => TEST_CONTEXT }));
 
 const BINDING = bindingOf('owner-tag-A', 'session-tag-1');
@@ -377,6 +379,7 @@ describe('buyer refund follow-up on the current page', () => {
 function renderDetail(overrides: Partial<Parameters<typeof ReturnDetailScreen>[0]> = {}) {
   return render(
     <ReturnDetailScreen
+      context={TEST_CONTEXT}
       result={{ kind: 'OK', data: REQUESTED }}
       orderLinks={null}
       productNames={NAMES}
@@ -621,6 +624,19 @@ describe('the returns part of an order', () => {
     pageHref: `/orders/${ORDER_ID}`,
     notCompleted: false,
   };
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue({
+      subject: 'USR_TEST',
+      username: 'test',
+      organizationId: BUYER,
+      accessToken: actingAccessToken(BUYER, ['PROCUREMENT_USER']),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: props.csrfToken,
+      issuedAt: 1_900_000_000,
+    });
+  });
 
   it('redirects instead of drawing order links when the session has expired', async () => {
     jest.mocked(currentSession).mockResolvedValueOnce(null);
