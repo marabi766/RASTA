@@ -13,6 +13,8 @@ import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { fetchPaymentIntents } from '@/server/payment-intents';
+import { PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -90,13 +92,14 @@ export default async function WalletPage({
   ]);
   const topUp = wallet.kind === 'OK' ? await restoreTopUp(session, wallet.data.id) : undefined;
 
-  return shell(
+  const context = pageContext(session);
+  const screen = (
     <WalletScreen
       wallet={wallet}
       holds={holds}
       transactions={transactions}
       provider={provider}
-      query={{ ...query, context: pageContext(session) }}
+      query={{ ...query, context }}
       csrfToken={session.csrfToken}
       submissionId={topUp?.submissionId ?? ''}
       topUpState={topUp}
@@ -110,6 +113,17 @@ export default async function WalletPage({
             )
           : undefined
       }
-    />,
+    />
+  );
+  if (wallet.kind !== 'OK' || provider.kind !== 'OK' || !provider.data.simulated) {
+    return shell(screen);
+  }
+
+  const payments = await fetchPaymentIntents(session, wallet.data, one(params.paymentCursor));
+  return shell(
+    <>
+      {screen}
+      <PaymentHistory result={payments} context={context} />
+    </>,
   );
 }
