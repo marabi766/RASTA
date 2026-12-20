@@ -8,10 +8,16 @@ import {
   kafkaConnectionFor,
 } from '@rasta/nest-common';
 import { DLQ_HEADERS, producersOf, type EventEnvelope } from '@rasta/contracts';
+import { expectNotDisclosed } from '@rasta/testing';
+import { InAppRepository } from '../src/api/in-app.repository';
+import { NotificationApiService } from '../src/api/notification.service';
+import type { NotificationEnv } from '../src/config/env';
+import { EventPublisher } from '../src/events/publisher';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
+  asUser,
   cleanup,
   brokers,
   DEDUPE_RETENTION_DAYS,
@@ -62,6 +68,7 @@ if (!brokerList) {
 
 describeWithKafka('event flow over Kafka', () => {
   let w: Wiring;
+  let inbox: NotificationApiService;
   let dispatcher: DispatcherConsumer;
   // RUN-006: publish each active topic as its owner.
   const producers = new Map<string, Producer>();
@@ -81,7 +88,9 @@ describeWithKafka('event flow over Kafka', () => {
     if (!producer) throw new Error(`no producer for ${topic} in this suite`);
     await producer.send({
       topic,
-      messages: [{ key: envelope.aggregateId, value: JSON.stringify(envelope) }],
+      messages: [
+        { key: envelope.streamKey ?? envelope.aggregateId, value: JSON.stringify(envelope) },
+      ],
     });
   }
 
@@ -98,6 +107,12 @@ describeWithKafka('event flow over Kafka', () => {
     );
     w = wire(silentLogger, {}, rules);
     await w.prisma.onModuleInit();
+    const events = new EventPublisher({ SERVICE_VERSION: '0.1.0' } as NotificationEnv);
+    inbox = new NotificationApiService(
+      new InAppRepository(w.prisma, events, rules),
+      silentLogger,
+      rules,
+    );
 
     const topics = subscribedTopics(rules);
     for (const topic of topics) {
@@ -162,8 +177,174 @@ describeWithKafka('event flow over Kafka', () => {
     await dispatcher?.stop();
     await Promise.all([...producers.values()].map((producer) => producer.disconnect()));
     await cleanup(w.prisma, organizations);
+    await runUnscoped('remove finance opt-outs seeded by this suite', () =>
+      w.prisma.client.notificationPreference.deleteMany({
+        where: { organizationId: { in: organizations } },
+      }),
+    );
     await w.prisma.stop();
   }, 120_000);
+
+  async function financeAdmins(organizationId: string): Promise<{ user: string; muted: string }> {
+    const user = newUserId();
+    const muted = newUserId();
+    w.recipients.answers.set(
+      organizationId,
+      [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
+    );
+    await runUnscoped('seed one administrator finance opt-out', () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id: 'NPF_' + ulid(),
+          organizationId,
+          userId: muted,
+          scope: 'CATEGORY',
+          scopeKey: 'FINANCE',
+          channel: 'IN_APP',
+          enabled: false,
+          updatedBy: muted,
+        },
+      }),
+    );
+    return { user, muted };
+  }
+
+  async function replayPayment(organizationId: string, event: EventEnvelope): Promise<void> {
+    // The new event id increments seenCount on the same partition only after the exact replay.
+    await publish(SOURCE_TOPICS.economic, event);
+    await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
+    await waitFor(
+      'deduplicated payment event',
+      async () => {
+        const { dedupe } = await rowsFor(w.prisma, organizationId);
+        return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
+      },
+      DELIVERY_TIMEOUT_MS,
+      250,
+    );
+  }
+
+  it(
+    'keeps a reconciled simulated top-up visible once only to the opted-in administrator after replay',
+    async () => {
+      const organizationId = organization();
+      const { user, muted } = await financeAdmins(organizationId);
+      const payload = {
+        organizationId,
+        paymentIntentId: 'PAY_' + ulid(),
+        transactionId: 'TXN_' + ulid(),
+        journalId: 'JRN_' + ulid(),
+        walletId: 'WAL_' + ulid(),
+        amountMinor: '92001234',
+        currency: 'IRR',
+        provider: 'PRIVATE_PROVIDER',
+        simulated: true,
+        completedAt: '2026-09-17T06:00:00.000Z',
+      };
+      const event: EventEnvelope = {
+        eventId: ulid(),
+        eventName: 'PAYMENT_COMPLETED',
+        eventVersion: 1,
+        occurredAt: payload.completedAt,
+        producer: 'economic-service',
+        producerVersion: '0.1.0',
+        tenantId: organizationId,
+        correlationId: 'COR_' + ulid(),
+        aggregateType: 'PaymentIntent',
+        aggregateId: payload.paymentIntentId,
+        streamKey: payload.transactionId,
+        streamSeq: 1,
+        payload,
+      };
+      await publish(SOURCE_TOPICS.economic, event);
+      await waitFor('completed payment intent', intentFor(event.eventId), DELIVERY_TIMEOUT_MS, 250);
+      await w.worker.tick();
+      const original = await asUser(organizationId, user, () => inbox.list({ limit: 2 }));
+      expect(original.items).toHaveLength(1);
+      const notice = original.items[0]!;
+      expect(notice).toMatchObject({
+        state: 'UNREAD',
+        ruleKey: 'payment.completed',
+        severity: 'INFO',
+        subjectType: 'PaymentIntent',
+        subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد',
+        body: 'برای مشاهدهٔ جزئیات، گردش کیف پول سازمان را بررسی کنید.',
+        actionPath: '/wallet',
+      });
+      expectNotDisclosed(
+        original,
+        [
+          payload.paymentIntentId,
+          payload.transactionId,
+          payload.journalId,
+          payload.walletId,
+          payload.amountMinor,
+          payload.currency,
+          payload.provider,
+        ],
+        { input: payload },
+      );
+
+      await replayPayment(organizationId, event);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(w.recipients.queries).toContainEqual(
+        expect.objectContaining({
+          organizationId,
+          roles: ['ORGANIZATION_ADMIN'],
+          correlationId: event.correlationId,
+        }),
+      );
+      expect(rows.intents).toMatchObject([
+        {
+          sourceEventId: event.eventId,
+          sourcePartitionKey: payload.transactionId,
+          status: 'DISPATCHED',
+        },
+      ]);
+      expect(rows.intents[0]!.contextData).toEqual({});
+      expect(rows.deliveries).toHaveLength(2);
+      expect(rows.deliveries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ userId: user, status: 'SENT', attemptCount: 1 }),
+          expect.objectContaining({
+            userId: muted,
+            status: 'SUPPRESSED',
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          }),
+        ]),
+      );
+      expect(rows.inApp).toMatchObject([{ id: notice.id, organizationId, userId: user }]);
+      expect(rows.emailDeliveries).toHaveLength(2);
+      for (const email of rows.emailDeliveries) {
+        expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+      }
+      await asUser(organizationId, user, async () => {
+        expect(await inbox.list({ limit: 2 })).toEqual(original);
+        expect(await inbox.unreadCount()).toEqual({ count: 1, capped: false });
+        expect(await inbox.get(notice.id)).toEqual(notice);
+      });
+      for (const [tenant, actor] of [
+        [organizationId, muted],
+        [organization(), user],
+      ] as const) {
+        await asUser(tenant, actor, async () => {
+          expect(await inbox.list({ limit: 2 })).toEqual({
+            items: [],
+            nextCursor: null,
+            hasMore: false,
+          });
+          expect(await inbox.unreadCount()).toEqual({ count: 0, capped: false });
+          await expect(inbox.get(notice.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        });
+      }
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
 
   const walletWarnings = [
     {
@@ -183,40 +364,10 @@ describeWithKafka('event flow over Kafka', () => {
     'honors finance opt-out for $ruleKey',
     async ({ kind, ...expected }) => {
       const organizationId = organization();
-      const user = newUserId();
-      const muted = newUserId();
-      w.recipients.answers.set(
-        organizationId,
-        [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
-      );
-      await runUnscoped('seed one administrator finance opt-out', () =>
-        w.prisma.client.notificationPreference.create({
-          data: {
-            id: 'NPF_' + ulid(),
-            organizationId,
-            userId: muted,
-            scope: 'CATEGORY',
-            scopeKey: 'FINANCE',
-            channel: 'IN_APP',
-            enabled: false,
-            updatedBy: muted,
-          },
-        }),
-      );
+      const { user, muted } = await financeAdmins(organizationId);
       const event = refundEvents(organizationId, 'PAY_' + ulid())[kind];
-      // Same partition: the final fact proves both copies have been consumed.
       await publish(SOURCE_TOPICS.economic, event);
-      await publish(SOURCE_TOPICS.economic, event);
-      await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
-      await waitFor(
-        'deduplicated payment warning',
-        async () => {
-          const { dedupe } = await rowsFor(w.prisma, organizationId);
-          return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
-        },
-        DELIVERY_TIMEOUT_MS,
-        250,
-      );
+      await replayPayment(organizationId, event);
       await w.worker.tick();
 
       const rows = await rowsFor(w.prisma, organizationId);
