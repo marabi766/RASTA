@@ -47,7 +47,12 @@ import {
   type InventoryWriteView,
 } from './InventoryScreen';
 import { actingScope } from '@/server/session-organization';
-import { pageContext, pageHref, pageParams, type PageParams } from '@/server/page-context';
+import {
+  pageContext,
+  pageHref,
+  pageParamsWithContext,
+  type PageParams,
+} from '@/server/page-context';
 
 /**
  * The `/inventory` route — انبار (docs/16 § ۱۶٫۶): warehouses, stock, the
@@ -73,18 +78,32 @@ export default async function InventoryPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/inventory');
 
-  const query = await searchParams;
-  const params = await pageParams(session, query);
-  // A stale preparation link must not fall through to unrelated inventory forms.
-  // Read only the presence of the route selector before context validation.
-  const preparing = query.shipmentOrder !== undefined;
-  const content = preparing
-    ? await prepareShipment(session, params)
-    : await inventoryOverview(session, params);
+  const { kind, params } = await pageParamsWithContext(session, searchParams);
+  const preparing = params.shipmentOrder !== undefined;
+  let description: string;
+  let content: React.JSX.Element;
+  if (kind === 'rejected') {
+    // A rejected link must never fall through to the active organization's reads or forms.
+    description =
+      'این پیوند برای سازمان فعلی معتبر نیست. فهرست انبارهای سازمان فعلی را دوباره باز کنید.';
+    content = (
+      <InventoryScreen
+        warehouses={{ kind: 'FORBIDDEN' }}
+        selection={null}
+        query={{ context: pageContext(session) }}
+      />
+    );
+  } else if (preparing) {
+    description = 'ایجاد محموله به‌تنهایی وضعیت سفارش یا موجودی انبار را تغییر نمی‌دهد.';
+    content = await prepareShipment(session, params);
+  } else {
+    description = 'انبارهای این سازمان و موجودی هر کالا: موجود، رزروشده و قابل‌استفاده.';
+    content = await inventoryOverview(session, params);
+  }
   return (
     <AppShell
       key={actingScope(session)}
@@ -98,10 +117,13 @@ export default async function InventoryPage({
     >
       <PageHeader
         title={preparing ? 'آماده‌سازی محموله' : 'انبار'}
-        description={
-          preparing
-            ? 'ایجاد محموله به‌تنهایی وضعیت سفارش یا موجودی انبار را تغییر نمی‌دهد.'
-            : 'انبارهای این سازمان و موجودی هر کالا: موجود، رزروشده و قابل‌استفاده.'
+        description={description}
+        actions={
+          kind === 'rejected' && (
+            <ButtonLink href="/inventory" tone="quiet">
+              بازگشت به فهرست انبارها
+            </ButtonLink>
+          )
         }
       />
       <div className="mt-4">{content}</div>

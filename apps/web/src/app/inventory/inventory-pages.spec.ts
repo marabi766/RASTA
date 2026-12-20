@@ -333,13 +333,44 @@ describe('/inventory', () => {
     },
   );
 
-  it('drops the product and warehouse together after an organization switch', async () => {
+  it('refuses the whole stock link after an organization switch, without reads or forms', async () => {
     const params = inContext({ warehouse: WAREHOUSE_ID, productId: ITEM.productId });
     mockSession.current = signedInWith(['ORGANIZATION_ADMIN'], 'ORG_OTHER');
     const tree = await InventoryPage({ searchParams: Promise.resolve(params) });
-    expect(mockFetched).not.toContain('fetchStock');
-    expect(mockFetched).not.toContain('fetchWarehouse');
-    expect(JSON.stringify(ofType(tree, InventoryScreen)[0]!.props)).not.toContain(ITEM.productId);
+    expect(mockFetched).toEqual([]);
+    const { children } = tree.props as { children: ReactNode };
+    const html = renderToStaticMarkup(children);
+    expect(html).toContain('این پیوند برای سازمان فعلی معتبر نیست');
+    expect(html).toContain('href="/inventory"');
+    expect(html).not.toContain(ITEM.productId);
+    expect(html).not.toContain(WAREHOUSE_ID);
+    expect(html).not.toContain('<form');
+  });
+
+  it('rejects duplicate preparation tags even if both match the active organization', async () => {
+    const params = inContext({ shipmentOrder: `ORD_${ULID}`, warehouse: WAREHOUSE_ID });
+    const tag = params[CONTEXT_PARAM]!;
+    const tree = await InventoryPage({
+      searchParams: Promise.resolve({ ...params, [CONTEXT_PARAM]: [tag, tag] }),
+    });
+    const { children } = tree.props as { children: ReactNode };
+    const html = renderToStaticMarkup(children);
+    expect(mockFetched).toEqual([]);
+    expect(html).toContain('این پیوند برای سازمان فعلی معتبر نیست');
+    expect(html).not.toContain('<form');
+    expect(html).not.toContain(ULID);
+  });
+
+  it('opens the current inventory on a bare restart without restoring a selection', async () => {
+    const tree = await InventoryPage({ searchParams: Promise.resolve({}) });
+    const screen = ofType(tree, InventoryScreen)[0]!
+      .props as import('./InventoryScreen').InventoryScreenProps;
+    expect(mockFetched).toContain('fetchWarehouses');
+    expect(screen.selection).toBeNull();
+    expect(screen.write?.warehouseForms.map(({ command }) => command)).toEqual([
+      'CREATE_WAREHOUSE',
+    ]);
+    expect(screen.write?.selectionForms).toEqual([]);
   });
 
   it('never broadens a malformed or repeated product selection to all stock', async () => {
