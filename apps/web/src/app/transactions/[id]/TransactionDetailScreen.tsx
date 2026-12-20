@@ -1,4 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import { settlementHref } from '@/app/settlements/settlement-href';
 import Link from 'next/link';
 
 import {
@@ -67,6 +68,7 @@ const NOTICE_MESSAGES: Readonly<Record<DisputeCommand, string>> = {
 
 export interface TransactionDetailScreenProps {
   readonly result: ReadResult<Transaction>;
+  readonly context: string;
   /** The commands to draw a form for — computed by the page, for this viewer. */
   readonly commands: readonly DisputeCommand[];
   readonly csrfToken: string;
@@ -93,13 +95,14 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 
 export function TransactionDetailScreen({
   result,
+  context,
   commands,
   csrfToken,
   mintSubmission,
   binding,
   sessionMaxAgeSeconds,
   notice,
-}: TransactionDetailScreenProps) {
+}: TransactionDetailScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="این تراکنش در اختیار شما نیست." />;
   }
@@ -180,7 +183,7 @@ export function TransactionDetailScreen({
           {t.settlement !== null ? (
             <Row term="تسویه">
               <Link
-                href={`/settlements/${encodeURIComponent(t.settlement.id)}`}
+                href={settlementHref(context, t.settlement.id, 'transaction')}
                 className="underline"
               >
                 <Identifier>{t.settlement.id}</Identifier>

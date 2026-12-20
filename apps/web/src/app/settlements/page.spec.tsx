@@ -5,6 +5,7 @@ import { formatMoney } from '@/lib/format';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
 import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
@@ -23,6 +24,7 @@ import {
 } from '@/test/return-fixtures';
 
 import SettlementPage from './[id]/page';
+import SettlementsPage from './page';
 
 jest.mock('next/navigation', () => ({
   redirect: jest.fn(() => {
@@ -195,6 +197,54 @@ beforeEach(() => {
 afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
+
+it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
+  'binds the settlement link from %s to the issuing organization before any detail reads',
+  async (source) => {
+    const issuer = session(source === 'RECEIVED' ? SUPPLIER : BUYER);
+    const counterparty = session(source === 'RECEIVED' ? BUYER : SUPPLIER);
+    jest.mocked(currentSession).mockResolvedValue(issuer);
+    const context = pageContext(issuer);
+    respond(source === 'transaction' ? transaction : { items: [settlement] });
+    const origin = render(
+      source === 'transaction'
+        ? await TransactionPage({
+            params: Promise.resolve({ id: transaction.id }),
+            searchParams: Promise.resolve({}),
+          })
+        : await SettlementsPage({
+            searchParams: Promise.resolve({ view: source, [CONTEXT_PARAM]: context }),
+          }),
+    );
+    const target = new URL(
+      screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(settlement.id) }).href,
+    );
+    expect(target.pathname).toBe(`/settlements/${settlement.id}`);
+    expect([...target.searchParams.entries()]).toEqual([
+      ['from', source === 'transaction' ? 'transaction' : 'settlements'],
+      [CONTEXT_PARAM, context],
+    ]);
+    origin.unmount();
+
+    const follow = (): Promise<React.JSX.Element> =>
+      page(Object.fromEntries(target.searchParams), target.pathname.slice('/settlements/'.length));
+    jest.mocked(callGateway).mockClear();
+    respond(settlement, transaction);
+    const detail = render(await follow());
+    expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+      path,
+      transactionPath,
+    ]);
+    expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+    detail.unmount();
+
+    // Both parties have read access, but the original link belongs to just one.
+    jest.mocked(callGateway).mockClear();
+    jest.mocked(currentSession).mockResolvedValue(counterparty);
+    await expect(follow()).rejects.toThrow('NEXT_REDIRECT');
+    expect(callGateway).not.toHaveBeenCalled();
+  },
+);
 
 it.each(['bare', 'submitted'])(
   'omits refund lookup on the %s settlement URL in a procurement + RFQ profile',

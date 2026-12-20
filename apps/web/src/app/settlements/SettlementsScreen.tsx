@@ -25,6 +25,8 @@ import type {
 } from '@/server/settlements';
 import { withContext, type InContext } from '@/lib/page-context';
 
+import { settlementHref } from './settlement-href';
+
 /**
  * The settlement list (docs/16 § ۱۶٫۶, `/settlements`).
  *
@@ -72,14 +74,20 @@ function ViewTabs({ query }: { query: InContext<SettlementListQuery> }) {
   );
 }
 
-function SettlementRow({ settlement, view }: { settlement: Settlement; view: SettlementView }) {
+function SettlementRow({
+  settlement,
+  query: { context, view },
+}: {
+  settlement: Settlement;
+  query: InContext<SettlementListQuery>;
+}): React.JSX.Element {
   const counterparty =
     view === 'PAID' ? settlement.payeeOrganizationId : settlement.payerOrganizationId;
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <Link
-          href={`/settlements/${encodeURIComponent(settlement.id)}`}
+          href={settlementHref(context, settlement.id, 'settlements')}
           className="font-medium underline"
         >
           تسویهٔ <Identifier>{settlement.id}</Identifier>
@@ -147,7 +155,7 @@ function SettlementsBody({ result, query }: SettlementsScreenProps) {
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((settlement) => (
-            <SettlementRow key={settlement.id} settlement={settlement} view={query.view} />
+            <SettlementRow key={settlement.id} settlement={settlement} query={query} />
           ))}
         </ul>
       )}
