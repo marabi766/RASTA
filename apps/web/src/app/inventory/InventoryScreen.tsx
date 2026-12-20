@@ -604,10 +604,20 @@ function ShipmentsSection({
       ) : result.kind === 'OK' ? (
         <ShipmentList page={result.data} query={query} />
       ) : (
-        <ErrorState
-          description="فهرست محموله‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
-          correlationId={result.correlationId}
-        />
+        <div className="flex flex-col gap-3">
+          <ErrorState
+            description="فهرست محموله‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+          <ButtonLink
+            href={inventoryHref(query, {})}
+            referrerPolicy="no-referrer"
+            tone="secondary"
+            className="self-center"
+          >
+            تلاش دوباره برای خواندن فهرست محموله‌ها
+          </ButtonLink>
+        </div>
       )}
     </Section>
   );
