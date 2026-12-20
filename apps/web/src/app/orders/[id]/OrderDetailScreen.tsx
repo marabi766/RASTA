@@ -88,15 +88,17 @@ export async function ReturnCreditCoverage({
           </dd>
         </div>
         <div>
-          <dt className="text-content-muted">مبلغ ناخالص برگشت‌نخوردهٔ تراکنش</dt>
+          <dt className="text-content-muted">
+            مبلغ ناخالص سفارش خارج از پوشش اعتبارهای بازگشت کالا
+          </dt>
           <dd className="font-semibold">
-            <bdi>{formatMoney(coverage.unreversedGrossMinor, IRR)}</bdi>
+            <bdi>{formatMoney(coverage.grossOutsideReturnCreditsMinor, IRR)}</bdi>
           </dd>
         </div>
       </dl>
       <p className="text-content-muted">
-        تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است. ماندهٔ مبلغ به معنی تعهد به
-        بازپرداخت نیست.
+        سایر اصلاحات تراکنش در این محاسبه لحاظ نشده‌اند. این مبلغ به معنی تعهد به بازپرداخت نیست.
+        تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است.
       </p>
     </div>
   );
