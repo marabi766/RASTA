@@ -191,7 +191,7 @@ describe('ResolutionWorker', () => {
     ]);
     expect('title' in dispatched.rendered && dispatched.rendered.body).toContain('AST_1');
     expect(dispatched.rendered).toMatchObject({ body: expect.stringContaining('1405/07/25') });
-    expect(dispatched.templateVersion).toBe(5);
+    expect(dispatched.templateVersion).toBe(6);
     expect(dispatched.emailTemplate).toEqual({ key: 'insurance.expiring.email', version: 2 });
     expect(dispatched.inAppTtlDays).toBe(60);
     // Every repository write ran with the intent's organization as the tenant.
@@ -199,6 +199,42 @@ describe('ResolutionWorker', () => {
     expect(
       await counter('rasta_notification_deliveries_total', { channel: 'IN_APP', status: 'SENT' }),
     ).toBe(before + 2);
+  });
+
+  it('dispatches claims only for current tenant reviewers without retaining addresses', async () => {
+    const repo = fakeRepository([
+      intent({
+        sourceEventName: 'INSURANCE_CLAIM_OPENED',
+        ruleKey: 'insurance.claim-opened',
+        templateKey: 'insurance.claim-opened.in-app',
+        subjectType: 'InsuranceClaim',
+        contextData: { assetId: 'AST-SEED-1' },
+      }),
+    ]);
+    const recipients = port(async () => ({
+      recipients: [
+        { userId: 'USR_A', role: 'UNION_ADMIN', email: 'local@example.test' },
+        { userId: 'USR_B', role: 'DRIVER', email: null },
+      ],
+      truncated: false,
+    }));
+    const worker = new ResolutionWorker(repo.repository, recipients, options, silent());
+    await expect(worker.tick()).resolves.toBe(1);
+    expect(recipients.queries).toMatchObject([
+      {
+        organizationId: 'ORG_A',
+        fresh: true,
+        roles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+      },
+    ]);
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: [{ userId: 'USR_A', role: 'UNION_ADMIN', email: null }],
+        emailTemplate: null,
+        rule: { requiresScopedOptIn: true },
+        rendered: { actionPath: '/assets/AST-SEED-1#insurance-claims' },
+      },
+    ]);
   });
 
   it('resolves expired policies only for the owning tenant and dispatches without email', async () => {

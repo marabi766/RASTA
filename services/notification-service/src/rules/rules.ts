@@ -75,7 +75,13 @@ export type Classification = 'ROUTINE' | 'MANDATORY';
  * in the table, invisible in effect, and impossible to explain to the person
  * who set it.
  */
-export const NOTIFICATION_CATEGORIES = ['EXPIRY', 'MAINTENANCE', 'FINANCE', 'ORDERS'] as const;
+export const NOTIFICATION_CATEGORIES = [
+  'EXPIRY',
+  'MAINTENANCE',
+  'FINANCE',
+  'ORDERS',
+  'CLAIMS',
+] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 
 export interface NotificationRule<TPayload = unknown> {
@@ -85,8 +91,12 @@ export interface NotificationRule<TPayload = unknown> {
   readonly topic: SourceTopic;
   /** When set, validate the producer, aggregate and stream against the payload. */
   readonly subjectProducer?: string;
-  /** Required source identifiers when the public subject differs from the aggregate. */
-  sourceIdentity?(payload: TPayload): { aggregateId: string; streamKey: string };
+  /** Required stream identity for rules with strict source checks. */
+  sourceIdentity?(payload: TPayload): {
+    aggregateId: string;
+    streamKey: string;
+    requireSequence?: boolean;
+  };
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
   matches?(payload: TPayload): boolean;
@@ -105,6 +115,8 @@ export interface NotificationRule<TPayload = unknown> {
   readonly classification: Classification;
   /** Layer 3 of the preference ladder. See `NotificationCategory`. */
   readonly category: NotificationCategory;
+  /** Sensitive notices require rule or category consent and fresh membership. */
+  readonly requiresScopedOptIn?: boolean;
   /**
    * Channels a `MANDATORY` rule delivers on whatever the person prefers.
    *
@@ -153,6 +165,18 @@ const insuranceExpiredPayload = z.object({
   validTo: recordedDateSchema,
 });
 
+const insuranceClaimOpenedPayload = z.object({
+  assetId: assetIdSchema,
+  organizationId: organizationIdSchema,
+  claimId: prefixedIdSchema(ID_PREFIXES.insuranceClaim),
+  policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
+  incidentAt: z.iso.datetime(),
+  claimedAmountMinor: z
+    .string()
+    .regex(/^\d{1,30}$/)
+    .nullable(),
+});
+
 const inspectionExpiringPayload = z
   .object({
     assetId: assetIdSchema,
@@ -198,7 +222,7 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 5;
+export const TEMPLATE_CATALOGUE_VERSION = 6;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
@@ -281,6 +305,42 @@ export const INSURANCE_EXPIRED_RULE: NotificationRule<z.infer<typeof insuranceEx
   mandatoryChannels: [],
   recipientRoles: ASSET_WARNING_RECIPIENTS,
   template: insuranceExpiredTemplate,
+};
+
+export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimOpenedPayload>
+> = {
+  ruleKey: 'insurance.claim-opened',
+  eventName: 'INSURANCE_CLAIM_OPENED',
+  eventVersion: 1,
+  subjectProducer: 'asset-service',
+  topic: SOURCE_TOPICS.insurance,
+  payloadSchema: insuranceClaimOpenedPayload,
+  organizationId: (payload) => payload.organizationId,
+  subjectType: 'InsuranceClaim',
+  subjectId: (payload) => payload.claimId,
+  sourceIdentity: ({ claimId }) => ({
+    aggregateId: claimId,
+    streamKey: claimId,
+    requireSequence: true,
+  }),
+  dedupeBucket: () => 'opened',
+  contextAllowlist: ['assetId'],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'CLAIMS',
+  mandatoryChannels: [],
+  requiresScopedOptIn: true,
+  // Match the asset service's start-review guard, not the policy expiry audience.
+  recipientRoles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+  template: {
+    key: 'insurance.claim-opened.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'پروندهٔ خسارت جدید',
+    body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+    requiredVariables: ['assetId'],
+    actionPath: '/assets/{{assetId}}#insurance-claims',
+  },
 };
 
 export const INSPECTION_EXPIRING_RULE: NotificationRule<z.infer<typeof inspectionExpiringPayload>> =
@@ -1135,6 +1195,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
 >([
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
+  [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
@@ -1188,7 +1249,8 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
         (financeEnabled && rule.category === 'FINANCE') ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
-          event === INSURANCE_EXPIRED_RULE.eventName) &&
+          event === INSURANCE_EXPIRED_RULE.eventName ||
+          event === INSURANCE_CLAIM_OPENED_RULE.eventName) &&
           profile.modules.includes('insurance')),
     ),
   );
