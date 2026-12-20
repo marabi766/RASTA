@@ -1371,6 +1371,7 @@ describe('exact purchase lookup', () => {
     });
     const html = await render({ ...query, ...grantDates });
     expect(html).toContain('جست‌وجوی امتیاز خرید');
+    expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
     expect(html).toMatch(/<label[^>]*id="order-label"[^>]*>شناسهٔ سفارش<\/label>/);
     expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"[^>]*aria-labelledby="order-label"/);
     const form = new FormData();

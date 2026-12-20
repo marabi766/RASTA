@@ -391,6 +391,47 @@ export async function lookupPurchase(session: WebSession, orderId: unknown): Pro
   return readPurchaseLookup(session, { orderId: parsed.data });
 }
 
+const statementTotals = z
+  .strictObject({
+    originalPoints: z.string().regex(/^[1-9][0-9]*$/, { abort: true }),
+    compensationPoints: z.string().regex(/^(0|-[1-9][0-9]*)$/, { abort: true }),
+    netPoints: z.string().regex(/^(0|[1-9][0-9]*)$/, { abort: true }),
+  })
+  .refine(({ originalPoints, compensationPoints, netPoints }) => {
+    return BigInt(originalPoints) + BigInt(compensationPoints) === BigInt(netPoints);
+  });
+
+export type PurchaseStatementResult =
+  | { kind: 'found'; totals: z.infer<typeof statementTotals> }
+  | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
+
+export function purchaseStatementsEnabled(session: WebSession): boolean {
+  return rewardOwner(session) !== null && moduleEnabled('parts');
+}
+
+export async function lookupPurchaseStatement(
+  session: WebSession,
+  orderId: unknown,
+): Promise<PurchaseStatementResult> {
+  if (!purchaseStatementsEnabled(session)) return { kind: 'forbidden' };
+  const parsed = purchaseOrderId.safeParse(orderId);
+  if (!parsed.success) return { kind: 'invalid' };
+  // The personal endpoint derives both owner keys from the authenticated request.
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/statement',
+    idempotency: 'NONE',
+    body: { orderId: parsed.data },
+    schema: z.strictObject({ source: z.literal('FIXTURE'), statement: statementTotals.nullable() }),
+    mapping: { paths: {}, fallback: 'دریافت صورت‌حساب امتیاز خرید انجام نشد.' },
+  });
+  if (reply.kind === 'FORBIDDEN') return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  return reply.data.statement
+    ? { kind: 'found', totals: reply.data.statement }
+    : { kind: 'missing' };
+}
+
 export async function recheckPurchase(
   session: WebSession,
   token: unknown,
