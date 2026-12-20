@@ -475,14 +475,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
   }
 
   it('restricts replayable settlement status to the evaluated buyer and withholds ambiguous coverage', async () => {
-    await check('PARTIALLY_REVERSED', async (tx) => {
+    await check('SETTLED', async (tx) => {
       const read = (
         userId = 'member-a',
         organizationId = buyer,
         grantId = rewardIds[0]!,
       ): ReturnType<typeof readOwnedPurchaseReversal> =>
         asActor({ organizationId, userId }, () => readOwnedPurchaseReversal(tx, grantId, order));
-      await applied(tx, 1n, 0n);
       await tx.$executeRaw`
         INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
         VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN')
@@ -493,6 +492,20 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
         VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
                 ARRAY['global'], 'member-a')
+      `;
+      const beforePending = await writes(tx);
+      const pending = { status: 'PENDING', hasPendingCase: true };
+      expect(await read()).toStrictEqual(pending);
+      expect(await read()).toStrictEqual(pending);
+      expect(await read('member-b')).toBeNull();
+      expect(await read('member-a', foreign)).toBeNull();
+      expect(await read('member-a', buyer, rewardIds[1])).toBeNull();
+      expect(await writes(tx)).toBe(beforePending);
+
+      await applied(tx, 1n, 0n);
+      await tx.$executeRaw`
+        UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
+        WHERE organization_id = ${buyer} AND id = ${transaction}
       `;
       const before = await writes(tx);
       const partial = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };

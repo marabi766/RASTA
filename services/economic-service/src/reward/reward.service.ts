@@ -75,7 +75,7 @@ export interface OutstandingPurchase extends RewardOwner {
 }
 export type PurchaseLookup = RewardOwner &
   (
-    | { grantId: string }
+    | { grantId: string; reversal?: PurchaseReversal }
     | { grantId: null; evaluation?: 'NO_RULE' }
     | {
         grantId: null;
@@ -1567,7 +1567,7 @@ export class RewardService {
         const anchor = await tx.reward.findFirst({
           where: { ...source, userId: scope.userId },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          select: purchaseIdentity,
+          select: { ...purchaseIdentity, ruleId: true },
         });
         if (anchor) {
           const matches =
@@ -1575,20 +1575,26 @@ export class RewardService {
             anchor.userId === scope.userId &&
             anchor.triggerEvent === PURCHASE_TRIGGER &&
             anchor.sourceReference === orderId;
-          return matches ? { ...scope, grantId: anchor.id } : missing;
+          if (!matches) return missing;
         }
 
-        const evaluation =
+        const candidate =
           decision ??
           (await tx.rewardSourceEvaluation.findFirst({
             where: { ...evaluationScope, sourceReference: orderId },
             select: purchaseEvaluation,
           }));
-        if (
-          !evaluation ||
-          !matchesPurchaseEvaluation(evaluation, scope, orderId) ||
-          (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED')
-        )
+        const evaluation =
+          candidate && matchesPurchaseEvaluation(candidate, scope, orderId) ? candidate : undefined;
+        if (anchor) {
+          // A legacy grant still opens detail, but cannot inherit a sibling's reversal.
+          const matched =
+            evaluation?.outcome === 'EVALUATED' &&
+            frozenPurchaseRules(evaluation.ruleIds)?.has(anchor.ruleId);
+          const reversal = matched ? await readOwnedPurchaseReversal(tx, anchor.id, orderId) : null;
+          return { ...scope, grantId: anchor.id, ...(reversal && { reversal }) };
+        }
+        if (!evaluation || (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED'))
           return missing;
         if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
         // No grant in this snapshot, so every distinct frozen rule is outstanding.
