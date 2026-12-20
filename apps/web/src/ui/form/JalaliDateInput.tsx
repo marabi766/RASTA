@@ -108,6 +108,19 @@ function JalaliControl({
     control.current?.setCustomValidity(error);
   }, [error]);
 
+  useEffect(() => {
+    const panel = calendar.current;
+    if (!panel || !showCalendar) return;
+    function dismiss(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || !panel?.open || event.defaultPrevented) return;
+      event.preventDefault();
+      panel.open = false;
+      toggle.current?.focus();
+    }
+    panel.addEventListener('keydown', dismiss);
+    return () => panel.removeEventListener('keydown', dismiss);
+  }, [showCalendar, disabled, readOnly]);
+
   function selectDate(date: string) {
     setValue(date);
     if (calendar.current) calendar.current.open = false;
@@ -143,12 +156,6 @@ function JalaliControl({
           ref={calendar}
           className="text-sm"
           onToggle={(event) => setShowCalendar(event.currentTarget.open)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Escape' || !calendar.current?.open) return;
-            event.preventDefault();
-            calendar.current.open = false;
-            toggle.current?.focus();
-          }}
         >
           <summary
             ref={toggle}
@@ -174,6 +181,7 @@ function CalendarFields({
   withTime: boolean;
   onSelect: (date: string) => void;
 }) {
+  const calendarId = useId();
   const [todayYear, todayMonth, todayDay] = currentJalaliDate();
   const parsed = canonicalDateInput(value, withTime) ? splitJalaliInput(value) : null;
   const [year, setYear] = useState(parsed?.[0] ?? todayYear);
@@ -192,9 +200,10 @@ function CalendarFields({
     <fieldset className="mt-2 rounded-lg border border-border bg-surface-raised p-3">
       <legend className="px-1 font-medium">تقویم شمسی</legend>
       <div className="grid grid-cols-3 gap-2">
-        <label className="flex min-w-0 flex-col gap-1">
+        <label htmlFor={calendarId + '-year'} className="flex min-w-0 flex-col gap-1">
           سال
           <select
+            id={calendarId + '-year'}
             value={year}
             onChange={(event) => setYear(Number(event.target.value))}
             className={controlClassName}
@@ -206,9 +215,10 @@ function CalendarFields({
             ))}
           </select>
         </label>
-        <label className="flex min-w-0 flex-col gap-1">
+        <label htmlFor={calendarId + '-month'} className="flex min-w-0 flex-col gap-1">
           ماه
           <select
+            id={calendarId + '-month'}
             value={month}
             onChange={(event) => setMonth(Number(event.target.value))}
             className={controlClassName}
@@ -220,9 +230,10 @@ function CalendarFields({
             ))}
           </select>
         </label>
-        <label className="flex min-w-0 flex-col gap-1">
+        <label htmlFor={calendarId + '-day'} className="flex min-w-0 flex-col gap-1">
           روز
           <select
+            id={calendarId + '-day'}
             value={Math.min(day, lastDay)}
             onChange={(event) => setDay(Number(event.target.value))}
             className={controlClassName}
@@ -236,9 +247,11 @@ function CalendarFields({
         </label>
       </div>
       {withTime ? (
-        <label className="mt-2 flex flex-col gap-1">
+        <label htmlFor={calendarId + '-time'} className="mt-2 flex flex-col gap-1">
           ساعت به وقت تهران
           <input
+            id={calendarId + '-time'}
+            aria-label="ساعت به وقت تهران"
             className={controlClassName}
             dir="ltr"
             autoComplete="off"

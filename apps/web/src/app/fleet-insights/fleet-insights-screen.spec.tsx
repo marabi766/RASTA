@@ -10,6 +10,12 @@ const RANGE: FleetInsightsRange = {
   window: { from: '2026-11-12T20:30:00.000Z', to: '2026-11-18T20:30:00.000Z' },
 };
 const CONTEXT = 'current-tenant';
+it('associates the two date labels with distinct controls', () => {
+  render(<FleetInsightsScreen context={CONTEXT} range={RANGE} result={null} />);
+  expect(screen.getByLabelText('از تاریخ')).toHaveAttribute('id', 'fleet-start');
+  expect(screen.getByLabelText('تا تاریخ')).toHaveAttribute('id', 'fleet-end');
+});
+
 const DATA: FleetInsights = {
   organizationId: 'ORG_1',
   ...RANGE.window,

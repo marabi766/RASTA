@@ -102,4 +102,20 @@ describe('JalaliDateInput', () => {
     await waitFor(() => expect(screen.getByLabelText('ماه')).toBeVisible());
     expect(await axe(container)).toHaveNoViolations();
   });
+  it('labels all calendar controls and returns focus to the opener on Escape', async () => {
+    renderInDirection(form('datetime-local', '2026-09-18T09:30'), 'rtl');
+    const opener = screen.getByText('انتخاب از تقویم شمسی');
+    const panel = opener.closest('details')!;
+    panel.open = true;
+    const month = await screen.findByLabelText('ماه');
+    for (const title of ['سال', 'ماه', 'روز', 'ساعت به وقت تهران']) {
+      const label = screen.getByText(title, { selector: 'label' });
+      expect(label).toHaveAttribute('for', screen.getByLabelText(title).id);
+    }
+    month.focus();
+    fireEvent.keyDown(month, { key: 'Escape' });
+    expect(panel.open).toBe(false);
+    expect(opener).toHaveFocus();
+    expect(submitted()).toBe('2026-09-18T09:30');
+  });
 });
