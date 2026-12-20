@@ -10,6 +10,7 @@ import {
   issuanceReversalScope,
   IssuanceReversalSimulation,
   parseIssuanceEvidence,
+  type ResolveRevocation,
 } from './issuance-reversal-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
@@ -54,9 +55,6 @@ interface Award {
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
 const issuanceDelivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
-const ownerBeneficiary = z.object({
-  beneficiaryUserId: issuanceReversalScope.shape.beneficiaryUserId,
-});
 export const issuanceStatementRequest = issuanceReversalScope.pick({ issuanceId: true });
 export const issuanceHistoryDefaultLimit = 25;
 export const issuanceHistoryMaxLimit = 100;
@@ -152,11 +150,18 @@ export class IssuancePostingFixtureStore {
 
   /** No await between checking for a concurrent posting and retaining the
    * revocation or offsetting its frozen award. Neither path touches capacity. */
+  readonly #resolveRevocation: ResolveRevocation = (record) => {
+    const award = this.awardsByOrganization.get(record.organizationId)?.get(record.issuanceId);
+    return award ? award.reversal : this.retain(record);
+  };
+
   deliverRevocation(input: unknown, asOf: Date): DeliveryResult {
-    return IssuanceReversalSimulation.deliverRevocation(this.owner, input, asOf, (record) => {
-      const award = this.awardsByOrganization.get(record.organizationId)?.get(record.issuanceId);
-      return award ? award.reversal : this.retain(record);
-    });
+    return IssuanceReversalSimulation.deliverRevocation(
+      this.owner,
+      input,
+      asOf,
+      this.#resolveRevocation,
+    );
   }
 
   /** All deliveries for one award share its offset, independent of period usage. */
@@ -325,25 +330,20 @@ export class IssuancePostingFixtureStore {
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!key || !Number.isFinite(cutoff) || !canAccessPurchaseReservation(key.organizationId))
       return conflict;
-    const { organizationId, issuanceId } = key;
+    const { organizationId } = key;
     if (!this.resolveFixture || !this.canAccess(organizationId))
       return { status: 'REFUSED', reason: 'DISABLED' };
 
-    let record: ReturnType<typeof parseIssuanceEvidence>;
-    try {
-      const raw = await this.owner.readIssuance(organizationId, issuanceId);
-      const beneficiary = ownerBeneficiary.safeParse(raw).data;
-      if (!beneficiary) return conflict;
-      // Validate the entire original response, including unexpected fields.
-      record = parseIssuanceEvidence(raw, { ...key, ...beneficiary }, cutoff);
-    } catch {
-      return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
-    }
-    if (!record || !this.canAccess(organizationId)) return conflict;
-    if (record.status === 'REVOKED') {
-      if (!this.awardsByOrganization.get(organizationId)?.has(issuanceId)) this.retain(record);
-      return conflict;
-    }
+    const record = await IssuanceReversalSimulation.resolveDelivery(
+      this.owner,
+      key,
+      new Date(cutoff),
+      this.#resolveRevocation,
+    );
+    if (record.status === 'REFUSED') return record;
+    // A verified revocation has already been retained or applied. It can never
+    // authorize an issuance, including a replay of the compensated award.
+    if (record.status !== 'ISSUED' || !this.canAccess(organizationId)) return conflict;
 
     const issued = Object.freeze(record);
     let terms: z.infer<typeof fixtureSchema> | undefined;
