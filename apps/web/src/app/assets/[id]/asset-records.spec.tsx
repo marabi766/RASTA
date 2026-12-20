@@ -1050,6 +1050,42 @@ describe('fixture comparison', () => {
     quotes: ok({ ...comparison, coverageOverlap: true as const }),
   };
 
+  it('shows the proposed half-open period and clips each hour of overlap in Tehran time', () => {
+    const first = { ...overlapping, validTo: '2027-01-11T01:00:00Z' };
+    const last = {
+      ...overlapping,
+      id: 'INS-LAST',
+      policyNumber: 'POL-LAST',
+      validFrom: '2028-01-10T23:00:00Z',
+      validTo: '2028-01-12T00:00:00Z',
+      renewalEligible: false,
+    };
+    render(<AssetRecords {...overlapProps} policies={ok([first, last])} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    const proposed = section.getByText('دورهٔ پوشش پیشنهادی نمونه').nextElementSibling!;
+    expect(proposed.closest('dl')).toHaveAttribute('dir', 'rtl');
+    expect(Array.from(proposed.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+      new Date(comparison.window.validFrom).toISOString(),
+      new Date(comparison.window.validTo).toISOString(),
+    ]);
+    expect(proposed).toHaveTextContent(/از .*۰۳:۳۰ تا پیش از .*۰۳:۳۰ به وقت تهران/);
+    const warning = within(section.getByRole('alert'));
+    for (const [policy, start, end] of [
+      [first, comparison.window.validFrom, first.validTo],
+      [last, last.validFrom, comparison.window.validTo],
+    ] as const) {
+      const item = warning.getByText(policy.policyNumber).closest('li')!;
+      const overlap = within(item).getByText('بازهٔ هم‌پوشانی').nextElementSibling!;
+      expect(overlap).toHaveTextContent(
+        `از ${formatJalaliDateTime(start)} تا پیش از ${formatJalaliDateTime(end)} به وقت تهران`,
+      );
+      expect(overlap).toHaveTextContent('۱ ساعت');
+      expect(item).toHaveTextContent(formatJalaliDateTime(policy.validFrom));
+      expect(item).toHaveTextContent(formatJalaliDateTime(policy.validTo));
+    }
+    expect(section.queryByRole('button')).toBeNull();
+  });
+
   it('lists only overlapping active third-party periods and pins the eligible renewal', async () => {
     const future = {
       ...overlapping,
@@ -1081,9 +1117,14 @@ describe('fixture comparison', () => {
     const warning = within(screen.getByRole('alert'));
     expect(warning.getAllByRole('listitem')).toHaveLength(2);
     expect(warning.getByText(overlapping.policyNumber)).toBeVisible();
-    expect(warning.getByText(formatJalaliDateTime(overlapping.validTo))).toBeVisible();
+    const [first, last] = warning.getAllByRole('listitem');
+    expect(within(first!).getByText('بازهٔ هم‌پوشانی').nextElementSibling).toHaveTextContent(
+      /۰۳:۳۰ تا پیش از .*۰۳:۳۰:۰۰٫۰۰۱/,
+    );
     expect(warning.getByText(future.policyNumber)).toBeVisible();
-    expect(warning.getByText(formatJalaliDateTime(future.validFrom))).toBeVisible();
+    expect(within(last!).getByText('بازهٔ هم‌پوشانی').nextElementSibling).toHaveTextContent(
+      /۰۳:۲۹:۵۹٫۹۹۹ تا پیش از .*۰۳:۳۰/,
+    );
     expect(warning.getByRole('link')).toHaveAttribute(
       'href',
       `/assets/AST-TEST?renewalPolicyId=${overlapping.id}&ctx=pinned#insurance-quotes`,
@@ -1102,6 +1143,9 @@ describe('fixture comparison', () => {
     render(<AssetRecords {...overlapProps} policies={policies} />);
     const section = within(screen.getByRole('region', { name: title }));
     expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+    expect(section.getByRole('alert').querySelector('time, li')).toBeNull();
+    expect(section.queryByText(overlapping.insurerName)).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
     expect(section.queryByText(renewal.policyNumber)).toBeNull();
     expect(section.queryByRole('link')).toBeNull();
   });
@@ -1216,13 +1260,13 @@ describe('fixture comparison', () => {
       fireEvent.click(retry);
       const disclaimer = 'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
       if (kind === 'SIMULATED') {
-        expect(
-          await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` }),
-        ).toBeVisible();
+        const heading = await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` });
+        expect(heading).toBeVisible();
+        const receipt = within(heading.parentElement!);
         expect(section.getByText(disclaimer)).toBeVisible();
         expect(section.getByText(/پوشش پیشنهادی .*شخص ثالث/)).toBeVisible();
-        expect(section.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
-        expect(section.getByText(formatJalaliDateTime(terms.window.validTo))).toBeVisible();
+        expect(receipt.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
+        expect(receipt.getByText(formatJalaliDateTime(terms.window.validTo))).toBeVisible();
         expect(
           section.getByText(`حق بیمهٔ نمونه ${formatMoney(terms.offer.premiumMinor)}`),
         ).toBeVisible();
@@ -1275,7 +1319,8 @@ describe('fixture comparison', () => {
     const button = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
     expect(section.getAllByRole('button')).toHaveLength(1);
     fireEvent.click(button);
-    expect(await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف')).toBeInTheDocument();
+    const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
+    const terms = within(heading.parentElement!);
     const [assetId, renewalPolicyId, , form] = action.mock.calls.at(-1)!;
     expect(assetId).toBe(quoteLinks.assetId);
     expect(renewalPolicyId).toBeNull();
@@ -1283,10 +1328,8 @@ describe('fixture comparison', () => {
     expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
     expect(section.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
     expect(section.getByText('فرانشیز نمونه ۰ ریال')).toBeInTheDocument();
-    expect(
-      section.getByText(formatJalaliDateTime(comparison.window.validFrom)),
-    ).toBeInTheDocument();
-    expect(section.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validFrom))).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
     fireEvent.click(section.getByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' }));
     expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
