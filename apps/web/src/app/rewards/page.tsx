@@ -597,9 +597,18 @@ function PurchaseHistory({
                   : review?.evidence
                     ? `جمع امتیازهای خرید ${points(index + 1)}`
                     : 'جمع امتیازهای این خرید'}
+                {!detail && ruleFiltered && ' از قاعدهٔ انتخابی'}
               </span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
+            {detail && pending.selectedRulePoints !== undefined && (
+              <p className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>سهم قاعدهٔ انتخابی از امتیازهای ثبت‌شده</span>
+                <strong className="tabular-nums">
+                  {points(pending.selectedRulePoints)} از {points(subtotal)} امتیاز
+                </strong>
+              </p>
+            )}
             {detail && (reversal || pending.previousReversal) && (
               <ReversalStatus evidence={reversal} previous={pending.previousReversal} />
             )}
@@ -1728,6 +1737,17 @@ export default async function RewardsPage({
         ) : (
           <div className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
+            {detail && rule && (
+              <>
+                <p className="text-sm text-content-muted">
+                  جزئیات کامل این خرید در دسترس نیست. در سابقه فقط سهم قاعدهٔ انتخابی نمایش داده
+                  می‌شود.
+                </p>
+                <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
+                  بازگشت به سابقهٔ خریدها
+                </ButtonLink>
+              </>
+            )}
             <ButtonLink
               href={
                 expanded || purchases

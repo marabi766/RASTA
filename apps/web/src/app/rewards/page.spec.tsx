@@ -2072,6 +2072,7 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   for (const html of [match, tail]) {
     expect(html).toContain('فقط پاداش‌های قاعدهٔ انتخابی');
     expect(html).toContain('فقط امتیاز قاعدهٔ انتخابی برای هر خرید');
+    expect(html).toContain('جمع امتیازهای این خرید از قاعدهٔ انتخابی');
     expect(html).toContain('>۲۰</dd>');
     expect(html).toContain('>۲</dd>');
     expect(html).toContain(href(query));
@@ -2080,6 +2081,23 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
     expect(html.match(/جمع امتیازهای این خرید/g)).toHaveLength(1);
     expectNotDisclosed(html, ['private-', 'IRR', '۱۱ امتیاز', '۱۸ امتیاز', '۳۱ امتیاز']);
   }
+  // The rule was selected via sibling, but the first page links to another purchase.
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: other.points,
+    grants: [
+      {
+        ...owner,
+        id: other.id,
+        points: other.points,
+        grantedAt: other.grantedAt,
+        triggerEvent: other.triggerEvent,
+      },
+    ],
+  });
+  const firstDetail = await render({ ctx, ...selected, detail: detailToken(match) });
+  expect(firstDetail).toContain('۱۳ از ۱۳ امتیاز');
   const detail = detailToken(tail);
   const tailParams = { ...selected, cursor: other.id };
   expect(tail).toContain(href({ ...tailParams, detail }));
@@ -2097,7 +2115,8 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   });
   const full = await render({ ctx, ...tailParams, detail });
   expect(full).toContain('پاداش‌های همهٔ قواعد');
-  expect(full).toContain('۱۸ امتیاز');
+  expect(full).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱۸ امتیاز</);
+  expect(full).toMatch(/سهم قاعدهٔ انتخابی از امتیازهای ثبت‌شده.*>۷ از ۱۸ امتیاز</);
   expect(full).toContain(href(tailParams));
   const links = grantRuleLinks(full);
   expect(links).toHaveLength(2);
@@ -2387,6 +2406,7 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     );
     expect(page).toContain(link(query));
     expect(page).toContain('بازگشت به سابقهٔ خریدها');
+    expect(page).not.toContain('سهم قاعدهٔ انتخابی');
     expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
     expect(page).toContain('>۱٬۲۳۴</dd>');
     expectNotDisclosed(page, [
@@ -2721,6 +2741,48 @@ async function openFilteredPurchase(
   return { ...selection, detail };
 }
 
+it('keeps the signed rule page and retry link without a subtotal when full detail is unavailable or inconsistent', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const filters = {
+    ...query,
+    rule: ruleToken(await render(query)),
+    limit: '100',
+    cursor: rewardId(501),
+    discrepancy: 'points',
+    ...grantDates,
+  };
+  const selection = await openFilteredPurchase(filters);
+  const selected = {
+    ...owner,
+    id: purchaseGrant.id,
+    points: purchaseGrant.points,
+    triggerEvent: purchaseGrant.triggerEvent,
+    grantedAt: '2026-03-01T00:00:00.000Z',
+  };
+  const other = { ...selected, id: rewardId(8), points: 15 };
+  const posted = { ...owner, totalPoints: balance.totalPoints, grossPoints: 1215 };
+  for (const [data, status] of [
+    [{}, 503],
+    [{ ...posted, grants: [selected] }, 200],
+    [{ ...posted, grossPoints: other.points, grants: [other] }, 200],
+    [{ ...posted, grants: [selected, { ...other, organizationId: 'ORG-B' }] }, 200],
+  ] as const) {
+    answer(data, status);
+    const failed = await render(selection);
+    expect(failed).toContain('جزئیات کامل این خرید در دسترس نیست');
+    expect(purchaseFilterQuery(failed, 'تلاش دوباره')).toEqual(selection);
+    expect(purchaseFilterQuery(failed, 'بازگشت به سابقهٔ خریدها')).toEqual(filters);
+    expectNotDisclosed(failed, [
+      'جمع ناخالص امتیازهای این خرید',
+      '۱٬۲۰۰',
+      '۱٬۲۱۵',
+      'private-',
+      'ORG-B',
+    ]);
+  }
+});
+
 it('rejects substituted purchase history before reading detail or echoing the return scope', async () => {
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
@@ -2879,6 +2941,7 @@ it('filters signed purchase grants outside the initial evaluation without changi
   const restored = await render(clear);
   for (const html of [full, filtered, restored]) {
     expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱۴ امتیاز</);
+    expect(html).toMatch(/سهم قاعدهٔ انتخابی از امتیازهای ثبت‌شده.*>۱۰ از ۱۴ امتیاز</);
     expect(html).toContain('>۱٬۲۳۴</dd>');
     expectNotDisclosed(html, [
       'private-',
