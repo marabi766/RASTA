@@ -2,7 +2,7 @@
 // After building @rasta/config: node scripts/province-rollback-drill.mjs
 // Only generated builds, in a private directory. No deployment paths, inherited
 // environment, database, or live upstreams. See docs/province-profile.md.
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
@@ -198,8 +198,32 @@ function stageFixture(stage, app, slot) {
 
 /** @typedef {{selection: string, binding: import('./province-restore-drill.mjs').Binding, verify: () => void}} Bundle */
 
-/** @param {string} root @param {string} slot @param {string[]} modules @returns {Promise<Bundle>} */
-async function assemble(root, slot, modules) {
+/** Resolve the checkout independently of the snapshot and the runner's cwd.
+ * @returns {string} */
+function checkoutRevision() {
+  const revision = execFileSync(
+    'git',
+    ['--no-replace-objects', 'rev-parse', '--verify', 'HEAD^{commit}'],
+    {
+      cwd: new URL('../', import.meta.url),
+      env: {
+        GIT_DIR: '.git',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_NO_LAZY_FETCH: '1',
+        GIT_ALLOW_PROTOCOL: '',
+      },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: TIMEOUT_MS,
+    },
+  ).trim();
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error();
+  return revision;
+}
+
+/** @param {string} root @param {string} slot @param {string[]} modules @param {string} revision @returns {Promise<Bundle>} */
+async function assemble(root, slot, modules, revision) {
   const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
   const env = { RASTA_PROVINCE_PROFILE: profile };
   const selection = await prepareBundle(env);
@@ -207,6 +231,7 @@ async function assemble(root, slot, modules) {
   const apps = deploymentApps(selection.plan.services);
   const stage = join(root, slot + '-stage');
   for (const app of apps) stageFixture(stage, app, slot);
+  put(join(stage, GATEWAY, 'dist/revision.txt'), revision);
   const pin = deploymentDigest(stage, apps, selection.digest);
   const output = join(root, slot);
   const built = spawnSync(
@@ -227,8 +252,8 @@ async function assemble(root, slot, modules) {
     }),
   );
   return {
-    selection: JSON.stringify({ slot, profile, pin }),
-    binding: { pin, profileDigest: selection.digest },
+    selection: JSON.stringify({ slot, profile, pin, revision }),
+    binding: { pin, profileDigest: selection.digest, revision },
     verify() {
       if (
         deploymentDigest(runtime, apps, selection.digest) !== pin ||
@@ -258,8 +283,8 @@ function routeChecks(enabled, disabled, data) {
  * digest of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario} [scenario]
- * @param {{bundle: import('./province-restore-drill.mjs').Bundle, drill: import('./province-restore-drill.mjs').Drill & {startFresh: () => Promise<void>}, unhealthyRestoredRoute?: boolean}} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: {pin: string, profileDigest: string, databases: string[]}}>}
+ * @param {{restore: (binding: import('./province-restore-drill.mjs').Binding) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: import('./province-restore-drill.mjs').Binding & {databases: string[]}}>}
  */
 export async function rollbackProvinceDrill(onSelection, scenario = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
@@ -267,16 +292,16 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
   try {
     const active = join(root, 'active.json');
     const data = join(root, FIXTURE);
-    const previous = await assemble(root, 'previous', PREVIOUS);
-    const candidate = await assemble(root, 'candidate', [...PREVIOUS, 'rewards']);
+    const revision = checkoutRevision();
+    const previous = await assemble(root, 'previous', PREVIOUS, revision);
+    const candidate = await assemble(root, 'candidate', [...PREVIOUS, 'rewards'], revision);
 
     phase = 'restore';
     let restored;
     if (recovery !== undefined) {
       if (scenario !== '503' && scenario !== 'misrouted') throw new Error();
       previous.verify();
-      const { restoreProvinceFixtures } = await import('./province-restore-drill.mjs');
-      restored = await restoreProvinceFixtures(recovery.bundle, recovery.drill, previous.binding);
+      restored = await recovery.restore(previous.binding);
     }
     const seed = restored ? Buffer.from(restored.markerDigest, 'hex') : SEED;
     writeFileSync(data, seed, { flag: 'wx' });
@@ -367,6 +392,7 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       phase = 'recovery verification';
       await restored.recheck();
       previous.verify();
+      if (checkoutRevision() !== revision) throw new Error();
       if (readFileSync(active, 'utf8') !== previous.selection || !readFileSync(data).equals(seed))
         throw new Error();
     }
