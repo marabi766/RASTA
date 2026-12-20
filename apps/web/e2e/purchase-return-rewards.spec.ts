@@ -411,14 +411,12 @@ async function prepareReceipt(
   return { endpoint, receipt, command, shipment };
 }
 
-async function resolveFirst(
+const returnScope = (
   buyer: LiveSession,
   supplier: LiveSession,
-  paid: Purchase,
-  posted: PurchaseDetail,
-): Promise<{ id: string; replayApplication: () => Promise<void> }> {
-  const { orderId, orderLineId, productId } = paid;
-  const scope = z.object({
+  { orderId, orderLineId, productId }: Purchase,
+) =>
+  z.object({
     orderId: z.literal(orderId),
     buyerOrganizationId: z.literal(buyer.organizationId),
     supplierOrganizationId: z.literal(supplier.organizationId),
@@ -430,6 +428,39 @@ async function resolveFirst(
       }),
     ]),
   });
+
+async function waitForReturnStatus(
+  buyer: LiveSession,
+  supplier: LiveSession,
+  paid: Purchase,
+  id: string,
+  shipmentId: string,
+  status: 'RECEIVED' | 'RESOLVED',
+): Promise<void> {
+  const request = returnScope(buyer, supplier, paid).extend({
+    id: z.literal(id),
+    status: z.string(),
+    returnShipmentId: z.string().nullish(),
+  });
+  await expect
+    .poll(
+      async () => {
+        const detail = await fixtureApi(buyer, `/v1/returns/${id}`, request);
+        return detail.status === status && detail.returnShipmentId === shipmentId;
+      },
+      { timeout: 30_000, message: `Marketplace must confirm ${status} for this shipment` },
+    )
+    .toBe(true);
+}
+
+async function resolveFirst(
+  buyer: LiveSession,
+  supplier: LiveSession,
+  paid: Purchase,
+  posted: PurchaseDetail,
+): Promise<{ id: string; replayApplication: () => Promise<void> }> {
+  const { orderId, orderLineId } = paid;
+  const scope = returnScope(buyer, supplier, paid);
   const application = {
     body: { reason: 'آسیب به یک واحد کالا در حمل', lines: [{ orderLineId, quantity: 1 }] },
     key: randomUUID(),
@@ -485,19 +516,7 @@ async function resolveFirst(
       key: randomUUID(),
     },
   );
-  await expect
-    .poll(
-      async () => {
-        const detail = await fixtureApi(
-          buyer,
-          `/v1/returns/${id}`,
-          request.extend({ status: z.string(), returnShipmentId: z.string().nullish() }),
-        );
-        return detail.status === 'RESOLVED' && detail.returnShipmentId === shipment.id;
-      },
-      { timeout: 30_000, message: 'Marketplace must confirm resolution of this shipment' },
-    )
-    .toBe(true);
+  await waitForReturnStatus(buyer, supplier, paid, id, shipment.id, 'RESOLVED');
   return {
     id,
     replayApplication: async () => {
@@ -568,6 +587,70 @@ async function creditedFixture(
   return outcome.grossMinor;
 }
 
+async function reopenCreditedOrder(
+  buyerPage: Page,
+  supplierPage: Page,
+  paid: Purchase,
+  creditedId: string,
+  pendingId?: string,
+): Promise<void> {
+  const summaryLabel = 'خلاصهٔ اعتبار بازگشت‌های سفارش';
+  const remaining = BigInt(purchaseMinor) - BigInt(refundMinor);
+  for (const page of [buyerPage, supplierPage]) {
+    await page.goto(`/orders/${paid.orderId}`);
+    const panel = page.getByRole('region', { name: 'بازگشت کالا', exact: true });
+    const list = panel.getByRole('list', { name: 'درخواست‌های بازگشت این سفارش' });
+    const rows = list.getByRole('listitem');
+    const row = (id: string) => rows.filter({ has: page.locator(`a[href^="/returns/${id}?"]`) });
+    await expect(list).toBeVisible();
+    await expect(rows).toHaveCount(pendingId ? 2 : 1);
+    const credited = row(creditedId);
+    await expect(credited).toContainText('تکلیف کالا تعیین شد');
+    if (pendingId) {
+      const pending = row(pendingId);
+      await expect(pending).toContainText('کالا دریافت شد، در انتظار بازرسی');
+      await expect(pending).not.toContainText(/ریال|مبلغ اعتبار|کیف پول خریدار/);
+    }
+
+    const summary = page.getByLabel(summaryLabel, { exact: true });
+    if (page === supplierPage) {
+      await expect(summary).toHaveCount(0);
+      await expect(page.getByRole('region', { name: 'وضعیت تراکنش' })).toHaveCount(0);
+      await expect(page.locator(`a[href^="/settlements/${paid.settlementId}?"]`)).toHaveCount(0);
+      await expect(panel.locator('a[href^="/settlements/"]')).toHaveCount(0);
+      await expect(panel).not.toContainText(/ریال|بازپرداخت|اعتبار|کیف پول خریدار|ماندهٔ سفارش/);
+      continue;
+    }
+
+    await expect(summary).toBeVisible();
+    await expect(summary.locator('dt')).toHaveText([
+      'مبلغ اولیهٔ سفارش',
+      'مجموع اعتبار بازگشت در کیف پول خریدار',
+      'ماندهٔ سفارش پس از کسر اعتبار بازگشت',
+    ]);
+    await expect(summary.locator('dd')).toHaveText(
+      [purchaseMinor, refundMinor, remaining.toString()].map((value) => formatMoney(value, IRR)),
+    );
+    await expect(panel.locator('a[href^="/settlements/"]')).toHaveCount(1);
+    const creditLink = credited.getByRole('link', { name: 'مشاهدهٔ اعتبار در تسویه' });
+    await expect(creditLink).toBeVisible();
+    const destination = await creditLink.evaluate((link: HTMLAnchorElement) => {
+      const url = new URL(link.href);
+      return { path: url.pathname, returnIds: url.searchParams.getAll('returnId') };
+    });
+    expect(destination).toEqual({
+      path: `/settlements/${paid.settlementId}`,
+      returnIds: [creditedId],
+    });
+    await expect(credited.getByText(/مبلغ اعتبار/).locator('bdi')).toHaveText(
+      formatMoney(refundMinor, IRR),
+    );
+    if (pendingId) {
+      await expect(panel).toContainText('درخواست‌های در انتظار تصمیم در این محاسبه نمی‌آیند.');
+    }
+  }
+}
+
 async function exerciseReturn({
   page,
   browser,
@@ -616,6 +699,7 @@ async function exerciseReturn({
     const applied = verifySingleRefund(paid, id);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await replayApplication();
+    expect(verifySingleRefund(paid, id)).toEqual(applied);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     const fixture = await creditedFixture(page, buyer, supplier, paid, id);
     await lookup(page, buyer, orderId);
@@ -624,7 +708,8 @@ async function exerciseReturn({
 
     const run = randomUUID().slice(0, 8);
     const reason = `آسیب به یک واحد کالا در حمل — آزمون ${run}`;
-    await page.goto(`/orders/${orderId}`);
+    await reopenCreditedOrder(page, supplierPage, paid, id);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     const form = page.getByRole('form', { name: 'درخواست بازگشت کالا' });
     await form.getByLabel('دلیل بازگشت').fill(reason);
     await form.locator(`[name="quantity.${orderLineId}"]`).fill('۱');
@@ -660,12 +745,14 @@ async function exerciseReturn({
     await noRefund(buyer, supplier, paid, returnRequestId);
     const stored = await fixtureApi(supplier, `/v1/return-shipments/${shipment.id}`, receipt);
     expect(stored).toEqual(first);
+    await waitForReturnStatus(buyer, supplier, paid, returnRequestId, shipment.id, 'RECEIVED');
     await page.goto(path);
     await expect(page.getByRole('region', { name: 'جابه‌جایی و بازرسی کالا' })).toContainText(
       'دریافت‌شده، در انتظار بازرسی',
     );
     await expect(page.getByText(/برای این بازگشت به کیف پول خریدار برگشت/)).toHaveCount(0);
     expect(await creditedFixture(page, buyer, supplier, paid, id)).toEqual(fixture);
+    await reopenCreditedOrder(page, supplierPage, paid, id, returnRequestId);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await lookup(page, buyer, orderId);
     await expectPurchaseDetail(page, paid, posted);
