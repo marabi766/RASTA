@@ -221,6 +221,7 @@ describe('notification dedupe window', () => {
       const b = refundEvents('org-b', 'PAY_1');
       const c = refundEvents('org-c', 'PAY_1');
       const d = refundEvents('org-d', 'PAY_1');
+      const e = refundEvents('org-e', 'PAY_1');
       for (const event of [
         a.capture,
         a.declined,
@@ -230,6 +231,10 @@ describe('notification dedupe window', () => {
         d.escalated,
         d.refundNotReached,
         { ...d.escalated, eventId: ulid(), streamSeq: 3 },
+        e.pending,
+        e.refundNotReached,
+        // Same detection time and retention window, different refund attempt.
+        { ...e.pending, eventId: ulid(), streamSeq: 3 },
       ]) {
         await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
@@ -284,6 +289,15 @@ describe('notification dedupe window', () => {
           { resolution: 'REFUND_NOT_REACHED' },
         ],
         ['org-d', 'payment.reconciliation-escalated', 'PENDING', null, { kind: 'REFUND' }],
+        ['org-e', 'payment.refund-unreconciled', 'PENDING', null, {}],
+        [
+          'org-e',
+          'payment.reconciliation-resolved',
+          'PENDING',
+          null,
+          { resolution: 'REFUND_NOT_REACHED' },
+        ],
+        ['org-e', 'payment.refund-unreconciled', 'PENDING', null, {}],
         [
           'org-a',
           'payment.reconciliation-escalated',

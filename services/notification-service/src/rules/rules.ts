@@ -385,6 +385,9 @@ const captureUnreconciledPayload = simulatedPaymentPayload.extend({
   providerRefund: z.enum(['DECLINED', 'UNKNOWN']),
   detectedAt: z.iso.datetime(),
 });
+const refundUnreconciledPayload = simulatedPaymentPayload.extend({
+  detectedAt: z.iso.datetime(),
+});
 const refundedPayload = simulatedPaymentPayload.extend({
   reversalJournalId: paymentIdentifier,
   refundedAt: z.iso.datetime(),
@@ -493,13 +496,16 @@ export const PAYMENT_CAPTURE_UNRECONCILED_RULE: NotificationRule<
 };
 
 export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<
-  z.infer<typeof simulatedPaymentPayload>
+  z.infer<typeof refundUnreconciledPayload>
 > = {
   ...paymentScope,
   ruleKey: 'payment.refund-unreconciled',
   eventName: 'PAYMENT_REFUND_UNRECONCILED',
-  payloadSchema: simulatedPaymentPayload,
-  dedupeBucket: () => 'pending',
+  payloadSchema: refundUnreconciledPayload,
+  // REFUND_NOT_REACHED retires only the previous attempt. A later one can
+  // share its detection time, so use that time only for unsequenced events.
+  dedupeBucket: ({ detectedAt }, streamSeq) =>
+    streamSeq === undefined ? detectedAt : `attempt:${streamSeq}`,
   severity: 'WARNING',
   template: {
     ...walletTemplate,

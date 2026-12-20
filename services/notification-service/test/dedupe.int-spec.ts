@@ -154,6 +154,59 @@ describe('semantic deduplication against PostgreSQL', () => {
     },
   );
 
+  it('reopens the refund warning once for a new attempt within retention', async () => {
+    const organizationId = organization();
+    const admin = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };
+    const other = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const inbox = new InAppRepository(
+      w.prisma,
+      { enqueue: jest.fn() } as unknown as EventPublisher,
+      rules,
+    );
+    const warnings = (userId: string) =>
+      asUser(organizationId, userId, async () => {
+        const page = await inbox.listPage({
+          actor: { organizationId, userId },
+          now: new Date(),
+          limit: 2,
+          ruleKey: 'payment.refund-unreconciled',
+        });
+        return page.rows.map((row) => row.id);
+      });
+
+    const { pending, refundNotReached } = refundEvents(organizationId, 'PAY_' + ulid());
+    current.recipients.answers.set(organizationId, [admin, other]);
+    await deliver(current, pending, SOURCE_TOPICS.economic);
+    await current.worker.tick();
+    const first = await warnings(admin.userId);
+    const untouched = await warnings(other.userId);
+    expect(first).toHaveLength(1);
+    expect(untouched).toHaveLength(1);
+
+    current.recipients.answers.set(organizationId, [admin]);
+    await deliver(current, refundNotReached, SOURCE_TOPICS.economic);
+    await current.worker.tick();
+    expect(await warnings(admin.userId)).toEqual([]);
+
+    const next = { ...pending, streamSeq: 3, eventId: ulid() };
+    await deliver(current, next, SOURCE_TOPICS.economic);
+    for (const replay of [next, { ...next, eventId: ulid() }]) {
+      await expect(deliver(current, replay, SOURCE_TOPICS.economic + '.retry')).resolves.toBe(
+        'SKIPPED',
+      );
+    }
+    await current.worker.tick();
+    const active = await warnings(admin.userId);
+    expect(active).toHaveLength(1);
+    expect(active).not.toEqual(first);
+    expect(await warnings(other.userId)).toEqual(untouched);
+    expect((await rowsFor(w.prisma, organizationId)).inApp).toHaveLength(4);
+  });
+
   it.each([
     ['declined', 'pending', 'payment.refund-failed'],
     ['refunded', 'pending', 'payment.refunded'],
