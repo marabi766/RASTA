@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -6,7 +7,12 @@ import { INVENTORY_COMMANDS } from '@/lib/inventory-commands';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { fetchShipment, fetchShipmentTracking, matchesShipmentRequest } from '@/server/inventory';
+import {
+  fetchShipment,
+  fetchShipmentTracking,
+  matchesShipmentRequest,
+  type ShipmentSummary,
+} from '@/server/inventory';
 import {
   inventoryCallerOf,
   isConsigneeOnly,
@@ -14,14 +20,18 @@ import {
   shipmentMovesFor,
 } from '@/server/inventory-commands';
 import { mintInventorySubmission } from '@/server/inventory-replay';
+import { fetchOrder } from '@/server/orders';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
+import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
+import type { WebSession } from '@/server/session';
+import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
 import { ShipmentScreen } from './ShipmentScreen';
-import { pageContext, pageParams } from '@/server/page-context';
-import { actingScope } from '@/server/session-organization';
 
 /**
  * The `/inventory/shipments/[id]` route — one shipment and its tracking
@@ -40,19 +50,43 @@ import { actingScope } from '@/server/session-organization';
  */
 export const dynamic = 'force-dynamic';
 
+// A shipment reference is supplied by the origin. Only marketplace can establish
+// the order's parties, and only the order page decides whether receipt is available.
+async function matchesRecipientOrder(
+  session: WebSession,
+  shipment: ShipmentSummary,
+): Promise<boolean> {
+  const { orderReference, organizationId, consigneeOrganizationId } = shipment;
+  if (
+    !orderReference ||
+    !RETURN_ORDER_ID_PATTERN.test(orderReference) ||
+    !provincePageEnabled('/orders')
+  ) {
+    return false;
+  }
+  const order = await fetchOrder(session, orderReference);
+  return (
+    order.kind === 'OK' &&
+    order.data.id === orderReference &&
+    order.data.buyerOrganizationId === consigneeOrganizationId &&
+    order.data.supplierOrganizationId === organizationId
+  );
+}
+
 export default async function ShipmentPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const { id } = await params;
   const href = `/inventory/shipments/${encodeURIComponent(id)}`;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(href)}`);
 
-  const flash = (await pageParams(session, searchParams))[FLASH_PARAM];
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  const flash = query[FLASH_PARAM];
   const notice = readFlash(
     session,
     typeof flash === 'string' ? flash : undefined,
@@ -60,16 +94,18 @@ export default async function ShipmentPage({
     INVENTORY_COMMANDS,
   );
 
-  const detail = await fetchShipment(session, id);
+  const detail =
+    kind === 'rejected' ? ({ kind: 'NOT_FOUND' } as const) : await fetchShipment(session, id);
   const shipment =
     detail.kind === 'OK' && !matchesShipmentRequest(session, id, detail.data)
       ? ({ kind: 'NOT_FOUND' } as const)
       : detail;
-  // A second lookup could authorize tracking for a different warehouse or consignee.
-  const tracking =
-    shipment.kind === 'OK' ? await fetchShipmentTracking(session, id, shipment.data) : shipment;
-
   const caller = inventoryCallerOf(session);
+  const consigneeOnly = shipment.kind === 'OK' && isConsigneeOnly(caller, shipment.data);
+  const [tracking, orderVerified] = await Promise.all([
+    shipment.kind === 'OK' ? fetchShipmentTracking(session, id, shipment.data) : shipment,
+    shipment.kind === 'OK' && consigneeOnly ? matchesRecipientOrder(session, shipment.data) : false,
+  ]);
   const offered: OfferedInventoryCommand[] =
     shipment.kind === 'OK'
       ? shipmentMovesFor(caller, shipment.data).map((command) => ({
@@ -86,7 +122,10 @@ export default async function ShipmentPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
     >
@@ -105,7 +144,8 @@ export default async function ShipmentPage({
           tracking={tracking}
           offered={offered}
           canOperate={mayOperateInventory(caller)}
-          consigneeOnly={shipment.kind === 'OK' && isConsigneeOnly(caller, shipment.data)}
+          consigneeOnly={consigneeOnly}
+          orderVerified={orderVerified}
           csrfToken={session.csrfToken}
           binding={submissionBinding(session)}
           context={pageContext(session)}
