@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { redirect } from 'next/navigation';
 
 import { Alert, Identifier, StatusBadge } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
@@ -9,10 +10,13 @@ import {
 } from '@/lib/return-fields';
 import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult } from '@/server/assets';
+import { currentSession } from '@/server/current-session';
+import { pageContext } from '@/server/page-context';
 import type { OrderReturnRequests } from '@/server/returns';
 
 import type { ReturnFormLine } from '@/app/returns/ReturnCommandForm';
 import { ReturnCommands, type OfferedReturnCommand } from '@/app/returns/ReturnCommands';
+import { returnDetailHref } from '@/app/returns/ReturnsScreen';
 
 /**
  * The returns part of one order (EXP-003, RUN-005): the return requests of
@@ -46,7 +50,25 @@ export interface OrderReturnsProps {
   readonly pageHref: string;
 }
 
-function Requests({ requests }: { requests: ReadResult<OrderReturnRequests> }) {
+export function OrderReturns(
+  props: OrderReturnsProps,
+): React.JSX.Element | Promise<React.JSX.Element> {
+  const { requests } = props;
+  if (requests?.kind === 'OK' && requests.data.items.length > 0) {
+    return orderWithLinks(props, requests.data.items);
+  }
+  return (
+    <OrderReturnsPanel {...props}>
+      {requests ? <RequestsState requests={requests} /> : null}
+    </OrderReturnsPanel>
+  );
+}
+
+function RequestsState({
+  requests,
+}: {
+  requests: ReadResult<OrderReturnRequests>;
+}): React.JSX.Element {
   if (requests.kind === 'UNAVAILABLE' || requests.kind === 'MALFORMED') {
     return (
       <Alert tone="warning">
@@ -62,35 +84,43 @@ function Requests({ requests }: { requests: ReadResult<OrderReturnRequests> }) {
       </p>
     );
   }
-  if (requests.data.items.length === 0) {
-    return (
-      <p className="text-sm text-content-muted">برای این سفارش درخواست بازگشتی ثبت نشده است.</p>
-    );
-  }
+  return <p className="text-sm text-content-muted">برای این سفارش درخواست بازگشتی ثبت نشده است.</p>;
+}
+
+async function orderWithLinks(
+  props: OrderReturnsProps,
+  items: OrderReturnRequests['items'],
+): Promise<React.JSX.Element> {
+  // The order panel receives no organization tag. Resolve it once for the whole list.
+  const session = await currentSession();
+  if (!session) redirect('/returns');
+  const context = pageContext(session);
   return (
-    <ul aria-label="درخواست‌های بازگشت این سفارش" className="flex flex-col gap-2">
-      {requests.data.items.map((request) => (
-        <li
-          key={request.id}
-          className="flex flex-wrap items-baseline justify-between gap-2 rounded-md border border-border p-3 text-sm"
-        >
-          <span>
-            <Link href={`/returns/${encodeURIComponent(request.id)}`} className="underline">
-              درخواست <Identifier>{request.id}</Identifier>
-            </Link>{' '}
-            · {toPersianDigits(String(request.lines.length))} ردیف · ثبت در{' '}
-            {formatJalaliDateLong(request.requestedAt)}
-          </span>
-          <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
-        </li>
-      ))}
-    </ul>
+    <OrderReturnsPanel {...props}>
+      <ul aria-label="درخواست‌های بازگشت این سفارش" className="flex flex-col gap-2">
+        {items.map((request) => (
+          <li
+            key={request.id}
+            className="flex flex-wrap items-baseline justify-between gap-2 rounded-md border border-border p-3 text-sm"
+          >
+            <span>
+              <Link href={returnDetailHref(request.id, context)} className="underline">
+                درخواست <Identifier>{request.id}</Identifier>
+              </Link>{' '}
+              · {toPersianDigits(String(request.lines.length))} ردیف · ثبت در{' '}
+              {formatJalaliDateLong(request.requestedAt)}
+            </span>
+            <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
+          </li>
+        ))}
+      </ul>
+    </OrderReturnsPanel>
   );
 }
 
-export function OrderReturns({
+function OrderReturnsPanel({
   orderId,
-  requests,
+  children,
   offered,
   lines,
   notCompleted,
@@ -99,10 +129,10 @@ export function OrderReturns({
   binding,
   sessionMaxAgeSeconds,
   pageHref,
-}: OrderReturnsProps) {
+}: React.PropsWithChildren<OrderReturnsProps>): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
-      {requests ? <Requests requests={requests} /> : null}
+      {children}
       {notCompleted ? (
         <p className="text-sm text-content-muted">{RETURN_ORDER_NOT_COMPLETED_NOTE}</p>
       ) : null}

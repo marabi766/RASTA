@@ -27,7 +27,7 @@ import {
   type ReturnPage,
   type ReturnRequest,
 } from '@/server/returns';
-import { withContext, type InContext } from '@/lib/page-context';
+import { CONTEXT_PARAM, withContext, type InContext } from '@/lib/page-context';
 
 /**
  * The return requests of this organization (EXP-003, `/returns`), on either
@@ -151,11 +151,21 @@ function units(request: ReturnRequest): number {
   return request.lines.reduce((sum, line) => sum + line.quantity, 0);
 }
 
-function ReturnRow({ request, actionable }: { request: ReturnRequest; actionable: boolean }) {
+/** Both parties can read the same path. Keep the tag even without any filters. */
+export function returnDetailHref(id: string, context: string): string {
+  const query = new URLSearchParams({ [CONTEXT_PARAM]: context });
+  return `/returns/${encodeURIComponent(id)}?${query.toString()}`;
+}
+
+function ReturnRow({
+  request,
+  actionable,
+  context,
+}: InContext<{ request: ReturnRequest; actionable: boolean }>): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link href={`/returns/${encodeURIComponent(request.id)}`} className="font-medium underline">
+        <Link href={returnDetailHref(request.id, context)} className="font-medium underline">
           درخواست بازگشت <Identifier>{request.id}</Identifier>
         </Link>
         <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
@@ -220,7 +230,12 @@ function ReturnsBody({ result, query, actionable }: ReturnsScreenProps) {
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((request) => (
-            <ReturnRow key={request.id} request={request} actionable={actionable.has(request.id)} />
+            <ReturnRow
+              key={request.id}
+              request={request}
+              actionable={actionable.has(request.id)}
+              context={query.context}
+            />
           ))}
         </ul>
       )}

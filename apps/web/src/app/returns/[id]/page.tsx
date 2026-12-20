@@ -7,7 +7,7 @@ import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { fetchReturnOrder } from '@/server/orders';
-import { pageHref, pageParams } from '@/server/page-context';
+import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
 import { readReturnRefund } from '@/server/return-refund';
 import { mintReturnSubmission } from '@/server/return-replay';
@@ -62,7 +62,10 @@ export default async function ReturnPage({
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(href)}`);
 
-  const flash = (await pageParams(session, searchParams))[FLASH_PARAM];
+  const query = await pageParamsWithContext(session, searchParams);
+  if (query.kind === 'rejected') redirect('/returns');
+
+  const flash = query.params[FLASH_PARAM];
   const notice = readFlash(
     session,
     typeof flash === 'string' ? flash : undefined,

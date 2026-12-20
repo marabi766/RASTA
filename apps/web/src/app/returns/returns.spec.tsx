@@ -10,6 +10,7 @@ import {
   RETURN_SHIPMENT_UNVERIFIED,
 } from '@/lib/return-fields';
 import type { ReadResult } from '@/server/assets';
+import { currentSession } from '@/server/current-session';
 import type {
   OrderReturnRequests,
   ReturnPage,
@@ -46,6 +47,8 @@ jest.mock('./return-actions', () => ({
   submitReturnRequest: jest.fn(),
   submitReturnCommand: jest.fn(),
 }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn(async () => ({})) }));
+jest.mock('@/server/page-context', () => ({ pageContext: () => TEST_CONTEXT }));
 
 const BINDING = bindingOf('owner-tag-A', 'session-tag-1');
 const STAMP = { token: 'stamp', until: Date.now() + 50 * 60 * 1000 };
@@ -53,9 +56,12 @@ const NAMES = new Map([
   [LINE_A, 'شن و ماسه'],
   [LINE_B, 'سیمان'],
 ]);
-const all = (items: ReturnRequest[]): ReadResult<OrderReturnRequests> => ({
+const requestsOfOrder = (
+  items: ReturnRequest[],
+  complete = true,
+): ReadResult<OrderReturnRequests> => ({
   kind: 'OK',
-  data: { items, complete: true },
+  data: { items, complete },
 });
 const page = (items: ReturnRequest[]): ReadResult<ReturnPage> => ({
   kind: 'OK',
@@ -358,15 +364,22 @@ describe('the returns part of an order', () => {
     notCompleted: false,
   };
 
+  it('redirects instead of drawing order links when the session has expired', async () => {
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    await expect(
+      OrderReturns({ ...props, requests: requestsOfOrder([REQUESTED]), offered: [] }),
+    ).rejects.toMatchObject({ digest: expect.stringContaining(';replace;/returns;') });
+  });
+
   it('the buyer of a completed order: its requests and the form, each line with what it allows', async () => {
     const { container } = render(
-      <OrderReturns
-        {...props}
-        requests={all([REQUESTED])}
-        offered={[
+      await OrderReturns({
+        ...props,
+        requests: requestsOfOrder([REQUESTED]),
+        offered: [
           { command: 'REQUEST', submission: { id: 'sub_REQUESTREQUESTREQUE', replay: STAMP } },
-        ]}
-      />,
+        ],
+      }),
     );
     const form = await screen.findByRole('form', { name: 'درخواست بازگشت کالا' });
     expect(
@@ -381,14 +394,14 @@ describe('the returns part of an order', () => {
   it.each([
     [
       'the buyer of an order not completed',
-      { notCompleted: true, requests: all([]) },
+      { notCompleted: true, requests: requestsOfOrder([]) },
       RETURN_ORDER_NOT_COMPLETED_NOTE,
     ],
-    ['the supplier, none asked', { requests: all([]) }, 'درخواست بازگشتی ثبت نشده'],
+    ['the supplier, none asked', { requests: requestsOfOrder([]) }, 'درخواست بازگشتی ثبت نشده'],
     [
       'the buyer, when not every request of the order could be read',
       {
-        requests: { kind: 'OK', data: { items: [REQUESTED], complete: false } },
+        requests: requestsOfOrder([REQUESTED], false),
         remainingUnknown: true,
       },
       RETURN_REMAINING_UNKNOWN_NOTE,
@@ -397,12 +410,11 @@ describe('the returns part of an order', () => {
     ['the requests refused to this role', { requests: { kind: 'FORBIDDEN' } }, 'نشان داده نمی‌شود'],
   ] as const)('%s', async (_name, overrides, text) => {
     const { container } = render(
-      <OrderReturns
-        {...props}
-        offered={[]}
-        {...(overrides as Partial<Parameters<typeof OrderReturns>[0]>)}
-        requests={overrides.requests as ReadResult<OrderReturnRequests>}
-      />,
+      await OrderReturns({
+        ...props,
+        offered: [],
+        ...overrides,
+      }),
     );
     expect(container).toHaveTextContent(text);
     expect(screen.queryByRole('form')).toBeNull();
