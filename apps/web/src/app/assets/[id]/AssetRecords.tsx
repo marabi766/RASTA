@@ -1,3 +1,4 @@
+import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
 import type { ReactNode } from 'react';
 
@@ -35,7 +36,7 @@ import {
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
-import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
+import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
 import { InsuranceReview } from './InsuranceReview';
 
 /**
@@ -222,6 +223,65 @@ function renewalLink(
   );
 }
 
+function PolicyTime({ instant }: { instant: string }): ReactNode {
+  return (
+    <>
+      <time dateTime={instant}>
+        <Identifier>{formatJalaliDateTime(instant)}</Identifier>
+      </time>{' '}
+      به وقت تهران
+    </>
+  );
+}
+
+const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
+
+function upcomingRenewals(policies: readonly InsurancePolicySummary[], now: Date): PolicyCard[] {
+  // Only the authorized list can supply a card. Passing the opening time never grants eligibility.
+  return policies
+    .filter(
+      (policy): policy is InsurancePolicySummary & { renewalOpensAt: string } =>
+        policy.renewalUnavailableReason === 'TOO_EARLY' &&
+        policy.renewalEligible === false &&
+        policy.renewalBlockingPolicyIds === undefined &&
+        policy.status === 'ACTIVE' &&
+        policy.coverage === 'THIRD_PARTY' &&
+        policy.renewalOpensAt !== undefined &&
+        Date.parse(policy.renewalOpensAt) > now.getTime() &&
+        Date.parse(policy.renewalOpensAt) < Date.parse(policy.validTo) &&
+        validityWindowOf(policy.validFrom, policy.validTo, now) === 'CURRENT' &&
+        policyId.safeParse(policy.id).success,
+    )
+    .sort((a, b) => {
+      const byOpening = Date.parse(a.renewalOpensAt) - Date.parse(b.renewalOpensAt);
+      if (byOpening !== 0) return byOpening;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    })
+    .map((policy) => ({
+      id: policy.id,
+      number: policy.policyNumber,
+      item: (
+        <li
+          data-policy-number={policy.policyNumber}
+          className="flex flex-col gap-3 rounded-lg border border-border p-4"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <IsolatedText>{policy.insurerName}</IsolatedText>
+            <Identifier>{policy.policyNumber}</Identifier>
+          </div>
+          <dl className="grid gap-3 sm:grid-cols-2">
+            <Pair term="آغاز بازهٔ بررسی تمدید">
+              <PolicyTime instant={policy.renewalOpensAt} />
+            </Pair>
+            <Pair term="انقضای بیمه‌نامه">
+              <PolicyTime instant={policy.validTo} />
+            </Pair>
+          </dl>
+        </li>
+      ),
+    }));
+}
+
 function PolicyList({
   policies,
   now,
@@ -337,10 +397,7 @@ function PolicyList({
             ) : null}
             {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
               <Pair term="آغاز بازهٔ بررسی تمدید">
-                <time dateTime={policy.renewalOpensAt}>
-                  <Identifier>{formatJalaliDateTime(policy.renewalOpensAt)}</Identifier>
-                </time>{' '}
-                به وقت تهران
+                <PolicyTime instant={policy.renewalOpensAt} />
               </Pair>
             ) : null}
             {policy.premiumMinor !== null ? (
@@ -367,7 +424,11 @@ function PolicyList({
   return (
     <AssetRecordsPolicyLookup
       history={policyItems(rows, 'history')}
-      renewals={quoteLinks ? policyItems(ready, 'ready') : null}
+      renewals={
+        quoteLinks
+          ? { ready: policyItems(ready, 'ready'), upcoming: upcomingRenewals(policies, now) }
+          : null
+      }
       hasVerification={hasVerification}
     />
   );
