@@ -18,6 +18,7 @@ import {
   insuranceComparisonTarget,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
+  policyHistoryAnchor,
   recordInspection,
   recordInspectionFormValues,
   recordInsurancePolicy,
@@ -2437,6 +2438,26 @@ describe('reading', () => {
     expect(result.data[0]?.renewalEligible).toBe(true);
     expect(result.data[0]?.verification).toEqual(verification);
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
+  });
+
+  it('scopes history destinations to the organization, login and asset', () => {
+    const anchor = policyHistoryAnchor(SESSION, ASSET, POLICY.id);
+    for (const session of [
+      { ...SESSION, organizationId: 'ORG_OTHER', accessToken: actingAccessToken('ORG_OTHER') },
+      { ...SESSION, subject: 'another-user' },
+      { ...SESSION, csrfToken: 'another-login' },
+    ]) {
+      expect(policyHistoryAnchor(session, ASSET, POLICY.id)).not.toBe(anchor);
+    }
+    expect(policyHistoryAnchor(SESSION, 'AST_OTHER', POLICY.id)).not.toBe(anchor);
+  });
+
+  it('rejects ambiguous history ids even without renewal blockers', async () => {
+    const { impl } = answering([POLICY, { ...POLICY, policyNumber: 'OTHER' }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
   });
 
   it('preserves only allowed comparison fields on a fixture mismatch', async () => {

@@ -593,6 +593,82 @@ describe('fixture comparison', () => {
         fireEvent.change(input(), { target: { value } });
       };
 
+      it.each(['', '#policy-synthetic'])(
+        'reveals the targeted history card and fixture result after a filtered view with fragment %j',
+        (hash) => {
+          const props = { ...renewalProps, renewal: undefined };
+          const { rerender } = render(<AssetRecords {...props} policies={history} />);
+          fireEvent.click(
+            section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }),
+          );
+          search(longer.policyNumber);
+          const url = window.location.href;
+          const historyAnchor = 'policy-synthetic';
+          try {
+            window.history.replaceState(
+              null,
+              '',
+              `?ctx=pinned&policyFocus=${historyAnchor}${hash}`,
+            );
+            const policies = ok([sooner, { ...later, historyAnchor }, longer]);
+            rerender(<AssetRecords {...props} policies={policies} />);
+            expect(input()).toHaveValue('');
+            expect(section().getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۳)' })).toBeChecked();
+            expect(document.querySelectorAll(`#${historyAnchor}`)).toHaveLength(1);
+            const row = section().getAllByRole('listitem')[1]!;
+            expect(row).toHaveAttribute('id', historyAnchor);
+            expect(row).toHaveFocus();
+            expect(within(row).getByText(later.insurerName)).toBeVisible();
+            expect(within(row).getByText('مغایرت با نمونه در بیمه‌گر')).toBeVisible();
+            expect(within(row).getByText('تأیید نشده است')).toBeVisible();
+            expect(window.location.href).not.toContain(later.policyNumber);
+            search(longer.policyNumber);
+            expect(input()).toHaveValue(longer.policyNumber);
+          } finally {
+            window.history.replaceState(null, '', url);
+          }
+        },
+      );
+
+      it.each([
+        'ctx=other&policyFocus=policy-other',
+        'policyFocus=policy-other',
+        'ctx=pinned&policyFocus=policy-other&policyFocus=policy-other',
+        'ctx=pinned&ctx=other&policyFocus=policy-other',
+      ])('ignores a misplaced or ambiguous locator %s', (query) => {
+        const url = window.location.href;
+        try {
+          window.history.replaceState(null, '', `?${query}`);
+          const policies = ok([{ ...sooner, historyAnchor: 'policy-other' }]);
+          render(<AssetRecords {...renewalProps} renewal={undefined} policies={policies} />);
+          expect(section().getByRole('listitem')).not.toHaveFocus();
+        } finally {
+          window.history.replaceState(null, '', url);
+        }
+      });
+
+      it('never substitutes a same-number policy or discloses a missing or forbidden destination', () => {
+        const url = window.location.href;
+        try {
+          window.history.replaceState(
+            null,
+            '',
+            '?ctx=pinned&policyFocus=policy-missing#policy-missing',
+          );
+          const props = { ...renewalProps, renewal: undefined };
+          const policies = ok([{ ...sooner, historyAnchor: 'policy-other' }]);
+          const { rerender } = render(<AssetRecords {...props} policies={policies} />);
+          expect(section().getByRole('listitem')).not.toHaveFocus();
+          expect(screen.queryByText(later.insurerName)).toBeNull();
+          rerender(<AssetRecords {...props} policies={{ kind: 'FORBIDDEN' }} />);
+          expect(screen.queryByText(later.policyNumber)).toBeNull();
+          expect(screen.queryByText(/policy-missing/)).toBeNull();
+          expect(document.getElementById('policy-other')).toBeNull();
+        } finally {
+          window.history.replaceState(null, '', url);
+        }
+      });
+
       it('keeps duplicate insurers distinct in history and in expiry order without submitting the number', () => {
         render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
         expect(input()).not.toHaveAttribute('name');

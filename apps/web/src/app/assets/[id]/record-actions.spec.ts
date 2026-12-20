@@ -7,6 +7,7 @@ import { BASELINE_FIELD } from '@/lib/form-fields';
 import { sealAssetRecordBaseline, type AssetRecordKind } from '@/server/asset-records';
 import { CSRF_FIELD } from '@/server/csrf';
 import { readFlash } from '@/server/flash';
+import { pageContext } from '@/server/page-context';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
 import { withForgedMac } from '@/test/forged-token';
@@ -335,6 +336,10 @@ describe.each(CASES)('$name', (testCase) => {
     it('lands on a fresh read of the asset, with a flash only this session can read for this asset', async () => {
       const target = await redirectedTo(submit(formData(testCase)));
       expect(target.pathname).toBe(`/assets/${ASSET_ID}`);
+      if (testCase.record === 'inspection') {
+        expect(target.hash).toBe('');
+        expect(target.searchParams.has('policyFocus')).toBe(false);
+      }
       const flash = target.searchParams.get('flash');
       expect(readFlash(SESSION, flash, ASSET_ID, [testCase.notice])).toBe(testCase.notice);
       expect(readFlash(SESSION, flash, OTHER_ASSET_ID, [testCase.notice])).toBeUndefined();
@@ -493,6 +498,80 @@ describe.each(CASES)('$name', (testCase) => {
 describe('manual policy replay', () => {
   const policy = CASES[0]!;
 
+  it('locates the verified receipt in reordered authorized history on fresh and replayed saves', async () => {
+    const gateway =
+      jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
+    const submission = mintSubmissionId(SESSION);
+    const saved = {
+      ...POLICY_BODY,
+      id: 'INS_01J00000000000000000000001',
+      insuredValueMinor: null,
+      status: 'ACTIVE' as const,
+      daysUntilExpiry: 362,
+    };
+    const receiptProof = insurancePolicyReceiptProof(
+      SESSION.organizationId,
+      ASSET_ID,
+      submission,
+      saved,
+      SESSION.accessToken,
+    );
+    const write: typeof fetch = async () =>
+      Response.json({ ...saved, receiptProof }, { status: 201 });
+    recordInsurancePolicy.mockImplementation((session, assetId, body, key) =>
+      gateway.recordInsurancePolicy(session, assetId, body, key, write),
+    );
+    const verification = { source: 'FIXTURE', result: 'MISMATCH', live: 'UNCONFIRMED' };
+    const row = { ...saved, verification };
+    const other = { ...saved, id: 'INS_OTHER', verification: { ...verification, result: 'MATCH' } };
+    const last = { ...other, id: 'INS_LAST' };
+    const read = jest.spyOn(globalThis, 'fetch');
+    try {
+      for (const history of [
+        [other, row, last],
+        [last, other, row],
+      ]) {
+        const target = await redirectedTo(
+          policy.submit(ASSET_ID, formData(policy, policy.valid, { submission })),
+        );
+        expect(target.hash).toMatch(/^#policy-[\w-]{43}$/);
+        expect(target.pathname).toBe(`/assets/${ASSET_ID}`);
+        expect([...target.searchParams.keys()].sort()).toEqual(['ctx', 'flash', 'policyFocus']);
+        expect(target.searchParams.get('ctx')).toBe(pageContext(SESSION));
+        const anchor = gateway.policyHistoryAnchor(SESSION, ASSET_ID, saved.id);
+        expect(target.searchParams.get('policyFocus')).toBe(anchor);
+        expect(target.hash).toBe(`#${anchor}`);
+        expect([...target.searchParams.values()]).not.toContain(saved.premiumMinor);
+        expect(
+          readFlash(SESSION, target.searchParams.get('flash'), ASSET_ID, [policy.notice]),
+        ).toBe(policy.notice);
+        for (const secret of [saved.policyNumber, saved.id, receiptProof, submission]) {
+          expect(target.href).not.toContain(secret);
+        }
+        read.mockResolvedValueOnce(
+          Response.json(
+            history.map((item) => ({
+              ...item,
+              historyAnchor: target.hash.slice(1),
+            })),
+          ),
+        );
+        const policies = await gateway.fetchInsurancePolicies(SESSION, ASSET_ID);
+        expect(policies?.kind).toBe('OK');
+        if (policies?.kind !== 'OK') throw new Error('Expected authorized history');
+        expect(policies.data.filter((item) => `#${item.historyAnchor}` === target.hash)).toEqual([
+          expect.objectContaining({ id: saved.id, verification }),
+        ]);
+      }
+      expect(recordInsurancePolicy.mock.calls.map((call) => call[3])).toEqual([
+        submission,
+        submission,
+      ]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('records once when the first reply is lost and confirms only an explicit identical retry', async () => {
     const gateway =
       jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
@@ -549,6 +628,7 @@ describe('manual policy replay', () => {
     expect(requests[0]!.key).toBe(submission);
     expect(requests).toEqual([requests[0], requests[0]]);
     expect(recorded.size).toBe(1);
+    expect(target.hash).toBe(`#${gateway.policyHistoryAnchor(SESSION, ASSET_ID, 'INS_01J')}`);
     expect(readFlash(SESSION, target.searchParams.get('flash'), ASSET_ID, [policy.notice])).toBe(
       policy.notice,
     );
