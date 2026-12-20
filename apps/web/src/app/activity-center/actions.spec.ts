@@ -190,10 +190,13 @@ it('reuses the signed key and the pinned tenant on a repeated read acknowledgeme
   }
 });
 
-it('does not revalidate after the owner denies object access', async () => {
-  write.mockRejectedValueOnce(new GatewayRequestError(403, 'test'));
+it.each([
+  [403, 'FORBIDDEN'],
+  [404, 'NOT_FOUND'],
+] as const)('handles a documented %i without disclosing object access', async (status, code) => {
+  write.mockRejectedValueOnce(new GatewayRequestError(status, 'test', { code, message: 'test' }));
   await expect(markNotificationRead(submission())).rejects.toThrow(
-    new Error(pageHref(session, '/activity-center', { error: 'read' })),
+    new Error(pageHref(session, '/activity-center', { error: 'denied' })),
   );
   expect(revalidatePath).not.toHaveBeenCalled();
 });
@@ -202,10 +205,13 @@ it('never confirms a different message, unread response or lost reply', async ()
   write
     .mockResolvedValueOnce({ correlationId: 'test', data: { id: 'other', state: 'READ' } })
     .mockResolvedValueOnce({ correlationId: 'test', data: message })
+    .mockRejectedValueOnce(new GatewayRequestError(403, 'test'))
+    .mockRejectedValueOnce(
+      new GatewayRequestError(409, 'test', { code: 'CONFLICT', message: 'test' }, 2),
+    )
     .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'test', 'TRANSPORT'));
-  for (let i = 0; i < 3; i++)
-    await expect(markNotificationRead(submission())).rejects.toThrow(
-      new Error(pageHref(session, '/activity-center', { error: 'read' })),
-    );
+  for (let i = 0; i < 5; i++)
+    await expect(markNotificationRead(submission())).rejects.toThrow(/[?&]recheck=/);
+  expect(write).toHaveBeenCalledTimes(5);
   expect(revalidatePath).not.toHaveBeenCalled();
 });
