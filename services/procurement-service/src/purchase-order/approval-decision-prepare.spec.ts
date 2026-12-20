@@ -218,18 +218,21 @@ const context: RequestContext = {
 class Harness {
   readonly lookup = jest.fn().mockResolvedValue([request]);
   readonly lockRequest = jest.fn().mockResolvedValue([request]);
+  readonly readPrevious = jest.fn().mockResolvedValue([]);
   readonly findMany = jest.fn().mockResolvedValue(bids);
   readonly receipts = jest.fn().mockResolvedValue(local);
   readonly tx = {
     quotationReceipt: { findMany: this.receipts },
-    $queryRaw: this.lockRequest,
+    $queryRaw: jest
+      .fn()
+      .mockImplementationOnce(this.lockRequest)
+      .mockImplementation(this.readPrevious),
     quotation: { findMany: this.findMany },
   } as unknown as ExtendedPrismaClient;
   readonly transaction = jest.fn(async (work) => work(this.tx));
   readonly lockRfq = jest.fn().mockResolvedValue(rfq);
   readonly fetchChain = jest.fn().mockResolvedValue(audit);
   readonly fetchStanding = jest.fn().mockResolvedValue(standing);
-  readonly readPrevious = jest.fn().mockResolvedValue([]);
   readonly read = jest.fn().mockResolvedValue({
     memberships: [{ organizationId: authority, roles: [step.role] }],
     asOf: now.toISOString(),
@@ -251,7 +254,6 @@ class Harness {
     keys: {} as RfqKeyProvider,
     evidence: { fetchChain: this.fetchChain },
     standing: { fetchStanding: this.fetchStanding },
-    readPrevious: this.readPrevious,
   });
   replay = false;
   readonly executeStore = jest.fn(async (_endpoint, _request, _body, _status, work, options) => ({
@@ -271,13 +273,17 @@ class Harness {
     enqueueAudit: this.enqueueAudit,
     auditRefusal: this.auditRefusal,
   });
-  execute(caller = context): ReturnType<ApprovalCommand['execute']> {
+  execute(caller = context, currentStepOrder = 1): ReturnType<ApprovalCommand['execute']> {
     return runWithContext(caller, () =>
-      this.command.execute(target, grant, idempotentRequest({ 'idempotency-key': 'sample-key' })),
+      this.command.execute(
+        { ...target, currentStepOrder },
+        grant,
+        idempotentRequest({ 'idempotency-key': 'sample-key' }),
+      ),
     );
   }
-  async denied(status: number, caller = context): Promise<void> {
-    await expect(this.execute(caller)).rejects.toMatchObject({ status });
+  async denied(status: number, caller = context, currentStepOrder = 1): Promise<void> {
+    await expect(this.execute(caller, currentStepOrder)).rejects.toMatchObject({ status });
     expect(this.record).not.toHaveBeenCalled();
     expect(this.enqueueAudit).not.toHaveBeenCalled();
     expect(this.complete).not.toHaveBeenCalled();
@@ -302,6 +308,72 @@ beforeEach(() => {
 });
 
 describe('approval decision evidence', () => {
+  const prior = {
+    stepOrder: 1,
+    authorityOrganizationId: authority,
+    role: step.role,
+    actor: person('earlier'),
+    decision: 'APPROVED',
+  };
+  function finalStep(): Harness {
+    const h = new Harness();
+    const last = { ...policy.steps[1], stepOrder: 3 };
+    const skipped = { ...step, stepOrder: 2, maxAmountMinor: threshold };
+    const advanced = {
+      ...request,
+      policy: { ...policy, steps: [policy.steps[0], skipped, last] },
+      steps: [policy.steps[0], last],
+      currentStepOrder: 3,
+    };
+    h.lookup.mockResolvedValue([advanced]);
+    h.lockRequest.mockResolvedValue([advanced]);
+    h.readPrevious.mockResolvedValue([prior]);
+    return h;
+  }
+  it('uses only earlier decisions for the locked buyer, RFQ and request across a threshold gap', async () => {
+    const h = finalStep();
+    await expect(h.execute(context, 3)).resolves.toEqual({
+      approvalId: target.id,
+      stepOrder: 3,
+      decision: 'APPROVED',
+    });
+    const query = h.readPrevious.mock.calls[0][0];
+    expect(query.values).toEqual([buyer, identity.rfqId, target.id, 3]);
+    expect(query.sql.replace(/\s+/gu, ' ')).toContain(
+      'WHERE organization_id = ? AND rfq_id = ? AND approval_id = ? AND step_order < ? ORDER BY step_order',
+    );
+    expect(query.sql).not.toMatch(/reason|terms|amount/iu);
+    expect(h.record.mock.calls[0][2]).toMatchObject({ status: 'APPROVED', currentStepOrder: null });
+  });
+  it.each([
+    ['missing', []],
+    ['duplicate', [prior, prior]],
+    ['skipped', [{ ...prior, stepOrder: 2 }]],
+    ['foreign authority', [{ ...prior, authorityOrganizationId: buyer }]],
+    ['wrong role', [{ ...prior, role: 'SUPPLIER' }]],
+    ['rejection', [{ ...prior, decision: 'REJECTED' }]],
+    ['incomplete identity', [{ ...prior, actor: { ...prior.actor, subject: ' ' } }]],
+  ] as const)('blocks %s history before decryption', async (_label, rows) => {
+    const h = finalStep();
+    h.readPrevious.mockResolvedValue(rows);
+    await h.denied(422, context, 3);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('checks the earlier approver against the current actor before decryption', async () => {
+    const h = finalStep();
+    h.readPrevious.mockResolvedValue([{ ...prior, actor: first }]);
+    await h.denied(403, context, 3);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('conceals history read errors and stops before decryption', async () => {
+    const h = finalStep();
+    h.readPrevious.mockRejectedValue(new Error('private decision reason'));
+    await expect(h.execute(context, 3)).rejects.toThrow(
+      'Could not read purchase order approval history',
+    );
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+    expect(h.record).not.toHaveBeenCalled();
+  });
   it('fetches proofs before taking scoped RFQ, request and opening locks, then records only the verified step', async () => {
     const h = new Harness();
     const result = await h.execute();
