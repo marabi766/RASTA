@@ -6,6 +6,10 @@ import {
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
+  RETURN_REQUEST_AGGREGATE,
+  RETURN_REQUEST_EVENTS,
+  returnResolvedPayloadSchema,
+  type ReturnResolvedPayload,
   TRANSACTION_TEXT_BOUNDS,
   ULID_REGEX,
 } from '@rasta/contracts';
@@ -30,11 +34,9 @@ import { recordedDateSchema, type InAppTemplate } from './render';
  * outcomes, only variants covered by the rule produce an intent
  * (`docs/04` § 4.15, ADR § 14).
  *
- * ## Payload schemas are copied, not imported
- *
- * Each schema reads only the fields needed here (A-02). Producer additions
- * are tolerated. Financial details are stripped before context sanitisation.
- * rules.spec.ts checks the fields against the producer declarations.
+ * Use shared wire contracts where available. Local schemas read only the
+ * fields needed here (A-02) and tolerate producer additions. Financial
+ * details are stripped before context sanitisation.
  */
 
 export const SOURCE_TOPICS = {
@@ -404,6 +406,30 @@ const orderTemplate = {
   requiredVariables: ['orderId'],
   actionPath: '/orders/{{orderId}}',
 } as const;
+
+// ADR-048: the physical resolution belongs to one return, independent of any refund.
+export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
+  ...buyerOrderRule,
+  ruleKey: 'return.resolved',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_RESOLVED,
+  eventVersion: 1,
+  payloadSchema: returnResolvedPayloadSchema.refine(
+    (payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId,
+    { path: ['supplierOrganizationId'] },
+  ),
+  subjectType: RETURN_REQUEST_AGGREGATE,
+  subjectId: (payload) => payload.returnRequestId,
+  dedupeBucket: () => 'resolved',
+  contextAllowlist: ['returnRequestId'],
+  template: {
+    key: 'return.resolved.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: ['returnRequestId'],
+    title: 'تکلیف کالای مرجوعی مشخص شد',
+    body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+    actionPath: '/returns/{{returnRequestId}}',
+  },
+};
 
 export const ORDER_CONFIRMED_RULE: NotificationRule<z.infer<typeof orderConfirmedPayload>> = {
   ...buyerOrderRule,
@@ -827,6 +853,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
+  [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;

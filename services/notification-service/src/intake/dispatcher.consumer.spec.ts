@@ -11,6 +11,7 @@ import {
   orderFulfilled,
   orderReceiptConfirmed,
 } from '../../test/order-fulfilled';
+import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
@@ -23,6 +24,7 @@ import {
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
+  RETURN_RESOLVED_RULE,
   rulesForProfile,
 } from '../rules/rules';
 import type { EventEnvelope } from '@rasta/contracts';
@@ -149,6 +151,91 @@ describe('DispatcherConsumer.handle', () => {
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+
+    it('keys version-six replays by return and reveals only the buyer’s return link', async () => {
+      const { consumer, ingest, logger } = setup();
+      const resolved = returnResolved(buyer, supplier);
+      const { payload } = resolved;
+      const other = returnResolved(buyer, supplier, payload.orderId);
+      await consumer.handle(resolved, marketplace);
+      await consumer.handle(resolved, retry);
+      // A dispatch release can advance the stream independently of returnVersion.
+      await consumer.handle({ ...resolved, eventId: ulid(), streamSeq: 7 }, retry);
+      await consumer.handle({ ...other, payload: { ...other.payload, outcomes: [] } }, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
+      expect(keys).toHaveLength(4);
+      expect(keys[3]).not.toBe(intent.dedupeKey);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'return.resolved',
+        subjectType: 'ReturnRequest',
+        subjectId: payload.returnRequestId,
+        sourceTopic: marketplace.topic,
+        sourceStreamSeq: 6n,
+        classification: 'ROUTINE',
+      });
+      expect(intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
+      expect(RETURN_RESOLVED_RULE.recipientRoles).toEqual([
+        'ORGANIZATION_ADMIN',
+        'PROCUREMENT_USER',
+      ]);
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(RETURN_RESOLVED_RULE.template, intent.contextData);
+      expect(notice).toEqual({
+        title: 'تکلیف کالای مرجوعی مشخص شد',
+        body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+        actionPath: '/returns/' + payload.returnRequestId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+        [
+          supplier,
+          payload.orderId,
+          payload.returnShipmentId,
+          'PRIVATE-RETURN-LINE',
+          'PRIVATE-PRODUCT',
+          'RESTOCK',
+        ],
+        { input: payload },
+      );
+    });
+
+    it('refuses mismatched return envelopes and malformed physical resolutions before ingest', async () => {
+      const { consumer, ingest, logger } = setup();
+      const resolved = returnResolved(buyer, supplier);
+      const { payload } = resolved;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
+        { producer: 'inventory-service' },
+        { eventVersion: 6 },
+        { aggregateType: 'Order' },
+        { aggregateId: 'RET_' + ulid() },
+        { streamKey: payload.orderId },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, returnVersion: 5 } },
+        { payload: { ...payload, returnRequestId: '../orders' } },
+        { payload: { ...payload, lines: [] } },
+        { payload: { ...payload, outcomes: [...payload.outcomes, ...payload.outcomes] } },
+        { payload: { ...payload, outcomes: [{ ...payload.outcomes[0], quantity: 0 }] } },
+        { payload: { ...payload, reason: 'PRIVATE-REASON' } },
+      ]) {
+        await expect(consumer.handle({ ...resolved, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      await expect(consumer.handle(resolved, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [supplier, 'PRIVATE-RETURN-LINE', 'PRIVATE-PRODUCT', 'PRIVATE-REASON'],
+        {
+          input: { ...payload, reason: 'PRIVATE-REASON' },
+        },
+      );
+    });
 
     it('announces supplier acceptance with only the buyer order link', async () => {
       const { consumer, ingest, logger } = setup();
