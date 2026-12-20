@@ -1,8 +1,23 @@
 'use server';
 
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { writeQuotation, type QuotationResult } from '@/server/rfq-quotation';
+import {
+  checkReceipt,
+  writeQuotation,
+  type QuotationResult,
+  type ReceiptCheck,
+} from '@/server/rfq-quotation';
 import { isUnresolvedState } from '@/server/unconfirmed-retry';
+
+export async function checkQuotationReceipt(input: unknown): Promise<ReceiptCheck> {
+  try {
+    const session = await currentSession();
+    if (session) return await checkReceipt(session, input);
+  } catch {
+    // Keep transport details and the reason for an access denial private.
+  }
+  return { kind: 'UNAVAILABLE' };
+}
 
 async function attempt(form: FormData): Promise<QuotationResult> {
   try {
