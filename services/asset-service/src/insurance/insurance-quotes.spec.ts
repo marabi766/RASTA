@@ -533,14 +533,34 @@ describe('GET insurance-quotes', () => {
       },
     );
 
+    it('names only validTo when the fixture ends one day later', async () => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: sample.policyNumber,
+        insurerName: sample.insurerName,
+        coverage: sample.coverage,
+        validFrom: sample.validFrom.toISOString(),
+        validTo: '2028-03-02T00:00:00Z',
+      });
+      await readVerification('MISMATCH', ['validTo']);
+    });
+
     it('reports all differences without disclosing any reference values', async () => {
       lookup.mockReturnValueOnce({
         ...scope,
         policyNumber: 'private-marker-number',
         insurerName: 'private-marker-insurer',
         coverage: 'COMPREHENSIVE',
+        validFrom: '2027-03-02T00:00:00Z',
+        validTo: '2028-03-02T00:00:00Z',
       });
-      await readVerification('MISMATCH', ['policyNumber', 'insurerName', 'coverage']);
+      await readVerification('MISMATCH', [
+        'policyNumber',
+        'insurerName',
+        'coverage',
+        'validFrom',
+        'validTo',
+      ]);
     });
 
     it.each([

@@ -45,6 +45,7 @@ import {
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
+import { insurancePolicyListSchema } from '../insurance/policy-list';
 import { insuranceSimulationQuerySchema } from '../insurance/new-sale-issuance';
 import {
   InsuranceSimulations,
@@ -252,7 +253,10 @@ export class AssetController {
   @ApiOperation({
     summary: 'Insurance policies on this asset',
     description:
-      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only MISMATCH includes mismatchedFields, a nonempty list of distinct field names (policyNumber, insurerName, coverage). Reference values are never returned. Recorded status is independent. renewalEligible gates the preview. Within comparison scope, renewalOpensAt is the UTC start of the warning period clipped to the policy start for unexpired active third-party coverage. Blocked previews include renewalUnavailableReason (NOT_STARTED, TOO_EARLY, EXPIRED, INACTIVE, UNSUPPORTED_COVERAGE or OVERLAP). On OVERLAP, optional renewalBlockingPolicyIds references active overlapping policies in this list only when both records belong to the current ownership generation. Transferred coverage can still block renewal without a reference.',
+      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only MISMATCH includes mismatchedFields, a nonempty list of distinct field names (policyNumber, insurerName, coverage, validFrom, validTo). Dates are compared only for fixtures with a coverage period. Reference values are never returned. Recorded status is independent. renewalEligible gates the preview. Within comparison scope, renewalOpensAt is the UTC start of the warning period clipped to the policy start for unexpired active third-party coverage. Blocked previews include renewalUnavailableReason (NOT_STARTED, TOO_EARLY, EXPIRED, INACTIVE, UNSUPPORTED_COVERAGE or OVERLAP). On OVERLAP, optional renewalBlockingPolicyIds references active overlapping policies in this list only when both records belong to the current ownership generation. Transferred coverage can still block renewal without a reference.',
+  })
+  @ApiOkResponse({
+    schema: insurancePolicyListSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
   })
   policies(@Param('id') id: string): ReturnType<InsuranceService['listPolicies']> {
     return this.insurance.listPolicies(id);

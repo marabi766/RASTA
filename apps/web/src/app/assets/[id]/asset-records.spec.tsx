@@ -107,6 +107,23 @@ describe('the policies', () => {
     },
   );
 
+  it('names both differing coverage dates in Persian in chronological order', () => {
+    const row = policy({
+      verification: {
+        source: 'FIXTURE',
+        result: 'MISMATCH',
+        live: 'UNCONFIRMED',
+        mismatchedFields: ['validTo', 'validFrom'],
+      },
+    });
+    render(<AssetRecords policies={ok([row])} inspections={ok([])} now={NOW} />);
+    const list = within(screen.getByTestId('policy-list'));
+    expect(
+      list.getByText('مغایرت با نمونه در تاریخ شروع اعتبار و تاریخ پایان اعتبار'),
+    ).toBeVisible();
+    expect(list.getByText('تأیید نشده است')).toBeVisible();
+  });
+
   it('names only differing recorded fields and keeps foreign evidence out of the dossier', () => {
     const reference = { organizationId: 'ORG_B', policyNumber: 'private-test-number' };
     const comparison = {

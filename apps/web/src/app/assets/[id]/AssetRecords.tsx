@@ -192,6 +192,8 @@ const FIELD_LABELS: Record<(typeof POLICY_COMPARISON_FIELDS)[number], string> = 
   policyNumber: 'شمارهٔ بیمه‌نامه',
   insurerName: 'بیمه‌گر',
   coverage: 'نوع پوشش',
+  validFrom: 'تاریخ شروع اعتبار',
+  validTo: 'تاریخ پایان اعتبار',
 };
 
 function comparisonMessage(
