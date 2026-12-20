@@ -29,6 +29,19 @@ export function insuranceClaimOpened(
   };
 }
 
+export function insuranceClaimReviewStarted(
+  organizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const opened = insuranceClaimOpened(organizationId);
+  const { claimId, assetId, policyId } = opened.payload;
+  return {
+    ...opened,
+    eventName: 'INSURANCE_CLAIM_REVIEW_STARTED',
+    streamSeq: 2,
+    payload: { organizationId, claimId, assetId, policyId, reviewedBy: 'USR_' + ulid() },
+  };
+}
+
 export function insuranceClaimDecided(
   organizationId: string,
   decision: 'APPROVED' | 'REJECTED',
@@ -82,6 +95,13 @@ export const claimNotices = [
     ruleKey: 'insurance.claim-opened',
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+  },
+  {
+    outcome: 'REVIEW_STARTED',
+    makeEvent: insuranceClaimReviewStarted,
+    ruleKey: 'insurance.claim-review-started',
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'بررسی پروندهٔ خسارت آغاز شد.',
   },
   {
     outcome: 'APPROVED',

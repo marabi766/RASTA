@@ -203,6 +203,7 @@ describe('ResolutionWorker', () => {
 
   it.each([
     ['INSURANCE_CLAIM_OPENED', 'insurance.claim-opened'],
+    ['INSURANCE_CLAIM_REVIEW_STARTED', 'insurance.claim-review-started'],
     ['INSURANCE_CLAIM_DECIDED', 'insurance.claim-decided'],
     ['INSURANCE_CLAIM_SETTLEMENT_RECORDED', 'insurance.claim-settlement-recorded'],
   ])(
