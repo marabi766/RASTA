@@ -141,6 +141,29 @@ export const orderDisputes = [
   },
 ];
 
+export const orderFundsHolds = (['FUNDS_HELD', 'CANCELLING'] as const).map((status) => ({
+  scenario: 'funds hold ' + status,
+  ruleKey: 'order.funds-held',
+  status,
+  makeEvent(buyer: string, supplier: string): ReturnType<typeof orderFulfilled> {
+    const envelope = orderFulfilled(buyer, supplier);
+    return {
+      ...envelope,
+      eventName: 'ORDER_FUNDS_HELD',
+      payload: {
+        orderId: envelope.aggregateId,
+        buyerOrganizationId: buyer,
+        supplierOrganizationId: supplier,
+        totalAmountMinor: '918273645',
+        currency: 'IRR',
+        transactionId: 'TXN_' + ulid(),
+        status,
+        heldAt: envelope.occurredAt,
+      },
+    };
+  },
+}));
+
 export const disputeResolutions = (['SETTLE', 'REFUND'] as const).map((outcome) => ({
   scenario: 'dispute resolution ' + outcome,
   ruleKey: 'order.dispute-resolved',

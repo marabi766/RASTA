@@ -21,6 +21,7 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
+  orderFundsHolds,
 } from './order-fulfilled';
 import { returnResolved } from './return-resolved';
 
@@ -85,6 +86,7 @@ describe('preferences decide who is told', () => {
   }
 
   const cases = [
+    ...orderFundsHolds,
     { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
@@ -159,6 +161,7 @@ describe('preferences decide who is told', () => {
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({
       [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
+      ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
       ...(event.eventName === 'ORDER_CREATED'
         ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
         : {}),
@@ -173,6 +176,17 @@ describe('preferences decide who is told', () => {
         subjectId: event.aggregateId,
         actionPath: (isReturn ? '/returns/' : '/orders/') + event.aggregateId,
       });
+      if (event.eventName === 'ORDER_FUNDS_HELD') {
+        const stored = JSON.stringify(notice);
+        for (const key of [
+          'transactionId',
+          'totalAmountMinor',
+          'currency',
+          'supplierOrganizationId',
+        ]) {
+          expect(stored).not.toContain(String(event.payload[key]));
+        }
+      }
       if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
         const stored = JSON.stringify(notice);
         for (const key of ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution']) {

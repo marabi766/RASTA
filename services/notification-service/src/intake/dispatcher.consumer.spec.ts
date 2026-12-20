@@ -10,6 +10,7 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
+  orderFundsHolds,
   orderReceiptConfirmed,
 } from '../../test/order-fulfilled';
 import { returnResolved } from '../../test/return-resolved';
@@ -25,6 +26,7 @@ import {
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_FULFILLED_RULE,
+  ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   RETURN_RESOLVED_RULE,
   rulesForProfile,
@@ -153,6 +155,78 @@ describe('DispatcherConsumer.handle', () => {
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+
+    it.each(orderFundsHolds)(
+      'renders $scenario privately for the buyer',
+      async ({ makeEvent, status }) => {
+        const { consumer, ingest, logger } = setup();
+        const held = makeEvent(buyer, supplier);
+        const { payload } = held;
+        await consumer.handle(held, marketplace);
+        await consumer.handle({ ...held, eventId: ulid() }, retry);
+        const intent = ingest.mock.calls[0]![0];
+        expect(ingest.mock.calls[1]![0].dedupeKey).toBe(intent.dedupeKey);
+        expect(intent).toMatchObject({
+          organizationId: buyer,
+          ruleKey: 'order.funds-held',
+          subjectType: 'Order',
+          subjectId: held.aggregateId,
+          classification: 'ROUTINE',
+        });
+        expect(intent.contextData).toEqual({ orderId: held.aggregateId, status });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(ORDER_FUNDS_HELD_RULE.template, intent.contextData);
+        expect(notice).toEqual({
+          title: 'رزرو وجه سفارش قطعات',
+          body:
+            status === 'CANCELLING'
+              ? 'وجه سفارش رزرو شد و لغو سفارش در جریان است. آزادسازی وجه هنوز تأیید نشده است.'
+              : 'وجه سفارش رزرو شد. برای پیگیری، جزئیات سفارش را ببینید.',
+          actionPath: '/orders/' + held.aggregateId,
+        });
+        expectNotDisclosed(
+          [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+          [supplier, String(payload.transactionId), String(payload.totalAmountMinor), 'IRR'],
+          { input: payload },
+        );
+      },
+    );
+
+    it('rejects misrouted or invalid holds before ingest without logging payment details', async () => {
+      const { consumer, ingest, logger } = setup();
+      const held = orderFundsHolds[0]!.makeEvent(buyer, supplier);
+      const { payload } = held;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
+        { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Transaction' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, status: 'CANCELLED' } },
+        { payload: { ...payload, heldAt: 'invalid' } },
+        { payload: { ...payload, transactionId: 'PRIVATE-INVALID' } },
+        { payload: { ...payload, totalAmountMinor: '1.5' } },
+      ]) {
+        await expect(consumer.handle({ ...held, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      await expect(consumer.handle(held, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [
+          supplier,
+          String(payload.transactionId),
+          String(payload.totalAmountMinor),
+          'PRIVATE-INVALID',
+        ],
+        { input: { ...payload, invalid: 'PRIVATE-INVALID' } },
+      );
+    });
 
     it('keys version-six replays by return and reveals only the buyer’s return link', async () => {
       const { consumer, ingest, logger } = setup();

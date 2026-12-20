@@ -11,6 +11,7 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
+  orderFundsHolds,
   orderSettlementFailed,
 } from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
@@ -98,6 +99,7 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
 }
 
 const orderNotifications = [
+  ...orderFundsHolds,
   { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
   { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
   { scenario: 'fulfilment', ruleKey: 'order.fulfilled', makeEvent: orderFulfilled },
@@ -1226,6 +1228,7 @@ describe('provincial notification claims', () => {
         'inspection.expiring',
         ...paymentKeys,
         'order.created',
+        'order.funds-held',
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
@@ -1245,6 +1248,7 @@ describe('provincial notification claims', () => {
         'inspection.expiring',
         ...paymentKeys,
         'order.created',
+        'order.funds-held',
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
