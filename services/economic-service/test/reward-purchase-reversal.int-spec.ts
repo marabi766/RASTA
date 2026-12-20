@@ -5,6 +5,7 @@ import {
   readAppliedPurchaseReversals,
   readPendingPurchaseReversalCases,
   readPurchaseReversal,
+  readPurchaseReversalCase,
   readPurchaseReversalWorklist,
 } from '../src/reward/purchase-reversal';
 import {
@@ -254,6 +255,16 @@ function reviewer(organizationId: string): ReturnType<typeof createSystemContext
     callerService: 'economic-service',
     correlationId: 'test-reversal-impact',
   });
+}
+
+function resolveCase(
+  tx: Tx,
+  reversalId: string,
+  organizationId = buyer,
+): ReturnType<typeof readPurchaseReversalCase> {
+  return runWithContext(reviewer(organizationId), () =>
+    readPurchaseReversalCase(tx, organizationId, reversalId),
+  );
 }
 
 function impact(tx: Tx, organizationId = buyer): ReturnType<typeof readPurchaseReversalImpact> {
@@ -1503,6 +1514,69 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('resolves only the exact tenant and both purchase links, refusing ambiguous or malformed cases', async () => {
+    await check('SETTLED', async (tx) => {
+      const other = await seedWorklistPurchase(tx, '4', 'SETTLED');
+      const external = await seedWorklistPurchase(tx, '5', 'SETTLED', foreign);
+      const local = id('SRV');
+      const remote = id('SRV');
+      const crossed = id('SRV');
+      const malformed = id('SRV');
+      const premature = id('SRV');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+          status, gross_minor, commission_minor, net_minor, source_reference)
+        VALUES (${local}, ${buyer}, ${other.transactionId}, ${other.settlementId}, 'OPEN', NULL, NULL, NULL, ${order}),
+               (${remote}, ${foreign}, ${external.transactionId}, ${external.settlementId}, 'OPEN', NULL, NULL, NULL, ${order}),
+               (${crossed}, ${buyer}, ${transaction}, ${other.settlementId}, 'OPEN', NULL, NULL, NULL, ${order}),
+               (${premature}, ${buyer}, ${transaction}, ${settlement}, 'OPEN', 3, 0, 3, ${order}),
+               (${malformed}, ${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 3, 0, 2, ${order})
+      `;
+      const before = await writes(tx);
+      await expect(resolveCase(tx, local)).resolves.toStrictEqual({
+        reversalId: local,
+        orderId: other.orderId,
+        settlementId: other.settlementId,
+        status: 'OPEN',
+      });
+      await expect(resolveCase(tx, remote, foreign)).resolves.toStrictEqual({
+        reversalId: remote,
+        orderId: external.orderId,
+        settlementId: external.settlementId,
+        status: 'OPEN',
+      });
+      for (const key of [remote, crossed, premature, malformed, id('SRV')]) {
+        await expect(resolveCase(tx, key)).resolves.toBeNull();
+      }
+      expect(await writes(tx)).toBe(before);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id, status)
+        VALUES (${local}, ${buyer}, ${transaction}, ${settlement}, 'REJECTED')
+      `;
+      await expect(resolveCase(tx, local)).resolves.toBeNull();
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_creation_quarantine (transaction_id) VALUES (${external.transactionId})
+      `;
+      await expect(resolveCase(tx, remote, foreign)).resolves.toBeNull();
+    });
+  });
+
+  it('withholds both references if the purchase status contradicts the applied amount', async () => {
+    await check('REVERSED', async (tx) => {
+      const pending = id('SRV');
+      const posted = id('SRV');
+      await applied(tx, gross - 1n, 1n, { reversalId: posted });
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id, status)
+        VALUES (${pending}, ${buyer}, ${transaction}, ${settlement}, 'OPEN')
+      `;
+      const before = await writes(tx);
+      await expect(resolveCase(tx, pending)).resolves.toBeNull();
+      await expect(resolveCase(tx, posted)).resolves.toBeNull();
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it.each([
     ['SETTLED', 0n],
     ['PARTIALLY_REVERSED', gross - 1n],
@@ -1513,7 +1587,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await check(status, async (tx) => {
         const open = `SRV_${'1'.repeat(26)}`;
         const proposed = `SRV_${'3'.repeat(26)}`;
-        if (amount) await applied(tx, amount, 1n, { reversalId: `SRV_${'2'.repeat(26)}` });
+        const posted = `SRV_${'2'.repeat(26)}`;
+        if (amount) await applied(tx, amount, 1n, { reversalId: posted });
         await tx.$executeRaw`
         INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
           status, gross_minor, commission_minor, net_minor)
@@ -1542,6 +1617,23 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             : [],
         });
         const before = await writes(tx);
+        const grants = () => tx.$queryRaw`
+          SELECT id, points, monetised, credit_amount_minor FROM pg_temp.reward
+          WHERE organization_id = ${buyer} AND source_reference = ${order} ORDER BY id
+        `;
+        const original = await grants();
+        const key = { orderId: order, settlementId: settlement };
+        for (const [reversalId, caseStatus] of [
+          [open, 'OPEN'],
+          [proposed, 'PROPOSED'],
+          [posted, amount ? 'APPLIED' : null],
+        ] as const) {
+          const reference = caseStatus ? { ...key, reversalId, status: caseStatus } : null;
+          await expect(resolveCase(tx, reversalId)).resolves.toStrictEqual(reference);
+          await expect(resolveCase(tx, reversalId)).resolves.toStrictEqual(reference);
+          await expect(resolveCase(tx, reversalId, foreign)).resolves.toBeNull();
+        }
+        expect(await grants()).toStrictEqual(original);
         await expect(applications(tx)).resolves.toStrictEqual(totals(true));
         await expect(read()).resolves.toStrictEqual(first);
         await expect(read(open)).resolves.toStrictEqual(last);
@@ -1568,6 +1660,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         `;
           const after = await writes(tx);
           const remaining = resolved === open ? last : { items: [] };
+          await expect(resolveCase(tx, resolved)).resolves.toBeNull();
           await expect(read(open)).resolves.toStrictEqual(remaining);
           await expect(read()).resolves.toStrictEqual(remaining);
           await expect(applications(tx)).resolves.toStrictEqual(totals(resolved === open));
@@ -1625,6 +1718,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         await expect(read(first?.nextCursor)).resolves.toStrictEqual(last);
         await expect(read(b)).resolves.toStrictEqual({ items: [] });
         const cases = [...first!.items, ...last!.items];
+        for (const { reversalId } of cases) {
+          await expect(resolveCase(tx, reversalId)).resolves.toStrictEqual({
+            reversalId,
+            orderId: order,
+            settlementId: settlement,
+            status: 'APPLIED',
+          });
+        }
         const appliedGross = cases.reduce((sum, item) => sum + item.grossMinor, 0n);
         expect(cases.reduce((sum, item) => sum + item.netMinor + item.commissionMinor, 0n)).toBe(
           appliedGross,
@@ -1669,6 +1770,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       `;
       const before = await writes(tx);
       await runWithContext(reviewer(buyer), async () => {
+        await expect(readPurchaseReversalCase(tx, buyer, a!)).resolves.toBeNull();
         for (const cursor of [undefined, a]) {
           await expect(
             readAppliedPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1, cursor }),
@@ -1871,8 +1973,10 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('refuses an applied case backed by a foreign journal', async () => {
     await check('REVERSED', async (tx) => {
-      await applied(tx, gross - 1n, 1n);
+      const posted = id('SRV');
+      await applied(tx, gross - 1n, 1n, { reversalId: posted });
       await applied(tx, 1n, 0n, { journalOwner: foreign });
+      await expect(resolveCase(tx, posted)).resolves.toBeNull();
       await expect(
         runWithContext(reviewer(buyer), () =>
           readAppliedPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1 }),

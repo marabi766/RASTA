@@ -289,8 +289,9 @@ const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 const reversalPattern = `^SRV_${ulidSuffix}`;
 const orderIdSchema = prefixedIdSchema(ID_PREFIXES.order);
+const reversalIdSchema = z.string().regex(new RegExp(reversalPattern));
 const caseQuery = worklistQuery.extend({
-  cursor: z.string().regex(new RegExp(reversalPattern)).optional(),
+  cursor: reversalIdSchema.optional(),
 });
 const caseLookup = z.strictObject({
   orderId: orderIdSchema,
@@ -304,6 +305,34 @@ type AppliedCase = {
   commissionMinor: bigint;
   netMinor: bigint;
 };
+
+const caseReference = z.object({
+  reversalId: reversalIdSchema,
+  orderId: orderIdSchema,
+  settlementId: settlementIdSchema,
+  status: z.enum(['OPEN', 'PROPOSED', 'APPLIED']),
+});
+
+/** SYSTEM reconciliation by exact case ID. Status belongs to this case, even
+ * when a sibling has already reversed part or all of the purchase. */
+export async function readPurchaseReversalCase(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  reversalId: string,
+): Promise<z.output<typeof caseReference> | null> {
+  if (!canReviewPurchases(organizationId) || !reversalIdSchema.safeParse(reversalId).success)
+    return null;
+  const rows = await db.$queryRaw<unknown[]>`
+    ${verifiedPurchases(organizationId, { reversalId })}
+    SELECT reversal_id AS "reversalId", source_reference AS "orderId",
+           settlement_id AS "settlementId", case_status AS status
+    FROM verified
+    WHERE ${settledOrApplied}
+  `;
+  if (rows.length !== 1) return null;
+  const result = caseReference.safeParse(rows[0]);
+  return result.success && result.data.reversalId === reversalId ? result.data : null;
+}
 
 /** SYSTEM only. A resolved case disappears even if it was the cursor.
  * A verified settlement with no remaining pending cases gives an empty page.
@@ -391,18 +420,46 @@ function verifiedPurchases(
   organizationId: string,
   lookup:
     | { orderId: string; settlementId: string | undefined; caseView?: 'applied' | 'pending' }
+    | { reversalId: string }
     | { cursor: string | undefined; view: 'applied' }
     | { cursor: string | undefined; view: 'pending'; postedGrantsOnly: boolean | undefined },
 ): Prisma.Sql {
-  const detail = 'orderId' in lookup;
+  const detail = !('view' in lookup);
+  const exact = 'reversalId' in lookup;
   const caseScope =
-    detail && lookup.caseView === 'pending'
+    exact || (detail && lookup.caseView === 'pending')
       ? Prisma.sql`r.status IN ('APPLIED', 'OPEN', 'PROPOSED')`
       : Prisma.sql`r.status = 'APPLIED'`;
-  const selection = detail
-    ? Prisma.sql`AND t.source_reference = ${lookup.orderId}
-        AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`
-    : Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}
+  // Count tenant-local matches before checking links or status. Restrict only
+  // the candidate purchase, never the sibling evidence used to verify it.
+  const target = exact
+    ? Prisma.sql`JOIN (
+        SELECT id, transaction_id, settlement_id, status, count(*) OVER () AS matches,
+               gross_minor, commission_minor, net_minor
+        FROM settlement_reversal
+        WHERE organization_id = ${organizationId} AND id = ${lookup.reversalId}
+      ) target ON target.transaction_id = t.id AND target.settlement_id = s.id
+       AND target.matches = 1
+       AND CASE target.status
+         WHEN 'OPEN' THEN target.gross_minor IS NULL AND target.commission_minor IS NULL
+                          AND target.net_minor IS NULL
+         WHEN 'PROPOSED' THEN target.gross_minor > 0 AND target.commission_minor >= 0
+                          AND target.net_minor >= 0
+                          AND target.gross_minor = target.commission_minor::numeric + target.net_minor
+                          AND target.commission_minor <= s.commission_amount_minor
+                          AND target.net_minor <= s.net_amount_minor
+         WHEN 'APPLIED' THEN TRUE
+         ELSE FALSE END`
+    : Prisma.empty;
+  const validIds = Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}`;
+  let selection: Prisma.Sql;
+  if (exact) {
+    selection = validIds;
+  } else if (detail) {
+    selection = Prisma.sql`AND t.source_reference = ${lookup.orderId}
+        AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`;
+  } else {
+    selection = Prisma.sql`${validIds}
         ${lookup.view === 'pending' && lookup.postedGrantsOnly ? hasPostedPurchaseGrant(organizationId) : Prisma.empty}
         ${lookup.cursor ? Prisma.sql`AND s.id > ${lookup.cursor}` : Prisma.empty}
         AND EXISTS (
@@ -415,10 +472,12 @@ function verifiedPurchases(
                 : Prisma.sql`sibling.status IN ('OPEN', 'PROPOSED')`
             }
         )`;
+  }
   return Prisma.sql`
     WITH candidates AS (
       SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
              s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
+             ${exact ? Prisma.sql`, target.id AS reversal_id, target.status::text AS case_status` : Prisma.empty}
              ${detail ? Prisma.sql`, count(*) OVER () AS matches` : Prisma.empty}
       FROM "transaction" t
       JOIN settlement s ON s.transaction_id = t.id
@@ -427,6 +486,7 @@ function verifiedPurchases(
        AND s.gross_amount_minor = t.gross_amount_minor
        AND s.commission_amount_minor = t.commission_amount_minor
        AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
+      ${target}
       WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
         AND t.source_type = ${ORDER_SOURCE_TYPE}
         AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
@@ -453,7 +513,7 @@ function verifiedPurchases(
            AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
         HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
            ${
-             detail && lookup.caseView
+             exact || (detail && lookup.caseView)
                ? Prisma.sql`AND count(*) FILTER (WHERE ${caseScope}) =
                    count(DISTINCT r.id) FILTER (WHERE ${caseScope} AND r.id ~ ${reversalPattern})`
                : Prisma.empty

@@ -3,6 +3,7 @@ import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
   readPendingPurchaseReversalCases,
+  readPurchaseReversalCase,
   readPurchaseReversalWorklist,
 } from './purchase-reversal';
 import {
@@ -14,6 +15,7 @@ import {
 const buyer = 'test-buyer';
 const order = `ORD_${'1'.repeat(26)}`;
 const settlement = `STL_${'2'.repeat(26)}`;
+const reversalId = `SRV_${'3'.repeat(26)}`;
 const principal = createSystemContext({
   organizationId: buyer,
   callerService: 'economic-service',
@@ -64,6 +66,8 @@ describe('internal purchase reversal impact', () => {
     { ...principal, organizationId: 'test-foreign' },
   ])('refuses unauthorized member disclosure before reading (case %#)', async (caller) => {
     const db = { $queryRaw: jest.fn() };
+    const resolve = () => readPurchaseReversalCase(db, buyer, reversalId);
+    await expect(caller ? runWithContext(caller, resolve) : resolve()).resolves.toBeNull();
     for (const cases of caseReaders) {
       const read = (): Promise<unknown> => cases(db, buyer, order, settlement);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
@@ -610,6 +614,71 @@ describe('internal order reversal summary', () => {
         readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement'),
       ),
     ).resolves.toBeNull();
+  });
+});
+
+describe('exact purchase reversal case', () => {
+  const reference = { reversalId, orderId: order, settlementId: settlement, status: 'OPEN' };
+
+  it('rejects invalid keys and tenant overrides before SQL', async () => {
+    const db = { $queryRaw: jest.fn() };
+    await runWithContext(principal, async () => {
+      for (const key of [
+        '',
+        order,
+        settlement,
+        'SRV_invalid',
+        reversalId + ' ',
+        reversalId.toLowerCase(),
+      ]) {
+        await expect(readPurchaseReversalCase(db, buyer, key)).resolves.toBeNull();
+      }
+      await expect(readPurchaseReversalCase(db, 'test-foreign', reversalId)).resolves.toBeNull();
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it.each(['OPEN', 'PROPOSED', 'APPLIED'])(
+    'projects only the %s case reference on replay',
+    async (status) => {
+      const expected = { ...reference, status };
+      const row = Object.freeze({
+        ...expected,
+        grossMinor: 123n,
+        reason: 'private',
+        userId: 'private',
+      });
+      const db = { $queryRaw: jest.fn().mockResolvedValue([row]) };
+      await runWithContext(principal, async () => {
+        await expect(readPurchaseReversalCase(db, buyer, reversalId)).resolves.toStrictEqual(
+          expected,
+        );
+        await expect(readPurchaseReversalCase(db, buyer, reversalId)).resolves.toStrictEqual(
+          expected,
+        );
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('withholds absent, ambiguous or inconsistent references and propagates outages', async () => {
+    const db = { $queryRaw: jest.fn() };
+    await runWithContext(principal, async () => {
+      for (const rows of [
+        [],
+        [reference, reference],
+        [{ ...reference, reversalId: `SRV_${'4'.repeat(26)}` }],
+        [{ ...reference, orderId: settlement }],
+        [{ ...reference, settlementId: order }],
+        [{ ...reference, status: 'REJECTED' }],
+        [{ ...reference, status: 'PARTIALLY_APPLIED' }],
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce(rows);
+        await expect(readPurchaseReversalCase(db, buyer, reversalId)).resolves.toBeNull();
+      }
+      db.$queryRaw.mockRejectedValueOnce(new Error('unavailable'));
+      await expect(readPurchaseReversalCase(db, buyer, reversalId)).rejects.toThrow('unavailable');
+    });
   });
 });
 
