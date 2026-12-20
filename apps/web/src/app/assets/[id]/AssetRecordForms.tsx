@@ -37,12 +37,15 @@ import {
   RECORD_POLICY_FIELDS,
   type RecordInspectionField,
   type RecordInspectionFormValues,
-  type RecordPolicyFormValues,
 } from '@/lib/asset-record-fields';
 import { INSPECTION_RESULTS } from '@/lib/asset-fields';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { PolicyHistoryCheck } from '@/server/asset-records';
+import type {
+  PolicyDocumentOption,
+  PolicyHistoryCheck,
+  RecordPolicyFormValues,
+} from '@/server/asset-records';
 
 import { IDLE_RECORD_FORM, type RecordFormState } from './record-form-state';
 import { preflightPolicy, submitRecordInspection, submitRecordPolicy } from './record-actions';
@@ -163,6 +166,7 @@ type ExistingPolicy = PolicyKey & PolicyPeriod;
 
 interface PolicyFormProps extends RecordIdentity {
   readonly policies?: readonly ExistingPolicy[];
+  readonly documents?: readonly PolicyDocumentOption[];
 }
 
 // Mirror canonicalAssetIdentifier without importing server code. Case, punctuation
@@ -300,8 +304,12 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
   >(submitRecordPolicy.bind(null, identity.assetId), IDLE_RECORD_FORM);
 
   const retry = state.kind === 'UNCONFIRMED';
-  const values =
+  const values: RecordPolicyFormValues =
     (state.kind === 'INVALID' || retry ? state.values : null) ?? EMPTY_RECORD_POLICY_FORM;
+  const documents = identity.documents ?? [];
+  const [selection, setSelection] = useState<{ source: typeof state; id: string }>();
+  const documentId =
+    !retry && selection?.source === state ? selection.id : (values.documentId ?? '');
   const missingRequest = retry && (!state.submissionId || !state.values);
   const hydrated = useSyncExternalStore(
     subscribeNever,
@@ -401,6 +409,9 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
           RECORD_POLICY_FIELDS.map((name) => (
             <input key={name} type="hidden" name={name} value={values[name]} />
           ))}
+        {retry && !missingRequest && values.documentId && (
+          <input type="hidden" name="documentId" value={values.documentId} />
+        )}
         <fieldset
           ref={fields}
           key={retry ? 'retry' : 'edit'}
@@ -477,7 +488,39 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
               </select>
             )}
           </Field>
-          <div className="hidden sm:block" aria-hidden="true" />
+          {documents.length || documentId || errors.documentId ? (
+            <Field
+              label="سند بیمه‌نامه (اختیاری)"
+              error={errors.documentId}
+              hint="بررسی سوابق فقط مشخصات بیمه‌نامه را می‌سنجد و پیوست سند را تأیید نمی‌کند."
+            >
+              {(control) => (
+                <select
+                  {...control}
+                  name="documentId"
+                  className={controlClassName}
+                  value={documentId}
+                  onChange={(event) =>
+                    setSelection({ source: state, id: event.currentTarget.value })
+                  }
+                >
+                  <option value="">بدون پیوست</option>
+                  {documentId && !documents.some((doc) => doc.documentId === documentId) && (
+                    <option value={documentId}>سند انتخاب‌شده دیگر در فهرست نیست</option>
+                  )}
+                  {documents.map((doc) => (
+                    <option key={doc.documentId} value={doc.documentId}>
+                      {doc.title} — {'\u2066'}
+                      {doc.documentId}
+                      {'\u2069'}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          ) : (
+            <div className="hidden sm:block" aria-hidden="true" />
+          )}
           <Field label="تاریخ شروع" required error={errors.validFrom} hint="از آغاز همین روز.">
             {(control) => (
               <JalaliDateInput

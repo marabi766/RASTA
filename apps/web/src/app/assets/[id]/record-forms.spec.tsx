@@ -72,6 +72,20 @@ const FORMS = [
   },
 ] as const;
 
+it('allows an optional dossier document and never silently clears a stale choice', () => {
+  const doc = { documentId: 'DOC_POLICY', title: 'بیمه بدنه' };
+  const { container, rerender } = render(<RecordPolicyForm {...IDENTITY} documents={[doc]} />);
+  const select = screen.getByRole('combobox', { name: /سند بیمه‌نامه/ });
+  expect(select).toHaveValue('');
+  expect(screen.getByRole('option', { name: /بیمه بدنه/ })).toHaveValue(doc.documentId);
+  fireEvent.change(select, { target: { value: doc.documentId } });
+  rerender(<RecordPolicyForm {...IDENTITY} documents={[]} />);
+  const posted = () => new FormData(container.querySelector('form')!).getAll('documentId');
+  expect(posted()).toEqual([doc.documentId]);
+  fireEvent.change(select, { target: { value: '' } });
+  expect(posted()).toEqual([]);
+});
+
 describe.each(FORMS)('$name', (form) => {
   it('carries the CSRF token, the submission id and the signed baseline — and no field that names an asset', () => {
     const { container } = form.render();
@@ -497,6 +511,7 @@ describe('the policy form', () => {
       coverage: 'THIRD_PARTY',
       premium: '۱۲۰٬۰۰۰٬۰۰۰',
       insuredValue: '9007199254740993',
+      documentId: 'DOC_POLICY',
       validFrom: '2026-10-01',
       validTo: '2027-10-01',
     };

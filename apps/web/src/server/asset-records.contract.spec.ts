@@ -316,6 +316,7 @@ describe('the request bodies', () => {
 
   it('sends a body that satisfies what it pins, for every field the forms hold', () => {
     const policy = parseRecordPolicyForm({
+      documentId: 'DOC_POLICY',
       policyNumber: 'POL-1',
       insurerName: 'بیمه ایران',
       coverage: 'LIABILITY',
@@ -325,9 +326,7 @@ describe('the request bodies', () => {
       validTo: '2027-10-01',
     });
     expect(policy.ok && Object.keys(policy.body).sort()).toEqual(
-      [...schemaProperties('createPolicySchema').keys()]
-        .filter((key) => key !== 'documentId')
-        .sort(),
+      [...schemaProperties('createPolicySchema').keys()].sort(),
     );
     const inspection = parseRecordInspectionForm({
       certificateNo: 'INSP-1',
@@ -356,7 +355,7 @@ describe('the field mappings', () => {
       ['createInspectionSchema', RECORD_INSPECTION_FIELD_MAPPING],
     ] as const) {
       const serviceFields = [...schemaProperties(name).keys()].filter(
-        (key) => key !== 'documentId',
+        (key) => name === 'createPolicySchema' || key !== 'documentId',
       );
       expect(Object.keys(mapping.paths).sort()).toEqual(serviceFields.sort());
     }

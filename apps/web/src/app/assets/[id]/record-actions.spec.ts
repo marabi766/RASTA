@@ -325,7 +325,11 @@ describe.each(CASES)('$name', (testCase) => {
     it('sends the body the service takes, and nothing the person typed beyond the form’s own fields', async () => {
       await redirectedTo(
         submit(
-          formData(testCase, { ...testCase.valid, role: 'SYSTEM_ADMIN', documentId: 'DOC_1' }),
+          formData(testCase, {
+            ...testCase.valid,
+            role: 'SYSTEM_ADMIN',
+            [testCase.record === 'inspection' ? 'documentId' : 'documentRefId']: 'DOC_1',
+          }),
         ),
       );
       expect(testCase.send.mock.calls[0]![2]).toEqual(testCase.body);
@@ -860,6 +864,36 @@ describe('manual policy replay', () => {
     } finally {
       read.mockRestore();
     }
+  });
+
+  it('holds the original policy document and key through a lost reply and an explicit retry', async () => {
+    recordInsurancePolicy.mockResolvedValue({ kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' });
+    const submission = mintSubmissionId(SESSION);
+    const values = { ...policy.valid, documentId: 'DOC_POLICY' };
+    const first = await actions.submitRecordPolicy(
+      ASSET_ID,
+      IDLE_RECORD_FORM,
+      formData(policy, values, { submission }),
+    );
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: submission, values });
+    for (const documentId of ['', 'DOC_OTHER']) {
+      const changed = formData(
+        policy,
+        { ...values, documentId, policyIntent: 'retry' },
+        { submission },
+      );
+      expect(await actions.submitRecordPolicy(ASSET_ID, first, changed)).toEqual(first);
+    }
+    expect(recordInsurancePolicy).toHaveBeenCalledTimes(1);
+    const retry = formData(policy, { ...values, policyIntent: 'retry' }, { submission });
+    expect(await actions.submitRecordPolicy(ASSET_ID, first, retry)).toEqual(first);
+    const request = [
+      SESSION,
+      ASSET_ID,
+      { ...policy.body, documentId: values.documentId },
+      submission,
+    ];
+    expect(recordInsurancePolicy.mock.calls).toEqual([request, request]);
   });
 
   it('keeps the unresolved policy without sending a changed amount or a fresh key', async () => {

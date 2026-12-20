@@ -196,7 +196,11 @@ function stageFixture(stage, app, slot) {
   }
 }
 
-/** @typedef {{selection: string, binding: import('./province-restore-drill.mjs').Binding, verify: () => void}} Bundle */
+/**
+ * @typedef {import('./province-restore-drill.mjs').Binding} Binding
+ * @typedef {{selection: string, binding: Binding, verify: () => void}} Bundle
+ * @typedef {Binding & {databases: string[], dumpManifestSha256: string, rejected: Binding}} Recovery
+ */
 
 /** Resolve the checkout independently of the snapshot and the runner's cwd.
  * @returns {string} */
@@ -283,8 +287,8 @@ function routeChecks(enabled, disabled, data) {
  * digest of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario} [scenario]
- * @param {{restore: (binding: import('./province-restore-drill.mjs').Binding) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: import('./province-restore-drill.mjs').Binding & {databases: string[]}}>}
+ * @param {{restore: (binding: Binding) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery}>}
  */
 export async function rollbackProvinceDrill(onSelection, scenario = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
@@ -388,6 +392,8 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       !isDeepStrictEqual(observed.results, expectedFailure)
     )
       throw new Error();
+    /** @type {Recovery | undefined} */
+    let evidence;
     if (restored) {
       phase = 'recovery verification';
       await restored.recheck();
@@ -395,12 +401,18 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       if (checkoutRevision() !== revision) throw new Error();
       if (readFileSync(active, 'utf8') !== previous.selection || !readFileSync(data).equals(seed))
         throw new Error();
+      evidence = {
+        ...previous.binding,
+        rejected: candidate.binding,
+        databases: restored.databases,
+        dumpManifestSha256: restored.dumpManifestSha256,
+      };
     }
     return {
       candidateStatus: misrouted ? 200 : 503,
       ...(misrouted ? { failedRoute: REWARDS } : {}),
       restored: 'previous',
-      ...(restored ? { recovery: { ...previous.binding, databases: restored.databases } } : {}),
+      ...(evidence && { recovery: evidence }),
       enabled: [...ENABLED],
       disabled: [...DISABLED],
     };

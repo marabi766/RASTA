@@ -26,7 +26,7 @@ import {
   type InventoryCommand,
   type InventoryScope,
 } from '@/lib/inventory-commands';
-import { formatQuantity } from '@/lib/inventory-fields';
+import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import { contextHref, withContext, type InContext } from '@/lib/page-context';
 import type { Binding } from '@/lib/unresolved-order';
 import { currentSession } from '@/server/current-session';
@@ -684,6 +684,29 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
   );
 }
 
+function StockRecoveryLink({
+  query: { context, warehouse, productId, shipmentSide },
+  action,
+}: {
+  query: InContext<InventoryQuery>;
+  action: 'retry' | 'change-warehouse';
+}): ReactElement | null {
+  if (!isWarehouseId(warehouse)) return null;
+  if (productId !== undefined && !PRODUCT_ID_PATTERN.test(productId)) return null;
+  if (action === 'change-warehouse' && !productId) return null;
+
+  // Start a fresh GET without replaying paging positions or a command confirmation.
+  const href = inventoryHref(
+    { context, productId, shipmentSide },
+    { warehouse: action === 'retry' ? warehouse : undefined },
+  );
+  return (
+    <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer" className="self-center">
+      {action === 'retry' ? 'تلاش دوباره برای خواندن موجودی' : 'انتخاب انبار دیگر'}
+    </ButtonLink>
+  );
+}
+
 function StockBody({
   stock,
   query,
@@ -705,10 +728,13 @@ function StockBody({
 
   if (stock.kind === 'UNAVAILABLE' || stock.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="موجودی انبار خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={stock.correlationId}
-      />
+      <div className="flex flex-col gap-3">
+        <ErrorState
+          description="موجودی انبار خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={stock.correlationId}
+        />
+        <StockRecoveryLink query={query} action="retry" />
+      </div>
     );
   }
 
@@ -720,6 +746,7 @@ function StockBody({
         <EmptyState
           title="موجودی این محصول ثبت نشده است"
           description="برای این محصول در انبار انتخاب‌شده رکوردی وجود ندارد. انبار دیگری را بررسی کنید."
+          action={<StockRecoveryLink query={query} action="change-warehouse" />}
         />
       );
     }

@@ -5382,6 +5382,7 @@ it.each([
   answer({ balance, rewards: [] }, 200, noRule, 200, payload);
   const html = await render();
   expect(html).toContain(title);
+  expect(html).not.toContain('تلاش دوباره');
   expect(html).not.toMatch(/مبنای ارزیابی|حد نصاب|سطح فعلی|در این ارزیابی|>۰</);
 });
 
@@ -5419,4 +5420,30 @@ it.each([401, 403, 404, 503, 'offline'])('isolates recognition failures (%s)', a
   );
   expect(html).toContain('۱۵ امتیاز');
   expect(html).not.toMatch(/خبره|همیار|مبنای ارزیابی|private-/);
+  if (status === 403 || status === 404) expect(html).not.toContain('تلاش دوباره');
+});
+
+it('retries recognition at the current expanded history position', async () => {
+  const session = member();
+  const cursor = rewardId(2);
+  const history = { limit: '100', cursor };
+  answerRecognition(evaluated, 503);
+  const unavailable = await render({ ...history, ctx: pageContext(session) });
+  expect(unavailable).toContain('دریافت سطح و نشان‌ها ممکن نشد');
+  expect(unavailable).toContain('id="recognition"');
+  const retryHref = unavailable.match(/<a\b[^>]*href="([^"]*)"[^>]*>تلاش دوباره<\/a>/)?.[1];
+  const href = pageHref(session, '/rewards#recognition', history);
+  expect(retryHref?.replaceAll('&amp;', '&')).toBe(href);
+
+  gateway.mockClear();
+  answerRecognition(evaluated);
+  const retried = await render(
+    Object.fromEntries(new URL(href, 'https://portal.test').searchParams),
+  );
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl + '&cursor=' + cursor);
+  expect(retried).toContain('امتیازهای پیشین');
+  expect(retried).toContain('خبره');
+  expect(retried).toContain('همیار');
+  expect(retried).toContain('پیشگام');
+  expect(retried).not.toContain('تلاش دوباره');
 });

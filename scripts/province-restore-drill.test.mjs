@@ -22,6 +22,7 @@ import {
   TRANSACTION_CHECKS,
 } from './province-restore-drill.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
+import { profileDigest as digestProfile } from './province-start.mjs';
 
 test('snapshot queries fingerprint each transaction table separately for both fixture tenants', () => {
   const tables = new Map([
@@ -49,18 +50,38 @@ const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-const transactions = Object.fromEntries(
-  [...TRANSACTION_CHECKS].map(([database, { columns }]) => [
-    database,
-    ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [
-      id,
-      ...Array.from({ length: columns }, (_, i) =>
-        createHash('sha256')
-          .update(JSON.stringify([database, id, i]))
-          .digest('hex'),
-      ),
-    ]),
+// Both offline transports archive rows, never the expected fingerprints. Keep
+// the same table order as TRANSACTION_CHECKS. JSON here is local to the fixture.
+const tenants = ['ORG-DRILL-A', 'ORG-DRILL-B'];
+const firstQuoteRial = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+/** @type {Record<string, {organizationId: string, id: string}[][]>} */
+const records = {
+  rasta_marketplace: tenants.map((organizationId, i) => [
+    { organizationId, id: 'order-' + i },
+    { organizationId, id: 'line-' + i, orderId: 'order-' + i, quantity: i + 1 },
   ]),
+  rasta_procurement: tenants.map((organizationId, i) => [
+    { organizationId, id: 'request-' + i, aggregationId: 'group-' + i },
+    { organizationId, id: 'group-' + i, quantity: i + 2 },
+    { organizationId, id: 'rfq-' + i, aggregationId: 'group-' + i },
+    {
+      organizationId,
+      id: 'quote-' + i,
+      rfqId: 'rfq-' + i,
+      amountRial: (firstQuoteRial + BigInt(i)).toString(),
+    },
+  ]),
+};
+
+/** @param {{organizationId: string}[][]} rows @returns {string[][]} */
+function fingerprints(rows) {
+  return rows.map((tables) => [
+    tables[0].organizationId,
+    ...tables.map((row) => createHash('sha256').update(JSON.stringify(row)).digest('hex')),
+  ]);
+}
+const transactions = Object.fromEntries(
+  Object.entries(records).map(([db, rows]) => [db, fingerprints(rows)]),
 );
 const databases = [
   'asset',
@@ -107,7 +128,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false) {
       if (markers === 'missing') rows.pop();
     }
     if (versioned) for (const row of rows) row[1] += '/' + revision;
-    const data = versioned ? { rows, records: transactions[db] } : rows;
+    const data = versioned ? { rows, records: records[db] } : rows;
     writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(data)));
   }
   const bundle = {
@@ -185,7 +206,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false) {
     const data = JSON.parse(readFileSync(file, 'utf8'));
     if (input.includes('jsonb_agg')) {
       assert.equal(input, TRANSACTION_CHECKS.get(database)?.sql);
-      return JSON.stringify([database, data.records]);
+      return JSON.stringify([database, fingerprints(data.records)]);
     }
     assert.match(input, markerReadback);
     state.readbacks.push(database);
@@ -222,16 +243,22 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
   /** @type {string[]} */
   const slots = [];
   let pin = '';
+  let candidatePin = '';
   const report = await rollbackProvinceDrill(
     (dir) => {
       const active = JSON.parse(readFileSync(join(dir, 'active.json'), 'utf8'));
       slots.push(active.slot);
       if (!pin) pin = active.pin;
+      if (active.slot === 'candidate') candidatePin = active.pin;
       if (active.slot === 'previous') assert.equal(active.pin, pin);
       const rows = databases.map((db) => {
         const data = JSON.parse(readFileSync(join(root, db), 'utf8'));
         const markers = [db, data.rows];
-        return data.records ? [markers, [db, data.records]] : markers;
+        assert.deepEqual(data.records, records[db]);
+        if (data.records) {
+          return [markers, [db, fingerprints(data.records)]];
+        }
+        return markers;
       });
       const digest = createHash('sha256')
         .update(JSON.stringify([{ pin, profileDigest, revision }, rows]))
@@ -244,7 +271,20 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
   assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
   assert.deepEqual(state.restores, databases);
   assert.deepEqual(state.readbacks, [...databases, ...databases]);
-  assert.deepEqual(report.recovery, { pin, profileDigest, revision, databases });
+  assert.notEqual(candidatePin, pin);
+  assert.deepEqual(report.recovery, {
+    pin,
+    profileDigest,
+    revision,
+    databases,
+    dumpManifestSha256: createHash('sha256').update(bundle.dumpManifest).digest('hex'),
+    rejected: {
+      pin: candidatePin,
+      profileDigest: digestProfile({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] }),
+      revision,
+    },
+  });
+  assert.deepEqual(report.disabled, ['/v1/rewards/me', '/v1/warehouses', '/v1/insurance-policies']);
   assert.equal(report.restored, 'previous');
   assert.equal(report.failedRoute, '/v1/rewards/me');
   assert.deepEqual(report.enabled, [
@@ -254,7 +294,10 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
     '/v1/rfqs',
     '/v1/rfqs/R1/quotations/mine',
   ]);
-  assert.doesNotMatch(JSON.stringify(report), /ORG-DRILL-|آزمایش/);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /ORG-DRILL-|آزمایش|quote-|amountRial|900719925474099/,
+  );
 });
 
 test('snapshot rejects cross-revision, cross-archive and incomplete source evidence before startup', async (t) => {
@@ -342,7 +385,12 @@ for (const fault of [
   'changed build',
   'lost marker',
   'lost order',
+  'changed line quantity',
+  'detached demand',
+  'changed group quantity',
+  'detached RFQ',
   'swapped quotes',
+  'changed quote amount',
   'unhealthy RFQ route',
 ]) {
   test(`recovery rejects ${fault} on the previous version`, async (t) => {
@@ -358,13 +406,21 @@ for (const fault of [
         if (selections === 3 && fault !== 'unhealthy RFQ route') {
           const file = join(
             source.root,
-            fault === 'lost order' ? 'rasta_marketplace' : 'rasta_procurement',
+            ['lost order', 'changed line quantity'].includes(fault)
+              ? 'rasta_marketplace'
+              : 'rasta_procurement',
           );
           const data = JSON.parse(readFileSync(file, 'utf8'));
           if (fault === 'lost marker') data.rows.pop();
-          if (fault === 'lost order') data.records[0][1] = null;
+          if (fault === 'lost order') data.records[0].shift();
+          if (fault === 'changed line quantity') data.records[0][1].quantity++;
+          if (fault === 'detached demand') data.records[0][0].aggregationId = null;
+          if (fault === 'changed group quantity') data.records[1][1].quantity++;
+          if (fault === 'detached RFQ') data.records[1][2].aggregationId = null;
+          if (fault === 'changed quote amount')
+            data.records[0][3].amountRial = (firstQuoteRial - 1n).toString();
           if (fault === 'swapped quotes')
-            [data.records[0][4], data.records[1][4]] = [data.records[1][4], data.records[0][4]];
+            [data.records[0][3], data.records[1][3]] = [data.records[1][3], data.records[0][3]];
           writeFileSync(file, JSON.stringify(data));
         }
       },
@@ -476,6 +532,8 @@ syncBuiltinESMExports();
 `;
 const transport = `
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+${fingerprints}
 const fs = require('node:fs');
 const { join } = require('node:path');
 const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
@@ -524,7 +582,7 @@ if (args[0] === 'compose') {
     } else if (input.includes('pg_class')) result = [db, fs.statSync(path).size === 0];
     else if (input.includes('jsonb_agg')) {
       trace('transactions ' + db);
-      result = [db, read(path).records];
+      result = [db, fingerprints(read(path).records)];
     } else {
       assert.match(input.toString('utf8'), ${markerReadback});
       const data = read(path);
@@ -589,7 +647,10 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
     );
     assert.ifError(result.error);
     const raw = readFileSync(reportPath, 'utf8');
-    assert.doesNotMatch(raw + result.stdout + result.stderr, /ORG-DRILL-|private synthetic|آزمایش/);
+    assert.doesNotMatch(
+      raw + result.stdout + result.stderr,
+      /ORG-DRILL-|private synthetic|آزمایش|900719925474099[34]|quote-[01]/,
+    );
     for (const [, ...hashes] of Object.values(transactions).flat())
       for (const hash of hashes) assert.ok(!(raw + result.stdout + result.stderr).includes(hash));
     const report = JSON.parse(raw);
@@ -626,11 +687,20 @@ const restoredDatabase = (db) => [
 const restored = databases.flatMap(restoredDatabase);
 
 test('guarded snapshot CLI verifies both transaction owners and tenants again after route rollback', (t) => {
-  const { execute } = guardedFixture(t, 'clean', true);
+  const { execute, bundle } = guardedFixture(t, 'clean', true);
   const { report, operations, status, stderr } = execute();
   assert.equal(status, 0, stderr);
   assert.equal(report.passed, true);
-  assert.equal(report.province.recovery.revision, revision);
+  const { recovery, disabled } = report.province;
+  assert.equal(recovery.revision, revision);
+  assert.equal(recovery.rejected.revision, revision);
+  assert.equal(recovery.profileDigest, JSON.parse(bundle.dumpManifest).profileDigest);
+  assert.notEqual(recovery.rejected.profileDigest, recovery.profileDigest);
+  assert.match(recovery.pin, /^[a-f0-9]{64}$/);
+  assert.match(recovery.rejected.pin, /^[a-f0-9]{64}$/);
+  assert.notEqual(recovery.rejected.pin, recovery.pin);
+  assert.equal(recovery.dumpManifestSha256, JSON.parse(bundle.restoreManifest).dumpManifestSha256);
+  assert.deepEqual(disabled, ['/v1/rewards/me', '/v1/warehouses', '/v1/insurance-policies']);
   assert.deepEqual(report.province.databases, databases);
   assert.equal(report.province.restored, 'previous');
   assert.equal(report.province.failedRoute, '/v1/rewards/me');
@@ -645,6 +715,7 @@ test('guarded snapshot CLI verifies both transaction owners and tenants again af
     operations.filter((op) => op.startsWith('marker ')),
     [...checks, ...checks],
   );
+  t.diagnostic(JSON.stringify(recovery));
 });
 
 test('guarded snapshot CLI refuses a different bundle revision before destination setup', (t) => {
