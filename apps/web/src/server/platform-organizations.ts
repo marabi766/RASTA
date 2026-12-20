@@ -1,4 +1,8 @@
-import { organizationIdSchema } from '@rasta/contracts';
+import {
+  organizationIdSchema,
+  ORGANIZATION_NAME_PATTERN,
+  PERSON_NAME_PATTERN,
+} from '@rasta/contracts';
 import { z } from 'zod';
 
 import { normalizePersianText, withoutBidiControls } from '@/lib/format';
@@ -176,7 +180,7 @@ const MISSING_ORGANIZATION_LABEL = 'یافت نشد';
 
 // Match the organization directory's displayName contract before pairing it with an applicant.
 const organizationLabel = z.string().trim().min(2).max(200)
-  .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
+  .regex(ORGANIZATION_NAME_PATTERN);
 
 export const organizationSummary = organizationSchema.pick({ id: true, type: true })
   .extend({ name: organizationLabel });
@@ -187,7 +191,7 @@ const directoryName = z
   .min(1)
   .max(201)
   .refine((value) => !/\p{Nd}/u.test(value))
-  .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Mark}\s‌'’.-]+$/u);
+  .regex(PERSON_NAME_PATTERN);
 const directoryRoles = Object.keys(ROLE_LABELS);
 const directoryPerson = z.strictObject({
   name: directoryName,

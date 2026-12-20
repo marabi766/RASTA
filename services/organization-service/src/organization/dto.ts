@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   cursorPaginationSchema,
+  ORGANIZATION_NAME_PATTERN,
   ID_PREFIXES,
   isoDateTime,
   numberInput,
@@ -66,10 +67,7 @@ const displayName = z
   .trim()
   .min(2)
   .max(200)
-  .regex(
-    /^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u,
-    'Name contains unsupported characters',
-  );
+  .regex(ORGANIZATION_NAME_PATTERN, 'Name contains unsupported characters');
 
 /** WGS 84 bounds. Rejects the classic swapped lat/lng, which lands in the sea. */
 const coordinate = z
