@@ -2,21 +2,28 @@ import tailwind from '@tailwindcss/postcss';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import postcss from 'postcss';
+import type { ReactElement } from 'react';
 
 import {
   fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   insuranceComparisonTarget,
+  policyHistoryAnchor,
   type ClaimFollowUp,
   type InspectionSummary,
   type InsurancePolicySummary,
 } from '@/server/asset-records';
 import { readFromGateway } from '@/server/assets';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
 
 import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import { HistoryDateField } from './AssetRecordsPolicyLookup';
+import AssetDossierPage from './page';
 import {
   submitInsuranceReview,
   submitPolicyVerification,
@@ -37,7 +44,19 @@ jest.mock('./insurance-actions', () => ({
   submitPolicyVerification: jest.fn(),
   submitPolicyVerifications: jest.fn(),
 }));
-jest.mock('@/server/assets', () => ({ readFromGateway: jest.fn() }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => false }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
+jest.mock('@/server/assets', () => ({
+  ...jest.requireActual('@/server/assets'),
+  readFromGateway: jest.fn(),
+  fetchDossier: async () => ({ kind: 'OK', data: { asset: { status: 'ACTIVE' }, documents: [] } }),
+}));
 jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -192,6 +211,139 @@ describe('claim follow-up', () => {
       expect(document.getElementById(claim.anchor)).toBeNull();
       expect(screen.queryByRole('link', { name: 'بررسی مدارک پرونده' })).toBeNull();
     }
+  });
+
+  describe('retrying the claim list with readable policy history', () => {
+    const assetId = 'AST-TEST';
+    const path = `/assets/${assetId}`;
+    const claimsPath = `/v1${path}/insurance-claims`;
+    const retry = 'تلاش دوباره برای دریافت پرونده‌های خسارت';
+    const session = {
+      subject: 'USR_1',
+      username: 'operator',
+      organizationId: 'ORG_1',
+      accessToken: actingAccessToken('ORG_1'),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test',
+      csrfToken: 'csrf',
+      issuedAt: 1_900_000_000,
+    };
+    const scope = { assetId, organizationId: session.organizationId };
+    const incident = {
+      ...scope,
+      id: 'CLM-ONE',
+      policyId: recorded.id,
+      incidentAt: claim.incidentAt,
+      status: claim.status,
+      description: 'private-note',
+      claimedAmountMinor: '123456789',
+    };
+    const gateway = jest.mocked(callGateway);
+
+    beforeEach(() => {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      jest
+        .mocked(readFromGateway)
+        .mockImplementation(
+          jest.requireActual<typeof import('@/server/assets')>('@/server/assets').readFromGateway,
+        );
+      window.history.replaceState(null, '', path);
+    });
+
+    afterEach(() => {
+      jest.mocked(readFromGateway).mockReset();
+      gateway.mockReset();
+      window.history.replaceState(null, '', '/');
+    });
+
+    async function records(status: number): Promise<ReactElement> {
+      gateway.mockClear().mockImplementation(async ({ path: requestPath }) => {
+        const correlationId = 'test';
+        if (requestPath === `/v1${path}/insurance-policies`) {
+          return { data: [{ ...policy({ id: recorded.id }), ...scope }], correlationId };
+        }
+        if (requestPath === claimsPath) {
+          if (status !== 200) throw new GatewayRequestError(status, correlationId);
+          return { data: [incident], correlationId };
+        }
+        return { data: [], correlationId };
+      });
+      const url = new URL(window.location.href);
+      const shell: ReactElement<{ children: ReactElement<{ records: ReactElement }> }> =
+        await AssetDossierPage({
+          params: Promise.resolve({ id: assetId }),
+          searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+        });
+      const reads = gateway.mock.calls.map(([request]) => request);
+      expect(reads.filter((request) => request.path.startsWith(claimsPath))).toEqual([
+        expect.objectContaining({
+          path: claimsPath,
+          credential: expect.objectContaining({ organizationId: session.organizationId }),
+        }),
+      ]);
+      for (const request of reads) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request).not.toHaveProperty('body');
+      }
+      expect(writeThroughGateway).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      return shell.props.children.props.records;
+    }
+
+    function expectHistory(): void {
+      const anchor = policyHistoryAnchor(session, assetId, recorded.id);
+      expect(document.getElementById(anchor)).toHaveTextContent(recorded.policyNumber);
+    }
+
+    it('retries repeated 503s with a fresh scoped GET and restores the original policy link', async () => {
+      const { rerender } = render(await records(503));
+      for (const status of [503, 200]) {
+        expectHistory();
+        expect(screen.queryByRole('link', { name: /پیگیری خسارت/ })).toBeNull();
+        const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: retry });
+        const previous = window.location.search;
+        // jsdom does not navigate. Route the clicked link back through the page loader.
+        anchor.addEventListener(
+          'click',
+          (event) => {
+            event.preventDefault();
+            window.history.pushState(null, '', anchor.href);
+          },
+          { once: true },
+        );
+        fireEvent.click(anchor);
+        const url = new URL(window.location.href);
+        expect(url.pathname).toBe(path);
+        expect(url.hash).toBe('#insurance-claims');
+        expect(url.search).not.toBe(previous);
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+          ctx: pageContext(session),
+          claimRetry: expect.any(String),
+        });
+        rerender(await records(status));
+      }
+      expectHistory();
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      expect(screen.getByRole('link', { name: /پیگیری خسارت/ })).toHaveAttribute(
+        'href',
+        `#${row.id}`,
+      );
+      expect(within(row).getByRole('link', { name: 'بررسی مدارک پرونده' })).toBeVisible();
+      expect(document.body.innerHTML).not.toMatch(/CLM-ONE|private-note|123456789/);
+    });
+
+    it('removes a previously visible claim and all recovery links on 403', async () => {
+      const { rerender } = render(await records(200));
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      rerender(await records(403));
+      expectHistory();
+      expect(screen.getByText(/اجازهٔ دیدن پرونده‌های خسارت/)).toBeVisible();
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      expect(screen.queryByRole('link', { name: /پیگیری خسارت|بررسی مدارک پرونده/ })).toBeNull();
+      expect(document.body.innerHTML).not.toContain(row.id);
+      expect(document.body.innerHTML).not.toMatch(/CLM-ONE|private-note|123456789/);
+    });
   });
 
   it('shows the original Tehran dates after renewal and clears evidence on a mismatched detail', async () => {
