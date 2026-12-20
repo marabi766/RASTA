@@ -295,6 +295,7 @@ describe('in-app deployment scope', () => {
             'insurance.expiring',
             'insurance.expired',
             'insurance.claim-opened',
+            'insurance.claim-document-attached',
             'insurance.claim-review-started',
             'insurance.claim-decided',
             'insurance.claim-settlement-recorded',

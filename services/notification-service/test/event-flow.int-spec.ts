@@ -931,7 +931,7 @@ describeWithKafka('event flow over Kafka', () => {
         eventId: ulid(),
         payload: {
           ...event.payload,
-          ...(outcome === 'REVIEW_STARTED'
+          ...(outcome === 'REVIEW_STARTED' || outcome === 'DOCUMENT_ATTACHED'
             ? { claimId: 'invalid-claim' }
             : { [outcome === 'OPENED' ? 'claimedAmountMinor' : 'approvedAmountMinor']: 123 }),
         },
@@ -1003,6 +1003,8 @@ describeWithKafka('event flow over Kafka', () => {
             event.payload.policyId,
             event.payload.notes,
             event.payload.reviewedBy,
+            event.payload.documentId,
+            event.payload.attachedBy,
             event.payload.decidedBy,
             event.payload.recordedBy,
             event.payload.settlementReference,

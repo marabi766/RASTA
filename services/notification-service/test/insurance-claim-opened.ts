@@ -29,6 +29,25 @@ export function insuranceClaimOpened(
   };
 }
 
+export function insuranceClaimDocumentAttached(
+  organizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const opened = insuranceClaimOpened(organizationId);
+  const { claimId, assetId } = opened.payload;
+  return {
+    ...opened,
+    eventName: 'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
+    streamSeq: 2,
+    payload: {
+      organizationId,
+      claimId,
+      assetId,
+      documentId: 'DOC_' + ulid(),
+      attachedBy: 'USR_' + ulid(),
+    },
+  };
+}
+
 export function insuranceClaimReviewStarted(
   organizationId: string,
 ): EventEnvelope<Record<string, unknown>> {
@@ -95,6 +114,13 @@ export const claimNotices = [
     ruleKey: 'insurance.claim-opened',
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+  },
+  {
+    outcome: 'DOCUMENT_ATTACHED',
+    makeEvent: insuranceClaimDocumentAttached,
+    ruleKey: 'insurance.claim-document-attached',
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'مدرک تازه‌ای به پروندهٔ خسارت افزوده شد.',
   },
   {
     outcome: 'REVIEW_STARTED',
