@@ -399,6 +399,32 @@ function subscribeToPageShow(refresh: () => void): () => void {
   return () => window.removeEventListener('pageshow', refresh);
 }
 
+// A storage event does not fire in the writing tab. Keep history and comparison
+// in sync without including references or terms in the notification.
+const RECEIPT_CHANGE = 'rasta:insurance:receipt-change';
+
+function subscribeToReceipts(refresh: () => void): () => void {
+  const unsubscribe = subscribeToPageShow(refresh);
+  window.addEventListener(RECEIPT_CHANGE, refresh);
+  return () => {
+    unsubscribe();
+    window.removeEventListener(RECEIPT_CHANGE, refresh);
+  };
+}
+
+function savedReference(slot: string | undefined): string | undefined {
+  const saved = restore(slot);
+  return saved.kind === 'SAVED_RECEIPT' ? saved.reference : undefined;
+}
+
+function useSavedReference(slot: string | undefined): string | undefined {
+  return useSyncExternalStore(
+    slot ? subscribeToReceipts : subscribe,
+    () => savedReference(slot),
+    () => undefined,
+  );
+}
+
 export function RenewalLink({
   href,
   policyNumber,
@@ -434,6 +460,7 @@ async function reopenReceipt(
   reference: string,
 ): Promise<LocalState> {
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
+  if (savedReference(slot) !== reference) return { kind: 'RECEIPT_UNAVAILABLE' };
   const form = new FormData();
   form.set(CSRF_FIELD, review.csrfToken);
   form.set(
@@ -453,11 +480,15 @@ async function reopenReceipt(
     return retry;
   }
   if (result.kind === 'REFUSED') return result;
-  if (result.kind === 'SIMULATED') return { ...result, reopened: true };
+  if (result.kind === 'SIMULATED')
+    return { ...result, reopened: true, recoveryReference: reference };
   if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED') return retry;
   try {
     const key = receiptSlot(slot);
-    if (sessionStorage.getItem(key) === reference) sessionStorage.removeItem(key);
+    if (sessionStorage.getItem(key) === reference) {
+      sessionStorage.removeItem(key);
+      window.dispatchEvent(new Event(RECEIPT_CHANGE));
+    }
   } catch {
     // A surviving reference still requires server verification.
   }
@@ -499,26 +530,23 @@ function OfferTerms({
   );
 }
 
-export function RenewalReceipt({
+export function HistoryReceipt({
   review,
   recoveryKey,
   policyNumber,
   samples,
 }: {
-  review: ReceiptScope & { renewalPolicyId: string };
+  review: ReceiptScope;
   recoveryKey: string;
-  policyNumber: string;
+  policyNumber?: string;
   samples: Labels;
 }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
-  function savedReference(): string | undefined {
-    const saved = restore(slot);
-    return saved.kind === 'SAVED_RECEIPT' ? saved.reference : undefined;
-  }
-  const reference = useSyncExternalStore(subscribeToPageShow, savedReference, () => undefined);
+  const reference = useSavedReference(slot);
+  const renewal = review.renewalPolicyId !== null;
+  const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
   const [lookup, action, pending] = useActionState(async () => {
-    // A newer pending request takes precedence even if storage changed after render.
-    if (!reference || savedReference() !== reference) return null;
+    if (!reference) return null;
     return { reference, result: await reopenReceipt(review, slot, reference) };
   }, null);
 
@@ -532,16 +560,16 @@ export function RenewalReceipt({
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col gap-2">
       {result?.kind === 'SIMULATED' ? (
-        <OfferTerms state={result} samples={samples} renewal />
+        <OfferTerms state={result} samples={samples} renewal={renewal} />
       ) : (
         <form action={action} className="flex flex-col items-start gap-2">
           <Button
             type="submit"
             tone="secondary"
             disabled={pending}
-            aria-label={`نمایش رسید شبیه‌سازی تمدید برای بیمه‌نامهٔ ${policyNumber}`}
+            aria-label={policyNumber ? `${label} برای بیمه‌نامهٔ ${policyNumber}` : label}
           >
-            {pending ? 'در حال بررسی رسید…' : 'نمایش رسید شبیه‌سازی تمدید'}
+            {pending ? 'در حال بررسی رسید…' : label}
           </Button>
           {!pending && result?.kind === 'RECEIPT_RETRY' && (
             <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
@@ -593,6 +621,7 @@ async function submitWithRecovery(
     try {
       // Persist before dispatch, including when navigation interrupts the action itself.
       sessionStorage.setItem(slot, reference);
+      window.dispatchEvent(new Event(RECEIPT_CHANGE));
     } catch {
       return { kind: 'STORAGE_FAILED' };
     }
@@ -621,6 +650,7 @@ async function submitWithRecovery(
       // Promote only the matching pending lookup. A late reply cannot replace a newer receipt.
       if (result.kind === 'SIMULATED') sessionStorage.setItem(receiptSlot(slot), reference);
       sessionStorage.removeItem(slot);
+      window.dispatchEvent(new Event(RECEIPT_CHANGE));
     }
   } catch {
     // A surviving reference can only repeat a status check.
@@ -653,11 +683,19 @@ function OfferReview({
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
+  const saved = useSavedReference(slot);
   const [initial] = useState(() => restore(slot));
-  const [state, action, pending] = useActionState(
+  const [response, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot),
     initial,
   );
+  // The other receipt view may have invalidated this lookup while it was in flight.
+  const state: LocalState =
+    response.kind === 'SIMULATED' &&
+    response.recoveryReference &&
+    response.recoveryReference !== saved
+      ? { kind: 'RECEIPT_UNAVAILABLE' }
+      : response;
   const message = reviewMessage(state);
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
@@ -675,7 +713,8 @@ function OfferReview({
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
-  const canReopen = state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY';
+  const canReopen =
+    (state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY') && state.reference === saved;
   const simulated =
     state.kind === 'SIMULATED' &&
     (restored || choices.includes(state.sample)) &&

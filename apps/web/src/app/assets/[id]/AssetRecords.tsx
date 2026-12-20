@@ -38,10 +38,10 @@ import {
 import { ownValue } from '@/lib/own-key';
 import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
 import {
+  HistoryReceipt,
   InsuranceReview,
   ReadOnlyOfferCeilings,
   RenewalLink,
-  RenewalReceipt,
 } from './InsuranceReview';
 
 /**
@@ -486,7 +486,7 @@ function PolicyList({
           </dl>
           {simulationLink}
           {view === 'history' && link && recovery && policy.renewalRecoveryKey && (
-            <RenewalReceipt
+            <HistoryReceipt
               key={policy.renewalRecoveryKey}
               recoveryKey={policy.renewalRecoveryKey}
               review={{ ...recovery, renewalPolicyId: policy.id }}
@@ -823,6 +823,10 @@ export function AssetRecords({
     (quotes?.kind === 'UNAVAILABLE' || quotes?.kind === 'MALFORMED') &&
     review?.recoveryKey &&
     Object.keys(review.tokens).length === 0;
+  const historyRecovery =
+    renewal === undefined && review?.recoveryKey && (validComparison || recoveryOnly)
+      ? { assetId: review.assetId, csrfToken: review.csrfToken }
+      : undefined;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
   const baseline =
     policies &&
@@ -848,6 +852,18 @@ export function AssetRecords({
           title="بیمه‌نامه‌ها"
           description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
         >
+          {policies.kind === 'OK' && quoteLinks && historyRecovery && review?.recoveryKey && (
+            <HistoryReceipt
+              key={JSON.stringify([
+                quoteLinks.context,
+                historyRecovery.assetId,
+                review.recoveryKey,
+              ])}
+              recoveryKey={review.recoveryKey}
+              review={{ ...historyRecovery, renewalPolicyId: null }}
+              samples={samples}
+            />
+          )}
           {policies.kind === 'OK' ? (
             <PolicyList
               context={quoteLinks?.context}
@@ -860,11 +876,7 @@ export function AssetRecords({
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
-              recovery={
-                renewal === undefined && review?.recoveryKey && (validComparison || recoveryOnly)
-                  ? { assetId: review.assetId, csrfToken: review.csrfToken }
-                  : undefined
-              }
+              recovery={historyRecovery}
               rejectedRenewalId={rejectedRenewalId}
             />
           ) : (
