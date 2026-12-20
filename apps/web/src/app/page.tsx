@@ -164,7 +164,7 @@ export default async function HomePage() {
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
   if (actingOrganization && membership?.status !== 'ACTIVE') {
-    return <MembershipRecovery session={session} result={result} />;
+    return <MembershipRecovery context={pageContext(session)} session={session} result={result} />;
   }
   const navigation = visiblePortalNavigation(session, actingOrganization ? 'organization' : 'all');
   const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
