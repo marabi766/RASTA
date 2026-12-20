@@ -206,7 +206,16 @@ function ProductRows({
     product,
     terms: offerTerms(product, buyerOrganizationId, quantity),
   }));
+  let matchingProducts = 0;
+  let unmatchedProducts = 0;
+  let unknownProducts = 0;
   if (quantity !== undefined) {
+    for (const { terms } of rows) {
+      if (terms === undefined) unknownProducts++;
+      else if (terms === null) unmatchedProducts++;
+      else matchingProducts++;
+    }
+
     // The service has already limited the page. Rank only this window by the displayed terms.
     rows.sort(({ terms: a }, { terms: b }) => {
       if (!a) return b ? 1 : 0;
@@ -217,14 +226,16 @@ function ProductRows({
       return a.minimum < b.minimum ? -direction : direction;
     });
   }
-  const matchingProducts = quantity === undefined ? 0 : rows.filter(({ terms }) => terms).length;
   return (
     <TableScroll label="فهرست کالا و خدمت">
       {quantity !== undefined ? (
         <p dir="rtl" className="mb-2 text-start text-sm text-content-muted">
           برای تعداد درخواستی در همین صفحه، {toPersianDigits(String(matchingProducts))} محصول با
-          پیشنهاد منطبق و {toPersianDigits(String(rows.length - matchingProducts))} محصول بدون
-          پیشنهاد منطبق نمایش داده می‌شود.
+          پیشنهاد منطبق و {toPersianDigits(String(unmatchedProducts))} محصول بدون پیشنهاد منطبق
+          نمایش داده می‌شود.
+          {unknownProducts > 0
+            ? ` وضعیت پیشنهاد برای ${toPersianDigits(String(unknownProducts))} محصول نامشخص است.`
+            : null}
         </p>
       ) : null}
       <table className="w-full border-collapse text-sm">
