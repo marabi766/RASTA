@@ -11,7 +11,7 @@ import { webServerEnv } from '@/server/env';
 import { readOrderShipments } from '@/server/inventory';
 import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder } from '@/server/orders';
-import { pageHref, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
 import { sellerOfferLinks } from '@/server/seller-offers';
 import {
@@ -153,6 +153,7 @@ export default async function OrderPage({
     session,
     <OrderDetailScreen
       result={result}
+      retry={result.kind === 'UNAVAILABLE' ? { id, context: pageContext(session) } : undefined}
       isBuyer={isBuyer}
       finance={finance}
       shipments={shipments}
