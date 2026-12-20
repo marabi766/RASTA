@@ -5,6 +5,7 @@ import { kafkaClientConfig, kafkaConnectionFor, OutboxRelay } from '@rasta/nest-
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
 import { SERVICE_NAME } from '../src/config/env';
+import { ConcludedOutcomeRepository } from '../src/performance/concluded-outcome.repository';
 import { PerformanceEventRepository } from '../src/performance/performance-event.repository';
 import { PERFORMANCE_CONSUMED_TOPICS } from '../src/performance/performance.consumer';
 import type { PrismaService } from '../src/prisma/prisma.service';
@@ -42,6 +43,7 @@ const APPLICATION_ENV = [
   'OIDC_AUDIENCE',
   'INTERNAL_TOKEN_SECRET',
   'SUPPLIER_PERFORMANCE_CONSUMER_ENABLED',
+  'RASTA_PROVINCE_PROFILE',
   'KAFKA_ALLOW_PLAINTEXT',
   'NODE_ENV',
 ] as const;
@@ -50,6 +52,7 @@ function withApplicationEnv(overrides: Partial<Record<(typeof APPLICATION_ENV)[n
   const saved = Object.fromEntries(APPLICATION_ENV.map((key) => [key, process.env[key]]));
   Object.assign(process.env, {
     SERVICE_NAME,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test-supplier', modules: ['parts'] }),
     DATABASE_URL: databaseUrl(),
     OIDC_ISSUER_URL: 'http://gatetest.invalid/realms/rasta',
     OIDC_JWKS_URI: 'http://gatetest.invalid/realms/rasta/certs',
@@ -174,24 +177,60 @@ describeWithKafka('the performance consumer gate, on the authenticated broker', 
         },
       });
 
+      const outcomes = new ConcludedOutcomeRepository(prisma);
+      const rating = review();
+      const completion: EventEnvelope = {
+        ...rating,
+        eventId: 'EVT_' + ulid(),
+        eventName: 'ORDER_COMPLETED',
+        occurredAt: '2026-09-28T08:00:00.000Z',
+        payload: {
+          orderId,
+          buyerOrganizationId: buyer,
+          supplierOrganizationId: supplier,
+          totalAmountMinor: '1000',
+          commissionAmountMinor: '10',
+          netAmountMinor: '990',
+          currency: 'IRR',
+          settlementId: 'STL_' + ulid(),
+          completedAt: '2026-09-28T08:00:00.000Z',
+        },
+      };
+      const completionsFor = (org: string) =>
+        asSupplier(org, () =>
+          outcomes.listInWindow(new Date('2000-01-01'), new Date('2100-01-01')),
+        );
+
       // The group reads from the beginning (ADR-052 § 12), so this run's fact
-      // may wait behind what the shared broker already holds; it is published
+      // may wait behind what the shared broker already holds; the same pair is published
       // again until one lands, and each is recorded at most once.
       const facts = await eventually(
         'the consumer to record the fact',
         async () => {
           await producer.send({
             topic: PERFORMANCE_CONSUMED_TOPICS[0],
-            messages: [{ key: orderId, value: JSON.stringify(review()) }],
+            messages: [completion, rating, completion].map((event) => ({
+              key: orderId,
+              value: JSON.stringify(event),
+            })),
           });
           const rows = await asSupplier(supplier, () =>
             events.listInWindow(new Date('2000-01-01'), new Date('2100-01-01')),
           );
-          return rows.length > 0 ? rows : undefined;
+          return rows.length && (await completionsFor(supplier)).length ? rows : undefined;
         },
         180_000,
       );
-      expect(facts[0]).toMatchObject({ component: 'CUSTOMER_SATISFACTION', rating: 4 });
+      expect(facts).toHaveLength(1);
+      expect(facts[0]).toMatchObject({
+        component: 'CUSTOMER_SATISFACTION',
+        rating: 4,
+        outcomeKey: orderId,
+      });
+      expect(await completionsFor(supplier)).toEqual([
+        expect.objectContaining({ sourceEventId: completion.eventId, outcomeKey: orderId }),
+      ]);
+      expect(await completionsFor(buyer)).toEqual([]);
     }, 240_000);
   });
 });
