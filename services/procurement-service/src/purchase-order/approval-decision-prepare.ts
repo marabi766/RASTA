@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { currentActor, getContext, RastaError, runUnscoped } from '@rasta/nest-common';
+import { z } from 'zod';
 import { Prisma, type Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import type { ReviewedQuotation } from '../quotation/dto';
@@ -54,8 +55,6 @@ type Dependencies = Pick<ApprovalDependencies, 'access' | 'memberships' | 'env' 
   readonly keys: RfqKeyProvider;
   readonly evidence: RfqEvidenceSource;
   readonly standing: SupplierStandingSource;
-  /** Read the scoped approved prefix preceding the observed ordinal under the request lock. */
-  readPrevious(tx: Tx, scope: Scope): Promise<Round['previous']>;
 };
 
 type RequestRow = Pick<
@@ -118,6 +117,56 @@ async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<Request
   )
     throw RastaError.notFound(RESOURCE);
   return row;
+}
+
+const identity = z.string().regex(/\S/u);
+const previousApprovals = z.array(
+  z.strictObject({
+    stepOrder: z.number().int().positive(),
+    authorityOrganizationId: z.string(),
+    role: z.string(),
+    actor: z.strictObject({ userId: identity, issuer: identity, subject: identity }),
+    decision: z.literal('APPROVED'),
+  }),
+);
+
+// Under the request lock, use the observed ordinal even after a replay has
+// advanced. Amount thresholds can leave gaps in the frozen applicable steps.
+async function readPrevious(
+  tx: Tx,
+  scope: Scope,
+  steps: RequestRow['steps'],
+): Promise<Round['previous']> {
+  const { organizationId, rfqId, id, currentStepOrder } = scope;
+  const rows = await tx
+    .$queryRaw(
+      Prisma.sql`
+      SELECT step_order AS "stepOrder", authority_organization_id AS "authorityOrganizationId",
+             step_role AS role, actor, decision
+      FROM purchase_order_approval_decision
+      WHERE organization_id = ${organizationId} AND rfq_id = ${rfqId}
+        AND approval_id = ${id} AND step_order < ${currentStepOrder}
+      ORDER BY step_order`,
+    )
+    .catch(() => {
+      throw RastaError.internal('Could not read purchase order approval history');
+    });
+  const history = previousApprovals.safeParse(rows);
+  const expected = steps.filter((step) => step.stepOrder < currentStepOrder);
+  if (
+    !history.success ||
+    history.data.length !== expected.length ||
+    history.data.some(
+      (row, index) =>
+        row.stepOrder !== expected[index].stepOrder ||
+        row.authorityOrganizationId !== expected[index].authorityOrganizationId ||
+        row.role !== expected[index].role,
+    )
+  )
+    throw RastaError.businessRule('Purchase order approval history verification failed', {
+      reason: 'INTEGRITY',
+    });
+  return history.data.map(({ stepOrder, actor, decision }) => ({ stepOrder, actor, decision }));
 }
 
 async function remoteProofs(
@@ -205,7 +254,7 @@ async function verifyLocked(
     policy,
     terms,
     requester,
-    previous: await deps.readPrevious(tx, scope),
+    previous: await readPrevious(tx, scope, request.steps),
     bidderOrganizationIds: rows.map((bid) => bid.supplierOrganizationId),
     selectorConflict:
       check && (!distinctFromSelector(keys, rfq, frozen) || verified.selectorConflict),
