@@ -17,6 +17,7 @@ import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { type ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
+import { RewardFixtureRecovery } from '../src/reward/fixture-recovery';
 import { IssuancePostingSimulation } from '../src/reward/issuance-posting-simulation';
 import { PurchasePostingSimulation } from '../src/reward/purchase-posting-simulation';
 import { RewardService } from '../src/reward/reward.service';
@@ -156,6 +157,7 @@ const issued = {
   status: 'ISSUED',
   revokedAt: null,
 };
+const revoked = { ...issued, status: 'REVOKED', revokedAt: '2026-03-02T00:00:00Z' };
 const asOf = new Date('2026-03-03T00:00:00Z');
 
 const resolveFixture: LocalRewardAdapters['resolveFixture'] = (record) => {
@@ -401,7 +403,54 @@ function issuanceStatement(app: INestApplication, token = reader()): request.Tes
     .send({ issuanceId });
 }
 
+function statementChecks(app: INestApplication, query: jest.Mock) {
+  const checkStatement = async (compensationPoints: string, netPoints: string): Promise<void> => {
+    const reads = query.mock.calls.length;
+    await post(app)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints, netPoints },
+      });
+    for (const [token, id] of [
+      [reader(), 'ORD_00000000000000000000000002'],
+      [reader(organizationId, 'USR-PEER'), orderId],
+      [reader(foreign), orderId],
+    ] as const) {
+      await post(app, token)
+        .send({ orderId: id })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { source: 'FIXTURE', statement: null });
+    }
+    expect(query).toHaveBeenCalledTimes(reads);
+  };
+  const checkIssuance = async (
+    compensationPoints: string,
+    remainingPoints: string,
+  ): Promise<void> => {
+    await issuanceStatement(app)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '50', compensationPoints, remainingPoints },
+      });
+    for (const token of [reader(foreign), reader(organizationId, 'USR-PEER')]) {
+      await issuanceStatement(app, token)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { source: 'FIXTURE', statement: null });
+    }
+  };
+  return { checkStatement, checkIssuance };
+}
+
 describe('provincial reward statements through AppModule', () => {
+  const caseScope = expect.objectContaining({
+    values: expect.arrayContaining([organizationId, reversalId]),
+  });
+  const grantScope = expect.objectContaining({
+    values: expect.arrayContaining([organizationId, orderId, settlementId]),
+  });
   let harness: Awaited<ReturnType<typeof start>> | undefined;
 
   afterEach(async () => {
@@ -436,6 +485,7 @@ describe('provincial reward statements through AppModule', () => {
     expect(app.get(RewardService).grantsAvailable).toBe(false);
     expect(() => app.get(PurchasePostingSimulation)).toThrow();
     expect(() => app.get(IssuancePostingSimulation)).toThrow();
+    expect(() => app.get(RewardFixtureRecovery)).toThrow();
     await post(app).send({ orderId }).expect(403);
     await issuanceStatement(app).expect(403);
   });
@@ -589,6 +639,95 @@ describe('provincial reward statements through AppModule', () => {
       .expect(200, { source: 'FIXTURE', statement: null });
   });
 
+  it('recovers both missed reversals once after an owner outage', async () => {
+    const { adapters, readIssuance, query, commits, settlement } = rewardFixture();
+    harness = await start(adapters);
+    const { app } = harness;
+    const purchases = app.get(PurchasePostingSimulation);
+    const issuances = app.get(IssuancePostingSimulation);
+    const recovery = app.get(RewardFixtureRecovery);
+    const { checkStatement, checkIssuance } = statementChecks(app, query);
+    const purchase = { ...scope, settlementId };
+    readIssuance.mockResolvedValueOnce(issued);
+    const grants = await runWithContext(system, async () => {
+      expect(await purchases.deliver(settled)).toEqual({ addedPoints: points });
+      expect(await issuances.deliverIssuance(issuanceKey, asOf)).toEqual({
+        status: 'SIMULATED',
+        addedPoints: 50,
+        frozenPoints: 50,
+      });
+      return purchases.reversal(purchase)?.postedGrants(purchase);
+    });
+    const [reservation] = commits;
+    if (!reservation || grants?.length !== 1) throw new Error('Expected one reserved grant');
+    await checkStatement('0', '5');
+    await checkIssuance('0', '50');
+
+    // Neither reversal is delivered. Recovery must re-read both owners before offsetting.
+    const initial = { organizationId, purchaseLimit: 1, issuanceLimit: 1 };
+    const run = (input: unknown) => recovery.runTenant(input, asOf, 1);
+    query.mockRejectedValueOnce(new Error('unavailable'));
+    readIssuance.mockClear().mockRejectedValueOnce(new Error('unavailable'));
+    const paused = await runWithContext(system, () => run(initial));
+    expect(paused?.stopReason).toBe('RETRY');
+    expect(paused?.pages).toEqual([
+      {
+        purchases: [{ orderId, status: 'UNRESOLVED', compensatedGrants: null }],
+        issuances: [{ issuanceId, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' }],
+      },
+    ]);
+    await checkStatement('0', '5');
+    await checkIssuance('0', '50');
+    await expect(
+      runWithContext({ ...system, organizationId: foreign }, () => run(paused?.next)),
+    ).resolves.toBeNull();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(readIssuance).toHaveBeenCalledTimes(1);
+
+    readIssuance.mockResolvedValue(revoked);
+    for (const [input, purchaseStatus, issuanceStatus, compensatedGrants, addedPoints] of [
+      [paused?.next, 'COMPENSATED', 'SIMULATED', 1, -50],
+      [initial, 'ALREADY_COMPENSATED', 'REPLAY', 0, 0],
+    ] as const) {
+      query
+        .mockClear()
+        .mockResolvedValueOnce([{ reversalId, grossMinor: settlement.grossAmountMinor }])
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([
+          {
+            ...reversedBeforePosting,
+            grants: grants.map((grant) => ({ ...grant, userId })),
+            evaluation: {
+              userId: reservation.evaluation.subjectUserId,
+              rules: reservation.details.map((row) => ({
+                ruleId: row.ruleId,
+                reservedPoints: row.points,
+              })),
+            },
+          },
+        ]);
+      expect(await runWithContext(system, () => run(input))).toEqual({
+        stopReason: 'EXHAUSTED',
+        next: null,
+        pages: [
+          {
+            purchases: [{ orderId, status: purchaseStatus, compensatedGrants }],
+            issuances: [{ issuanceId, status: issuanceStatus, addedPoints }],
+          },
+        ],
+      });
+      expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+        grantScope,
+        caseScope,
+        grantScope,
+      ]);
+      await checkStatement('-5', '0');
+      await checkIssuance('-50', '0');
+    }
+    expect(readIssuance.mock.calls).toEqual(Array(3).fill([organizationId, issuanceId]));
+    expect(commits).toHaveLength(1);
+  });
+
   it('posts and reverses both verified sources independently once in one app', async () => {
     const { adapters, readIssuance, query, order, commits } = rewardFixture();
     harness = await start(adapters);
@@ -627,27 +766,7 @@ describe('provincial reward statements through AppModule', () => {
     });
     if (!reservation || grants?.length !== 1) throw new Error('Expected one reserved grant');
 
-    const checkStatement = async (compensationPoints: string, netPoints: string): Promise<void> => {
-      const reads = query.mock.calls.length;
-      await post(app)
-        .send({ orderId })
-        .expect('Cache-Control', 'private, no-store')
-        .expect(200, {
-          source: 'FIXTURE',
-          statement: { originalPoints: '5', compensationPoints, netPoints },
-        });
-      for (const [token, id] of [
-        [reader(), 'ORD_00000000000000000000000002'],
-        [reader(organizationId, 'USR-PEER'), orderId],
-        [reader(foreign), orderId],
-      ] as const) {
-        await post(app, token)
-          .send({ orderId: id })
-          .expect('Cache-Control', 'private, no-store')
-          .expect(200, { source: 'FIXTURE', statement: null });
-      }
-      expect(query).toHaveBeenCalledTimes(reads);
-    };
+    const { checkStatement, checkIssuance } = statementChecks(app, query);
     await checkStatement('0', '5');
 
     const issuance = app.get(IssuancePostingSimulation);
@@ -661,22 +780,6 @@ describe('provincial reward statements through AppModule', () => {
       expect(await deliver()).toEqual({ status: 'SIMULATED', addedPoints: 50, frozenPoints: 50 });
       expect(await deliver()).toEqual({ status: 'REPLAY', addedPoints: 0, frozenPoints: 50 });
     });
-    const checkIssuance = async (
-      compensationPoints: string,
-      remainingPoints: string,
-    ): Promise<void> => {
-      await issuanceStatement(app)
-        .expect('Cache-Control', 'private, no-store')
-        .expect(200, {
-          source: 'FIXTURE',
-          statement: { originalPoints: '50', compensationPoints, remainingPoints },
-        });
-      for (const token of [reader(foreign), reader(organizationId, 'USR-PEER')]) {
-        await issuanceStatement(app, token)
-          .expect('Cache-Control', 'private, no-store')
-          .expect(200, { source: 'FIXTURE', statement: null });
-      }
-    };
     await checkIssuance('0', '50');
 
     // Reusing the adapters must not let one app read another's postings.
@@ -696,12 +799,6 @@ describe('provincial reward statements through AppModule', () => {
       await isolated.close();
     }
 
-    const caseScope = expect.objectContaining({
-      values: expect.arrayContaining([organizationId, reversalId]),
-    });
-    const grantScope = expect.objectContaining({
-      values: expect.arrayContaining([organizationId, orderId, settlementId]),
-    });
     // A case alone cannot authorize an offset. Exercise the real reconciliation
     // with synthetic case, grant and frozen reservation rows, including a mismatch.
     for (const [delta, added] of [
@@ -741,11 +838,7 @@ describe('provincial reward statements through AppModule', () => {
     }
 
     await checkIssuance('0', '50');
-    readIssuance.mockResolvedValue({
-      ...issued,
-      status: 'REVOKED',
-      revokedAt: '2026-03-02T00:00:00Z',
-    });
+    readIssuance.mockResolvedValue(revoked);
     await runWithContext(system, async () => {
       const revoke = () => issuance.deliverRevocation(issuanceKey, asOf);
       expect(await revoke()).toEqual({ status: 'SIMULATED', addedPoints: -50 });

@@ -1,5 +1,6 @@
 import { type DynamicModule, Module } from '@nestjs/common';
 import { type EconomicEnv, moduleSelected } from './config/env';
+import { RewardFixtureRecovery } from './reward/fixture-recovery';
 import {
   issuancePostingFixtureProvider,
   IssuancePostingSimulation,
@@ -57,8 +58,16 @@ export class LocalIntegrationModule {
           { profile, readIssuance: adapters.readIssuance.bind(adapters) },
           adapters.resolveFixture.bind(adapters),
         ),
+        {
+          provide: RewardFixtureRecovery,
+          inject: [PurchasePostingSimulation, IssuancePostingSimulation],
+          useFactory: (
+            purchases: PurchasePostingSimulation,
+            issuances: IssuancePostingSimulation,
+          ): RewardFixtureRecovery => new RewardFixtureRecovery(purchases, issuances),
+        },
       ],
-      exports: [PurchasePostingSimulation, IssuancePostingSimulation],
+      exports: [PurchasePostingSimulation, IssuancePostingSimulation, RewardFixtureRecovery],
     };
   }
 }
