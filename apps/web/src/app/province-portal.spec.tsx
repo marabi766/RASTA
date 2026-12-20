@@ -84,6 +84,7 @@ const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
+const evaluatedRfqs = `${buyer}&status=EVALUATED`;
 const supplier = '/procurement/discovery?view=supplier';
 const publishedInvitations = `${supplier}&status=PUBLISHED`;
 const publishedQueue = `[aria-labelledby="home-shortcuts"] a[href^="${publishedInvitations}&"]`;
@@ -94,6 +95,7 @@ async function portal(
   actor: WebSession,
   expected: readonly string[],
   searchScope?: 'BUYER' | 'SUPPLIER' | 'RFQ',
+  additionalHomeReads: readonly string[] = [],
 ): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -115,8 +117,11 @@ async function portal(
   });
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
+  const homeReads = seller
+    ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`, ...additionalHomeReads]
+    : additionalHomeReads;
   expect(gateway.mock.calls.slice(beforeHome).map(([{ path, credential }]) => [path, credential.organizationId]))
-    .toEqual(seller ? [[`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`, actor.organizationId]] : []);
+    .toEqual(homeReads.map(path => [path, actor.organizationId]));
   expect(home.querySelectorAll(lowStockQueue)).toHaveLength(seller ? 1 : 0);
   const returns = home.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/returns?"]');
   if (seller) expect(returns?.textContent).toContain('(۰)');
@@ -156,6 +161,7 @@ async function portal(
       .filter((path) => path !== registration)
       .flatMap((path) => {
         const href = hrefs.find((entry) => entry.split('&ctx=')[0] === path);
+        if (path === buyer) return [href, href?.replace(buyer, evaluatedRfqs)];
         return path === supplier ? [href, href?.replace(supplier, publishedInvitations)] : [href];
       }),
   );
@@ -694,12 +700,18 @@ describe('personal purchase reward history', () => {
   const person = { rasta_uid: 'USR-sample-reader' };
   const query = 'پاداش خرید';
   const rewardLink = 'a[href^="/rewards"]';
+  const domSearchParams = globalThis.URLSearchParams;
 
   beforeEach(() => {
+    // Both server pages use URLSearchParams.size, which this Jest DOM does not implement.
+    Object.assign(globalThis, { URLSearchParams: ServerSearchParams });
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
       provinceId: 'sample',
       modules: ['rewards'],
     });
+  });
+  afterEach(() => {
+    globalThis.URLSearchParams = domSearchParams;
   });
 
   async function expectHidden(actor: WebSession): Promise<void> {
@@ -718,35 +730,44 @@ describe('personal purchase reward history', () => {
         org_roles: ['ORG-A:DRIVER', 'ORG-B:SUPPLIER'],
       }),
     };
-    const { entries, home } = await portal(actor, []);
+    const { callGateway, callGatewayWrite } = await import('@/server/gateway');
+    const gateway = jest.mocked(callGateway);
+    const owner = { organizationId: actor.organizationId, userId: person.rasta_uid };
+    const triggerEvent = 'ORDER_COMPLETED';
+    const historyPath = `/v1/rewards/me?triggerEvent=${triggerEvent}`;
+    const history = {
+      balance: null,
+      rewards: [],
+      purchaseSummary: { ...owner, triggerEvent, grossPoints: 0, orderCount: 0, byRule: [] },
+      outstandingPurchases: [{
+        ...owner, triggerEvent, outcome: 'EVALUATED', evaluatedAt: '2026-01-01T00:00:00Z',
+        outstandingRuleCount: 1, matchedGrantId: null,
+      }],
+    };
+    gateway.mockResolvedValueOnce({ data: history, correlationId: 'home-history' });
+    const { entries, home } = await portal(actor, [], undefined, [historyPath]);
     const hits = searchEntries(entries, query);
     expect(hits).toHaveLength(1);
     expect(searchEntries(entries, 'امتیاز خرید')).toEqual(hits);
     const { href } = hits[0]!;
     expect(href).toMatch(/^\/rewards\?history=purchases&ctx=[A-Za-z0-9_-]+#recent-grants$/);
-    for (const selector of ['nav', '[aria-labelledby="home-shortcuts"]']) {
-      const links = home.querySelectorAll(`${selector} ${rewardLink}`);
-      expect(Array.from(links, link => link.getAttribute('href'))).toEqual([href]);
-    }
+    const links = (selector: string): (string | null)[] =>
+      Array.from(home.querySelectorAll(`${selector} ${rewardLink}`), link => link.getAttribute('href'));
+    expect(links('nav')).toEqual([href]);
+    expect(links('[aria-labelledby="home-shortcuts"]')).toEqual([
+      href, href.replace('#recent-grants', '#outstanding-purchases'),
+    ]);
 
     const { pageParamsWithContext } = await import('@/server/page-context');
     const params = Object.fromEntries(new URL(href, 'https://portal.test').searchParams);
     expect(await pageParamsWithContext(actor, params)).toEqual({
       kind: 'valid', params: { history: 'purchases' },
     });
-    const { callGateway } = await import('@/server/gateway');
-    const gateway = jest.mocked(callGateway);
-    expect(gateway).not.toHaveBeenCalled();
-    const owner = { organizationId: actor.organizationId, userId: person.rasta_uid };
+    expect(gateway).toHaveBeenCalledTimes(1);
+    gateway.mockClear();
     const noRule = { ...owner, status: 'NO_RULE', asOf: '2026-01-01T00:00:00Z', rule: null };
-    const triggerEvent = 'ORDER_COMPLETED';
-    const historyPath = `/v1/rewards/me?triggerEvent=${triggerEvent}`;
     const responses = [
-      {
-        balance: null,
-        rewards: [],
-        purchaseSummary: { ...owner, triggerEvent, grossPoints: 0, orderCount: 0, byRule: [] },
-      },
+      history,
       { ...noRule, spendable: false, score: null, window: null, breakdown: [], recentFacts: [] },
       { ...noRule, basis: null, level: null, badges: [] },
     ];
@@ -754,14 +775,8 @@ describe('personal purchase reward history', () => {
     const { default: RewardsPage } = await import('./rewards/page');
     const { renderToStaticMarkup } = await import('react-dom/server');
     const target = document.createElement('div');
-    // The server uses URLSearchParams.size, which this Jest DOM does not implement.
-    const domSearchParams = globalThis.URLSearchParams;
-    try {
-      Object.assign(globalThis, { URLSearchParams: ServerSearchParams });
-      target.innerHTML = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
-    } finally {
-      globalThis.URLSearchParams = domSearchParams;
-    }
+    target.innerHTML = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    expect(target.querySelector('#outstanding-purchases')).not.toBeNull();
     expect(target.querySelector('#recent-grants')?.textContent).toContain('امتیاز خریدهای تکمیل‌شده');
     expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
       .toEqual([
@@ -775,6 +790,7 @@ describe('personal purchase reward history', () => {
     await expectHidden(switched);
     expect(await pageParamsWithContext(switched, params)).toEqual({ kind: 'rejected', params: {} });
     expect(callGateway).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
   it('hides the destination when rewards are disabled', async () => {

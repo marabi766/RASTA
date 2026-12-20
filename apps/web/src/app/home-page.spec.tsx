@@ -1,3 +1,4 @@
+import { URLSearchParams as ServerSearchParams } from 'node:url';
 import { render } from '@testing-library/react';
 
 import { ROLE_LABELS, USER_STATUS_LABELS } from '@/lib/organization-fields';
@@ -438,9 +439,38 @@ describe('evaluated buyer RFQs', () => {
 describe('completed-purchase rewards shortcut', () => {
   const actor = { rasta_uid: 'USR-sample-reader' };
   const selector = '[aria-labelledby="home-shortcuts"] a[href^="/rewards"]';
+  const evaluations = `${selector}[href$="#outstanding-purchases"]`;
+  const gateway = jest.mocked(callGateway);
+  const purchase = {
+    organizationId: 'ORG-DEH-0001', userId: actor.rasta_uid, triggerEvent: 'ORDER_COMPLETED',
+  };
+  const pending = {
+    ...purchase, outcome: 'EVALUATED', evaluatedAt: '2026-12-01T10:00:00.000Z',
+    outstandingRuleCount: 3, matchedGrantId: null,
+  };
+  function answerPurchases(outstandingPurchases: unknown[], nextOutstandingCursor?: string): void {
+    gateway.mockResolvedValueOnce({
+      correlationId: 'sample-history',
+      data: {
+        balance: null, rewards: [], outstandingPurchases,
+        purchaseSummary: { ...purchase, grossPoints: 0, orderCount: 0, byRule: [] },
+        ...(nextOutstandingCursor && { nextOutstandingCursor }),
+      },
+    });
+  }
+
+  // The server uses URLSearchParams.size to include the purchase filter. jsdom lacks it.
+  const domSearchParams = globalThis.URLSearchParams;
+  beforeAll(() => {
+    Object.assign(globalThis, { URLSearchParams: ServerSearchParams });
+  });
+  afterAll(() => {
+    globalThis.URLSearchParams = domSearchParams;
+  });
   beforeEach(() => {
     mockRewardsEnabled = true;
     user = makeUser();
+    gateway.mockClear();
     jest.mocked(credentialFetch).mockClear();
   });
   afterEach(() => {
@@ -450,6 +480,7 @@ describe('completed-purchase rewards shortcut', () => {
 
   it('links straight to personal purchase history without displacing buying or RFQ links', async () => {
     mockToken.current = tokenFor(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'], actor);
+    answerPurchases([pending]);
     const session = (await currentSession())!;
     const rfqs = pageHref(session, AGGREGATIONS, { view: 'buyer' });
     mockNavigation.push(
@@ -472,6 +503,7 @@ describe('completed-purchase rewards shortcut', () => {
       rfqs,
       pageHref(session, AGGREGATIONS, { view: 'buyer', status: 'EVALUATED' }),
       history,
+      pageHref(session, '/rewards#outstanding-purchases', { history: 'purchases' }),
       '/suppliers',
     ]);
     const shortcut = container.querySelector(selector)!;
@@ -479,16 +511,63 @@ describe('completed-purchase rewards shortcut', () => {
     expect(shortcut.outerHTML).not.toMatch(/ORG-DEH|USR-sample-reader|USR_1/);
   });
 
+  it('signals a paged result without disclosing references, counting rules or promising points', async () => {
+    mockToken.current = tokenFor(['DRIVER'], actor);
+    const rows = Array.from({ length: 5 }, (_, i) => ({
+      ...pending, evaluationRef: String(i + 1).repeat(64),
+    }));
+    const cursor = Buffer.from(pending.evaluatedAt).toString('base64url') + rows[4]?.evaluationRef;
+    answerPurchases(rows, cursor);
+    const { container } = await renderHome();
+    const link = container.querySelector(evaluations)!;
+    expect(link.getAttribute('aria-label')).toBe('ارزیابی‌های خرید با امتیاز ثبت‌نشده');
+    expect(link.textContent).toContain('دریافت امتیاز قطعی نیست');
+    expect(link.textContent).not.toMatch(/[0-9۰-۹]/);
+    expect(link.getAttribute('href')).toBe(
+      pageHref((await currentSession())!, '/rewards#outstanding-purchases', { history: 'purchases' }),
+    );
+    expect(container.innerHTML).not.toContain(cursor);
+    for (const row of rows) expect(container.innerHTML).not.toContain(row.evaluationRef);
+    expect(link.outerHTML).not.toMatch(/ORG-DEH|USR-sample-reader|USR_1|2026-12|recheck/);
+    expect(gateway.mock.calls.map(([request]) => [request.method ?? 'GET', request.path]))
+      .toEqual([['GET', '/v1/rewards/me?triggerEvent=ORDER_COMPLETED']]);
+  });
+
+  it.each([403, 503])('retains only the history shortcut when rewards return %i', async status => {
+    mockToken.current = tokenFor(['OPERATOR'], actor);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'sample-unavailable'));
+    const { container } = await renderHome();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(selector)?.getAttribute('href')).toMatch(/#recent-grants$/);
+    expect(container.querySelector(evaluations)).toBeNull();
+  });
+
+  it.each([{ organizationId: 'ORG-DEH-0002' }, { userId: 'USR-sample-other' }])(
+    'withholds the entire signal for mixed ownership %#', async mismatch => {
+      mockToken.current = tokenFor(['OPERATOR'], actor);
+      answerPurchases([pending, { ...pending, ...mismatch }]);
+      const { container } = await renderHome();
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(evaluations)).toBeNull();
+      expect(container.innerHTML).not.toMatch(/ORG-DEH-0002|USR-sample-other/);
+    },
+  );
+
   it.each(['OPERATOR', 'FLEET_MANAGER', 'UNION_ADMIN'])(
-    'offers personal history to %s without requiring ordering rights',
+    'offers %s only personal history when no evaluations are outstanding',
     async (role) => {
       mockToken.current = tokenFor([role], actor);
-      expect((await renderHome()).container.querySelector(selector)).not.toBeNull();
+      answerPurchases([]);
+      const { container } = await renderHome();
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(selector)?.getAttribute('href')).toMatch(/#recent-grants$/);
+      expect(container.querySelector(evaluations)).toBeNull();
     },
   );
 
   it('recognizes a realm administrator acting in an organization', async () => {
     mockToken.current = tokenFor(['SUPPLIER'], { ...actor, realm_access: { roles: ['SYSTEM_ADMIN'] } });
+    answerPurchases([]);
     expect((await renderHome()).container.querySelector(selector)).not.toBeNull();
   });
 
@@ -496,12 +575,14 @@ describe('completed-purchase rewards shortcut', () => {
     mockToken.organizationId = null;
     mockToken.current = tokens.actingAccessToken(null, [], actor);
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
   });
 
   it('hides the shortcut when rewards are disabled', async () => {
     mockToken.current = tokenFor(['OPERATOR'], actor);
     mockRewardsEnabled = false;
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -509,11 +590,13 @@ describe('completed-purchase rewards shortcut', () => {
   ])('does not grant history to %s even with stale identity roles', async (...roles) => {
     mockToken.current = tokenFor(roles, actor);
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
   });
 
   it('requires an identified reader', async () => {
     mockToken.current = tokenFor(['OPERATOR']);
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
   });
 
   it('uses the pinned role after a remote switch and rejects the old link after a local switch', async () => {
@@ -522,8 +605,9 @@ describe('completed-purchase rewards shortcut', () => {
       org_ids: ['ORG-DEH-0001', 'ORG-DEH-0002'],
       org_roles: ['ORG-DEH-0001:DRIVER', 'ORG-DEH-0002:SUPPLIER'],
     });
+    answerPurchases([pending]);
     const first = await renderHome();
-    const link = first.container.querySelector<HTMLAnchorElement>(selector)!;
+    const link = first.container.querySelector<HTMLAnchorElement>(evaluations)!;
     const params = Object.fromEntries(new URL(link.href).searchParams);
     expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
       kind: 'valid', params: { history: 'purchases' },
@@ -531,6 +615,8 @@ describe('completed-purchase rewards shortcut', () => {
     first.unmount();
     mockToken.organizationId = 'ORG-DEH-0002';
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway.mock.calls.map(([request]) => request.credential.organizationId))
+      .toEqual(['ORG-DEH-0001']);
     expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
       kind: 'rejected', params: {},
     });

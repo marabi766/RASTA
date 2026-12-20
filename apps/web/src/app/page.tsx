@@ -17,6 +17,7 @@ import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
 import { fetchReturns } from '@/server/returns';
+import { fetchMyRewards, PURCHASE_HISTORY } from '@/server/rewards';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
 import { Presentation } from '@/app/Presentation';
@@ -53,11 +54,12 @@ const RETURN_FILTER = { role: 'SUPPLIER', status: 'REQUESTED' } as const;
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const EVALUATED_RFQS = 'evaluated-rfqs';
 const PUBLISHED_INVITATIONS = 'published-invitations';
+const OUTSTANDING_PURCHASES = 'outstanding-purchases';
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
-  PURCHASE_REWARDS, '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
+  PURCHASE_REWARDS, OUTSTANDING_PURCHASES, '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
 
@@ -86,6 +88,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
   [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
   [PURCHASE_REWARDS]: 'مشاهدهٔ امتیازهای شما به تفکیک خرید در این سازمان',
+  [OUTSTANDING_PURCHASES]: 'بررسی ارزیابی‌های اخیر شما در این سازمان. دریافت امتیاز قطعی نیست.',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
@@ -123,7 +126,7 @@ export default async function HomePage() {
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [result, province, overview, returns] = await Promise.all([
+  const [result, province, overview, returns, rewards] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
@@ -133,6 +136,9 @@ export default async function HomePage() {
     })),
     actingOrganization && seller && visibleDestinations.has('/returns')
       ? fetchReturns(session, { side: RETURN_FILTER.role, status: RETURN_FILTER.status })
+      : null,
+    actingOrganization && visibleDestinations.has(PURCHASE_REWARDS)
+      ? fetchMyRewards(session, undefined, undefined, PURCHASE_HISTORY)
       : null,
   ]);
   const membership =
@@ -189,6 +195,13 @@ export default async function HomePage() {
     queues.set(PUBLISHED_INVITATIONS, {
       href: pageHref(session, AGGREGATIONS, { view: 'supplier', status: 'PUBLISHED' }),
       label: 'دعوت‌نامه‌های استعلام منتشرشده',
+    });
+  }
+  // Outstanding evaluations have their own cursor, so the page length is not a total.
+  if (rewards?.kind === 'OK' && rewards.data.outstandingPurchases?.length) {
+    queues.set(OUTSTANDING_PURCHASES, {
+      href: pageHref(session, `${PURCHASE_REWARDS}#${OUTSTANDING_PURCHASES}`, { history: PURCHASE_HISTORY }),
+      label: 'ارزیابی‌های خرید با امتیاز ثبت‌نشده',
     });
   }
   // Filtered queues must not displace the full RFQ lists or other shortcuts.
