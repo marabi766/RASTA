@@ -6,9 +6,17 @@ import { z } from 'zod';
 
 import { formatMoney, groupDigits, IRR, toPersianDigits } from '../src/lib/format';
 import { withContext } from '../src/lib/page-context';
-import { positiveMinor } from '../src/server/finance-amounts';
 import { tokenPerson } from '../src/server/realm-roles';
 import { expect, test, type Page } from './expect';
+import {
+  purchaseMinor,
+  purchasePoints,
+  refundMinor,
+  verifySingleRefund,
+  seedPartialReversal,
+  seedPurchase,
+  type Purchase,
+} from './fixtures/credited-return';
 import { installLiveSession, type LiveSession } from './live-session';
 
 const recentOrder = 'ORD_01JE2ERETVRNS0000000000001';
@@ -17,22 +25,17 @@ const rewardId = prefixedIdSchema(ID_PREFIXES.reward);
 const purchase = '/v1/rewards/me/purchase';
 const gateway = process.env.API_GATEWAY_URL?.replace(/\/+$/, '');
 
-// marketplace-returns.sql has no economic rows. A separate local fixture must
-// already have a posted buyer grant and an applied partial return on the same
-// purchase, with another unit of its line available. Never post either here.
-// A physical receipt is not a settlement reversal or a points debit (Q-76).
-const appliedReturn = process.env.WEB_E2E_CREDITED_RETURN_ID;
-
-test.skip(
-  process.env.RASTA_PROVINCIAL_E2E !== 'true' ||
-    process.env.WEB_LIVE_STACK_E2E !== 'true' ||
-    process.env.WEB_LIVE_STACK_E2E_RETURNS !== 'true',
-  'Requires the isolated provincial returns stack.',
-);
+test.skip(process.env.RASTA_PROVINCIAL_E2E !== 'true', 'Provincial returns suite only.');
 
 test.use({ trace: 'off' });
 
 test.beforeEach(() => {
+  if (
+    process.env.WEB_LIVE_STACK_E2E !== 'true' ||
+    process.env.WEB_LIVE_STACK_E2E_RETURNS !== 'true'
+  ) {
+    throw new Error('Requires the isolated provincial returns stack.');
+  }
   for (const base of [gateway, process.env.OIDC_ISSUER_URL]) {
     if (!base || !/^http:\/\/(localhost|127\.0\.0\.1):\d+(?:\/realms\/rasta)?\/?$/.test(base)) {
       throw new Error('Only local fixture services may be used.');
@@ -151,95 +154,252 @@ async function history(
   return { grantId, ...result };
 }
 
+async function prepareReceipt(
+  buyer: LiveSession,
+  supplier: LiveSession,
+  { orderId, orderLineId, productId }: Purchase,
+  returnRequestId: string,
+  run: string,
+): Promise<{
+  endpoint: string;
+  receipt: z.ZodType<{ version: number }>;
+  command: Command;
+  shipment: { id: string };
+}> {
+  const organizationId = z.literal(supplier.organizationId);
+  const warehouse = await fixtureApi(
+    supplier,
+    '/v1/warehouses',
+    z.object({ id: prefixedIdSchema(ID_PREFIXES.warehouse), organizationId }),
+    { body: { name: `انبار بازگشت ${run}` }, key: randomUUID(), status: 201 },
+  );
+  const dispatch = {
+    returnRequestId,
+    orderId,
+    buyerOrganizationId: buyer.organizationId,
+    destinationWarehouseId: warehouse.id,
+    lines: [{ orderLineId, productId, quantity: 1 }],
+    carrierName: 'باربری آزمون',
+  };
+  const shipment = await fixtureApi(
+    supplier,
+    '/v1/return-shipments',
+    z.object({
+      id: prefixedIdSchema(ID_PREFIXES.returnShipment),
+      organizationId,
+      status: z.literal('IN_TRANSIT'),
+      version: z.number().int().positive(),
+    }),
+    { body: dispatch, key: randomUUID(), status: 201 },
+  );
+  const receipt = z.object({
+    id: z.literal(shipment.id),
+    organizationId,
+    destinationWarehouseId: z.literal(warehouse.id),
+    status: z.literal('RECEIVED'),
+    version: z.literal(shipment.version + 1),
+    returnRequestId: z.literal(returnRequestId),
+    orderId: z.literal(orderId),
+    buyerOrganizationId: z.literal(buyer.organizationId),
+    lines: z.tuple([
+      z.object({
+        orderLineId: z.literal(orderLineId),
+        productId: z.literal(productId),
+        receivedQuantity: z.literal(1),
+        expectedQuantity: z.literal(1),
+      }),
+    ]),
+    receivedAt: z.iso.datetime(),
+  });
+  const command = {
+    key: randomUUID(),
+    body: { expectedVersion: shipment.version, lines: [{ orderLineId, receivedQuantity: 1 }] },
+  };
+  const endpoint = `/v1/return-shipments/${shipment.id}/receive`;
+
+  return { endpoint, receipt, command, shipment };
+}
+
+async function resolveFirst(
+  buyer: LiveSession,
+  supplier: LiveSession,
+  paid: Purchase,
+): Promise<string> {
+  const { orderId, orderLineId, productId } = paid;
+  const scope = z.object({
+    orderId: z.literal(orderId),
+    buyerOrganizationId: z.literal(buyer.organizationId),
+    supplierOrganizationId: z.literal(supplier.organizationId),
+    lines: z.tuple([
+      z.object({
+        orderLineId: z.literal(orderLineId),
+        productId: z.literal(productId),
+        quantity: z.literal(1),
+      }),
+    ]),
+  });
+  const { id } = await fixtureApi(
+    buyer,
+    `/v1/orders/${orderId}/returns`,
+    scope.extend({ id: returnId, status: z.literal('REQUESTED') }),
+    {
+      body: { reason: 'آسیب به یک واحد کالا در حمل', lines: [{ orderLineId, quantity: 1 }] },
+      key: randomUUID(),
+      status: 201,
+    },
+  );
+  const request = scope.extend({ id: z.literal(id) });
+  await fixtureApi(
+    supplier,
+    `/v1/returns/${id}/decisions`,
+    request.extend({ status: z.literal('AUTHORIZED') }),
+    { body: { decision: 'AUTHORIZE' }, key: randomUUID() },
+  );
+  const { endpoint, receipt, command, shipment } = await prepareReceipt(
+    buyer,
+    supplier,
+    paid,
+    id,
+    randomUUID().slice(0, 8),
+  );
+  const received = await fixtureApi(supplier, endpoint, receipt, command);
+  const shipmentPath = `/v1/return-shipments/${shipment.id}`;
+  const goods = z.object({
+    id: z.literal(shipment.id),
+    returnRequestId: z.literal(id),
+    orderId: z.literal(orderId),
+    organizationId: z.literal(supplier.organizationId),
+  });
+  const inspected = await fixtureApi(
+    supplier,
+    shipmentPath + '/inspection',
+    goods.extend({ status: z.literal('INSPECTED'), version: z.literal(received.version + 1) }),
+    { body: { expectedVersion: received.version }, key: randomUUID() },
+  );
+  await fixtureApi(
+    supplier,
+    shipmentPath + '/resolution',
+    goods.extend({ status: z.literal('RESOLVED'), version: z.literal(inspected.version + 1) }),
+    {
+      body: {
+        expectedVersion: inspected.version,
+        dispositions: [{ orderLineId, quantity: 1, disposition: 'SCRAP' }],
+      },
+      key: randomUUID(),
+    },
+  );
+  await expect
+    .poll(
+      async () => {
+        const detail = await fixtureApi(
+          buyer,
+          `/v1/returns/${id}`,
+          request.extend({ status: z.string(), returnShipmentId: z.string().nullish() }),
+        );
+        return detail.status === 'RESOLVED' && detail.returnShipmentId === shipment.id;
+      },
+      { timeout: 30_000, message: 'Marketplace must confirm resolution of this shipment' },
+    )
+    .toBe(true);
+  return id;
+}
+
+function refundPath(paid: Purchase, id: string): string {
+  return `/v1/settlements/${paid.settlementId}/returns/${id}`;
+}
+
+const refundScope = (paid: Purchase, buyer: LiveSession, supplier: LiveSession, id: string) =>
+  z.strictObject({
+    settlementId: z.literal(paid.settlementId),
+    transactionId: z.literal(paid.transactionId),
+    orderId: z.literal(paid.orderId),
+    returnRequestId: z.literal(id),
+    payerOrganizationId: z.literal(buyer.organizationId),
+    payeeOrganizationId: z.literal(supplier.organizationId),
+    grossAmountMinor: z.literal(purchaseMinor),
+    currency: z.literal('IRR'),
+    simulated: z.literal(true),
+  });
+
+async function noRefund(
+  buyer: LiveSession,
+  supplier: LiveSession,
+  paid: Purchase,
+  id: string,
+): Promise<void> {
+  await fixtureApi(
+    buyer,
+    refundPath(paid, id),
+    refundScope(paid, buyer, supplier, id).extend({
+      outcome: z.strictObject({ status: z.literal('UNLINKED') }),
+    }),
+  );
+}
+
 async function creditedFixture(
   page: Page,
   buyer: LiveSession,
   supplier: LiveSession,
+  paid: Purchase,
   id: string,
-): Promise<{
-  orderId: string;
-  orderLineId: string;
-  productId: string;
-  grossMinor: string;
-}> {
-  const parties = {
-    buyerOrganizationId: z.literal(buyer.organizationId),
-    supplierOrganizationId: z.literal(supplier.organizationId),
-  };
-  const { orderId, lines } = await fixtureApi(
-    buyer,
-    `/v1/returns/${id}`,
-    z.object({
-      ...parties,
-      id: z.literal(id),
-      status: z.literal('RESOLVED'),
-      orderId: prefixedIdSchema(ID_PREFIXES.order),
-      lines: z.tuple([
-        z.object({
-          orderLineId: z.string().regex(/^OLN_[0-9A-HJKMNP-TV-Z]{26}$/),
-          productId: prefixedIdSchema(ID_PREFIXES.product),
-        }),
-      ]),
-    }),
-  );
-  // The shared no-credit order is also mutated by returns.spec.ts.
-  expect(orderId).not.toBe(recentOrder);
-  const order = await fixtureApi(
-    buyer,
-    `/v1/orders/${orderId}`,
-    z.object({
-      ...parties,
-      id: z.literal(orderId),
-      status: z.literal('COMPLETED'),
-      economicSettlementId: z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/),
-      economicTransactionId: z.string().min(1),
-      currency: z.literal('IRR'),
-      totalAmountMinor: positiveMinor,
-    }),
-  );
+): Promise<string> {
   const { outcome } = await fixtureApi(
     buyer,
-    `/v1/settlements/${order.economicSettlementId}/returns/${id}`,
-    z.strictObject({
-      settlementId: z.literal(order.economicSettlementId),
-      transactionId: z.literal(order.economicTransactionId),
-      orderId: z.literal(orderId),
-      returnRequestId: z.literal(id),
-      payerOrganizationId: parties.buyerOrganizationId,
-      payeeOrganizationId: parties.supplierOrganizationId,
-      grossAmountMinor: z.literal(order.totalAmountMinor),
-      currency: z.literal('IRR'),
-      simulated: z.literal(true),
-      outcome: z.strictObject({ status: z.literal('APPLIED'), grossMinor: positiveMinor }),
+    refundPath(paid, id),
+    refundScope(paid, buyer, supplier, id).extend({
+      outcome: z.strictObject({ status: z.literal('APPLIED'), grossMinor: z.literal(refundMinor) }),
     }),
   );
-  expect(BigInt(outcome.grossMinor) < BigInt(order.totalAmountMinor)).toBe(true);
   await page.goto(`/returns/${id}`);
   const notice = page.getByText(/در تسویهٔ نمایشی این سفارش، مبلغ/);
   await expect(notice).toContainText('هیچ انتقال بانکی واقعی انجام نشده است.');
   await expect(notice.locator('bdi')).toHaveText(formatMoney(outcome.grossMinor, IRR));
-  return { orderId, ...lines[0], grossMinor: outcome.grossMinor };
+  return outcome.grossMinor;
 }
 
 test('a second receipt delivery preserves the credited purchase and stays private across organizations', async ({
   page,
   browser,
+  request,
 }) => {
-  test.skip(
-    appliedReturn === undefined,
-    'Requires WEB_E2E_CREDITED_RETURN_ID for a precredited local fixture.',
-  );
-  test.setTimeout(90_000);
-  const id = returnId.parse(appliedReturn);
+  test.setTimeout(180_000);
   const buyer = await installLiveSession(page.context(), 'orgAdmin');
   const other = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
   try {
     const supplier = await installLiveSession(other, 'orgAdminB');
     expect(supplier.organizationId).not.toBe(buyer.organizationId);
     const supplierPage = await other.newPage();
-    const fixture = await creditedFixture(page, buyer, supplier, id);
-    const { orderId, orderLineId, productId } = fixture;
+    const paid = await seedPurchase(
+      request,
+      buyer,
+      supplier.organizationId,
+      owner(buyer).userId.value,
+    );
+    const { orderId, orderLineId } = paid;
+    expect(orderId).not.toBe(recentOrder);
+    await fixtureApi(
+      buyer,
+      `/v1/orders/${orderId}`,
+      z.object({
+        buyerOrganizationId: z.literal(buyer.organizationId),
+        supplierOrganizationId: z.literal(supplier.organizationId),
+        id: z.literal(orderId),
+        status: z.literal('COMPLETED'),
+        economicSettlementId: z.literal(paid.settlementId),
+        economicTransactionId: z.literal(paid.transactionId),
+        currency: z.literal('IRR'),
+        totalAmountMinor: z.literal(purchaseMinor),
+      }),
+    );
+    const posted = await history(buyer, orderId);
+    expect(posted.grantId).toBe(paid.grantId);
+    expect(posted.grossPoints).toBe(purchasePoints);
+    const id = await resolveFirst(buyer, supplier, paid);
+    await noRefund(buyer, supplier, paid, id);
+    seedPartialReversal(paid, id);
+    const fixture = await creditedFixture(page, buyer, supplier, paid, id);
     const before = await history(buyer, orderId);
+    expect(before).toEqual(posted);
     await supplierPage.goto(`/returns/${id}`);
     const summary = supplierPage.getByRole('region', { name: 'وضعیت درخواست بازگشت' });
     await expect(summary.locator(`a[href="/orders/${orderId}"]`)).toBeVisible();
@@ -283,58 +443,21 @@ test('a second receipt delivery preserves the credited purchase and stays privat
       supplierPage.getByText('بازگشت پذیرفته شد. کالا هنوز باید فرستاده، دریافت و بازرسی شود.'),
     ).toBeVisible();
 
-    const organizationId = z.literal(supplier.organizationId);
-    const warehouse = await fixtureApi(
+    const { endpoint, receipt, command, shipment } = await prepareReceipt(
+      buyer,
       supplier,
-      '/v1/warehouses',
-      z.object({ id: prefixedIdSchema(ID_PREFIXES.warehouse), organizationId }),
-      { body: { name: `انبار بازگشت ${run}` }, key: randomUUID(), status: 201 },
-    );
-    const dispatch = {
+      paid,
       returnRequestId,
-      orderId,
-      buyerOrganizationId: buyer.organizationId,
-      destinationWarehouseId: warehouse.id,
-      lines: [{ orderLineId, productId, quantity: 1 }],
-      carrierName: 'باربری آزمون',
-    };
-    const shipment = await fixtureApi(
-      supplier,
-      '/v1/return-shipments',
-      z.object({
-        id: prefixedIdSchema(ID_PREFIXES.returnShipment),
-        organizationId,
-        status: z.literal('IN_TRANSIT'),
-        version: z.number().int().positive(),
-      }),
-      { body: dispatch, key: randomUUID(), status: 201 },
+      run,
     );
-    const receipt = z.object({
-      id: z.literal(shipment.id),
-      organizationId,
-      destinationWarehouseId: z.literal(warehouse.id),
-      status: z.literal('RECEIVED'),
-      version: z.literal(shipment.version + 1),
-      returnRequestId: z.literal(returnRequestId),
-      orderId: z.literal(orderId),
-      buyerOrganizationId: z.literal(buyer.organizationId),
-      lines: z.tuple([
-        z.object({
-          orderLineId: z.literal(orderLineId),
-          productId: z.literal(productId),
-          receivedQuantity: z.literal(1),
-          expectedQuantity: z.literal(1),
-        }),
-      ]),
-      receivedAt: z.iso.datetime(),
-    });
-    const command = { key: randomUUID(), body: { lines: [{ orderLineId, receivedQuantity: 1 }] } };
-    const endpoint = `/v1/return-shipments/${shipment.id}/receive`;
+    await noRefund(buyer, supplier, paid, returnRequestId);
     const first = await fixtureApi(supplier, endpoint, receipt, command);
+    await noRefund(buyer, supplier, paid, returnRequestId);
     const after = await history(buyer, orderId);
     expect(after).toEqual(before);
     const replay = await fixtureApi(supplier, endpoint, receipt, command);
     expect(replay).toEqual(first);
+    await noRefund(buyer, supplier, paid, returnRequestId);
     const stored = await fixtureApi(supplier, `/v1/return-shipments/${shipment.id}`, receipt);
     expect(stored).toEqual(first);
     await page.goto(path);
@@ -342,8 +465,9 @@ test('a second receipt delivery preserves the credited purchase and stays privat
       'دریافت‌شده، در انتظار بازرسی',
     );
     await expect(page.getByText(/برای این بازگشت به کیف پول خریدار برگشت/)).toHaveCount(0);
-    expect(await creditedFixture(page, buyer, supplier, id)).toEqual(fixture);
+    expect(await creditedFixture(page, buyer, supplier, paid, id)).toEqual(fixture);
     expect(await history(buyer, orderId)).toEqual(after);
+    verifySingleRefund(paid, id);
 
     await lookup(page, buyer, orderId);
     await expect(page.getByRole('heading', { name: 'جزئیات امتیازهای خرید' })).toBeVisible();
