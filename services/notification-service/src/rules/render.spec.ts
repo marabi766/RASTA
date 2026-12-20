@@ -1,4 +1,5 @@
 import { renderInApp, RenderError, type InAppTemplate } from './render';
+import { RETURN_RESOLVED_RULE } from './rules';
 
 const template: InAppTemplate = {
   key: 'test.in-app',
@@ -10,6 +11,25 @@ const template: InAppTemplate = {
 };
 
 describe('strict in-app rendering (ADR-054 § 10)', () => {
+  it('links a resolved return to its own request and renders only physical resolution copy', () => {
+    const rendered = renderInApp(RETURN_RESOLVED_RULE.template, {
+      returnRequestId: 'return-test-1',
+      orderId: 'order-test-2',
+      buyerOrganizationId: 'buyer-test-3',
+      supplierOrganizationId: 'supplier-test-4',
+      buyerName: 'خریدار آزمایشی',
+      supplierName: 'تأمین‌کننده آزمایشی',
+      refundAmount: '123456',
+      paymentStatus: 'بازپرداخت انجام شد',
+    });
+
+    expect(rendered).toEqual({
+      title: 'تکلیف کالای مرجوعی مشخص شد',
+      body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+      actionPath: '/returns/return-test-1',
+    });
+  });
+
   it('interpolates declared variables into title, body and path', () => {
     const rendered = renderInApp(template, {
       assetId: 'AST_1',
