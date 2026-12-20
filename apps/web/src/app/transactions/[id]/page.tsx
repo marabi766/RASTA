@@ -2,6 +2,9 @@ import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { walletFilters } from '@/app/wallet/transaction-navigation';
+import { contextHref } from '@/lib/page-context';
+import { readSettlementEvidence } from '@/server/settlement-evidence';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { DISPUTE_COMMANDS } from '@/lib/transaction-dispute-fields';
 import { currentSession } from '@/server/current-session';
@@ -59,6 +62,10 @@ export default async function TransactionPage({
 
   const result = await fetchTransaction(session, id);
 
+  const context = pageContext(session);
+  const backHref =
+    query.from === 'wallet' ? contextHref(context, '/wallet', walletFilters(query)) : '/wallet';
+
   // Only a verified transaction can supply a dispute target.
   const authority = sessionAuthority(session);
   const commands =
@@ -73,7 +80,10 @@ export default async function TransactionPage({
     session,
     <TransactionDetailScreen
       result={result}
-      context={pageContext(session)}
+      context={context}
+      settlementEvidence={
+        result.kind === 'OK' ? await readSettlementEvidence(session, result.data) : undefined
+      }
       commands={commands}
       csrfToken={session.csrfToken}
       mintSubmission={(target) => mintDisputeSubmission(session, target)}
@@ -81,10 +91,15 @@ export default async function TransactionPage({
       sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
       notice={notice}
     />,
+    backHref,
   );
 }
 
-function renderTransactionPage(session: WebSession, detail: ReactElement | null): ReactElement {
+function renderTransactionPage(
+  session: WebSession,
+  detail: ReactElement | null,
+  backHref = '/wallet',
+): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
@@ -105,7 +120,7 @@ function renderTransactionPage(session: WebSession, detail: ReactElement | null)
         }
       />
       <div className="mt-2">
-        <ButtonLink href="/wallet" tone="quiet">
+        <ButtonLink href={backHref} tone="quiet">
           بازگشت به کیف پول و تراکنش‌ها
         </ButtonLink>
       </div>

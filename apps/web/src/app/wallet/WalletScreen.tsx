@@ -38,7 +38,8 @@ import type { TopUpFormState } from './form-state';
 import { TopUpForm } from './TopUpForm';
 import { UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
-import { withContext, type InContext } from '@/lib/page-context';
+import { walletFilters } from './transaction-navigation';
+import { contextHref, withContext, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 
 /**
@@ -218,9 +219,6 @@ function TransactionFilters({ query }: { query: InContext<TransactionListQuery> 
   );
 }
 
-// withContext leaves bare paths untagged. Both parties can read this transaction.
-const WALLET_NAVIGATION = 'from=wallet';
-
 function TransactionRows({
   page,
   query,
@@ -254,9 +252,10 @@ function TransactionRows({
               <tr key={transaction.id} className="border-b border-border">
                 <td className="p-3">
                   <Link
-                    href={withContext(
+                    href={contextHref(
                       query.context,
-                      `/transactions/${encodeURIComponent(transaction.id)}?${WALLET_NAVIGATION}`,
+                      `/transactions/${encodeURIComponent(transaction.id)}`,
+                      { from: 'wallet', ...walletFilters(query) },
                     )}
                     className="underline"
                   >
@@ -337,7 +336,9 @@ export function WalletScreen({
           that the provider is unknown — never an unlabelled balance. */}
       <DemoModeNotice mode={demoModeOf(provider)} />
       {demoModeOf(provider) === 'UNKNOWN' ? (
-        <p role="status" className="text-sm text-content-muted">اطلاعات پرداخت موقتاً در دسترس نیست.</p>
+        <p role="status" className="text-sm text-content-muted">
+          اطلاعات پرداخت موقتاً در دسترس نیست.
+        </p>
       ) : null}
 
       {wallet.kind === 'FORBIDDEN' ? <NoAccessState /> : null}

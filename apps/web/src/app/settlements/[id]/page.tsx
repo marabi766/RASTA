@@ -22,6 +22,7 @@ import {
 } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
+import { matchesPosting } from '@/server/settlement-evidence';
 import { fetchSettlement, type Settlement } from '@/server/settlements';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { fetchTransaction } from '@/server/transactions';
@@ -37,32 +38,12 @@ const returnIdSchema = z.string().regex(RETURN_ID_PATTERN);
 const lookupSchema = z.object({ returnId: returnIdSchema.optional() });
 const unavailable = { status: 'UNVERIFIED' } as const;
 
-// Partial and full reversals retain the original posting and its split.
-const POSTED_STATUSES = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
-
 async function verifiedTransactionContext(
   session: WebSession,
   settlement: Settlement,
 ): Promise<string | undefined> {
   const result = await fetchTransaction(session, settlement.transactionId);
-  if (result.kind !== 'OK') return undefined;
-
-  // Even a platform reader must see the same posting in both directions.
-  const transaction = result.data;
-  if (
-    transaction.id !== settlement.transactionId ||
-    transaction.settlement?.id !== settlement.id ||
-    transaction.organizationId !== settlement.payerOrganizationId ||
-    transaction.counterpartyOrganizationId !== settlement.payeeOrganizationId ||
-    !POSTED_STATUSES.has(transaction.status) ||
-    transaction.settledAt !== settlement.settledAt ||
-    transaction.settlement.settledAt !== settlement.settledAt ||
-    transaction.currency !== settlement.currency ||
-    transaction.grossAmountMinor !== settlement.grossAmountMinor ||
-    transaction.commissionAmountMinor !== settlement.commissionAmountMinor ||
-    transaction.netAmountMinor !== settlement.netAmountMinor
-  )
-    return undefined;
+  if (result.kind !== 'OK' || !matchesPosting(result.data, settlement)) return undefined;
 
   // Keep dispute text and source details on the separately authorized detail page.
   return pageContext(session);

@@ -225,6 +225,39 @@ test.describe('settlements through the live stack', () => {
   });
 });
 
+test('wallet history returns from verified settlement evidence to the filtered page', async ({
+  context,
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await withSettlementPortal(context, async (portal) => {
+    await portal.signIn(BUYER);
+    await page.goto(portal.origin + '/wallet');
+    const tag = await page.locator('form[action="/wallet"] input[name="ctx"]').inputValue();
+    const filtered =
+      portal.origin +
+      withContext(tag, '/wallet?status=SETTLED&transactionType=MARKETPLACE_ORDER&cursor=TXN-2');
+    await page.goto(filtered);
+    const row = page.locator(`a[href^="/transactions/${settlement.transactionId}?"]`);
+    await row.click();
+    const evidence = page.getByRole('link', { name: /مشاهدهٔ سند تسویه/ });
+    await expect(evidence).toBeVisible();
+    const transactionUrl = page.url();
+    await evidence.click();
+    await expect(page.getByRole('main')).toContainText(settlement.journalId);
+    await page.goBack();
+    await expect(page).toHaveURL(transactionUrl);
+    const back = page.getByRole('link', { name: /بازگشت به کیف پول و تراکنش‌ها/ });
+    await expect(back).toHaveAttribute('href', filtered.slice(portal.origin.length));
+    await page.goBack();
+    await expect(page).toHaveURL(filtered);
+    await expect(page.locator('#filter-status')).toHaveValue('SETTLED');
+    await expect(page.locator('#filter-type')).toHaveValue('MARKETPLACE_ORDER');
+    await expect(row).toBeVisible();
+    expect(portal.takeRequests()).not.toContain('unexpected request');
+  });
+});
+
 // A read-only browser journey against the built portal and synthetic gateway records.
 test('signed return lookup discloses a simulated refund only for matching payer evidence', async ({
   context,

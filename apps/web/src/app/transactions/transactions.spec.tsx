@@ -163,8 +163,8 @@ describe('the transaction', () => {
     expect(container.textContent).not.toMatch(/پرداخت امن|درگاه پرداخت|کارت بانکی/);
   });
 
-  it('links its settlement, and says a missing payee rather than hiding the row', async () => {
-    const { container, getByRole } = renderScreen(
+  it('shows a missing payee and withholds an unchecked settlement reference', async () => {
+    const { container } = renderScreen(
       ok({
         ...HELD,
         status: 'SETTLED',
@@ -173,10 +173,8 @@ describe('the transaction', () => {
         settlement: { id: 'SET_1', settledAt: '2026-10-03T09:00:00.000Z' },
       }),
     );
-    expect(getByRole('link', { name: 'SET_1' })).toHaveAttribute(
-      'href',
-      `/settlements/SET_1?from=transaction&ctx=${TEST_CONTEXT}`,
-    );
+    expect(container.querySelector('a[href^="/settlements/"]')).toBeNull();
+    expect(container).not.toHaveTextContent('SET_1');
     expect(container.textContent).toContain('ثبت نشده');
     await expectAccessible(container);
   });

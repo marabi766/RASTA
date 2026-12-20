@@ -50,6 +50,12 @@ type Evidence = 'PENDING' | 'MISMATCH' | 'APPLIED';
 
 function payerResponse(path: string, evidence: Evidence): unknown {
   switch (path) {
+    case '/v1/transactions?limit=20&status=SETTLED&transactionType=MARKETPLACE_ORDER&cursor=TXN-2':
+      return {
+        items: [payerResponse(transactionPath, evidence)],
+        nextCursor: null,
+        hasMore: false,
+      };
     case settlementPath:
       return settlement;
     case transactionPath:

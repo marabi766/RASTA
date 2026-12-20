@@ -124,12 +124,16 @@ const transactionFields = transactionIdentity.extend({
 // Reversals retain the original settlement instant and amounts (ck_transaction_reversed_settled).
 const SETTLED_STATUSES = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
 
+export function isPostedStatus(status: string): boolean {
+  return SETTLED_STATUSES.has(status);
+}
+
 const transactionSchema = transactionFields.refine(
   ({ grossAmountMinor, commissionAmountMinor, netAmountMinor, status, settledAt }) => {
     const gross = BigInt(grossAmountMinor);
     const commission = BigInt(commissionAmountMinor);
     if (commission > gross) return false;
-    if (!SETTLED_STATUSES.has(status)) return true;
+    if (!isPostedStatus(status)) return true;
     return settledAt !== null && BigInt(netAmountMinor) === gross - commission;
   },
   { when: ({ issues }) => issues.length === 0 },

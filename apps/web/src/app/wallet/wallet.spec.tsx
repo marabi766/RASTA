@@ -318,7 +318,12 @@ describe('transaction history', () => {
     const view = render_({
       wallet: { kind: 'OK', data: { ...WALLET, organizationId: BUYER } },
       transactions: { kind: 'OK', data: { ...TRANSACTIONS, items: [row] } },
-      query: { context: pageContext(buyer) },
+      query: {
+        context: pageContext(buyer),
+        status: 'SETTLED',
+        transactionType: row.transactionType,
+        cursor: 'TXN-2',
+      },
     });
     const link = view.getByRole('link', { name: /سفارش بازار/ });
     const target = new URL(link.getAttribute('href')!, document.baseURI);
@@ -333,7 +338,14 @@ describe('transaction history', () => {
       view.rerender(<>{(page.props as { children: ReactNode }).children}</>);
     }
 
+    target.searchParams.set('returnTo', 'https://example.invalid/');
     await follow(buyer, target);
+    const back = (): HTMLElement =>
+      view.getByRole('link', { name: /بازگشت به کیف پول و تراکنش‌ها/ });
+    expect(back()).toHaveAttribute(
+      'href',
+      `/wallet?status=SETTLED&transactionType=MARKETPLACE_ORDER&cursor=TXN-2&ctx=${pageContext(buyer)}`,
+    );
     expect(gateway).toHaveBeenCalledTimes(1);
     const [request] = gateway.mock.calls[0]!;
     expect(request.path).toBe(`/v1/transactions/${row.id}`);
@@ -343,6 +355,7 @@ describe('transaction history', () => {
 
     gateway.mockClear();
     await follow(supplier, target);
+    expect(back()).toHaveAttribute('href', '/wallet');
     expect(gateway).not.toHaveBeenCalled();
     expect(view.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
     expect(view.container).not.toHaveTextContent(row.id);
