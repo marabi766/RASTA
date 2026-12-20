@@ -503,6 +503,105 @@ describe('audited finalist comparison', () => {
     expect(container.innerHTML).not.toMatch(/QOT-3|unranked|private-note|ORG-[BCD]|۱٬۱۱۱|۲٬۲۲۲/);
   });
 
+  it('compares a non-leading pair exactly and changes it locally without changing selection links', async () => {
+    const ranks = {
+      ...evaluation,
+      rows: [
+        evaluation.rows[0],
+        { ...evaluation.rows[1], totalScaled: '5000000' },
+        { quotationId: 'QOT-4', totalScaled: '0', rank: 3, tied: false },
+      ],
+    };
+    const third = bid('QOT-4', 'ORG-E', '9007199254740992', 'درجه سه', 'یک روز');
+    const reversed = opened.items[0];
+    const high = {
+      ...reversed,
+      content: { ...reversed.content, unitPriceMinor: '9007199254740993' },
+    };
+    respond(rfq, ranks, { ...opened, count: 4, items: [third, cheaper, high, first] });
+    const { container } = render(await page());
+    const urls = (): string[] => [
+      window.location.href,
+      ...Array.from(container.querySelectorAll('a'), (link) => decodeURIComponent(link.href)),
+    ];
+    const original = urls();
+    expect(original.join(' ')).not.toMatch(
+      /QOT-|900719925474099|27021597764222|درجه|روز|private-note/,
+    );
+    const left = screen.getByRole('combobox', { name: 'پیشنهاد اول' });
+    const right = screen.getByRole('combobox', { name: 'پیشنهاد دوم' });
+    const pairRows = (): (string | null)[][] =>
+      within(screen.getByRole('table', { name: 'مقایسه دو پیشنهاد' }))
+        .getAllByRole('row')
+        .map((row) => Array.from(row.children, (cell) => cell.textContent));
+
+    fireEvent.change(left, { target: { value: 'QOT-2' } });
+    expect(within(right).getByRole('option', { name: /QOT-2/ }).hasAttribute('disabled')).toBe(
+      true,
+    );
+    fireEvent.change(right, { target: { value: 'QOT-4' } });
+    expect(pairRows()).toEqual([
+      ['شناسه پیشنهاد', 'QOT-2', 'QOT-4'],
+      ['رتبه نهایی', '۲', '۳'],
+      ['مبلغ کل برای مقدار درخواستی', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۶ ریال'],
+      ['کیفیت کالاQUALITY', 'درجه دو', 'درجه سه'],
+      ['زمان تحویلDELIVERY', 'سه روز', 'یک روز'],
+    ]);
+    expect(screen.getByRole('status').textContent).toContain('QOT-2 ۳ ریال بیشتر از مبلغ کل QOT-4');
+    expect(urls()).toEqual(original);
+    expect(container.innerHTML).not.toMatch(/QOT-3|unranked|private-note|ORG-[BCDE]/);
+
+    fireEvent.change(left, { target: { value: 'QOT-1' } });
+    expect(pairRows().slice(3)).toEqual([
+      ['کیفیت کالاQUALITY', 'درجه یک', 'درجه سه'],
+      ['زمان تحویلDELIVERY', 'دو روز', 'یک روز'],
+    ]);
+    expect(screen.getByRole('status').textContent).toContain(
+      'QOT-1 ۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۱۶٬۳۱۰ ریال کمتر از مبلغ کل QOT-4',
+    );
+    expect(container.querySelector('#rfq-ranked-quotation')).toBeNull();
+    expect(urls()).toEqual(original);
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش همه پیشنهادهای رتبه‌دار' }));
+    const all = screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' });
+    expect(
+      within(all)
+        .getAllByRole('columnheader')
+        .map((cell) => cell.textContent),
+    ).toEqual(['شناسه پیشنهاد', 'QOT-1', 'QOT-2', 'QOT-4']);
+    expect(screen.getByRole('status').textContent).toBe('');
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows equal totals for the only pair without treating them as equal ranks', async () => {
+    const equal = bid('QOT-2', 'ORG-C', first.content.unitPriceMinor, 'درجه دو', 'سه روز');
+    respond(rfq, evaluation, { ...opened, items: [first, equal, cheaper] });
+    render(await page());
+    expect(screen.getByRole('status').textContent).toContain('QOT-1 با مبلغ کل QOT-2 برابر است');
+    const rankRow = screen.getByRole('row', { name: /رتبه نهایی/ });
+    expect(
+      within(rankRow)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['۱', '۲']);
+    expect(screen.queryByRole('combobox', { name: 'پیشنهاد اول' })).toBeNull();
+  });
+
+  it('refuses a combined comparison and selection request before reading any ranks or answers', async () => {
+    respond(rfq);
+    const { container } = render(
+      await page({
+        ctx: pageContext(buyer),
+        side: 'BUYER',
+        evaluation: 'finalists',
+        ranked: 'tag',
+      }),
+    );
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(container.querySelector('#rfq-ranked-quotation')).toBeNull();
+    expect(container.textContent).not.toMatch(/درجه|ریال|QOT-/);
+  });
+
   it.each([
     [
       'sealed',
@@ -515,17 +614,21 @@ describe('audited finalist comparison', () => {
     const { container } = render(await page());
     expect(gateway).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'پیشنهاد اول' })).toBeNull();
     expect(container.textContent).not.toMatch(/درجه|ریال|unranked|private-note/);
   });
 
   it.each([
     ['sealed', { ...rfq, status: 'PUBLISHED', version: 1, closedAt: null }],
+    ['closed before opening', { ...rfq, status: 'CLOSED', version: 2 }],
     ['provisional', { ...rfq, status: 'EVALUATING', version: 3 }],
     ['foreign', { ...rfq, organizationId: 'ORG-B' }],
   ])('never requests ranks or quotations for a %s RFQ', async (_, detail) => {
     respond(detail);
     const { container } = render(await page());
     expect(gateway).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'پیشنهاد اول' })).toBeNull();
     expect(container.textContent).not.toMatch(/مقایسه پاسخ‌ها|QOT-|ریال/);
   });
 
