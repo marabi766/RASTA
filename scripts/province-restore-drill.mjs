@@ -216,7 +216,7 @@ export async function restoreProvinceDrill(bundle, drill) {
  * @param {Bundle} bundle
  * @param {Drill} drill
  * @param {Binding} [binding]
- * @returns {Promise<{databases: string[], markerDigest: string, recheck: () => Promise<void>}>}
+ * @returns {Promise<{databases: string[], dumpManifestSha256: string, markerDigest: string, recheck: () => Promise<void>}>}
  */
 export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
@@ -373,6 +373,7 @@ export async function restoreProvinceFixtures(
     }
     return {
       databases: targets.map(({ database }) => database),
+      dumpManifestSha256: createHash('sha256').update(dumpManifest).digest('hex'),
       markerDigest: createHash('sha256')
         .update(JSON.stringify([binding, markers]))
         .digest('hex'),
