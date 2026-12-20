@@ -9,6 +9,7 @@ import {
   evidencePaths,
   settlement,
   settlementPath,
+  transactionPath,
   withSettlementPortal,
 } from './fixtures/settlement-return';
 import { installLiveSession } from './live-session';
@@ -233,14 +234,23 @@ test('signed return lookup discloses a simulated refund only for matching payer 
   await withSettlementPortal(context, async (portal) => {
     const main = page.getByRole('main');
     const form = main.getByRole('form', { name: 'پیگیری بازپرداخت کالا' });
+    const transactionLink = main.getByRole('link', { name: 'مشاهدهٔ تراکنش و وضعیت اعتراض' });
     const refund = '۸٬۹۰۰٬۰۰۰ ریال';
     const listRead = expect.stringMatching(/^\/v1\/settlements\?/);
+    function expectLookupReads(): void {
+      // Only the transaction read races the ordered refund checks, after the settlement.
+      const [first, ...reads] = portal.takeRequests();
+      expect(first).toBe(settlementPath);
+      expect(reads.filter((path) => path === transactionPath)).toEqual([transactionPath]);
+      expect(reads.filter((path) => path !== transactionPath)).toEqual(evidencePaths);
+    }
     async function noCredit(): Promise<void> {
       await expect(main).not.toContainText(/۸٬۹۰۰٬۰۰۰|8900000|به کیف پول خریدار برگشت/);
     }
     async function noDetails(): Promise<void> {
       await noCredit();
       await expect(form).toHaveCount(0);
+      await expect(transactionLink).toHaveCount(0);
       for (const value of [
         RETURN_ID,
         settlement.id,
@@ -259,8 +269,9 @@ test('signed return lookup discloses a simulated refund only for matching payer 
     await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
     await main.getByRole('link', { name: new RegExp(settlement.id) }).click();
     await expect(form).toBeVisible();
+    await expect(transactionLink).toBeVisible();
     await noCredit();
-    expect(portal.takeRequests()).toEqual([listRead, settlementPath]);
+    expect(portal.takeRequests()).toEqual([listRead, settlementPath, transactionPath]);
     await form.getByRole('textbox', { name: 'شناسهٔ درخواست بازگشت' }).fill(RETURN_ID);
     await form.getByRole('button', { name: 'بررسی بازپرداخت' }).click();
     await expect(main).toContainText(
@@ -269,31 +280,35 @@ test('signed return lookup discloses a simulated refund only for matching payer 
     const signed = new URL(page.url());
     expect(signed.searchParams.get('returnId')).toBe(RETURN_ID);
     for (const key of ['ctx', 'lookup']) expect(Boolean(signed.searchParams.get(key))).toBe(true);
-    expect(portal.takeRequests()).toEqual(evidencePaths);
+    expectLookupReads();
     await noCredit();
 
     portal.setEvidence('MISMATCH');
     await page.reload();
     await expect(main).toContainText('وضعیت بازپرداخت برای این تسویه قابل تأیید نیست.');
-    expect(portal.takeRequests()).toEqual(evidencePaths);
+    expectLookupReads();
     await noCredit();
 
     portal.setEvidence('APPLIED');
     await page.reload();
-    expect(portal.takeRequests()).toEqual(evidencePaths);
     const credit = main.locator('p').filter({ hasText: refund });
     await expect(credit).toBeVisible();
+    await expect(transactionLink).toBeVisible();
+    expectLookupReads();
     await expect(credit).toHaveText(
       `در این تسویهٔ نمایشی، مبلغ ${refund} به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.`,
     );
 
     await page.goto(portal.withoutParts + signed.pathname + signed.search);
     await expect(main).toContainText(settlement.journalId);
+    // The portal reads the posting but rejects its PARTS business line in this profile.
+    await expect(transactionLink).toHaveCount(0);
+    await expect(main).toContainText('جزئیات تراکنش در دسترس نیست.');
     await expect(form).toHaveCount(0);
     await expect(main.locator('input[name="lookup"]')).toHaveCount(0);
     await expect(main).not.toContainText(RETURN_ID);
     await noCredit();
-    expect(portal.takeRequests()).toEqual([settlementPath]);
+    expect(portal.takeRequests()).toEqual([settlementPath, transactionPath]);
 
     // Keep the payer and organization context valid. Only the lookup stamp changes.
     const tampered = new URL(signed);
