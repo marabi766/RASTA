@@ -217,6 +217,9 @@ function TransactionFilters({ query }: { query: InContext<TransactionListQuery> 
   );
 }
 
+// withContext leaves bare paths untagged. Both parties can read this transaction.
+const WALLET_NAVIGATION = 'from=wallet';
+
 function TransactionRows({
   page,
   query,
@@ -250,7 +253,10 @@ function TransactionRows({
               <tr key={transaction.id} className="border-b border-border">
                 <td className="p-3">
                   <Link
-                    href={`/transactions/${encodeURIComponent(transaction.id)}`}
+                    href={withContext(
+                      query.context,
+                      `/transactions/${encodeURIComponent(transaction.id)}?${WALLET_NAVIGATION}`,
+                    )}
                     className="underline"
                   >
                     {transactionTypeLabel(transaction.transactionType)}
