@@ -195,6 +195,41 @@ describe('new-sale choices', () => {
   const reviewB = { name: 'بررسی پیشنهاد ' + samples.sampleB };
   const reviewA = { name: 'بررسی پیشنهاد ' + samples.sampleA };
   const noMatch = /هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده/;
+  const excessTable = { name: 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد' };
+
+  function excessRows(): string[][] {
+    const table = within(screen.getByRole('table', excessTable));
+    return table
+      .getAllByRole('row')
+      .map((row) => Array.from(row.children, (cell) => cell.textContent ?? ''));
+  }
+
+  it('shows exact excesses for conflicting ceilings without selecting or submitting an offer', () => {
+    render(salePage(offers, true));
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    setCeiling(premiumLabel, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶');
+    expect(screen.queryByRole('table', excessTable)).toBeNull();
+    setCeiling(deductibleLabel, '٣٤٩٩٧');
+    expect(excessRows()).toEqual([
+      ['بیمه‌گر', 'مازاد حق بیمه', 'مازاد فرانشیز'],
+      [samples.sampleA, '۰ ریال', '۳ ریال'],
+      [samples.sampleB, '۱ ریال', '۰ ریال'],
+    ]);
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    setCeiling(premiumLabel, '0');
+    expect(excessRows().slice(1)).toEqual([
+      [samples.sampleA, '۵۰۰٬۰۰۰ ریال', '۳ ریال'],
+      [samples.sampleB, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال', '۰ ریال'],
+    ]);
+    setCeiling(premiumLabel, '500000');
+    setCeiling(deductibleLabel, '35000');
+    expect(screen.queryByRole('table', excessTable)).toBeNull();
+    expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewA)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it('applies both inclusive ceilings exactly, including zero and a one-rial difference above safe integer precision', () => {
     render(salePage(offers, false));
@@ -226,6 +261,7 @@ describe('new-sale choices', () => {
       expect(screen.getByRole('textbox', { name: premiumLabel })).toBeInvalid();
       expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
       expect(screen.queryByText(noMatch)).toBeNull();
+      expect(screen.queryByRole('table', excessTable)).toBeNull();
     }
     setCeiling(premiumLabel, '');
     setCeiling(deductibleLabel, '1.0');
@@ -238,9 +274,11 @@ describe('new-sale choices', () => {
     const { rerender } = render(salePage({ ...offers, sampleB: { status: 'UNAVAILABLE' } }, false));
     setCeiling(deductibleLabel, '0');
     expect(screen.getByText(noMatch)).toBeVisible();
+    expect(excessRows().slice(1)).toEqual([[samples.sampleA, 'بدون سقف', '۳۵٬۰۰۰ ریال']]);
     rerender(salePage(offers, false, { sampleA: review.tokens.sampleA }));
     setCeiling(deductibleLabel, '0');
     expect(screen.getByText(/بررسی پیشنهادهای مطابق با سقف‌ها در دسترس نیست/)).toBeVisible();
+    expect(screen.queryByRole('table', excessTable)).toBeNull();
     expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
     expect(action).not.toHaveBeenCalled();
   });
@@ -284,12 +322,22 @@ describe('new-sale choices', () => {
     const page = (recoveryKey: string) => (
       <InsuranceReview
         {...choiceProps}
+        newSale={{ window: coverageWindow, offers }}
         requireSelection={false}
         review={{ ...review, recoveryKey, renewalPolicyId: policyId, preview }}
       />
     );
     const { rerender } = render(page('scope-a'));
+    setCeiling(premiumLabel, '499999');
+    setCeiling(deductibleLabel, '35000');
+    expect(excessRows().slice(1)).toEqual([
+      [samples.sampleA, '۱ ریال', '۰ ریال'],
+      [samples.sampleB, '۱۰٬۰۰۱ ریال', '۰ ریال'],
+    ]);
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
     setCeiling(premiumLabel, '500000');
+    expect(screen.queryByRole('table', excessTable)).toBeNull();
     expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
     expect(screen.queryByRole('radio', { name: samples.sampleB })).toBeNull();
     expect(screen.queryByRole('button', reviewA)).toBeNull();
@@ -317,9 +365,12 @@ describe('new-sale choices', () => {
     const matches = screen.getByText(/پیشنهادهای مطابق با سقف‌ها/);
     expect(matches).toHaveTextContent(samples.sampleB);
     expect(matches).not.toHaveTextContent(samples.sampleA);
+    setCeiling(premiumLabel, '0');
+    expect(screen.getByRole('table', excessTable)).toBeVisible();
     expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
     rerender(page('context-b'));
+    expect(screen.queryByRole('table', excessTable)).toBeNull();
     expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('');
     expect(action).not.toHaveBeenCalled();
   });
