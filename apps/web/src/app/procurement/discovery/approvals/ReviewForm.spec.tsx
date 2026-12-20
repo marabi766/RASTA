@@ -159,7 +159,12 @@ it('omits a discarded rejection reason when granting and recovering the reviewed
   fireEvent.click(submit);
 
   const recover = await screen.findByRole('button', { name: 'پیگیری رسید تصمیم' });
+  expect(screen.getAllByRole('button')).toEqual([recover]);
+  expect(screen.queryByRole('checkbox')).toBeNull();
   expect(screen.queryByRole('radio')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByText(/recorded/)).toBeNull();
+  expect(screen.queryByText(/سفارش خرید .*صادر شد|صدور سفارش خرید .*ثبت شد/)).toBeNull();
   const confirmation = 'تأیید این گام ثبت شد.';
   expect(screen.queryByText(confirmation)).toBeNull();
   expect(receipt).not.toHaveBeenCalled();
@@ -172,6 +177,11 @@ it('omits a discarded rejection reason when granting and recovering the reviewed
     'این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.',
   );
   expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByText(/recorded/)).toBeNull();
+  expect(screen.queryByText(/سفارش خرید .*صادر شد|صدور سفارش خرید .*ثبت شد/)).toBeNull();
   expect(decision).toHaveBeenCalledTimes(1);
   expect(receipt).toHaveBeenCalledTimes(1);
   expect(receipt.mock.calls[0]?.[0]).toBe(original);
