@@ -1,9 +1,10 @@
 import type { credentialFetch } from '@/server/credential-fetch';
 import type { WebSession } from '@/server/session';
+import { sessionOrganization } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
-const base = 'http://gateway.test:3000/v1/rewards/me';
-export const issuanceUrl = base + '/issuance';
+export const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
+export const issuanceUrl = rewardsUrl + '/issuance';
 const userId = 'USR-TEST';
 export const issued = {
   issuanceId: 'private-active',
@@ -69,17 +70,19 @@ export function stubReads(
   status: number,
   json: typeof Response.json = Response.json,
 ): void {
+  const organizationId = sessionOrganization(session);
   request.mockImplementation(async (url) => {
+    if (!organizationId) return json({}, { status: 403 });
     if (String(url) === issuanceUrl) return json(data, { status });
-    if (String(url) === base) {
+    if (String(url) === rewardsUrl) {
       const balance = {
-        organizationId: session.organizationId,
+        organizationId,
         userId,
         totalPoints: 57,
         lifetimeCreditMinor: '990001',
       };
       const purchase = {
-        organizationId: session.organizationId,
+        organizationId,
         userId,
         id: 'RWD_' + String(1).padStart(26, '0'),
         triggerEvent: 'ORDER_COMPLETED',
