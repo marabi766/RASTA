@@ -2,7 +2,7 @@
 
 import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
-import { useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
@@ -35,20 +35,24 @@ export function IssuanceLookup({
 }): React.JSX.Element {
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
+  const [recheckRef, setRecheckRef] = useState<string | null>(null);
 
-  async function lookup(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
+  async function lookup(form?: HTMLFormElement): Promise<void> {
     if (pending) return;
-    const form = event.currentTarget;
     const data = new FormData(form);
+    if (form) setRecheckRef(null);
+    else if (recheckRef) data.set('recheckRef', recheckRef);
+    else return;
     data.set(CSRF_FIELD, csrf);
     data.set(SUBMISSION_FIELD, submission);
     setResult(null);
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
+      if (response.kind === 'found') setRecheckRef(response.recheckRef);
+      else if (!canRetry(response)) setRecheckRef(null);
       if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
-        form.reset();
+        form?.reset();
       }
       setResult(response);
     } catch (error) {
@@ -60,7 +64,15 @@ export function IssuanceLookup({
   }
 
   return (
-    <form method="post" onSubmit={lookup} className="my-4 space-y-2" dir="rtl">
+    <form
+      method="post"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void lookup(event.currentTarget);
+      }}
+      className="my-4 space-y-2"
+      dir="rtl"
+    >
       <Label id="issuance-label" htmlFor="issuanceReference">
         شناسهٔ صدور بیمه‌نامه
       </Label>
@@ -80,11 +92,18 @@ export function IssuanceLookup({
           spellCheck={false}
           required
           readOnly={pending}
-          onChange={() => setResult(null)}
+          onChange={() => {
+            setResult(null);
+            setRecheckRef(null);
+          }}
           className={controlClassName}
         />
         <Button type="submit" disabled={pending}>
-          {pending ? 'در حال جست‌وجو…' : canRetry(result) ? 'تلاش دوباره' : 'جست‌وجوی امتیاز صدور'}
+          {pending && !recheckRef
+            ? 'در حال جست‌وجو…'
+            : canRetry(result) && !recheckRef
+              ? 'تلاش دوباره'
+              : 'جست‌وجوی امتیاز صدور'}
         </Button>
       </div>
       {result?.kind === 'found' ? (
@@ -99,6 +118,11 @@ export function IssuanceLookup({
             : messages[result.kind]}
         </p>
       ) : null}
+      {recheckRef && (
+        <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
+          {pending ? 'در حال بررسی…' : 'بررسی دوبارهٔ امتیاز همین صدور'}
+        </Button>
+      )}
     </form>
   );
 }
