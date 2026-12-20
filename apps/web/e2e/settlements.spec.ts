@@ -4,8 +4,16 @@ import { test, type APIRequestContext, type Page } from './expect';
 import { expect } from './expect';
 
 import { fundPortalWallet, seedPortalHistory } from './economic-fixture';
+import {
+  detailPath,
+  evidencePaths,
+  settlement,
+  settlementPath,
+  withSettlementPortal,
+} from './fixtures/settlement-return';
 import { installLiveSession } from './live-session';
 import { withContext } from '../src/lib/page-context';
+import { BUYER, RETURN_ID, STRANGER, SUPPLIER } from '../src/test/return-fixtures';
 
 /**
  * `/settlements` through the real stack: a real token, the real gateway, a real
@@ -213,5 +221,98 @@ test.describe('settlements through the live stack', () => {
     expect(shownForTheirs).toContain('تسویه‌ای یافت نشد');
     expect(shownForTheirs).not.toContain(GROSS_SHOWN);
     expect(shownForTheirs).not.toContain(THIRD_ORGANIZATION);
+  });
+});
+
+// A read-only browser journey against the built portal and synthetic gateway records.
+test('signed return lookup discloses a simulated refund only for matching payer evidence', async ({
+  context,
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await withSettlementPortal(context, async (portal) => {
+    const main = page.getByRole('main');
+    const form = main.getByRole('form', { name: 'پیگیری بازپرداخت کالا' });
+    const refund = '۸٬۹۰۰٬۰۰۰ ریال';
+    const listRead = expect.stringMatching(/^\/v1\/settlements\?/);
+    async function noCredit(): Promise<void> {
+      await expect(main).not.toContainText(/۸٬۹۰۰٬۰۰۰|8900000|به کیف پول خریدار برگشت/);
+    }
+    async function noDetails(): Promise<void> {
+      await noCredit();
+      await expect(form).toHaveCount(0);
+      for (const value of [
+        RETURN_ID,
+        settlement.id,
+        settlement.journalId,
+        settlement.transactionId,
+        BUYER,
+        SUPPLIER,
+        '۱۴۶٬۰۰۰٬۰۰۰',
+      ]) {
+        await expect(main).not.toContainText(value);
+      }
+    }
+
+    await portal.signIn(BUYER);
+    await page.goto(portal.origin + '/settlements');
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+    await main.getByRole('link', { name: new RegExp(settlement.id) }).click();
+    await expect(form).toBeVisible();
+    await noCredit();
+    expect(portal.takeRequests()).toEqual([listRead, settlementPath]);
+    await form.getByRole('textbox', { name: 'شناسهٔ درخواست بازگشت' }).fill(RETURN_ID);
+    await form.getByRole('button', { name: 'بررسی بازپرداخت' }).click();
+    await expect(main).toContainText(
+      'پروندهٔ بازپرداخت در انتظار تصمیم است. هنوز اعتباری برای این پرونده ثبت نشده است.',
+    );
+    const signed = new URL(page.url());
+    expect(signed.searchParams.get('returnId')).toBe(RETURN_ID);
+    for (const key of ['ctx', 'lookup']) expect(Boolean(signed.searchParams.get(key))).toBe(true);
+    expect(portal.takeRequests()).toEqual(evidencePaths);
+    await noCredit();
+
+    portal.setEvidence('MISMATCH');
+    await page.reload();
+    await expect(main).toContainText('وضعیت بازپرداخت برای این تسویه قابل تأیید نیست.');
+    expect(portal.takeRequests()).toEqual(evidencePaths);
+    await noCredit();
+
+    portal.setEvidence('APPLIED');
+    await page.reload();
+    expect(portal.takeRequests()).toEqual(evidencePaths);
+    const credit = main.locator('p').filter({ hasText: refund });
+    await expect(credit).toBeVisible();
+    await expect(credit).toHaveText(
+      `در این تسویهٔ نمایشی، مبلغ ${refund} به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.`,
+    );
+
+    await page.goto(portal.withoutParts + signed.pathname + signed.search);
+    await expect(main).toContainText(settlement.journalId);
+    await expect(form).toHaveCount(0);
+    await expect(main.locator('input[name="lookup"]')).toHaveCount(0);
+    await expect(main).not.toContainText(RETURN_ID);
+    await noCredit();
+    expect(portal.takeRequests()).toEqual([settlementPath]);
+
+    // Keep the payer and organization context valid. Only the lookup stamp changes.
+    const tampered = new URL(signed);
+    tampered.searchParams.set('lookup', 'invalid');
+    await page.goto(tampered.href);
+    expect(new URL(page.url()).pathname).toBe('/settlements');
+    await expect(main.getByRole('link', { name: new RegExp(settlement.id) })).toBeVisible();
+    await noCredit();
+    expect(portal.takeRequests()).toEqual([listRead]);
+
+    await portal.signIn(STRANGER);
+    await page.goto(signed.href);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('تسویه‌ها');
+    expect(new URL(page.url()).pathname).toBe('/settlements');
+    await noDetails();
+    expect(portal.takeRequests()).toEqual([listRead]);
+    await page.goto(portal.origin + detailPath);
+    await expect(main).toContainText('تسویه‌ای یافت نشد');
+    await noDetails();
+    expect(portal.takeRequests()).toEqual([settlementPath]);
   });
 });
