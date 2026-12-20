@@ -62,6 +62,7 @@ import {
 
 export interface AssetRecordsProps {
   readonly claims?: ReadResult<ClaimFollowUp[]> | undefined;
+  readonly claimRetryHref?: string | undefined;
   readonly quotes?: InsuranceQuoteRead | undefined;
   readonly quoteLinks?:
     | {
@@ -990,6 +991,7 @@ function ClaimList({ claims }: { claims: ReadResult<ClaimFollowUp[]> }): ReactNo
 export function AssetRecords({
   policies,
   claims,
+  claimRetryHref,
   quotes,
   renewal,
   quoteLinks,
@@ -1107,11 +1109,19 @@ export function AssetRecords({
           ) : (
             <Failure result={policies} what="بیمه‌نامه‌های" />
           )}
+          {policies.kind === 'UNAVAILABLE' && claimRetryHref && (
+            <Alert tone="warning">
+              بیمه‌نامه‌ها موقتاً در دسترس نیستند. وضعیت مدارک پروندهٔ انتخابی هنوز بررسی نشده است.{' '}
+              <a className="font-medium underline underline-offset-4" href={claimRetryHref}>
+                تلاش دوباره برای بررسی مدارک پرونده
+              </a>
+            </Alert>
+          )}
           {policyForm}
         </Section>
       ) : null}
 
-      {policies?.kind === 'OK' && claims && (
+      {policies?.kind === 'OK' && policies.data.length > 0 && claims && (
         <Section
           headingId="insurance-claims"
           title="پیگیری پرونده‌های خسارت"
