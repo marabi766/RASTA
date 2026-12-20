@@ -72,6 +72,7 @@ const listStateSchema = z.object({
   status: z.enum(RFQ_STATES).optional(),
   cursor: discoveryCursorSchema.optional(),
 });
+const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.literal('1') });
 type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
@@ -94,10 +95,20 @@ export default async function RfqPage(props: {
   if (!buyer && !supplier) notFound();
   const { searchParams } = props;
   const { params: query, kind: contextKind } = await pageParamsWithContext(session, searchParams);
+  const resumeOpening = query.opening !== undefined;
+  if (resumeOpening && (!openingQuery.safeParse(query).success || !canIssueRfq(session)))
+    notFound();
   await requirePermittedTarget(props, query, views, 'side');
   const hint =
     rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
   const result = await fetchRfq(session, id, hint);
+  // A saved recovery link must never turn into a read of opened bids.
+  const reviewRequested = resumeOpening
+    ? result.kind === 'OK' && result.data.status === 'CLOSED'
+    : query.review === '1' &&
+      query.approvals === undefined &&
+      query.evaluation === undefined &&
+      query.ranked === undefined;
   // A bare link has no side. Only the authenticated detail endpoint verifies invitations.
   const side =
     result.kind === 'OK'
@@ -161,7 +172,11 @@ export default async function RfqPage(props: {
                   : undefined
               }
               cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
-              closeFields={mintRfqClose(session, result.data)}
+              closeFields={
+                resumeOpening || contextKind === 'rejected'
+                  ? null
+                  : mintRfqClose(session, result.data)
+              }
               showWindow={side === 'BUYER' && views.includes('aggregations')}
             />
             {side === 'BUYER' && canRequestReview(session, result.data) && (
@@ -170,10 +185,7 @@ export default async function RfqPage(props: {
                 title="بررسی پیشنهادهای دریافتی"
                 description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
               >
-                {query.review === '1' &&
-                query.approvals === undefined &&
-                query.evaluation === undefined &&
-                query.ranked === undefined ? (
+                {reviewRequested ? (
                   await buyerQuotations({
                     buyerPanelHref,
                     session,
@@ -181,6 +193,10 @@ export default async function RfqPage(props: {
                     assess: query.side === 'BUYER' && query.assess === '1',
                     result: await fetchBuyerQuotations(session, result.data),
                   })
+                ) : resumeOpening ? (
+                  <Alert tone="warning">
+                    وضعیت استعلام تغییر کرده است. بازگشایی در دسترس نیست.
+                  </Alert>
                 ) : (
                   <ButtonLink
                     href={
