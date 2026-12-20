@@ -280,6 +280,9 @@ describe('new-sale choices', () => {
   const reviewB = { name: 'بررسی پیشنهاد ' + samples.sampleB };
   const reviewA = { name: 'بررسی پیشنهاد ' + samples.sampleA };
   const noMatch = /هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده/;
+  const adjust = { name: /^تنظیم سقف‌ها برای پیشنهاد/ };
+  const adjustA = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ الف/ };
+  const adjustB = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ ب/ };
   const excessTable = { name: 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد' };
 
   function excessRows(): string[][] {
@@ -316,6 +319,88 @@ describe('new-sale choices', () => {
     expect(action).not.toHaveBeenCalled();
   });
 
+  it('adjusts both exceeded ceilings locally and requires fresh selection, review and confirmation', async () => {
+    const terms = { kind: 'REVIEWED', sample: 'sampleA', window: coverageWindow, offer } as const;
+    action
+      .mockResolvedValueOnce({ ...terms, confirmation: 'prior-confirmation' })
+      .mockResolvedValueOnce({ ...terms, confirmation: 'fresh-confirmation' });
+    render(salePage(offers, true));
+    const radioA = () => screen.getByRole('radio', { name: samples.sampleA });
+    fireEvent.click(radioA());
+    fireEvent.click(screen.getByRole('button', reviewA));
+    fireEvent.click(await screen.findByRole('button', discard));
+    fireEvent.click(radioA());
+    setCeiling(premiumLabel, '۰');
+    setCeiling(deductibleLabel, '۳۴٬۹۹۹');
+    const button = screen.getByRole('button', adjustA);
+    expect(button).toHaveTextContent(/۵۰۰٬۰۰۰ ریال.*۳۵٬۰۰۰ ریال/);
+    fireEvent.click(button);
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(offer.premiumMinor);
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue(
+      offer.deductibleMinor,
+    );
+    expect(screen.queryByRole('button', adjust)).toBeNull();
+    expect(radioA()).toHaveFocus();
+    expect(radioA()).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewA)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(radioA());
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', reviewA));
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(confirmation.closest('form')).toHaveFormValues({
+      [SUBMISSION_FIELD]: 'fresh-confirmation',
+    });
+    expect(action).toHaveBeenCalledTimes(2);
+    for (const [, , , form] of action.mock.calls) {
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleA],
+      ]);
+    }
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('adjusts only the requested excess and keeps the other input verbatim without dispatch', () => {
+    render(salePage(offers, false));
+    const premium = '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶';
+    const deductible = '٣٤٩٩٧';
+    setCeiling(premiumLabel, premium);
+    setCeiling(deductibleLabel, deductible);
+    fireEvent.click(screen.getByRole('button', adjustB));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(second.premiumMinor);
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue(deductible);
+    expect(screen.getByRole('button', reviewB)).toBeVisible();
+    expect(screen.queryByRole('button', adjust)).toBeNull();
+    setCeiling(premiumLabel, premium);
+    fireEvent.click(screen.getByRole('button', adjustA));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(premium);
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue(
+      offer.deductibleMinor,
+    );
+    expect(screen.getByRole('button', reviewA)).toBeVisible();
+    setCeiling(premiumLabel, '0');
+    fireEvent.click(screen.getByRole('button', adjustB));
+    expect(screen.getByRole('button', reviewA)).toBeVisible();
+    expect(screen.getByRole('button', reviewB)).toHaveFocus();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('offers adjustments only for available signed samples and preserves an unbounded limit', () => {
+    const { rerender } = render(salePage({ ...offers, sampleB: { status: 'UNAVAILABLE' } }, true));
+    setCeiling(premiumLabel, '0');
+    expect(screen.queryByRole('button', adjustB)).toBeNull();
+    fireEvent.click(screen.getByRole('button', adjustA));
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('');
+    rerender(salePage(offers, true, { sampleB: review.tokens.sampleB }));
+    setCeiling(premiumLabel, '0');
+    expect(screen.queryByRole('button', adjustA)).toBeNull();
+    expect(screen.getByRole('button', adjustB)).toBeVisible();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('applies both inclusive ceilings exactly, including zero and a one-rial difference above safe integer precision', () => {
     render(salePage(offers, false));
     expect(screen.queryByRole('button', usePremium)).toBeNull();
@@ -347,6 +432,7 @@ describe('new-sale choices', () => {
       expect(screen.getByRole('textbox', { name: premiumLabel })).toBeInvalid();
       expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
       expect(screen.queryByText(noMatch)).toBeNull();
+      expect(screen.queryByRole('button', adjust)).toBeNull();
       expect(screen.queryByRole('table', excessTable)).toBeNull();
     }
     setCeiling(premiumLabel, '');
@@ -420,6 +506,7 @@ describe('new-sale choices', () => {
       [samples.sampleA, '۱ ریال', '۰ ریال'],
       [samples.sampleB, '۱۰٬۰۰۱ ریال', '۰ ریال'],
     ]);
+    expect(screen.queryByRole('button', adjust)).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
     setCeiling(premiumLabel, '500000');
@@ -454,6 +541,7 @@ describe('new-sale choices', () => {
     expect(matches).not.toHaveTextContent(samples.sampleA);
     setCeiling(premiumLabel, '0');
     expect(screen.getByRole('table', excessTable)).toBeVisible();
+    expect(screen.queryByRole('button', adjust)).toBeNull();
     expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
     rerender(page('context-b'));

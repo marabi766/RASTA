@@ -296,7 +296,7 @@ type ParsedLimits = {
 };
 type Comparison = ParsedLimits & {
   matches: (keyof Labels)[];
-  excesses: { id: keyof Labels; premium: bigint; deductible: bigint }[];
+  excesses: { id: keyof Labels; offer: OfferAmounts; premium: bigint; deductible: bigint }[];
 };
 
 // Blank is unbounded. Invalid input must never silently relax a ceiling.
@@ -334,7 +334,7 @@ function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): C
       const premiumExcess = ceilingExcess(offer.premiumMinor, premium);
       const deductibleExcess = ceilingExcess(offer.deductibleMinor, deductible);
       if (premiumExcess === 0n && deductibleExcess === 0n) matches.push(id);
-      else excesses.push({ id, premium: premiumExcess, deductible: deductibleExcess });
+      else excesses.push({ id, offer, premium: premiumExcess, deductible: deductibleExcess });
     }
   }
   return { premium, deductible, active, matches, excesses };
@@ -474,12 +474,22 @@ function ReceiptExcesses({
   );
 }
 
+type CeilingAdjustment = { adjusted: Limits; sample: keyof Labels };
+
 function OfferCeilings({
   comparison,
   samples,
+  adjustment,
   ...controls
-}: CeilingControls & { comparison: Comparison; samples: Labels }): ReactElement {
+}: CeilingControls & {
+  comparison: Comparison;
+  samples: Labels;
+  adjustment?:
+    | { tokens: InsuranceReviewForm['tokens']; apply: (change: CeilingAdjustment) => void }
+    | undefined;
+}): ReactElement {
   const { active, matches, premium, deductible, excesses } = comparison;
+  const adjustable = matches.length ? [] : excesses.filter(({ id }) => adjustment?.tokens[id]);
   return (
     <CeilingFields
       {...controls}
@@ -528,6 +538,37 @@ function OfferCeilings({
             </table>
           </TableScroll>
         )}
+        {adjustment && adjustable.length > 0 && (
+          <div className="mt-3 flex flex-col gap-2">
+            <p>
+              فقط سقف‌های کمتر از مبلغ پیشنهاد افزایش می‌یابند. انتخاب و بررسی پیشنهاد جداگانه است.
+            </p>
+            {adjustable.map(({ id, offer, premium: raisePremium, deductible: raiseDeductible }) => (
+              <Button
+                key={id}
+                type="button"
+                tone="secondary"
+                className="flex-col break-words"
+                onClick={() =>
+                  adjustment.apply({
+                    sample: id,
+                    adjusted: {
+                      premium: raisePremium > 0n ? offer.premiumMinor : controls.limits.premium,
+                      deductible:
+                        raiseDeductible > 0n ? offer.deductibleMinor : controls.limits.deductible,
+                    },
+                  })
+                }
+              >
+                تنظیم سقف‌ها برای پیشنهاد {samples[id]}
+                {raisePremium > 0n && <span>سقف حق بیمه {formatMoney(offer.premiumMinor)}</span>}
+                {raiseDeductible > 0n && (
+                  <span>سقف فرانشیز {formatMoney(offer.deductibleMinor)}</span>
+                )}
+              </Button>
+            ))}
+          </div>
+        )}
       </>
     </CeilingFields>
   );
@@ -557,10 +598,10 @@ type Selection = {
   revision: number;
   // Only an untouched renewal may use the initial default offer.
   limits: Limits | undefined;
-  focus: boolean;
+  focus: keyof Labels | 'first' | undefined;
   returnedFromReceipt: boolean;
 };
-type SelectionChange = Selection['picked'] | Limits | 'LEAVE_RECEIPT';
+type SelectionChange = Selection['picked'] | Limits | CeilingAdjustment | 'LEAVE_RECEIPT';
 
 const subscribe = (): (() => void) => () => {};
 
@@ -580,17 +621,28 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 function ScopedReview(props: ReviewProps): ReactElement {
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
-    (current: Selection, change: SelectionChange): Selection =>
-      typeof change === 'object'
-        ? { ...current, limits: change, picked: undefined, focus: false }
-        : {
-            ...current,
-            picked: change === 'LEAVE_RECEIPT' ? undefined : change,
-            returnedFromReceipt: change === 'LEAVE_RECEIPT' || current.returnedFromReceipt,
-            revision: current.revision + 1,
-            focus: true,
-          },
-    { picked: undefined, revision: 0, limits: undefined, focus: false, returnedFromReceipt: false },
+    (current: Selection, change: SelectionChange): Selection => {
+      if (typeof change === 'object' && !('adjusted' in change))
+        return { ...current, limits: change, picked: undefined, focus: undefined };
+      // An adjustment removes its own button. Focus the fresh choices without picking one.
+      const adjusting = typeof change === 'object';
+      const picked = adjusting || change === 'LEAVE_RECEIPT' ? undefined : change;
+      return {
+        ...current,
+        limits: adjusting ? change.adjusted : current.limits,
+        picked,
+        returnedFromReceipt: change === 'LEAVE_RECEIPT' || current.returnedFromReceipt,
+        revision: current.revision + 1,
+        focus: adjusting ? change.sample : (picked ?? 'first'),
+      };
+    },
+    {
+      picked: undefined,
+      revision: 0,
+      limits: undefined,
+      focus: undefined,
+      returnedFromReceipt: false,
+    },
   );
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
@@ -1463,7 +1515,7 @@ function OfferReview({
     : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
   const chooseOffer = renewal || requireSelection;
   const showRadios = chooseOffer && (choices.length > 1 || explicit);
-  const focusOffer = focus ? (picked ?? choices[0]) : undefined;
+  const focusOffer = focus === 'first' ? choices[0] : focus;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
@@ -1523,6 +1575,7 @@ function OfferReview({
           <OfferCeilings
             limits={limits ?? EMPTY_LIMITS}
             recordedPremium={renewal ? recordedPremium : null}
+            adjustment={renewal ? undefined : { tokens: review.tokens, apply: select }}
             comparison={comparison}
             samples={samples}
             onChange={select}
