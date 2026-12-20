@@ -18,22 +18,33 @@ const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
 const partsRoot = 'RASTA_PROVINCE_PARTS_SMOKE_ROOT';
 const rewardsRoot = 'RASTA_PROVINCE_REWARDS_SMOKE_ROOT';
 const procurementRoot = 'RASTA_PROVINCE_PROCUREMENT_SMOKE_ROOT';
+const insuranceRoot = 'RASTA_PROVINCE_INSURANCE_SMOKE_ROOT';
 const preload = readFileSync(
   join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
 ).toString('base64');
-const services = [
-  'asset',
-  'audit',
-  'document',
-  'economic',
-  'identity',
-  'marketplace',
-  'notification',
-  'organization',
-  'procurement',
-  'supplier',
-];
+// Assert the expected runtime independently of the deployment planner.
+const sharedServices = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
+const partsServices = [...sharedServices, 'economic', 'marketplace', 'supplier'];
+const purchasingServices = [...partsServices, 'procurement'];
+const assetService = 'ASSET_SERVICE_URL';
+const dossier = 'assets/A1/dossier';
+const quotes = 'assets/A1/insurance-quotes';
 const apiRoutes = {
+  shared: {
+    service: assetService,
+    paths: ['assets', dossier, 'assets/A1/inspections', 'assets/A1/timeline'],
+  },
+  insurance: {
+    service: assetService,
+    paths: [
+      'insurance-policies',
+      'assets/A1/insurance-policies',
+      'assets/A1/insurance-claims',
+      quotes,
+      'assets/A1/timeline?category=INSURANCE',
+      'assets?expiringWithinDays=30',
+    ],
+  },
   parts: { service: 'MARKETPLACE_SERVICE_URL', paths: ['orders', 'returns'] },
   procurement: { service: 'PROCUREMENT_SERVICE_URL', paths: ['demand-requests', 'aggregations'] },
   rfq: { service: 'PROCUREMENT_SERVICE_URL', paths: ['rfqs', 'rfqs/R1/quotations/mine'] },
@@ -143,12 +154,11 @@ function checkDependencies(app, cwd) {
   }
 }
 
-async function gatewayFixture(t, env) {
+async function gatewayFixture(t, env, services) {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const org = randomUUID();
   const requests = [];
   const ports = [env.SMOKE_PORTS];
-  // Keep a recording endpoint even for excluded procurement. A stray dispatch must fail.
   const upstreams = services.map((name) => name.toUpperCase() + '_SERVICE_URL');
   for (const name of ['OIDC_JWKS_URI', ...upstreams]) {
     const server = httpServer((request, response) => {
@@ -168,7 +178,9 @@ async function gatewayFixture(t, env) {
           request.headers['x-organization-id'] === org,
           Boolean(request.headers.authorization),
         ]);
-        response.writeHead(503).end('{}');
+        // A missing asset exercises private response headers without tripping
+        // the upstream circuit breaker across repeated reads.
+        response.writeHead(name === assetService ? 404 : 503).end('{}');
       }
     });
     server.listen(0, host);
@@ -208,7 +220,11 @@ async function probe(app, port, gateway, webOrigin, modules) {
   };
   if (app === 'api-gateway') {
     const routes = Object.entries(apiRoutes).flatMap(([name, { service, paths }]) =>
-      paths.map((path) => ({ path, service, enabled: modules.includes(name) })),
+      paths.map((path) => ({
+        path,
+        service,
+        enabled: name === 'shared' || modules.includes(name),
+      })),
     );
     for (const { path } of routes) {
       const response = await get('/v1/' + path);
@@ -234,7 +250,10 @@ async function probe(app, port, gateway, webOrigin, modules) {
     for (const { path, service } of routes.filter((route) => route.enabled)) {
       const response = await get('/v1/' + path, gateway.headers);
       await response.body?.cancel();
-      assert.equal(response.status, 503, path);
+      assert.equal(response.status, service === assetService ? 404 : 503, path);
+      if (path === dossier || path === quotes) {
+        assert.equal(response.headers.get('cache-control'), 'private, no-store', path);
+      }
       assert.deepEqual(gateway.requests.splice(0), [
         [service, 'GET', '/v1/' + path, true, true, true],
       ]);
@@ -242,7 +261,7 @@ async function probe(app, port, gateway, webOrigin, modules) {
     return;
   }
   assert.equal(app, 'web');
-  const enabled = [];
+  const enabled = ['/assets', '/assets/A1', '/assets/A1/timeline'];
   const disabled = [];
   for (const [name, paths] of Object.entries(pagePaths)) {
     const target = modules.includes(name) ? enabled : disabled;
@@ -285,13 +304,13 @@ async function probe(app, port, gateway, webOrigin, modules) {
   }
 }
 
-async function boot(t, app, port, db, { runtime, profile, modules }) {
+async function boot(t, app, port, db, { runtime, profile, modules, services }) {
   const cwd = realpathSync(join(runtime, app));
   assert.equal(cwd, join(runtime, app));
   checkDependencies(app, cwd);
   const env = settings(app, port, db.port, profile);
   const initialConnections = db.connections;
-  const gateway = app === 'api-gateway' ? await gatewayFixture(t, env) : undefined;
+  const gateway = app === 'api-gateway' ? await gatewayFixture(t, env, services) : undefined;
   // Prisma detects the host OpenSSL ABI before loading its packaged native engine.
   const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
   const prismaFlags = env.SMOKE_DATABASE
@@ -382,7 +401,7 @@ async function boot(t, app, port, db, { runtime, profile, modules }) {
   t.diagnostic('Database unavailable as designed. Service readiness untested.');
 }
 
-async function smoke(t, rootVariable, modules) {
+async function smoke(t, rootVariable, modules, services) {
   const root = process.env[rootVariable];
   assert.ok(root?.trim(), `Set ${rootVariable} to a trusted bundle`);
   const runtime = realpathSync(join(root, 'runtime'));
@@ -393,8 +412,7 @@ async function smoke(t, rootVariable, modules) {
     'Use a bundle outside the workspace',
   );
   const profile = JSON.stringify({ provinceId: 'sample', modules });
-  const selected = services.filter((name) => name !== 'procurement' || modules.includes(name));
-  const apps = ['web', 'api-gateway', ...selected.map((name) => name + '-service')];
+  const apps = ['web', 'api-gateway', ...services.map((name) => name + '-service')];
   assert.deepEqual(readdirSync(runtime).sort(), [...apps].sort());
   const db = { connections: 0, port: 0 };
   const database = createServer((socket) => {
@@ -409,14 +427,22 @@ async function smoke(t, rootVariable, modules) {
   unavailable.listen(0, host);
   await once(unavailable, 'listening');
   t.after(() => unavailable.close());
+  const deployment = { runtime, profile, modules, services };
   for (const app of apps)
-    await t.test(app, (child) =>
-      boot(child, app, unavailable.address().port, db, { runtime, profile, modules }),
+    await t.test(app, (child) => boot(child, app, unavailable.address().port, db, deployment));
+  // Also catch stray dispatches when disabled upstreams happen to be configured.
+  if (purchasingServices.some((name) => !services.includes(name))) {
+    await t.test('gateway with disabled upstreams configured', (child) =>
+      boot(child, 'api-gateway', unavailable.address().port, db, {
+        ...deployment,
+        services: [...purchasingServices, 'inventory'],
+      }),
     );
+  }
 }
 
 test('relocated production province deployment with full purchasing', (t) =>
-  smoke(t, fullRoot, ['parts', 'procurement', 'rfq']));
+  smoke(t, fullRoot, ['parts', 'procurement', 'rfq'], purchasingServices));
 
 test(
   'relocated production province deployment with parts and procurement without RFQ',
@@ -425,17 +451,25 @@ test(
       process.env[procurementRoot] === undefined &&
       `Set ${procurementRoot} for procurement without RFQ coverage`,
   },
-  (t) => smoke(t, procurementRoot, ['parts', 'procurement']),
+  (t) => smoke(t, procurementRoot, ['parts', 'procurement'], purchasingServices),
 );
 
 test(
   'relocated production province deployment with parts and rewards',
   { skip: process.env[rewardsRoot] === undefined && `Set ${rewardsRoot} for rewards coverage` },
-  (t) => smoke(t, rewardsRoot, ['parts', 'rewards']),
+  (t) => smoke(t, rewardsRoot, ['parts', 'rewards'], partsServices),
 );
 
 test(
   'relocated production province deployment with parts only',
   { skip: process.env[partsRoot] === undefined && `Set ${partsRoot} for parts-only coverage` },
-  (t) => smoke(t, partsRoot, ['parts']),
+  (t) => smoke(t, partsRoot, ['parts'], partsServices),
+);
+
+test(
+  'relocated production province deployment with insurance only',
+  {
+    skip: process.env[insuranceRoot] === undefined && `Set ${insuranceRoot} for insurance coverage`,
+  },
+  (t) => smoke(t, insuranceRoot, ['insurance'], sharedServices),
 );
