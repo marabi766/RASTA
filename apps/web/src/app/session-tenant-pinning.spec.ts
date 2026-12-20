@@ -87,6 +87,7 @@ const { memoryUnresolvedStore } =
   require('@/server/unresolved-request-store') as typeof import('@/server/unresolved-request-store');
 const { pageContext } = require('@/server/page-context') as typeof import('@/server/page-context');
 const { CONTEXT_PARAM } = require('@/lib/page-context') as typeof import('@/lib/page-context');
+const { RETURNS_PER_PAGE } = require('@/server/returns') as typeof import('@/server/returns');
 const { actingAccessToken } =
   require('@/test/session-token') as typeof import('@/test/session-token');
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -254,6 +255,9 @@ beforeEach(() => {
         organizationProfile(organization, organization === A ? 'سازمان نخست' : 'سازمان دوم'),
       );
     }
+    if (method === 'GET' && url.pathname === '/v1/returns') {
+      return json(200, { items: [], nextCursor: null });
+    }
     if (method === 'GET' && url.pathname === '/v1/users/me') {
       return json(200, {
         id: 'USR_1',
@@ -332,7 +336,7 @@ const propsOf = (tree: ReactElement, type: unknown): Record<string, unknown> => 
 
 /** The sidebar and home shortcuts may both link to the same destination. */
 function purchasingLinks(html: string): Set<string> {
-  const links = html.matchAll(/<a\b[^>]*\bhref="(\/(?:marketplace|orders|procurement\/)[^"]*)"/g);
+  const links = html.matchAll(/<a\b[^>]*\bhref="(\/(?:marketplace|orders|returns\?|procurement\/)[^"]*)"/g);
   return new Set(Array.from(links, (match) => match[1]!.replaceAll('&amp;', '&')));
 }
 
@@ -621,17 +625,34 @@ describe('a refresh after the account was switched to B elsewhere', () => {
       expect(renewal.kind).toBe('RENEWED');
       const { html, labels } = await renderTenantPage(await HomePage());
       expect(labels).toEqual(['سازمان نخست']);
+      const context = `${CONTEXT_PARAM}=${pageContext(before)}`;
+      const seller = roleA === 'SUPPLIER';
       expect(purchasingLinks(html)).toEqual(
         new Set([
           '/marketplace',
           '/orders',
-          ...(roleA === 'PROCUREMENT_USER' ? ['/procurement/demands'] : []),
+          ...(seller
+            ? [
+                '/marketplace/offers',
+                '/marketplace/products/new',
+                `/marketplace/offers?status=LOW_STOCK&${context}`,
+                `/orders?role=SUPPLIER&status=FUNDS_HELD&${context}`,
+                `/orders?role=SUPPLIER&status=CONFIRMED&${context}`,
+                `/returns?role=SUPPLIER&status=REQUESTED&${context}`,
+              ]
+            : [
+                '/procurement/demands',
+                `/orders?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&${context}`,
+              ]),
           ...(view === 'buyer' ? ['/procurement/discovery'] : []),
-          ...(view
-            ? [`/procurement/discovery?view=${view}&${CONTEXT_PARAM}=${pageContext(before)}`]
+          ...(view ? [`/procurement/discovery?view=${view}&${context}`] : []),
+          ...(view === 'supplier'
+            ? [`/procurement/discovery?view=supplier&status=PUBLISHED&${context}`]
             : []),
         ]),
       );
+      expect(sent.filter(({ path }) => path === '/v1/returns').map(({ search }) => search))
+        .toEqual(seller ? [`?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`] : []);
       expect(sent).toContainEqual(expect.objectContaining({ path: '/v1/users/me' }));
       for (const request of sent) {
         expect(request).toMatchObject({ method: 'GET', header: A, actedFor: A });
