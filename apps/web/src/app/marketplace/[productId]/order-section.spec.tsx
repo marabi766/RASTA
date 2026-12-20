@@ -121,6 +121,7 @@ describe('pilot order placement (Q-14)', () => {
     );
     expect(getByRole('table')).toBeInTheDocument();
     expect(getByText('بازرگانی البرز')).toBeInTheDocument();
+    expect(within(getByRole('table')).queryByRole('link')).toBeNull();
     expect(queryByText('واجد صلاحیت')).toBeNull();
     expect(getByText('وضعیت نامشخص')).toBeInTheDocument();
     expect(getByText('سفارش قطعات فقط برای کالاهاست')).toBeInTheDocument();
@@ -241,6 +242,39 @@ describe('the order section', () => {
       sort: view.getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement,
     };
   }
+
+  it('links only the active organization’s record while allowing only the other supplier’s order', async () => {
+    const { env, session } = signedBuyer();
+    try {
+      const buyer = {
+        ...session,
+        organizationId: 'ORG-1',
+        accessToken: actingAccessToken('ORG-1', ['PROCUREMENT_USER'], {
+          org_id: 'ORG-9',
+          org_ids: ['ORG-1', 'ORG-9'],
+          org_roles: ['ORG-1:PROCUREMENT_USER', 'ORG-9:UNION_ADMIN'],
+        }),
+      };
+      jest.mocked(currentSession).mockResolvedValue(buyer);
+      const { rows, checkout } = await visit(
+        { ctx: pageContext(buyer), sort: 'PRICE_ASC', quantity: '1' },
+        OFFER('OFR_1', 'ORG-1'),
+        OFFER('OFR_2', 'ORG-9'),
+      );
+      expect(within(rows[0]!).getByRole('link', { name: 'بازرگانی البرز' })).toHaveAttribute(
+        'href',
+        '/suppliers/SUP_ORG-1',
+      );
+      expect(within(rows[1]!).queryByRole('link')).toBeNull();
+      expect(rows[1]).toHaveTextContent('بازرگانی البرز');
+      expect(rows[1]).toHaveTextContent('واجد صلاحیت');
+      expect(checkout.getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual(
+        ['', 'OFR_2'],
+      );
+    } finally {
+      env.restore();
+    }
+  });
 
   it.each([
     { input: '۰۰۵', quantity: '5', available: true },
