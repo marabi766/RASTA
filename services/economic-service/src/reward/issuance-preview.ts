@@ -22,7 +22,8 @@ const issuance = scope.extend({
   verified: z.literal(true),
   simulated: z.literal(false),
   revokedAt: z.null(),
-  issuedAt: instant,
+  // Match reversal evidence. Date.parse would silently discard finer precision.
+  issuedAt: instant.regex(/^[^.]+(?:\.\d{1,3})?Z$/),
 });
 
 const fields = createRewardRuleSchema.shape;
@@ -65,6 +66,8 @@ type Preview =
       eligible: true;
       replayIdentity: { organizationId: string; issuanceId: string };
       beneficiaryUserId: string;
+      kind: z.infer<typeof kind>;
+      issuedAt: string;
       ruleId: string;
       periodKey: string;
       points: number;
@@ -132,6 +135,8 @@ export async function previewIssuancePoints(
     eligible: true,
     replayIdentity: { organizationId, issuanceId },
     beneficiaryUserId: evidence.beneficiaryUserId,
+    kind: evidence.kind,
+    issuedAt: evidence.issuedAt,
     ruleId: rule.ruleId,
     periodKey,
     points: Math.min(rule.points, rule.periodCap - prior.usedPoints),
