@@ -703,6 +703,110 @@ async function startPreparation(
   return { session, link };
 }
 
+const retryOrigin = { name: /تلاش دوباره برای خواندن/ };
+const warehouseCursor = 'next+/=&page';
+const orderPath = `/v1/orders/${ORDER_ID}`;
+const originPath = `/v1/warehouses/${origin.id}`;
+
+async function originOutage(step: 'list' | 'selected') {
+  const { session, link } = await startPreparation();
+  gateway
+    .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+    .mockResolvedValueOnce({ data: page([origin], warehouseCursor), correlationId: 'picker' });
+  const picker = await openInventory(link);
+  const target = picker.getByRole<HTMLAnchorElement>('link', {
+    name: step === 'list' ? /انبارهای بعدی/ : /انبار نمونه/,
+  });
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+    .mockRejectedValueOnce(new GatewayRequestError(503, 'origin-outage'));
+  const failed = await openInventory(target);
+  expect(failed.getByText('origin-outage')).toBeVisible();
+  expect(failed.queryByRole('form')).toBeNull();
+  expect(failed.queryByText(BUYER)).toBeNull();
+  const retry = failed.getByRole<HTMLAnchorElement>('link', retryOrigin);
+  expect(retry.href).toBe(target.href);
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(retry.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  const path =
+    step === 'list'
+      ? `/v1/warehouses?limit=20&cursor=${encodeURIComponent(warehouseCursor)}`
+      : originPath;
+  expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, path]);
+  gateway.mockClear();
+  return { retry, path, session };
+}
+
+it.each(['list', 'selected'] as const)(
+  'revalidates the order and same %s warehouse read after a 503 without submitting',
+  async (step) => {
+    const { retry, path, session } = await originOutage(step);
+    const recovered = await openInventory(retry);
+    if (step === 'list') {
+      expect(recovered.getByRole('link', { name: /انبار نمونه/ })).toBeVisible();
+      expect(recovered.queryByRole('form')).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(2);
+    } else {
+      expect(await recovered.findByRole('form', { name: 'ایجاد محموله' })).toBeVisible();
+      expect(recovered.getByDisplayValue(BUYER)).toHaveAttribute('readonly');
+      expect(recovered.getByDisplayValue(ORDER_ID)).toHaveAttribute('readonly');
+    }
+    expect(recovered.queryByRole('link', retryOrigin)).toBeNull();
+    expect(gateway.mock.calls.slice(0, 2).map(([r]) => r.path)).toEqual([orderPath, path]);
+    for (const [{ method, credential }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': SUPPLIER,
+      });
+    }
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['changed buyer', 'lost role', 'switched organization'] as const)(
+  'stops a selected warehouse retry before inventory reads after a %s',
+  async (change) => {
+    const { retry, session } = await originOutage('selected');
+    if (change === 'changed buyer') {
+      gateway.mockResolvedValueOnce({
+        data: { ...supplier.current, buyerOrganizationId: STRANGER },
+        correlationId: 'changed',
+      });
+    } else {
+      const organizationId = change === 'lost role' ? SUPPLIER : STRANGER;
+      const role = change === 'lost role' ? 'FLEET_MANAGER' : 'OPERATOR';
+      jest.mocked(currentSession).mockResolvedValue({
+        ...session,
+        organizationId,
+        accessToken: actingAccessToken(organizationId, ['SUPPLIER', role]),
+      });
+    }
+    const blocked = await openInventory(retry);
+    expect(blocked.queryByRole('form')).toBeNull();
+    expect(blocked.queryByRole('link', retryOrigin)).toBeNull();
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual(
+      change === 'changed buyer' ? [orderPath] : [],
+    );
+  },
+);
+
+it.each([401, 403, 404])(
+  'offers no form or further retry after warehouse HTTP %i',
+  async (status) => {
+    const { retry } = await originOutage('selected');
+    gateway
+      .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+      .mockRejectedValueOnce(new GatewayRequestError(status, 'denied'));
+    const blocked = await openInventory(retry);
+    expect(blocked.getByText(/آماده‌سازی محموله ممکن نیست/)).toBeVisible();
+    expect(blocked.queryByRole('form')).toBeNull();
+    expect(blocked.queryByRole('link', retryOrigin)).toBeNull();
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath]);
+  },
+);
+
 function balance(productId: string, availableQuantity: number, reservedQuantity = 0) {
   return {
     id: 'SKI_01J0000000000000000000000A',
