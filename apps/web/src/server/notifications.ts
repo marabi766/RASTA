@@ -1,3 +1,4 @@
+import { RETURN_REQUEST_AGGREGATE, returnResolvedPayloadSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { webServerEnv } from './env';
@@ -21,7 +22,7 @@ const notification = message.extend({
   subjectId: z.unknown().optional(),
   actionPath: z.unknown().optional(),
 });
-type InboxItem = z.infer<typeof message> & { orderId?: string };
+type InboxItem = z.infer<typeof message> & { orderId?: string; returnId?: string };
 
 // Keep an invalid destination inert without losing the notification or its read state.
 function inboxItem({
@@ -37,6 +38,12 @@ function inboxItem({
     actionPath === `/orders/${subjectId}`
   ) {
     return { ...item, orderId: subjectId };
+  }
+  if (subjectType === RETURN_REQUEST_AGGREGATE) {
+    const id = returnResolvedPayloadSchema.shape.returnRequestId.safeParse(subjectId);
+    if (id.success && actionPath === `/returns/${id.data}`) {
+      return { ...item, returnId: id.data };
+    }
   }
   return item;
 }

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
+import { returnDetailHref } from '@/app/returns/ReturnsScreen';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
@@ -55,9 +56,11 @@ export async function Center({
   // An unread-only view cannot supply positive evidence of a read.
   const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
-  const canOpenOrders =
-    inbox?.items.some(({ orderId }) => orderId) &&
-    visiblePortalNavigation(session).some(({ href }) => href === '/orders');
+  const navigation = inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
+    ? visiblePortalNavigation(session)
+    : [];
+  const canOpenOrders = navigation.some(({ href }) => href === '/orders');
+  const canOpenReturns = navigation.some(({ href }) => href === '/returns');
   const target = check
     ? inbox?.items.find(
         ({ id }) => requestDigest(session, READ_CHECK_PURPOSE, [organizationId, id]) === check.tag,
@@ -74,7 +77,15 @@ export async function Center({
         unread: message.state === 'UNREAD',
         priority: message.severity !== 'INFO',
         ...(canOpenOrders && message.orderId
-          ? { orderHref: disputeOrderHref(context, message.orderId) }
+          ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }
+          : {}),
+        ...(canOpenReturns && message.returnId
+          ? {
+              detail: {
+                href: returnDetailHref(message.returnId, context),
+                label: 'مشاهدهٔ درخواست بازگشت',
+              },
+            }
           : {}),
         action:
           !calendar && message.id !== target?.id && message.state === 'UNREAD' ? (
