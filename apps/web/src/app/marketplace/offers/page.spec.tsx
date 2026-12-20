@@ -611,11 +611,14 @@ it.each([
   },
 );
 
-it('links only published shortages with an inventory-compatible product id', async () => {
+it('shows each minimum beside stock and links only eligible published shortages', async () => {
   const items = [
     lowStock,
     { ...lowStock, id: 'OFR_EQUAL', availableQuantity: lowStock.minimumQuantity },
+    { ...lowStock, id: 'OFR_ABOVE', availableQuantity: 1235, minimumQuantity: 1234 },
     { ...draft, productId: lowStock.productId, availableQuantity: 0 },
+    { ...suspended, productId: lowStock.productId, availableQuantity: 1, minimumQuantity: 5 },
+    { ...lowStock, id: 'OFR_WITHDRAWN', status: 'WITHDRAWN' },
     { ...published, id: 'OFR_SHORT' },
   ];
   jest
@@ -626,8 +629,25 @@ it('links only published shortages with an inventory-compatible product id', asy
     ...session,
     accessToken: actingAccessToken('ORG_A', ['ORGANIZATION_ADMIN']),
   });
+  for (const [id, stock, minimum, warning, editable] of [
+    [lowStock.id, '۰', '۳', true, true],
+    ['OFR_EQUAL', '۳', '۳', false, true],
+    ['OFR_ABOVE', '۱٬۲۳۵', '۱٬۲۳۴', false, true],
+    [draft.id, '۰', '۳', false, true],
+    [suspended.id, '۱', '۵', false, false],
+    ['OFR_WITHDRAWN', '۰', '۳', false, false],
+    ['OFR_SHORT', '۰', '۳', true, true],
+  ] as const) {
+    const row = html.split('</tr>').find((part) => part.includes(id))!;
+    const stockCell = row.split('</td>')[3]!;
+    expect(stockCell).toContain(`حداقل سفارش (${minimum})`);
+    expect(stockCell).toContain(`>${stock}<`);
+    expect(stockCell.includes('کمتر از حداقل سفارش')).toBe(warning);
+    expect(row.includes('ویرایش پیشنهاد')).toBe(editable);
+    expect(row.includes('href="/inventory?')).toBe(id === lowStock.id);
+    if (id === lowStock.id) expect(stockCell).toContain(stockLabel);
+  }
   expect(html.match(/href="\/inventory\?/g)).toHaveLength(1);
-  expect(html.split('</tr>').find((part) => part.includes(lowStock.id))).toContain(stockLabel);
 });
 
 it('keeps the published low-stock worklist and product search across pages', async () => {

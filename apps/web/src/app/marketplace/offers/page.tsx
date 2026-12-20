@@ -324,23 +324,19 @@ function OffersTable({
               <td className="whitespace-nowrap p-3">{formatMoney(offer.unitPriceMinor)}</td>
               <td className="p-3">
                 {toPersianDigits(groupDigits(String(offer.availableQuantity)))}
-                {isLowStock(offer) && (
-                  <>
-                    <span className="block text-xs text-content-muted">
-                      کمتر از حداقل سفارش (
-                      {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
-                    </span>
-                    {canCheckStock && PRODUCT_ID_PATTERN.test(offer.productId) && (
-                      <Link
-                        href={pageHref(session, '/inventory', { productId: offer.productId })}
-                        prefetch={false}
-                        aria-label={`بررسی موجودی انبار برای ${offer.productId}`}
-                        className="mt-1 inline-block font-medium text-accent-on-surface underline"
-                      >
-                        بررسی موجودی انبار
-                      </Link>
-                    )}
-                  </>
+                <span className="block text-xs text-content-muted">
+                  {isLowStock(offer) ? 'کمتر از حداقل سفارش' : 'حداقل سفارش'} (
+                  {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
+                </span>
+                {isLowStock(offer) && canCheckStock && PRODUCT_ID_PATTERN.test(offer.productId) && (
+                  <Link
+                    href={pageHref(session, '/inventory', { productId: offer.productId })}
+                    prefetch={false}
+                    aria-label={`بررسی موجودی انبار برای ${offer.productId}`}
+                    className="mt-1 inline-block font-medium text-accent-on-surface underline"
+                  >
+                    بررسی موجودی انبار
+                  </Link>
                 )}
               </td>
               <td className="p-3 align-top">
