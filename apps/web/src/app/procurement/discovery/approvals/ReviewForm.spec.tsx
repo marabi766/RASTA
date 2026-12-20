@@ -1,9 +1,13 @@
 /** @jest-environment jsdom */
 import { fireEvent, render, screen } from '@testing-library/react';
-import { submitReview } from './actions';
+import { recoverDecision, submitDecision, submitReview } from './actions';
 import { ReviewForm } from './ReviewForm';
 
-jest.mock('./actions', () => ({ submitReview: jest.fn() }));
+jest.mock('./actions', () => ({
+  submitReview: jest.fn(),
+  submitDecision: jest.fn(),
+  recoverDecision: jest.fn(),
+}));
 
 it('requires confirmation and keeps the same review after losing the server action reply', async () => {
   const submit = jest.mocked(submitReview);
@@ -30,4 +34,47 @@ it('requires confirmation and keeps the same review after losing the server acti
       review: 'sealed',
       confirmed: 'yes',
     });
+});
+
+it('requires a decision after review and only recovers the original rejection after a lost reply', async () => {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
+  jest
+    .mocked(recoverDecision)
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
+  render(<ReviewForm csrf="fixture" review="sealed" />);
+  expect(screen.queryByRole('radio')).toBeNull();
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button'));
+  const button = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
+  expect(button.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('radio', { name: 'تأیید این گام' }));
+  expect(button.hasAttribute('disabled')).toBe(false);
+  fireEvent.click(screen.getByRole('radio', { name: 'رد این گام' }));
+  expect(button.hasAttribute('disabled')).toBe(true);
+  fireEvent.change(screen.getByRole('textbox', { name: /دلیل رد/ }), {
+    target: { value: 'نیاز به بازبینی' },
+  });
+  fireEvent.click(button);
+  const lookup = { name: 'پیگیری رسید تصمیم' };
+  const retry = await screen.findByRole('button', lookup);
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(retry);
+  fireEvent.click(await screen.findByRole('button', lookup));
+  await screen.findByText('رد این گام ثبت شد.');
+  expect(screen.getByText(/صدور سفارش خرید را تأیید نمی‌کند/)).toBeTruthy();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(submitDecision).toHaveBeenCalledTimes(1);
+  const original = jest.mocked(submitDecision).mock.calls[0]?.[0];
+  if (!original) throw new Error('Missing decision form');
+  expect(Object.fromEntries(original)).toEqual({
+    csrf: 'fixture',
+    proof: 'recorded',
+    decision: 'REJECT',
+    reason: 'نیاز به بازبینی',
+  });
+  expect(recoverDecision).toHaveBeenCalledTimes(2);
+  for (const [form] of jest.mocked(recoverDecision).mock.calls) expect(form).toBe(original);
 });

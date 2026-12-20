@@ -1,18 +1,15 @@
 'use client';
 
-import { useActionState, useId } from 'react';
+import { useActionState, useId, useState } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { ObservationResult } from '@/server/rfq-approver-inbox';
-import { Alert, Button } from '@/ui';
-import { submitReview } from './actions';
+import type { DecisionResult, ReviewResult } from '@/server/rfq-approver-decision';
+import { Alert, Button, Field, controlClassName } from '@/ui';
+import { submitReview, submitDecision, recoverDecision } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
 
-async function confirmReview(
-  previous: ObservationResult | null,
-  form: FormData,
-): Promise<ObservationResult> {
+async function confirmReview(previous: ReviewResult | null, form: FormData): Promise<ReviewResult> {
   try {
     const result = await submitReview(form);
     // A refused retry cannot settle an earlier lost reply.
@@ -29,9 +26,12 @@ export function ReviewForm({ csrf, review }: { csrf: string; review: string }): 
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'RECORDED')
     return (
-      <Alert className="mt-4" tone="success" title="بررسی این گام ثبت شد.">
-        ثبت بررسی به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست.
-      </Alert>
+      <>
+        <Alert className="mt-4" tone="success" title="بررسی این گام ثبت شد.">
+          ثبت بررسی به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست.
+        </Alert>
+        {'proof' in result && <DecisionForm csrf={csrf} proof={result.proof} />}
+      </>
     );
 
   return (
@@ -68,6 +68,119 @@ export function ReviewForm({ csrf, review }: { csrf: string; review: string }): 
             ? 'تلاش دوباره برای ثبت بررسی'
             : 'ثبت بررسی این گام'}
       </Button>
+    </form>
+  );
+}
+
+type DecisionState = DecisionResult | { kind: 'RECOVER'; original: FormData };
+
+// Retain the original request locally even if the server action reply itself is lost.
+async function confirmDecision(
+  previous: DecisionState | null,
+  form: FormData,
+): Promise<DecisionState> {
+  if (previous && previous.kind !== 'INVALID' && previous.kind !== 'RECOVER') return previous;
+  const recovery = previous?.kind === 'RECOVER' ? previous : null;
+  try {
+    const result = recovery ? await recoverDecision(recovery.original) : await submitDecision(form);
+    if (result.kind === 'CONFIRMED') return result;
+    if (recovery) return recovery;
+    if (result.kind !== 'UNKNOWN_OUTCOME') return result;
+  } catch {
+    // Only a matching receipt can settle the attempt.
+  }
+  return recovery ?? { kind: 'RECOVER', original: form };
+}
+
+function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.JSX.Element {
+  const [result, action, pending] = useActionState(confirmDecision, null);
+  const [choice, setChoice] = useState<'GRANT' | 'REJECT'>();
+  const [reason, setReason] = useState('');
+  if (result?.kind === 'REFUSED')
+    return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
+  if (result?.kind === 'UNAVAILABLE')
+    return <Alert tone="warning">ثبت تصمیم تأیید نشد. این گام را دوباره به‌روزرسانی کنید.</Alert>;
+  if (result?.kind === 'CONFIRMED')
+    return (
+      <Alert
+        tone="success"
+        title={result.decision === 'APPROVED' ? 'تأیید این گام ثبت شد.' : 'رد این گام ثبت شد.'}
+      >
+        این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.
+      </Alert>
+    );
+  return (
+    <form
+      dir="rtl"
+      action={action}
+      aria-busy={pending}
+      className="mt-4 flex flex-col items-start gap-3"
+    >
+      {result?.kind === 'RECOVER' ? (
+        <>
+          <Alert tone="warning" title="نتیجهٔ ثبت تصمیم مشخص نیست.">
+            فقط رسید همین تصمیم را پیگیری کنید. تصمیم دوباره ارسال نمی‌شود.
+          </Alert>
+          <Button type="submit" disabled={pending}>
+            {pending ? 'در حال پیگیری…' : 'پیگیری رسید تصمیم'}
+          </Button>
+        </>
+      ) : (
+        <>
+          <input type="hidden" name={CSRF_FIELD} value={csrf} />
+          <input type="hidden" name="proof" value={proof} />
+          <fieldset disabled={pending} className="flex flex-col gap-2">
+            <legend>تصمیم شما برای این گام</legend>
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name="decision"
+                value="GRANT"
+                required
+                checked={choice === 'GRANT'}
+                onChange={() => setChoice('GRANT')}
+              />
+              تأیید این گام
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name="decision"
+                value="REJECT"
+                required
+                checked={choice === 'REJECT'}
+                onChange={() => setChoice('REJECT')}
+              />
+              رد این گام
+            </label>
+            {choice === 'REJECT' && (
+              <Field label="دلیل رد" required hint="حداکثر ۵۰۰ نویسه">
+                {(control) => (
+                  <textarea
+                    {...control}
+                    name="reason"
+                    required
+                    className={controlClassName}
+                    value={reason}
+                    onChange={(event) => setReason(event.target.value)}
+                  />
+                )}
+              </Field>
+            )}
+          </fieldset>
+          {result?.kind === 'INVALID' && (
+            <Alert tone="danger">
+              انتخاب و دلیل رد را بررسی کنید. دلیل رد باید بین ۱ تا ۵۰۰ نویسه باشد.
+            </Alert>
+          )}
+          <Button
+            type="submit"
+            disabled={pending || !choice || (choice === 'REJECT' && !reason.trim())}
+          >
+            {pending ? 'در حال ثبت تصمیم…' : 'ثبت تصمیم این گام'}
+          </Button>
+        </>
+      )}
     </form>
   );
 }
