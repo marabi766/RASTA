@@ -26,12 +26,12 @@ import {
   RECORD_POLICY_FIELDS,
   type RecordInspectionField,
   type RecordInspectionFormValues,
-  type RecordPolicyField,
   type RecordPolicyFormValues,
 } from '@/lib/asset-record-fields';
 import { INSPECTION_RESULTS } from '@/lib/asset-fields';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { PolicyHistoryCheck } from '@/server/asset-records';
 
 import { IDLE_RECORD_FORM, type RecordFormState } from './record-form-state';
 import { submitRecordInspection, submitRecordPolicy } from './record-actions';
@@ -184,9 +184,17 @@ export function RecordPolicyForm(identity: PolicyFormProps): ReactNode {
   return <PolicyForm key={`${identity.assetId}:${identity.csrfToken}`} {...identity} />;
 }
 
+const HISTORY_MESSAGES: Record<PolicyHistoryCheck, string> = {
+  MATCH: 'در سوابق قابل بررسی، بیمه‌نامه‌ای با همین مشخصات پیدا شد.',
+  CONFLICT:
+    'شماره و نام بیمه‌گر در سوابق قابل بررسی دیده شد، اما مشخصات متفاوت است یا چند سابقه وجود دارد.',
+  ABSENT: 'در سوابق قابل بررسی، بیمه‌نامه‌ای با همین شماره و نام بیمه‌گر پیدا نشد.',
+  UNAVAILABLE: 'بررسی سوابق ممکن نشد. بعداً دوباره بررسی کنید.',
+};
+
 function PolicyForm(identity: PolicyFormProps): ReactNode {
   const [state, action, pending] = useActionState<
-    RecordFormState<RecordPolicyFormValues, RecordPolicyField>,
+    Awaited<ReturnType<typeof submitRecordPolicy>>,
     FormData
   >(submitRecordPolicy.bind(null, identity.assetId), IDLE_RECORD_FORM);
 
@@ -214,9 +222,12 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
         />
         {retry && !missingRequest ? (
           <Alert tone="warning">
-            ثبت بیمه‌نامه هنوز تأیید نشده است. فهرست بیمه‌نامه‌های این دارایی را در زبانه‌ای دیگر
-            بررسی کنید. اگر بیمه‌نامه را ندیدید، می‌توانید همین درخواست را از این فرم دوباره
-            بفرستید. کد پیگیری: {state.correlationId}
+            ثبت بیمه‌نامه هنوز تأیید نشده است.{' '}
+            {state.history
+              ? HISTORY_MESSAGES[state.history]
+              : 'می‌توانید بدون ارسال دوبارهٔ درخواست، سوابق را بررسی کنید.'}{' '}
+            بررسی سوابق، ثبت این درخواست یا صدور بیمه‌نامه را تأیید نمی‌کند. کد پیگیری:{' '}
+            {state.correlationId}
           </Alert>
         ) : (
           <Banner state={state} forbidden="اجازهٔ ثبت بیمه‌نامه به شما داده نشده است." />
@@ -361,9 +372,31 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
         </fieldset>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="submit" disabled={pending || missingRequest}>
-            {pending ? 'در حال ثبت…' : retry ? 'ارسال دوبارهٔ همین بیمه‌نامه' : 'ثبت بیمه‌نامه'}
-          </Button>
+          {retry ? (
+            <>
+              <Button
+                type="submit"
+                name="policyIntent"
+                value="refresh"
+                disabled={pending || missingRequest}
+              >
+                {pending ? 'لطفاً صبر کنید…' : 'بررسی دوبارهٔ سوابق بیمه'}
+              </Button>
+              <Button
+                type="submit"
+                tone="secondary"
+                name="policyIntent"
+                value="retry"
+                disabled={pending || missingRequest}
+              >
+                ارسال دوبارهٔ همین بیمه‌نامه
+              </Button>
+            </>
+          ) : (
+            <Button type="submit" disabled={pending}>
+              {pending ? 'در حال ثبت…' : 'ثبت بیمه‌نامه'}
+            </Button>
+          )}
         </div>
       </form>
     </Disclosure>

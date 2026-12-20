@@ -871,17 +871,36 @@ export async function confirmInsuranceSimulation(
   }
 }
 
+// The display list tolerates older responses without amounts. A comparison
+// must distinguish omitted fields from an explicitly empty amount.
+const policyCheckSchema = policyListSchema.and(
+  z.array(
+    z.object({
+      id: policyId,
+      premiumMinor: z.string().nullable(),
+      insuredValueMinor: z.string().nullable(),
+    }),
+  ),
+);
+
+function readPolicyList(
+  session: WebSession,
+  assetId: string,
+  schema: z.ZodType<InsurancePolicySummary[]>,
+): Promise<ReadResult<InsurancePolicySummary[]>> {
+  return readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
+    schema,
+  );
+}
+
 export async function fetchInsurancePolicies(
   session: WebSession,
   assetId: string,
 ): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
   if (!insuranceEnabled()) return undefined;
-  // The id goes in a path segment, so it is encoded rather than interpolated.
-  const result = await readFromGateway(
-    session,
-    `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
-    policyListSchema,
-  );
+  const result = await readPolicyList(session, assetId, policyListSchema);
   if (result.kind !== 'OK') return result;
   const canReview = canReviewInsurance(session, assetId);
   const now = new Date();
@@ -1267,6 +1286,45 @@ function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRe
     .transform(({ id }) => ({ id }));
 }
 
+type PolicyTerms = Pick<InsurancePolicySummary, keyof RecordPolicyBody>;
+
+function samePolicyKey(row: PolicyTerms, body: RecordPolicyBody): boolean {
+  return (
+    row.policyNumber === canonicalAssetIdentifier(body.policyNumber) &&
+    row.insurerName === canonicalAssetIdentifier(body.insurerName)
+  );
+}
+
+function samePolicyTerms(row: PolicyTerms, body: RecordPolicyBody): boolean {
+  return (
+    row.coverage === body.coverage &&
+    row.validFrom === body.validFrom &&
+    row.validTo === body.validTo &&
+    row.premiumMinor === (body.premiumMinor ?? null) &&
+    row.insuredValueMinor === (body.insuredValueMinor ?? null)
+  );
+}
+
+export type PolicyHistoryCheck = 'MATCH' | 'CONFLICT' | 'ABSENT' | 'UNAVAILABLE';
+
+/** History cannot identify the submission that created a row or prove issuance. */
+export async function checkPolicyHistory(
+  session: WebSession,
+  assetId: string,
+  body: RecordPolicyBody,
+): Promise<PolicyHistoryCheck> {
+  if (!insuranceEnabled() || !canReviewInsurance(session, assetId)) return 'UNAVAILABLE';
+  const result = await readPolicyList(session, assetId, policyCheckSchema);
+  if (result.kind !== 'OK') return 'UNAVAILABLE';
+  // listPolicies only includes verification for comparison-authorized rows
+  // in this ownership generation. Its fixture verdict is irrelevant here.
+  const [row, duplicate] = result.data.filter(
+    (entry) => entry.verification && samePolicyKey(entry, body),
+  );
+  if (!row) return 'ABSENT';
+  return !duplicate && samePolicyTerms(row, body) ? 'MATCH' : 'CONFLICT';
+}
+
 function policyReceiptSchema(
   session: WebSession,
   assetId: string,
@@ -1278,16 +1336,7 @@ function policyReceiptSchema(
   const organizationId = actingOrganizationId(session);
   if (organizationId === null) return z.never();
   return scopedPolicyReceiptSchema(organizationId, assetId, submissionId, session.accessToken)
-    .refine(
-      (receipt) =>
-        receipt.policyNumber === canonicalAssetIdentifier(body.policyNumber) &&
-        receipt.insurerName === canonicalAssetIdentifier(body.insurerName) &&
-        receipt.coverage === body.coverage &&
-        receipt.validFrom === body.validFrom &&
-        receipt.validTo === body.validTo &&
-        receipt.premiumMinor === (body.premiumMinor ?? null) &&
-        receipt.insuredValueMinor === (body.insuredValueMinor ?? null),
-    )
+    .refine((receipt) => samePolicyKey(receipt, body) && samePolicyTerms(receipt, body))
     .transform(({ id }) => ({ id }));
 }
 

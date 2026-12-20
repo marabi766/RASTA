@@ -278,10 +278,16 @@ describe('the policy form', () => {
 
     expect(screen.queryByText(/با همین شماره/)).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('corr-lost');
-    expect(screen.getByRole('alert')).toHaveTextContent('در زبانه‌ای دیگر');
+    expect(screen.getByRole('alert')).toHaveTextContent('بدون ارسال دوبارهٔ درخواست');
     expect(screen.getByRole('alert')).not.toHaveTextContent('صفحه را تازه کنید');
     expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین بیمه‌نامه' })).toBeEnabled();
     const form = container.querySelector('form')!;
+    const refresh = screen.getByRole('button', { name: 'بررسی دوبارهٔ سوابق بیمه' });
+    const replay = screen.getByRole('button', { name: 'ارسال دوبارهٔ همین بیمه‌نامه' });
+    expect(refresh).toMatchObject({ type: 'submit', name: 'policyIntent', value: 'refresh' });
+    expect(form).toContainElement(refresh);
+    expect(replay).toMatchObject({ type: 'submit', name: 'policyIntent', value: 'retry' });
+    expect(form).toContainElement(replay);
     const posted = new FormData(form);
     for (const [name, value] of Object.entries({
       ...values,
@@ -295,6 +301,33 @@ describe('the policy form', () => {
       const control = form.querySelector(`fieldset [name="${name}"]`);
       expect(control).toBeDisabled();
       expect(control).toHaveValue(value);
+    }
+    for (const [history, message] of [
+      ['MATCH', 'همین مشخصات پیدا شد'],
+      ['CONFLICT', 'مشخصات متفاوت است'],
+      ['ABSENT', 'پیدا نشد'],
+      ['UNAVAILABLE', 'بررسی سوابق ممکن نشد'],
+    ] as const) {
+      const state = {
+        kind: 'UNCONFIRMED',
+        correlationId: 'corr-lost',
+        submissionId: SUBMISSION,
+        values,
+        history,
+      } as const;
+      setState(state);
+      rerender(<RecordPolicyForm {...IDENTITY} submissionId="sub_BBBBBBBBBBBBBBBBBBBB" />);
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(message);
+      expect(alert).toHaveTextContent('صدور بیمه‌نامه را تأیید نمی‌کند');
+      expect(alert).toHaveTextContent('corr-lost');
+      expect(new FormData(form).get(SUBMISSION_FIELD)).toBe(SUBMISSION);
+      expect(refresh).toBeEnabled();
+      expect(replay).toBeEnabled();
+      setState(state, true);
+      rerender(<RecordPolicyForm {...IDENTITY} />);
+      expect(refresh).toBeDisabled();
+      expect(replay).toBeDisabled();
     }
   });
 
