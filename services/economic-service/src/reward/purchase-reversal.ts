@@ -12,6 +12,7 @@ type Evaluation = { userId: string; ruleIds: string[] };
 export type PurchaseReversalStatus = 'PENDING' | 'PARTIALLY_APPLIED' | 'APPLIED' | 'REJECTED';
 type Snapshot = {
   status: PurchaseReversalStatus;
+  hasPendingCase: boolean;
   grants: Grant[];
   evaluation: Evaluation | null;
 };
@@ -170,14 +171,19 @@ async function readPurchaseReversalSnapshot(
 
   // An applied partial reversal still matters after another request is rejected
   // or while another proposal awaits approval. Never prorate or debit points.
+  const hasPendingCase = cases.includes('OPEN') || cases.includes('PROPOSED');
   if (cases.includes('APPLIED')) {
     if (status !== (fullyReversed ? 'REVERSED' : 'PARTIALLY_REVERSED')) return null;
-    return { status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED', grants, evaluation };
+    return {
+      status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
+      hasPendingCase,
+      grants,
+      evaluation,
+    };
   }
   if (status !== 'SETTLED') return null;
-  if (cases.includes('OPEN') || cases.includes('PROPOSED'))
-    return { status: 'PENDING', grants, evaluation };
+  if (hasPendingCase) return { status: 'PENDING', hasPendingCase, grants, evaluation };
   if (cases.length === 1 && cases[0] === 'REJECTED')
-    return { status: 'REJECTED', grants: [], evaluation: null };
+    return { status: 'REJECTED', hasPendingCase, grants: [], evaluation: null };
   return null;
 }

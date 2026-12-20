@@ -188,6 +188,7 @@ describe('internal order reversal summary', () => {
         ),
       ).resolves.toStrictEqual({
         status: 'PENDING',
+        hasPendingCase: true,
         matchedGrossPoints: points,
         affectedMemberCount: count,
         outstandingFrozenGrantCount: waiting,
@@ -195,6 +196,36 @@ describe('internal order reversal summary', () => {
       expect(db.$queryRaw).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    ['PARTIALLY_REVERSED', false, 'PARTIALLY_APPLIED'],
+    ['REVERSED', true, 'APPLIED'],
+  ] as const)('tracks pending cases independently of %s', async (status, fullyReversed, applied) => {
+    const row = { ...evidence, status, fullyReversed };
+    const db = { $queryRaw: jest.fn() };
+    const args = [db, buyer, 'test-order', 'test-settlement'] as const;
+    for (const [cases, hasPendingCase] of [
+      [['OPEN', 'APPLIED'], true],
+      [['APPLIED', 'PROPOSED', 'REJECTED'], true],
+      [['REJECTED', 'APPLIED'], false],
+    ] as const) {
+      db.$queryRaw.mockResolvedValue([{ ...row, cases }]);
+      const expected = {
+        status: applied,
+        hasPendingCase,
+        matchedGrossPoints: 4_294_967_301n,
+        affectedMemberCount: 2,
+        outstandingFrozenGrantCount: 1,
+      };
+      await expect(
+        runWithContext(principal, () => readPurchaseReversalSummary(...args)),
+      ).resolves.toStrictEqual(expected);
+      await expect(
+        runWithContext(principal, () => readPurchaseReversalRuleBreakdown(...args)),
+      ).resolves.toMatchObject(expected);
+    }
+    expect(db.$queryRaw).toHaveBeenCalledTimes(6);
+  });
 
   it('refuses a conflicting replay instead of reporting a zero total', async () => {
     const conflict = { ...evidence, grants: [first, { ...first, points: 1 }] };
