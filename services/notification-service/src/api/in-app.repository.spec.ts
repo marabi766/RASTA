@@ -91,6 +91,7 @@ describe('in-app deployment scope', () => {
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',
+        'return.resolved',
       ],
     },
   };
@@ -457,7 +458,9 @@ describe('active order prompts and refund warnings', () => {
         id PRIMARY KEY, organization_id, source_topic, source_partition_key, subject_type,
         subject_id, source_stream_seq, occurred_at, rule_key, source_event_name, status, context_data TEXT
       );
-      CREATE TABLE notification_delivery (organization_id, intent_id, user_id, channel, status);
+      CREATE TABLE notification_delivery (
+        organization_id, intent_id, user_id, channel, status, suppression_reason
+      );
       CREATE TABLE in_app_notification (
         id PRIMARY KEY, intent_id, organization_id, user_id, rule_key, subject_type,
         subject_id, created_at, expires_at, read_at, dismissed_at
@@ -505,6 +508,7 @@ describe('active order prompts and refund warnings', () => {
       userId = actor.userId,
       subject = 'PAY_1',
       status = 'SENT',
+      suppressionReason = null as string | null,
       occurredAt = '2026-09-01',
       channel = 'IN_APP',
       context = rule === resolved
@@ -525,12 +529,13 @@ describe('active order prompts and refund warnings', () => {
       rule.eventName,
       JSON.stringify(context),
     );
-    db.prepare('INSERT INTO notification_delivery VALUES (?,?,?,?,?)').run(
+    db.prepare('INSERT INTO notification_delivery VALUES (?,?,?,?,?,?)').run(
       organizationId,
       id,
       userId,
       channel,
       status,
+      suppressionReason,
     );
     if (status === 'SENT' && channel === 'IN_APP') {
       db.prepare(
@@ -591,8 +596,51 @@ describe('active order prompts and refund warnings', () => {
     expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toEqual([{ id: 'A' }]);
   });
 
+  const muted = { status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT' };
+
+  it.each([true, false])(
+    'retires only the matching prompt for a muted cancellation, cancellation first = %s',
+    async (first) => {
+      const order = { subject: 'ORD_1' };
+      const cancel = (): void => deliver('C', cancelled, 2, { ...order, ...muted });
+      if (first) cancel();
+      deliver('Z', fulfilled, 1, order);
+      deliver('A', fulfilled, 1, { subject: 'ORD_2' });
+      if (!first) cancel();
+      expect(await inbox.listPage({ actor, now, limit: 1 })).toEqual({
+        rows: [{ id: 'A' }],
+        hasMore: false,
+      });
+      expect(await inbox.unreadCount(actor, 2)).toBe(1);
+      // Repeated evidence for the same order must leave pagination and the count unchanged.
+      deliver('C2', cancelled, 2, { ...order, ...muted });
+      expect(await inbox.listPage({ actor, now, limit: 1, state: 'UNREAD' })).toEqual({
+        rows: [{ id: 'A' }],
+        hasMore: false,
+      });
+      expect(await inbox.unreadCount(actor, 2)).toBe(1);
+      inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: fulfilled.ruleKey });
+      await expect(
+        inbox.asActor(() => inbox.repository.findOwned(actor, 'Z', now)),
+      ).resolves.toBeNull();
+      inbox.updateMany.mockResolvedValue({ count: 1 });
+      await expect(
+        inbox.asActor(() => inbox.repository.markRead(actor, 'Z', now)),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(
+        inbox.asActor(() => inbox.repository.dismiss(actor, 'Z', now)),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(inbox.enqueue).not.toHaveBeenCalled();
+      expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(1);
+      expect(await inbox.unreadCount(actor, 2)).toBe(0);
+      expect(db.prepare("SELECT read_at FROM in_app_notification WHERE id = 'Z'").get()).toEqual({
+        read_at: null,
+      });
+    },
+  );
+
   it.each([confirmed, cancelled])(
-    'requires $ruleKey sent in-app to this buyer and recipient',
+    'rejects unrelated or unsupported $ruleKey evidence',
     async (rule) => {
       const order = { subject: 'ORD_1' };
       deliver('P', fulfilled, 1, order);
@@ -600,6 +648,12 @@ describe('active order prompts and refund warnings', () => {
       deliver('C', rule, 2, { ...order, userId: 'USR_B' });
       deliver('D', rule, 2, { ...order, status: 'SUPPRESSED' });
       deliver('E', rule, 2, { ...order, channel: 'EMAIL' });
+      deliver('F', rule, 2, { ...order, ...muted, organizationId: 'ORG_B' });
+      deliver('G', rule, 2, { ...order, ...muted, userId: 'USR_B' });
+      deliver('H', rule, 2, { ...order, ...muted, channel: 'EMAIL' });
+      deliver('I', rule, 2, { ...order, ...muted, suppressionReason: 'NO_ADDRESS' });
+      deliver('J', rule, 2, { ...order, status: 'FAILED' });
+      deliver('K', confirmed, 2, { ...order, ...muted });
       expect((await inbox.listPage({ actor, now, limit: 1 })).rows).toEqual([{ id: 'P' }]);
       inbox.findFirst.mockResolvedValue({ id: 'P', ruleKey: fulfilled.ruleKey });
       await expect(

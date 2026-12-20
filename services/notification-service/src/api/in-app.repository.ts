@@ -5,6 +5,7 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
+import { SUPPRESSION_REASONS } from '../observability/metrics';
 import {
   ORDER_CANCELLED_RULE as cancelled,
   ORDER_FULFILLED_RULE as fulfilled,
@@ -179,7 +180,8 @@ export class InAppRepository {
   }
 
   // Receipt and final cancellation retire the prompt even if fulfillment arrives late.
-  // Use delivery history so dismissing the outcome cannot revive the prompt.
+  // A cancellation opt-out silences the notice but still records the recipient.
+  // Use that delivery history even after dismissal or a later preference change.
   private activeOrderFilter(): Prisma.Sql {
     return Prisma.sql`AND (rule_key <> ${fulfilled.ruleKey} OR NOT EXISTS (
       SELECT 1 FROM notification_intent outcome
@@ -191,11 +193,15 @@ export class InAppRepository {
         AND outcome.subject_id = in_app_notification.subject_id
         AND outcome.source_topic = ${confirmed.topic}
         AND outcome.source_partition_key = outcome.subject_id
-        AND ((outcome.rule_key = ${confirmed.ruleKey} AND outcome.source_event_name = ${confirmed.eventName})
-          OR (outcome.rule_key = ${cancelled.ruleKey} AND outcome.source_event_name = ${cancelled.eventName}))
         AND outcome.status = 'DISPATCHED'
         AND delivery.user_id = in_app_notification.user_id
-        AND delivery.channel = 'IN_APP' AND delivery.status = 'SENT'
+        AND delivery.channel = 'IN_APP'
+        AND ((outcome.rule_key = ${confirmed.ruleKey} AND outcome.source_event_name = ${confirmed.eventName}
+              AND delivery.status = 'SENT')
+          OR (outcome.rule_key = ${cancelled.ruleKey} AND outcome.source_event_name = ${cancelled.eventName}
+              AND (delivery.status = 'SENT'
+                OR (delivery.status = 'SUPPRESSED'
+                    AND delivery.suppression_reason = ${SUPPRESSION_REASONS.PREFERENCE_OPT_OUT}))))
     ))`;
   }
 

@@ -300,6 +300,108 @@ describe('semantic deduplication against PostgreSQL', () => {
     });
   });
 
+  it.each([true, false])(
+    'retires the receipt prompt only for the opted-out cancellation recipient, cancellation first = %s',
+    async (first) => {
+      const buyer = 'ORG_' + ulid();
+      const supplier = 'ORG_' + ulid();
+      const otherBuyer = 'ORG_' + ulid();
+      organizations.push(buyer, supplier, otherBuyer);
+      const recipient = { userId: newUserId(), role: 'PROCUREMENT_USER' };
+      const peer = { ...recipient, userId: newUserId() };
+      const { userId } = recipient;
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+      );
+      const current = wire(undefined, {}, rules, w.prisma);
+      const fulfilled = orderFulfilled(buyer, supplier);
+      const cancellation = orderCancelled(fulfilled);
+      // A late legacy event has no sequence for the stale-event guard to compare.
+      const prompt = first
+        ? { ...fulfilled, streamKey: undefined, streamSeq: undefined }
+        : fulfilled;
+      const otherPrompt = {
+        ...fulfilled,
+        eventId: ulid(),
+        tenantId: otherBuyer,
+        payload: { ...fulfilled.payload, buyerOrganizationId: otherBuyer },
+      };
+      current.recipients.answers.set(otherBuyer, [recipient]);
+      const topic = SOURCE_TOPICS.marketplace;
+      const preference = await asUser(buyer, userId, () =>
+        w.prisma.client.notificationPreference.create({
+          data: {
+            id: 'NPF_' + ulid(),
+            organizationId: buyer,
+            userId,
+            scope: 'RULE',
+            scopeKey: 'order.cancelled',
+            channel: 'IN_APP',
+            enabled: false,
+            updatedBy: userId,
+          },
+        }),
+      );
+      try {
+        await deliver(current, otherPrompt, topic);
+        await current.worker.tick();
+        for (const event of first ? [cancellation, prompt] : [prompt, cancellation]) {
+          current.recipients.answers.set(
+            buyer,
+            event === cancellation ? [recipient] : [recipient, peer],
+          );
+          await deliver(current, event, topic);
+          await current.worker.tick();
+        }
+        for (const event of [prompt, cancellation]) {
+          for (const replay of [event, { ...event, eventId: ulid() }]) {
+            await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+          }
+        }
+        await current.worker.tick();
+      } finally {
+        // Removing the preference must not revive the prompt.
+        await asUser(buyer, userId, () =>
+          w.prisma.client.notificationPreference.deleteMany({
+            where: { organizationId: buyer, userId, id: preference.id },
+          }),
+        );
+      }
+
+      const rows = await rowsFor(w.prisma, buyer);
+      const outcome = rows.intents.find((row) => row.ruleKey === 'order.cancelled')!;
+      expect(outcome.contextData).toEqual({ orderId: prompt.aggregateId });
+      expect(rows.deliveries.filter((row) => row.intentId === outcome.id)).toEqual([
+        expect.objectContaining({
+          userId,
+          status: 'SUPPRESSED',
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+          attemptCount: 0,
+          sentAt: null,
+        }),
+      ]);
+      expect(rows.inApp.map((row) => row.ruleKey)).toEqual(['order.fulfilled', 'order.fulfilled']);
+      const inbox = new InAppRepository(
+        w.prisma,
+        { enqueue: jest.fn() } as unknown as EventPublisher,
+        rules,
+      );
+      const now = new Date();
+      for (const { actor, expected } of [
+        { actor: { organizationId: buyer, userId }, expected: [] },
+        { actor: { organizationId: buyer, userId: peer.userId }, expected: [prompt.aggregateId] },
+        { actor: { organizationId: otherBuyer, userId }, expected: [prompt.aggregateId] },
+      ]) {
+        await asUser(actor.organizationId, actor.userId, async () => {
+          const page = await inbox.listPage({ actor, now, limit: 1 });
+          expect(page.hasMore).toBe(false);
+          expect(page.rows.map((row) => row.subjectId)).toEqual(expected);
+          expect(await inbox.unreadCount(actor, 2, now)).toBe(expected.length);
+        });
+      }
+    },
+  );
+
   it('reopens the refund warning once for a new attempt within retention', async () => {
     const organizationId = organization();
     const admin = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };
