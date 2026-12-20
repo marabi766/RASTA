@@ -16,6 +16,9 @@ type Issuances = Pick<IssuancePostingSimulation, 'reconcileTenant'>;
 type PurchaseResult = NonNullable<Awaited<ReturnType<Purchases['reconcileTenant']>>>;
 type IssuanceResult = NonNullable<Awaited<ReturnType<Issuances['reconcileTenant']>>>;
 
+// Bound both evidence reads and retained results, even as new fixtures arrive.
+const maxPagesPerRun = 10;
+const pageBudget = z.number().int().min(1).max(maxPagesPerRun);
 const start = z.strictObject({
   organizationId: organizationIdSchema,
   purchaseLimit: purchaseHistoryRequest.shape.limit,
@@ -27,11 +30,15 @@ type Continuation = Readonly<{
   purchases: Page | null;
   issuances: Page | null;
 }>;
-type Recovery = {
+type PageItems = {
   purchases: PurchaseResult['items'] | null;
   issuances: IssuanceResult['items'] | null;
-  next: Continuation | null;
 };
+type Recovery = PageItems & { next: Continuation | null };
+type RecoveryRun = { pages: PageItems[] } & (
+  | { stopReason: 'EXHAUSTED'; next: null }
+  | { stopReason: 'RETRY' | 'BUDGET_EXHAUSTED'; next: Continuation }
+);
 
 function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | null {
   // A retry can coexist with nextCursor. Replay the pinned range first.
@@ -68,11 +75,40 @@ export class RewardFixtureRecovery {
 
   async reconcileTenant(input: unknown, asOf: Date): Promise<Recovery | null> {
     const request = this.request(input);
-    if (!request || !canAccessPurchaseReservation(request.organizationId)) return null;
-    const cutoff = z.date().safeParse(asOf).data;
-    if (!cutoff) return null;
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    if (!request || cutoff === undefined) return null;
+    const result = await this.#reconcilePage(request, cutoff);
+    return result?.page ?? null;
+  }
 
+  /** One budget unit covers one page of each unfinished stream. A retry
+   * ends the run immediately, even when it also consumes the last unit. */
+  async runTenant(input: unknown, asOf: Date, maxPages: number): Promise<RecoveryRun | null> {
+    const budget = pageBudget.safeParse(maxPages).data;
+    const request = this.request(input);
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    if (!budget || !request || cutoff === undefined) return null;
+
+    const pages: PageItems[] = [];
+    let position = request;
+    while (pages.length < budget) {
+      const result = await this.#reconcilePage(position, cutoff);
+      if (!result) return null;
+      const { next, ...items } = result.page;
+      pages.push(items);
+      if (!next) return { pages, stopReason: 'EXHAUSTED', next: null };
+      if (result.retry) return { pages, stopReason: 'RETRY', next };
+      position = next;
+    }
+    return { pages, stopReason: 'BUDGET_EXHAUSTED', next: position };
+  }
+
+  async #reconcilePage(
+    request: Continuation,
+    cutoff: number,
+  ): Promise<{ page: Recovery; retry: boolean } | null> {
     const { organizationId, purchases, issuances } = request;
+    if (!canAccessPurchaseReservation(organizationId)) return null;
     const [orders, awards] = await Promise.all([
       purchases && this.purchases.reconcileTenant({ organizationId, ...purchases }),
       issuances &&
@@ -92,6 +128,9 @@ export class RewardFixtureRecovery {
         ? Object.freeze({ organizationId, purchases: nextOrders, issuances: nextAwards })
         : null;
     if (next) this.#continuations.add(next);
-    return { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next };
+    return {
+      page: { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next },
+      retry: !!(orders?.retryPage || awards?.retryPage),
+    };
   }
 }
