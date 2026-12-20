@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import {
   PHYSICAL_RETURN_STATUSES,
+  isReturnStatus,
   RETURN_REFUSAL_TEXT as TEXT,
   REASON_FIELD,
   quantityField,
@@ -113,9 +114,17 @@ const returnRequestSchema = z.object({
  */
 export type ReturnRequest = z.infer<typeof returnRequestSchema>;
 
+export const RETURN_ORDER_ID_PATTERN = /^ORD_[0-9A-HJKMNP-TV-Z]{26}$/;
+
 const returnPageSchema = z.object({
-  items: z.array(returnRequestSchema),
-  nextCursor: z.string().nullable().prefault(null),
+  items: z.array(
+    returnRequestSchema.extend({
+      id: z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/),
+      orderId: z.string().regex(RETURN_ORDER_ID_PATTERN),
+      status: z.string().refine((value): boolean => isReturnStatus(value)),
+    }),
+  ),
+  nextCursor: z.string().trim().min(1).nullable().prefault(null),
 });
 
 export type ReturnPage = z.infer<typeof returnPageSchema>;
@@ -181,13 +190,17 @@ export function fetchReturns(
   if (orderId !== undefined) search.set('orderId', orderId);
   if (query.cursor) search.set('cursor', query.cursor);
   // Dropping a mismatched row would leave a misleading count of returnable units.
-  const schema = returnPageSchema.refine(({ items }) =>
-    items.every(
-      (request) =>
-        (orderId === undefined || request.orderId === orderId) &&
-        ((side === 'BUYER' && request.buyerOrganizationId === organizationId) ||
-          (side === 'SUPPLIER' && request.supplierOrganizationId === organizationId)),
-    ),
+  const schema = returnPageSchema.refine(
+    ({ items }) =>
+      new Set(items.map((item) => item.id)).size === items.length &&
+      items.every(
+        (request) =>
+          request.id !== query.cursor &&
+          (query.status === undefined || request.status === query.status) &&
+          (orderId === undefined || request.orderId === orderId) &&
+          ((side === 'BUYER' && request.buyerOrganizationId === organizationId) ||
+            (side === 'SUPPLIER' && request.supplierOrganizationId === organizationId)),
+      ),
   );
   return read(session, `/v1/returns?${search.toString()}`, schema);
 }

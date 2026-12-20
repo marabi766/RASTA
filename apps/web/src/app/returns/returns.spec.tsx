@@ -69,7 +69,7 @@ describe('the list', () => {
   it.each([
     [
       'the buyer’s requests, one needing action',
-      page([REQUESTED, { ...CANCELLED, id: RETURN_ID.replace(/A/g, 'C') }]),
+      page([REQUESTED, { ...CANCELLED, id: RETURN_ID.replace(/B$/, 'C') }]),
       'BUYER',
     ],
     [

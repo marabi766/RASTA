@@ -35,6 +35,7 @@ import {
   RETURN_COMMAND_FROM,
   RETURN_COMMAND_REQUESTS,
   RETURN_DECISION_ROLES,
+  RETURN_ORDER_ID_PATTERN,
   RETURN_READ_ROLES,
   RETURN_REQUEST_ROLES,
   returnRequestFieldMapping,
@@ -212,6 +213,9 @@ describe('the bodies', () => {
     const list = squash(topLevelConst(dto, 'listReturnsQuerySchema').getText()) ?? '';
     expect(list).toContain("role:z.enum(['BUYER','SUPPLIER']).prefault('BUYER')");
     expect(list).toContain('status:z.enum(RETURN_STATUSES).optional()');
+    expect(list).toContain(
+      `orderId:z.string().trim().regex(${RETURN_ORDER_ID_PATTERN}).optional()`,
+    );
     expect(list).toContain('limit:numberInput(z.number().int().min(1).max(100))');
     expect([...RETURN_LIST_SIDES]).toEqual(['BUYER', 'SUPPLIER']);
   });

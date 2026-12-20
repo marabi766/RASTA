@@ -1,20 +1,21 @@
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
-import { AppShell, PageHeader, TopBar } from '@/ui';
-import { isReturnListSide, isReturnStatus } from '@/lib/return-fields';
+import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { RETURN_LIST_SIDES, RETURN_STATUSES } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import {
   fetchReturns,
   returnCallerOf,
   returnCommandsFor,
-  type ReturnListQuery,
+  RETURN_ORDER_ID_PATTERN,
 } from '@/server/returns';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { ReturnsScreen } from './ReturnsScreen';
 import { actingScope } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/returns` route — درخواست‌های بازگشت کالا (EXP-003, RUN-005).
@@ -29,35 +30,36 @@ import { pageContext, pageParams } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-function one(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
+const listFilters = z.strictObject({
+  role: z.enum(RETURN_LIST_SIDES).prefault('BUYER'),
+  status: z.enum(RETURN_STATUSES).optional(),
+  orderId: z.string().trim().regex(RETURN_ORDER_ID_PATTERN).optional(),
+  cursor: z.string().trim().min(1).optional(),
+});
 
 export default async function ReturnsPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/returns');
 
-  const params = await pageParams(session, searchParams);
-  const role = one(params.role);
-  const status = one(params.status);
-  // Anything the service would not accept falls back to its own default (or
-  // to no filter), rather than being forwarded to earn a 400.
-  const query: ReturnListQuery = {
-    side: isReturnListSide(role) ? role : 'BUYER',
-    ...(isReturnStatus(status) ? { status } : {}),
-    ...(one(params.cursor) ? { cursor: one(params.cursor) } : {}),
-  };
-
-  const result = await fetchReturns(session, query);
+  const { kind, params } = await pageParamsWithContext(session, searchParams);
+  const filters = listFilters.safeParse(params);
+  const query =
+    kind !== 'rejected' && filters.success
+      ? {
+          side: filters.data.role,
+          status: filters.data.status,
+          orderId: filters.data.orderId,
+          cursor: filters.data.cursor,
+        }
+      : null;
+  const result = query && (await fetchReturns(session, query));
   const caller = returnCallerOf(session);
   const actionable = new Set(
-    result.kind === 'OK'
+    result?.kind === 'OK'
       ? result.data.items
           .filter((request) => returnCommandsFor(caller, request).length > 0)
           .map((request) => request.id)
@@ -68,7 +70,10 @@ export default async function ReturnsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/returns" />}
     >
@@ -77,11 +82,18 @@ export default async function ReturnsPage({
         description="درخواست‌های بازگشت کالا که این سازمان داده یا به آن داده شده، و وضعیت هر کدام. بازپرداخت از این صفحه انجام نمی‌شود."
       />
       <div className="mt-4">
-        <ReturnsScreen
-          result={result}
-          query={{ ...query, context: pageContext(session) }}
-          actionable={actionable}
-        />
+        {query && result ? (
+          <ReturnsScreen
+            result={result}
+            query={{ ...query, context: pageContext(session) }}
+            actionable={actionable}
+          />
+        ) : (
+          <Alert tone="warning" actions={<ButtonLink href="/returns">بازنشانی فیلترها</ButtonLink>}>
+            فیلترهای بازگشت کالا برای این سازمان معتبر نیستند. فیلترها را بازنشانی کنید و دوباره
+            جست‌وجو کنید.
+          </Alert>
+        )}
       </div>
     </AppShell>
   );

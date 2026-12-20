@@ -240,6 +240,45 @@ describe('through the gateway', () => {
     expect(JSON.stringify(result)).not.toContain('USR-1');
   });
 
+  it.each([
+    { side: 'BUYER', session: buyer, field: 'buyerOrganizationId' },
+    { side: 'SUPPLIER', session: supplier, field: 'supplierOrganizationId' },
+  ] as const)(
+    'rejects mixed or repeated rows without retrying a broader $side query',
+    async ({ side, session, field }) => {
+      const query = { side, orderId: ORDER_ID, status: 'REQUESTED', cursor: 'NEXT' } as const;
+      const another = { ...REQUESTED, id: 'RET_01J0000000000000000000000C' };
+      const invalid = [
+        { ...another, orderId: 'ORD_01J0000000000000000000000D' },
+        { ...another, [field]: STRANGER },
+        { ...another, status: 'AUTHORIZED' },
+        { ...another, orderId: null },
+        REQUESTED,
+      ];
+      for (const row of invalid) {
+        answer = () => json(200, { items: [REQUESTED, row], nextCursor: 'private-cursor' });
+        expect(await fetchReturns(session, query)).toStrictEqual(malformed);
+      }
+      expect(calls.map(({ url }) => new URL(url).search)).toEqual(
+        invalid.map(
+          () => `?role=${side}&limit=20&status=REQUESTED&orderId=${ORDER_ID}&cursor=NEXT`,
+        ),
+      );
+    },
+  );
+
+  it.each([
+    { orderId: 'ORD_invalid' },
+    { id: 'RET_invalid' },
+    { status: 'UNKNOWN' },
+    { id: 'RET_01J0000000000000000000000C' },
+  ])('rejects malformed or repeated rows even without filters %#', async (change) => {
+    answer = () => json(200, { items: [{ ...REQUESTED, ...change }], nextCursor: null });
+    expect(
+      await fetchReturns(buyer, { side: 'BUYER', cursor: 'RET_01J0000000000000000000000C' }),
+    ).toStrictEqual(malformed);
+  });
+
   it('only releases the requested detail and reason to the two parties', async () => {
     answer = () => json(200, REQUESTED);
     for (const session of [buyer, supplier]) {
@@ -257,7 +296,7 @@ describe('through the gateway', () => {
     async ({ side, session }) => {
       const reversed = {
         ...REQUESTED,
-        id: 'RET_OTHER',
+        id: 'RET_01J0000000000000000000000C',
         buyerOrganizationId: SUPPLIER,
         supplierOrganizationId: BUYER,
       };
