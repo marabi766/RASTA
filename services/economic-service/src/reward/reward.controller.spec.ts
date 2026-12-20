@@ -41,6 +41,16 @@ const root = '/v1/rewards';
 const tenantA = 'ORG-ALPHA';
 const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
+const closedCapabilities = {
+  grantsAvailable: false,
+  purchaseTriggerAvailable: false,
+  orderRuleCreationAvailable: false,
+};
+
+function expectNoCapabilities(body: unknown): void {
+  for (const field of Object.keys(closedCapabilities)) expect(body).not.toHaveProperty(field);
+}
+
 const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
 const participation = {
   expectedCurrentVersion: 0,
@@ -70,11 +80,18 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
     organizationIds: [tenantA],
     organizationRoles: [tenantA + ':OPERATOR'],
   };
+  const tenantRoles = new Map([
+    ['auditor', 'AUDITOR'],
+    ['operator', 'OPERATOR'],
+    ['manager', 'FLEET_MANAGER'],
+    ['orgAdmin', 'ORGANIZATION_ADMIN'],
+    ['unionAdmin', 'UNION_ADMIN'],
+  ]);
   const tokenVerifier = {
     verifyUserToken: async (sub: string) => {
       const organizationId = sub === 'other' ? tenantB : tenantA;
       const isAdmin = ['admin', 'other', 'second', 'auditor'].includes(sub) && !revoked.has(sub);
-      const tenantRole = sub === 'auditor' ? 'AUDITOR' : isAdmin ? 'OPERATOR' : 'DRIVER';
+      const tenantRole = tenantRoles.get(sub) ?? (isAdmin ? 'OPERATOR' : 'DRIVER');
       const membership =
         sub === 'admin' && isAdmin
           ? adminMembership
@@ -327,7 +344,10 @@ describe('reward module selection', () => {
         .send(rule),
     ];
     expect(responses.map((response) => response.status)).toEqual(responses.map(() => 403));
-    for (const response of responses) expect(response.text).not.toContain('profile-probe');
+    for (const response of responses) {
+      expect(response.text).not.toContain('profile-probe');
+      expectNoCapabilities(response.body);
+    }
     expect(harness.storage).not.toHaveBeenCalled();
     expect(harness.replay).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();
@@ -347,10 +367,31 @@ describe('reward module selection', () => {
       .get(root + '/me')
       .expect(403);
     expect(auditor.body.code).toBe('INSUFFICIENT_ROLE');
+    for (const response of [
+      await request(app.getHttpServer())
+        .get(root + '/rules')
+        .expect(401),
+      await api('admin')
+        .get(root + '/rules')
+        .set('x-organization-id', tenantB)
+        .expect(403),
+      await api('auditor')
+        .get(root + '/rules')
+        .expect(403),
+      await api('manager')
+        .get(root + '/rules')
+        .expect(403),
+      await api('operator')
+        .get(root + '/rules')
+        .expect(403),
+    ]) {
+      expectNoCapabilities(response.body);
+    }
     for (const path of ['/rules', '/participation-rules', '/recognition-rules']) {
-      await api('driver')
+      const denied = await api('driver')
         .get(root + path)
         .expect(403);
+      expectNoCapabilities(denied.body);
       await api('driver')
         .post(root + path)
         .set('Idempotency-Key', key)
@@ -2332,7 +2373,7 @@ describe('reward module selection', () => {
     const { api, db } = harness;
     await api('other')
       .get(root + '/rules')
-      .expect(200, { items: [], orderRuleCreationAvailable: false });
+      .expect(200, { items: [], ...closedCapabilities });
     for (const path of ['/participation-rules', '/recognition-rules']) {
       await api('other')
         .get(root + path)
@@ -2343,6 +2384,25 @@ describe('reward module selection', () => {
         where: { OR: [{ organizationId: null }, { organizationId: tenantB }] },
       }),
     );
+  });
+
+  it.each(['orgAdmin', 'unionAdmin'])('reports read-only capabilities to %s', async (actor) => {
+    harness = await start(profile('parts', 'procurement', 'rfq', 'rewards'));
+    const { api, db, replay, run, enqueue, app } = harness;
+    const grant = jest.spyOn(app.get(RewardService), 'grantFor');
+    await api(actor)
+      .get(root + '/rules')
+      .expect(200, { items: [], ...closedCapabilities });
+    await api(actor)
+      .post(root + '/rules')
+      .set('Idempotency-Key', key)
+      .send(rule)
+      .expect(403);
+    expect(db.rewardRule.create).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(grant).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
   });
 
   it('reports inactive order creation closed and rejects the admin form before replay or storage', async () => {
@@ -2366,12 +2426,18 @@ describe('reward module selection', () => {
     expect(storage).not.toHaveBeenCalled();
     expect(replay).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
-    await admin.get(root + '/rules').expect(200, { items: [], orderRuleCreationAvailable: false });
+    await admin.get(root + '/rules').expect(200, { items: [], ...closedCapabilities });
 
     // Lifting the general award restriction alone cannot authorize an unsupported trigger.
     expect(createRewardRuleSchema.safeParse(order).success).toBe(false);
     jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(true);
-    await admin.get(root + '/rules').expect(200, { items: [], orderRuleCreationAvailable: false });
+    await admin.get(root + '/rules').expect(200, {
+      items: [],
+      ...closedCapabilities,
+      grantsAvailable: true,
+    });
+    expect(harness.db.rewardRule.create).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
   it('refuses rule activation and retained success receipts before storage even for an opted-in admin', async () => {
@@ -2495,6 +2561,7 @@ describe('reward module selection', () => {
             .expect(403);
           expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
           expect(response.body).not.toHaveProperty('items');
+          expectNoCapabilities(response.body);
           expectNotDisclosed(response.body, [
             own.id,
             invalid.id,
@@ -2545,6 +2612,7 @@ describe('reward module selection', () => {
         { id: globalRule.id, organizationId: null, creditPerPointMinor: '9007199254740993' },
         { id: own.id, organizationId: tenantA, creditPerPointMinor: '9007199254740993' },
       ]);
+      expect(response.body).toMatchObject(closedCapabilities);
     });
   });
 

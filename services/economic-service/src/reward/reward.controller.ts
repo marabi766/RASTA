@@ -589,9 +589,23 @@ export class RewardController {
   @ApiOkResponse({
     schema: {
       type: 'object',
-      required: ['items', 'orderRuleCreationAvailable'],
+      required: [
+        'items',
+        'grantsAvailable',
+        'purchaseTriggerAvailable',
+        'orderRuleCreationAvailable',
+      ],
       properties: {
         items: { type: 'array', items: { type: 'object' } },
+        grantsAvailable: {
+          type: 'boolean',
+          description: 'Whether the current profile permits reward grants in general.',
+        },
+        purchaseTriggerAvailable: {
+          type: 'boolean',
+          description:
+            'Whether the rule schema supports ORDER_COMPLETED, independently of grant availability.',
+        },
         orderRuleCreationAvailable: {
           type: 'boolean',
           description:
@@ -604,6 +618,8 @@ export class RewardController {
     @Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery,
   ): Promise<{
     items: ReturnType<typeof toRewardRuleView>[];
+    grantsAvailable: boolean;
+    purchaseTriggerAvailable: boolean;
     orderRuleCreationAvailable: boolean;
   }> {
     this.assertAccess();
@@ -611,6 +627,8 @@ export class RewardController {
     assertVisibleRewardRules(rows, query.triggerEvent);
     return {
       items: rows.map(toRewardRuleView),
+      grantsAvailable: this.rewards.grantsAvailable,
+      purchaseTriggerAvailable: this.rewards.purchaseTriggerAvailable,
       orderRuleCreationAvailable: this.rewards.orderRuleCreationAvailable,
     };
   }

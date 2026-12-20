@@ -304,6 +304,15 @@ describe('provincial reward grants', () => {
     event,
     {
       ...event,
+      eventId: 'evt-purchase',
+      eventName: 'ORDER_COMPLETED',
+      producer: 'marketplace-service',
+      aggregateType: 'Order',
+      aggregateId: 'ORD_1',
+      payload: { organizationId: usage.organizationId, orderId: 'ORD_1' },
+    },
+    {
+      ...event,
       eventId: 'evt-maintenance',
       eventName: CONSUMED_EVENTS.MAINTENANCE_COMPLETED,
       producer: 'maintenance-service',
@@ -329,6 +338,9 @@ describe('provincial reward grants', () => {
     ]) {
       const { consumer, rewards, sources, grant, build } = fixture(raw, state);
       expect(rewards.moduleEnabled).toBe(true);
+      expect(rewards.grantsAvailable).toBe(false);
+      expect(rewards.purchaseTriggerAvailable).toBe(false);
+      expect(rewards.orderRuleCreationAvailable).toBe(false);
       await consumer.onModuleInit();
       expect(build).not.toHaveBeenCalled();
       for (const delivery of [
