@@ -1431,6 +1431,65 @@ describe('saved renewal simulation against its source policy', () => {
     },
   );
 
+  it('ignores a late renewal refusal after an asset switch and rechecks on explicit return', async () => {
+    sessionStorage.setItem(slot, reference);
+    let resolve!: (value: Awaited<ReturnType<typeof submitInsuranceReview>>) => void;
+    action
+      .mockReturnValueOnce(
+        new Promise((complete) => {
+          resolve = complete;
+        }),
+      )
+      .mockResolvedValueOnce(receipt);
+    const renewal = (assetId: string, renewalPolicyId: string, recoveryKey: string) => (
+      <InsuranceReview
+        samples={samples}
+        newSale={undefined}
+        requireSelection
+        review={{
+          ...review,
+          assetId,
+          renewalPolicyId,
+          recoveryKey,
+          preview: {
+            ...preview,
+            offers: {
+              ...preview.offers,
+              sampleB: { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '34999' },
+            },
+          },
+        }}
+      />
+    );
+    const original = renewal(review.assetId, source.id, source.renewalRecoveryKey);
+    const view = render(original);
+    fireEvent.click(screen.getByRole('button', reopen));
+    expect(action).toHaveBeenCalledTimes(1);
+    view.rerender(renewal('AST-OTHER', 'INS-OTHER', 'other'));
+    await act(async () => {
+      resolve({ kind: 'UNAVAILABLE' });
+    });
+    expectNoReceipt('INS-OTHER');
+    expect({ ...sessionStorage }).toEqual({ [slot]: reference });
+    view.rerender(original);
+    expectNoReceipt(source.id);
+    expect(action).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', reopen));
+    const table = within(await screen.findByRole('table', receiptComparison));
+    expect(table.getByRole('row', { name: /حق بیمه/ })).toHaveTextContent('۱ ریال افزایش');
+    expect(table.getByRole('row', { name: /فرانشیز/ })).toHaveTextContent('۱ ریال کاهش');
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    const lookup = [
+      review.assetId,
+      source.id,
+      [CSRF_FIELD, review.csrfToken],
+      [RENEWAL_STATUS_FIELD, reference],
+    ];
+    expect(
+      action.mock.calls.map(([asset, policy, , form]) => [asset, policy, ...form.entries()]),
+    ).toEqual([lookup, lookup]);
+  });
+
   it('keeps receipt limits local to the asset and hides excluded fresh comparisons', async () => {
     sessionStorage.setItem(slot, reference);
     action.mockResolvedValueOnce(receipt);

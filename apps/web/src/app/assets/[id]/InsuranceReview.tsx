@@ -781,12 +781,25 @@ export function RenewalLink({
 
 type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
 
+function useReceiptScopeActive(): () => boolean {
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  return () => active.current;
+}
+
 async function reopenReceipt(
   review: ReceiptScope,
   slot: string,
   reference: string,
-  isActive?: () => boolean,
+  isActive: () => boolean,
 ): Promise<LocalState> {
+  const retry = { kind: 'RECEIPT_RETRY', reference } as const;
+  if (!isActive()) return retry;
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
   if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
     return { kind: 'RECEIPT_UNAVAILABLE' };
@@ -796,7 +809,6 @@ async function reopenReceipt(
     review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD,
     reference,
   );
-  const retry = { kind: 'RECEIPT_RETRY', reference } as const;
   let result: InsuranceReviewState;
   try {
     result = await submitInsuranceReview(
@@ -809,7 +821,7 @@ async function reopenReceipt(
     return retry;
   }
   // Ignore responses for a discarded scope before changing its saved references.
-  if (isActive && !isActive()) return retry;
+  if (!isActive()) return retry;
   if (result.kind === 'REFUSED') return result;
   if (result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
@@ -1224,19 +1236,12 @@ function ReceiptHistory({
   }
   const renewal = review.renewalPolicyId !== null;
   const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
-  const active = useRef(false);
-  useLayoutEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-    };
-  }, []);
+  const isActive = useReceiptScopeActive();
   const [lookup, check, pending] = useActionState(
     async (
       _previous: unknown,
       selection: [string] | ReceiptPair | null,
     ): Promise<ReceiptLookup | null> => {
-      const isActive = (): boolean => active.current;
       if (!selection || !isActive()) return null;
       const [reference] = selection;
       if (selection.length === 1) {
@@ -1373,6 +1378,7 @@ function ReceiptHistory({
 async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
+  isActive: () => boolean,
   previous: LocalState,
   form: FormData,
 ): Promise<LocalState> {
@@ -1397,7 +1403,7 @@ async function submitWithRecovery(
   }
   if (!slot && sending) return submit();
   if (slot && (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY'))
-    return reopenReceipt(review, slot, previous.reference);
+    return reopenReceipt(review, slot, previous.reference, isActive);
   const reference = sending
     ? 'recoveryReference' in previous && previous.recoveryReference
     : form.get(review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD);
@@ -1479,8 +1485,9 @@ function OfferReview({
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
   const saved = useSavedReferences(slot) ?? [];
   const [initial] = useState(() => restore(slot));
+  const isActive = useReceiptScopeActive();
   const [state, action, pending] = useActionState(
-    submitWithRecovery.bind(null, review, slot),
+    submitWithRecovery.bind(null, review, slot, isActive),
     initial,
   );
   const groupId = useId();
