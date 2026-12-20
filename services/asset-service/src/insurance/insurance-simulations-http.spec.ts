@@ -5,7 +5,7 @@ import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
-import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
+import { AllExceptionsFilter, getContext, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import { recordTestContext } from '../../test/record-context';
@@ -22,6 +22,7 @@ import {
   insuranceQuoteResponseSchema,
 } from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import { FixtureNewSaleProvider, InMemoryFixtureAcknowledgements } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
 import { simulationResponseSchema, type SimulationRequest } from './renewal-issuance';
@@ -339,6 +340,100 @@ describe('POST insurance-simulations', () => {
     await checkLocalRecovery({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
   });
 
+  async function checkInterruptedCompletion(body: SimulationRequest, token: string): Promise<void> {
+    const directory = await mkdtemp(join(process.cwd(), '.insurance-test-'));
+    const snapshot = join(directory, 'acknowledgements.json');
+    const renewal = 'ownershipBinding' in body;
+    const operation = renewal ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
+    const status = { ...body, operation };
+    const caller = (): request.Test => post().set('Authorization', `Bearer ${token}`);
+    const uncertain = { status: 'UNVERIFIED' };
+    const finish = jest.spyOn(NewSaleAttemptStore.prototype, 'finish');
+    const conflicting = { status: 'SIMULATED', reference: `SIM-${randomUUID()}` } as const;
+    let staleWrite: (() => Promise<boolean>) | undefined;
+    try {
+      await restart(service(enabled, { directory }));
+      // Interrupt after a validated reply, before even a timeout seal can be written.
+      // Keep the original writer's scope and claim for a conflicting late completion.
+      finish.mockImplementationOnce(async function (this: NewSaleAttemptStore, request, claim) {
+        const context = getContext();
+        staleWrite = () => runWithContext(context, () => this.finish(request, claim, conflicting));
+        throw new Error('Interrupted attempt completion');
+      });
+      const failed = await caller().send(body).expect(500);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      const [binding] = simulate.mock.calls[0]!;
+      const evidence = await new LocalFixtureAcknowledgements(directory).lookup(binding);
+      if (!evidence || !staleWrite) throw new Error('Missing interrupted acknowledgement');
+      const reference = `SIM-${evidence.reference}`;
+      const outcome = { status: 'SIMULATED', reference };
+      const receipt = { ...outcome, receiptProof: expectedProof(token, reference, body) };
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(finish.mock.calls[0]![2]).toEqual(outcome);
+      expect(attempts.updateMany).not.toHaveBeenCalled();
+
+      await restart(service(enabled, { directory }));
+      await caller().set('test-role', 'DRIVER').send(status).expect(403);
+      await caller().set('test-org', 'org-b').send(status).expect(404);
+      await caller()
+        .set('test-user', 'another')
+        .send(status)
+        .expect(renewal ? 404 : 409);
+      await caller().send(body).expect(200, uncertain);
+      expect(lookup).not.toHaveBeenCalled();
+
+      const raw = await readFile(snapshot, 'utf8');
+      await writeFile(snapshot, raw.replace(evidence.reference, randomUUID()));
+      await caller()
+        .send(status)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, uncertain);
+      expect(attempts.updateMany).not.toHaveBeenCalled();
+      await writeFile(snapshot, raw);
+      await caller().send(status).expect('Cache-Control', 'private, no-store').expect(200, receipt);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      await expect(staleWrite()).resolves.toBe(false);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      const originalClaim = expect.objectContaining({
+        organizationId: 'org-a',
+        key: hashRequest({ organizationId: 'org-a', key }),
+        requestHash: binding,
+        claimToken: finish.mock.calls[0]![1],
+        state: 'IN_PROGRESS',
+      });
+      expect(attempts.updateMany).toHaveBeenNthCalledWith(1, {
+        where: originalClaim,
+        data: expect.objectContaining({ responseBody: outcome }),
+      });
+      expect(attempts.updateMany).toHaveBeenNthCalledWith(2, {
+        where: originalClaim,
+        data: expect.objectContaining({ responseBody: conflicting }),
+      });
+
+      await restart(service(enabled));
+      await caller().send(status).expect(200, receipt);
+      await caller().send(body).expect(200, receipt);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls).toEqual([[binding], [binding]]);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation, status: 'SIMULATED', organizationId: 'org-a' }),
+      );
+      const disclosures = JSON.stringify([failed.body, audit.mock.calls]);
+      if (renewal) expect(disclosures).not.toContain(body.ownershipBinding);
+      for (const value of [directory, evidence.reference, receipt.receiptProof, token, binding]) {
+        expect(disclosures).not.toContain(value);
+      }
+    } finally {
+      finish.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  it('recovers an acknowledged sale left in progress and fences its stale writer', async () => {
+    await checkInterruptedCompletion({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
+  });
+
   describe('bound renewal', () => {
     const renewalPolicyId = 'INS_01J0000000000000000000000A';
     const token = 'fixture-caller';
@@ -445,6 +540,10 @@ describe('POST insurance-simulations', () => {
 
     it('recovers the original bound renewal from private evidence after rebuilding the app', async () => {
       await checkLocalRecovery(await review(), token);
+    });
+
+    it('recovers an acknowledged renewal left in progress and fences its stale writer', async () => {
+      await checkInterruptedCompletion(await review(), token);
     });
 
     it('rechecks the scoped quote and returns one bound receipt on retry and status', async () => {
