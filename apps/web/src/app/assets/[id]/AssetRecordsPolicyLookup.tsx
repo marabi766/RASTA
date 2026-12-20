@@ -15,15 +15,18 @@ function canonicalNumber(value: string): string {
     .trim();
 }
 
-interface PolicyItem {
+export interface PolicyCard {
   readonly id: string;
   readonly number: string;
-  readonly mismatch: boolean;
-  readonly unavailable: boolean;
   readonly item: ReactNode;
 }
 
-function policyItems(items: readonly PolicyItem[]): ReactNode {
+interface PolicyItem extends PolicyCard {
+  readonly mismatch: boolean;
+  readonly unavailable: boolean;
+}
+
+function policyItems(items: readonly PolicyCard[]): ReactNode {
   return items.map(({ id, item }) => <Fragment key={id}>{item}</Fragment>);
 }
 
@@ -32,7 +35,7 @@ function PolicyView({
   label,
   count,
 }: {
-  value: 'all' | 'ready' | 'mismatch' | 'unavailable';
+  value: 'all' | 'ready' | 'upcoming' | 'mismatch' | 'unavailable';
   label: string;
   count: number;
 }): ReactNode {
@@ -62,7 +65,7 @@ export function AssetRecordsPolicyLookup({
   hasVerification,
 }: {
   history: readonly PolicyItem[];
-  renewals: readonly PolicyItem[] | null;
+  renewals: { ready: readonly PolicyCard[]; upcoming: readonly PolicyCard[] } | null;
   hasVerification: boolean;
 }): ReactNode {
   const [query, setQuery] = useState('');
@@ -74,10 +77,11 @@ export function AssetRecordsPolicyLookup({
   );
   const searching = query.trim() !== '';
   const number = canonicalNumber(query);
-  const matches = (row: PolicyItem): boolean =>
+  const matches = (row: PolicyCard): boolean =>
     !searching || (number !== '' && canonicalNumber(row.number) === number);
   const rows = history.filter(matches);
-  const ready = renewals?.filter(matches) ?? [];
+  const ready = renewals?.ready.filter(matches) ?? [];
+  const upcoming = renewals?.upcoming.filter(matches) ?? [];
   const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
   const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
   const lookup = (
@@ -122,7 +126,7 @@ export function AssetRecordsPolicyLookup({
   );
   const list = (
     <ul
-      className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden ${
+      className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden peer-has-[.upcoming:checked]:hidden ${
         mismatchCount === 0
           ? 'peer-has-[.mismatch:checked]:hidden'
           : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
@@ -142,7 +146,10 @@ export function AssetRecordsPolicyLookup({
         <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
         <PolicyView value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
         {renewals ? (
-          <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={ready.length} />
+          <>
+            <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={ready.length} />
+            <PolicyView value="upcoming" label="تمدیدهای پیش رو" count={upcoming.length} />
+          </>
         ) : null}
         {hasVerification ? (
           <>
@@ -180,6 +187,25 @@ export function AssetRecordsPolicyLookup({
               />
             </div>
           ) : null}
+          {renewals && (
+            <div dir="rtl" className="hidden peer-has-[.upcoming:checked]:block">
+              {upcoming.length > 0 ? (
+                <>
+                  <h3 className="mb-3 font-medium text-content" id="upcoming-order">
+                    تمدیدهای پیش رو به ترتیب آغاز بازهٔ بررسی
+                  </h3>
+                  <p className="mb-3 text-sm text-content-muted">
+                    پس از آغاز بازه، صفحه را تازه کنید تا امکان بررسی تمدید آزمایشی مشخص شود.
+                  </p>
+                  <ol aria-labelledby="upcoming-order" className="flex flex-col gap-4">
+                    {policyItems(upcoming)}
+                  </ol>
+                </>
+              ) : (
+                <EmptyState title="تمدیدی در پیش نیست" description={resetHint} />
+              )}
+            </div>
+          )}
           {hasVerification && mismatchCount === 0 ? (
             <div className="hidden peer-has-[.mismatch:checked]:block">
               <EmptyState title="مغایرتی با نمونه گزارش نشده است" description={resetHint} />

@@ -684,6 +684,123 @@ describe('fixture comparison', () => {
       expect(section.getAllByRole('link')).toHaveLength(2);
     });
 
+    describe('upcoming renewals', () => {
+      const opens = '2027-01-10T09:00:00.000Z';
+      const pending = {
+        renewalEligible: false,
+        renewalUnavailableReason: 'TOO_EARLY',
+        renewalOpensAt: opens,
+      } as const;
+      const first = another(1, { ...pending, validTo: '2027-01-12T08:00:00Z' });
+      const tied = another(2, pending);
+      const later = another(3, { ...pending, renewalOpensAt: '2027-01-10T10:00:00Z' });
+      const props = { ...renewalProps, renewal: undefined };
+      const section = () => within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const upcoming = () => section().getByRole('radio', { name: /^تمدیدهای پیش رو/ });
+
+      it('orders only current future openings by instant then ID, keeping Tehran dates paired', () => {
+        const history = [
+          later,
+          another(4, {
+            ...pending,
+            validTo: NOW.toISOString(),
+            renewalOpensAt: '2027-01-09T08:00:00Z',
+          }),
+          tied,
+          another(5, { ...pending, validFrom: '2027-01-10T08:30:00Z' }),
+          another(6, { ...pending, status: 'CANCELLED' }),
+          another(7, { ...pending, renewalUnavailableReason: 'OVERLAP' }),
+          another(8, { ...pending, id: 'AST-FOREIGN' }),
+          another(9, { ...pending, coverage: 'COMPREHENSIVE' }),
+          first,
+          renewal,
+        ];
+        render(<AssetRecords {...props} policies={ok(history)} />);
+        expect(upcoming()).toHaveAccessibleName('تمدیدهای پیش رو (۳)');
+        fireEvent.click(upcoming());
+        expect(section().getByTestId('policy-list')).not.toBeVisible();
+        const list = section().getByRole('list', {
+          name: 'تمدیدهای پیش رو به ترتیب آغاز بازهٔ بررسی',
+        });
+        expect(list.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+        const rows = section().getAllByRole('listitem');
+        expect(rows.map((row) => row.dataset.policyNumber)).toEqual(
+          [first, tied, later].map((row) => row.policyNumber),
+        );
+        [first, tied, later].forEach((row, index) => {
+          const card = within(rows[index]!);
+          expect(card.getByText(row.insurerName)).toBeVisible();
+          expect(card.getByText('آغاز بازهٔ بررسی تمدید')).toBeVisible();
+          expect(card.getByText('انقضای بیمه‌نامه')).toBeVisible();
+          for (const instant of [row.renewalOpensAt!, row.validTo]) {
+            expect(card.getByText(formatJalaliDateTime(instant)).closest('time')).toHaveAttribute(
+              'datetime',
+              instant,
+            );
+          }
+        });
+        expect(list.textContent).not.toContain('ریال');
+        expect(section().queryByRole('link')).toBeNull();
+        fireEvent.change(section().getByRole('searchbox'), { target: { value: 'POL-TEST-۲' } });
+        expect(upcoming()).toHaveAccessibleName('تمدیدهای پیش رو (۱)');
+        expect(section().getByRole('listitem')).toHaveTextContent(tied.policyNumber);
+      });
+
+      it('requires an eligible server refresh even at the opening instant', () => {
+        const at = new Date(opens);
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([first])} now={new Date(at.getTime() - 1)} />,
+        );
+        expect(section().queryByRole('link', { hidden: true })).toBeNull();
+        fireEvent.click(upcoming());
+        expect(section().getByRole('listitem')).toHaveTextContent(first.policyNumber);
+        rerender(<AssetRecords {...props} policies={ok([first])} now={at} />);
+        expect(section().getByText('تمدیدی در پیش نیست')).toBeVisible();
+        expect(section().queryByRole('link', { hidden: true })).toBeNull();
+        expect(
+          section().getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۰)' }),
+        ).toBeVisible();
+
+        const eligible = { ...first, renewalEligible: true, renewalUnavailableReason: undefined };
+        rerender(<AssetRecords {...props} policies={ok([eligible])} now={at} />);
+        expect(upcoming()).toHaveAccessibleName('تمدیدهای پیش رو (۰)');
+        fireEvent.click(section().getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' }));
+        expect(section().getByRole('link')).toHaveAttribute(
+          'href',
+          `/assets/AST-TEST?renewalPolicyId=${first.id}&ctx=pinned#insurance-quotes`,
+        );
+      });
+
+      it('drops the previous organization’s cards and ignores a foreign selection', () => {
+        const { rerender } = render(<AssetRecords {...props} policies={ok([first])} />);
+        fireEvent.click(upcoming());
+        expect(section().getByRole('listitem')).toHaveTextContent(first.policyNumber);
+        const policies = ok([later]);
+        const target = insuranceComparisonTarget(
+          { kind: 'valid', params: { renewalPolicyId: first.id } },
+          policies,
+        );
+        expect(target?.renewal).toBeNull();
+        rerender(
+          <AssetRecords
+            {...props}
+            quoteLinks={{ ...quoteLinks, context: 'other-org' }}
+            policies={policies}
+            renewal={target?.renewal}
+            quotes={undefined}
+          />,
+        );
+        expect(upcoming()).not.toBeChecked();
+        fireEvent.click(upcoming());
+        expect(section().getByRole('listitem')).toHaveTextContent(later.policyNumber);
+        expect(screen.queryByText(first.policyNumber)).toBeNull();
+        expect(section().queryByRole('link', { hidden: true })).toBeNull();
+        rerender(<AssetRecords {...props} policies={ok([later])} quotes={{ kind: 'FORBIDDEN' }} />);
+        expect(section().queryByRole('radio')).toBeNull();
+        expect(section().queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+      });
+    });
+
     describe('renewals by expiry', () => {
       beforeEach(() => {
         jest.useFakeTimers({ now: NOW });
