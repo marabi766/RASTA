@@ -445,6 +445,72 @@ describe('economic purchase rewards', () => {
     expect(actual).toEqual(reviewed);
   });
 });
+describe('ADR-070 demand, RFQ and sealed quotation SQL', () => {
+  const procurement = 'services/procurement-service/src/';
+  const demand = 'demand/demand.repository.ts';
+  const sweep = 'demand/window-sweep.repository.ts';
+  const rfq = 'rfq/rfq.repository.ts';
+  const quote = 'quotation/quotation.repository.ts';
+  const opening = 'quotation/opening.ts';
+
+  it.each([demand, sweep, rfq, quote, opening])('reviews only live calls in %s', (name) => {
+    const file = procurement + name;
+    const actual = sites(readFileSync(join(root, file), 'utf8'), file);
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(actual.map(key));
+    expect(unclassified(actual, reviewed)).toEqual([]);
+  });
+
+  // Change every matching occurrence, including identical guards on different tables.
+  it.each<[string, string, number, string?]>([
+    [demand, 'organization_id = ${organizationId}', 3],
+    [demand, 'product_id = ${productId}', 1],
+    [demand, 'WHERE organization_id = ${window.organizationId}', 7, 'WHERE TRUE'],
+    [demand, "aggregation_id = ${window.id} AND status = 'SUBMITTED'", 2],
+    [demand, 'FOR UPDATE', 3, 'FOR SHARE'],
+    [sweep, 'organization_id = ${organizationId} AND id = ${id}', 1],
+    [sweep, 'FOR UPDATE`', 1, 'FOR SHARE`'],
+    [rfq, 'organization_id = ${organizationId} AND id = ${id}', 1],
+    [rfq, 'FOR UPDATE`', 1, 'FOR SHARE`'],
+    [rfq, 'i.supplier_organization_id = ${supplierOrganizationId}', 1],
+    [rfq, 'r.organization_id = i.organization_id AND r.id = i.rfq_id', 1],
+    [quote, 'i.organization_id = r.organization_id AND i.rfq_id = r.id', 3],
+    [quote, 'i.supplier_organization_id = ${organizationId}', 1],
+    [quote, 'i.supplier_organization_id <> r.organization_id', 1],
+    [quote, 'r.organization_id = ${organizationId} OR i.rfq_id IS NOT NULL', 1],
+    [quote, '${allowed}', 1],
+    [quote, 'q.organization_id = r.organization_id', 2],
+    [quote, 'q.rfq_id = r.id', 2],
+    [quote, 'q.supplier_organization_id = i.supplier_organization_id', 2],
+    [quote, 'link.organization_id = q.organization_id', 1],
+    [quote, 'link.quotation_id = q.id AND link.revision = q.revision', 1],
+    [quote, 'predecessor.organization_id = link.organization_id', 1],
+    [quote, 'proof.organization_id = q.organization_id', 1],
+    [quote, 'proof.endpoint = ${withdrawalEndpoint(rfqId)} AND proof.key = q.id', 1],
+    [quote, 'i.supplier_organization_id = ${supplierOrganizationId}', 2],
+    [quote, 'AND supplier_organization_id = ${supplierOrganizationId}', 1, 'AND TRUE'],
+    [quote, 'organization_id = ${rfq.organizationId} AND rfq_id = ${rfq.id}', 2],
+    [quote, 'r.organization_id = ${organizationId} AND r.id = ${rfqId}', 1],
+    [quote, 'q.id = ${quotationId}', 1],
+    [quote, '${at} < r.quotation_closing_at', 1],
+    [quote, 'FOR SHARE', 3, 'FOR KEY SHARE'],
+    [quote, 'FOR UPDATE', 1, 'FOR SHARE'],
+    [opening, 'organization_id=${rfq.organizationId}', 4],
+    [opening, 'rfq_id=${rfq.id}', 3],
+    [opening, 'endpoint=${endpoint}', 1],
+    [opening, 'FOR UPDATE', 1, 'FOR SHARE'],
+    [opening, 'FOR SHARE', 3, 'FOR KEY SHARE'],
+  ])('rejects changes in %s to %s', (name, guard, count, replacement = 'TRUE') => {
+    const file = procurement + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const original = sites(source, file);
+    const mutated = sites(source.replaceAll(guard, replacement), file);
+    expect(mutated).toHaveLength(original.length);
+    const changed = mutated.filter((site, index) => site.hash !== original[index]!.hash);
+    expect(changed).toHaveLength(count);
+    expect(unclassified(mutated, inventory)).toEqual(changed);
+  });
+});
 describe('ADR-070 approver inbox', () => {
   const file = 'services/procurement-service/src/purchase-order/approver-inbox.ts';
   const source = readFileSync(join(root, file), 'utf8');
