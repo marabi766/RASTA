@@ -109,8 +109,9 @@ describe('decideReconciliation', () => {
       failureCode: 'ALREADY_REFUNDED',
       authoritative: true,
     });
-    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
-    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+    const attempt = { ...expected, idempotencyKey: duplicate.idempotencyKey };
+    expect(decideReconciliation(refund({ answer, expected: attempt })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer, expected: attempt })).action).toBe('RETRY');
     const confirmed = await provider.getRefundStatus(original);
     expect(decideReconciliation(refund({ answer: confirmed })).action).toBe('RECORD_REFUNDED');
     expect(decideReconciliation(uncredited({ answer: confirmed })).action).toBe('FAIL_UNCREDITED');
@@ -122,7 +123,7 @@ describe('decideReconciliation', () => {
     { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
     said('REFUNDED', false),
     said('DECLINED', false),
-  ])('moves nothing on inconclusive evidence (%j)', (answer) => {
+  ])('moves nothing on inconclusive evidence %#', (answer) => {
     expect(established(answer)).toBeNull();
     expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
     expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
