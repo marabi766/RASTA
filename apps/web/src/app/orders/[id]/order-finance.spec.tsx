@@ -7,6 +7,7 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
+import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { BUYER, COMPLETED_ORDER, STRANGER, SUPPLIER } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
@@ -70,6 +71,22 @@ const unavailable = 'وضعیت تراکنش قابل تأیید نیست.';
 const finance = () => screen.getByRole('region', { name: heading });
 const transactionLink = 'مشاهدهٔ جزئیات تراکنش و راهنمای اعتراض';
 
+function sessionFor(organizationId: string, roles = ['ORGANIZATION_ADMIN']): WebSession {
+  const accessToken = roles.includes('SYSTEM_ADMIN')
+    ? actingAccessToken(organizationId, ['OPERATOR'], { realm_access: { roles } })
+    : actingAccessToken(organizationId, roles);
+  return {
+    subject: 'USR_TEST',
+    username: 'test',
+    organizationId,
+    accessToken,
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+}
+
 async function visit({
   organizationId = BUYER,
   roles = ['ORGANIZATION_ADMIN'],
@@ -92,19 +109,7 @@ async function visit({
   linked?: Record<string, unknown>;
   record?: Record<string, unknown> | GatewayRequestError;
 } = {}): Promise<RenderResult> {
-  const accessToken = roles.includes('SYSTEM_ADMIN')
-    ? actingAccessToken(organizationId, ['OPERATOR'], { realm_access: { roles } })
-    : actingAccessToken(organizationId, roles);
-  const session = {
-    subject: 'USR_TEST',
-    username: 'test',
-    organizationId,
-    accessToken,
-    accessTokenExpiresAt: 2_000_000_000,
-    refreshToken: 'test-refresh',
-    csrfToken: 'test-csrf',
-    issuedAt: 1_900_000_000,
-  };
+  const session = sessionFor(organizationId, roles);
   jest.mocked(currentSession).mockResolvedValue(session);
   const context = pageContext(session);
   jest
@@ -154,7 +159,7 @@ async function visit({
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
-      authorization: `Bearer ${accessToken}`,
+      authorization: `Bearer ${session.accessToken}`,
       'x-organization-id': organizationId,
     });
   }
@@ -204,6 +209,40 @@ it('follows a partial reversal to the matching transaction and its order-only di
     `/orders/${order.id}`,
   );
   expect(view.container.querySelector('form')).toBeNull();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('rejects the buyer link before reading after a switch to the authorized supplier', async () => {
+  const view = await visit({ verified: true });
+  const link = within(finance()).getByRole<HTMLAnchorElement>('link', { name: transactionLink });
+  const target = new URL(link.href);
+  const params = Promise.resolve({ id: target.pathname.slice('/transactions/'.length) });
+  jest.mocked(currentSession).mockResolvedValue(sessionFor(SUPPLIER));
+  gateway.mockClear();
+
+  const stale = await TransactionPage({
+    params,
+    searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+  });
+  expect(gateway).not.toHaveBeenCalled();
+  const { children } = stale.props as { children: ReactNode };
+  view.rerender(<>{children}</>);
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(screen.getByRole('link', { name: /بازگشت به کیف پول/ })).toHaveAttribute(
+    'href',
+    '/wallet',
+  );
+  expect(JSON.stringify(children)).not.toContain(transaction.id);
+  expect(view.container.querySelector('form')).toBeNull();
+
+  // The supplier is a party and can still use the bare link from its own wallet.
+  const bare = await TransactionPage({ params, searchParams: Promise.resolve({}) });
+  view.rerender(<>{(bare.props as { children: ReactNode }).children}</>);
+  const reads = gateway.mock.calls.filter(([r]) => r.path === `/v1/transactions/${transaction.id}`);
+  expect(reads.map(([r]) => credentialHeaders(r.credential)['x-organization-id'])).toEqual([
+    SUPPLIER,
+  ]);
+  expect(screen.getByText(transaction.id)).toBeVisible();
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
