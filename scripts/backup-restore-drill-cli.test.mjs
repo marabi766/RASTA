@@ -300,6 +300,7 @@ for (const mode of ['failed', 'empty', 'truncated', 'complete']) {
         walletMismatches: '0',
         amountsByCurrency: [{ currency: 'IRR', total: '1' }],
         fixtureAmount: '9007199254740993',
+        purchaseReward: { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '25' },
       };
       const complete =
         '--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 16.4\\n-- Dumped by pg_dump version 16.4\\n\\nSET statement_timeout = 0;\\nCREATE TABLE fixture (id integer);\\n--\\n-- PostgreSQL database dump complete\\n--\\n\\n';
@@ -372,6 +373,7 @@ async function referenceCliFixture(directory, mode) {
     'backup-restore-drill.mjs',
     'backup-restore-drill-main.mjs',
     'backup-restore-drill-lib.mjs',
+    'restore-targets.mjs',
     'backup-restore-drill-recovery.mjs',
     'infra-preflight-lib.mjs',
     'check-kafka-credential-scope-lib.mjs',
@@ -435,6 +437,7 @@ exit 0
     walletMismatches: '0',
     amountsByCurrency: [{ currency: 'IRR', total: '1' }],
     fixtureAmount: '9007199254740993',
+    purchaseReward: { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '25' },
   };
   writeFileSync(
     join(directory, 'docker'),
@@ -469,7 +472,11 @@ case "$*" in
             ${mode === 'signal-fixed' ? `touch '${directory}/started'; exec sleep 30` : mode === 'failed-fixed-restore' ? 'echo PRIVATE_FIXED_SQL; echo PRIVATE_ERROR >&2; exit 1' : ':'} ;;
         esac ;;
       *'json_agg(datname'*) echo '${JSON.stringify(names)}' ;;
-      *'journalsChecked'*) echo '${JSON.stringify(ledger)}'
+      *'journalsChecked'*)
+        case "$*" in
+          *'-restored '*) echo '${JSON.stringify(mode === 'missing-reversal' ? { ...ledger, purchaseReward: null } : ledger)}' ;;
+          *) echo '${JSON.stringify(ledger)}' ;;
+        esac
         ${mode === 'cleanup-write-fails' ? `[ -f '${directory}/ledger-seen' ] && chmod 555 '${directory}'; touch '${directory}/ledger-seen' 2>/dev/null` : ':'} ;;
       *'row_to_json(m)'*) echo '[{"migration_name":"fixture","checksum":"fixture","finished_at":"2026-01-01","rolled_back_at":null}]' ;;
       *'FROM pg_database d WHERE'*) echo '{"owner":"rasta","acl":[],"settings":[]}' ;;
@@ -486,6 +493,7 @@ esac
 
 for (const mode of [
   'baseline',
+  'missing-reversal',
   'check-drift',
   'failed-archive',
   'failed-migrate',
@@ -537,6 +545,10 @@ for (const mode of [
       assert.equal(code, success ? 0 : 1);
       const report = JSON.parse(readFileSync(join(directory, 'report.json'), 'utf8'));
       assert.equal(report.passed, success);
+      if (mode === 'missing-reversal') {
+        assert.equal(report.sourceLedger.purchaseReward.remainingPoints, '25');
+        assert.equal(report.restoredLedger.purchaseReward, null);
+      }
       assert.equal(report.cleanup.passed, true);
       assert.ok(existsSync(join(directory, 'cleaned')));
       assert.doesNotMatch(
@@ -2055,6 +2067,7 @@ function bareCopy(directory, omit = []) {
     'backup-restore-drill.mjs',
     'backup-restore-drill-main.mjs',
     'backup-restore-drill-lib.mjs',
+    'restore-targets.mjs',
     'backup-restore-drill-recovery.mjs',
   ])
     if (!omit.includes(name)) cpSync(join(repo, 'scripts', name), join(scripts, name));

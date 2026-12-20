@@ -271,6 +271,35 @@ test('unchanged migrated fixture passes its first restore against REF, with real
   assert.throws(() => compareSnapshots(initialSnapshot, initialSnapshot));
 });
 
+test('purchase reward restore requires the original order event and its own reversal', () => {
+  const expected = { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '25' };
+  assert.deepEqual(initialLedger.purchaseReward, expected);
+  assert.deepEqual(ledger().purchaseReward, expected);
+  // Hold inventory checks green to prove the reward check rejects the damage independently.
+  const comparisons = [compareSnapshots(initialSnapshot, snapshot('restored'))];
+  assert.equal(drillPassed(comparisons, 1, initialLedger, ledger()), true);
+
+  // Model an omitted table's data without disabling the immutable-entry trigger.
+  const missingReversal = `
+    ALTER TABLE public.reward_purchase_reservation_compensation_detail RENAME TO drill_saved_reversals;
+    CREATE TABLE public.reward_purchase_reservation_compensation_detail
+      (LIKE public.drill_saved_reversals);`;
+  for (const mutation of [
+    missingReversal,
+    `${missingReversal}
+      INSERT INTO public.reward_purchase_reservation_compensation_detail
+      VALUES ('ORG-OTHER-DRILL', 'ORDER_COMPLETED', 'ORD_DRILL', 'RWR_DRILL', 40, -15);`,
+    `UPDATE public.reward_source_evaluation SET event_id = 'event-drill-other'
+      WHERE organization_id = 'ORG-RESTORE-DRILL' AND trigger_event = 'ORDER_COMPLETED'
+        AND source_reference = 'ORD_DRILL';`,
+  ]) {
+    const damaged = JSON.parse(sql(`BEGIN; ${mutation}\n${LEDGER_SQL}\nROLLBACK;`));
+    assert.equal(damaged.purchaseReward, null);
+    assert.equal(drillPassed(comparisons, 1, initialLedger, damaged), false);
+  }
+  assert.deepEqual(ledger().purchaseReward, expected);
+});
+
 test('real same-name CHECK drift refuses SOURCE/REF, including array casts and operands', async () => {
   const ref = (await baselineSnapshot()).reference.reference;
   const replace = (body) =>

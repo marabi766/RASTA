@@ -683,12 +683,23 @@ export function ledgerPassed(ledger) {
   );
 }
 
+// LEDGER_SQL returns null unless both entries link to the original purchase evaluation.
+export function purchaseRewardPassed(ledger) {
+  return isDeepStrictEqual(ledger?.purchaseReward, {
+    reservedPoints: '40',
+    compensationPoints: '-15',
+    remainingPoints: '25',
+  });
+}
+
 // The same evidence object on both sides is a database compared with itself, not a restore.
 export function compareLedgers(source, restored) {
   return (
     source !== restored &&
     ledgerPassed(source) &&
     ledgerPassed(restored) &&
+    purchaseRewardPassed(source) &&
+    purchaseRewardPassed(restored) &&
     isDeepStrictEqual(source, restored)
   );
 }
@@ -900,7 +911,23 @@ SELECT json_build_object(
   'amountsByCurrency', (SELECT json_agg(t ORDER BY currency) FROM
     (SELECT currency, sum(amount_minor::numeric)::text AS total FROM public.ledger_entry
      GROUP BY currency) t),
-  'fixtureAmount', (SELECT amount_minor::text FROM public.ledger_entry WHERE id = 'LGE_DRILL_CREDIT'));
+  'fixtureAmount', (SELECT amount_minor::text FROM public.ledger_entry WHERE id = 'LGE_DRILL_CREDIT'),
+  'purchaseReward', (
+    SELECT json_build_object(
+      'reservedPoints', d.points::text,
+      'compensationPoints', c.compensation_points::text,
+      'remainingPoints', (d.points::bigint + c.compensation_points)::text)
+    FROM public.reward_source_evaluation e
+    JOIN public.reward_purchase_reservation_detail d
+      USING (organization_id, trigger_event, source_reference)
+    JOIN public.reward_purchase_reservation_compensation_detail c
+      USING (organization_id, trigger_event, source_reference, rule_id)
+    WHERE e.organization_id = 'ORG-RESTORE-DRILL' AND e.trigger_event = 'ORDER_COMPLETED'
+      AND e.source_reference = 'ORD_DRILL' AND e.origin = 'EVENT'
+      AND e.event_id = 'event-drill-purchase' AND e.outcome = 'EVALUATED'
+      AND e.subject_user_id = 'USR_DRILL' AND e.occurred_at = TIMESTAMP '2026-12-01 00:00:00'
+      AND e.rule_ids = ARRAY[d.rule_id] AND d.rule_id = 'RWR_DRILL'
+      AND d.period_key = '2026-12' AND c.reserved_points = d.points));
 `;
 
 // The dev seed intentionally has no wallets/postings (economic prisma/seed.ts:30).
@@ -934,6 +961,18 @@ VALUES ('WLT_DRILL', 'ORG-RESTORE-DRILL', 'IRR', 'ACC_DRILL_WALLET', 90071992547
 INSERT INTO public.wallet_hold
  (id, organization_id, wallet_id, amount_minor, currency, reference, reference_type, placed_journal_id, placed_at, placed_by)
 VALUES ('HLD_DRILL', 'ORG-RESTORE-DRILL', 'WLT_DRILL', 2500, 'IRR', 'TXN_DRILL', 'TRANSACTION', 'JRN_DRILL_HOLD', now(), 'restore-drill');
+-- A partial reversal leaves a nonzero reservation. Neither entry credits the wallet.
+INSERT INTO public.reward_source_evaluation
+ (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids,
+  subject_user_id, occurred_at)
+VALUES ('ORG-RESTORE-DRILL', 'ORDER_COMPLETED', 'ORD_DRILL', 'EVENT', 'event-drill-purchase',
+        'EVALUATED', ARRAY['RWR_DRILL'], 'USR_DRILL', TIMESTAMP '2026-12-01 00:00:00');
+INSERT INTO public.reward_purchase_reservation_detail
+ (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+VALUES ('ORG-RESTORE-DRILL', 'ORDER_COMPLETED', 'ORD_DRILL', 'RWR_DRILL', 40, '2026-12');
+INSERT INTO public.reward_purchase_reservation_compensation_detail
+ (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+VALUES ('ORG-RESTORE-DRILL', 'ORDER_COMPLETED', 'ORD_DRILL', 'RWR_DRILL', 40, -15);
 COMMIT;
 `;
 
@@ -1560,6 +1599,7 @@ export const SUMMARY_GATES = Object.freeze([
   'ledger-equality',
   'wallet-escrow-and-holds',
   'beyond-safe-integer-amount',
+  'purchase-reward-reversal',
   'cleanup',
   'acceptance',
 ]);
@@ -1680,6 +1720,9 @@ export function summarizeDrillReport(
     'beyond-safe-integer-amount':
       r.sourceLedger?.fixtureAmount === '9007199254740993' &&
       r.restoredLedger?.fixtureAmount === '9007199254740993',
+    'purchase-reward-reversal': attempt(
+      () => purchaseRewardPassed(r.sourceLedger) && purchaseRewardPassed(r.restoredLedger),
+    ),
     cleanup: r.cleanup?.passed === true,
   };
   // The gates above split drillPassed (same flags, same ledger predicates; a test holds them
