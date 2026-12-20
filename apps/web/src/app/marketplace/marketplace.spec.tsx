@@ -170,7 +170,7 @@ describe('ranked marketplace results', () => {
     );
   });
 
-  it('counts matches, insufficient offers, and missing offers in the visible rows', async () => {
+  it('distinguishes missing offers from insufficient offers in the visible rows', async () => {
     const insufficient = rankedProduct(2);
     jest.mocked(callGateway).mockResolvedValueOnce({
       data: {
@@ -186,8 +186,39 @@ describe('ranked marketplace results', () => {
     render(await results(boundQuery(buyer, { quantity: '۱۵' })));
 
     expect(
-      screen.getByText(/در همین صفحه، ۱ محصول با پیشنهاد منطبق و ۲ محصول بدون پیشنهاد منطبق/),
-    ).toHaveAttribute('dir', 'rtl');
+      screen.getByText(/در همین صفحه، ۱ محصول با پیشنهاد منطبق و ۱ محصول بدون پیشنهاد منطبق/),
+    ).toHaveTextContent('وضعیت پیشنهاد برای ۱ محصول نامشخص است');
+  });
+
+  it('counts duplicate IDs and mismatched products as unknown for the requested quantity', async () => {
+    const insufficient = rankedProduct(2);
+    const duplicate = rankedProduct(3);
+    const mismatched = rankedProduct(4);
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: {
+        items: [
+          PRODUCT,
+          { ...insufficient, offers: [{ ...insufficient.offers[0], availableQuantity: 1 }] },
+          {
+            ...duplicate,
+            offers: [...duplicate.offers, { ...duplicate.offers[0], unitPriceMinor: '1' }],
+          },
+          { ...mismatched, offers: [{ ...mismatched.offers[0], productId: PRODUCT.id }] },
+        ],
+      },
+      correlationId: 'unknown-quantity',
+    });
+
+    render(await results(boundQuery(buyer, { quantity: '۲' })));
+
+    const summary = screen.getByText(
+      /در همین صفحه، ۱ محصول با پیشنهاد منطبق و ۱ محصول بدون پیشنهاد منطبق/,
+    );
+    expect(summary).toHaveAttribute('dir', 'rtl');
+    expect(summary).toHaveTextContent('وضعیت پیشنهاد برای ۲ محصول نامشخص است');
+    expect(screen.getAllByRole('cell', { name: '—' })).toHaveLength(2);
+    expect(screen.getByRole('cell', { name: 'ناموجود برای سفارش' })).toBeVisible();
+    expect(screen.getByText(formatMoney(300000n))).toBeVisible();
   });
 
   it('counts only the returned window of a filtered quantity search', async () => {
