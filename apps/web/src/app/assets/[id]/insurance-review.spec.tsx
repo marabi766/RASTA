@@ -155,6 +155,64 @@ beforeEach(() => {
   sessionStorage.clear();
 });
 
+it.each([
+  {
+    scenario: 'contiguous dates',
+    validFrom: '2027-01-11T00:00:00.000Z',
+    message: 'شروع پیشنهاد با پایان بیمه‌نامهٔ فعلی هم‌زمان است.',
+    available: true,
+  },
+  {
+    scenario: 'a gap',
+    validFrom: '2027-01-12T00:00:00Z',
+    message: 'بین پایان بیمه‌نامهٔ فعلی و شروع پیشنهاد وقفه وجود دارد.',
+    available: true,
+  },
+  {
+    scenario: 'an unavailable offer date',
+    validFrom: '',
+    message: 'مقایسهٔ زمان پوشش در دسترس نیست.',
+    available: false,
+  },
+])(
+  'compares loaded renewal coverage before confirmation for $scenario',
+  async ({ validFrom, message, available }) => {
+    const period = { ...coverageWindow, validFrom };
+    action.mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: period,
+      offer,
+      confirmation: 'signed-renewal',
+    });
+    render(
+      <InsuranceReview
+        requireSelection={false}
+        samples={samples}
+        newSale={undefined}
+        review={{ ...review, renewalPolicyId: policyId, preview }}
+        source={preview.current}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+
+    const coverage = within(await screen.findByRole('group', { name: 'مقایسهٔ زمان پوشش تمدید' }));
+    expect(coverage.getByText(/^پایان بیمه‌نامهٔ فعلی/)).toHaveTextContent(
+      formatJalaliDateTime(preview.current.validTo),
+    );
+    const offerPeriod = coverage.getByText(/^دورهٔ پیشنهاد انتخاب‌شده/);
+    if (available) {
+      expect(offerPeriod).toHaveTextContent(formatJalaliDateTime(period.validFrom));
+      expect(offerPeriod).toHaveTextContent(formatJalaliDateTime(period.validTo));
+    } else {
+      expect(offerPeriod).toHaveTextContent('در دسترس نیست.');
+    }
+    expect(coverage.getByText(message)).toBeVisible();
+    expect(screen.getByRole('button', confirm)).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(1);
+  },
+);
+
 it.each([null, policyId])(
   'holds the original request across refused retries without dispatch (policy %s)',
   async (renewalPolicyId) => {

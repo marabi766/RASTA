@@ -889,6 +889,48 @@ function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
   );
 }
 
+function RenewalReviewCoverage({
+  currentEnd,
+  period,
+}: {
+  currentEnd: string | undefined;
+  period: Quote['window'];
+}): ReactElement {
+  const end = Date.parse(currentEnd ?? '');
+  const start = Date.parse(period.validFrom);
+  const hasPeriod = start < Date.parse(period.validTo);
+  const gap = hasPeriod ? start - end : NaN;
+
+  return (
+    <div role="group" aria-label="مقایسهٔ زمان پوشش تمدید" className="flex flex-col gap-2">
+      <p>
+        پایان بیمه‌نامهٔ فعلی{' '}
+        {currentEnd && Number.isFinite(end) ? (
+          <>
+            <Identifier>{formatJalaliDateTime(currentEnd)}</Identifier> به وقت تهران
+          </>
+        ) : (
+          'در دسترس نیست.'
+        )}
+      </p>
+      <p>
+        دورهٔ پیشنهاد انتخاب‌شده {hasPeriod ? <CoveragePeriod period={period} /> : 'در دسترس نیست.'}
+      </p>
+      {Number.isNaN(gap) ? (
+        <p>مقایسهٔ زمان پوشش در دسترس نیست.</p>
+      ) : gap === 0 ? (
+        <p>شروع پیشنهاد با پایان بیمه‌نامهٔ فعلی هم‌زمان است.</p>
+      ) : (
+        <Alert tone="warning">
+          {gap > 0
+            ? 'بین پایان بیمه‌نامهٔ فعلی و شروع پیشنهاد وقفه وجود دارد.'
+            : 'دورهٔ پیشنهاد با بیمه‌نامهٔ فعلی هم‌پوشانی دارد.'}
+        </Alert>
+      )}
+    </div>
+  );
+}
+
 function coverageDateChange(
   first: Quote['window'],
   second: Quote['window'],
@@ -1081,6 +1123,8 @@ function OfferTerms({
             فرانشیز روی رسید را مستقیماً با مبالغ پیشنهادهای تازه مقایسه کرد.
           </Alert>
         </div>
+      ) : !simulated && renewal ? (
+        <RenewalReviewCoverage currentEnd={source?.validTo} period={state.window} />
       ) : (
         <p>
           <CoveragePeriod period={state.window} />
@@ -1720,7 +1764,7 @@ function OfferReview({
             samples={samples}
             renewal={renewal}
             renewalHref={renewalHref}
-            source={restored ? (source ?? preview?.current) : undefined}
+            source={reviewed || restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
             eligibleSamples={renewal ? choices : SAMPLES}
             salePolicies={salePolicies}
