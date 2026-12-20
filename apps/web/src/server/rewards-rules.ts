@@ -38,6 +38,9 @@ export function canReadRewardRules(session: WebSession): boolean {
 // The list is unfiltered. A configured trigger does not imply a grant.
 const maxGrantPoints = 1_000_000;
 const maxPeriodPoints = 10_000_000;
+// Older services may omit capabilities. Keep valid rules and decode each flag independently.
+const capability = z.boolean().optional().catch(undefined);
+
 function rulesFor(organizationId: string) {
   const rule = z
     .object({
@@ -57,8 +60,9 @@ function rulesFor(organizationId: string) {
     .transform(({ organizationId: owner, ...fields }) => ({ ...fields, platform: owner === null }));
   return z.object({
     items: z.array(rule),
-    // Older services can still supply valid read-only rules.
-    orderRuleCreationAvailable: z.boolean().optional().catch(undefined),
+    grantsAvailable: capability,
+    purchaseTriggerAvailable: capability,
+    orderRuleCreationAvailable: capability,
   });
 }
 

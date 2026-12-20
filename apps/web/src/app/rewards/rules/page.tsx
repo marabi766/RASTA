@@ -79,6 +79,41 @@ function points(value: number): string {
   return `${digits(value)} امتیاز`;
 }
 
+function purchasePointsStatus(grants: boolean | undefined, trigger: boolean | undefined): string {
+  if (grants === false || trigger === false)
+    return 'در حال حاضر تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ایجاد نمی‌کند.';
+  if (grants === true && trigger === true)
+    return 'در حال حاضر تکمیل سفارش خرید در صورت احراز شرایط قاعدهٔ معتبر می‌تواند امتیاز ایجاد کند.';
+  return 'امکان دریافت امتیاز از تکمیل سفارش خرید مشخص نیست.';
+}
+
+function PurchasePointsNotice({
+  grantsAvailable,
+  purchaseTriggerAvailable,
+}: {
+  grantsAvailable: boolean | undefined;
+  purchaseTriggerAvailable: boolean | undefined;
+}): React.JSX.Element {
+  return (
+    <Alert title={purchasePointsStatus(grantsAvailable, purchaseTriggerAvailable)}>
+      <p>
+        {grantsAvailable === undefined
+          ? 'وضعیت کلی اعطای پاداش مشخص نیست.'
+          : grantsAvailable
+            ? 'اعطای پاداش در نمایهٔ استانی مجاز است.'
+            : 'اعطای پاداش در نمایهٔ استانی متوقف است.'}
+      </p>
+      <p>
+        {purchaseTriggerAvailable === undefined
+          ? 'پشتیبانی از رویداد تکمیل سفارش در قواعد پاداش مشخص نیست.'
+          : purchaseTriggerAvailable
+            ? 'قواعد پاداش از رویداد تکمیل سفارش پشتیبانی می‌کنند.'
+            : 'قواعد پاداش از رویداد تکمیل سفارش پشتیبانی نمی‌کنند.'}
+      </p>
+    </Alert>
+  );
+}
+
 function OrderPreviewForm({
   context,
   local,
@@ -354,19 +389,16 @@ export default async function RewardRulesPage({
             )
           }
         >
-          {/* Explain the documented provincial policy (docs/province-profile.md) only for
-              confirmed restrictions. The API flag covers registration, never grant eligibility. */}
+          {result.kind === 'OK' && (
+            <PurchasePointsNotice
+              grantsAvailable={result.data.grantsAvailable}
+              purchaseTriggerAvailable={result.data.purchaseTriggerAvailable}
+            />
+          )}
           {result.kind === 'OK' && result.data.orderRuleCreationAvailable === false && (
-            <Alert title="اعطای پاداش در نمایهٔ استانی متوقف است">
-              <p>
-                «معتبر» یعنی قاعده در زمان بررسی فعال است. تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر
-                امتیازی ایجاد نمی‌کند.
-              </p>
-              <p>
-                تا زمان تأیید رویداد تکمیل سفارش، ثبت قاعده برای این رویداد حتی به‌صورت غیرفعال در
-                دسترس نیست.
-              </p>
-            </Alert>
+            <p className="text-sm text-content-muted">
+              ثبت قاعده برای تکمیل سفارش حتی به‌صورت غیرفعال در دسترس نیست.
+            </p>
           )}
           {result.kind === 'OK' && creation === null && (
             <p className="text-sm text-content-muted">
