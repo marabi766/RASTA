@@ -1,7 +1,10 @@
+import { ID_PREFIXES, ULID_REGEX } from '@rasta/contracts';
 import { getOrganizationId, tryGetContext } from '@rasta/nest-common';
+import { z } from 'zod';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
-import type { Prisma, SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
+import { Prisma, type SettlementReversalStatus, type TransactionStatus } from '../generated/prisma';
+import { settlementIdSchema } from '../settlement/dto';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 
 type PurchaseReview =
@@ -60,15 +63,134 @@ export async function readPurchaseReversalGrants(
   orderId: string,
   settlementId?: string,
 ): Promise<Snapshot | null> {
-  const caller = tryGetContext();
-  if (
-    caller?.authType !== 'SERVICE' ||
-    caller.callerService !== SERVICE_NAME ||
-    !caller.roles.includes('SYSTEM') ||
-    caller.organizationId !== organizationId
-  )
-    return null;
+  if (!canReviewPurchases(organizationId)) return null;
   return readPurchaseReversalSnapshot(db, organizationId, orderId, settlementId, true);
+}
+
+function canReviewPurchases(organizationId: string): boolean {
+  const caller = tryGetContext();
+  return (
+    caller?.authType === 'SERVICE' &&
+    caller.callerService === SERVICE_NAME &&
+    caller.roles.includes('SYSTEM') &&
+    !!organizationId?.trim() &&
+    caller.organizationId === organizationId
+  );
+}
+
+const worklistQuery = z.strictObject({
+  limit: z.number().int().min(1).max(100).prefault(25),
+  cursor: settlementIdSchema.optional(),
+});
+type WorklistItem = {
+  orderId: string;
+  settlementId: string;
+  status: Exclude<PurchaseReversalStatus, 'REJECTED'>;
+};
+
+/**
+ * Internal discovery only. Each row still has an OPEN or PROPOSED case.
+ * Seek by immutable settlement ID, even if the previous case has since closed.
+ * No grants, subjects, balances or reversal payloads are read for this page.
+ */
+export async function readPurchaseReversalWorklist(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  query: z.input<typeof worklistQuery> = {},
+): Promise<{ items: WorklistItem[]; nextCursor?: string } | null> {
+  if (!canReviewPurchases(organizationId)) return null;
+  const parsed = worklistQuery.safeParse(query);
+  if (!parsed.success) return null;
+  const { limit, cursor } = parsed.data;
+  const rows = await db.$queryRaw<WorklistItem[]>`
+    ${verifiedPurchases(organizationId, { cursor })}
+    SELECT source_reference AS "orderId", settlement_id AS "settlementId",
+           CASE status WHEN 'SETTLED' THEN 'PENDING'
+                       WHEN 'REVERSED' THEN 'APPLIED'
+                       ELSE 'PARTIALLY_APPLIED' END AS status
+    FROM verified
+    WHERE (status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
+       OR ('APPLIED' = ANY(cases) AND
+           ((status = 'REVERSED' AND "fullyReversed")
+             OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))
+    ORDER BY settlement_id ASC
+    LIMIT ${limit + 1}
+  `;
+  const items = rows.slice(0, limit);
+  const last = items.at(-1);
+  return rows.length > limit && last ? { items, nextCursor: last.settlementId } : { items };
+}
+
+const ulidSuffix = ULID_REGEX.source.slice(1);
+const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
+const settlementPattern = `^STL_${ulidSuffix}`;
+
+/** Count ambiguity before filtering a detail lookup. For discovery, use a
+ * semi-join so pending siblings never multiply settlements or applied sums.
+ * Both paths check all sibling journals and exact amounts in the same snapshot.
+ */
+function verifiedPurchases(
+  organizationId: string,
+  lookup: { orderId: string; settlementId: string | undefined } | { cursor: string | undefined },
+): Prisma.Sql {
+  const detail = 'orderId' in lookup;
+  const selection = detail
+    ? Prisma.sql`AND t.source_reference = ${lookup.orderId}
+        AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`
+    : Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}
+        ${lookup.cursor ? Prisma.sql`AND s.id > ${lookup.cursor}` : Prisma.empty}
+        AND EXISTS (
+          SELECT 1 FROM settlement_reversal pending
+          WHERE pending.organization_id = ${organizationId}
+            AND pending.transaction_id = t.id AND pending.settlement_id = s.id
+            AND pending.status IN ('OPEN', 'PROPOSED')
+        )`;
+  return Prisma.sql`
+    WITH candidates AS (
+      SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
+             s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
+             ${detail ? Prisma.sql`, count(*) OVER () AS matches` : Prisma.empty}
+      FROM "transaction" t
+      JOIN settlement s ON s.transaction_id = t.id
+       AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
+       AND s.payee_organization_id = t.counterparty_organization_id
+       AND s.gross_amount_minor = t.gross_amount_minor
+       AND s.commission_amount_minor = t.commission_amount_minor
+       AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
+      WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
+        AND t.source_type = ${ORDER_SOURCE_TYPE}
+        AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+        AND t.business_line = 'PARTS' AND t.currency = 'IRR' AND t.gross_amount_minor > 0
+        AND t.gross_amount_minor = t.commission_amount_minor::numeric + t.net_amount_minor
+        ${selection}
+        AND NOT EXISTS (
+          SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
+        )
+    ), verified AS (
+      SELECT t.*, evidence.cases, evidence.gross = t.gross_amount_minor AS "fullyReversed"
+      FROM candidates t
+      CROSS JOIN LATERAL (
+        SELECT array_agg(DISTINCT r.status::text) AS cases,
+               COALESCE(sum(r.gross_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS gross,
+               COALESCE(sum(r.commission_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS commission,
+               COALESCE(sum(r.net_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS net
+          FROM settlement_reversal r
+          LEFT JOIN journal j ON j.id = r.journal_id AND j.organization_id = ${organizationId}
+           AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT_REVERSAL'
+         WHERE r.organization_id = ${organizationId}
+           AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
+        HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
+           AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
+                 j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
+                 AND r.net_minor >= 0 AND r.gross_minor = r.commission_minor::numeric + r.net_minor
+               WHEN r.status IN ('OPEN', 'PROPOSED', 'REJECTED') THEN r.journal_id IS NULL
+               ELSE FALSE END) IS TRUE)
+      ) evidence
+      WHERE ${detail ? Prisma.sql`t.matches = 1 AND` : Prisma.empty} btrim(t.settlement_id) <> ''
+        AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
+        AND evidence.commission <= t.commission_amount_minor
+    )
+  `;
 }
 
 /** Keep status, frozen evaluation and grants in one statement snapshot. */
@@ -87,34 +209,9 @@ async function readPurchaseReversalSnapshot(
   )
     return null;
 
-  // Count matches before checking cases. A second settlement without a reversal
-  // must still make an order-only lookup ambiguous.
-  // Aggregate cases separately so multiple rules never multiply reversed sums.
-  // PostgreSQL sums bigint as numeric. Keep subjects out of the ID-only review.
   const rows = await db.$queryRaw<Evidence[]>`
-    WITH candidates AS (
-      SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
-             s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor,
-             count(*) OVER () AS matches
-      FROM "transaction" t
-      JOIN settlement s ON s.transaction_id = t.id
-       AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
-       AND s.payee_organization_id = t.counterparty_organization_id
-       AND s.gross_amount_minor = t.gross_amount_minor
-       AND s.commission_amount_minor = t.commission_amount_minor
-       AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
-      WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
-        AND t.source_type = ${ORDER_SOURCE_TYPE} AND t.source_reference = ${orderId}
-        AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
-        AND t.business_line = 'PARTS' AND t.currency = 'IRR' AND t.gross_amount_minor > 0
-        AND t.gross_amount_minor = t.commission_amount_minor::numeric + t.net_amount_minor
-        AND (${settlementId === undefined} OR s.id = ${settlementId ?? null})
-        AND NOT EXISTS (
-          SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
-        )
-    )
-    SELECT t.status, evidence.cases,
-           evidence.gross = t.gross_amount_minor AS "fullyReversed",
+    ${verifiedPurchases(organizationId, { orderId, settlementId })}
+    SELECT t.status, t.cases, t."fullyReversed",
            (
              SELECT COALESCE(jsonb_agg(
                       CASE WHEN ${includeMembers}
@@ -146,27 +243,7 @@ async function readPurchaseReversalSnapshot(
                AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
                AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL
            ) END AS evaluation
-    FROM candidates t
-    CROSS JOIN LATERAL (
-      SELECT array_agg(DISTINCT r.status::text) AS cases,
-             COALESCE(sum(r.gross_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS gross,
-             COALESCE(sum(r.commission_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS commission,
-             COALESCE(sum(r.net_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS net
-        FROM settlement_reversal r
-        LEFT JOIN journal j ON j.id = r.journal_id AND j.organization_id = ${organizationId}
-         AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT_REVERSAL'
-       WHERE r.organization_id = ${organizationId}
-         AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
-      HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
-         AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
-               j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
-               AND r.net_minor >= 0 AND r.gross_minor = r.commission_minor::numeric + r.net_minor
-             WHEN r.status IN ('OPEN', 'PROPOSED', 'REJECTED') THEN r.journal_id IS NULL
-             ELSE FALSE END) IS TRUE)
-    ) evidence
-    WHERE t.matches = 1 AND btrim(t.settlement_id) <> ''
-      AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
-      AND evidence.commission <= t.commission_amount_minor
+    FROM verified t
   `;
   const [row] = rows;
   if (!row || rows.length !== 1) return null;
