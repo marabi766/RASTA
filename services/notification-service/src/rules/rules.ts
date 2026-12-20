@@ -1183,17 +1183,16 @@ export const REWARD_GRANTED_RULE: NotificationRule<z.infer<typeof rewardGrantedP
   },
 };
 
+// The producer compares level IDs. Distinct ranks can share a display name.
 const levelName = z.string().trim().normalize().min(1);
-const rewardLevelChangedPayload = z
-  .object({
-    organizationId: organizationIdSchema,
-    userId: userIdSchema,
-    from: levelName.nullable(),
-    to: levelName,
-    totalPoints: z.number().int().nonnegative(),
-    changedAt: z.iso.datetime(),
-  })
-  .refine(({ from, to }) => from !== to, { path: ['to'] });
+const rewardLevelChangedPayload = z.object({
+  organizationId: organizationIdSchema,
+  userId: userIdSchema,
+  from: levelName.nullable(),
+  to: levelName,
+  totalPoints: z.number().int().nonnegative(),
+  changedAt: z.iso.datetime(),
+});
 
 function rewardBalanceKey({
   organizationId,

@@ -19,6 +19,7 @@ import {
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
+import { rewardLevelChanged } from '../../test/reward-granted';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
@@ -130,6 +131,11 @@ const orderNotifications = [
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
 ];
 
+const rewardRules = rulesForProfile(
+  parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
+);
+const economicSource = { topic: 'rasta.economic.v1', partition: 0 };
+
 describe('notification dedupe window', () => {
   const dayMs = 86_400_000;
   const start = Date.parse('2026-03-07T12:00:00Z');
@@ -235,6 +241,31 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('creates one intent for the 99 to 100 point Gold transition across both replay forms', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const first = rewardLevelChanged('ORG-ONE', 'USR-ONE', null, 'Gold', 1, 99);
+      const next = rewardLevelChanged('ORG-ONE', 'USR-ONE', 'Gold', 'Gold', 2, 100);
+      const ingest = async (event: EventEnvelope, delivery = economicSource): Promise<string> => {
+        const decision = decideIntake(event, delivery, rewardRules);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a level intent');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      const retry = { ...economicSource, topic: economicSource.topic + '.retry' };
+      expect(await ingest(first)).toBe('CREATED');
+      expect(await ingest(next)).toBe('CREATED');
+      expect(await ingest(next, retry)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...next, eventId: ulid() }, retry)).toBe('DEDUPED');
+      expect(create.mock.calls.map(([{ data }]) => data.sourceEventId)).toEqual([
+        first.eventId,
+        next.eventId,
+      ]);
     } finally {
       db.close();
     }
@@ -635,7 +666,11 @@ describe('notification dispatch transaction', () => {
   type Batch = (typeof batches)[number];
 
   function fixture(
-    options: { shortWrite?: Batch; suppressAll?: boolean; module?: 'insurance' | 'parts' } = {},
+    options: {
+      shortWrite?: Batch;
+      suppressAll?: boolean;
+      module?: 'insurance' | 'parts' | 'rewards';
+    } = {},
   ) {
     const now = new Date('2026-01-01T00:00:00Z');
     const intent: NotificationIntent = {
@@ -766,6 +801,41 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  it.each([true, false])(
+    'limits same-label notices to the owner with consent=%s',
+    async (enabled) => {
+      const h = fixture({ module: 'rewards' });
+      const event = rewardLevelChanged('ORG-ONE', 'USR-ONE', 'Gold', 'Gold', 2, 100);
+      const decision = decideIntake(event, economicSource, rewardRules);
+      if (decision.kind !== 'INTENT') throw new Error('Expected a level intent');
+      Object.assign(h.intent, decision.intent);
+      h.recipients[0].userId = 'USR-ONE';
+      for (const { userId } of h.recipients) {
+        h.preferences.push({
+          userId,
+          scope: 'RULE',
+          scopeKey: decision.intent.ruleKey,
+          channel: 'IN_APP',
+          enabled: userId !== 'USR-ONE' || enabled,
+        });
+      }
+      await h.run();
+      expect(h.inbox).toHaveBeenCalledTimes(enabled ? 1 : 0);
+      if (enabled) {
+        expect(h.inbox).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              organizationId: 'ORG-ONE',
+              userId: 'USR-ONE',
+              ruleKey: 'reward.level-changed',
+              actionPath: '/rewards',
+            }),
+          ],
+        });
+      }
+    },
+  );
 
   it.each(claimNotices)(
     'writes one $outcome notice per opted-in reviewer',

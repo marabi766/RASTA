@@ -43,6 +43,7 @@ export function rewardLevelChanged(
   from: string | null,
   to: string,
   streamSeq: number,
+  totalPoints = 98765,
 ): EventEnvelope<Record<string, unknown>> {
   const changedAt = new Date().toISOString();
   const streamKey = organizationId + ':' + userId;
@@ -59,6 +60,6 @@ export function rewardLevelChanged(
     aggregateId: streamKey,
     streamKey,
     streamSeq,
-    payload: { organizationId, userId, from, to, totalPoints: 98765, changedAt },
+    payload: { organizationId, userId, from, to, totalPoints, changedAt },
   };
 }

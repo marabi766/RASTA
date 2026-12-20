@@ -106,11 +106,21 @@ describe('reward level intake', () => {
   });
 
   it.each([
+    ['Gold', 'Gold'],
+    [' Gold ', 'Gold'],
+    ['e\u0301', 'é'],
+  ])('accepts distinct ranks with equivalent labels %s and %s', (from, to) => {
+    const change = rewardLevelChanged('ORG-ONE', 'USR-ONE', from, to, 2, 100);
+    const decision = decideIntake(change, source, rules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a level intent');
+    expect(decision.intent.ruleKey).toBe('reward.level-changed');
+    expect(decision.intent.contextData).toEqual({});
+  });
+
+  it.each([
     { from: undefined },
     { from: ' ' },
-    { from: ' private-first ' },
     { from: 1 },
-    { from: 'e\u0301', to: 'é' },
     { to: null },
     { to: '  ' },
     { to: undefined },
