@@ -1790,8 +1790,13 @@ describe('saved renewal simulation against its source policy', () => {
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775806' },
   } as const;
-  const page = (validTo: string, premiumMinor: string | null, history: boolean) => {
-    const policy = { ...source, validTo, premiumMinor };
+  const page = (
+    validTo: string,
+    premiumMinor: string | null,
+    history: boolean,
+    renewalRecoveryKey = source.renewalRecoveryKey,
+  ) => {
+    const policy = { ...source, validTo, premiumMinor, renewalRecoveryKey };
     const other = {
       ...source,
       id: 'INS_01J00000000000000000000002',
@@ -1823,6 +1828,20 @@ describe('saved renewal simulation against its source policy', () => {
 
   const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
 
+  it('clears the open history receipt when the same policy changes recovery scope', async () => {
+    sessionStorage.setItem(slot, reference);
+    action.mockResolvedValueOnce(receipt);
+    const { rerender } = render(page(source.validTo, null, true));
+    fireEvent.click(screen.getByRole('button', { name: /نمایش رسید شبیه‌سازی تمدید/ }));
+    expect(await screen.findByRole('group', receiptLimits)).toBeVisible();
+    expect(document.body).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+
+    rerender(page(source.validTo, null, true, 'another-scope'));
+    expect(screen.queryByRole('group', receiptLimits)).toBeNull();
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     'checks exact receipt excesses without fresh offers (history %s)',
     async (history) => {
@@ -1842,6 +1861,7 @@ describe('saved renewal simulation against its source policy', () => {
       setCeiling(deductibleLabel, '٣٤٩٩٧');
       expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
       rerender(page(source.validTo, '420000', history));
+      expect(screen.getByRole('group', receiptLimits)).toBe(limits);
       expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید بدون سقف');
       expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
       setCeiling(premiumLabel, '۰');

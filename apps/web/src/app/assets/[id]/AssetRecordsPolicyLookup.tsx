@@ -8,7 +8,6 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -846,17 +845,22 @@ export function AssetRecordsPolicyLookup({
     () => true,
     () => false,
   );
-  const receiptHosts = useMemo(() => {
+  // A new portal target remounts the receipt and discards the buyer's manual limits.
+  // Reuse targets only while their policies remain ready for renewal.
+  const [receiptHosts, setReceiptHosts] = useState(() => new Map<string, HTMLElement>());
+  const readyIds = new Set(hydrated ? renewals?.ready.map(({ id }) => id) : []);
+  if (readyIds.size !== receiptHosts.size || [...readyIds].some((id) => !receiptHosts.has(id))) {
     const hosts = new Map<string, HTMLElement>();
-    if (hydrated && renewals) {
-      for (const { id } of renewals.ready) {
-        const host = document.createElement('div');
+    for (const id of readyIds) {
+      let host = receiptHosts.get(id);
+      if (!host) {
+        host = document.createElement('div');
         host.className = 'contents';
-        hosts.set(id, host);
       }
+      hosts.set(id, host);
     }
-    return hosts;
-  }, [hydrated, renewals]);
+    setReceiptHosts(hosts);
+  }
   const { controls, comparison } = useHistoryComparison(history);
   const searching = query.trim() !== '';
   const number = canonicalNumber(query);
