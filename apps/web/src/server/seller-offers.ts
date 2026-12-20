@@ -198,23 +198,47 @@ export function readSavedOfferLink(session: WebSession, token: unknown): SavedOf
   return verifyPayload(session, SAVED_OFFER_PURPOSE, token, savedOfferLink);
 }
 
-// Search also matches product names and SKUs. Bound the number of reads even if a
-// popular product matches every row, and never expose a near match as the saved offer.
+// The original focus link remains mandatory, so resuming never extends its lifetime.
+const SAVED_OFFER_CURSOR_PURPOSE = 'seller-offer-link-cursor';
+const savedOfferCursor = savedOfferLink.pick({ offerId: true, productId: true }).extend({
+  cursor: catalogueId,
+});
+
+// Product names and SKUs can match every row. Bound each request, not the search.
 const MAX_SAVED_OFFER_PAGES = 3;
 export async function findSavedOffer(
   session: WebSession,
   { offerId, productId }: SavedOfferLink,
-): Promise<SellerOffersResult | { kind: 'NOT_FOUND' }> {
+  resume?: unknown,
+): Promise<SellerOffersResult | { kind: 'NOT_FOUND' } | { kind: 'MORE'; resume: string }> {
   let cursor: string | undefined;
+  if (resume !== undefined) {
+    const anchor = verifyPayload(session, SAVED_OFFER_CURSOR_PURPOSE, resume, savedOfferCursor);
+    if (!anchor || anchor.offerId !== offerId || anchor.productId !== productId) {
+      return { kind: 'FORBIDDEN' };
+    }
+    cursor = anchor.cursor;
+  }
+  const seen = new Set<string>();
   for (let page = 0; page < MAX_SAVED_OFFER_PAGES; page++) {
+    if (cursor) seen.add(cursor);
     const result = await listSellerOffers(session, cursor, undefined, offerId, productId);
     if (result.kind !== 'OK') return result;
+    if (result.data.items.some(({ id }) => seen.has(id))) return { kind: 'INVALID_CURSOR' };
     const offer = result.data.items.find((item) => item.id === offerId);
     if (offer) return { kind: 'OK', data: { ...result.data, items: [offer], nextCursor: null } };
-    if (!result.data.nextCursor) break;
+    if (!result.data.nextCursor) return { kind: 'NOT_FOUND' };
     cursor = result.data.nextCursor;
   }
-  return { kind: 'NOT_FOUND' };
+  return {
+    kind: 'MORE',
+    resume: signPayload(
+      session,
+      SAVED_OFFER_CURSOR_PURPOSE,
+      { offerId, productId, cursor },
+      FORM_SECONDS,
+    ),
+  };
 }
 
 const baseline = z.object({

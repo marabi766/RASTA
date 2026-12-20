@@ -338,10 +338,14 @@ function sellerShell(
   );
 }
 
-async function focusedOffer(session: WebSession, token: unknown): Promise<ReactElement> {
-  const saved = readSavedOfferLink(session, token);
-  if (!saved) return sellerShell(session, null, <NoAccessState />);
-  const result = await findSavedOffer(session, saved);
+async function focusedOffer(
+  session: WebSession,
+  { focus, resume }: PageParams,
+): Promise<ReactElement> {
+  const saved = readSavedOfferLink(session, focus);
+  if (!saved || typeof focus !== 'string') return sellerShell(session, null, <NoAccessState />);
+  const result = await findSavedOffer(session, saved, resume);
+  if (result.kind === 'FORBIDDEN') return sellerShell(session, null, <NoAccessState />);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
   return sellerShell(
     session,
@@ -357,8 +361,28 @@ async function focusedOffer(session: WebSession, token: unknown): Promise<ReactE
           products={result.data.products}
           filters={saved.filters}
         />
-      ) : result.kind === 'FORBIDDEN' ? (
-        <NoAccessState />
+      ) : result.kind === 'MORE' ? (
+        <Alert
+          tone="info"
+          title="هنوز همهٔ نتایج بررسی نشده‌اند"
+          actions={
+            <ButtonLink
+              href={pageHref(session, '/marketplace/offers', { focus, resume: result.resume })}
+              rel="next"
+              tone="secondary"
+            >
+              ادامهٔ جست‌وجوی پیشنهاد ذخیره‌شده
+            </ButtonLink>
+          }
+        >
+          جست‌وجو را در صفحه‌های بعد ادامه دهید. نیازی به ثبت دوبارهٔ پیشنهاد نیست.
+        </Alert>
+      ) : result.kind === 'INVALID_CURSOR' ? (
+        <Alert tone="warning" title="ادامهٔ جست‌وجو ممکن نشد">
+          <ButtonLink href={pageHref(session, '/marketplace/offers', { focus })} tone="quiet">
+            جست‌وجو از ابتدا
+          </ButtonLink>
+        </Alert>
       ) : result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE' ? (
         <ErrorState
           title="دریافت پیشنهاد ممکن نشد"
@@ -367,7 +391,9 @@ async function focusedOffer(session: WebSession, token: unknown): Promise<ReactE
         />
       ) : (
         <Alert tone="warning" title="نمایش پیشنهاد ذخیره‌شده ممکن نشد">
-          به فهرست پیشنهادها برگردید و دوباره جست‌وجو کنید.
+          {result.kind === 'NOT_FOUND'
+            ? 'این پیشنهاد در نتایج فعلی پیدا نشد.'
+            : 'به فهرست پیشنهادها برگردید و دوباره جست‌وجو کنید.'}
         </Alert>
       )}
     </Section>,
@@ -383,7 +409,8 @@ export default async function SellerOffersPage({
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
   const params = await pageParams(session, searchParams);
-  if (params.focus !== undefined) return focusedOffer(session, params.focus);
+  if (params.focus !== undefined || params.resume !== undefined)
+    return focusedOffer(session, params);
   const { cursor } = params;
   const result = await listSellerOffers(
     session,
