@@ -25,9 +25,10 @@ import {
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import { PRODUCT_ID_PATTERN, shipmentStatusLabel } from '@/lib/inventory-commands';
+import { formatQuantity } from '@/lib/inventory-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
-import type { OrderShipments } from '@/server/inventory';
+import { readPickingStock, type OrderShipments } from '@/server/inventory';
 import { inventoryReadAccess } from '@/server/inventory-access';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
 import { pageContext, type PageParams } from '@/server/page-context';
@@ -194,6 +195,15 @@ interface PickingGroup extends ItemIdentity {
   orders: Map<string, number>;
 }
 
+type PickingStock = ReadonlyMap<string, number>;
+
+function pickingOrders({ result, query, demoMode }: OrdersScreenProps): Order[] {
+  if (result.kind !== 'OK' || query.role !== 'SUPPLIER') return [];
+  return result.data.items.filter((order) =>
+    queueActions(order, query.role, demoMode).shortcuts.includes('FULFILL'),
+  );
+}
+
 function orderTitleId(id: string): string {
   return `order-${encodeURIComponent(id)}`;
 }
@@ -201,14 +211,21 @@ function orderTitleId(id: string): string {
 function PickingSummary({
   orders,
   stockContext,
+  stock,
 }: {
   orders: Order[];
   stockContext: string | null;
+  stock?: PickingStock;
 }): React.JSX.Element | null {
   const groups = new Map<string, PickingGroup>();
+  // Offers have separate picking rows but draw on the same product balance.
+  const demand = new Map<string, { firstKey: string; required: number }>();
   for (const order of orders) {
     for (const { productId, offerId, productName, quantity } of order.lines) {
       const key = JSON.stringify([productId, offerId]);
+      const product = demand.get(productId);
+      if (product) product.required += quantity;
+      else demand.set(productId, { firstKey: key, required: quantity });
       let group = groups.get(key);
       if (!group) {
         group = { productId, offerId, productName, total: 0, orders: new Map() };
@@ -220,11 +237,34 @@ function PickingSummary({
   }
   if (!groups.size) return null;
 
+  function preview(key: string, productId: string): React.JSX.Element | null {
+    const product = demand.get(productId);
+    if (product?.firstKey !== key) return null;
+    const available = stock?.get(productId);
+    return (
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        <span>نیاز کل محصول: {formatQuantity(product.required)}</span>
+        {available === undefined ? (
+          <span>موجودی و کسری نامشخص است</span>
+        ) : (
+          <>
+            <span>موجودی قابل استفاده: {formatQuantity(available)}</span>
+            <strong>کسری: {formatQuantity(Math.max(0, product.required - available))}</strong>
+          </>
+        )}
+      </div>
+    );
+  }
+
   return (
     <details className="mb-3 rounded-lg border border-border bg-surface-raised px-4">
       <summary className="cursor-pointer py-3 font-medium text-accent-on-surface">
         جمع اقلام برای ارسال در این صفحه
       </summary>
+      <p className="pb-2 text-sm text-content-muted">
+        موجودی قابل استفاده در همهٔ انبارهای سازمان با نیاز کل هر محصول در این صفحه مقایسه می‌شود.
+        این پیش‌نمایش موجودی را رزرو نمی‌کند.
+      </p>
       <ul className="text-sm">
         {Array.from(groups, ([key, group]) => (
           <li key={key} className="border-t border-border py-3 wrap-anywhere">
@@ -233,6 +273,7 @@ function PickingSummary({
               <span>تعداد کل: {toPersianDigits(String(group.total))}</span>
             </div>
             <ItemIds item={group} />
+            {preview(key, group.productId)}
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
               {stockContext && PRODUCT_ID_PATTERN.test(group.productId) ? (
                 <Link
@@ -443,23 +484,43 @@ export function OrdersScreen(
   ) {
     return currentSession().then((session) => ordersView(props, session));
   }
-  return ordersView(props, null);
+  return renderOrders(props, pickingOrders(props));
 }
 
-export function ordersView(
-  { result, query, demoMode, shipments }: OrdersScreenProps,
+export async function ordersView(
+  props: OrdersScreenProps,
   session: WebSession | null,
-): React.JSX.Element {
+): Promise<React.JSX.Element> {
   // Fulfilment and consignee shipment access grant no warehouse read permission.
+  const { query } = props;
+  const orders = pickingOrders(props);
   const authority = session && sessionAuthority(session);
   const canCheckStock =
     session &&
     authority?.organizationId &&
-    query.role === 'SUPPLIER' &&
+    orders.length > 0 &&
+    orders.every(
+      (order) =>
+        order.supplierOrganizationId === authority.organizationId &&
+        order.buyerOrganizationId !== authority.organizationId,
+    ) &&
     pageContext(session) === query.context &&
     hasSellerRole(authority.roles) &&
     provincePageEnabled('/inventory') &&
     inventoryReadAccess(authority.roles, webServerEnv()).origin;
+  if (!canCheckStock) return renderOrders(props, orders);
+  const stock = await readPickingStock(
+    session,
+    orders.flatMap((order) => order.lines.map((line) => line.productId)),
+  );
+  return renderOrders(props, orders, stock);
+}
+
+function renderOrders(
+  { result, query, demoMode, shipments }: OrdersScreenProps,
+  picks: Order[],
+  stock?: PickingStock,
+): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       <DemoModeNotice mode={demoMode} />
@@ -469,7 +530,8 @@ export function ordersView(
         query={query}
         demoMode={demoMode}
         shipments={shipments}
-        stockContext={canCheckStock ? query.context : null}
+        picks={picks}
+        stock={stock}
       />
     </div>
   );
@@ -519,8 +581,9 @@ function OrdersBody({
   query,
   demoMode,
   shipments,
-  stockContext,
-}: OrdersScreenProps & { stockContext: string | null }): React.JSX.Element {
+  picks,
+  stock,
+}: OrdersScreenProps & { picks: Order[]; stock?: PickingStock }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست سفارش‌های این سازمان در اختیار شما نیست." />;
   }
@@ -543,9 +606,6 @@ function OrdersBody({
     order,
     actions: queueActions(order, query.role, demoMode),
   }));
-  const pickingOrders = rows
-    .filter(({ actions }) => actions.shortcuts.includes('FULFILL'))
-    .map(({ order }) => order);
   const detailQuery = {
     ...(orderQueueParams(query, query.role) ?? { role: query.role }),
     context: query.context,
@@ -556,7 +616,7 @@ function OrdersBody({
       <StatusFilters query={query} />
       <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
-      <PickingSummary orders={pickingOrders} stockContext={stockContext} />
+      <PickingSummary orders={picks} stockContext={stock ? query.context : null} stock={stock} />
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (
