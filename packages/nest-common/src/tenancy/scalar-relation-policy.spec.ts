@@ -111,13 +111,29 @@ describe('staged scalar-FK inventory', () => {
         for (const field of match[2]!.matchAll(/^\s*(\w+)\s+[^\n]*@relation\([^\n]*fields:\s*\[/gm))
           relations.push(`${match[1]}.${field[1]}`);
       }
-      expect(relations.sort()).toEqual([...expected].sort());
+      const composite =
+        family === 'supplier'
+          ? [
+              'PerformanceScorePrivateSnapshot.snapshot',
+              'PerformanceScorePrivateSnapshot.supplier',
+              'PerformanceScoreSourceOutcome.snapshot',
+              'PerformanceScoreSourceOutcome.outcome',
+            ]
+          : [];
+      expect(relations.sort()).toEqual([...expected, ...composite].sort());
+      for (const relation of composite) {
+        expect(scalarRelationPolicy('supplier', relation)).toBe('PROTECTED_BY_COMPOSITE_FK');
+        expect(scalarRelationPolicy('marketplace', relation)).toBe('UNCLASSIFIED');
+      }
+      expect(scalarRelationPolicy('supplier', 'PerformanceScoreSourceOutcome.unreviewed')).toBe(
+        'UNCLASSIFIED',
+      );
       const installer = readFileSync(
         resolve(root, `services/${family}-service/src/prisma/prisma.service.ts`),
         'utf8',
       );
       expect(installer).toContain(`scalarFkFamily: '${family}'`);
-      for (const relation of relations)
+      for (const relation of expected)
         expect(scalarRelationPolicy(family as keyof typeof LEGACY_SCALAR_RELATIONS, relation)).toBe(
           'LEGACY_PASS_THROUGH',
         );

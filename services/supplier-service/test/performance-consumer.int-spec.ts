@@ -537,7 +537,12 @@ describe('performance consumer (ADR-052 step 5)', () => {
         (id: string) =>
           `DELETE FROM "performance_concluded_outcome" WHERE "source_event_id" = '${id}'`,
       ],
-      ['TRUNCATE', () => 'TRUNCATE "performance_concluded_outcome"'],
+      // Name both tables so PostgreSQL reaches the append-only trigger
+      // instead of failing earlier on the provenance foreign key.
+      [
+        'TRUNCATE',
+        () => 'TRUNCATE "performance_concluded_outcome", "performance_score_source_outcome"',
+      ],
     ])('refuses %s, even to the table owner', async (_op, sql) => {
       const id = await seeded();
       await expect(exec(sql(id))).rejects.toThrow(/performance_concluded_outcome is append-only/);
