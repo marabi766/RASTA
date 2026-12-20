@@ -558,15 +558,37 @@ describe('exact purchase lookup', () => {
 
   const evaluationRef = 'a'.repeat(64);
   const history = { ...query, limit: '1' };
+  const rawCursor = Buffer.from(grant.grantedAt).toString('base64url') + '5'.repeat(64);
+  const emptyHistory = {
+    balance: null,
+    rewards: [],
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+  };
+
+  async function olderHistory(): Promise<typeof history & { outstandingCursor: string }> {
+    answer({
+      ...emptyHistory,
+      outstandingPurchases: Array.from({ length: 5 }, (_, index) => ({
+        ...pendingPurchase,
+        evaluationRef: String(index + 1).repeat(64),
+      })),
+      nextOutstandingCursor: rawCursor,
+    });
+    const first = await render(history);
+    const outstandingCursor = first.match(/outstandingCursor=([\w.-]+)/)?.[1];
+    if (!outstandingCursor) throw new Error('Missing older evaluations link');
+    expect(first).not.toContain(rawCursor);
+    gateway.mockClear();
+    return { ...history, outstandingCursor };
+  }
 
   async function pendingForm(params: Record<string, string> = history): Promise<FormData> {
     answer({
-      balance: null,
-      rewards: [],
+      ...emptyHistory,
       outstandingPurchases: [{ ...pendingPurchase, evaluationRef }],
-      purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
     });
     const html = await render(params);
+    expectNotDisclosed(html, [rawCursor, evaluationRef, orderId]);
     expect(html).toContain('بررسی دوبارهٔ امتیاز این خرید');
     expect(html).not.toMatch(/detail=|موجودی فعلی امتیازهای من/);
     if (params.evaluation) {
@@ -642,8 +664,79 @@ describe('exact purchase lookup', () => {
     expectNotDisclosed(page, [orderId, purchaseGrant.id, evaluationRef, 'private-reversal']);
   });
 
+  it('keeps an older evaluation page through recheck, posting, detail and an empty return', async () => {
+    const older = await olderHistory();
+    const form = await pendingForm(older);
+    gateway.mockResolvedValueOnce(
+      Response.json({ ...owner, grantId: null, evaluation: 'EVALUATED', outstandingRuleCount: 2 }),
+    );
+    const pending = await submit(form);
+    expect(gateway.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({ evaluationRef, evaluatedAt: pendingPurchase.evaluatedAt }),
+    );
+    const params = Object.fromEntries(pending.searchParams);
+    expect(params).toEqual({ ...older, evaluation: expect.any(String) });
+    const retry = await pendingForm(params);
+    const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: id }));
+    const posted = await submit(retry);
+    expect(Object.fromEntries(posted.searchParams)).toEqual({
+      ...older,
+      detail: expect.any(String),
+    });
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: points,
+      grants: [{ ...owner, id, triggerEvent, points, grantedAt }],
+    });
+    const detail = await render(Object.fromEntries(posted.searchParams));
+    expect(detail).toContain('۱٬۲۰۰ امتیاز');
+    const back = detail.match(/href="([^"]+)"[^>]*>بازگشت به سابقهٔ خریدها<\/a>/)?.[1];
+    if (!back) throw new Error('Missing history return link');
+    const returnUrl = new URL(back.replaceAll('&amp;', '&'), 'http://portal.test');
+    const returned = Object.fromEntries(returnUrl.searchParams);
+    expect(returned).toEqual(older);
+    gateway.mockClear();
+    answer({
+      balance,
+      rewards: [purchaseGrant],
+      purchaseSummary: singlePurchase,
+      outstandingPurchases: [],
+    });
+    const empty = await render(returned);
+    expect(String(gateway.mock.calls[0]?.[0])).toBe(
+      rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&outstandingCursor=' + rawCursor,
+    );
+    expect(empty).toContain('خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.');
+    expect(empty).not.toContain('name="recheck"');
+    expect(empty).toContain(
+      pageHref(member(), '/rewards#outstanding-purchases', {
+        history: history.history,
+        limit: history.limit,
+      }).replaceAll('&', '&amp;'),
+    );
+    expectNotDisclosed(
+      [pending.href, posted.href, detail, empty],
+      [rawCursor, evaluationRef, id, orderId],
+    );
+  });
+
+  it('rejects an expired page even when its later recheck form is still valid', async () => {
+    const older = await olderHistory();
+    const minute = 60_000;
+    const pageLifetime = 60 * minute;
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + minute);
+    const form = await pendingForm(older);
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + pageLifetime + 1000);
+    const rejected = await submit(form);
+    expect(Object.fromEntries(rejected.searchParams)).toEqual({ ...query, lookup: 'stale' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
   it('rejects altered, ambiguous and foreign rechecks before lookup even with fresh submission IDs', async () => {
-    const token = String((await pendingForm()).get('recheck'));
+    const older = await olderHistory();
+    const token = String((await pendingForm(older)).get('recheck'));
     function recheckForm(session = member()): FormData {
       const form = formFor(orderId, session);
       form.delete('orderId');
@@ -671,6 +764,27 @@ describe('exact purchase lookup', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(otherTenant);
     expect((await submit(recheckForm(otherTenant))).searchParams.get('lookup')).toBe('stale');
+    const switched = recheckForm(otherTenant);
+    switched.set(
+      'recheck',
+      signPayload(
+        otherTenant,
+        'reward-purchase-recheck',
+        {
+          evaluationRef,
+          evaluatedAt: pendingPurchase.evaluatedAt,
+          outstandingCursor: older.outstandingCursor,
+        },
+        60,
+      ),
+    );
+    const rejected = await submit(switched);
+    expect(Object.fromEntries(rejected.searchParams)).toEqual({
+      ctx: pageContext(otherTenant),
+      history: 'purchases',
+      lookup: 'stale',
+    });
+    expectNotDisclosed(rejected.href, [older.outstandingCursor, rawCursor, evaluationRef]);
     expect(gateway).not.toHaveBeenCalled();
   });
 

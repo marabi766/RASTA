@@ -141,10 +141,13 @@ function groupPurchases(
 export const RECENT_GRANT_LIMIT = 25;
 export const EXPANDED_GRANT_LIMIT = 100;
 // Outstanding evaluations only appear on the first unfiltered purchase page.
-const recheckLink = z.object({
+const evaluationLookup = z.object({
   evaluationRef,
   evaluatedAt: z.iso.datetime({ precision: 3 }),
+});
+const recheckLink = evaluationLookup.extend({
   limit: z.int().min(1).max(EXPANDED_GRANT_LIMIT).optional(),
+  outstandingCursor: z.string().optional(),
 });
 
 function rewardOwner(session: WebSession): {
@@ -192,17 +195,28 @@ export async function lookupPurchase(session: WebSession, orderId: unknown): Pro
 export async function recheckPurchase(
   session: WebSession,
   token: unknown,
-): Promise<LookupResult & { limit?: string }> {
+): Promise<LookupResult & { limit?: string; outstandingCursor?: string }> {
   const link = verifyPayload(session, recheckPurpose, token, recheckLink);
   if (!link) return { lookup: 'stale' };
-  const { limit, ...reference } = link;
-  const result = await readPurchaseLookup(session, reference);
-  return limit === undefined ? result : { ...result, limit: String(limit) };
+  const { limit, outstandingCursor, evaluationRef, evaluatedAt } = link;
+  // The page link may expire before the form. Keep its original signature and expiry.
+  if (
+    outstandingCursor !== undefined &&
+    !verifyPayload(session, outstandingPurpose, outstandingCursor, outstandingLink)
+  ) {
+    return { lookup: 'stale' };
+  }
+  const result = await readPurchaseLookup(session, { evaluationRef, evaluatedAt });
+  return {
+    ...result,
+    ...(limit !== undefined && { limit: String(limit) }),
+    ...(outstandingCursor !== undefined && { outstandingCursor }),
+  };
 }
 
 async function readPurchaseLookup(
   session: WebSession,
-  body: { orderId: string } | Omit<z.infer<typeof recheckLink>, 'limit'>,
+  body: { orderId: string } | z.infer<typeof evaluationLookup>,
 ): Promise<LookupResult> {
   const owner = rewardOwner(session);
   if (!owner) return { lookup: 'unavailable' };
@@ -586,7 +600,12 @@ export async function fetchMyRewards(
                   recheckToken: signPayload(
                     session,
                     recheckPurpose,
-                    { evaluationRef, evaluatedAt, limit: requestedLimit },
+                    {
+                      evaluationRef,
+                      evaluatedAt,
+                      limit: requestedLimit,
+                      ...(continuation && { outstandingCursor }),
+                    },
                     purchaseLinkSeconds,
                   ),
                 }),
