@@ -33,8 +33,12 @@ import {
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
+  type PersonalPurchaseHistory,
   type PersonalPurchaseStatement,
   PurchasePostingSimulation,
+  purchaseHistoryDefaultLimit,
+  purchaseHistoryMaxLimit,
+  purchaseHistoryRequest,
   purchaseStatementRequest,
   purchaseStatementRoles,
 } from './purchase-posting-simulation';
@@ -96,6 +100,11 @@ import {
 
 const issuanceQuery = z.strictObject({});
 const purchaseStatementQuery = z.strictObject({});
+const purchasePointFields = {
+  originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
+  compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
+  netPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
+};
 const purchaseReversalsQuery = z.strictObject({});
 interface IssuanceView {
   source: 'FIXTURE';
@@ -352,6 +361,72 @@ export class RewardController {
     };
   }
 
+  private purchaseStatements(): PurchasePostingSimulation {
+    this.assertAccess();
+    if (
+      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts') ||
+      !(this.purchaseFixture instanceof PurchasePostingSimulation)
+    )
+      throw RastaError.forbidden();
+    return this.purchaseFixture;
+  }
+
+  @Post('me/purchase/history')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated purchase statements in posting order',
+    description:
+      'Read only. Requires parts, rewards and an explicit fixture. Only seeded orders appear. Offsets update the signed decimal totals in place. No spendable credit. Pass nextCursor as cursor to resume after that order.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        cursor: { type: 'string', description: 'Last order ID from this buyer’s page (ORD_…)' },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: purchaseHistoryMaxLimit,
+          default: purchaseHistoryDefaultLimit,
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid body, unexpected query or cursor outside this history.',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        items: {
+          type: 'array',
+          maxItems: purchaseHistoryMaxLimit,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['orderId', ...Object.keys(purchasePointFields)],
+            properties: { orderId: { type: 'string' }, ...purchasePointFields },
+          },
+        },
+        nextCursor: { type: 'string' },
+      },
+    },
+  })
+  myPurchaseHistory(
+    @Body(zodPipe(purchaseHistoryRequest)) body: z.infer<typeof purchaseHistoryRequest>,
+    @Query(zodPipe(purchaseStatementQuery)) _query: z.infer<typeof purchaseStatementQuery>,
+  ): { source: 'FIXTURE' } & PersonalPurchaseHistory {
+    return { source: 'FIXTURE', ...this.purchaseStatements().myHistory(body) };
+  }
+
   @Post('me/purchase/statement')
   @HttpCode(200)
   @Roles(...purchaseStatementRoles)
@@ -382,12 +457,8 @@ export class RewardController {
           type: 'object',
           nullable: true,
           additionalProperties: false,
-          required: ['originalPoints', 'compensationPoints', 'netPoints'],
-          properties: {
-            originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
-            compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
-            netPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
-          },
+          required: Object.keys(purchasePointFields),
+          properties: purchasePointFields,
         },
       },
     },
@@ -396,13 +467,7 @@ export class RewardController {
     @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
     @Query(zodPipe(purchaseStatementQuery)) _query: z.infer<typeof purchaseStatementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
-    this.assertAccess();
-    if (
-      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts') ||
-      !(this.purchaseFixture instanceof PurchasePostingSimulation)
-    )
-      throw RastaError.forbidden();
-    return { source: 'FIXTURE', statement: this.purchaseFixture.myStatement(body.orderId) };
+    return { source: 'FIXTURE', statement: this.purchaseStatements().myStatement(body.orderId) };
   }
 
   @Post('me/purchase/lookup')

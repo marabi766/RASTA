@@ -9,6 +9,7 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
+import { invalidCursor } from '../shared/cursor';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
@@ -42,10 +43,18 @@ export type PersonalPurchaseStatement = {
   netPoints: string;
 };
 
-const reconciliationPage = scopeSchema.omit({ orderId: true }).extend({
+const buyerSchema = scopeSchema.omit({ orderId: true });
+export const purchaseHistoryDefaultLimit = 25;
+export const purchaseHistoryMaxLimit = 100;
+export const purchaseHistoryRequest = z.strictObject({
   cursor: scopeSchema.shape.orderId.optional(),
-  limit: z.number().int().min(1).max(100).prefault(25),
+  limit: z.number().int().min(1).max(purchaseHistoryMaxLimit).prefault(purchaseHistoryDefaultLimit),
 });
+export type PersonalPurchaseHistory = {
+  items: ({ orderId: string } & PersonalPurchaseStatement)[];
+  nextCursor?: string;
+};
+const reconciliationPage = buyerSchema.extend(purchaseHistoryRequest.shape);
 type ReconciliationResult = {
   items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
@@ -53,6 +62,16 @@ type ReconciliationResult = {
 
 function buyerKey(organizationId: string, userId: string): string {
   return JSON.stringify([organizationId, userId]);
+}
+
+function personalBuyer(): z.infer<typeof buyerSchema> {
+  const caller = tryGetContext();
+  if (caller?.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
+  assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
+  const { organizationId, userId } = caller;
+  const buyer = buyerSchema.safeParse({ organizationId, userId });
+  if (!buyer.success) throw RastaError.forbidden();
+  return buyer.data;
 }
 
 function authorizedScope(scope: Scope): Scope | null {
@@ -229,14 +248,34 @@ export class PurchasePostingFixtureStore {
   }
 
   myStatement(orderId: string): PersonalPurchaseStatement | null {
-    const caller = tryGetContext();
-    if (caller?.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
-    assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
-    const { organizationId, userId } = caller;
-    if (!scopeSchema.safeParse({ organizationId, userId, orderId }).success)
-      throw RastaError.forbidden();
+    const { organizationId, userId } = personalBuyer();
+    if (!scopeSchema.shape.orderId.safeParse(orderId).success) throw RastaError.forbidden();
+    return this.ownedTotals(organizationId, userId, orderId);
+  }
+
+  private ownedTotals(
+    organizationId: string,
+    userId: string,
+    orderId: string,
+  ): PersonalPurchaseStatement | null {
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
     return order && order.userId === userId ? (order.posting?.totals() ?? null) : null;
+  }
+
+  myHistory(input: unknown): PersonalPurchaseHistory {
+    const buyer = personalBuyer();
+    const request = purchaseHistoryRequest.safeParse(input);
+    if (!request.success)
+      throw RastaError.validation([{ path: 'body', message: 'Invalid purchase history request' }]);
+    const page = this.postingPage({ ...buyer, ...request.data });
+    if (!page) throw invalidCursor();
+    const { batch, ...continuation } = page;
+    const items = batch.map((orderId) => {
+      const totals = this.ownedTotals(buyer.organizationId, buyer.userId, orderId);
+      if (!totals) throw RastaError.forbidden();
+      return { orderId, ...totals };
+    });
+    return { items, ...continuation };
   }
 
   /** All deliveries for a posting share its original compensation state. */
@@ -250,24 +289,40 @@ export class PurchasePostingFixtureStore {
       : null;
   }
 
+  /** Seed order is append-only. Replay and compensation never move an anchor. */
+  private postingPage(
+    page: z.infer<typeof reconciliationPage>,
+  ): { batch: string[]; nextCursor?: string } | null {
+    const { organizationId, userId, cursor, limit } = page;
+    const ids = this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? [];
+    let start = 0;
+    if (cursor !== undefined) {
+      const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
+      if (
+        previous?.userId !== userId ||
+        previous.position === undefined ||
+        ids[previous.position] !== cursor
+      )
+        return null;
+      start = previous.position + 1;
+    }
+
+    // Freeze the page before any reads. Concurrent postings cannot extend it.
+    const batch = ids.slice(start, start + limit);
+    const last = batch.at(-1);
+    return start + batch.length < ids.length && last ? { batch, nextCursor: last } : { batch };
+  }
+
   /** SYSTEM only. Retry unresolved items by replaying the buyer's bounded page.
    * A failed evidence read does not block later purchases on the same page. */
   async reconcile(input: unknown): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
     if (!page || !this.reversalDb || !canAccessPurchaseReservation(page.organizationId))
       return null;
-    const { organizationId, userId, cursor, limit } = page;
-    const ids = this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? [];
-    let start = 0;
-    if (cursor !== undefined) {
-      const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
-      if (previous?.userId !== userId || previous.position === undefined) return null;
-      start = previous.position + 1;
-    }
-
-    // Freeze the page before any reads. Concurrent postings cannot extend it.
-    const batch = ids.slice(start, start + limit);
-    const hasMore = start + batch.length < ids.length;
+    const { organizationId, userId } = page;
+    const selection = this.postingPage(page);
+    if (!selection) return null;
+    const { batch, ...continuation } = selection;
     const items: ReconciliationResult['items'] = [];
     for (const orderId of batch) {
       const order = this.orders.get(JSON.stringify([organizationId, orderId]));
@@ -281,8 +336,7 @@ export class PurchasePostingFixtureStore {
       if (!result || !canAccessPurchaseReservation(organizationId)) return null;
       items.push({ orderId, ...result });
     }
-    const last = batch.at(-1);
-    return hasMore && last ? { items, nextCursor: last } : { items };
+    return { items, ...continuation };
   }
 
   /** Resolve the posting without accepting buyer or settlement claims from delivery. */
@@ -439,6 +493,10 @@ export class PurchasePostingSimulation {
 
   myStatement(orderId: string): PersonalPurchaseStatement | null {
     return this.store.myStatement(orderId);
+  }
+
+  myHistory(input: unknown): PersonalPurchaseHistory {
+    return this.store.myHistory(input);
   }
 
   reversal(scope: Purchase): Reversal | null {
