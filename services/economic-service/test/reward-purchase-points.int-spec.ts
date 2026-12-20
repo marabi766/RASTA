@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { eventEnvelopeSchema } from '@rasta/contracts';
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
+import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
@@ -10,8 +12,11 @@ import {
   type PurchasePointsReader,
 } from '../src/reward/purchase-points';
 import { previewPurchasePoints } from '../src/reward/purchase-preview';
+import { readPurchaseReversalImpact } from '../src/reward/purchase-reversal-impact';
 import { purchaseSettlementReader } from '../src/reward/purchase-settlement';
-import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, wire } from './helpers';
+import { purchaseSnapshotReader } from '../src/reward/purchase-snapshot';
+import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
+import { FakeSourceFacts } from './source-facts.fake';
 
 const { a: buyer, b: supplier, c: foreign } = tenants();
 const orderId = id('ORD');
@@ -434,6 +439,171 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
   const service = new PrismaService(ownerDatabaseUrl());
   afterAll(async () => {
     await service.stop();
+  });
+
+  it('preserves a credited purchase and one partial reversal across duplicate deliveries', async () => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const { rewards } = wire(service, testEnv(profile.modules));
+    const consumer = new RewardTriggerConsumer(
+      () => {
+        throw new Error('Provincial rewards must not subscribe to legacy grants');
+      },
+      service,
+      rewards,
+      new FakeSourceFacts(),
+    );
+    const order = jest.fn(async (tenant: string, key: string) =>
+      tenant === buyer && key === orderId ? ownerOrder : null,
+    );
+    const source = {
+      organizationId: buyer,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: orderId,
+    } as const;
+    const detail = { ruleId: 'monthly', points: 15, periodKey: '2026-03' };
+    const grantId = id('RWD');
+    const journalId = id('JRN');
+    const nextPurchase = { ...source, sourceReference: id('ORD') };
+    const rollback = new Error('rollback credited purchase fixture');
+    await expect(
+      runWithContext(caller, () =>
+        service.transaction(async (tx) => {
+          await seed(tx, {});
+          await seedMonthlyRule(tx, { sharedEvaluations: true });
+          const db = {
+            transaction<T>(run: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+              return run(tx);
+            },
+          };
+          const reserve = (claim: typeof event): Promise<PurchasePointsDecision> =>
+            reservePurchasePoints(claim, { db, marketplace: { order }, profile }, at);
+          await expect(reserve(event)).resolves.toMatchObject({
+            eligible: true,
+            userId: ITEST_ACTOR,
+            candidates: [detail],
+          });
+
+          // Model a historical points grant without enabling the grant writer.
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.reward (id, organization_id, user_id, rule_id, trigger_event,
+              source_reference, points, period_key, occurred_at, granted_at, monetised, credit_amount_minor,
+              journal_id, currency)
+            VALUES (${grantId}, ${buyer}, ${ITEST_ACTOR}, ${detail.ruleId}, 'ORDER_COMPLETED',
+              ${orderId}, ${detail.points}, ${detail.periodKey}, ${at}, ${at}, false, 0, NULL, 'IRR')
+          `;
+          await tx.$executeRaw`
+            UPDATE reward_balance SET total_points = ${detail.points}
+             WHERE organization_id = ${buyer} AND user_id = ${ITEST_ACTOR}
+          `;
+          async function expectOriginalCredit(): Promise<void> {
+            expect(
+              await tx.$queryRaw`
+              SELECT source_reference, event_id, origin, outcome, rule_ids, subject_user_id, occurred_at
+                FROM reward_source_evaluation
+               WHERE organization_id = ${buyer} AND trigger_event = ${source.triggerEvent}
+            `,
+            ).toEqual([
+              {
+                source_reference: orderId,
+                event_id: event.eventId,
+                origin: 'EVENT',
+                outcome: 'EVALUATED',
+                rule_ids: [detail.ruleId],
+                subject_user_id: ITEST_ACTOR,
+                occurred_at: at,
+              },
+            ]);
+            await expect(new PurchaseReservationRepository(tx).read(source)).resolves.toEqual([
+              detail,
+            ]);
+            expect(
+              await tx.$queryRaw`
+              SELECT id, user_id, source_reference, rule_id, points, period_key
+                FROM pg_temp.reward WHERE organization_id = ${buyer}
+              UNION ALL
+              SELECT id, user_id, source_reference, rule_id, points, period_key
+                FROM public.reward WHERE organization_id = ${buyer}
+            `,
+            ).toEqual([
+              {
+                id: grantId,
+                user_id: ITEST_ACTOR,
+                source_reference: orderId,
+                rule_id: detail.ruleId,
+                points: detail.points,
+                period_key: detail.periodKey,
+              },
+            ]);
+            expect(
+              await tx.$queryRaw`
+              SELECT user_id, total_points::bigint AS points, lifetime_credit_minor AS credit
+                FROM reward_balance WHERE organization_id = ${buyer}
+            `,
+            ).toEqual([{ user_id: ITEST_ACTOR, points: 15n, credit: 0n }]);
+            // The grant discharges the reservation. A new purchase must see it only once.
+            const snapshot = await purchaseSnapshotReader(tx)(nextPurchase, ITEST_ACTOR, at);
+            expect(snapshot?.pointsInPeriod(detail.ruleId, detail.periodKey)).toBe(detail.points);
+          }
+          await expectOriginalCredit();
+
+          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+          await tx.$executeRaw`
+            UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
+             WHERE organization_id = ${buyer} AND id = ${transactionId}
+          `;
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+            VALUES (${journalId}, ${buyer}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+          `;
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id,
+              status, gross_minor, commission_minor, net_minor, journal_id)
+            VALUES (${buyer}, ${transactionId}, ${settlementId}, 'APPLIED', 1, 0, 1, ${journalId})
+          `;
+          async function expectPartialImpact(): Promise<void> {
+            expect(
+              await tx.$queryRaw`
+              SELECT journal_id, gross_minor, commission_minor, net_minor FROM settlement_reversal
+               WHERE organization_id = ${buyer} AND transaction_id = ${transactionId}
+                 AND settlement_id = ${settlementId} AND status = 'APPLIED'
+            `,
+            ).toEqual([
+              { journal_id: journalId, gross_minor: 1n, commission_minor: 0n, net_minor: 1n },
+            ]);
+            await expect(
+              readPurchaseReversalImpact(tx, buyer, orderId, settlementId),
+            ).resolves.toEqual({
+              status: 'PARTIALLY_APPLIED',
+              members: [{ userId: ITEST_ACTOR, points: 15n }],
+              awaitingGrants: [],
+            });
+          }
+          await expectPartialImpact();
+          const reissued = { ...event, eventId: id('EVT') };
+          for (const claim of [event, event, reissued, reissued]) {
+            // The legacy gate and the internal purchase handler are separate entry points.
+            const envelope = { ...eventEnvelopeSchema.parse(claim), payload: claim.payload };
+            await expect(consumer.handle(envelope)).resolves.toBe('SKIPPED');
+            order.mockClear();
+            await expect(reserve(claim)).resolves.toEqual({
+              eligible: false,
+              reason: 'SOURCE_UNCONFIRMED',
+            });
+            expect(order).toHaveBeenCalledWith(buyer, orderId);
+            await expectOriginalCredit();
+            await expectPartialImpact();
+          }
+          await expect(
+            readPurchaseReversalImpact(tx, foreign, orderId, settlementId),
+          ).resolves.toBeNull();
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
   });
 
   it('reserves an immutable 15 + 5 under cap 20 without granting points on purchase or replay', async () => {

@@ -209,9 +209,9 @@ describe('purchase settlement reader and composed preview', () => {
       return {
         marketplace,
         tx,
-        reserve: () =>
+        reserve: (claim = event) =>
           runWithContext(principal, () =>
-            reservePurchasePoints(event, { marketplace, db, profile }, after),
+            reservePurchasePoints(claim, { marketplace, db, profile }, after),
           ),
       };
     }
@@ -259,6 +259,25 @@ describe('purchase settlement reader and composed preview', () => {
         ]);
       },
     );
+
+    it('rechecks settlement clearance on redelivery and stops before writing again', async () => {
+      const { reserve, marketplace, tx } = reservationFixture();
+      await expect(reserve()).resolves.toMatchObject({ eligible: true });
+      tx.$executeRaw.mockClear();
+      for (const claim of [event, { ...event, eventId: 'redelivery' }]) {
+        marketplace.order.mockClear();
+        // The obligation still locks, but an applied reversal excludes it from settled evidence.
+        tx.$queryRaw
+          .mockClear()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce([]);
+        await expect(reserve(claim)).resolves.toEqual(unconfirmed);
+        expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+      }
+    });
 
     it('never reports a lost source insert as reserved', async () => {
       const { reserve, tx } = reservationFixture(0n, 0n, 0);
