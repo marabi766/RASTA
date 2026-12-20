@@ -20,6 +20,7 @@ import {
   fetchReturnShipments,
   returnCallerOf,
   returnCommandsFor,
+  sideOf,
 } from '@/server/returns';
 import { actingScope } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
@@ -74,10 +75,14 @@ export default async function ReturnPage({
   );
 
   const result = await fetchReturn(session, id);
+  const orderId =
+    result.kind === 'OK' && RETURN_ORDER_ID_PATTERN.test(result.data.orderId)
+      ? result.data.orderId
+      : null;
   const [order, listed] =
     result.kind === 'OK'
       ? await Promise.all([
-          fetchReturnOrder(session, result.data.orderId),
+          orderId ? fetchReturnOrder(session, orderId) : null,
           fetchReturnShipments(session, id),
         ])
       : [null, null];
@@ -85,29 +90,36 @@ export default async function ReturnPage({
   // are its goods (`isShipmentOfRequest`, PR 336 review 1, finding 1).
   const shipments = result.kind === 'OK' && listed ? assessShipments(result.data, listed) : null;
   const caller = returnCallerOf(session);
+  // Both reads check membership independently. Only join an order to its return
+  // when the two parties agree, and start a fresh list on the caller's side.
+  const verifiedOrder =
+    result.kind === 'OK' &&
+    order?.kind === 'OK' &&
+    order.data.buyerOrganizationId !== order.data.supplierOrganizationId &&
+    order.data.buyerOrganizationId === result.data.buyerOrganizationId &&
+    order.data.supplierOrganizationId === result.data.supplierOrganizationId
+      ? order.data
+      : null;
+  const role = verifiedOrder ? sideOf(caller, verifiedOrder) : null;
+  const canNavigate = moduleEnabled('parts') && canReadReturns(caller.roles);
+  const orderLinks =
+    orderId && role && canNavigate
+      ? {
+          order: pageHref(session, `/orders/${encodeURIComponent(orderId)}`, { role }),
+          returns: pageHref(session, '/returns', { role, orderId }),
+        }
+      : null;
   const refund =
     result.kind === 'OK'
-      ? await readReturnRefund(
-          session,
-          id,
-          result.data,
-          order?.kind === 'OK' ? order.data : null,
-          shipments,
-        )
+      ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments)
       : null;
 
   // readReturnRefund verifies the payer, settlement and return together. Mirror
   // the settlement lookup form so its page rechecks the evidence on every visit.
   const sessionMaxAgeSeconds = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
-  const settlementId = order?.kind === 'OK' ? order.data.economicSettlementId : null;
+  const settlementId = verifiedOrder?.economicSettlementId;
   const settlementHref =
-    refund &&
-    refund.status !== 'UNVERIFIED' &&
-    settlementId &&
-    result.kind === 'OK' &&
-    RETURN_ORDER_ID_PATTERN.test(result.data.orderId) &&
-    moduleEnabled('parts') &&
-    canReadReturns(caller.roles)
+    refund && refund.status !== 'UNVERIFIED' && settlementId && orderId && canNavigate
       ? pageHref(session, `/settlements/${encodeURIComponent(settlementId)}`, {
           lookup: signPayload(
             session,
@@ -119,14 +131,13 @@ export default async function ReturnPage({
         })
       : null;
 
-  const productNames =
-    order?.kind === 'OK'
-      ? new Map(
-          order.data.lines.flatMap((line) =>
-            line.id === null ? [] : [[line.id, line.productName] as const],
-          ),
-        )
-      : null;
+  const productNames = verifiedOrder
+    ? new Map(
+        verifiedOrder.lines.flatMap((line) =>
+          line.id === null ? [] : [[line.id, line.productName] as const],
+        ),
+      )
+    : null;
 
   const offered: OfferedReturnCommand[] =
     result.kind === 'OK'
@@ -159,6 +170,7 @@ export default async function ReturnPage({
       <div className="mt-4">
         <ReturnDetailScreen
           result={result}
+          orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
           settlementHref={settlementHref}
