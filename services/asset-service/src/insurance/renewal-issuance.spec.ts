@@ -152,7 +152,7 @@ describe('fixture renewal issuance', () => {
     expect(renewal).not.toEqual(first);
   });
 
-  it.each([
+  const simulations = [
     [
       'new sale',
       NewSaleIssuanceAdapter,
@@ -163,7 +163,44 @@ describe('fixture renewal issuance', () => {
       },
     ],
     ['renewal', RenewalIssuanceAdapter, command],
-  ] as const)(
+  ] as const;
+
+  it.each(simulations)(
+    'recovers a malformed %s reply only on bound lookup across concurrent retries',
+    async (_, Adapter, input) => {
+      const { insurance, provider, store, dispatch, simulate, lookup, acknowledgements, record } =
+        setup();
+      const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
+      const first = new Adapter(insurance, provider, timeoutMs, store);
+      const cold = new Adapter(insurance, provider, timeoutMs, store);
+      const issue = (adapter = first) => runWithContext(actor, () => adapter.issue(input));
+      const status = (adapter = cold) => runWithContext(actor, () => adapter.status(input));
+      simulate.mockImplementationOnce(async (binding) => ({
+        ...(await dispatch(binding)),
+        reference: 'malformed',
+      }));
+
+      const uncertain = { status: 'UNVERIFIED' };
+      await expect(Promise.all([issue(), issue()])).resolves.toEqual([uncertain, uncertain]);
+      await expect(Promise.all([issue(), issue(cold)])).resolves.toEqual([uncertain, uncertain]);
+      expect(lookup).not.toHaveBeenCalled();
+      const [accepted] = write.mock.calls[0];
+      lookup.mockResolvedValueOnce({ ...accepted, binding: 'other' });
+      await expect(status()).resolves.toEqual(uncertain);
+      await expect(issue()).resolves.toEqual(uncertain);
+      const receipt = { status: 'SIMULATED', reference: `SIM-${accepted.reference}` };
+      await expect(Promise.all([status(), status(first)])).resolves.toEqual([receipt, receipt]);
+      await expect(issue(cold)).resolves.toEqual(receipt);
+      await expect(status()).resolves.toEqual(receipt);
+      expect(lookup.mock.calls).toEqual(Array(3).fill([accepted.binding]));
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each(simulations)(
     'rejects late %s replies even when the timer has not run',
     async (_, Adapter, input) => {
       const { insurance, provider, store, dispatch, simulate, lookup, acknowledgements, record } =
@@ -259,7 +296,7 @@ describe('fixture renewal issuance', () => {
   });
 
   it('blocks a withdrawn offer between review and dispatch', async () => {
-    const { issue, insurance, simulate } = setup();
+    const { issue, status, insurance, simulate, lookup } = setup();
     jest
       .spyOn(insurance, 'compareQuotes')
       .mockResolvedValueOnce({ source: 'FIXTURE', window, offers })
@@ -269,7 +306,10 @@ describe('fixture renewal issuance', () => {
         offers: { ...offers, sampleA: { status: 'UNAVAILABLE' } },
       });
     await expect(issue()).rejects.toMatchObject({ status: 422 });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it('recovers the original lost reply once on explicit status with a replacement provider', async () => {

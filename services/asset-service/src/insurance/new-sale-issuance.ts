@@ -12,6 +12,7 @@ import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
   recheckAccess,
+  unresolvedDispatch,
   type AttemptKey,
   type NewSaleAttemptStore,
   type Simulation,
@@ -124,9 +125,7 @@ export class FixtureNewSaleProvider implements NewSaleProvider {
 }
 
 const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
-// The existing sealed TIMED_OUT state covers any dispatch without a reply.
-// Only an explicit lookup can reconcile it, never another dispatch.
-const missingReply = Object.freeze({ status: 'TIMED_OUT' } as const);
+type Receipt = Extract<Simulation, { status: 'SIMULATED' }>;
 const initialPollMs = 50;
 const maxPollMs = 500;
 
@@ -223,9 +222,9 @@ export abstract class FixtureIssuanceAdapter<
           await this.attempts.finish(request, token, unverified);
           throw error;
         }
-        const outcome = await this.request(request.requestHash, 'simulate');
-        if (await this.attempts.finish(request, token, outcome)) {
-          return outcome.status === 'TIMED_OUT' ? unverified : outcome;
+        const receipt = await this.request(request.requestHash, 'simulate');
+        if (await this.attempts.finish(request, token, receipt ?? unresolvedDispatch)) {
+          return receipt ?? unverified;
         }
       }
       prior = await this.attempts.read(request);
@@ -242,48 +241,37 @@ export abstract class FixtureIssuanceAdapter<
       prior = await this.attempts.read(request);
     }
     if (!prior) return unverified;
-    if (prior.outcome && prior.outcome.status !== 'TIMED_OUT') return prior.outcome;
+    if (prior.outcome && prior.outcome.status !== unresolvedDispatch.status) return prior.outcome;
     if (operation !== 'lookup') return unverified;
 
     // A missing or invalid lookup reply leaves the original claim recoverable.
     await recheckAccess(request);
     const reply = await this.request(request.requestHash, 'lookup');
-    if (reply.status !== 'SIMULATED') return unverified;
+    if (!reply) return unverified;
     if (await this.attempts.finish(request, prior.token, reply)) return reply;
     const winner = await this.attempts.read(request);
     return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
   }
 
-  private async request(
-    binding: string,
-    operation: Operation,
-  ): Promise<Simulation | typeof missingReply> {
+  private async request(binding: string, operation: Operation): Promise<Receipt | null> {
     let timer: NodeJS.Timeout | undefined;
-    let reply: unknown;
     try {
       const deadline = performance.now() + this.timeoutMs;
-      const timeout = new Promise<typeof missingReply>((resolve) => {
-        timer = setTimeout(() => resolve(missingReply), this.timeoutMs);
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), this.timeoutMs);
       });
-      reply = await Promise.race([this.provider[operation](binding), timeout]);
+      const reply = await Promise.race([this.provider[operation](binding), timeout]);
       // A stalled event loop can resume the provider promise before the overdue timer.
-      if (performance.now() >= deadline) return missingReply;
-    } catch {
-      // The provider may have recorded the request before disconnecting.
-      // Never retain or disclose transport error details.
-      return missingReply;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (reply === missingReply) return missingReply;
-    try {
+      if (performance.now() >= deadline) return null;
       const { data } = replySchema.safeParse(reply);
-      if (!data || data.binding !== binding) return unverified;
+      if (!data || data.binding !== binding) return null;
       return Object.freeze({ status: 'SIMULATED', reference: `SIM-${data.reference}` } as const);
     } catch {
-      // Unreadable evidence is an invalid reply, even if validation throws.
-      return unverified;
+      // Transport failures and unreadable replies cannot prove non-acceptance.
+      // Never retain or disclose provider error details.
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

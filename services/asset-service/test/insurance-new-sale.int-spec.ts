@@ -297,12 +297,13 @@ describe('durable fixture issuance', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it('reconciles a lost acknowledgement across clients without redispatch or policy writes', async () => {
+  it.each(['lost', 'malformed'])('reconciles a %s sale reply across clients', async (failure) => {
     const { actor, command, provider, acknowledge, simulate, adapters } = setup();
     const lookup = jest.spyOn(provider, 'lookup');
     let reference: string | undefined;
     simulate.mockImplementationOnce(async (binding) => {
       reference = (await acknowledge(binding)).reference;
+      if (failure === 'malformed') return { source: 'FIXTURE', binding, reference: 'invalid' };
       throw new Error('fixture disconnected after recording');
     });
 
@@ -319,9 +320,15 @@ describe('durable fixture issuance', () => {
           where,
           select: { state: true, responseBody: true },
         });
-      await expect(cold.issue(command)).resolves.toEqual(uncertain);
+      await expect(Promise.all([cold.issue(command), adapters[1].issue(command)])).resolves.toEqual(
+        [uncertain, uncertain],
+      );
       expect(lookup).not.toHaveBeenCalled();
-      lookup.mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'));
+      lookup.mockResolvedValueOnce({
+        source: 'FIXTURE',
+        binding: 'other',
+        reference: randomUUID(),
+      });
       await expect(cold.status(command)).resolves.toEqual(uncertain);
       await expect(attempts()).resolves.toEqual([
         { state: 'COMPLETED', responseBody: { status: 'TIMED_OUT' } },

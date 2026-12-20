@@ -704,8 +704,23 @@ describe('isolated new-sale simulation', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('keeps unreadable dispatch evidence terminal even if the fixture recorded the request', async () => {
-    const { issue, status, simulate, lookup, acknowledge } = setup();
+  it('refuses to replace a recoverable dispatch with a terminal refusal', async () => {
+    const { issue, status, store } = setup('LOSE_REPLY_AFTER_ACCEPTANCE');
+    const claim = jest.spyOn(store, 'claim');
+    const refusal = { status: 'UNVERIFIED' } as const;
+    await expect(issue()).resolves.toEqual(refusal);
+    const [request] = claim.mock.calls[0];
+    await runWithContext(actor, async () => {
+      const saved = await store.read(request);
+      if (!saved) throw new Error('Expected a persisted attempt');
+      await expect(store.finish(request, saved.token, refusal)).resolves.toBe(false);
+    });
+    await expect(status()).resolves.toMatchObject({ status: 'SIMULATED' });
+  });
+
+  it('recovers unreadable dispatch evidence only through a separate bound lookup', async () => {
+    const { issue, status, simulate, lookup, acknowledge, acknowledgements } = setup();
+    const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
     simulate.mockImplementationOnce(async (binding) => ({
       ...(await acknowledge(binding)),
       get reference(): string {
@@ -713,8 +728,14 @@ describe('isolated new-sale simulation', () => {
       },
     }));
     await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
-    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(lookup).not.toHaveBeenCalled();
+    const [accepted] = write.mock.calls[0];
+    await expect(status()).resolves.toEqual({
+      status: 'SIMULATED',
+      reference: `SIM-${accepted.reference}`,
+    });
+    expect(lookup.mock.calls).toEqual([[accepted.binding]]);
     expect(simulate).toHaveBeenCalledTimes(1);
   });
 
@@ -725,7 +746,7 @@ describe('isolated new-sale simulation', () => {
       .mockRejectedValueOnce(new Error('confidential'));
     await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
     await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
-    expect(lookup).not.toHaveBeenCalled();
+    expect(lookup.mock.calls).toEqual(simulate.mock.calls);
     const other = { ...command, idempotencyKey: 'sample-other' };
     await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
     await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
