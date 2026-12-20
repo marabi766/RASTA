@@ -8,6 +8,7 @@ import {
   MAINTENANCE_DUE_RULE,
   ORDER_FULFILLED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
@@ -53,6 +54,7 @@ const RULES = [
   ORDER_FULFILLED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
@@ -65,6 +67,7 @@ const financeEvents = [
   'PAYMENT_REFUND_FAILED',
   'PAYMENT_CAPTURE_UNRECONCILED',
   'PAYMENT_RECONCILIATION_RESOLVED',
+  'PAYMENT_RECONCILIATION_ESCALATED',
 ];
 
 describe('rule catalogue', () => {
@@ -75,6 +78,7 @@ describe('rule catalogue', () => {
       'MAINTENANCE_DUE',
       'ORDER_FULFILLED',
       'PAYMENT_CAPTURE_UNRECONCILED',
+      'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
@@ -113,6 +117,22 @@ describe('rule catalogue', () => {
       expect(rule.recipientRoles.length).toBeGreaterThan(0);
     },
   );
+
+  it.each([
+    ['REFUND', 'بازپرداخت عادی'],
+    ['UNCREDITED_REFUND', 'به کیف پول واریز نشده'],
+  ])('renders %s as a simulated admin warning without confirming funds release', (kind, label) => {
+    const rule = PAYMENT_RECONCILIATION_ESCALATED_RULE;
+    expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN']);
+    expect(rule.contextAllowlist).toEqual(['kind']);
+    expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+    const notice = renderInApp(rule.template, { kind });
+    expect(notice.title).toContain('شبیه‌سازی‌شده');
+    expect(notice.body).toContain(label);
+    expect(notice.body).toContain('به معنی آزاد شدن وجه نیست');
+    expect(notice.actionPath).toBe('/wallet');
+    expect(() => renderInApp(rule.template, { kind: 'constructor' })).toThrow(RenderError);
+  });
 
   it('fails closed on unknown persisted reconciliation codes', () => {
     const rule = PAYMENT_RECONCILIATION_RESOLVED_RULE;
@@ -283,6 +303,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['paymentReconciliationEscalatedPayload', PAYMENT_RECONCILIATION_ESCALATED_RULE],
     ['paymentReconciliationResolvedPayload', PAYMENT_RECONCILIATION_RESOLVED_RULE],
     ['paymentCaptureUnreconciledPayload', PAYMENT_CAPTURE_UNRECONCILED_RULE],
     ['paymentRefundUnreconciledPayload', PAYMENT_REFUND_UNRECONCILED_RULE],

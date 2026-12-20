@@ -196,13 +196,25 @@ describe('notification dedupe window', () => {
       const a = refundEvents('org-a', 'PAY_1');
       const b = refundEvents('org-b', 'PAY_1');
       const c = refundEvents('org-c', 'PAY_1');
-      for (const event of [a.capture, a.declined, a.nextDecline, a.refunded, c.resolved]) {
+      const d = refundEvents('org-d', 'PAY_1');
+      for (const event of [
+        a.capture,
+        a.declined,
+        a.nextDecline,
+        a.refunded,
+        c.resolved,
+        d.escalated,
+        d.refundNotReached,
+        { ...d.escalated, eventId: ulid(), streamSeq: 3 },
+      ]) {
         await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
           'SKIPPED',
         );
       }
+      await expect(consumer.handle(a.escalated, retry)).resolves.toBe('SKIPPED');
+      await expect(consumer.handle(c.uncreditedEscalated, retry)).resolves.toBe('SKIPPED');
       await expect(consumer.handle(c.capture, retry)).resolves.toBe('SKIPPED');
       await consumer.handle(a.pending, retry);
       await consumer.handle(
@@ -238,6 +250,29 @@ describe('notification dedupe window', () => {
           'PENDING',
           null,
           { resolution: 'UNCREDITED_REFUNDED' },
+        ],
+        ['org-d', 'payment.reconciliation-escalated', 'PENDING', null, { kind: 'REFUND' }],
+        [
+          'org-d',
+          'payment.reconciliation-resolved',
+          'PENDING',
+          null,
+          { resolution: 'REFUND_NOT_REACHED' },
+        ],
+        ['org-d', 'payment.reconciliation-escalated', 'PENDING', null, { kind: 'REFUND' }],
+        [
+          'org-a',
+          'payment.reconciliation-escalated',
+          'DISCARDED',
+          'STALE_STREAM_SEQ',
+          { kind: 'REFUND' },
+        ],
+        [
+          'org-c',
+          'payment.reconciliation-escalated',
+          'DISCARDED',
+          'STALE_STREAM_SEQ',
+          { kind: 'UNCREDITED_REFUND' },
         ],
         ['org-c', 'payment.capture-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
         ['org-a', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
@@ -581,6 +616,8 @@ describe('notification dispatch transaction', () => {
   }
 
   it.each([
+    ['escalated', undefined],
+    ['uncreditedEscalated', undefined],
     ['capture', undefined],
     ['declined', undefined],
     ['refunded', undefined],
@@ -1023,6 +1060,7 @@ describe('provincial notification claims', () => {
     'payment.refund-failed',
     'payment.capture-unreconciled',
     'payment.reconciliation-resolved',
+    'payment.reconciliation-escalated',
   ];
   it.each([
     { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys, 'order.fulfilled'] },

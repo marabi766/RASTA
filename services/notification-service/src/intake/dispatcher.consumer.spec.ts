@@ -225,8 +225,9 @@ describe('DispatcherConsumer.handle', () => {
   describe('simulated payment transitions', () => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
-    const { capture, pending, declined, refunded, resolved } = refundEvents('ORG_A', 'PAY_1');
-    it('skips ordinary refunds and no-op reconciliations without creating intents', async () => {
+    const { capture, pending, declined, refunded, resolved, escalated, uncreditedEscalated } =
+      refundEvents('ORG_A', 'PAY_1');
+    it('skips dedicated refund outcomes and no-op reconciliations', async () => {
       const { consumer, ingest } = setup();
       for (const variant of [
         { kind: 'REFUND', marker: 'REFUND_UNKNOWN', resolution: 'REFUNDED' },
@@ -247,11 +248,33 @@ describe('DispatcherConsumer.handle', () => {
         { providerRefund: null },
         { providerRefund: 'DECLINED' },
         { resolution: 'REFUNDED' },
+        { kind: 'REFUND', marker: 'REFUND_UNKNOWN', resolution: 'REFUND_NOT_REACHED' },
+        { resolution: 'REFUND_NOT_REACHED', providerRefund: 'NOT_FOUND' },
         { resolution: 'PRIVATE_INVALID' },
         { resolvedAt: 'PRIVATE_INVALID' },
       ]) {
         await expect(
           consumer.handle({ ...resolved, payload: { ...resolved.payload, ...variant } }, economic),
+        ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expect(logger.lines.join(' ')).not.toContain('PRIVATE');
+    });
+
+    it('rejects invalid escalation evidence without logging the payload', async () => {
+      const { consumer, ingest, logger } = setup();
+      for (const variant of [
+        { kind: 'PRIVATE_INVALID' },
+        { marker: 'PRIVATE_INVALID' },
+        { attempts: -1 },
+        { lastOutcome: 'PRIVATE text' },
+        { escalatedAt: 'PRIVATE_INVALID' },
+      ]) {
+        await expect(
+          consumer.handle(
+            { ...escalated, payload: { ...escalated.payload, ...variant } },
+            economic,
+          ),
         ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
       }
       expect(ingest).not.toHaveBeenCalled();
@@ -264,6 +287,12 @@ describe('DispatcherConsumer.handle', () => {
         'payment.reconciliation-resolved',
         resolved,
         ['USR_PRIVATE', 'REF_PRIVATE', 'CAPTURED_REFUND_UNKNOWN'],
+      ],
+      ['payment.reconciliation-escalated', escalated, ['REFUND_UNKNOWN', 'PROVIDER_UNKNOWN']],
+      [
+        'payment.reconciliation-escalated',
+        uncreditedEscalated,
+        ['CAPTURED_REFUND_UNKNOWN', 'PROVIDER_UNKNOWN'],
       ],
       ['payment.capture-unreconciled', capture, ['CAPTURE_NOT_CREDITED', 'UNKNOWN']],
       ['payment.refund-unreconciled', pending, ['PROVIDER_DECLINED_RELEASE_PENDING']],
@@ -297,7 +326,11 @@ describe('DispatcherConsumer.handle', () => {
           subjectId: event.aggregateId,
         });
         expect(intents[0]!.contextData).toEqual(
-          event === resolved ? { resolution: 'UNCREDITED_REFUNDED' } : {},
+          event === resolved
+            ? { resolution: 'UNCREDITED_REFUNDED' }
+            : event === escalated || event === uncreditedEscalated
+              ? { kind: payload.kind }
+              : {},
         );
         expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
         expect(intents[2]!.dedupeKey).not.toBe(intents[0]!.dedupeKey);
@@ -346,24 +379,31 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
-    it('uses the recorded failure time for legacy declines without stream positions', async () => {
-      const { consumer, ingest } = setup();
-      const { streamSeq: _seq, streamKey: _key, ...legacy } = declined;
-      await consumer.handle(legacy, economic);
-      await consumer.handle({ ...legacy, eventId: ulid() }, retry);
-      await consumer.handle(
-        {
-          ...legacy,
-          eventId: ulid(),
-          payload: { ...legacy.payload, failedAt: '2026-09-17T06:01:00.000Z' },
-        },
-        economic,
-      );
-      const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
-      expect(keys).toHaveLength(3);
-      expect(keys[1]).toBe(keys[0]);
-      expect(keys[2]).not.toBe(keys[0]);
-    });
+    it.each([
+      ['decline', declined, 'failedAt'],
+      ['ordinary escalation', escalated, 'escalatedAt'],
+      ['uncredited escalation', uncreditedEscalated, 'escalatedAt'],
+    ] as const)(
+      'uses the recorded time for a legacy %s without a stream position',
+      async (_, event, field) => {
+        const { consumer, ingest } = setup();
+        const { streamSeq: _seq, streamKey: _key, ...legacy } = event;
+        await consumer.handle(legacy, economic);
+        await consumer.handle({ ...legacy, eventId: ulid() }, retry);
+        await consumer.handle(
+          {
+            ...legacy,
+            eventId: ulid(),
+            payload: { ...legacy.payload, [field]: '2026-09-17T06:01:00.000Z' },
+          },
+          economic,
+        );
+        const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
+        expect(keys).toHaveLength(3);
+        expect(keys[1]).toBe(keys[0]);
+        expect(keys[2]).not.toBe(keys[0]);
+      },
+    );
 
     it('rejects unconfirmed outcomes and invalid attempt times', async () => {
       const { consumer, ingest } = setup();

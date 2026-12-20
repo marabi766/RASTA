@@ -6,6 +6,7 @@ import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
+  PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
   PAYMENT_REFUND_UNRECONCILED_RULE as pending,
   PAYMENT_REFUND_FAILED_RULE as declined,
@@ -62,6 +63,7 @@ describe('in-app deployment scope', () => {
         'payment.refund-failed',
         'payment.capture-unreconciled',
         'payment.reconciliation-resolved',
+        'payment.reconciliation-escalated',
         'order.fulfilled',
       ],
     },
@@ -416,7 +418,7 @@ describe('active refund warnings', () => {
     db.exec(`
       CREATE TABLE notification_intent (
         id PRIMARY KEY, organization_id, source_topic, source_partition_key, subject_type,
-        subject_id, source_stream_seq, occurred_at, rule_key, source_event_name, status
+        subject_id, source_stream_seq, occurred_at, rule_key, source_event_name, status, context_data TEXT
       );
       CREATE TABLE notification_delivery (organization_id, intent_id, user_id, channel, status);
       CREATE TABLE in_app_notification (
@@ -446,7 +448,13 @@ describe('active refund warnings', () => {
 
   function deliver(
     id: string,
-    rule: typeof capture | typeof resolved | typeof pending | typeof declined | typeof refunded,
+    rule:
+      | typeof capture
+      | typeof escalated
+      | typeof resolved
+      | typeof pending
+      | typeof declined
+      | typeof refunded,
     seq: number | null,
     {
       organizationId = actor.organizationId,
@@ -455,9 +463,12 @@ describe('active refund warnings', () => {
       status = 'SENT',
       occurredAt = '2026-09-01',
       channel = 'IN_APP',
+      context = rule === resolved
+        ? { resolution: 'UNCREDITED_REFUNDED' }
+        : ({} as Record<string, string>),
     } = {},
   ): void {
-    db.prepare(`INSERT INTO notification_intent VALUES (?,?,?,?,?,?,?,?,?,?,'DISPATCHED')`).run(
+    db.prepare(`INSERT INTO notification_intent VALUES (?,?,?,?,?,?,?,?,?,?,'DISPATCHED',?)`).run(
       id,
       organizationId,
       rule.topic,
@@ -468,6 +479,7 @@ describe('active refund warnings', () => {
       occurredAt,
       rule.ruleKey,
       rule.eventName,
+      JSON.stringify(context),
     );
     db.prepare('INSERT INTO notification_delivery VALUES (?,?,?,?,?)').run(
       organizationId,
@@ -491,6 +503,31 @@ describe('active refund warnings', () => {
       );
     }
   }
+
+  it.each([
+    ['REFUND', pending, 'REFUND_NOT_REACHED', 'UNCREDITED_REFUNDED'],
+    ['UNCREDITED_REFUND', capture, 'UNCREDITED_REFUNDED', 'REFUND_NOT_REACHED'],
+  ] as const)(
+    'shows one current %s escalation per owner until later matching resolution',
+    async (kind, initial, resolution, unrelated) => {
+      const context = { kind };
+      deliver('initial', initial, 1);
+      deliver('old', escalated, 2, { context });
+      deliver('current', escalated, 3, { context });
+      deliver('other-org', escalated, 4, { context, organizationId: 'ORG_B' });
+      deliver('other-user', escalated, 4, { context, userId: 'USR_B' });
+      deliver('foreign', resolved, 5, { context: { resolution }, organizationId: 'ORG_B' });
+      expect(await inbox.unreadCount(actor, 5)).toBe(1);
+      deliver('unrelated', resolved, 4, { context: { resolution: unrelated } });
+      const page = () => inbox.listPage({ actor, now, limit: 1, ruleKey: escalated.ruleKey });
+      expect(await page()).toEqual({ rows: [{ id: 'current' }], hasMore: false });
+      deliver('terminal', resolved, 6, { context: { resolution } });
+      deliver('late', escalated, 5, { context });
+      expect((await page()).rows).toEqual([]);
+      expect(await inbox.unreadCount(actor, 5)).toBe(2);
+      expect(inbox.enqueue).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [pending, declined],

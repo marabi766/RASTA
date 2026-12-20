@@ -8,6 +8,9 @@ export function refundEvents(
   organizationId: string,
   paymentIntentId: string,
 ): {
+  escalated: PaymentEvent;
+  uncreditedEscalated: PaymentEvent;
+  refundNotReached: PaymentEvent;
   capture: PaymentEvent;
   resolved: PaymentEvent;
   uncreditedDeclined: PaymentEvent;
@@ -56,8 +59,26 @@ export function refundEvents(
     attempts: 1,
     evidenceReference: 'REF_PRIVATE',
   };
+  const escalation = { attempts: 3, lastOutcome: 'PROVIDER_UNKNOWN', escalatedAt: occurredAt };
   const failure = { reason: 'PROVIDER_DECLINED', failedAt: occurredAt };
   return {
+    escalated: event('PAYMENT_RECONCILIATION_ESCALATED', 1, {
+      ...escalation,
+      kind: 'REFUND',
+      marker: 'REFUND_UNKNOWN',
+    }),
+    uncreditedEscalated: event('PAYMENT_RECONCILIATION_ESCALATED', 1, {
+      ...escalation,
+      kind: 'UNCREDITED_REFUND',
+      marker: 'CAPTURED_REFUND_UNKNOWN',
+    }),
+    refundNotReached: event('PAYMENT_RECONCILIATION_RESOLVED', 2, {
+      ...reconciliation,
+      kind: 'REFUND',
+      marker: 'REFUND_UNKNOWN',
+      providerRefund: 'NOT_FOUND',
+      resolution: 'REFUND_NOT_REACHED',
+    }),
     capture: event('PAYMENT_CAPTURE_UNRECONCILED', 1, {
       reason: 'CAPTURE_NOT_CREDITED',
       providerRefund: 'UNKNOWN',
