@@ -1,8 +1,11 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, within, type RenderResult } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
+import TransactionPage from '@/app/transactions/[id]/page';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import { credentialHeaders } from '@/server/session-organization';
 import { BUYER, COMPLETED_ORDER, STRANGER, SUPPLIER } from '@/test/return-fixtures';
@@ -65,11 +68,14 @@ const gateway = jest.mocked(callGateway);
 const heading = 'وضعیت تراکنش';
 const unavailable = 'وضعیت تراکنش قابل تأیید نیست.';
 const finance = () => screen.getByRole('region', { name: heading });
+const transactionLink = 'مشاهدهٔ جزئیات تراکنش و راهنمای اعتراض';
 
 async function visit({
   organizationId = BUYER,
   roles = ['ORGANIZATION_ADMIN'],
   enabled = true,
+  simulated = true,
+  verified = false,
   current = order,
   linked = {},
   record = {},
@@ -77,17 +83,19 @@ async function visit({
   organizationId?: string;
   roles?: string[];
   enabled?: boolean;
+  simulated?: boolean;
+  verified?: boolean;
   current?: typeof COMPLETED_ORDER & {
     economicTransactionId: string;
     economicSettlementId: string | null;
   };
   linked?: Record<string, unknown>;
   record?: Record<string, unknown> | GatewayRequestError;
-} = {}): Promise<void> {
+} = {}): Promise<RenderResult> {
   const accessToken = roles.includes('SYSTEM_ADMIN')
     ? actingAccessToken(organizationId, ['OPERATOR'], { realm_access: { roles } })
     : actingAccessToken(organizationId, roles);
-  jest.mocked(currentSession).mockResolvedValue({
+  const session = {
     subject: 'USR_TEST',
     username: 'test',
     organizationId,
@@ -96,7 +104,9 @@ async function visit({
     refreshToken: 'test-refresh',
     csrfToken: 'test-csrf',
     issuedAt: 1_900_000_000,
-  });
+  };
+  jest.mocked(currentSession).mockResolvedValue(session);
+  const context = pageContext(session);
   jest
     .mocked(provincePageEnabled)
     .mockImplementation((path) => path !== '/transactions' || enabled);
@@ -110,8 +120,7 @@ async function visit({
     }
     if (path.startsWith('/v1/returns?'))
       return { data: { items: [], nextCursor: null }, correlationId };
-    if (path === '/v1/wallets/provider/disclosure')
-      return { data: { simulated: true }, correlationId };
+    if (path === '/v1/wallets/provider/disclosure') return { data: { simulated }, correlationId };
     if (path === `/v1/transactions/${transaction.id}`) {
       if (record instanceof GatewayRequestError) throw record;
       return { data: { ...transaction, ...record }, correlationId };
@@ -120,12 +129,27 @@ async function visit({
   });
   const page = await OrderPage({
     params: Promise.resolve({ id: order.id }),
-    searchParams: Promise.resolve({ transactionId: 'TXN_00000000000000000000000002' }),
+    searchParams: Promise.resolve({
+      [CONTEXT_PARAM]: context,
+      transactionId: 'TXN_00000000000000000000000002',
+    }),
   });
   const { children } = page.props as { children: ReactNode };
-  const { container } = render(<>{children}</>);
-  for (const contents of [JSON.stringify(children), container.innerHTML]) {
-    expect(contents).not.toMatch(/TXN_|STL_|private-reason|private-status/);
+  const view = render(<>{children}</>);
+  const href = `/transactions/${transaction.id}?${CONTEXT_PARAM}=${context}`;
+  if (verified) {
+    const link = within(finance()).getByRole('link', { name: transactionLink });
+    expect(link).toHaveAttribute('href', href);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  } else {
+    expect(view.container.querySelector('a[href^="/transactions/"]')).toBeNull();
+    const panel = screen.queryByRole('region', { name: heading });
+    if (panel) expect(within(panel).queryByRole('link')).toBeNull();
+  }
+  for (const contents of [JSON.stringify(children), view.container.innerHTML]) {
+    expect(verified ? contents.replaceAll(href, '') : contents).not.toMatch(
+      /TXN_|STL_|private-reason|private-status/,
+    );
   }
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
@@ -135,6 +159,7 @@ async function visit({
     });
   }
   expect(callGatewayWrite).not.toHaveBeenCalled();
+  return view;
 }
 
 it.each([
@@ -143,7 +168,7 @@ it.each([
 ])(
   'keeps the completed order separate from %s without asserting a refund amount',
   async (status, label, explanation) => {
-    await visit({ record: { status } });
+    await visit({ verified: true, record: { status } });
     expect(
       within(screen.getByRole('region', { name: 'وضعیت سفارش' })).getByText('تکمیل‌شده'),
     ).toBeVisible();
@@ -152,19 +177,95 @@ it.each([
     expect(finance()).toHaveTextContent(explanation);
     expect(finance()).toHaveTextContent('مبلغ برگشت وجه در این صفحه مشخص نیست.');
     expect(finance()).not.toHaveTextContent(/[0-9۰-۹]|ریال|تومان/);
-    expect(finance().querySelector('a,button,form')).toBeNull();
+    expect(within(finance()).getAllByRole('link')).toHaveLength(1);
+    expect(finance().querySelector('button,form')).toBeNull();
     expect(gateway.mock.calls.map(([r]) => r.path)).toContain(`/v1/transactions/${transaction.id}`);
   },
 );
 
+it('follows a partial reversal to the matching transaction and its order-only dispute workflow', async () => {
+  const view = await visit({ verified: true, record: { status: 'PARTIALLY_REVERSED' } });
+  const link = within(finance()).getByRole<HTMLAnchorElement>('link', { name: transactionLink });
+  const target = new URL(link.href);
+  gateway.mockClear();
+  const page = await TransactionPage({
+    params: Promise.resolve({ id: target.pathname.slice('/transactions/'.length) }),
+    searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+  });
+  const { children } = page.props as { children: ReactNode };
+  view.rerender(<>{children}</>);
+  const reads = gateway.mock.calls.filter(([r]) => r.path === `/v1/transactions/${transaction.id}`);
+  expect(reads.map(([r]) => credentialHeaders(r.credential)['x-organization-id'])).toEqual([BUYER]);
+  expect(screen.getByText(transaction.id)).toBeVisible();
+  expect(screen.getByText('برگشت‌خورده جزئی')).toBeVisible();
+  const dispute = within(screen.getByRole('region', { name: 'اعتراض' }));
+  expect(dispute.getByRole('link', { name: 'رفتن به صفحهٔ سفارش' })).toHaveAttribute(
+    'href',
+    `/orders/${order.id}`,
+  );
+  expect(view.container.querySelector('form')).toBeNull();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('links to the existing order dispute form only when offered', async () => {
+  await visit({
+    verified: true,
+    current: {
+      ...order,
+      status: 'AWAITING_RECEIPT_CONFIRMATION',
+      completedAt: null,
+      receiptConfirmedAt: null,
+      economicSettlementId: null,
+      availableActions: ['RAISE_DISPUTE'],
+    },
+    record: { status: 'HELD', settlement: null, settledAt: null },
+  });
+  const shortcut = within(finance()).getByRole('link', { name: 'رفتن به فرم ثبت اختلاف' });
+  expect(shortcut).toHaveAttribute('href', '#command-RAISE_DISPUTE');
+  expect(document.getElementById('command-RAISE_DISPUTE')?.closest('form')).toBeVisible();
+});
+
+it.each([true, false])(
+  'keeps the resolution shortcut aligned with the money gate (simulated=%s)',
+  async (simulated) => {
+    await visit({
+      roles: ['SYSTEM_ADMIN'],
+      simulated,
+      verified: true,
+      current: {
+        ...order,
+        status: 'DISPUTED',
+        completedAt: null,
+        receiptConfirmedAt: null,
+        economicSettlementId: null,
+        openDisputeId: 'DSP_01JC0000000000000000000000',
+        availableActions: ['RESOLVE_DISPUTE'],
+      },
+      record: { status: 'HELD', settlement: null, settledAt: null },
+    });
+    const shortcut = within(finance()).queryByRole('link', {
+      name: 'رفتن به فرم رسیدگی به اختلاف',
+    });
+    const form = document.getElementById('command-RESOLVE_DISPUTE');
+    if (simulated) {
+      expect(shortcut).toHaveAttribute('href', '#command-RESOLVE_DISPUTE');
+      expect(form?.closest('form')).toBeVisible();
+    } else {
+      expect(shortcut).toBeNull();
+      expect(form).toBeNull();
+    }
+  },
+);
+
 it('also verifies a settled transaction on a legacy order with no business line', async () => {
-  await visit({ record: { businessLine: null, status: 'SETTLED' } });
+  await visit({ verified: true, record: { businessLine: null, status: 'SETTLED' } });
   expect(finance()).toHaveTextContent('تسویه‌شده');
   expect(finance()).not.toHaveTextContent('برگشت');
 });
 
 it('does not present an unproven hold as escrow before completion', async () => {
   await visit({
+    verified: true,
     current: { ...order, status: 'CONFIRMED', completedAt: null, economicSettlementId: null },
     record: { status: 'HELD', settlement: null, settledAt: null, heldProven: false },
   });
@@ -212,6 +313,7 @@ it.each([
   { economicTransactionId: '../private' },
   { supplierOrganizationId: STRANGER },
   { buyerOrganizationId: STRANGER },
+  { currency: 'USD' },
   { status: 'CANCELLED' },
   { id: 'another-order' },
 ])('does not follow a missing or stale reference %j', async (linked) => {

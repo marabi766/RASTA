@@ -1,12 +1,19 @@
 import { presentTransactionStatus } from '@/lib/labels';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { financialReader } from './financial-read';
 import { fetchReturnOrder, type OrderDetail } from './orders';
+import { pageContext } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
 import type { WebSession } from './session';
 import { fetchTransaction } from './transactions';
 
 export type OrderFinance =
-  | { readonly kind: 'VERIFIED'; readonly status: string; readonly label: string }
+  | {
+      readonly kind: 'VERIFIED';
+      readonly status: string;
+      readonly label: string;
+      readonly transactionHref: string;
+    }
   | { readonly kind: 'UNVERIFIED' };
 
 const unverified = { kind: 'UNVERIFIED' } as const;
@@ -61,5 +68,13 @@ export async function readOrderFinance(
   // transaction itself, or its original gross as a reversal amount (ADR-022).
   const label = presentTransactionStatus(transaction);
   if (label === transaction.status) return unverified;
-  return { kind: 'VERIFIED', status: transaction.status, label };
+  // Carry only the acting organization's tag. The transaction ID belongs in
+  // the verified detail path, never in the query or a separate screen field.
+  const query = new URLSearchParams({ [CONTEXT_PARAM]: pageContext(session) });
+  return {
+    kind: 'VERIFIED',
+    status: transaction.status,
+    label,
+    transactionHref: `/transactions/${encodeURIComponent(transaction.id)}?${query}`,
+  };
 }
