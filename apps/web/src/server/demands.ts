@@ -1,3 +1,4 @@
+import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { MAX_WINDOW_HOURS, SHORTFALL_OPTIONS } from '@/lib/aggregation-settings';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
@@ -8,7 +9,12 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { discoveryViews } from './rfq-capability';
 import { compareRfqInstants } from './rfq-instant';
-import { aggregationIdSchema, hasConsistentRfqLink, rfqIdSchema } from './rfq-links';
+import {
+  aggregationIdSchema,
+  discoveryCursorSchema,
+  hasConsistentRfqLink,
+  rfqIdSchema,
+} from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -141,7 +147,27 @@ export const DEMAND_LIST_MAX_PAGES = 5;
 export interface DemandListQuery {
   readonly status?: string;
   readonly cursor?: string;
+  /** From a successful buyer read of the selected window. */
+  readonly aggregation?: Pick<AggregationRecord, 'id' | 'organizationId' | 'productId'>;
 }
+
+const contributionSchema = demandSchema.extend({
+  id: seedIdSchema(ID_PREFIXES.demandRequest),
+  status: z.enum(['SUBMITTED', 'REFERRED', 'LAPSED']),
+  quantity: demandSchema.shape.quantity.max(MAX_QUANTITY),
+  withdrawnAt: z.null(),
+  withdrawReason: z.null(),
+});
+
+const contributionPageSchema = demandPageSchema
+  .extend({
+    items: z.array(contributionSchema).max(DEMANDS_PER_PAGE),
+  })
+  .refine(
+    ({ items, nextCursor }) =>
+      (nextCursor === null || discoveryCursorSchema.safeParse(nextCursor).success) &&
+      new Set(items.map((item) => item.id)).size === items.length,
+  );
 
 export interface DemandPage {
   readonly items: readonly DemandRecord[];
@@ -195,17 +221,31 @@ export async function fetchDemands(
   session: WebSession,
   query: DemandListQuery = {},
 ): Promise<ReadResult<DemandPage>> {
-  const { status } = query;
+  const { status, aggregation } = query;
+  if (
+    aggregation &&
+    (actingOrganizationId(session) !== aggregation.organizationId ||
+      !aggregationIdSchema.safeParse(aggregation.id).success ||
+      !aggregation.productId.trim())
+  )
+    return { kind: 'NOT_FOUND' };
   let cursor = query.cursor ?? null;
   const requested = new Set<string>();
   // Validate the filter and cursor on every page before exposing any rows or continuation.
-  const pageSchema = demandPageSchema.refine(
+  const schema: z.ZodType<DemandPage> = aggregation ? contributionPageSchema : demandPageSchema;
+  const pageSchema = schema.refine(
     ({ items, nextCursor }) =>
       (nextCursor === null || !requested.has(nextCursor)) &&
-      (!status || items.every((item) => item.status === status)),
+      (!status || items.every((item) => item.status === status)) &&
+      (!aggregation ||
+        items.every(
+          (item) =>
+            item.aggregationId === aggregation.id && item.productId === aggregation.productId,
+        )),
   );
   for (let page = 1; ; page += 1) {
     const search = new URLSearchParams({ limit: String(DEMANDS_PER_PAGE) });
+    if (aggregation) search.set('aggregationId', aggregation.id);
     if (status) search.set('status', status);
     if (cursor) {
       requested.add(cursor);
