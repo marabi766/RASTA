@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
@@ -85,6 +85,8 @@ const root = '/v1/rfqs/' + rfq.id;
 const reads = [root, root + '/evaluation', root + '/quotations'];
 const draft = /پیش‌نویس دلیل انتخاب/;
 const review = /بررسی پیشنهاد رتبه/;
+const ceilingLabel = /سقف بودجه برای کل مقدار درخواستی/;
+const ceilingRow = /اختلاف با سقف بودجه/;
 
 beforeEach(() => {
   Object.assign(process.env, {
@@ -107,7 +109,7 @@ function reply(data: unknown): void {
   read.mockResolvedValueOnce({ data, correlationId: 'COR-test' });
 }
 
-function frozen(items = bids): void {
+function frozen(items = bids, tied = false): void {
   reply(rfq);
   reply({
     rfqId: rfq.id,
@@ -116,9 +118,9 @@ function frozen(items = bids): void {
     ownScoring: [],
     rows: items.map(({ quotationId }, index) => ({
       quotationId,
-      rank: index + 1,
-      tied: false,
-      totalScaled: ['10000000', '5000000', '0'][index],
+      rank: tied ? 1 : index + 1,
+      tied,
+      totalScaled: tied ? '10000000' : ['10000000', '5000000', '0'][index],
     })),
   });
   reply({
@@ -159,17 +161,83 @@ function selection(bid: typeof first): Record<string, string> {
   };
 }
 
+function cells(name: RegExp): string[] {
+  return within(screen.getByRole('row', { name }))
+    .getAllByRole('cell')
+    .map((cell) => cell.textContent);
+}
+
+it('compares audited full lots exactly against a Persian ceiling without reordering ranks', async () => {
+  frozen();
+  render(await page());
+  const input = screen.getByRole('textbox', { name: ceilingLabel });
+  expect(screen.queryByRole('row', { name: ceilingRow })).toBeNull();
+  fireEvent.change(input, { target: { value: '۲۲۵' } });
+  expect(cells(ceilingRow)).toEqual([
+    '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۷۵۴ ریال بیشتر از سقف',
+    '۴۵ ریال کمتر از سقف',
+    'برابر با سقف',
+  ]);
+  fireEvent.change(input, { target: { value: '۲۷۰۲۱۵۹۷۷۶۴۲۲۲۹۸۰' } });
+  expect(cells(ceilingRow)[0]).toBe('۱ ریال کمتر از سقف');
+  expect(cells(/رتبه نهایی/)).toEqual(['۱', '۲', '۳']);
+  expect(screen.queryByRole('link', { name: review })).toBeNull();
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual(reads);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('keeps shared ranks and both review links even when only one lot fits', async () => {
+  frozen([first, second], true);
+  render(await page());
+  const links = (): (string | null)[] =>
+    screen.getAllByRole('link', { name: review }).map((link) => link.getAttribute('href'));
+  const original = links();
+  expect(original).toHaveLength(2);
+  fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
+    target: { value: '180' },
+  });
+  expect(cells(ceilingRow)).toEqual(['۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۷۹۹ ریال بیشتر از سقف', 'برابر با سقف']);
+  expect(cells(/رتبه نهایی/)).toEqual(['۱ (مشترک)', '۱ (مشترک)']);
+  expect(links()).toEqual(original);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('removes stale balances on invalid or cleared input and distinguishes zero from blank', async () => {
+  frozen([second, third]);
+  render(await page());
+  const input = screen.getByRole('textbox', { name: ceilingLabel });
+  for (const value of ['-۱', '۱٫۵', '1e3', '۱۲,۳', '9223372036854775808', '1'.repeat(20)]) {
+    fireEvent.change(input, { target: { value: '۰' } });
+    expect(cells(ceilingRow)).toEqual(['۱۸۰ ریال بیشتر از سقف', '۲۲۵ ریال بیشتر از سقف']);
+    fireEvent.change(input, { target: { value } });
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(screen.getByText(/سقف را با حداکثر/).getAttribute('role')).toBe('alert');
+    expect(screen.queryByRole('row', { name: ceilingRow })).toBeNull();
+  }
+  fireEvent.change(input, { target: { value: '9223372036854775807' } });
+  expect(cells(ceilingRow)[0]).toBe('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۶۲۷ ریال کمتر از سقف');
+  fireEvent.change(input, { target: { value: '' } });
+  expect(input.hasAttribute('aria-invalid')).toBe(false);
+  expect(screen.queryByRole('row', { name: ceilingRow })).toBeNull();
+  expect(screen.getAllByRole('link', { name: review })).toHaveLength(2);
+  expect(write).not.toHaveBeenCalled();
+});
+
 it.each([first, second])(
   'opens and explicitly previews only the compared terms for $quotationId',
   async (chosen) => {
     frozen();
     const comparison = render(await page());
+    fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
+      target: { value: '۱۸۰' },
+    });
     fireEvent.change(screen.getByRole('combobox', { name: 'پیشنهاد اول' }), {
       target: { value: second.quotationId },
     });
     fireEvent.change(screen.getByRole('combobox', { name: 'پیشنهاد دوم' }), {
       target: { value: first.quotationId },
     });
+    expect(cells(ceilingRow)).toEqual(['برابر با سقف', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۷۹۹ ریال بیشتر از سقف']);
     const choices = screen.getAllByRole('link', { name: review });
     expect(choices).toHaveLength(2);
     const link = choices.find((item) => item.textContent?.includes(chosen.quotationId));
@@ -273,6 +341,10 @@ it('withholds the draft and preview from a buyer reader even with an issuer link
   frozen([first, second]);
   const comparison = render(await page());
   expect(screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' })).toBeTruthy();
+  fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
+    target: { value: '۱۸۰' },
+  });
+  expect(cells(ceilingRow)[1]).toBe('برابر با سقف');
   expect(screen.queryByRole('link', { name: review })).toBeNull();
   comparison.unmount();
   frozen([first, second]);

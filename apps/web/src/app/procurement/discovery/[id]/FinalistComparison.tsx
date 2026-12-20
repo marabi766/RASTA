@@ -1,7 +1,8 @@
 'use client';
 
+import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { useState } from 'react';
-import { formatMoney } from '@/lib/format';
+import { formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
 import {
   Button,
   ButtonLink,
@@ -20,6 +21,22 @@ interface Finalist {
   total: string;
   difference: string;
   answers: Readonly<Record<string, string>>;
+}
+
+const maxCeilingDigits = MAX_AMOUNT_MINOR.toString().length;
+
+function parseCeiling(value: string): bigint | undefined {
+  if (!value || value.length > maxCeilingDigits) return undefined;
+  const parsed = amountMinorSchema.safeParse(toLatinDigits(value));
+  return parsed.success ? BigInt(parsed.data) : undefined;
+}
+
+function ceilingDifference(ceiling: bigint, total: string): string {
+  const balance = ceiling - BigInt(total);
+  if (balance === 0n) return 'برابر با سقف';
+  return balance > 0n
+    ? `${formatMoney(balance)} کمتر از سقف`
+    : `${formatMoney(-balance)} بیشتر از سقف`;
 }
 
 function TotalDifference({
@@ -58,6 +75,8 @@ export function FinalistComparison({
 }): React.JSX.Element {
   const [firstId, setFirstId] = useState('');
   const [secondId, setSecondId] = useState('');
+  const [ceilingInput, setCeilingInput] = useState('');
+  const ceiling = parseCeiling(ceilingInput);
   const first = finalists.find((bid) => bid.quotationId === firstId);
   const second = finalists.find((bid) => bid.quotationId === secondId);
   const pair = first && second && first !== second ? [first, second] : undefined;
@@ -113,6 +132,27 @@ export function FinalistComparison({
           </Button>
         </fieldset>
       )}
+      <Field
+        label="سقف بودجه برای کل مقدار درخواستی (ریال، اختیاری)"
+        hint="فقط رقم وارد کنید. این سقف فقط برای مقایسه در همین صفحه است و در رتبه‌بندی یا انتخاب برنده اثری ندارد."
+        error={
+          ceilingInput && ceiling === undefined
+            ? `سقف را با حداکثر ${toPersianDigits(String(maxCeilingDigits))} رقم و بدون جداکننده، از صفر تا ${formatMoney(MAX_AMOUNT_MINOR)} وارد کنید.`
+            : undefined
+        }
+      >
+        {(props) => (
+          <input
+            {...props}
+            className={`${controlClassName} max-w-sm`}
+            dir="ltr"
+            inputMode="numeric"
+            autoComplete="off"
+            value={ceilingInput}
+            onChange={(event) => setCeilingInput(event.currentTarget.value)}
+          />
+        )}
+      </Field>
       <div role="status">
         {columns.length === 2 && <TotalDifference first={columns[0]} second={columns[1]} />}
       </div>
@@ -152,6 +192,18 @@ export function FinalistComparison({
                 </td>
               ))}
             </tr>
+            {ceiling !== undefined && (
+              <tr className="border-t border-border">
+                <th scope="row" className={rowHeader}>
+                  اختلاف با سقف بودجه
+                </th>
+                {columns.map(({ quotationId, total }) => (
+                  <td key={quotationId} className="p-3 whitespace-nowrap">
+                    <bdi>{ceilingDifference(ceiling, total)}</bdi>
+                  </td>
+                ))}
+              </tr>
+            )}
             {!pair && (
               <tr className="border-t border-border">
                 <th scope="row" className={rowHeader}>
