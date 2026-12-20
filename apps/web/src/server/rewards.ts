@@ -334,11 +334,14 @@ const originalPosting = z.strictObject({
   originalPoints: z.int().positive().max(maxGrantPoints),
 });
 
+const issuanceLimit = 25;
+const issuancePagePurpose = 'reward-personal-issuance-page';
+
 // The summary verifies the original postings only. It cannot establish a balance.
 const originalOnlyIssuance = z
   .strictObject({
     source: z.literal('FIXTURE'),
-    history: z.array(originalPosting).nonempty(),
+    history: z.array(originalPosting).nonempty().max(issuanceLimit),
     summary: z.strictObject({ originalPoints: z.string() }),
   })
   .refine(({ history, summary }) => {
@@ -352,59 +355,103 @@ const originalOnlyIssuance = z
     return summary.originalPoints === original.toString();
   });
 
-const issuanceHistory = z
-  .strictObject({
-    source: z.literal('FIXTURE'),
-    history: z.array(
+// Bound decimal parsing by the largest sum addressable with safe row indices.
+const totalDigits = String(BigInt(Number.MAX_SAFE_INTEGER) * BigInt(maxGrantPoints)).length;
+const issuanceTotal = z
+  .string()
+  .max(totalDigits, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true });
+const issuanceSummary = z.strictObject({
+  originalPoints: issuanceTotal,
+  compensationPoints: z
+    .string()
+    .max(totalDigits + 1, { abort: true })
+    .regex(/^(0|-[1-9]\d*)$/, { abort: true }),
+  remainingPoints: issuanceTotal,
+});
+const issuanceHistory = z.strictObject({
+  source: z.literal('FIXTURE'),
+  history: z
+    .array(
       originalPosting.extend({
         compensationPoints: z.int().nonpositive(),
         remainingPoints: z.int().nonnegative(),
       }),
-    ),
-    summary: z.strictObject({
-      originalPoints: z.string(),
-      compensationPoints: z.string(),
-      remainingPoints: z.string(),
-    }),
-  })
-  .refine(({ history, summary }) => {
-    const seen = new Set<string>();
-    let original = 0n;
-    let compensation = 0n;
-    for (const { issuanceId, originalPoints, compensationPoints, remainingPoints } of history) {
-      // Revocation offsets the full frozen award, exactly once.
-      if (
-        seen.has(issuanceId) ||
-        (compensationPoints !== 0 && compensationPoints !== -originalPoints) ||
-        remainingPoints !== originalPoints + compensationPoints
-      )
-        return false;
-      seen.add(issuanceId);
-      original += BigInt(originalPoints);
-      compensation += BigInt(compensationPoints);
-    }
-    return (
-      summary.originalPoints === original.toString() &&
-      summary.compensationPoints === compensation.toString() &&
-      summary.remainingPoints === (original + compensation).toString()
-    );
-  });
+    )
+    .max(issuanceLimit),
+  summary: issuanceSummary,
+  nextCursor: issuanceReference.optional(),
+});
 
+const issuancePosition = z.strictObject({
+  cursor: issuanceReference,
+  offset: positiveCount,
+  summary: issuanceSummary,
+  unseenRetained: issuanceTotal,
+  unseenRevoked: issuanceTotal,
+});
+type IssuancePosition = z.infer<typeof issuancePosition>;
 type IssuanceResponse = z.infer<typeof issuanceHistory>;
 export interface IssuanceHistory {
   summary: IssuanceResponse['summary'];
   history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & { recheckRef: string })[];
+  offset?: number;
+  nextPage?: string;
 }
 
-const personalIssuance = z.union([issuanceHistory, originalOnlyIssuance]);
+// Reconcile both kinds of award independently. A later reversal or grant changes
+// the whole-history snapshot, so the reader must restart instead of mixing pages.
+function reconcileIssuance(
+  { history, summary, nextCursor }: IssuanceResponse,
+  previous?: IssuancePosition,
+): IssuancePosition | null | false {
+  const offset = (previous?.offset ?? 0) + history.length;
+  if (!Number.isSafeInteger(offset) || (previous && !history.length)) return false;
+  if (
+    previous &&
+    (previous.summary.originalPoints !== summary.originalPoints ||
+      previous.summary.compensationPoints !== summary.compensationPoints)
+  )
+    return false;
+  const retained = BigInt(summary.remainingPoints);
+  const revoked = -BigInt(summary.compensationPoints);
+  if (retained + revoked !== BigInt(summary.originalPoints)) return false;
+  let unseenRetained = previous ? BigInt(previous.unseenRetained) : retained;
+  let unseenRevoked = previous ? BigInt(previous.unseenRevoked) : revoked;
+  const seen = new Set([previous?.cursor]);
+  for (const { issuanceId, originalPoints, compensationPoints, remainingPoints } of history) {
+    if (
+      seen.has(issuanceId) ||
+      (compensationPoints !== 0 && compensationPoints !== -originalPoints) ||
+      remainingPoints !== originalPoints + compensationPoints
+    )
+      return false;
+    seen.add(issuanceId);
+    unseenRetained -= BigInt(remainingPoints);
+    unseenRevoked += BigInt(compensationPoints);
+  }
+  if (!nextCursor) return unseenRetained === 0n && unseenRevoked === 0n ? null : false;
+  if (
+    history.length !== issuanceLimit ||
+    history.at(-1)?.issuanceId !== nextCursor ||
+    unseenRetained < 0n ||
+    unseenRevoked < 0n ||
+    unseenRetained + unseenRevoked === 0n
+  )
+    return false;
+  return {
+    cursor: nextCursor,
+    offset,
+    summary,
+    unseenRetained: String(unseenRetained),
+    unseenRevoked: String(unseenRevoked),
+  };
+}
+
 type IssuanceRead =
   | ReadResult<IssuanceHistory>
+  | { readonly kind: 'STALE' }
   | { readonly kind: 'ORIGINAL_ONLY'; readonly history: readonly { originalPoints: number }[] };
-
-function isFullIssuance(data: z.infer<typeof personalIssuance>): data is IssuanceResponse {
-  // Both strict schemas require a summary, including for an empty full history.
-  return Object.hasOwn(data.summary, 'compensationPoints');
-}
 
 function issuanceActor(session: WebSession): string | null {
   const owner = rewardOwner(session);
@@ -496,17 +543,65 @@ export async function lookupIssuance(
   };
 }
 
-export async function fetchMyIssuance(session: WebSession): Promise<IssuanceRead | null> {
+export async function fetchMyIssuance(
+  session: WebSession,
+  page?: string | string[],
+): Promise<IssuanceRead | null> {
   const actor = issuanceActor(session);
   if (!actor) return null;
-  const result = await readFromGateway(session, '/v1/rewards/me/issuance', personalIssuance);
+  const secret = webServerEnv().WEB_SESSION_SECRET;
+  const query = new URLSearchParams({ limit: String(issuanceLimit) });
+  let previous: IssuancePosition | undefined;
+  if (page !== undefined) {
+    const link = verifyPayload(session, issuancePagePurpose, page, comparisonReference);
+    const position =
+      link &&
+      open(
+        link.sealed,
+        secret,
+        issuancePosition.extend({
+          actor: z.literal(actor),
+          issuedAt: z.literal(session.issuedAt),
+        }),
+      );
+    if (!position) return { kind: 'STALE' };
+    previous = position;
+    query.set('cursor', position.cursor);
+  }
+  // Keep the gateway correlation ID on any reconciliation failure. This
+  // schema and its continuation are local to this one response.
+  let continuation: IssuancePosition | null = null;
+  const full = issuanceHistory
+    .refine((data) => {
+      const next = reconcileIssuance(data, previous);
+      if (next === false) return false;
+      continuation = next;
+      return true;
+    })
+    .transform((data) => ({ ...data, next: continuation }));
+  const result = await readFromGateway(
+    session,
+    '/v1/rewards/me/issuance?' + query.toString(),
+    previous ? full : z.union([full, originalOnlyIssuance]),
+  );
   if (result.kind !== 'OK') return result;
-  if (!isFullIssuance(result.data)) {
+  if (!('next' in result.data)) {
     return {
       kind: 'ORIGINAL_ONLY',
       history: result.data.history.map(({ originalPoints }) => ({ originalPoints })),
     };
   }
+  const { next, summary } = result.data;
+  const nextPage =
+    next &&
+    signPayload(
+      session,
+      issuancePagePurpose,
+      {
+        sealed: seal({ ...next, actor, issuedAt: session.issuedAt }, secret),
+      },
+      issuanceRecheckSeconds,
+    );
   // Bind before filtering. Equal points and display positions cannot identify an issuance.
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
@@ -516,7 +611,15 @@ export async function fetchMyIssuance(session: WebSession): Promise<IssuanceRead
       recheckRef: issuanceRecheckRef(session, actor, issuanceId),
     }),
   );
-  return { kind: 'OK', data: { summary: result.data.summary, history } };
+  return {
+    kind: 'OK',
+    data: {
+      summary,
+      history,
+      ...(previous && { offset: previous.offset }),
+      ...(nextPage && { nextPage }),
+    },
+  };
 }
 
 // Keep the comparison in this browser view only. Losing access unmounts it, even
@@ -525,7 +628,7 @@ export function issuanceRefresh(
   session: WebSession,
   result: IssuanceRead,
 ): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
-  if (result.kind === 'ORIGINAL_ONLY') return null;
+  if (result.kind === 'ORIGINAL_ONLY' || result.kind === 'STALE') return null;
   const owner = rewardOwner(session);
   if (!owner || !moduleEnabled('insurance') || personalReadDenied(result)) return null;
 

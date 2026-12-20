@@ -5,6 +5,7 @@ import { actingAccessToken } from '@/test/session-token';
 
 export const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
 export const issuanceUrl = rewardsUrl + '/issuance';
+export const issuancePageUrl = issuanceUrl + '?limit=25';
 const userId = 'USR-TEST';
 export const issued = {
   issuanceId: 'private-active',
@@ -73,7 +74,12 @@ export function stubReads(
   const organizationId = sessionOrganization(session);
   request.mockImplementation(async (url) => {
     if (!organizationId) return json({}, { status: 403 });
-    if (String(url) === issuanceUrl) return json(data, { status });
+    if (
+      String(url) === issuanceUrl ||
+      String(url) === issuancePageUrl ||
+      String(url).startsWith(issuancePageUrl + '&cursor=')
+    )
+      return json(data, { status });
     if (String(url) === rewardsUrl) {
       const balance = {
         organizationId,
