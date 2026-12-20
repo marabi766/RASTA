@@ -24,7 +24,7 @@ import {
   kafkaConnection,
   StrictQueryParserInstaller,
 } from '@rasta/nest-common';
-import { outboxShutdownBudgetMs } from '@rasta/config';
+import { loadProvinceProfile, outboxShutdownBudgetMs } from '@rasta/config';
 import { createLogger, setLogContextProvider, type Logger } from '@rasta/logging';
 import {
   outboxAckFencedTotal,
@@ -48,7 +48,7 @@ import { ScanRepository } from './scanning/scan.repository';
 import { ScanWorker } from './scanning/scan.worker';
 import type { MalwareScanner } from './scanning/scanner.port';
 import { HealthController, MetricsController } from './health/health.controller';
-import { ENV, LOGGER, MALWARE_SCANNER, OBJECT_STORAGE } from './tokens';
+import { ENV, LOGGER, MALWARE_SCANNER, OBJECT_STORAGE, PROVINCE_PROFILE } from './tokens';
 import { clamdAddress, loadDocumentEnv, SERVICE_NAME, type DocumentEnv } from './config/env';
 
 /**
@@ -79,6 +79,7 @@ import { clamdAddress, loadDocumentEnv, SERVICE_NAME, type DocumentEnv } from '.
     StrictQueryParserInstaller,
 
     { provide: ENV, useFactory: () => loadDocumentEnv() },
+    { provide: PROVINCE_PROFILE, useFactory: () => loadProvinceProfile() },
 
     {
       provide: LOGGER,

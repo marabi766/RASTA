@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
+import type { ProvinceProfile } from '@rasta/config';
 import {
   AUTH_OPTIONS,
   InternalTokenService,
@@ -60,6 +61,10 @@ import { runtimeUrl } from './helpers';
  */
 
 export const SERVICE_NAME = 'audit-service';
+const TEST_PROVINCE: ProvinceProfile = {
+  provinceId: 'audit-test',
+  modules: ['parts', 'procurement', 'rfq'],
+};
 
 /**
  * The shared secret for service-to-service tokens, minted per run.
@@ -163,6 +168,7 @@ const decodeClaims = (token: string): TestClaims => {
  * worth exercising rather than bypassing.
  */
 function applyEnvironment(maxQueryWindowDays?: number): void {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(TEST_PROVINCE);
   process.env.DATABASE_URL_AUDIT = runtimeUrl();
   process.env.SERVICE_NAME ??= SERVICE_NAME;
   process.env.PORT ??= '3115';
@@ -206,10 +212,9 @@ export interface StartApiOptions {
   maxQueryWindowDays?: number;
 }
 
-export async function startApi(options: StartApiOptions = {}): Promise<ApiHarness> {
-  applyEnvironment(options.maxQueryWindowDays);
-
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+/** Exercise the real startup configuration before app.init() connects to PostgreSQL. */
+export async function compileApiModule(options: StartApiOptions = {}): Promise<TestingModule> {
+  const builder = Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(DomainProjectorConsumer)
     .useValue(inertConsumer)
     .overrideProvider(AuditTrailConsumer)
@@ -248,9 +253,22 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } as any,
       }),
-    })
-    .compile();
+    });
 
+  // The ENV factory runs during compilation. Keep every override local to that
+  // phase, including when validation fails before there is an app to close.
+  const previous = process.env;
+  try {
+    process.env = { ...previous };
+    applyEnvironment(options.maxQueryWindowDays);
+    return await builder.compile();
+  } finally {
+    process.env = previous;
+  }
+}
+
+export async function startApi(options: StartApiOptions = {}): Promise<ApiHarness> {
+  const moduleRef = await compileApiModule(options);
   const app = moduleRef.createNestApplication();
   // Same as `main.ts`: without it every `@Controller({ version: '1' })` route
   // is mounted at a path no client uses and the whole suite would 404 for the

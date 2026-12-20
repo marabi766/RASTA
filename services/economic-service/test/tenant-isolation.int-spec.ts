@@ -6,10 +6,12 @@ import {
   fundWallet,
   newPrisma,
   tenants,
+  testEnv,
   wire,
   type Wiring,
   unanswered,
 } from './helpers';
+import { seedHeldOrder } from './historical-order';
 import type { PrismaService } from '../src/prisma/prisma.service';
 
 /**
@@ -124,16 +126,67 @@ describe('tenant isolation (real database)', () => {
   });
 
   describe('transactions', () => {
-    it('shows a transaction to its payer and its payee, and to nobody else', async () => {
-      const transaction = await asActor({ organizationId: org.a }, () =>
-        wiring.transactions.create({
-          transactionType: 'MARKETPLACE_ORDER',
+    it('excludes retained parts orders from detail, cursors and both sides of a procurement page', async () => {
+      const sourceType = `VISIBILITY_${ulid()}`;
+      const restricted = wire(prisma, testEnv(['procurement', 'rfq'])).transactions;
+      const historical = (
+        transactionType: 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER',
+        occurredAt: string,
+      ): Promise<{ id: string }> =>
+        seedHeldOrder(prisma, {
+          organizationId: org.a,
           counterpartyOrganizationId: org.b,
-          grossAmountMinor: '1000000',
-          currency: 'IRR',
-          holdFunds: true,
-        }),
-      );
+          transactionType,
+          occurredAt: new Date(occurredAt),
+          sourceType,
+          grossAmountMinor: 1_000n,
+        });
+      // One hidden row ahead of the visible item and another in its lookahead.
+      await historical('MARKETPLACE_ORDER', '2026-01-01T00:00:00.000Z');
+      const visible = await historical('PROCUREMENT_ORDER', '2026-01-02T00:00:00.000Z');
+      const hidden = await historical('MARKETPLACE_ORDER', '2026-01-03T00:00:00.000Z');
+
+      for (const organizationId of [org.a, org.b, org.c]) {
+        await asActor({ organizationId }, async () => {
+          const filter = { sourceType, limit: 1, includeIncoming: organizationId !== org.a };
+          const unrelated = organizationId === org.c;
+          if (unrelated) {
+            await expect(restricted.get(visible.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+          } else {
+            await expect(restricted.get(visible.id)).resolves.toMatchObject({
+              id: visible.id,
+              heldProven: true,
+            });
+          }
+          await expect(restricted.get(hidden.id)).rejects.toMatchObject({
+            code: unrelated ? 'NOT_FOUND' : 'FORBIDDEN',
+          });
+          await expect(restricted.list({ ...filter, cursor: hidden.id })).rejects.toMatchObject({
+            code: 'VALIDATION_FAILED',
+          });
+          await expect(restricted.list(filter)).resolves.toMatchObject({
+            items: unrelated ? [] : [{ id: visible.id, heldProven: true }],
+            hasMore: false,
+            nextCursor: null,
+          });
+        });
+      }
+      await expect(
+        asActor({ organizationId: org.a }, () => wiring.transactions.get(hidden.id)),
+      ).resolves.toMatchObject({ id: hidden.id, heldProven: true });
+    });
+
+    const partsOrder = (grossAmountMinor: bigint): Promise<{ id: string }> =>
+      seedHeldOrder(prisma, {
+        organizationId: org.a,
+        counterpartyOrganizationId: org.b,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        grossAmountMinor,
+      });
+
+    it('shows a transaction to its payer and its payee, and to nobody else', async () => {
+      const transaction = await partsOrder(1_000_000n);
 
       // Payer.
       await expect(
@@ -159,26 +212,19 @@ describe('tenant isolation (real database)', () => {
     });
 
     it('shows the payee its incoming transactions, and only its own', async () => {
+      const order = await partsOrder(1_000n);
       const incoming = await asActor({ organizationId: org.b }, () =>
         wiring.transactions.list({ limit: 50, includeIncoming: true }),
       );
 
-      expect(incoming.items.length).toBeGreaterThan(0);
+      expect(incoming.items.map((row) => row.id)).toContain(order.id);
       for (const item of incoming.items) {
         expect([item.organizationId, item.counterpartyOrganizationId]).toContain(org.b);
       }
     });
 
     it('refuses a third organization attempt to move somebody else transaction', async () => {
-      const transaction = await asActor({ organizationId: org.a }, () =>
-        wiring.transactions.create({
-          transactionType: 'MARKETPLACE_ORDER',
-          counterpartyOrganizationId: org.b,
-          grossAmountMinor: '500000',
-          currency: 'IRR',
-          holdFunds: true,
-        }),
-      );
+      const transaction = await partsOrder(500_000n);
 
       await expect(
         asActor({ organizationId: org.c }, () =>
@@ -188,15 +234,7 @@ describe('tenant isolation (real database)', () => {
     });
 
     it('refuses a settlement commanded by an organization that is not the payer', async () => {
-      const transaction = await asActor({ organizationId: org.a }, () =>
-        wiring.transactions.create({
-          transactionType: 'MARKETPLACE_ORDER',
-          counterpartyOrganizationId: org.b,
-          grossAmountMinor: '500000',
-          currency: 'IRR',
-          holdFunds: true,
-        }),
-      );
+      const transaction = await partsOrder(500_000n);
       await asActor({ organizationId: org.a }, () =>
         wiring.transactions.authoriseSettlement(transaction.id),
       );
@@ -214,10 +252,10 @@ describe('tenant isolation (real database)', () => {
   });
 
   describe('governance rules, which the guard cannot scope automatically', () => {
-    it('shows a platform-wide rule to every organization', async () => {
+    it('shows an enabled platform-wide rule to every organization', async () => {
       await asActor({ organizationId: org.a, roles: ['SYSTEM_ADMIN'] }, () =>
         wiring.commissions.createRule({
-          businessLine: 'LOGISTICS',
+          businessLine: 'PARTS',
           rateBasisPoints: 100,
           status: 'ACTIVE',
           label: 'itest-global',
@@ -225,7 +263,7 @@ describe('tenant isolation (real database)', () => {
       );
 
       const seenByB = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ businessLine: 'LOGISTICS' }),
+        wiring.commissions.listRules({ businessLine: 'PARTS' }),
       );
       expect(seenByB.map((rule) => rule.label)).toContain('itest-global');
     });
@@ -245,18 +283,24 @@ describe('tenant isolation (real database)', () => {
         }),
       );
 
+      const disabled = await asActor({ organizationId: org.a }, () =>
+        wiring.commissions.listRules(),
+      );
+      expect(disabled.map((rule) => rule.label)).not.toContain('itest-private-to-a');
+
+      const rfq = wire(prisma, testEnv(['procurement', 'rfq'])).commissions;
       const seenByB = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
+        rfq.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
       );
       expect(seenByB.map((rule) => rule.label)).not.toContain('itest-private-to-a');
       // Nor through the business-line filter (ADR-045).
       const seenByBPerLine = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ businessLine: 'PROCUREMENT' }),
+        rfq.listRules({ businessLine: 'PROCUREMENT' }),
       );
       expect(seenByBPerLine.map((rule) => rule.label)).not.toContain('itest-private-to-a');
 
       const seenByA = await asActor({ organizationId: org.a }, () =>
-        wiring.commissions.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
+        rfq.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
       );
       expect(seenByA.map((rule) => rule.label)).toContain('itest-private-to-a');
     });

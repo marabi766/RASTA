@@ -1,8 +1,10 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE, ORDER_HOLD_DEADLINE } from './helpers';
+import { seedHeldOrder } from './historical-order';
 
 /**
  * The decisions that only happen at the edges.
@@ -41,7 +43,7 @@ describe('economic edge cases', () => {
   }
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
     await fund(asOrg(), '80000000');
     await request(http).get('/v1/wallets/me').set('authorization', asPayee()).expect(200);
@@ -52,18 +54,149 @@ describe('economic edge cases', () => {
     await harness.close();
   });
 
+  describe('grouped purchase order origination with RFQ enabled', () => {
+    const financialState = () =>
+      runUnscoped('compare the two test organizations across each refusal', async () => {
+        const db = harness.prisma.client;
+        const where = { organizationId: { in: [org, payee] } };
+        const orderBy = { id: 'asc' as const };
+        return {
+          wallets: await db.wallet.findMany({
+            where,
+            orderBy,
+            select: {
+              id: true,
+              ledgerBalanceMinor: true,
+              availableBalanceMinor: true,
+              pendingBalanceMinor: true,
+            },
+          }),
+          transactions: await db.transaction.findMany({
+            where,
+            orderBy,
+            select: {
+              id: true,
+              status: true,
+              grossAmountMinor: true,
+              counterpartyOrganizationId: true,
+            },
+          }),
+          holds: await db.walletHold.findMany({
+            where,
+            orderBy,
+            select: { id: true, status: true, amountMinor: true },
+          }),
+          legs: await db.transactionLeg.count({ where }),
+          journals: await db.journal.count({ where }),
+          entries: await db.ledgerEntry.count({ where }),
+          settlements: await db.settlement.count({ where }),
+          commissions: await db.commission.count({ where }),
+          intents: await db.paymentIntent.count({ where }),
+          receipts: await db.idempotencyKey.count({ where }),
+          outbox: await db.outboxMessage.count({ where }),
+        };
+      });
+
+    it.each(['new', 'historical'])(
+      'refuses a %s PO and retries without financial effects',
+      async (scenario) => {
+        const key = id('edge-po');
+        const terms = {
+          transactionType: 'PROCUREMENT_ORDER' as const,
+          businessLine: 'PROCUREMENT' as const,
+          counterpartyOrganizationId: payee,
+          sourceType: 'PURCHASE_ORDER',
+          sourceReference: id('PO'),
+        };
+        const grossAmountMinor = 1_000_000n;
+        if (scenario === 'historical') {
+          await seedHeldOrder(harness.prisma, {
+            ...terms,
+            organizationId: org,
+            grossAmountMinor,
+            idempotencyKey: key,
+          });
+        }
+        const before = await financialState();
+        const token = await internalToken('procurement-service', { organizationId: org });
+        const body = {
+          ...terms,
+          grossAmountMinor: grossAmountMinor.toString(),
+          currency: 'IRR',
+          holdFunds: true,
+        };
+        for (const [retryKey, payload] of [
+          [key, body],
+          [key, body],
+          [key, { ...body, grossAmountMinor: '1' }],
+          [id('edge-po'), body],
+        ] as const) {
+          const denied = await request(http)
+            .post('/v1/transactions')
+            .set('x-internal-token', token)
+            .set('idempotency-key', retryKey)
+            .send(payload)
+            .expect(403);
+          expect(denied.body).toMatchObject({
+            code: 'FORBIDDEN',
+            message: 'Grouped purchase order origination is disabled',
+          });
+          expect(await financialState()).toEqual(before);
+        }
+        const denied = await request(http)
+          .post('/v1/transactions')
+          .set('authorization', asOrg())
+          .set('idempotency-key', key)
+          .send(body)
+          .expect(403);
+        expect(denied.body).toMatchObject({
+          code: 'FORBIDDEN',
+          message: 'Grouped purchase order origination is disabled',
+        });
+        expect(await financialState()).toEqual(before);
+      },
+    );
+  });
+
   // -------------------------------------------------------------------------
   // Commission configuration
   // -------------------------------------------------------------------------
 
   describe('a commission rule', () => {
-    it('accepts a floor, a ceiling, a window and a provenance label', async () => {
+    let rule: request.Response;
+    let capped: request.Response;
+    let floored: request.Response;
+
+    async function settleHistorical(grossAmountMinor: bigint): Promise<request.Response> {
+      const transaction = await seedHeldOrder(harness.prisma, {
+        organizationId: org,
+        counterpartyOrganizationId: payee,
+        transactionType: 'PROCUREMENT_ORDER',
+        businessLine: 'PROCUREMENT',
+        grossAmountMinor,
+      });
+      await request(http)
+        .post(`/v1/transactions/${transaction.id}/authorise-settlement`)
+        .set('authorization', asOrg())
+        .set('idempotency-key', id('edge-auth'))
+        .expect(200);
+
+      return request(http)
+        .post('/v1/settlements')
+        .set('authorization', asOrg())
+        .set('idempotency-key', id('edge-settle'))
+        .send({ transactionId: transaction.id })
+        .expect(201);
+    }
+
+    beforeAll(async () => {
       // From now on: a rule is never backdated (docs/23 D-057), so it starts
       // at the database's present and prices the transactions below.
       const to = new Date(Date.now() + 86_400_000).toISOString();
 
-      const created = await request(http)
+      rule = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -82,17 +215,23 @@ describe('economic edge cases', () => {
         })
         .expect(201);
 
-      expect(created.body.minAmountMinor).toBe('5000');
-      expect(created.body.maxAmountMinor).toBe('20000');
-      expect(created.body.validTo).not.toBeNull();
+      capped = await settleHistorical(1_000_000n);
+      floored = await settleHistorical(20_000n);
+    });
+
+    it('accepts a floor, a ceiling, a window and a provenance label', () => {
+      expect(rule.body.minAmountMinor).toBe('5000');
+      expect(rule.body.maxAmountMinor).toBe('20000');
+      expect(rule.body.validTo).not.toBeNull();
       // Demonstration data must be labelled so a sample rate can never be
       // mistaken for an approved one (ADR-023).
-      expect(created.body.label).toBe('نمونه — نیازمند تصویب');
+      expect(rule.body.label).toBe('نمونه — نیازمند تصویب');
     });
 
     it('is refused when it would close before it opened', async () => {
       const response = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -107,76 +246,22 @@ describe('economic edge cases', () => {
       expect(response.body.code).toBe('BUSINESS_RULE_VIOLATION');
     });
 
-    it('applies its ceiling rather than the raw rate', async () => {
-      // 10% of 1 000 000 is 100 000, well over the 20 000 ceiling configured
-      // above. The ceiling is the number that must be charged.
-      const created = await request(http)
-        .post('/v1/transactions')
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-capped'))
-        .send({
-          transactionType: 'PROCUREMENT_ORDER',
-          businessLine: 'PROCUREMENT',
-          counterpartyOrganizationId: payee,
-          grossAmountMinor: '1000000',
-          currency: 'IRR',
-          holdFunds: true,
-        })
-        .expect(201);
-
-      await request(http)
-        .post(`/v1/transactions/${created.body.id}/authorise-settlement`)
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-capped-auth'))
-        .expect(200);
-
-      const settled = await request(http)
-        .post('/v1/settlements')
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-capped-settle'))
-        .send({ transactionId: created.body.id })
-        .expect(201);
-
-      expect(settled.body.commissionRuleMatched).toBe(true);
-      expect(BigInt(settled.body.commissionAmountMinor)).toBe(20_000n);
-      expect(BigInt(settled.body.netAmountMinor)).toBe(980_000n);
+    it('caps the 100,000 rial commission on a historical order', () => {
+      expect(capped.body.commissionRuleMatched).toBe(true);
+      expect(BigInt(capped.body.commissionAmountMinor)).toBe(20_000n);
+      expect(BigInt(capped.body.netAmountMinor)).toBe(980_000n);
     });
 
-    it('applies its floor when the rate would charge less', async () => {
-      // 10% of 20 000 is 2 000, below the 5 000 floor.
-      const created = await request(http)
-        .post('/v1/transactions')
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-floored'))
-        .send({
-          transactionType: 'PROCUREMENT_ORDER',
-          businessLine: 'PROCUREMENT',
-          counterpartyOrganizationId: payee,
-          grossAmountMinor: '20000',
-          currency: 'IRR',
-          holdFunds: true,
-        })
-        .expect(201);
-
-      await request(http)
-        .post(`/v1/transactions/${created.body.id}/authorise-settlement`)
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-floored-auth'))
-        .expect(200);
-
-      const settled = await request(http)
-        .post('/v1/settlements')
-        .set('authorization', asOrg())
-        .set('idempotency-key', id('edge-floored-settle'))
-        .send({ transactionId: created.body.id })
-        .expect(201);
-
-      expect(BigInt(settled.body.commissionAmountMinor)).toBe(5_000n);
+    it('raises the 2,000 rial commission to the floor on a historical order', () => {
+      expect(floored.body.commissionRuleMatched).toBe(true);
+      expect(BigInt(floored.body.commissionAmountMinor)).toBe(5_000n);
+      expect(BigInt(floored.body.netAmountMinor)).toBe(15_000n);
     });
 
     it('is closed from now on, never repriced, and never deleted', async () => {
       const created = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 100 })
         .expect(201);
@@ -184,6 +269,7 @@ describe('economic edge cases', () => {
 
       const closed = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: inAnHour })
         .expect(200);
@@ -193,6 +279,7 @@ describe('economic edge cases', () => {
       // already charged references this row, so it is never removed.
       const reopened = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: null })
         .expect(200);
@@ -201,6 +288,7 @@ describe('economic edge cases', () => {
       // A close in the past would drop the rule for work it already covered.
       const backdated = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString() })
         .expect(422);
@@ -209,6 +297,7 @@ describe('economic edge cases', () => {
       // The rate is fixed once the rule exists: a new rate is a new rule.
       const repriced = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ rateBasisPoints: 175 })
         .expect(400);
@@ -219,6 +308,7 @@ describe('economic edge cases', () => {
       const before = Date.now();
       const relabelled = await request(http)
         .patch(`/v1/commissions/rules/${created.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE', label: 'بازبینی‌شده' })
         .expect(200);
@@ -233,6 +323,7 @@ describe('economic edge cases', () => {
       // A rule inserted into the past would reprice what occurred there.
       const backdated = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: org,
@@ -248,11 +339,13 @@ describe('economic edge cases', () => {
       // new one may start; ended in its turn, it is past moving.
       const ended = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 90 })
         .expect(201);
       await request(http)
         .patch(`/v1/commissions/rules/${ended.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE' })
         .expect(200);
@@ -261,6 +354,7 @@ describe('economic edge cases', () => {
       // under this one.
       const reopened = await request(http)
         .patch(`/v1/commissions/rules/${ended.body.id}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ validTo: null })
         .expect(422);
@@ -270,18 +364,30 @@ describe('economic edge cases', () => {
     it('answers 404 for a rule that does not exist', async () => {
       await request(http)
         .patch('/v1/commissions/rules/CMR_0000000000000000000000000')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({ status: 'INACTIVE' })
         .expect(404);
     });
 
-    it('lists every rule when no type is named, and pages the charges', async () => {
+    it('lists enabled rules when no type is named', async () => {
+      const partsRule = await request(http)
+        .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
+        .set('authorization', asSystem())
+        .send({ organizationId: org, businessLine: 'PARTS', rateBasisPoints: 100 })
+        .expect(201);
       const all = await request(http)
         .get('/v1/commissions/rules')
         .set('authorization', asOrg())
         .expect(200);
-      expect(all.body.items.length).toBeGreaterThan(0);
+      expect(all.body.items).toContainEqual(expect.objectContaining({ id: partsRule.body.id }));
+      expect(all.body.items).not.toContainEqual(
+        expect.objectContaining({ businessLine: 'LOGISTICS' }),
+      );
+    });
 
+    it('pages the charges', async () => {
       // Two settlements above charged this organization, so there is a second
       // page to reach.
       const first = await request(http)
@@ -297,7 +403,8 @@ describe('economic edge cases', () => {
         .get(`/v1/commissions?limit=1&cursor=${first.body.items[0].id}`)
         .set('authorization', asPayee())
         .expect(200);
-      expect(second.body.items[0]?.id).not.toBe(first.body.items[0].id);
+      expect(second.body.items).toHaveLength(1);
+      expect(second.body.items[0].id).not.toBe(first.body.items[0].id);
     });
   });
 
@@ -372,6 +479,7 @@ describe('economic edge cases', () => {
         const refused = await request(http)
           .patch(`/v1/rewards/rules/${ruleId}`)
           .set('authorization', asSystem())
+          .set('idempotency-key', id('reward-patch'))
           .send(terms)
           .expect(400);
         expect(refused.body.code).toBe('VALIDATION_FAILED');
@@ -380,6 +488,7 @@ describe('economic edge cases', () => {
       const closed = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({
           validTo: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
           status: 'INACTIVE',
@@ -392,6 +501,7 @@ describe('economic edge cases', () => {
       const reopened = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ validTo: null })
         .expect(200);
       expect(reopened.body.validTo).toBeNull();
@@ -399,6 +509,7 @@ describe('economic edge cases', () => {
       const backdated = await request(http)
         .patch(`/v1/rewards/rules/${ruleId}`)
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString() })
         .expect(422);
       expect(backdated.body.code).toBe('BUSINESS_RULE_VIOLATION');
@@ -426,6 +537,7 @@ describe('economic edge cases', () => {
       await request(http)
         .patch('/v1/rewards/rules/RWR_0000000000000000000000000')
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ status: 'INACTIVE' })
         .expect(404);
 
@@ -458,10 +570,16 @@ describe('economic edge cases', () => {
     it('is a 400 on a transaction, and on a commission floor', async () => {
       const transaction = await request(http)
         .post('/v1/transactions')
-        .set('authorization', asOrg())
+        .set(
+          'x-internal-token',
+          await internalToken('marketplace-service', { organizationId: org }),
+        )
         .set('idempotency-key', id('edge-huge-txn'))
         .send({
           transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: id('ORD'),
+
           counterpartyOrganizationId: payee,
           grossAmountMinor: '9'.repeat(30),
           currency: 'IRR',
@@ -471,6 +589,7 @@ describe('economic edge cases', () => {
 
       const rule = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: org,
@@ -611,10 +730,16 @@ describe('economic edge cases', () => {
     it('lets no money out', async () => {
       const response = await request(http)
         .post('/v1/transactions')
-        .set('authorization', `Bearer ${admin(frozen)}`)
+        .set(
+          'x-internal-token',
+          await internalToken('marketplace-service', { organizationId: frozen }),
+        )
         .set('idempotency-key', id('edge-frozen-hold'))
         .send({
-          transactionType: 'LOGISTICS',
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: id('ORD'),
+          holdNotAfter: ORDER_HOLD_DEADLINE,
           counterpartyOrganizationId: payee,
           grossAmountMinor: '1000',
           currency: 'IRR',
@@ -686,10 +811,13 @@ describe('economic edge cases', () => {
 
     const created = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asOrg())
+      .set('x-internal-token', await internalToken('marketplace-service', { organizationId: org }))
       .set('idempotency-key', id('edge-backdated'))
       .send({
-        transactionType: 'MAINTENANCE_SERVICE',
+        transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
+
         counterpartyOrganizationId: payee,
         grossAmountMinor: '2000',
         occurredAt,

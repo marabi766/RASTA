@@ -28,12 +28,24 @@ export const AGGREGATE_OF = {
   AGGREGATION_LAPSED: AGGREGATION_AGGREGATE_TYPE,
   AGGREGATION_CANCELLED: AGGREGATION_AGGREGATE_TYPE,
   AGGREGATION_SETTING_CHANGED: SETTING_AGGREGATE_TYPE,
+  PURCHASE_ORDER_POLICY_CHANGED: 'PurchaseOrderPolicy',
   RFQ_ISSUED: RFQ_AGGREGATE_TYPE,
   RFQ_CLOSED: RFQ_AGGREGATE_TYPE,
   RFQ_CANCELLED: RFQ_AGGREGATE_TYPE,
   QUOTATION_SUBMITTED: RFQ_AGGREGATE_TYPE,
   QUOTATION_REVISED: RFQ_AGGREGATE_TYPE,
   QUOTATION_WITHDRAWN: RFQ_AGGREGATE_TYPE,
+  QUOTATION_ACCESSED: RFQ_AGGREGATE_TYPE,
+  RFQ_ISSUE_DENIED: AGGREGATION_AGGREGATE_TYPE,
+  RFQ_BUYER_ACCESS_DENIED: RFQ_AGGREGATE_TYPE,
+  RFQ_BUYER_LIST_DENIED: 'Organization',
+  RFQ_CANCELLATION_DENIED: RFQ_AGGREGATE_TYPE,
+  RFQ_OPENING: RFQ_AGGREGATE_TYPE,
+  RFQ_QUALIFICATION: RFQ_AGGREGATE_TYPE,
+  RFQ_SCORING: RFQ_AGGREGATE_TYPE,
+  QUOTATIONS_EVALUATED: RFQ_AGGREGATE_TYPE,
+  RFQ_EVALUATION_DENIED: RFQ_AGGREGATE_TYPE,
+  QUOTATIONS_OPENED: RFQ_AGGREGATE_TYPE,
 } as const satisfies Record<ProcurementEventName, string>;
 
 /** The events keyed by the RFQ they concern (ADR-070 § 9: an RFQ and its quotations are one stream). */
@@ -44,6 +56,15 @@ const RFQ_KEYED: ReadonlySet<ProcurementEventName> = new Set([
   'QUOTATION_SUBMITTED',
   'QUOTATION_REVISED',
   'QUOTATION_WITHDRAWN',
+  'QUOTATION_ACCESSED',
+  'RFQ_BUYER_ACCESS_DENIED',
+  'RFQ_CANCELLATION_DENIED',
+  'RFQ_OPENING',
+  'RFQ_QUALIFICATION',
+  'RFQ_SCORING',
+  'QUOTATIONS_EVALUATED',
+  'RFQ_EVALUATION_DENIED',
+  'QUOTATIONS_OPENED',
 ]);
 
 export interface PartitionDecision {
@@ -68,15 +89,21 @@ export function resolvePartitionKey(
         '(docs/07 § 7.7, ADR-070 § 9)',
     };
   }
-  if (eventName === 'AGGREGATION_SETTING_CHANGED') {
+  if (
+    eventName === 'PURCHASE_ORDER_POLICY_CHANGED' ||
+    eventName === 'AGGREGATION_SETTING_CHANGED' ||
+    eventName === 'RFQ_BUYER_LIST_DENIED'
+  ) {
     if (!payload.organizationId) {
       throw new Error(`${eventName} carries no organizationId to partition by`);
     }
     return {
       key: payload.organizationId,
       reason:
-        `${eventName} is keyed by the organization whose settings it versions: its versions are ` +
-        'one stream, in order (docs/07 § 7.7)',
+        eventName === 'RFQ_BUYER_LIST_DENIED'
+          ? 'A denied list is scoped to the buyer organization.'
+          : `${eventName} is keyed by the organization it concerns: its versions are ` +
+            'one stream, in order (docs/07 § 7.7)',
     };
   }
   if (!payload.aggregationId) {

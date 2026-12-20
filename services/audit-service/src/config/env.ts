@@ -14,6 +14,8 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  type ProvinceProfile,
 } from '@rasta/config';
 import {
   DEFAULT_MAX_QUERY_WINDOW_DAYS,
@@ -198,7 +200,7 @@ export const auditEnvSchema = baseEnvSchema
 
 export const AUDIT_ENV_MESSAGES = seal();
 
-export type AuditEnv = z.infer<typeof auditEnvSchema>;
+export type AuditEnv = z.infer<typeof auditEnvSchema> & { readonly profile: ProvinceProfile };
 
 /**
  * Loads and validates the environment, once, at startup.
@@ -220,8 +222,9 @@ export function loadAuditEnv(source: NodeJS.ProcessEnv = process.env): AuditEnv 
         'migrator role, which owns schema audit (ADR-053 § 6).',
     );
   }
+  const profile = loadProvinceProfile(source);
   return loadEnv(
-    auditEnvSchema,
+    auditEnvSchema.transform((env) => ({ ...env, profile })),
     {
       ...source,
       SERVICE_NAME: source.SERVICE_NAME ?? SERVICE_NAME,

@@ -10,7 +10,7 @@ import {
 } from '@/lib/organization-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { platformCredential, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -64,12 +64,59 @@ export async function fetchOrganization(
     });
 
     const parsed = organizationSchema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    // The profile also populates editable fields, even when the top bar hides a stale name.
+    if (!parsed.success || parsed.data.id !== organizationId) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
       if (error.status === 404) return { kind: 'NOT_FOUND' };
+      return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+    }
+    throw error;
+  }
+}
+
+const directorySchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      metadata: z
+        .object({
+          directoryOffice: z.string().optional(),
+          directoryCounty: z.string().optional(),
+          directorySource: z
+            .string()
+            .url()
+            .refine((url) => url.startsWith('https://'))
+            .optional(),
+        })
+        .optional(),
+    }),
+  ),
+});
+
+type DirectoryEntry = z.infer<typeof directorySchema>['items'][number];
+
+export async function fetchOrganizationDirectory(
+  session: WebSession,
+): Promise<ReadResult<DirectoryEntry[]>> {
+  try {
+    const response = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path: '/v1/organizations?limit=100',
+      credential: platformCredential(session),
+    });
+    const parsed = directorySchema.safeParse(response.data);
+    return parsed.success
+      ? { kind: 'OK', data: parsed.data.items }
+      : { kind: 'MALFORMED', correlationId: response.correlationId };
+  } catch (error) {
+    if (error instanceof GatewayRequestError) {
+      if (error.status === 403) return { kind: 'FORBIDDEN' };
       return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
     }
     throw error;

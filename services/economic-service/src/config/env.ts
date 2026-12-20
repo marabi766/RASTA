@@ -9,6 +9,10 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  provinceServices,
+  type ProvinceModule,
+  type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
 } from '@rasta/config';
@@ -232,17 +236,10 @@ export const economicEnvSchema = baseEnvSchema
       z.union([z.undefined(), booleanEnv(false)]),
     ),
 
-    /**
-     * The services that own the facts this service makes money from (ADR-061 § 4).
-     *
-     * Required, with no default. Without them, the settlement consumer cannot
-     * confirm an approval, so it could never record an obligation. That is
-     * better found at boot than as a DLQ full of good events.
-     */
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema,
-    FLEET_SERVICE_URL: serviceUrlSchema,
-    /** The owner of an approved contract statement (ADR-068 § 6 (2)); required for the same reason. */
-    CONTRACT_SERVICE_URL: serviceUrlSchema,
+    // Only selected owners must be reachable for confirmation (ADR-061 § 4).
+    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
+    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
+    CONTRACT_SERVICE_URL: serviceUrlSchema.optional(),
 
     /**
      * The business line a contract statement's obligation is recorded under
@@ -369,16 +366,39 @@ export const ECONOMIC_ENV_MESSAGES = seal();
 /** The settings as the schema parses them, before `loadEconomicEnv` resolves the defaults it alone can. */
 export type EconomicEnvInput = z.infer<typeof economicEnvSchema>;
 
-export type EconomicEnv = Omit<EconomicEnvInput, 'ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE'> & {
+/** The profile is validated once by loadProvinceProfile, outside the scalar settings schema. */
+type ResolvedEconomicSettings = {
+  readonly RASTA_PROVINCE_PROFILE: ProvinceProfile;
   /** Resolved: never unset once loaded (`settlementRequiresCommissionRule`). */
   ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: boolean;
 };
 
+export type EconomicEnv = Omit<EconomicEnvInput, keyof ResolvedEconomicSettings> &
+  ResolvedEconomicSettings;
+
+/** HTTP and background work share the selection validated at startup. */
+export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule): boolean {
+  return profile.modules.includes(module);
+}
+
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
+  const profile = loadProvinceProfile(source);
+  const services = provinceServices(profile);
+  // Excluded owners leave no key in the deployment snapshot. A selected
+  // owner must supply a valid URL before any consumer can start (ADR-061).
+  const settings = { ...source };
+  for (const [owner, key] of [
+    ['maintenance', 'MAINTENANCE_SERVICE_URL'],
+    ['fleet', 'FLEET_SERVICE_URL'],
+    ['contract', 'CONTRACT_SERVICE_URL'],
+  ] as const) {
+    if (services.has(owner)) settings[key] ??= '';
+    else delete settings[key];
+  }
   const env = loadEnv(
     economicEnvSchema,
     {
-      ...source,
+      ...settings,
       SERVICE_NAME: source.SERVICE_NAME ?? 'economic-service',
       PORT: source.PORT ?? source.PORT_ECONOMIC ?? '3112',
       DATABASE_URL: source.DATABASE_URL ?? source.DATABASE_URL_ECONOMIC,
@@ -391,6 +411,7 @@ export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): Econom
   assertFourEyesOptOut(source, env);
   return {
     ...env,
+    RASTA_PROVINCE_PROFILE: profile,
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: settlementRequiresCommissionRule(source, env),
   };
 }

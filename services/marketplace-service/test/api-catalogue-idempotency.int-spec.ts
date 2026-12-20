@@ -1,7 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
-import { apiKey, apiTenant, startApi, supplier, type ApiHarness } from './api-helpers';
+import { MARKETPLACE_EVENTS } from '../src/events/events';
+import { apiKey, apiTenant, buyer, startApi, supplier, type ApiHarness } from './api-helpers';
 import { cleanup } from './helpers';
 
 /**
@@ -19,14 +20,16 @@ describe('catalogue writes are idempotent (real database)', () => {
   let http: Server;
 
   const supplierOrg = apiTenant('CAT-IDEM');
+  const buyerOrg = apiTenant('CAT-IDEM-BUY');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [supplierOrg]);
+    if (!harness) return;
+    await cleanup(harness.prisma, [supplierOrg, buyerOrg]);
     await harness.close();
   });
 
@@ -78,15 +81,19 @@ describe('catalogue writes are idempotent (real database)', () => {
       ),
     offersOn: (productId: string) =>
       runUnscoped('the suite counts offers on a product', () =>
-        harness.prisma.client.offer.count({ where: { productId } }),
+        harness.prisma.client.offer.count({ where: { organizationId: supplierOrg, productId } }),
       ),
     eventsFor: (aggregateId: string) =>
       runUnscoped('the suite counts the events one aggregate wrote', () =>
-        harness.prisma.client.outboxMessage.count({ where: { aggregateId } }),
+        harness.prisma.client.outboxMessage.count({
+          where: { organizationId: supplierOrg, aggregateId },
+        }),
       ),
     priceVersions: (offerId: string) =>
       runUnscoped('the suite counts the price history of an offer', () =>
-        harness.prisma.client.offerPriceHistory.count({ where: { offerId } }),
+        harness.prisma.client.offerPriceHistory.count({
+          where: { organizationId: supplierOrg, offerId },
+        }),
       ),
   };
 
@@ -191,45 +198,270 @@ describe('catalogue writes are idempotent (real database)', () => {
   });
 
   describe('PATCH /v1/offers/{id}', () => {
-    async function newOffer(): Promise<string> {
+    async function newOffer(): Promise<{ id: string; revision: string }> {
       const productId = await newProduct();
       const response = await postOffer(offerBody(productId), apiKey('idem-patch-offer')).expect(
         201,
       );
-      return response.body.id as string;
+      return { id: response.body.id as string, revision: response.body.revision as string };
     }
 
     it('refuses a request with no Idempotency-Key with 400, and changes nothing', async () => {
-      const offerId = await newOffer();
-      const response = await patchOffer(offerId, { unitPriceMinor: '300000' }).expect(400);
+      const { id: offerId, revision } = await newOffer();
+      const response = await patchOffer(offerId, {
+        unitPriceMinor: '300000',
+        expectedVersion: 1,
+        expectedRevision: revision,
+      }).expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
       expect(await count.priceVersions(offerId)).toBe(1);
     });
 
-    it('replays the same key and body: one repricing, one version', async () => {
-      const offerId = await newOffer();
+    it('replays a committed price edit but rejects a fresh stale edit after the price returns', async () => {
+      const { id, revision } = await newOffer();
       const key = apiKey('idem-patch-replay');
-
-      const first = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-      const replay = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-
+      const body = { unitPriceMinor: '300000', expectedVersion: 1, expectedRevision: revision };
+      await patchOffer(
+        id,
+        { unitPriceMinor: body.unitPriceMinor, expectedRevision: revision },
+        apiKey('missing-version'),
+      ).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
       expect(first.body.version).toBe(2);
+      const restored = await patchOffer(
+        id,
+        { unitPriceMinor: '250000', expectedVersion: 2, expectedRevision: first.body.revision },
+        apiKey('restore'),
+      ).expect(200);
+      expect(restored.body.version).toBe(3);
+      const stale = await patchOffer(id, body, apiKey('stale-price')).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' }),
+      ]);
+      const replay = await patchOffer(id, body, key).expect(200);
       expect(replay.body).toEqual(first.body);
-      expect(await count.priceVersions(offerId)).toBe(2);
+      const reused = await patchOffer(id, { ...body, expectedVersion: 3 }, key).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const changedRevision = await patchOffer(
+        id,
+        { ...body, expectedRevision: restored.body.revision },
+        key,
+      ).expect(409);
+      expect(changedRevision.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(await count.priceVersions(id)).toBe(3);
+      expect(await count.eventsFor(id)).toBe(3);
+    });
+
+    it('hides only the reviewed listing once and keeps a fresh republication live on retry', async () => {
+      const productId = await newProduct();
+      const created = await postOffer(
+        offerBody(productId, { publish: false }),
+        apiKey('draft'),
+      ).expect(201);
+      const id = created.body.id as string;
+      const publish = (expectedRevision: string) =>
+        patchOffer(id, { status: 'PUBLISHED', expectedRevision }, apiKey('publish')).expect(200);
+      const live = await publish(created.body.revision);
+
+      async function expectListing(visible: boolean, events: number): Promise<void> {
+        const page = await request(http)
+          .get(`/v1/products/${productId}/offers`)
+          .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+          .expect(200);
+        expect(page.body.items).toEqual(
+          visible
+            ? [
+                expect.objectContaining({
+                  id,
+                  status: 'PUBLISHED',
+                  unitPriceMinor: '250000',
+                  supplierQualification: 'QUALIFIED',
+                }),
+              ]
+            : [],
+        );
+        if (visible) expect(page.body.items[0]).not.toHaveProperty('revision');
+        expect(await count.eventsFor(id)).toBe(events);
+      }
+
+      await expectListing(true, 2);
+      const missing = await patchOffer(id, { status: 'DRAFT' }, apiKey('missing')).expect(400);
+      expect(missing.body.code).toBe('VALIDATION_FAILED');
+      await expectListing(true, 2);
+      const stale = await patchOffer(
+        id,
+        { status: 'DRAFT', expectedRevision: created.body.revision },
+        apiKey('stale'),
+      ).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ path: 'expectedRevision', code: 'OFFER_REVISION_STALE' }),
+      ]);
+      await expectListing(true, 2);
+
+      const hide = { status: 'DRAFT', expectedRevision: live.body.revision };
+      const key = apiKey('hide');
+      await request(http)
+        .patch(`/v1/offers/${id}`)
+        .set('authorization', `Bearer ${supplier(buyerOrg)}`)
+        .set('idempotency-key', key)
+        .send(hide)
+        .expect(404);
+      await expectListing(true, 2);
+
+      const hidden = await patchOffer(id, hide, key).expect(200);
+      expect(hidden.body).toMatchObject({ status: 'DRAFT', version: live.body.version });
+      expect(hidden.body.revision).not.toBe(live.body.revision);
+      await expectListing(false, 3);
+      const replay = await patchOffer(id, hide, key).expect(200);
+      expect(replay.body).toEqual(hidden.body);
+      await patchOffer(id, hide, apiKey('stale-noop')).expect(409);
+      await expectListing(false, 3);
+
+      await publish(hidden.body.revision);
+      await expectListing(true, 4);
+      const lateRetry = await patchOffer(id, hide, key).expect(200);
+      expect(lateRetry.body).toEqual(hidden.body);
+      await patchOffer(id, hide, apiKey('old-listing')).expect(409);
+      await expectListing(true, 4);
+      expect(await count.priceVersions(id)).toBe(1);
+      const updates = await runUnscoped('verify the single return to draft', () =>
+        harness.prisma.client.outboxMessage.findMany({
+          where: {
+            organizationId: supplierOrg,
+            aggregateId: id,
+            eventName: MARKETPLACE_EVENTS.OFFER_UPDATED,
+          },
+          select: { payload: true },
+        }),
+      );
+      expect(updates).toMatchObject([
+        {
+          payload: {
+            tenantId: supplierOrg,
+            payload: { previousStatus: 'PUBLISHED', status: 'DRAFT', changedFields: ['status'] },
+          },
+        },
+      ]);
+    });
+
+    it('requires a fresh draft and replays its committed publication without undoing withdrawal', async () => {
+      const productId = await newProduct();
+      const created = await postOffer(
+        offerBody(productId, { publish: false, unitPriceMinor: '100' }),
+        apiKey('draft'),
+      ).expect(201);
+      const id = created.body.id as string;
+      const publish = { status: 'PUBLISHED' };
+      await patchOffer(id, publish, apiKey('missing-revision')).expect(400);
+      const repriceKey = apiKey('reprice');
+      const reprice = {
+        unitPriceMinor: '900',
+        expectedVersion: 1,
+        expectedRevision: created.body.revision,
+      };
+      const changed = await patchOffer(id, reprice, repriceKey).expect(200);
+      const stale = await patchOffer(
+        id,
+        { ...publish, expectedRevision: created.body.revision },
+        apiKey('old-draft'),
+      ).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      expect(await count.eventsFor(id)).toBe(2);
+
+      const body = { ...publish, expectedRevision: changed.body.revision };
+      const key = apiKey('publish');
+      const first = await patchOffer(id, body, key).expect(200);
+      expect(first.body).toMatchObject({
+        status: 'PUBLISHED',
+        unitPriceMinor: '900',
+        version: changed.body.version,
+      });
+      const draftEdit = await patchOffer(
+        id,
+        {
+          unitPriceMinor: '1',
+          expectedVersion: changed.body.version,
+          expectedRevision: changed.body.revision,
+        },
+        apiKey('draft-edit'),
+      ).expect(409);
+      expect(draftEdit.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      const replayEdit = await patchOffer(id, reprice, repriceKey).expect(200);
+      expect(replayEdit.body).toEqual(changed.body);
+      expect(await count.eventsFor(id)).toBe(3);
+      expect(await count.priceVersions(id)).toBe(2);
+      const withdrawn = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('withdraw')).expect(
+        200,
+      );
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      await patchOffer(
+        id,
+        { ...publish, expectedRevision: withdrawn.body.revision },
+        apiKey('republish'),
+      ).expect(409);
+      const current = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('noop')).expect(200);
+      expect(current.body).toEqual(withdrawn.body);
+      expect(await count.eventsFor(id)).toBe(4);
+      expect(await count.priceVersions(id)).toBe(2);
+    });
+
+    it('replays a stock edit without overwriting a later edit or accepting a changed revision', async () => {
+      const { id, revision } = await newOffer();
+      const key = apiKey('stock-replay');
+      const body = { availableQuantity: 5, expectedRevision: revision };
+      await patchOffer(id, { availableQuantity: 0 }, apiKey('missing-revision')).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
+      const later = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: first.body.revision },
+        apiKey('later'),
+      ).expect(200);
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      const reused = await patchOffer(
+        id,
+        { ...body, expectedRevision: later.body.revision },
+        key,
+      ).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const stale = await patchOffer(id, body, apiKey('stale')).expect(409);
+      expect(stale.body).toMatchObject({
+        code: 'CONFLICT',
+        details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+      });
+      expect(stale.headers['retry-after']).toBeUndefined();
+      const current = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: later.body.revision },
+        apiKey('unchanged'),
+      ).expect(200);
+      expect(current.body).toEqual(later.body);
+      expect(await count.priceVersions(id)).toBe(1);
     });
 
     it('refuses the same key on another offer with 409 IDEMPOTENCY_KEY_REUSED, rather than replaying', async () => {
-      const mine = await newOffer();
-      const other = await newOffer();
+      const { id: mine, revision } = await newOffer();
+      const { id: other } = await newOffer();
       const key = apiKey('idem-patch-target');
-      await patchOffer(mine, { availableQuantity: 5 }, key).expect(200);
+      await patchOffer(mine, { availableQuantity: 5, expectedRevision: revision }, key).expect(200);
 
-      const response = await patchOffer(other, { availableQuantity: 5 }, key).expect(409);
+      const response = await patchOffer(
+        other,
+        { availableQuantity: 5, expectedRevision: revision },
+        key,
+      ).expect(409);
 
       expect(response.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
       const untouched = await runUnscoped('the suite reads the other offer', () =>
-        harness.prisma.client.offer.findUnique({ where: { id: other } }),
+        harness.prisma.client.offer.findUnique({
+          where: { organizationId: supplierOrg, id: other },
+        }),
       );
       expect(untouched?.availableQuantity).toBe(20);
     });

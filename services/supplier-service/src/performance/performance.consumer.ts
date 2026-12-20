@@ -1,3 +1,4 @@
+import type { ProvinceService } from '@rasta/config';
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
 import {
   createSystemContext,
@@ -11,7 +12,7 @@ import {
   type OutboxStopOptions,
 } from '@rasta/nest-common';
 import type { Logger } from '@rasta/logging';
-import { SERVICE_NAME, type SupplierEnv } from '../config/env';
+import { brokerConnectionIsAuthenticated, SERVICE_NAME, type SupplierEnv } from '../config/env';
 import { performanceFactsTotal } from '../observability/metrics';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ConcludedOutcomeRepository } from './concluded-outcome.repository';
@@ -32,21 +33,24 @@ export type EventConsumerFactory = (handler: EventHandler) => EventConsumer;
 
 /** Logged at startup while the consumer is off — which is the default. */
 export const PERFORMANCE_CONSUMER_DISABLED =
-  'Performance consumer not started: SUPPLIER_PERFORMANCE_CONSUMER_ENABLED is false (the default). ' +
-  'It records append-only facts in the tenant a marketplace event names; enabling it is a ' +
-  'deployment decision, allowed only over this service’s own SASL credential and TLS to a broker ' +
-  'that enforces per-topic ACLs (ADR-061 § 3, RUN-006; docs/23 D-036).';
+  'Performance consumer not started. It requires marketplace in the province profile, ' +
+  'SUPPLIER_PERFORMANCE_CONSUMER_ENABLED=true and this service’s own SASL credential over TLS ' +
+  'with per-topic ACLs (ADR-061 § 3, RUN-006, docs/23 D-036).';
 
 /**
- * The broker-facing half, or `null` — no subscription at all — unless the flag
- * is on. `loadSupplierEnv` has already refused the flag without an
- * authenticated broker, so reaching `build` means both held.
+ * loadSupplierEnv refuses an unauthenticated opt-in at startup. Check again
+ * here so an injected environment cannot bypass that restriction.
  */
 export function performanceConsumerFactory(
-  env: Pick<SupplierEnv, 'SUPPLIER_PERFORMANCE_CONSUMER_ENABLED'>,
+  env: SupplierEnv,
+  services: ReadonlySet<ProvinceService>,
   build: EventConsumerFactory,
 ): EventConsumerFactory | null {
-  return env.SUPPLIER_PERFORMANCE_CONSUMER_ENABLED ? build : null;
+  return services.has('marketplace') &&
+    env.SUPPLIER_PERFORMANCE_CONSUMER_ENABLED &&
+    brokerConnectionIsAuthenticated(env)
+    ? build
+    : null;
 }
 
 /**
@@ -93,6 +97,7 @@ export function performanceConsumerFactory(
  */
 export class PerformanceConsumer {
   private consumer?: EventConsumer;
+  private startup?: Promise<void>;
 
   constructor(
     private readonly consumerFactory: EventConsumerFactory | null,
@@ -107,8 +112,12 @@ export class PerformanceConsumer {
       this.logger.warn(PERFORMANCE_CONSUMER_DISABLED);
       return;
     }
-    this.consumer = this.consumerFactory((envelope) => this.handle(envelope));
-    await this.consumer.start();
+    // One subscription per Nest instance. Concurrent callers share any failure too.
+    if (!this.startup) {
+      this.consumer = this.consumerFactory((envelope) => this.handle(envelope));
+      this.startup = this.consumer.start();
+    }
+    await this.startup;
   }
 
   /**

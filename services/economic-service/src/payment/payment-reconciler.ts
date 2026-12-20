@@ -1,7 +1,13 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { RastaError, assertWorkerActive, workerOperation } from '@rasta/nest-common';
+import {
+  RastaError,
+  assertWorkerActive,
+  getOrganizationId,
+  workerOperation,
+} from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
+import { matchesPaymentRefundHold } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
@@ -13,9 +19,19 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
+import { isMockReference } from './mock.provider';
+import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
 import {
+  unknownRefundStatusSchema,
+  refundTermsSchema,
+  matchesRefundAttempt,
+  refundStatusSchema,
+  type RefundAttempt,
+} from './refund-evidence';
+import {
   CAPTURED_NOT_CREDITED,
+  CAPTURED_REFUND_UNKNOWN,
   PaymentService,
   REFUND_HOLD_REFERENCE_TYPE,
 } from './payment.service';
@@ -27,11 +43,13 @@ import {
 } from './payment-reconciliation.repository';
 import {
   backoffSeconds,
+  decideOperatorReconciliation,
   decideReconciliation,
   established,
   needsProviderAnswer,
   shouldEscalate,
   type ProviderRefundAnswer,
+  type RefundOutcome,
   type Verdict,
 } from './payment-reconciliation.decision';
 
@@ -75,11 +93,14 @@ export interface Resolver {
   /** Why the reversal is recorded, for its journal. */
   because: string;
   operator?: {
-    resolutionId: string;
-    proposedBy: string;
-    approvedBy: string;
-    evidenceReference: string;
-    fourEyes: boolean;
+    outcome: RefundOutcome;
+    evidence: {
+      resolutionId: string;
+      proposedBy: string;
+      approvedBy: string;
+      evidenceReference: string;
+      fourEyes: boolean;
+    };
   };
 }
 
@@ -132,23 +153,52 @@ export class PaymentReconciler {
   }
 
   private async attempt(task: ClaimedTask): Promise<ReconcileResult> {
-    const intent = await this.prisma.client.paymentIntent.findUnique({
-      where: { id: task.paymentIntentId },
+    if (task.organizationId !== getOrganizationId()) return 'lost_lease';
+    const found = await this.prisma.client.paymentIntent.findUnique({
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
     });
-    if (!intent || intent.organizationId !== task.organizationId) {
-      // The composite foreign key makes this unreachable; never guess past it.
-      return this.giveUp(task, 'INTENT_NOT_FOUND', null, intent);
+    assertWorkerActive();
+    if (
+      !found ||
+      found.id !== task.paymentIntentId ||
+      found.organizationId !== task.organizationId
+    ) {
+      // Never use another tenant's row as the source of an escalation event.
+      return this.giveUp(task, 'INTENT_NOT_FOUND', null, null);
+    }
+    const intent = { ...found };
+    if (!matchesSimulatedProvider(intent, this.provider)) {
+      return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
+    }
+    if (
+      !refundTermsSchema.safeParse(intent).success ||
+      !isMockReference(intent.id, intent.providerReference)
+    ) {
+      return this.giveUp(task, 'INTENT_MISMATCH', intent.failureReason, intent);
     }
 
-    const answer = needsProviderAnswer(task.kind, intent.failureReason)
-      ? await this.ask(task, intent)
-      : null;
+    let answer: ProviderRefundAnswer = null;
+    if (needsProviderAnswer(task.kind, intent.failureReason)) {
+      const wallet = await this.prisma.client.wallet.findUnique({
+        where: { id: intent.walletId, organizationId: task.organizationId },
+        select: { id: true, organizationId: true, currency: true },
+      });
+      assertWorkerActive();
+      if (!wallet || !matchesPaymentWallet(intent, wallet)) {
+        return this.giveUp(task, 'WALLET_MISMATCH', intent.failureReason, intent);
+      }
+      const reply = await this.ask(task, intent, intent.providerReference);
+      if (reply === 'PROVIDER_MISMATCH') {
+        return this.giveUp(task, reply, intent.failureReason, intent);
+      }
+      answer = reply;
+    }
 
     const ownership = this.tasks.ownershipOf(task);
     let verdict: Verdict;
     try {
       verdict = await workerOperation(() =>
-        this.prisma.transaction((tx) => this.apply(tx, task, ownership, answer, SWEEPER)),
+        this.prisma.transaction((tx) => this.apply(tx, task, ownership, answer, SWEEPER, intent)),
       );
     } catch (error) {
       assertWorkerActive();
@@ -160,7 +210,6 @@ export class PaymentReconciler {
       }
       this.logger.error(
         `Reconciliation task ${task.id}: applying the outcome failed; it is retried`,
-        error instanceof Error ? error.stack : String(error),
       );
       return this.retry(task, 'APPLY_FAILED', intent);
     }
@@ -205,24 +254,37 @@ export class PaymentReconciler {
     }
   }
 
-  /** The provider's record or `UNREACHABLE`; abandonment bypasses ordinary recovery. */
-  private async ask(task: ClaimedTask, intent: PaymentIntent): Promise<ProviderRefundAnswer> {
+  /** Bind the reply before it reaches the decision table or the outcome record. */
+  private async ask(
+    task: ClaimedTask,
+    intent: PaymentIntent,
+    providerReference: string,
+  ): Promise<ProviderRefundAnswer | 'PROVIDER_MISMATCH'> {
+    const expected = refundAttempt(intent, providerReference, task.kind);
+    const { simulated, ...query } = expected;
     try {
-      const said = await workerOperation(() =>
-        this.provider.getRefundStatus({
-          paymentIntentId: intent.id,
-          providerReference: intent.providerReference ?? intent.id,
-          idempotencyKey: attemptKeyOf(intent, task.kind),
-        }),
-      );
-      // "Never received" is evidence only from a provider that declares it
-      // can vouch for an absence (Codex on #164, HIGH 2). The mock cannot:
-      // its memory is one process's. Its NOT_FOUND is taken as unknown.
-      const answer =
-        said.refund === 'NOT_FOUND' && !this.provider.authoritativeAbsence
-          ? { ...said, authoritative: false }
-          : said;
+      const said = await workerOperation(() => this.provider.getRefundStatus({ ...query }));
       assertWorkerActive();
+      if (
+        this.provider.simulated !== simulated ||
+        !matchesSimulatedProvider(intent, this.provider)
+      ) {
+        return 'PROVIDER_MISMATCH';
+      }
+      const reply = refundStatusSchema.safeParse(said);
+      const unknown = unknownRefundStatusSchema.safeParse(said);
+      let answer: ProviderRefundAnswer;
+      if (reply.success && matchesRefundAttempt(reply.data, expected)) {
+        answer = reply.data;
+        // An empty replica cannot prove that the attempt was never received.
+        if (answer.refund === 'NOT_FOUND' && this.provider.authoritativeAbsence !== true) {
+          answer.authoritative = false;
+        }
+      } else if (unknown.success) {
+        answer = unknown.data;
+      } else {
+        return 'PROVIDER_MISMATCH';
+      }
       paymentProviderRefundStatusTotal.inc({
         service: SERVICE_NAME,
         provider: this.provider.name,
@@ -231,7 +293,7 @@ export class PaymentReconciler {
         authoritative: String(answer.authoritative),
       });
       return answer;
-    } catch (error) {
+    } catch {
       assertWorkerActive();
       paymentProviderRefundStatusTotal.inc({
         service: SERVICE_NAME,
@@ -240,11 +302,7 @@ export class PaymentReconciler {
         refund: 'UNREACHABLE',
         authoritative: 'false',
       });
-      this.logger.warn(
-        `Reconciliation task ${task.id}: the provider could not be asked (${
-          (error as { code?: string } | null)?.code ?? 'ERROR'
-        })`,
-      );
+      this.logger.warn(`Reconciliation task ${task.id}: the provider could not be asked`);
       return 'UNREACHABLE';
     }
   }
@@ -265,12 +323,30 @@ export class PaymentReconciler {
     ownership: Pick<TaskOwnership, 'verify' | 'finish'>,
     answer: ProviderRefundAnswer,
     resolver: Resolver,
+    target: PaymentIntent,
   ): Promise<Verdict> {
+    if (task.organizationId !== getOrganizationId()) throw new LeaseLost();
     const status = await this.payments.lockIntent(tx, task.paymentIntentId, task.organizationId);
-    if (status === undefined) throw RastaError.notFound('PaymentIntent', task.paymentIntentId);
-    const row = await tx.paymentIntent.findUniqueOrThrow({ where: { id: task.paymentIntentId } });
-    const [wallet] = await this.walletRepository.lock(tx, [row.walletId]);
-    if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
+    if (status === undefined) return { action: 'ESCALATE', outcome: 'INTENT_MISMATCH' };
+    const row = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
+    });
+    if (!matchesSimulatedProvider(row, this.provider)) {
+      return { action: 'ESCALATE', outcome: 'PROVIDER_MISMATCH' };
+    }
+    if (
+      row.id !== task.paymentIntentId ||
+      row.organizationId !== task.organizationId ||
+      row.status !== status ||
+      !refundTermsSchema.safeParse(row).success ||
+      !sameRefundTarget(row, target)
+    ) {
+      return { action: 'ESCALATE', outcome: 'INTENT_MISMATCH' };
+    }
+    const [wallet] = await this.walletRepository.lock(tx, [row.walletId], task.organizationId);
+    if (!wallet || !matchesPaymentWallet(row, wallet)) {
+      return { action: 'ESCALATE', outcome: 'WALLET_MISMATCH' };
+    }
     if (!(await ownership.verify(tx))) throw new LeaseLost();
 
     const hold = await this.walletRepository.findActiveHold(tx, {
@@ -279,18 +355,41 @@ export class PaymentReconciler {
       reference: row.id,
       referenceType: REFUND_HOLD_REFERENCE_TYPE,
     });
-    const verdict = decideReconciliation({
+    if (!isMockReference(row.id, row.providerReference)) {
+      return { action: 'RETRY', outcome: 'PROVIDER_OUTCOME_UNKNOWN' };
+    }
+    // The intent may have changed while the provider was being asked.
+    const expected = refundAttempt(row, row.providerReference, task.kind);
+    const state = {
       kind: task.kind,
       intentStatus: row.status,
       marker: row.failureReason,
       walletStatus: wallet.status,
       refundHoldActive: hold !== null,
-      answer,
-    });
+    };
+    const verdict = resolver.operator
+      ? decideOperatorReconciliation(state, resolver.operator.outcome)
+      : decideReconciliation({ ...state, answer, expected });
 
+    const refundHoldId = (): string => {
+      if (!hold || !matchesPaymentRefundHold(hold, row, wallet)) {
+        throw RastaError.internal(
+          'Missing or inconsistent payment refund hold during reconciliation',
+        );
+      }
+      return hold.id;
+    };
     switch (verdict.action) {
       case 'RECORD_REFUNDED':
-        await this.payments.recordRefund(tx, row, wallet, resolver.actor, resolver.because);
+        await this.payments.recordRefund(
+          tx,
+          row,
+          wallet,
+          resolver.actor,
+          resolver.because,
+          undefined,
+          refundHoldId(),
+        );
         break;
       case 'RETURN_HOLD':
         await this.payments.returnDeclinedHold(
@@ -299,20 +398,21 @@ export class PaymentReconciler {
           wallet,
           resolver.actor,
           verdict.resolution === 'REFUND_DECLINED' ? 'DECLINED' : 'NOT_REACHED',
+          refundHoldId(),
         );
         break;
       case 'FAIL_UNCREDITED':
-        await this.payments.recordFailure(tx, {
-          intentId: row.id,
-          organizationId: row.organizationId,
-          amountMinor: row.amountMinor,
-          currency: row.currency,
-          reason: 'CAPTURE_NOT_CREDITED',
-        });
+        await this.payments.recordFailure(
+          tx,
+          row,
+          wallet,
+          CAPTURED_REFUND_UNKNOWN,
+          'CAPTURE_NOT_CREDITED',
+        );
         break;
       case 'MARK_CREDITABLE':
         await tx.paymentIntent.update({
-          where: { id: row.id },
+          where: { id: row.id, organizationId: task.organizationId },
           data: { failureReason: CAPTURED_NOT_CREDITED },
         });
         break;
@@ -326,7 +426,8 @@ export class PaymentReconciler {
 
     // The provider's answer this effect rests on, kept with it (#1017 r3). An
     // operator's resolution is not the provider's: it is its own record.
-    const answered = resolver.operator ? null : established(answer);
+    const answered = resolver.operator ? null : established(answer, expected);
+    const outcome = resolver.operator?.outcome ?? answered;
     if (answered) {
       await this.tasks.recordOutcome(tx, {
         organizationId: row.organizationId,
@@ -351,7 +452,7 @@ export class PaymentReconciler {
         walletId: row.walletId,
         kind: task.kind,
         marker: markerOf(row.failureReason),
-        providerRefund: providerRefundOf(answer),
+        providerRefund: outcome === 'NOT_REACHED' ? 'NOT_FOUND' : outcome,
         resolution: verdict.resolution,
         resolvedBy: resolver.actor,
         attempts: task.attempts,
@@ -360,7 +461,7 @@ export class PaymentReconciler {
         provider: this.provider.name,
         simulated: this.provider.simulated,
         resolvedAt: new Date().toISOString(),
-        ...(resolver.operator ?? {}),
+        ...(resolver.operator?.evidence ?? {}),
       },
     });
     return verdict;
@@ -456,8 +557,8 @@ export class PaymentReconciler {
             attempts: task.attempts + (countAttempt ? 1 : 0),
             amountMinor: formatMinor(intent.amountMinor),
             currency: intent.currency,
-            provider: this.provider.name,
-            simulated: this.provider.simulated,
+            provider: intent.provider,
+            simulated: intent.simulated,
             escalatedAt: new Date().toISOString(),
           },
         });
@@ -482,6 +583,21 @@ const MARKERS = new Set([
   'CAPTURED_REFUND_UNKNOWN',
 ]);
 
+function refundAttempt(
+  intent: PaymentIntent,
+  providerReference: string,
+  kind: AppliedTask['kind'],
+): RefundAttempt {
+  return {
+    paymentIntentId: intent.id,
+    providerReference,
+    idempotencyKey: attemptKeyOf(intent, kind),
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
+    simulated: intent.simulated,
+  };
+}
+
 /** The key a refund attempt is asked with, at the provider and in its recorded answer. */
 function attemptKeyOf(intent: PaymentIntent, kind: AppliedTask['kind']): string {
   return `${intent.idempotencyKey}:${kind === 'REFUND' ? 'refund' : 'uncredited'}`;
@@ -500,12 +616,4 @@ function markerOf(
   return failureReason !== null && MARKERS.has(failureReason)
     ? (failureReason as ReturnType<typeof markerOf>)
     : null;
-}
-
-/** The provider answer a resolution rests on, or null when nobody was asked. */
-function providerRefundOf(
-  answer: ProviderRefundAnswer,
-): 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | null {
-  if (answer === null || answer === 'UNREACHABLE' || answer.refund === 'UNKNOWN') return null;
-  return answer.refund;
 }

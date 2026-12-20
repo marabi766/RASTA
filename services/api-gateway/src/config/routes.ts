@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { serviceUrlSchema } from '@rasta/config';
+import {
+  loadEnv,
+  serviceUrlSchema,
+  PROVINCE_SERVICE_NAMES,
+  provinceServices,
+  type ProvinceProfile,
+} from '@rasta/config';
 
 /**
  * The routing table.
@@ -70,24 +76,7 @@ export interface RouteRule {
   };
 }
 
-export const SERVICE_NAMES = [
-  'identity',
-  'organization',
-  'asset',
-  'fleet',
-  'maintenance',
-  'marketplace',
-  'procurement',
-  'supplier',
-  'inventory',
-  'construction',
-  'contract',
-  'economic',
-  'notification',
-  'document',
-  'audit',
-  'analytics',
-] as const;
+export const SERVICE_NAMES = PROVINCE_SERVICE_NAMES;
 
 export type ServiceName = (typeof SERVICE_NAMES)[number];
 
@@ -176,9 +165,11 @@ export const ROUTES: readonly RouteRule[] = [
   // RUN-005 (ADR-048): a return request is asked, authorized, rejected or cancelled once; a
   // retried POST must not file two, so the key is required here and again by the service.
   { prefix: 'returns', service: 'marketplace', requiresIdempotencyKey: true },
-  { prefix: 'demand-requests', service: 'procurement' },
-  { prefix: 'aggregations', service: 'procurement' },
-  { prefix: 'rfqs', service: 'procurement' },
+  // Mirror the procurement service's key requirement for unsafe methods (ADR-070).
+  { prefix: 'demand-requests', service: 'procurement', requiresIdempotencyKey: true },
+  { prefix: 'aggregations', service: 'procurement', requiresIdempotencyKey: true },
+  { prefix: 'aggregation-settings', service: 'procurement', requiresIdempotencyKey: true },
+  { prefix: 'rfqs', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'purchase-orders', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'suppliers', service: 'supplier' },
   // Every unsafe method of inventory-service creates a warehouse, moves stock or creates,
@@ -295,31 +286,38 @@ export function resolveRoute(path: string): RouteRule | undefined {
   const segment = path.replace(/^\/+/, '').split('/')[0];
   if (!segment) return undefined;
 
+  // Only marketplace can derive the seller from locked offers. Never forward a
+  // caller-selected eligibility lookup under the public suppliers prefix.
+  if (segment === 'suppliers') {
+    try {
+      if (/^\/*suppliers\/+order-eligibility(?:\/|$)/i.test(decodeURIComponent(path))) {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
   return ROUTES.find((route) => route.prefix === segment);
 }
 
-export const serviceUrlEnvSchema = z.object({
-  IDENTITY_SERVICE_URL: serviceUrlSchema,
-  ORGANIZATION_SERVICE_URL: serviceUrlSchema,
-  ASSET_SERVICE_URL: serviceUrlSchema,
-  FLEET_SERVICE_URL: serviceUrlSchema,
-  MAINTENANCE_SERVICE_URL: serviceUrlSchema,
-  MARKETPLACE_SERVICE_URL: serviceUrlSchema,
-  PROCUREMENT_SERVICE_URL: serviceUrlSchema,
-  SUPPLIER_SERVICE_URL: serviceUrlSchema,
-  INVENTORY_SERVICE_URL: serviceUrlSchema,
-  CONSTRUCTION_SERVICE_URL: serviceUrlSchema,
-  CONTRACT_SERVICE_URL: serviceUrlSchema,
-  ECONOMIC_SERVICE_URL: serviceUrlSchema,
-  NOTIFICATION_SERVICE_URL: serviceUrlSchema,
-  DOCUMENT_SERVICE_URL: serviceUrlSchema,
-  AUDIT_SERVICE_URL: serviceUrlSchema,
-  ANALYTICS_SERVICE_URL: serviceUrlSchema,
-});
+type ServiceUrlKey = `${Uppercase<ServiceName>}_SERVICE_URL`;
+export type ServiceUrls = Readonly<Partial<Record<ServiceUrlKey, string>>>;
 
-export type ServiceUrls = z.infer<typeof serviceUrlEnvSchema>;
+function serviceUrlKey(service: ServiceName): ServiceUrlKey {
+  return `${service.toUpperCase()}_SERVICE_URL` as ServiceUrlKey;
+}
 
-export function serviceUrl(urls: ServiceUrls, service: ServiceName): string {
-  const key = `${service.toUpperCase()}_SERVICE_URL` as keyof ServiceUrls;
-  return urls[key];
+export function loadServiceUrls(profile: ProvinceProfile, source: NodeJS.ProcessEnv): ServiceUrls {
+  // Profile validation already requires the parent modules (e.g. procurement
+  // for RFQ). Only these keys enter the parsed object, even on a shared host.
+  const shape: Record<string, typeof serviceUrlSchema> = {};
+  for (const service of provinceServices(profile)) {
+    shape[serviceUrlKey(service)] = serviceUrlSchema;
+  }
+  return Object.freeze(loadEnv(z.object(shape), source));
+}
+
+export function serviceUrl(urls: ServiceUrls, service: ServiceName): string | undefined {
+  return urls[serviceUrlKey(service)];
 }

@@ -1,4 +1,5 @@
 import { loadEconomicEnv, type EconomicEnv } from '../config/env';
+import { TEST_PROVINCE } from '../../test/province';
 import { Logger } from '@nestjs/common';
 import { WorkerAbandonedError } from '@rasta/nest-common';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -27,6 +28,7 @@ const NO_CURSOR = { missing: null, stale: null };
 
 describe('PaymentReconciliationSweeper', () => {
   const env: EconomicEnv = loadEconomicEnv({
+    RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
     DATABASE_URL: 'postgresql://u:p@localhost:5432/rasta_economic?schema=public',
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -103,8 +105,22 @@ describe('PaymentReconciliationSweeper', () => {
         const reconciler = new PaymentReconciler(
           {
             client: {
+              wallet: {
+                findUnique: async () => ({
+                  id: 'sample-wallet',
+                  organizationId: 'ORG-SWEEP',
+                  currency: 'IRR',
+                }),
+              },
               paymentIntent: {
                 findUnique: async () => ({
+                  id: 'PAY_T0',
+                  providerReference: 'mock_PAY_T0',
+                  walletId: 'sample-wallet',
+                  currency: 'IRR',
+                  amountMinor: 100n,
+                  provider: 'mock',
+                  simulated: true,
                   organizationId: 'ORG-SWEEP',
                   failureReason: stage === 'provider' ? 'REFUND_UNKNOWN' : null,
                 }),
@@ -117,7 +133,7 @@ describe('PaymentReconciliationSweeper', () => {
             ownershipOf: () => ({}),
             retryLater: retry,
           } as unknown as PaymentReconciliationRepository,
-          { getRefundStatus: wait } as unknown as PaymentProvider,
+          { name: 'mock', simulated: true, getRefundStatus: wait } as unknown as PaymentProvider,
           {} as LedgerService,
           {} as WalletRepository,
           env,

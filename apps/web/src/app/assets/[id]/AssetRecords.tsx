@@ -1,3 +1,4 @@
+import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
 import type { ReactNode } from 'react';
 
 import {
@@ -10,15 +11,30 @@ import {
   StatusBadge,
 } from '@/ui';
 import type { ValidityWindow } from '@/lib/asset-record-fields';
-import { formatJalaliDateLong, formatMoney, toPersianDigits } from '@/lib/format';
+import {
+  formatJalaliDateLong,
+  formatJalaliDateTime,
+  formatMoney,
+  toPersianDigits,
+} from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import {
+  activeOverlaps,
+  canPreviewRenewal,
+  freshInsuranceComparisonHref,
+  insuranceComparisonSchemaFor,
+  POLICY_COMPARISON_FIELDS,
+  renewalBlockers,
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
+  type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
+import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
+import { InsuranceReview } from './InsuranceReview';
 
 /**
  * The machine's insurance policies and technical inspections on `/assets/[id]`
@@ -29,16 +45,22 @@ import { ownValue } from '@/lib/own-key';
  *
  * ## "In force" is the server's judgement
  *
- * Each record's window — not begun, open, closed — is decided here from `now`,
- * the clock of the server that drew the page, and written into the markup. This
- * component has no hooks and is never a client component, so the visitor's
- * clock cannot move a policy from expired to current (or the other way) on
- * their screen. The service's own `daysUntilExpiry` is shown beside it, so the
- * two agree by construction.
+ * The service's terminal policy status takes precedence over recorded dates.
+ * Only ACTIVE policies and inspections use the page server's `now` to decide
+ * their window. Only current records show the service's `daysUntilExpiry`.
  */
 
 export interface AssetRecordsProps {
-  readonly policies: ReadResult<InsurancePolicySummary[]>;
+  readonly quotes?: InsuranceQuoteRead | undefined;
+  readonly quoteLinks?:
+    | {
+        readonly context: string;
+        readonly assetId: string;
+        readonly requireSelection?: boolean;
+      }
+    | undefined;
+  readonly renewal?: InsurancePolicySummary | null | undefined;
+  readonly policies: ReadResult<InsurancePolicySummary[]> | null | undefined;
   readonly inspections: ReadResult<InspectionSummary[]>;
   /** The server's clock when the page was drawn. */
   readonly now: Date;
@@ -78,12 +100,42 @@ function daysWording(days: number): string {
   return `${fa(Math.abs(days))} روز از انقضا گذشته`;
 }
 
+const MS_PER_MINUTE = 60_000;
+const MINUTES_PER_HOUR = 60;
+const HOURS_PER_DAY = 24;
+
+/** Eligible policies are still in force. Never round their remaining cover up. */
+function remainingCoverage(validTo: string, now: Date): string {
+  const totalMinutes = Math.floor((Date.parse(validTo) - now.getTime()) / MS_PER_MINUTE);
+  if (totalMinutes < 1) return 'کمتر از یک دقیقه';
+  const totalHours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
+  const days = Math.floor(totalHours / HOURS_PER_DAY);
+  const hours = totalHours % HOURS_PER_DAY;
+  const minutes = totalMinutes % MINUTES_PER_HOUR;
+  return [
+    days && `${fa(days)} روز`,
+    hours && `${fa(hours)} ساعت`,
+    minutes && `${fa(minutes)} دقیقه`,
+  ]
+    .filter(Boolean)
+    .join(' و ');
+}
+
 function Pair({ term, children }: { term: string; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-0.5">
       <dt className="text-xs text-content-subtle">{term}</dt>
       <dd className="text-sm text-content">{children}</dd>
     </div>
+  );
+}
+
+function PolicyPeriod({ policy }: { policy: InsurancePolicySummary }): ReactNode {
+  return (
+    <span>
+      از <Identifier>{formatJalaliDateTime(policy.validFrom)}</Identifier> تا{' '}
+      <Identifier>{formatJalaliDateTime(policy.validTo)}</Identifier> به وقت تهران
+    </span>
   );
 }
 
@@ -111,7 +163,75 @@ function Failure({
   }
 }
 
-function PolicyList({ policies, now }: { policies: readonly InsurancePolicySummary[]; now: Date }) {
+function comparisonPath(assetId: string): string {
+  return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
+}
+
+const fieldList = new Intl.ListFormat('fa-IR');
+const FIELD_LABELS: Record<(typeof POLICY_COMPARISON_FIELDS)[number], string> = {
+  policyNumber: 'شمارهٔ بیمه‌نامه',
+  insurerName: 'بیمه‌گر',
+  coverage: 'نوع پوشش',
+};
+
+function comparisonMessage(
+  verification: NonNullable<InsurancePolicySummary['verification']>,
+): string {
+  if (verification.result === 'UNAVAILABLE') return 'اطلاعات نمونه در دسترس نیست.';
+  if (verification.result === 'MATCH')
+    return 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+  const labels = POLICY_COMPARISON_FIELDS.filter((field) =>
+    verification.mismatchedFields?.includes(field),
+  ).map((field) => FIELD_LABELS[field]);
+  return labels.length
+    ? `مغایرت با نمونه در ${fieldList.format(labels)}`
+    : 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
+}
+
+const RENEWAL_REASON: Record<
+  NonNullable<InsurancePolicySummary['renewalUnavailableReason']>,
+  string
+> = {
+  NOT_STARTED: 'دورهٔ بیمه‌نامه هنوز آغاز نشده است.',
+  TOO_EARLY: 'بازهٔ بررسی تمدید هنوز آغاز نشده است.',
+  EXPIRED: 'اعتبار بیمه‌نامه به پایان رسیده است.',
+  INACTIVE: 'این بیمه‌نامه فعال نیست.',
+  UNSUPPORTED_COVERAGE: 'مقایسهٔ تمدید فقط برای بیمهٔ شخص ثالث در دسترس است.',
+  OVERLAP: 'دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد.',
+};
+
+function renewalLink(
+  policy: InsurancePolicySummary,
+  quoteLinks: AssetRecordsProps['quoteLinks'],
+  now: Date,
+): ReactNode {
+  if (!quoteLinks || !canPreviewRenewal(policy, now)) return null;
+  return (
+    <a
+      className="self-start text-sm font-medium underline underline-offset-4"
+      aria-label={`بررسی پیشنهادهای تمدید آزمایشی برای بیمه‌نامهٔ ${policy.policyNumber}`}
+      href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
+        renewalPolicyId: policy.id,
+      })}
+    >
+      بررسی پیشنهادهای تمدید آزمایشی
+    </a>
+  );
+}
+
+function PolicyList({
+  policies,
+  now,
+  quoteLinks,
+  showRenewalDetails,
+  rejectedRenewalId,
+}: {
+  policies: readonly InsurancePolicySummary[];
+  now: Date;
+  quoteLinks: AssetRecordsProps['quoteLinks'];
+  showRenewalDetails: boolean;
+  rejectedRenewalId: string | undefined;
+}): ReactNode {
   if (policies.length === 0) {
     return (
       <EmptyState
@@ -120,30 +240,72 @@ function PolicyList({ policies, now }: { policies: readonly InsurancePolicySumma
       />
     );
   }
-  return (
-    <ul className="flex flex-col gap-4" data-testid="policy-list">
-      {policies.map((policy) => {
-        // A cancelled policy is not in force whatever its dates say.
-        const window = validityWindowOf(policy.validFrom, policy.validTo, now);
-        const badge =
-          policy.status === 'CANCELLED'
-            ? { status: 'CANCELLED', label: 'لغوشده' }
-            : WINDOW_BADGE[window];
-        return (
-          <li
-            key={policy.id}
-            data-policy-number={policy.policyNumber}
-            data-window={window}
-            className="flex flex-col gap-3 rounded-lg border border-border p-4"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge status={badge.status} label={badge.label} />
-              <span className="font-medium text-content">{policy.insurerName}</span>
-              <Identifier>{policy.policyNumber}</Identifier>
-            </div>
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
-              <Pair term="اعتبار">
+  // Count exactly the links this snapshot can offer, including a late rejection.
+  const rows = policies.map((policy) => ({
+    policy,
+    mismatch: policy.verification?.result === 'MISMATCH',
+    unavailable: policy.verification?.result === 'UNAVAILABLE',
+    link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now),
+  }));
+  // Keep history intact. DOM order in the ready view also sets keyboard and reading order.
+  const ready = rows
+    .filter(({ link }) => link !== null)
+    .sort(({ policy: a }, { policy: b }) => {
+      const byExpiry = Date.parse(a.validTo) - Date.parse(b.validTo);
+      if (byExpiry !== 0) return byExpiry;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  // A missing legacy result says nothing about fixture availability.
+  const hasVerification = policies.some((policy) => policy.verification !== undefined);
+  const policyItems = (items: typeof rows, view: 'history' | 'ready') =>
+    items.map(({ policy, link, mismatch, unavailable }) => {
+      const window =
+        policy.status === 'ACTIVE'
+          ? validityWindowOf(policy.validFrom, policy.validTo, now)
+          : policy.status;
+      const badge =
+        window === 'CANCELLED' ? { status: 'CANCELLED', label: 'لغوشده' } : WINDOW_BADGE[window];
+      const reason =
+        window === 'EXPIRED' && policy.renewalOpensAt ? 'EXPIRED' : policy.renewalUnavailableReason;
+      const blockers =
+        showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
+      // Historical owners' records can also be past validTo. Require the service decision.
+      const newSaleHref =
+        quoteLinks &&
+        window === 'EXPIRED' &&
+        policy.coverage === 'THIRD_PARTY' &&
+        policy.renewalEligible === false &&
+        policy.renewalUnavailableReason === 'EXPIRED'
+          ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)
+          : undefined;
+      const item = (
+        <li
+          data-policy-number={policy.policyNumber}
+          data-mismatch={hasVerification ? mismatch : undefined}
+          data-unavailable={hasVerification ? unavailable : undefined}
+          data-renewal-ready={quoteLinks ? link !== null : undefined}
+          data-window={window}
+          className="flex flex-col gap-3 rounded-lg border border-border p-4"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-content-muted">وضعیت بر اساس سوابق</span>
+            <StatusBadge status={badge.status} label={badge.label} />
+            <span className="font-medium text-content">{policy.insurerName}</span>
+            <Identifier>{policy.policyNumber}</Identifier>
+          </div>
+          <dl className="grid gap-3 sm:grid-cols-2">
+            <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
+            {view === 'ready' ? (
+              <>
+                <Pair term="زمان باقی‌مانده از پوشش">
+                  <strong>{remainingCoverage(policy.validTo, now)}</strong>
+                </Pair>
+                <Pair term="دورهٔ بیمه‌نامه">
+                  <PolicyPeriod policy={policy} />
+                </Pair>
+              </>
+            ) : (
+              <Pair term="دورهٔ بیمه‌نامه">
                 {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
                 {window === 'CURRENT' ? (
                   <span className="block text-content-muted">
@@ -151,17 +313,63 @@ function PolicyList({ policies, now }: { policies: readonly InsurancePolicySumma
                   </span>
                 ) : null}
               </Pair>
-              {policy.premiumMinor !== null ? (
-                <Pair term="حق بیمه">{formatMoney(policy.premiumMinor)}</Pair>
-              ) : null}
-              {policy.insuredValueMinor !== null ? (
-                <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
-              ) : null}
-            </dl>
-          </li>
-        );
-      })}
-    </ul>
+            )}
+            <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
+            {policy.verification ? (
+              <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
+            ) : null}
+            {showRenewalDetails && reason ? (
+              <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">{RENEWAL_REASON[reason]}</Pair>
+            ) : null}
+            {blockers.length > 0 ? (
+              <Pair term="بیمه‌نامه‌های مانع تمدید">
+                <ul dir="rtl" aria-label="بیمه‌نامه‌های مانع تمدید" className="flex flex-col gap-2">
+                  {blockers.map((blocker) => (
+                    <li key={blocker.id} className="flex flex-col gap-1">
+                      <span>
+                        شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
+                      </span>
+                      <PolicyPeriod policy={blocker} />
+                    </li>
+                  ))}
+                </ul>
+              </Pair>
+            ) : null}
+            {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
+              <Pair term="آغاز بازهٔ بررسی تمدید">
+                <time dateTime={policy.renewalOpensAt}>
+                  <Identifier>{formatJalaliDateTime(policy.renewalOpensAt)}</Identifier>
+                </time>{' '}
+                به وقت تهران
+              </Pair>
+            ) : null}
+            {policy.premiumMinor !== null ? (
+              <Pair term="حق بیمه">{formatMoney(policy.premiumMinor)}</Pair>
+            ) : null}
+            {policy.insuredValueMinor !== null ? (
+              <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
+            ) : null}
+          </dl>
+          {link}
+          {newSaleHref ? (
+            <a
+              className="self-start text-sm font-medium underline underline-offset-4"
+              aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
+              href={newSaleHref}
+            >
+              مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
+            </a>
+          ) : null}
+        </li>
+      );
+      return { id: policy.id, number: policy.policyNumber, mismatch, unavailable, item };
+    });
+  return (
+    <AssetRecordsPolicyLookup
+      history={policyItems(rows, 'history')}
+      renewals={quoteLinks ? policyItems(ready, 'ready') : null}
+      hasVerification={hasVerification}
+    />
   );
 }
 
@@ -226,27 +434,216 @@ function InspectionList({
   );
 }
 
+const samples = { sampleA: 'بیمه‌گر نمونهٔ الف', sampleB: 'بیمه‌گر نمونهٔ ب' } as const;
+
+function sampleDifference(first: string, second: string): string {
+  const delta = BigInt(first) - BigInt(second);
+  if (delta === 0n) return 'هر دو نمونه برابرند.';
+  const amount = formatMoney(delta < 0n ? -delta : delta);
+  return `نمونهٔ الف ${amount} ${delta < 0n ? 'کمتر' : 'بیشتر'} از نمونهٔ ب است.`;
+}
+
+function OfferDifferences({ offers }: { offers: InsuranceComparison['offers'] }): ReactNode {
+  const { sampleA, sampleB } = offers;
+  if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return null;
+
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      <h3 className="font-medium text-content">تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش</h3>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Pair term="حق بیمه">{sampleDifference(sampleA.premiumMinor, sampleB.premiumMinor)}</Pair>
+        <Pair term="فرانشیز">
+          {sampleDifference(sampleA.deductibleMinor, sampleB.deductibleMinor)}
+        </Pair>
+      </dl>
+    </div>
+  );
+}
+
+function NewSaleOverlap({
+  period,
+  policies,
+  quoteLinks,
+  now,
+}: Pick<AssetRecordsProps, 'policies' | 'quoteLinks' | 'now'> & {
+  period: InsuranceComparison['window'];
+}): ReactNode {
+  // The quote flags overlap without naming records. The visible history can span
+  // ownership changes, so describe date matches only, using half-open periods.
+  const start = Date.parse(period.validFrom);
+  const end = Date.parse(period.validTo);
+  const matches =
+    policies?.kind === 'OK' ? activeOverlaps(policies.data, period.coverage, start, end) : [];
+
+  return (
+    <Alert tone="warning">
+      <p>
+        دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از انتخاب
+        پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
+      </p>
+      {matches.length > 0 && (
+        <div dir="rtl" className="mt-2">
+          <p className="font-medium">بیمه‌نامه‌های دارای هم‌پوشانی زمانی در سوابق قابل مشاهده</p>
+          <ul className="mt-2 flex flex-col gap-3">
+            {matches.map((policy) => (
+              <li key={policy.id} className="flex flex-col gap-1">
+                <span>
+                  <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
+                  <Identifier>{policy.policyNumber}</Identifier>
+                </span>
+                <PolicyPeriod policy={policy} />
+                {renewalLink(policy, quoteLinks, now)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Alert>
+  );
+}
+
+function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Pair term="پوشش">{policyCoverageLabel(data.window.coverage)}</Pair>
+        <Pair term="دورهٔ پوشش">
+          {formatJalaliDateLong(data.window.validFrom)} تا{' '}
+          {formatJalaliDateLong(data.window.validTo)}
+        </Pair>
+      </dl>
+      <ul className="grid gap-3 sm:grid-cols-2">
+        {(['sampleA', 'sampleB'] as const).map((id) => {
+          const offer = data.offers[id];
+          return (
+            <li key={id} className="flex flex-col gap-3 rounded-lg border border-border p-4">
+              <h3 className="font-medium text-content">{samples[id]}</h3>
+              {offer.status === 'AVAILABLE' ? (
+                <dl className="grid gap-3">
+                  <Pair term="حق بیمه">{formatMoney(offer.premiumMinor)}</Pair>
+                  <Pair term="فرانشیز">{formatMoney(offer.deductibleMinor)}</Pair>
+                </dl>
+              ) : (
+                <p className="text-sm text-content-muted">پیشنهاد در دسترس نیست.</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function AssetRecords({
   policies,
+  quotes,
+  renewal,
+  quoteLinks,
   inspections,
   now,
   policyForm,
   inspectionForm,
 }: AssetRecordsProps) {
+  // Coverage may have changed between the policy list and the comparison request.
+  const rejectedRenewalId =
+    quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? renewal?.id : undefined;
+  const showComparison = quotes
+    ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND'
+    : renewal === null && !!quoteLinks;
   return (
     <>
-      <Section
-        headingId="policies"
-        title="بیمه‌نامه‌ها"
-        description="اعتبار هر بیمه‌نامه بر پایهٔ ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
-      >
-        {policies.kind === 'OK' ? (
-          <PolicyList policies={policies.data} now={now} />
-        ) : (
-          <Failure result={policies} what="بیمه‌نامه‌های" />
-        )}
-        {policyForm}
-      </Section>
+      {policies ? (
+        <Section
+          headingId="policies"
+          title="بیمه‌نامه‌ها"
+          description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
+        >
+          {policies.kind === 'OK' ? (
+            <PolicyList
+              key={
+                quoteLinks
+                  ? JSON.stringify([quoteLinks.context, quoteLinks.assetId])
+                  : policies.data[0]?.id
+              }
+              policies={policies.data}
+              now={now}
+              quoteLinks={showComparison ? quoteLinks : undefined}
+              showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
+              rejectedRenewalId={rejectedRenewalId}
+            />
+          ) : (
+            <Failure result={policies} what="بیمه‌نامه‌های" />
+          )}
+          {policyForm}
+        </Section>
+      ) : null}
+
+      {policies && showComparison ? (
+        <Section
+          headingId="insurance-quotes"
+          title={renewal === undefined ? 'مقایسهٔ آزمایشی بیمه' : 'مقایسهٔ آزمایشی تمدید'}
+          description="همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود."
+        >
+          {renewal && (
+            <p>
+              پایان ثبت‌شدهٔ بیمه‌نامهٔ <Identifier>{renewal.policyNumber}</Identifier> در{' '}
+              <Identifier>{formatJalaliDateTime(renewal.validTo)}</Identifier> به وقت تهران
+            </p>
+          )}
+          {renewal !== null &&
+          quotes?.kind === 'OK' &&
+          insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success ? (
+            <>
+              {renewal === undefined && quotes.data.coverageOverlap ? (
+                <NewSaleOverlap
+                  period={quotes.data.window}
+                  policies={policies}
+                  quoteLinks={quoteLinks}
+                  now={now}
+                />
+              ) : null}
+              {renewal && Date.parse(renewal.validTo) < Date.parse(quotes.data.window.validFrom) ? (
+                <Alert tone="info">
+                  فاصلهٔ پایان بیمه‌نامه تا شروع دورهٔ نمونه در{' '}
+                  <Identifier>{formatJalaliDateTime(quotes.data.window.validFrom)}</Identifier> در
+                  این مقایسه پوشش داده نمی‌شود.
+                </Alert>
+              ) : null}
+              <InsuranceQuotes data={quotes.data} />
+              <OfferDifferences offers={quotes.data.offers} />
+              {quoteLinks &&
+              quotes.review?.assetId === quoteLinks.assetId &&
+              quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (
+                <InsuranceReview
+                  key={JSON.stringify([
+                    quoteLinks.context,
+                    quoteLinks.requireSelection,
+                    quotes.review.tokens,
+                  ])}
+                  requireSelection={quoteLinks.requireSelection ?? false}
+                  review={quotes.review}
+                  samples={samples}
+                />
+              ) : null}
+            </>
+          ) : rejectedRenewalId ? (
+            <Alert tone="info">
+              مقایسهٔ تمدید فقط برای بیمهٔ شخص ثالث معتبر در بازهٔ هشدار انقضا و بدون هم‌پوشانی با
+              بیمه‌نامهٔ دیگر امکان‌پذیر است.
+            </Alert>
+          ) : (
+            <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
+          )}
+          {renewal !== undefined && quoteLinks ? (
+            <a
+              className="text-sm underline underline-offset-4"
+              href={freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)}
+            >
+              بازگشت به مقایسهٔ عمومی بیمه
+            </a>
+          ) : null}
+        </Section>
+      ) : null}
 
       <Section
         headingId="inspections"

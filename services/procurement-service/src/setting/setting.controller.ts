@@ -1,6 +1,8 @@
-import { Body, Controller, Get, Headers, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { settingReceiptSigner } from '../demand/receipt-tag';
+import { ProcurementEnabledGuard } from '../access/procurement-enabled.guard';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -9,6 +11,7 @@ import {
 import {
   recordAggregationSettingSchema,
   type AggregationSettingView,
+  type AuthenticatedSettingReceipt,
   type RecordAggregationSettingDto,
 } from './dto';
 import { AggregationSettingService } from './setting.service';
@@ -23,6 +26,7 @@ const SETTING_NOTE =
   'before anything is read.';
 
 @ApiTags('aggregation-settings')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'aggregation-settings', version: '1' })
 export class AggregationSettingController {
   constructor(
@@ -65,23 +69,30 @@ export class AggregationSettingController {
       'is written in the same transaction. The caller holds a role ' +
       'PROCUREMENT_AGGREGATION_SETTING_ROLES names (default ORGANIZATION_ADMIN); any other role is ' +
       `403 INSUFFICIENT_ROLE. ${SETTING_NOTE} Requires an \`Idempotency-Key\` (docs/06 § 6.8): ` +
-      'the same key with the same body from the same user answers the original response and ' +
+      'the same key with the same body from the same user returns the original setting with a refreshed receipt and ' +
       'records nothing again; the same key with another body or user is 409 ' +
       'IDEMPOTENCY_KEY_REUSED.',
   })
   async record(
     @Body(zodPipe(recordAggregationSettingSchema)) dto: RecordAggregationSettingDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<AggregationSettingView> {
+  ): Promise<AuthenticatedSettingReceipt> {
+    const organizationId = this.settings.assertMayRecord();
     const key = idempotentRequest(headers);
+    const sign = settingReceiptSigner(
+      headers['authorization'],
+      organizationId,
+      key.key,
+      dto.expectedCurrentVersion,
+    );
     const { result } = await this.idempotency.execute<AggregationSettingView>(
       RECORD_SETTING_ENDPOINT,
       key,
       dto,
       201,
       (fence) => this.settings.record(dto, fence),
-      async () => this.settings.assertMayRecord(),
+      { project: (stored) => this.settings.replayRecord(dto, stored) },
     );
-    return result;
+    return sign(result);
   }
 }

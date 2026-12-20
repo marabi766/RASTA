@@ -41,9 +41,10 @@ export interface SupplierStub {
   close(): Promise<void>;
 }
 
-const AT = '2026-01-01T00:00:00.000Z';
-
-export async function startSupplierStub(options: { slowMs?: number } = {}): Promise<SupplierStub> {
+export async function startSupplierStub(options: {
+  slowMs?: number;
+  now: () => Promise<Date>;
+}): Promise<SupplierStub> {
   const standings = new Map<string, Standing>();
   const parked = new Map<string, { arrive: () => void; wait: Promise<void> }>();
   const asked: SupplierStub['asked'] = [];
@@ -72,16 +73,17 @@ export async function startSupplierStub(options: { slowMs?: number } = {}): Prom
     }
     if (standing === 'SLOW')
       await new Promise((resolve) => setTimeout(resolve, options.slowMs ?? 1000));
+    const asOf = (await options.now()).toISOString();
     const body = {
       organizationId: standing === 'SOMEONE_ELSE' ? `ORG_${ulid()}` : organizationId,
-      contractingApprovedAt: standing === 'CONTRACTING_ONLY' ? AT : null,
+      contractingApprovedAt: standing === 'CONTRACTING_ONLY' ? asOf : null,
       suspensions:
         standing === 'SUSPENDED'
-          ? [{ suspensionId: `SUS_${ulid()}`, suspendedAt: AT, reinstatedAt: null }]
+          ? [{ suspensionId: `SUS_${ulid()}`, suspendedAt: asOf, reinstatedAt: null }]
           : [],
       goodsSupplyApprovedAt:
-        standing === 'ELIGIBLE' || standing === 'SUSPENDED' || standing === 'SLOW' ? AT : null,
-      asOf: new Date().toISOString(),
+        standing === 'ELIGIBLE' || standing === 'SUSPENDED' || standing === 'SLOW' ? asOf : null,
+      asOf,
     };
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
   };

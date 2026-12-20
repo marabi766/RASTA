@@ -65,6 +65,33 @@ export const PLATFORM_ROLES = [
 export const roleSchema = z.enum(PLATFORM_ROLES);
 export type PlatformRole = z.infer<typeof roleSchema>;
 
+export const DIRECTORY_PAGE_SIZE = 40;
+const directoryCursor = z.string().regex(/^[A-Za-z0-9_-]{1,90}$/);
+export const directoryParams = z.strictObject({ id: organizationId });
+export const directoryQuery = z.strictObject({
+  membersAfter: directoryCursor.optional(),
+  pendingAfter: directoryCursor.optional(),
+});
+export type DirectoryQuery = z.infer<typeof directoryQuery>;
+
+// Arabic-script letters and decimal digits share a script. Keep phone numbers out of names.
+const directoryName = personName.refine((value) => !/\p{Nd}/u.test(value));
+export const directoryPerson = z
+  .object({
+    firstName: directoryName,
+    lastName: directoryName,
+    roles: z.array(roleSchema).max(PLATFORM_ROLES.length),
+  })
+  .transform(({ firstName, lastName, roles }) => ({ name: firstName + ' ' + lastName, roles }));
+
+export interface OrganizationDirectoryView {
+  organizationId: string;
+  members: z.output<typeof directoryPerson>[];
+  pending: z.output<typeof directoryPerson>[];
+  membersAfter: string | null;
+  pendingAfter: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // Users
 // ---------------------------------------------------------------------------

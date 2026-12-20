@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { getContext, getOrganizationId } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { assertOwnRewardRows, RewardService } from './reward.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { SERVICE_NAME } from '../config/env';
@@ -46,6 +47,7 @@ export class RecognitionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
+    private readonly rewards: RewardService,
     private readonly participation: ParticipationService,
   ) {}
 
@@ -59,11 +61,7 @@ export class RecognitionService {
     userId: string;
     recognition: Recognition;
   }> {
-    const organizationId = getOrganizationId();
-    const userId = getContext().userId;
-    if (!userId) {
-      throw RastaError.forbidden('This request has no user identity to read a level for');
-    }
+    const { organizationId, userId } = this.rewards.standingReader();
 
     // One snapshot: the version and the value it is read on are of one instant.
     const recognition = await this.prisma.client.$transaction(
@@ -94,6 +92,7 @@ export class RecognitionService {
     dto: CreateRecognitionRuleDto,
     answer: IdempotentAnswer<RecognitionRuleRow>,
   ): Promise<RecognitionRuleRow> {
+    this.rewards.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
@@ -164,12 +163,14 @@ export class RecognitionService {
     if (rule.basis === 'REWARD_POINTS_CUMULATIVE') {
       const balance = await tx.rewardBalance.findUnique({
         where: { organizationId_userId: { organizationId, userId } },
-        select: { totalPoints: true },
+        select: { organizationId: true, userId: true, totalPoints: true },
       });
       // No balance row is no points granted yet: zero is the fact, not a guess.
-      return { basis: rule.basis, value: balance?.totalPoints ?? 0 };
+      if (balance === null) return { basis: rule.basis, value: 0 };
+      assertOwnRewardRows([balance]);
+      return { basis: rule.basis, value: balance.totalPoints };
     }
-    const breakdown = await this.participation.breakdownIn(tx, organizationId, userId, asOf, 0);
+    const breakdown = await this.participation.breakdownIn(tx, asOf, 0);
     return breakdown.status === 'NO_RULE'
       ? { basis: rule.basis, value: null, participationRuleVersion: null }
       : {

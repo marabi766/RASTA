@@ -1,6 +1,13 @@
+import { cursorPaginationSchema, RFQ_STATES } from '@rasta/contracts';
 import { NextResponse, type NextRequest } from 'next/server';
+import { z } from 'zod';
+import { BRANCH_STATUSES, ORDER_LIST_ROLES, ORDER_SPINE } from '@/lib/order-fields';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { webServerEnv } from '@/server/env';
+import { provincePageEnabled } from '@/server/province';
 import { refuseBeforeBody } from '@/server/request-gate';
+import { provinceDiscoveryEnabled } from '@/server/rfq-discovery-policy';
+import { discoveryCursor, discoveryView } from '@/server/rfq-navigation';
 import { renewSession, type SessionRenewal } from '@/server/session-refresh';
 import { SESSION_COOKIE, openSession, sessionCookieOptions } from '@/server/session';
 import { sessionOrganization } from '@/server/session-organization';
@@ -85,8 +92,8 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
   const response =
     gate === 'REDIRECT'
-      ? NextResponse.redirect(noOrganizationUrl(request))
-      : NextResponse.next({ request: { headers: requestHeaders } });
+      ? NextResponse.redirect(noOrganizationUrl())
+      : pageResponse(request, requestHeaders);
   applyRenewal(response, renewal);
   response.headers.set('Content-Security-Policy', csp);
   response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -99,6 +106,107 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   }
 
   return response;
+}
+
+const DISCOVERY_PATH = '/procurement/discovery';
+const ORDERS_PATH = '/orders';
+const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+const RFQ_STATUS_FILTER = z.enum(RFQ_STATES).or(z.literal(''));
+const ORDER_ROLE = z.enum(ORDER_LIST_ROLES);
+const ORDER_STATUS = z.enum([...ORDER_SPINE, ...BRANCH_STATUSES]);
+const ORDER_CURSOR = cursorPaginationSchema.shape.cursor.unwrap().regex(/^[A-Za-z0-9_-]+$/u);
+
+function ordersReturnTo(query: URLSearchParams): string {
+  // Only pageParams can verify the tag against the organization chosen at login.
+  const tag = singleParam(query, CONTEXT_PARAM);
+  if (!tag || !CONTEXT_TAG.test(tag)) return ORDERS_PATH;
+  const role = ORDER_ROLE.safeParse(singleParam(query, 'role')).data;
+  const status = ORDER_STATUS.safeParse(singleParam(query, 'status')).data;
+  const cursor = ORDER_CURSOR.safeParse(singleParam(query, 'cursor')).data;
+  // Never reuse a cursor under a different side or filter after dropping a bad field.
+  if (
+    (query.has('role') && !role) ||
+    (query.has('status') && !status) ||
+    (query.has('cursor') && !cursor)
+  ) {
+    return ORDERS_PATH;
+  }
+  return contextHref(tag, ORDERS_PATH, { role, status, cursor });
+}
+
+function redirectToLogin(target: string): NextResponse {
+  const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
+  login.searchParams.set('returnTo', target);
+  const response = NextResponse.redirect(login);
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
+}
+
+function pageResponse(request: NextRequest, headers: Headers): NextResponse {
+  const { pathname, search, searchParams } = request.nextUrl;
+  if (!provincePageEnabled(pathname + search)) return pageNotFound();
+
+  // A loading boundary can commit a 200 before the page redirects.
+  // Decide only anonymous list navigations here, after renewal and both gates.
+  if (
+    (pathname === ORDERS_PATH || pathname === DISCOVERY_PATH) &&
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    !request.cookies.get(SESSION_COOKIE)?.value
+  ) {
+    if (pathname === ORDERS_PATH) return redirectToLogin(ordersReturnTo(searchParams));
+
+    const policy = provinceDiscoveryEnabled();
+    const view = discoveryView(singleParam(searchParams, 'view'));
+    if (
+      !policy.procurement ||
+      (!policy.rfq && searchParams.has('view') && view !== 'aggregations')
+    ) {
+      return pageNotFound();
+    }
+
+    // Match discoveryLogin's allowlist. Only pageParams can verify the tag
+    // against the organization selected after login.
+    const tag = singleParam(searchParams, CONTEXT_PARAM);
+    let target = DISCOVERY_PATH;
+    if (tag && CONTEXT_TAG.test(tag)) {
+      const cursor = discoveryCursor(singleParam(searchParams, 'cursor'));
+      let status: string | undefined;
+      if (policy.rfq && view !== 'aggregations' && searchParams.has('status')) {
+        // discoveryStatus uses Next's page-only notFound(). Reject ambiguous
+        // filtered links here before a cursor can resume in a different queue.
+        const parsed = RFQ_STATUS_FILTER.safeParse(singleParam(searchParams, 'status'));
+        if (
+          !parsed.success ||
+          (searchParams.has('view') && !view) ||
+          (searchParams.has('cursor') && !cursor)
+        ) {
+          return pageNotFound();
+        }
+        status = parsed.data;
+      }
+      target = contextHref(tag, DISCOVERY_PATH, { view, status, cursor });
+    }
+    return redirectToLogin(target);
+  }
+  return NextResponse.next({ request: { headers } });
+}
+
+function singleParam(query: URLSearchParams, name: string): string | undefined {
+  const values = query.getAll(name);
+  return values.length === 1 ? values[0] : undefined;
+}
+
+function pageNotFound(): NextResponse {
+  return new NextResponse(
+    '<!doctype html><html lang="fa" dir="rtl"><title>صفحه پیدا نشد</title><p>صفحه پیدا نشد.</p></html>',
+    {
+      status: 404,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      },
+    },
+  );
 }
 
 /**
@@ -163,12 +271,9 @@ function tenantGateFor(request: NextRequest): TenantGate {
   });
 }
 
-/** This origin's `/account/no-organization`, with no query carried over. */
-function noOrganizationUrl(request: NextRequest) {
-  const target = request.nextUrl.clone();
-  target.pathname = NO_ORGANIZATION_PATH;
-  target.search = '';
-  return target;
+/** The configured public origin also works behind a TLS-terminating proxy. */
+function noOrganizationUrl() {
+  return new URL(NO_ORGANIZATION_PATH, webServerEnv().WEB_PUBLIC_ORIGIN);
 }
 
 function applyRenewal(response: NextResponse, renewal: SessionRenewal): void {

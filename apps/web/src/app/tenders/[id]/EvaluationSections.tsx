@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import type { ReactNode } from 'react';
 
 import {
@@ -212,7 +213,7 @@ function MatrixRow({
         <div>
           <dt className="text-sm text-content-muted">پیشنهاددهنده</dt>
           <dd>
-            <Identifier>{bid.bidderOrganizationId}</Identifier>
+            <OrganizationReference id={bid.bidderOrganizationId} />
           </dd>
         </div>
         <div>
@@ -349,7 +350,7 @@ export function StepBid({
       <div>
         <dt className="text-sm text-content-muted">پیشنهاد انتخاب‌شده</dt>
         <dd>
-          <Identifier>{bid.bidderOrganizationId}</Identifier>
+          <OrganizationReference id={bid.bidderOrganizationId} />
         </dd>
       </div>
       <div>
@@ -405,7 +406,7 @@ function AwardView({ award }: { readonly award: ReadResult<TenderAward> | null }
       <div>
         <dt className="text-sm text-content-muted">برنده</dt>
         <dd>
-          <Identifier>{view.bidderOrganizationId}</Identifier>
+          <OrganizationReference id={view.bidderOrganizationId} />
         </dd>
       </div>
       <div>

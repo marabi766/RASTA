@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { BUSINESS_LINES, type BusinessLine } from '@rasta/contracts';
@@ -5,14 +6,22 @@ import { runUnscoped } from '@rasta/nest-common';
 import { PrismaClient } from '../src/generated/prisma';
 import { INVALID_CURSOR_MESSAGE } from '../src/shared/cursor';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { aroundCommissionHistory, cleanup, databaseUrl, id, ownerDatabaseUrl } from './helpers';
+import { orderEnvironment, seedHeldOrder } from './historical-order';
+import {
+  aroundCommissionHistory,
+  cleanup,
+  databaseUrl,
+  id,
+  ownerDatabaseUrl,
+  wire,
+} from './helpers';
 
 /**
  * Commission by business line (ADR-045; COM-011; docs/23 D-057), over HTTP
  * against a real PostgreSQL.
  *
  * ADR-045 Compliance asks for journal balance, idempotency and reversal per
- * line. Each line below is settled through the public API under its own rule,
+ * line. Each enabled line is settled through the public API under its own rule,
  * at its own rate, and then:
  *
  *  - the settlement journal balances, and carries exactly the line's charge;
@@ -52,22 +61,20 @@ describe('commission by business line (ADR-045)', () => {
     BUSINESS_LINES.map((line, index) => [line, 100 + 25 * index]),
   ) as Record<BusinessLine, number>;
 
-  /** How the money moves for each line — the type, which is not the line. */
-  const TYPE: Record<BusinessLine, string> = {
-    PARTS: 'MARKETPLACE_ORDER',
-    INSURANCE: 'MARKETPLACE_ORDER',
-    MAINTENANCE: 'MAINTENANCE_SERVICE',
-    LOGISTICS: 'LOGISTICS',
-    PROCUREMENT: 'PROCUREMENT_ORDER',
-    CONSTRUCTION: 'CONSTRUCTION_STATEMENT',
-    MARKETPLACE_SERVICE: 'MARKETPLACE_ORDER',
-  };
+  // ADR-045 prices the business line independently of the order type.
+  // Only parts and RFQ orders remain eligible for provincial settlement.
+  const orderType = (line: BusinessLine): 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER' =>
+    line === 'PROCUREMENT' ? 'PROCUREMENT_ORDER' : 'MARKETPLACE_ORDER';
+
+  // Expected scopes for orderEnvironment, independent of the production guard.
+  const enabled: readonly BusinessLine[] = ['PARTS', 'PROCUREMENT', 'INSURANCE'];
+  const disabled = BUSINESS_LINES.filter((line) => !enabled.includes(line));
 
   const GROSS = 2_000_000n;
   const ruleOf: Partial<Record<BusinessLine, string>> = {};
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: orderEnvironment });
     http = harness.app.getHttpServer() as Server;
 
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', as(payer));
@@ -81,9 +88,29 @@ describe('commission by business line (ADR-045)', () => {
       await request(http).get('/v1/wallets/me').set('authorization', as(organizationId));
     }
 
-    for (const line of BUSINESS_LINES) {
+    // Retained rules predate the current deployment selection.
+    await aroundCommissionHistory(async (tx) => {
+      for (const line of disabled) {
+        const rule = await tx.commissionRule.create({
+          data: {
+            id: id('CMR'),
+            organizationId: payee,
+            businessLine: line,
+            rateBasisPoints: RATE[line],
+            validFrom: new Date(Date.now() - 60_000),
+            status: 'ACTIVE',
+            createdBy: 'itest',
+            updatedBy: 'itest',
+          },
+        });
+        ruleOf[line] = rule.id;
+      }
+    });
+
+    for (const line of enabled) {
       const created = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -101,19 +128,26 @@ describe('commission by business line (ADR-045)', () => {
     await harness.close();
   });
 
-  /** Creates, authorises and settles one held transaction; returns both bodies. */
+  /** Exercise authorisation, settlement and replay through HTTP on a retained hold. */
   async function settle(
     label: string,
-    body: { transactionType: string; businessLine?: string; counterpartyOrganizationId: string },
-  ) {
-    const created = await request(http)
-      .post('/v1/transactions')
-      .set('authorization', as(payer))
-      .set('idempotency-key', id(`cbl-${label}`))
-      .send({ ...body, grossAmountMinor: String(GROSS), currency: 'IRR', holdFunds: true })
-      .expect(201);
+    body: {
+      transactionType: 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER';
+      businessLine?: BusinessLine;
+      counterpartyOrganizationId: string;
+    },
+  ): Promise<{
+    transactionId: string;
+    settled: Record<string, string | boolean | null>;
+    key: string;
+  }> {
+    const { id: transactionId } = await seedHeldOrder(harness.prisma, {
+      ...body,
+      organizationId: payer,
+      grossAmountMinor: GROSS,
+    });
     await request(http)
-      .post(`/v1/transactions/${created.body.id}/authorise-settlement`)
+      .post(`/v1/transactions/${transactionId}/authorise-settlement`)
       .set('authorization', as(payer))
       .set('idempotency-key', id(`cbl-${label}-auth`))
       .expect(200);
@@ -122,33 +156,138 @@ describe('commission by business line (ADR-045)', () => {
       .post('/v1/settlements')
       .set('authorization', as(payer))
       .set('idempotency-key', key)
-      .send({ transactionId: created.body.id })
+      .send({ transactionId })
       .expect(201);
-    return { transactionId: created.body.id as string, settled: settled.body, key };
+    return { transactionId, settled: settled.body, key };
   }
 
-  function commissionRowsOf(transactionId: string) {
+  function commissionRowsOf(transactionId: string, organizationId = payee) {
     return runUnscoped('the suite reads the commission it asserts on', () =>
-      harness.prisma.client.commission.findMany({ where: { transactionId } }),
+      harness.prisma.client.commission.findMany({ where: { organizationId, transactionId } }),
     );
   }
 
-  function outboxPayloads(eventName: string, aggregateId: string) {
+  function outboxPayloads(eventName: string, aggregateId: string, organizationId = payee) {
     return runUnscoped('the suite reads the outbox it asserts on', async () =>
       (
-        await harness.prisma.client.outboxMessage.findMany({ where: { eventName, aggregateId } })
+        await harness.prisma.client.outboxMessage.findMany({
+          where: { organizationId, eventName, aggregateId },
+        })
       ).map((row) => (row.payload as unknown as { payload: Record<string, unknown> }).payload),
     );
   }
 
-  describe.each(BUSINESS_LINES)('a %s transaction', (line) => {
+  function ruleState() {
+    return runUnscoped(
+      'check both target tenants and the acting administrator’s outbox',
+      async () => {
+        const organizationId = { in: [payee, stranger, payer] };
+        return {
+          rules: await harness.prisma.client.commissionRule.findMany({
+            where: { organizationId },
+            orderBy: { id: 'asc' },
+          }),
+          events: await harness.prisma.client.outboxMessage.findMany({
+            where: { organizationId, eventName: 'COMMISSION_RULE_CHANGED' },
+            select: { id: true },
+            orderBy: { id: 'asc' },
+          }),
+        };
+      },
+    );
+  }
+
+  it.each(disabled)(
+    'rejects %s writes and retries without changing rules or emitting events',
+    async (line) => {
+      const before = await ruleState();
+      const createKey = ulid();
+      const updateKey = ulid();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // The target has no rule, so an overlap cannot explain the refusal.
+        const created = await request(http)
+          .post('/v1/commissions/rules')
+          .set('Idempotency-Key', createKey)
+          .set('authorization', asSystem())
+          .send({ organizationId: stranger, businessLine: line, rateBasisPoints: RATE[line] })
+          .expect(403);
+        const closed = await request(http)
+          .patch(`/v1/commissions/rules/${ruleOf[line]}`)
+          .set('Idempotency-Key', updateKey)
+          .set('authorization', asSystem())
+          .send({ status: 'INACTIVE' })
+          .expect(403);
+        expect(created.body.code).toBe('FORBIDDEN');
+        expect(closed.body.code).toBe('FORBIDDEN');
+        expect(await ruleState()).toEqual(before);
+      }
+    },
+  );
+
+  it('rejects a disabled type even on an enabled line without changing rules or emitting events', async () => {
+    const before = await ruleState();
+    await request(http)
+      .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
+      .set('authorization', asSystem())
+      .send({
+        organizationId: stranger,
+        businessLine: 'PARTS',
+        transactionType: 'CONSTRUCTION_STATEMENT',
+        rateBasisPoints: RATE.PARTS,
+      })
+      .expect(403);
+    expect(await ruleState()).toEqual(before);
+  });
+
+  it.each(disabled)(
+    'retains the historical %s price without authorising a new settlement',
+    async (line) => {
+      const { id: transactionId } = await seedHeldOrder(harness.prisma, {
+        organizationId: payer,
+        counterpartyOrganizationId: payee,
+        transactionType: orderType(line),
+        businessLine: line,
+        grossAmountMinor: GROSS,
+      });
+      const readOrder = () =>
+        runUnscoped('inspect the payer’s retained order', () =>
+          harness.prisma.client.transaction.findUniqueOrThrow({
+            where: { id: transactionId, organizationId: payer },
+          }),
+        );
+      const before = await readOrder();
+      expect(before).toMatchObject({
+        status: 'HELD',
+        pricingOutcome: 'RULE_APPLIED',
+        pricingRuleId: ruleOf[line],
+      });
+      const { commissions } = wire(harness.prisma);
+      const charge = await harness.prisma.transaction((tx) =>
+        commissions.chargeFor(tx, { ...before, organizationId: payee }),
+      );
+      expect(charge).toMatchObject({
+        ruleId: ruleOf[line],
+        amountMinor: (GROSS * BigInt(RATE[line])) / 10_000n,
+      });
+      await request(http)
+        .post(`/v1/transactions/${transactionId}/authorise-settlement`)
+        .set('authorization', as(payer))
+        .set('Idempotency-Key', ulid())
+        .expect(403);
+      expect(await readOrder()).toEqual(before);
+      expect(await commissionRowsOf(transactionId)).toHaveLength(0);
+    },
+  );
+
+  describe.each(enabled)('a %s transaction', (line) => {
     let transactionId: string;
     let settled: Record<string, string | boolean | null>;
     let key: string;
 
     beforeAll(async () => {
       ({ transactionId, settled, key } = await settle(line.toLowerCase(), {
-        transactionType: TYPE[line],
+        transactionType: orderType(line),
         businessLine: line,
         counterpartyOrganizationId: payee,
       }));
@@ -310,7 +449,7 @@ describe('commission by business line (ADR-045)', () => {
           id: id('CMR'),
           organizationId: unpriced,
           businessLine: null,
-          transactionType: 'LOGISTICS',
+          transactionType: 'MARKETPLACE_ORDER',
           rateBasisPoints: 300,
           validFrom: new Date(Date.now() - 60_000),
           status: 'ACTIVE',
@@ -321,19 +460,19 @@ describe('commission by business line (ADR-045)', () => {
     );
 
     const lineless = await settle('legacy-lineless', {
-      transactionType: 'LOGISTICS',
+      transactionType: 'MARKETPLACE_ORDER',
       counterpartyOrganizationId: unpriced,
     });
     expect(lineless.settled).toMatchObject({
       commissionOutcome: 'RULE_APPLIED',
       commissionAmountMinor: String((GROSS * 300n) / 10_000n),
     });
-    expect((await commissionRowsOf(lineless.transactionId))[0]?.ruleId).toBe(legacy.id);
+    expect((await commissionRowsOf(lineless.transactionId, unpriced))[0]?.ruleId).toBe(legacy.id);
 
-    // …and it gains no new meaning: a LOGISTICS-line transaction is not its.
+    // …and it gains no new meaning: it cannot price an order with a PARTS line.
     const lined = await settle('legacy-lined', {
-      transactionType: 'LOGISTICS',
-      businessLine: 'LOGISTICS',
+      transactionType: 'MARKETPLACE_ORDER',
+      businessLine: 'PARTS',
       counterpartyOrganizationId: unpriced,
     });
     expect(lined.settled.commissionOutcome).toBe('NO_ACTIVE_RULE');
@@ -342,14 +481,20 @@ describe('commission by business line (ADR-045)', () => {
     // D-057) — and the close is recorded with the line it lacks.
     await request(http)
       .patch(`/v1/commissions/rules/${legacy.id}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ status: 'INACTIVE' })
       .expect(200);
-    const [change] = await outboxPayloads('COMMISSION_RULE_CHANGED', legacy.id);
+    const [change] = await outboxPayloads('COMMISSION_RULE_CHANGED', legacy.id, unpriced);
     expect(change).toMatchObject({
       change: 'UPDATED',
-      before: { businessLine: null, transactionType: 'LOGISTICS', status: 'ACTIVE', validTo: null },
-      after: { businessLine: null, transactionType: 'LOGISTICS', status: 'ACTIVE' },
+      before: {
+        businessLine: null,
+        transactionType: 'MARKETPLACE_ORDER',
+        status: 'ACTIVE',
+        validTo: null,
+      },
+      after: { businessLine: null, transactionType: 'MARKETPLACE_ORDER', status: 'ACTIVE' },
     });
     expect((change?.after as { validTo: string | null }).validTo).not.toBeNull();
   });
@@ -366,6 +511,7 @@ describe('commission by business line (ADR-045)', () => {
       ]) {
         const refused = await request(http)
           .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send(body)
           .expect(400);
@@ -393,16 +539,19 @@ describe('commission by business line (ADR-045)', () => {
     it('lets no organization administrator write or close a rule, its own included', async () => {
       await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(payee))
         .send({ organizationId: payee, businessLine: 'PARTS', rateBasisPoints: 1 })
         .expect(403);
       await request(http)
         .patch(`/v1/commissions/rules/${ruleOf.PARTS}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(payee))
         .send({ status: 'INACTIVE' })
         .expect(403);
       await request(http)
         .patch(`/v1/commissions/rules/${ruleOf.PARTS}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(stranger))
         .send({ status: 'INACTIVE' })
         .expect(403);
@@ -450,10 +599,15 @@ describe('commission by business line (ADR-045)', () => {
         expect([line, leaked]).toEqual([line, []]);
       }
       const own = await request(http)
+        .get('/v1/commissions/rules?businessLine=PARTS')
+        .set('authorization', as(payee))
+        .expect(200);
+      expect(own.body.items.map((rule: { id: string }) => rule.id)).toContain(ruleOf.PARTS);
+      const hidden = await request(http)
         .get('/v1/commissions/rules?businessLine=CONSTRUCTION')
         .set('authorization', as(payee))
         .expect(200);
-      expect(own.body.items.map((rule: { id: string }) => rule.id)).toContain(ruleOf.CONSTRUCTION);
+      expect(hidden.body.items).toEqual([]);
     });
 
     it('answers 404 for another organization’s transaction, line and charge included', async () => {
@@ -498,14 +652,14 @@ describe('commission by business line (ADR-045)', () => {
     const partsApplied: string[] = [];
 
     async function commissionOf(transactionId: string): Promise<string> {
-      const [row] = await commissionRowsOf(transactionId);
+      const [row] = await commissionRowsOf(transactionId, pager);
       expect(row).toBeDefined();
       return row!.id;
     }
 
     async function settleFor(label: string, line: BusinessLine): Promise<string> {
       const { transactionId } = await settle(`pager-${label}`, {
-        transactionType: TYPE[line],
+        transactionType: orderType(line),
         businessLine: line,
         counterpartyOrganizationId: pager,
       });
@@ -558,6 +712,7 @@ describe('commission by business line (ADR-045)', () => {
       for (const line of ['PARTS', 'INSURANCE'] as const) {
         await request(http)
           .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send({ organizationId: pager, businessLine: line, rateBasisPoints: RATE[line] })
           .expect(201);

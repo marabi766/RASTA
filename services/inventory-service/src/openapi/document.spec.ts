@@ -219,12 +219,14 @@ describe('the committed OpenAPI document', () => {
         .map((entry) => entry.key)
         .sort(),
     ).toEqual([
+      'GET /v1/internal/return-requests/{id}/return-mirror',
       'GET /v1/internal/return-requests/{id}/return-shipment',
       'POST /v1/internal/return-requests/{id}/dispatch-withdrawal',
     ]);
+    const mirror = operation('GET /v1/internal/return-requests/{id}/return-mirror');
     const read = operation('GET /v1/internal/return-requests/{id}/return-shipment');
     const withdraw = operation('POST /v1/internal/return-requests/{id}/dispatch-withdrawal');
-    for (const internal of [read, withdraw]) {
+    for (const internal of [mirror, read, withdraw]) {
       expect(internal.security).toEqual([{ internalToken: [] }]);
       expect(internal.parameters.filter((p) => p.in === 'header')).toEqual([]);
       expect(internal.responses['404']).toBeUndefined();

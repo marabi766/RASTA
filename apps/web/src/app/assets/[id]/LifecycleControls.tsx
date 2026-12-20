@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
 import { Alert, ButtonLink } from '@/ui';
+import { provincePageEnabled } from '@/server/province';
 import {
   OPEN_WORK_NOTES,
   statusTargetsFrom,
@@ -17,8 +18,8 @@ import { ownValue } from '@/lib/own-key';
  * The page decides **which** commands to offer — a role it may use and a status
  * the transition table allows from — and signs a baseline for each
  * (`sealAssetLifecycleBaseline`); this renders exactly the ones it was given a
- * baseline for. So there is no role or status logic here to drift from the
- * page's, and a command with no token cannot be drawn.
+ * baseline for. Open work always blocks local commands, even when the owning
+ * service is outside the provincial profile (docs/24 Q-94).
  */
 
 export interface LifecycleToken {
@@ -64,27 +65,30 @@ export function LifecycleControls({
   csrfToken,
   tokens,
 }: LifecycleControlsProps) {
-  const targets = statusTargetsFrom(status);
   const openWork = ownValue(OPEN_WORK_NOTES, status);
-
-  return (
-    <div className="flex flex-col gap-8">
-      {/* Work another service holds: the person is told whose it is and what to
-          do first, instead of a form that would be refused (docs/24 Q-94). */}
-      {openWork ? (
-        <Alert
-          tone="info"
-          title={openWork.title}
-          actions={
+  if (openWork) {
+    const ownerEnabled = provincePageEnabled(openWork.href);
+    return (
+      <Alert
+        tone="info"
+        title={openWork.title}
+        actions={
+          ownerEnabled ? (
             <ButtonLink tone="secondary" href={openWork.href}>
               رفتن به بخش مربوط
             </ButtonLink>
-          }
-        >
-          {openWork.text}
-        </Alert>
-      ) : null}
+          ) : null
+        }
+      >
+        {openWork.text}
+        {ownerEnabled ? ` ${openWork.guidance}` : null}
+      </Alert>
+    );
+  }
 
+  const targets = statusTargetsFrom(status);
+  return (
+    <div className="flex flex-col gap-8">
       {tokens.activate ? (
         <Block headingId="lifecycle-activate" title="فعال‌سازی">
           <ActivateAssetForm assetId={assetId} csrfToken={csrfToken} {...tokens.activate} />

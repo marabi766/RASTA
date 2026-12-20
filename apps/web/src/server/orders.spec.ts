@@ -1,6 +1,15 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { OrderDetailScreen } from '@/app/orders/[id]/OrderDetailScreen';
+import { submitOrderCommand } from '@/app/orders/[id]/actions';
+import { IDLE_ORDER_COMMAND_FORM } from '@/app/orders/[id]/form-state';
+import { CSRF_FIELD } from './csrf';
+import { currentSession } from './current-session';
+import { mintSubmissionId, SUBMISSION_FIELD } from './submission';
 import { GENERIC_FIELD_MESSAGE } from '@/lib/form-issues';
 import { EMPTY_ORDER_COMMAND_FORM, type OrderCommandFormValues } from '@/lib/order-fields';
 
@@ -8,14 +17,19 @@ import {
   ORDER_COMMAND_TABLE,
   fetchOrder,
   fetchOrders,
+  fetchReturnOrder,
   DISPUTE_FORM_STALE,
   RECEIPT_NOTE_REFUSAL,
   issueOrderCommand,
   orderCommandFormValues,
   parseOrderCommand,
+  type OrderCommandRequest,
 } from './orders';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('./money-gate', () => ({ mayDispatch: async () => true }));
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_BUYER');
@@ -85,7 +99,18 @@ function withFetch<T>(handler: typeof fetch, run: () => Promise<T>): Promise<T> 
 }
 
 /** Past 2^53: a `number` could not hold it, and would not say so. */
-const HUGE = '90071992547409931234';
+const HUGE = '18014398509482085';
+
+const LINE = {
+  offerId: 'OFR_1',
+  productId: 'PRD_1',
+  productName: 'فیلتر روغن',
+  quantity: 2,
+  unitPriceMinor: '50',
+  lineTotalMinor: '100',
+  currency: 'IRR',
+  offerVersion: 3,
+};
 
 const ORDER = {
   id: 'ORD_1',
@@ -95,15 +120,15 @@ const ORDER = {
   totalAmountMinor: HUGE,
   currency: 'IRR',
   lines: [
+    LINE,
     {
-      offerId: 'OFR_1',
-      productId: 'PRD_1',
-      productName: 'فیلتر روغن',
-      quantity: 2,
-      unitPriceMinor: '45000000',
-      lineTotalMinor: '90000000',
-      currency: 'IRR',
-      offerVersion: 3,
+      ...LINE,
+      offerId: 'OFR_2',
+      productId: 'PRD_2',
+      productName: 'فیلتر هوا',
+      quantity: 5,
+      unitPriceMinor: '3602879701896397',
+      lineTotalMinor: '18014398509481985',
     },
   ],
   confirmedAt: '2026-09-20T08:00:00.000Z',
@@ -116,6 +141,7 @@ const ORDER = {
   createdAt: '2026-09-19T08:00:00.000Z',
   placedBy: 'USR_1',
   economicTransactionId: 'TX_1',
+  economicSettlementId: 'STL_1',
   availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
 };
 
@@ -127,6 +153,19 @@ const values = (overrides: Partial<OrderCommandFormValues>): OrderCommandFormVal
 // ---------------------------------------------------------------------------
 
 describe('reading an order', () => {
+  it.each([
+    { trackingReference: '   ' },
+    { trackingReference: 'x'.repeat(129) },
+    { trackingReference: 'ABC\u202e123' },
+    { trackingReference: 'ABC', fulfilledAt: null },
+  ])('rejects invalid or premature shipment tracking %#', async (fields) => {
+    const { impl } = answering({ ...ORDER, ...fields });
+    expect(await withFetch(impl, () => fetchOrder(SESSION, ORDER.id))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('keeps an amount past 2^53 exactly, as the string it arrived as', async () => {
     const { impl } = answering(ORDER);
     const result = await withFetch(impl, () => fetchOrder(SESSION, 'ORD_1'));
@@ -135,10 +174,76 @@ describe('reading an order', () => {
     expect(typeof (result.kind === 'OK' && result.data.totalAmountMinor)).toBe('string');
   });
 
-  it('refuses an amount that is not whole minor units, rather than rendering it', async () => {
-    const { impl } = answering({ ...ORDER, totalAmountMinor: '12.5' });
-    const result = await withFetch(impl, () => fetchOrder(SESSION, 'ORD_1'));
-    expect(result.kind).toBe('MALFORMED');
+  const single = (line: Partial<typeof LINE>, total = LINE.lineTotalMinor) => ({
+    lines: [{ ...LINE, ...line }],
+    totalAmountMinor: total,
+  });
+  const overflow = '9223372036854775808';
+
+  it('accepts the maximum quantity and signed 64-bit total without rounding', async () => {
+    const totalAmountMinor = '9223372036854775807';
+    const remainder = '9223372036853775807';
+    const { impl } = answering({
+      ...ORDER,
+      lines: [
+        { ...LINE, quantity: 1_000_000, unitPriceMinor: '1', lineTotalMinor: '1000000' },
+        { ...ORDER.lines[1], quantity: 1, unitPriceMinor: remainder, lineTotalMinor: remainder },
+      ],
+      totalAmountMinor,
+    });
+    expect(await withFetch(impl, () => fetchOrder(SESSION, ORDER.id))).toMatchObject({
+      kind: 'OK',
+      data: { totalAmountMinor },
+    });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['missing lines', { lines: undefined }],
+    ['empty lines', { lines: [] }],
+    ['too many lines', { lines: Array.from({ length: 51 }, () => LINE), totalAmountMinor: '5100' }],
+    ['negative quantity', single({ quantity: -2, unitPriceMinor: '-50' })],
+    ['zero quantity', single({ quantity: 0, lineTotalMinor: '0' }, '0')],
+    ['fractional quantity', single({ quantity: 2.5, unitPriceMinor: '40' })],
+    [
+      'excess quantity',
+      single({ quantity: 1_000_001, unitPriceMinor: '1', lineTotalMinor: '1000001' }, '1000001'),
+    ],
+    ['zero price', single({ unitPriceMinor: '0', lineTotalMinor: '0' }, '0')],
+    ['negative amounts', single({ unitPriceMinor: '-50', lineTotalMinor: '-100' }, '-100')],
+    ['fractional amount', { totalAmountMinor: '12.5' }],
+    ['fractional price', single({ unitPriceMinor: '50.0' })],
+    ['invalid line total', single({ lineTotalMinor: 'invalid' })],
+    ['oversized decimal string', single({ unitPriceMinor: '9'.repeat(1000) })],
+    ['non-decimal price', single({ unitPriceMinor: '0x32' })],
+    ['numeric line total', { lines: [{ ...LINE, lineTotalMinor: 100 }], totalAmountMinor: '100' }],
+    [
+      'oversized amount',
+      single({ quantity: 1, unitPriceMinor: overflow, lineTotalMinor: overflow }, overflow),
+    ],
+    ['unsupported currency', { ...single({ currency: 'XAU' }), currency: 'XAU' }],
+    ['mixed currencies', { lines: [LINE, { ...ORDER.lines[1], currency: 'USD' }] }],
+    ['wrong line with matching sum', single({ lineTotalMinor: '999' }, '999')],
+    ['wrong order total', single({}, '999')],
+    [
+      'one rial lost in multiplication',
+      {
+        lines: [LINE, { ...ORDER.lines[1], lineTotalMinor: '18014398509481984' }],
+        totalAmountMinor: '18014398509482084',
+      },
+    ],
+    ['one rial lost in summation', { totalAmountMinor: '18014398509482084' }],
+  ])('rejects %s on detail, return and the whole list page', async (_, patch) => {
+    const invalid = { ...ORDER, ...patch };
+    const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+    const { impl } = answering(invalid);
+    await withFetch(impl, async () => {
+      expect(await fetchOrder(SESSION, ORDER.id)).toStrictEqual(malformed);
+      expect(await fetchReturnOrder(SESSION, ORDER.id)).toStrictEqual(malformed);
+    });
+    const page = answering({ items: [{ ...ORDER, id: 'ORD_2' }, invalid], nextCursor: 'next' });
+    expect(await withFetch(page.impl, () => fetchOrders(SESSION, { role: 'BUYER' }))).toStrictEqual(
+      malformed,
+    );
   });
 
   it('refuses a createdAt the date formatter would throw on, rather than rendering it', async () => {
@@ -187,11 +292,195 @@ describe('reading an order', () => {
       kind: 'NOT_FOUND',
     });
   });
+});
 
-  it('asks the list for one side, in the service’s own term', async () => {
-    const { impl, seen } = answering({ items: [ORDER], nextCursor: null });
-    await withFetch(impl, () => fetchOrders(SESSION, { role: 'SUPPLIER' }));
-    expect(seen[0]!.url).toContain('role=SUPPLIER');
+describe('binding order reads to the selected organization', () => {
+  // Refresh changed the token default, but the session is still pinned to the buyer.
+  const buyer: WebSession = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_SUPPLIER', [], {
+      org_ids: ['ORG_BUYER', 'ORG_SUPPLIER'],
+      org_roles: ['ORG_BUYER:ORGANIZATION_ADMIN', 'ORG_SUPPLIER:ORGANIZATION_ADMIN'],
+    }),
+  };
+  const supplier: WebSession = { ...buyer, organizationId: 'ORG_SUPPLIER' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  const foreign = { ...ORDER, buyerOrganizationId: 'ORG_X', supplierOrganizationId: 'ORG_Y' };
+  const reversed = {
+    ...ORDER,
+    buyerOrganizationId: ORDER.supplierOrganizationId,
+    supplierOrganizationId: ORDER.buyerOrganizationId,
+  };
+
+  describe('platform detail access', () => {
+    const disputed = {
+      ...foreign,
+      status: 'DISPUTED',
+      openDisputeId: 'DSP_1',
+      availableActions: ['RESOLVE_DISPUTE'],
+    };
+    const memberships = {
+      org_ids: ['ORG_UNION', 'ORG_OTHER'],
+      org_roles: ['ORG_UNION:UNION_ADMIN', 'ORG_OTHER:ORGANIZATION_ADMIN'],
+    };
+    const reviewer: WebSession = {
+      ...SESSION,
+      organizationId: 'ORG_UNION',
+      accessToken: actingAccessToken('ORG_OTHER', [], memberships),
+    };
+
+    it('uses the pinned union for detail only and loses access on switching away', async () => {
+      const { impl, seen } = answering(disputed);
+      const switched = { ...reviewer, organizationId: 'ORG_OTHER' };
+      await withFetch(impl, async () => {
+        const detail = await fetchOrder(reviewer, ORDER.id);
+        expect(detail).toMatchObject({
+          kind: 'OK',
+          data: { id: ORDER.id, openDisputeId: 'DSP_1', availableActions: ['RESOLVE_DISPUTE'] },
+        });
+        expect(JSON.stringify(detail)).not.toMatch(/economic|placedBy/);
+        expect(await fetchOrder(switched, ORDER.id)).toStrictEqual(malformed);
+        expect(await fetchOrder(reviewer, 'ORD_2')).toStrictEqual(malformed);
+        expect(await fetchReturnOrder(reviewer, ORDER.id)).toStrictEqual(malformed);
+      });
+      expect(seen.map((call) => call.headers['x-organization-id'])).toEqual([
+        'ORG_UNION',
+        'ORG_OTHER',
+        'ORG_UNION',
+        'ORG_UNION',
+      ]);
+    });
+
+    it('cannot borrow reviewer access from the token default after refresh', async () => {
+      const outsider = {
+        ...reviewer,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_UNION', [], memberships),
+      };
+      const { impl } = answering(disputed);
+      expect(await withFetch(impl, () => fetchOrder(outsider, ORDER.id))).toStrictEqual(malformed);
+    });
+
+    it.each([null, 'ORG_REMOVED'])(
+      'refuses an unavailable pin (%s) before dispatch',
+      async (organizationId) => {
+        const { impl, seen } = answering(disputed);
+        const session = { ...reviewer, organizationId };
+        expect(await withFetch(impl, () => fetchOrder(session, ORDER.id))).toEqual({
+          kind: 'FORBIDDEN',
+        });
+        expect(seen).toHaveLength(0);
+      },
+    );
+
+    it('respects global system detail visibility without inventing actions', async () => {
+      const admin = {
+        ...SESSION,
+        accessToken: actingAccessToken('ORG_BUYER', ['OPERATOR'], {
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      };
+      const { impl } = answering({ ...foreign, availableActions: [] });
+      expect(await withFetch(impl, () => fetchOrder(admin, ORDER.id))).toMatchObject({
+        kind: 'OK',
+        data: { id: ORDER.id, availableActions: [] },
+      });
+    });
+
+    it.each(['UNION_ADMIN', 'SYSTEM_ADMIN'])('denies AUDITOR mixed with %s', async (role) => {
+      const auditor = {
+        ...SESSION,
+        accessToken: actingAccessToken('ORG_BUYER', [role, 'AUDITOR']),
+      };
+      const { impl, seen } = answering(disputed);
+      await withFetch(impl, async () => {
+        expect(await fetchOrder(auditor, ORDER.id)).toEqual({ kind: 'FORBIDDEN' });
+        expect(await fetchReturnOrder(auditor, ORDER.id)).toEqual({ kind: 'FORBIDDEN' });
+        expect(await fetchOrders(auditor, { role: 'BUYER' })).toEqual({ kind: 'FORBIDDEN' });
+      });
+      expect(seen).toHaveLength(0);
+    });
+
+    it.each(['BUYER', 'SUPPLIER'] as const)('keeps %s lists party-only', async (role) => {
+      const { impl } = answering({ items: [disputed], nextCursor: 'private-cursor' });
+      expect(await withFetch(impl, () => fetchOrders(reviewer, { role }))).toStrictEqual(malformed);
+    });
+
+    it.each([
+      [403, 'FORBIDDEN'],
+      [404, 'NOT_FOUND'],
+    ] as const)('honours a service %i for a reviewer', async (status, kind) => {
+      const { impl } = answering(disputed, status);
+      expect(await withFetch(impl, () => fetchOrder(reviewer, ORDER.id))).toEqual({ kind });
+    });
+  });
+
+  describe.each([fetchOrder, fetchReturnOrder])('%p', (readOrder) => {
+    it('rejects a different order even for the same parties', async () => {
+      const { impl } = answering(ORDER);
+      expect(await withFetch(impl, () => readOrder(buyer, 'ORD_2'))).toStrictEqual(malformed);
+    });
+
+    it('rejects the requested ID when neither party matches', async () => {
+      const { impl } = answering(foreign);
+      expect(await withFetch(impl, () => readOrder(buyer, ORDER.id))).toStrictEqual(malformed);
+    });
+
+    it('stops disclosing a buyer order after switching to an unrelated organization', async () => {
+      const { impl } = answering({ ...ORDER, supplierOrganizationId: 'ORG_X' });
+      await withFetch(impl, async () => {
+        expect((await readOrder(buyer, ORDER.id)).kind).toBe('OK');
+        expect(await readOrder(supplier, ORDER.id)).toStrictEqual(malformed);
+      });
+    });
+  });
+
+  it('allows the supplier to read economic references only for return verification', async () => {
+    const { impl } = answering(ORDER);
+    await withFetch(impl, async () => {
+      const detail = await fetchOrder(supplier, ORDER.id);
+      if (detail.kind !== 'OK') throw new Error('expected supplier order');
+      expect(detail.data).not.toHaveProperty('economicTransactionId');
+      expect(detail.data).not.toHaveProperty('economicSettlementId');
+      expect(await fetchReturnOrder(supplier, ORDER.id)).toMatchObject({
+        kind: 'OK',
+        data: {
+          economicTransactionId: 'TX_1',
+          economicSettlementId: 'STL_1',
+          totalAmountMinor: HUGE,
+          lines: [{ lineTotalMinor: '100' }, { lineTotalMinor: '18014398509481985' }],
+        },
+      });
+    });
+  });
+
+  describe.each([
+    { role: 'BUYER', session: buyer, switched: supplier },
+    { role: 'SUPPLIER', session: supplier, switched: buyer },
+  ] as const)('listing as $role', ({ role, session, switched }) => {
+    it.each([foreign, reversed])(
+      'rejects the entire page for a later row with buyer $buyerOrganizationId',
+      async (invalid) => {
+        const items = [ORDER, { ...invalid, id: 'ORD_2' }];
+        const { impl } = answering({ items, nextCursor: 'private-cursor' });
+        expect(await withFetch(impl, () => fetchOrders(session, { role }))).toStrictEqual(
+          malformed,
+        );
+      },
+    );
+
+    it('releases the page and cursor only for the selected side', async () => {
+      const { impl, seen } = answering({ items: [ORDER], nextCursor: 'next' });
+      const result = await withFetch(impl, () => fetchOrders(session, { role }));
+      expect(seen[0]!.url).toContain(`role=${role}`);
+      expect(seen[0]!.headers['x-organization-id']).toBe(session.organizationId);
+      expect(result).toMatchObject({
+        kind: 'OK',
+        data: { items: [{ id: ORDER.id, totalAmountMinor: HUGE }], nextCursor: 'next' },
+      });
+      expect(JSON.stringify(result)).not.toContain('economic');
+      expect(await withFetch(impl, () => fetchOrders(switched, { role }))).toStrictEqual(malformed);
+    });
   });
 });
 
@@ -428,6 +717,511 @@ describe('the commands that cannot be walked back', () => {
 });
 
 describe('issuing a command', () => {
+  const key = 'sub_aaaaaaaaaaaaaaaaaaaa';
+  const buyer = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER'], { sub: 'USR_BUYER' }),
+  };
+  const supplier = {
+    ...SESSION,
+    organizationId: ORDER.supplierOrganizationId,
+    accessToken: actingAccessToken(ORDER.supplierOrganizationId, ['SUPPLIER'], {
+      sub: 'subject',
+      rasta_uid: 'USR_SELLER',
+    }),
+  };
+  const operator = {
+    ...SESSION,
+    organizationId: 'ORG_UNION',
+    accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN'], {
+      sub: 'subject',
+      rasta_uid: 'USR_OPERATOR',
+    }),
+  };
+  const disputeId = 'DSP_01JC0000000000000000000000';
+  const reviewId = 'REV_01JC0000000000000000000000';
+  function reviewReceipt(
+    submission = key,
+    order = ORDER.id,
+    id = reviewId,
+  ): {
+    id: string;
+    rating: number;
+    receiptProof: string;
+  } {
+    return {
+      id,
+      rating: 4,
+      receiptProof: createHmac('sha256', SESSION.accessToken)
+        .update(
+          JSON.stringify([
+            'rasta:order-review:v2',
+            SESSION.subject,
+            ORDER.buyerOrganizationId,
+            order,
+            submission,
+            id,
+            4,
+            null,
+            null,
+          ]),
+        )
+        .digest('base64url'),
+    };
+  }
+  const review = reviewReceipt();
+  const reason = 'قطعه با سفارش مطابق نیست';
+  const decision = { disputeId, resolution: reason, responsibility: 'SUPPLIER' };
+  const fulfilled = { ...ORDER, openDisputeId: null };
+  const confirmed = { ...fulfilled, status: 'CONFIRMED', fulfilledAt: null };
+  const held = { ...confirmed, status: 'FUNDS_HELD', confirmedAt: null };
+  const received = {
+    ...fulfilled,
+    status: 'RECEIPT_CONFIRMED',
+    receiptConfirmedAt: '2026-09-22T08:00:00.000Z',
+  };
+  const disputed = { ...fulfilled, status: 'DISPUTED', openDisputeId: disputeId };
+  const cancelling = { ...fulfilled, status: 'CANCELLING', cancellationReason: reason };
+  const confirm = { command: 'CONFIRM', body: {} } as const;
+  const fulfill = { command: 'FULFILL', body: {} } as const;
+  const receipt = { command: 'CONFIRM_RECEIPT', body: {} } as const;
+  const raise = { command: 'RAISE_DISPUTE', body: { reason } } as const;
+  const cancel = { command: 'CANCEL', body: { reason } } as const;
+  const refund = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'REFUND' } } as const;
+  const settle = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'SETTLE' } } as const;
+  const rate = { command: 'REVIEW', body: { rating: review.rating } } as const;
+
+  const delivery = { trackingReference: 'WAYBILL-1', note: 'تحویل به انبار' };
+  const tracked = { command: 'FULFILL', body: delivery } as const;
+
+  function commandReceipt<T extends { id: string; status: string }>(
+    order: T,
+    path: string,
+    terms: readonly (string | null)[],
+    submission = key,
+  ): T & { commandProof: string } {
+    const seller = path === 'confirm' || path === 'fulfill';
+    const commandProof = createHmac('sha256', submission)
+      .update(
+        JSON.stringify([
+          `POST /v1/orders/:id/${path}`,
+          seller ? ORDER.supplierOrganizationId : ORDER.buyerOrganizationId,
+          'USER',
+          seller ? 'USR_SELLER' : 'USR_BUYER',
+          null,
+          order.id,
+          ORDER.buyerOrganizationId,
+          ORDER.supplierOrganizationId,
+          order.status,
+          ...terms,
+        ]),
+      )
+      .digest('hex');
+    return { ...order, commandProof };
+  }
+
+  function disputeReceipt<T extends { id: string; status: string }>(
+    order: T,
+    action: 'FILE' | 'SETTLE' | 'REFUND',
+    submission = key,
+  ): T & { disputeProof: string } {
+    const scope =
+      action === 'FILE'
+        ? ['POST /v1/orders/:id/disputes', 'ORG_BUYER', 'USER', 'USR_BUYER', null]
+        : ['POST /v1/orders/:id/disputes/resolve', 'ORG_UNION', 'USER', 'USR_OPERATOR', null];
+    const terms = action === 'FILE' ? [disputeId, reason] : [disputeId, action, reason, 'SUPPLIER'];
+    const disputeProof = createHmac('sha256', submission)
+      .update(
+        JSON.stringify([
+          ...scope,
+          order.id,
+          ORDER.buyerOrganizationId,
+          ORDER.supplierOrganizationId,
+          order.status,
+          ...terms,
+        ]),
+      )
+      .digest('hex');
+    return { ...order, disputeProof };
+  }
+  const filed = disputeReceipt(disputed, 'FILE');
+  const settled = disputeReceipt(confirmed, 'SETTLE');
+  const refunded = disputeReceipt(cancelling, 'REFUND');
+  const otherKey = 'sub_bbbbbbbbbbbbbbbbbbbb';
+  const otherDispute = 'DSP_01JC0000000000000000000001';
+  const changedDecision = (change: Record<string, string>): OrderCommandRequest => ({
+    command: 'RESOLVE_DISPUTE',
+    body: { ...settle.body, ...change },
+  });
+
+  const accepted = commandReceipt(confirmed, 'confirm', []);
+  const delivered = commandReceipt(fulfilled, 'fulfill', [null, null]);
+  const shipped = commandReceipt(fulfilled, 'fulfill', [delivery.trackingReference, delivery.note]);
+  const acknowledged = commandReceipt(received, 'confirm-receipt', [null]);
+  const cancellation = commandReceipt(cancelling, 'cancel', [reason]);
+
+  it('shows seller tracking on a fresh buyer detail after confirmation and fulfilment only', async () => {
+    const load = (session: WebSession) => fetchOrder(session, ORDER.id);
+    const before = await withFetch(answering(held).impl, () => load(buyer));
+    expect(before).toMatchObject({ kind: 'OK', data: { status: 'FUNDS_HELD' } });
+    expect(before).not.toHaveProperty('data.trackingReference');
+
+    const dispatch = commandReceipt(
+      fulfilled,
+      'fulfill',
+      [delivery.trackingReference, delivery.note],
+      otherKey,
+    );
+    for (const [command, submission, response, path] of [
+      [confirm, key, accepted, 'confirm'],
+      [tracked, otherKey, dispatch, 'fulfill'],
+    ] as const) {
+      const { impl, seen } = answering(response);
+      await expect(
+        issueOrderCommand(supplier, ORDER.id, command, submission, impl),
+      ).resolves.toMatchObject({
+        kind: 'CREATED',
+        data: { id: ORDER.id },
+      });
+      expect(seen).toMatchObject([
+        {
+          url: expect.stringContaining('/v1/orders/' + ORDER.id + '/' + path),
+          method: 'POST',
+          headers: { 'idempotency-key': submission },
+          body: command.body,
+        },
+      ]);
+    }
+
+    const detail = answering({ ...fulfilled, ...delivery, availableActions: [] });
+    const reload = await withFetch(detail.impl, () => load(buyer));
+    expect(reload).toMatchObject({
+      kind: 'OK',
+      data: {
+        status: 'AWAITING_RECEIPT_CONFIRMATION',
+        receiptConfirmedAt: null,
+        trackingReference: delivery.trackingReference,
+        totalAmountMinor: HUGE,
+      },
+    });
+    expect(reload).not.toHaveProperty('data.note');
+    const html = renderToStaticMarkup(
+      createElement(OrderDetailScreen, {
+        result: reload,
+        isBuyer: true,
+        csrfToken: buyer.csrfToken,
+        mintSubmissionId: () => mintSubmissionId(buyer),
+        demoMode: 'SIMULATED',
+      }),
+    );
+    expect(html).toContain('کد رهگیری ارسال');
+    expect(html).toContain(delivery.trackingReference);
+    expect(html).not.toContain(delivery.note);
+
+    const outsider = {
+      ...buyer,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER', ['PROCUREMENT_USER'], { sub: 'USR_OTHER' }),
+    };
+    // Even an upstream that mistakenly returns the buyer's row cannot disclose it.
+    expect(await withFetch(detail.impl, () => load(outsider))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    [supplier, confirm, confirmed, 'confirm', []],
+    [supplier, tracked, fulfilled, 'fulfill', [delivery.trackingReference, delivery.note]],
+    [buyer, receipt, received, 'confirm-receipt', [null]],
+    [buyer, cancel, cancelling, 'cancel', [reason]],
+  ] as const)(
+    'redirects only after verifying the matching submission %#',
+    async (session, request, order, path, terms) => {
+      const submission = mintSubmissionId(session);
+      const response = commandReceipt(order, path, terms, submission);
+      const { impl } = answering(response);
+      const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+      const org = session.organizationId;
+      const role = session === supplier ? 'SUPPLIER' : 'PROCUREMENT_USER';
+      const actor = session === supplier ? 'USR_SELLER' : 'USR_BUYER';
+      for (const token of [
+        actingAccessToken(org, [role], { sub: 'USR_OTHER' }),
+        actingAccessToken(org, [role]),
+        actingAccessToken(org, ['OPERATOR'], { sub: actor }),
+      ]) {
+        await expect(
+          issueOrderCommand(
+            { ...session, accessToken: token },
+            ORDER.id,
+            request,
+            submission,
+            impl,
+          ),
+        ).resolves.toStrictEqual(unknown);
+      }
+      await expect(
+        issueOrderCommand(session, ORDER.id, request, otherKey, impl),
+      ).resolves.toStrictEqual(unknown);
+
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const form = new FormData();
+      form.set(CSRF_FIELD, session.csrfToken);
+      form.set(SUBMISSION_FIELD, submission);
+      form.set('command', request.command);
+      form.set('acknowledge', 'yes');
+      for (const [field, value] of Object.entries(request.body)) form.set(field, value);
+      const crossed = answering(commandReceipt(order, path, terms, otherKey));
+      const state = await withFetch(crossed.impl, () =>
+        submitOrderCommand(ORDER.id, IDLE_ORDER_COMMAND_FORM, form),
+      );
+      expect(state.kind).toBe('UNCONFIRMED');
+      const retry = answering(response);
+      await expect(
+        withFetch(retry.impl, () => submitOrderCommand(ORDER.id, state, form)),
+      ).rejects.toThrow('NEXT_REDIRECT');
+      for (const call of [crossed, retry]) {
+        expect(call.seen[0]?.headers['idempotency-key']).toBe(submission);
+        expect(call.seen[0]?.body).toEqual(request.body);
+      }
+    },
+  );
+
+  it.each<[WebSession, OrderCommandRequest, { id: string }]>([
+    [supplier, confirm, accepted],
+    [supplier, fulfill, delivered],
+    [supplier, tracked, shipped],
+    [buyer, receipt, acknowledged],
+    [buyer, raise, filed],
+    [buyer, cancel, cancellation],
+    [operator, refund, refunded],
+    [operator, settle, disputeReceipt(held, 'SETTLE')],
+    [operator, settle, settled],
+    [operator, settle, disputeReceipt(fulfilled, 'SETTLE')],
+    [operator, settle, disputeReceipt(received, 'SETTLE')],
+    [SESSION, rate, review],
+  ])(
+    'returns only the verified id for a fresh and replayed response %#',
+    async (session, request, response) => {
+      const { impl, seen } = answering(response, request.command === 'REVIEW' ? 201 : 200);
+      const send = () => issueOrderCommand(session, ORDER.id, request, key, impl);
+      const expected = {
+        kind: 'CREATED',
+        data: { id: response.id },
+        correlationId: expect.any(String),
+      };
+      await expect(send()).resolves.toStrictEqual(expected);
+      await expect(send()).resolves.toStrictEqual(expected);
+      expect(seen.map((call) => call.headers['idempotency-key'])).toEqual([key, key]);
+      expect(seen.map((call) => call.body)).toEqual([request.body, request.body]);
+    },
+  );
+
+  it.each<[string, WebSession, OrderCommandRequest, unknown]>([
+    ['id alone', buyer, receipt, { id: ORDER.id }],
+    ['another order', buyer, receipt, { ...acknowledged, id: 'ORD_2' }],
+    [
+      'proof for another order',
+      buyer,
+      receipt,
+      { ...commandReceipt({ ...received, id: 'ORD_2' }, 'confirm-receipt', [null]), id: ORDER.id },
+    ],
+    ['proof for another command', supplier, confirm, commandReceipt(confirmed, 'fulfill', [])],
+    [
+      'same buyer in another organization',
+      {
+        ...buyer,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['PROCUREMENT_USER'], { sub: 'USR_BUYER' }),
+      },
+      receipt,
+      { ...acknowledged, buyerOrganizationId: 'ORG_OTHER' },
+    ],
+    [
+      'swapped counterparty',
+      buyer,
+      receipt,
+      { ...acknowledged, supplierOrganizationId: 'ORG_OTHER' },
+    ],
+    ['empty id', buyer, receipt, { ...acknowledged, id: '' }],
+    ['another buyer', buyer, receipt, { ...acknowledged, buyerOrganizationId: 'ORG_OTHER' }],
+    ['another supplier', supplier, fulfill, { ...delivered, supplierOrganizationId: 'ORG_OTHER' }],
+    ['buyer accepting as supplier', SESSION, confirm, accepted],
+    ['confirmation as settlement', operator, settle, accepted],
+    ['cancellation as refund', operator, refund, cancellation],
+    ['settlement as confirmation', supplier, confirm, settled],
+    ['refund as cancellation', buyer, cancel, refunded],
+    [
+      'changed tracking',
+      supplier,
+      { ...tracked, body: { ...delivery, trackingReference: 'WAYBILL-2' } },
+      shipped,
+    ],
+    [
+      'omitted note',
+      supplier,
+      { ...tracked, body: { trackingReference: delivery.trackingReference } },
+      shipped,
+    ],
+    [
+      'changed cancellation terms',
+      buyer,
+      cancel,
+      commandReceipt(cancelling, 'cancel', ['علت دیگر']),
+    ],
+    ['missing command proof', supplier, confirm, confirmed],
+    ['mixed proofs', supplier, confirm, { ...accepted, disputeProof: settled.disputeProof }],
+    ['malformed proof', buyer, receipt, { ...acknowledged, commandProof: 'x'.repeat(64) }],
+    ['missing filing proof', buyer, raise, disputed],
+    ['short proof', operator, settle, { ...settled, disputeProof: 'aa' }],
+    ['invalid proof', buyer, raise, { ...filed, disputeProof: 'z'.repeat(64) }],
+    [
+      'missing actor',
+      { ...buyer, accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER']) },
+      raise,
+      filed,
+    ],
+    [
+      'lost filing role',
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG_BUYER', ['OPERATOR'], { sub: 'USR_BUYER' }),
+      },
+      raise,
+      filed,
+    ],
+    [
+      'another filer',
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER'], { sub: 'USR_OTHER' }),
+      },
+      raise,
+      filed,
+    ],
+    [
+      'another operator',
+      {
+        ...operator,
+        accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN'], { sub: 'USR_OTHER' }),
+      },
+      settle,
+      settled,
+    ],
+    [
+      'another acting organization',
+      {
+        ...operator,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['UNION_ADMIN'], { sub: 'USR_OPERATOR' }),
+      },
+      settle,
+      settled,
+    ],
+    [
+      'non-operator decision',
+      {
+        ...operator,
+        accessToken: actingAccessToken('ORG_UNION', ['OPERATOR'], { sub: 'USR_OPERATOR' }),
+      },
+      settle,
+      settled,
+    ],
+    ['another filing key', buyer, raise, disputeReceipt(disputed, 'FILE', otherKey)],
+    [
+      'another reason',
+      buyer,
+      { command: 'RAISE_DISPUTE', body: { reason: 'مغایرت در تعداد قطعات ارسال شده' } },
+      filed,
+    ],
+    ['another filing', buyer, raise, { ...filed, openDisputeId: otherDispute }],
+    ['another decision key', operator, settle, disputeReceipt(confirmed, 'SETTLE', otherKey)],
+    ['another decision target', operator, changedDecision({ disputeId: otherDispute }), settled],
+    [
+      'another resolution',
+      operator,
+      changedDecision({ resolution: 'توضیح دیگری برای تصمیم' }),
+      settled,
+    ],
+    ['another responsibility', operator, changedDecision({ responsibility: 'BUYER' }), settled],
+    ['another outcome', operator, settle, disputeReceipt(confirmed, 'REFUND')],
+    [
+      'another order proof',
+      operator,
+      settle,
+      { ...disputeReceipt({ ...confirmed, id: 'ORD_2' }, 'SETTLE'), id: ORDER.id },
+    ],
+    ['another decision buyer', operator, settle, { ...settled, buyerOrganizationId: 'ORG_OTHER' }],
+    [
+      'another decision supplier',
+      operator,
+      refund,
+      { ...refunded, supplierOrganizationId: 'ORG_OTHER' },
+    ],
+    ['another resumed stage', operator, settle, { ...held, disputeProof: settled.disputeProof }],
+    ['numeric money', buyer, receipt, { ...acknowledged, totalAmountMinor: 123 }],
+    [
+      'inconsistent total',
+      buyer,
+      receipt,
+      { ...acknowledged, totalAmountMinor: '18014398509482084' },
+    ],
+    ['wrong status', buyer, receipt, commandReceipt(fulfilled, 'confirm-receipt', [null])],
+    ['no receipt', buyer, receipt, { ...acknowledged, receiptConfirmedAt: null }],
+    ['bad instant', buyer, receipt, { ...acknowledged, receiptConfirmedAt: '2026-02-31' }],
+    ['missing confirmation', supplier, confirm, { ...accepted, confirmedAt: undefined }],
+    ['missing fulfillment', supplier, fulfill, { ...delivered, fulfilledAt: null }],
+    ['unexpected dispute', buyer, receipt, { ...acknowledged, openDisputeId: disputeId }],
+    ['missing dispute', buyer, raise, { ...filed, openDisputeId: null }],
+    ['invalid dispute', buyer, raise, { ...filed, openDisputeId: review.id }],
+    ['different reason', buyer, cancel, { ...cancellation, cancellationReason: 'علت دیگری' }],
+    ['already cancelled', buyer, cancel, { ...cancellation, status: 'CANCELLED' }],
+    ['different resolution', operator, refund, { ...refunded, cancellationReason: 'تصمیم دیگری' }],
+    ['refund resumed', operator, refund, disputeReceipt(received, 'REFUND')],
+    ['settle refunded', operator, settle, disputeReceipt(cancelling, 'SETTLE')],
+    ['dispute still open', operator, settle, { ...settled, openDisputeId: disputeId }],
+    ['no closure evidence', operator, settle, disputeReceipt(ORDER, 'SETTLE')],
+    [
+      'settle without receipt',
+      operator,
+      settle,
+      disputeReceipt({ ...received, receiptConfirmedAt: null }, 'SETTLE'),
+    ],
+    [
+      'settled immediately',
+      operator,
+      settle,
+      disputeReceipt({ ...received, status: 'SETTLING' }, 'SETTLE'),
+    ],
+    ['order as review', SESSION, rate, { ...received, rating: review.rating }],
+    ['empty review id', SESSION, rate, reviewReceipt(key, ORDER.id, '')],
+    ['malformed review id', SESSION, rate, reviewReceipt(key, ORDER.id, 'REV_wrong')],
+    ['missing rating', SESSION, rate, { ...review, rating: undefined }],
+    ['coerced rating', SESSION, rate, { ...review, rating: '4' }],
+    ['different rating', SESSION, rate, { ...review, rating: 5 }],
+    ['missing review proof', SESSION, rate, { id: review.id, rating: review.rating }],
+    [
+      'short review proof',
+      SESSION,
+      rate,
+      { ...review, receiptProof: review.receiptProof.slice(2) },
+    ],
+    ['invalid review proof encoding', SESSION, rate, { ...review, receiptProof: '!'.repeat(43) }],
+    ['wrong review proof', SESSION, rate, { ...review, receiptProof: 'x'.repeat(43) }],
+    ['unexpected legacy proof', SESSION, rate, { ...review, reviewProof: 'x'.repeat(64) }],
+    ['same rating, another submission', SESSION, rate, reviewReceipt('sub_bbbbbbbbbbbbbbbbbbbb')],
+    ['same rating, another order', SESSION, rate, reviewReceipt(key, 'ORD_2')],
+    ['same rating, another buyer', supplier, rate, review],
+    ['swapped review id', SESSION, rate, { ...review, id: 'REV_01JC0000000000000000000001' }],
+  ])('leaves %s unconfirmed on first send and replay', async (_, session, request, response) => {
+    const { impl, seen } = answering(response, request.command === 'REVIEW' ? 201 : 200);
+    const send = () => issueOrderCommand(session, ORDER.id, request, key, impl);
+    const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+    await expect(send()).resolves.toStrictEqual(unknown);
+    await expect(send()).resolves.toStrictEqual(unknown);
+    expect(seen.map((call) => call.headers['idempotency-key'])).toEqual([key, key]);
+  });
+
   it('posts to the command’s own path with the submission id as the idempotency key', async () => {
     const { impl, seen } = answering({ id: 'ORD_1' });
 

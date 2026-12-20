@@ -1,6 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import { ReturnRepository } from '../src/returns/return.repository';
 import {
   apiKey,
   apiTenant,
@@ -33,7 +34,7 @@ describe('return request API', () => {
     // The window is a business fact nobody has decided (Q-132): the service refuses without one,
     // so the suite opts in the way a deployment would.
     process.env.MARKETPLACE_RETURN_WINDOW_DAYS = '30';
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 
@@ -166,6 +167,44 @@ describe('return request API', () => {
       expect(events.map((event) => event.eventName)).toEqual(['RETURN_REQUESTED']);
       // The buyer's free text is the supplier's to read, never an event's.
       expect(JSON.stringify(events[0]?.payload)).not.toContain('مطابقت');
+    });
+
+    it('rolls back a changed reread and allows the same key to file and replay once', async () => {
+      const { orderId, lineId } = await completedOrder(1);
+      const command = apiKey('ret-reread');
+      const file = () => ask(orderId, lineId, 1, buyer(buyerOrg), command);
+      const repository = harness.app.get(ReturnRepository);
+      const read = repository.findWithLines.bind(repository);
+      let failedId: string | undefined;
+      const spy = jest.spyOn(repository, 'findWithLines').mockImplementationOnce(async (id, tx) => {
+        const row = await read(id, tx);
+        if (!row || row.lines.length !== 1) return row;
+        failedId = id;
+        return {
+          ...row,
+          lines: row.lines.map((line) => ({ ...line, quantity: line.quantity + 1 })),
+        };
+      });
+      try {
+        await file().expect(500);
+      } finally {
+        spy.mockRestore();
+      }
+
+      if (!failedId) throw new Error('Did not exercise the changed return line');
+      const id = failedId;
+      await asActor({ organizationId: buyerOrg }, async () => {
+        const db = harness.prisma.client;
+        const where = { organizationId: buyerOrg, returnRequestId: id };
+        expect(await db.returnRequest.count({ where: { organizationId: buyerOrg, id } })).toBe(0);
+        expect(await db.returnLine.count({ where })).toBe(0);
+        expect(await db.returnStatusHistory.count({ where })).toBe(0);
+      });
+      expect(await eventsOf(buyerOrg, id)).toHaveLength(0);
+      const first = await file().expect(201);
+      const replay = await file().expect(201);
+      expect(replay.body).toEqual(first.body);
+      expect(await eventsOf(buyerOrg, first.body.id)).toHaveLength(1);
     });
 
     it('answers a retry of the same key with the same request and files nothing twice', async () => {
@@ -376,6 +415,55 @@ describe('return request API', () => {
       const response = await ask(orderId, lineId, 1).expect(201);
       return response.body.id as string;
     }
+
+    it.each(['authorize', 'reject', 'cancel'] as const)(
+      'rolls back a crossed %s reread, then commits and replays the same key once',
+      async (command) => {
+        const id = await requested();
+        const key = apiKey('ret-retry-' + command);
+        const token = command === 'cancel' ? buyer(buyerOrg) : supplier(supplierOrg);
+        const attempt = () => decide(id, command, token, key);
+        const repository = harness.app.get(ReturnRepository);
+        const read = repository.findWithLines.bind(repository);
+        const privateReason = 'علت خصوصی مستأجر دیگر';
+        const spy = jest
+          .spyOn(repository, 'findWithLines')
+          .mockImplementationOnce(async (...args) => {
+            const row = await read(...args);
+            return row && { ...row, organizationId: strangerOrg, reason: privateReason };
+          });
+        try {
+          const failed = await attempt().expect(500);
+          expect(spy).toHaveBeenCalledWith(id, expect.anything(), buyerOrg);
+          expect(failed.text).not.toContain(privateReason);
+        } finally {
+          spy.mockRestore();
+        }
+
+        const checkState = async (version: number, status: string) => {
+          await asActor({ organizationId: buyerOrg }, async () => {
+            const db = harness.prisma.client;
+            const where = { organizationId: buyerOrg, returnRequestId: id };
+            expect(
+              await db.returnRequest.findUnique({ where: { id, organizationId: buyerOrg } }),
+            ).toMatchObject({ status, version });
+            expect(await db.returnStatusHistory.count({ where })).toBe(version);
+          });
+          expect(await eventsOf(buyerOrg, id)).toHaveLength(version);
+          expect(await eventsOf(strangerOrg, id)).toHaveLength(0);
+        };
+        await checkState(1, 'REQUESTED');
+        const first = await attempt().expect(200);
+        const replay = await attempt().expect(200);
+        expect(replay.body).toEqual(first.body);
+        expect(first.text).not.toContain(privateReason);
+        const status = { authorize: 'AUTHORIZED', reject: 'REJECTED', cancel: 'CANCELLED' }[
+          command
+        ];
+        expect(first.body).toMatchObject({ id, status, version: 2 });
+        await checkState(2, status);
+      },
+    );
 
     it('REQUESTED → AUTHORIZED by the supplier, with its event and its history', async () => {
       const id = await requested();

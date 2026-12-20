@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test, type APIRequestContext, type Page } from './expect';
 import { expect } from './expect';
 
+import { fundPortalWallet, seedPortalHistory } from './economic-fixture';
 import { installLiveSession } from './live-session';
 import { withContext } from '../src/lib/page-context';
 
@@ -12,8 +13,8 @@ import { withContext } from '../src/lib/page-context';
  *
  * ## The data
  *
- * Made through the gateway the way `settlements.spec.ts` makes its own (top-up
- * → obligation with a hold), then disputed and resolved **in the browser**:
+ * The payer tops up through the gateway. The economic test harness reconstructs
+ * historical holds. The browser then disputes and resolves a grouped purchase.
  *
  * - **own** — ORG-DEH-0001 pays ORG-DEH-0002, funds held. Both are parties.
  * - **third** — ORG-DEH-0001 pays `ORG-E2E-THIRD`. ORG-DEH-0002 is **not** a
@@ -37,10 +38,8 @@ import { withContext } from '../src/lib/page-context';
  * payer.
  */
 
-const GROSS_MINOR = '3456789';
 const GROSS_SHOWN = '۳٬۴۵۶٬۷۸۹';
 const THIRD_ORGANIZATION = 'ORG-E2E-THIRD';
-const OWN_PAYEE = 'ORG-DEH-0002';
 const MISSING_TRANSACTION = 'TXN_01JZZZZZZZZZZZZZZZZZZZZZZZ';
 const REASON = `کالا تحویل نشده و پاسخی نیامده است — آزمون ${randomUUID().slice(0, 8)}`;
 const RESOLUTION = `تحویل با رسید تأیید شد؛ اعتراض برطرف است — آزمون ${randomUUID().slice(0, 8)}`;
@@ -68,43 +67,6 @@ async function call<T>(
   return { status: response.status(), body: (await response.json()) as T };
 }
 
-/** One obligation with its funds held, as the paying organization's administrator. */
-async function hold(
-  request: APIRequestContext,
-  token: string,
-  counterpartyOrganizationId: string,
-  source: { transactionType: string; sourceType: string; sourceReference: string } = {
-    transactionType: 'MAINTENANCE_SERVICE',
-    sourceType: 'E2E',
-    sourceReference: `e2e-transactions-${randomUUID()}`,
-  },
-): Promise<string> {
-  const wallet = await call<{ id: string }>(request, token, 'get', '/v1/wallets/me');
-  expect(wallet.status).toBe(200);
-
-  const topUp = await call(request, token, 'post', `/v1/wallets/${wallet.body.id}/top-up`, {
-    amountMinor: '10000000',
-  });
-  expect(topUp.status).toBe(201);
-
-  const created = await call<{ id: string; status: string }>(
-    request,
-    token,
-    'post',
-    '/v1/transactions',
-    {
-      ...source,
-      counterpartyOrganizationId,
-      grossAmountMinor: GROSS_MINOR,
-      currency: 'IRR',
-      holdFunds: true,
-    },
-  );
-  expect(created.status).toBe(201);
-  expect(created.body.status).toBe('HELD');
-  return created.body.id;
-}
-
 async function mainText(page: Page): Promise<string> {
   return (await page.locator('main').innerText()).trim();
 }
@@ -119,7 +81,6 @@ test.describe('transaction disputes through the live stack', () => {
   let ownId = '';
   let thirdId = '';
   let orderTransactionId = '';
-  const ORDER_ID = `ORD_E2E_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
   test.beforeAll(async ({ browser, newApiContext }) => {
     const context = await browser.newContext();
@@ -128,16 +89,8 @@ test.describe('transaction disputes through the live stack', () => {
 
     const request = await newApiContext();
     try {
-      ownId = await hold(request, session.accessToken, OWN_PAYEE);
-      thirdId = await hold(request, session.accessToken, THIRD_ORGANIZATION);
-      // A marketplace order's transaction type. Not under `ORDER`: only
-      // marketplace-service records that, and this stack runs no saga (the
-      // refusal is the last test here).
-      orderTransactionId = await hold(request, session.accessToken, OWN_PAYEE, {
-        transactionType: 'MARKETPLACE_ORDER',
-        sourceType: 'E2E_ORDER',
-        sourceReference: ORDER_ID,
-      });
+      await fundPortalWallet(request, session.accessToken);
+      [ownId, thirdId, orderTransactionId] = seedPortalHistory('transactions');
     } finally {
       await request.dispose();
     }
@@ -294,11 +247,12 @@ test.describe('transaction disputes through the live stack', () => {
     expect(read.body.settlement).toBeNull();
   });
 
-  test('a marketplace order’s transaction: no dispute here, a link to its order (Q-138)', async ({
+  test('a marketplace dispute must go through its order (Q-138)', async ({
     context,
     page,
+    request,
   }) => {
-    await installLiveSession(context, 'orgAdmin');
+    const session = await installLiveSession(context, 'orgAdmin');
     await page.goto(`/transactions/${orderTransactionId}`);
 
     // Not under `ORDER`, so no order id to link to: the order list. The
@@ -308,38 +262,84 @@ test.describe('transaction disputes through the live stack', () => {
     expect(await mainText(page)).toContain('فقط از صفحهٔ همان سفارش');
     await expect(page.locator('main form')).toHaveCount(0);
     await expect(page.locator('main textarea')).toHaveCount(0);
-  });
 
-  test('the payer’s administrator cannot record an order’s obligation under ORDER — only marketplace-service does', async ({
-    context,
-    request,
-  }) => {
-    // Review of #334 round 1, F1: recorded first, a pending order's key made
-    // the saga's own obligation 409, and the saga then settled this one.
-    const session = await installLiveSession(context, 'orgAdmin');
-    const refused = await call<{ code: string; details: unknown[] }>(
+    const path = `/v1/transactions/${orderTransactionId}`;
+    const refused = await call<{ code: string }>(
       request,
       session.accessToken,
       'post',
-      '/v1/transactions',
-      {
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: THIRD_ORGANIZATION,
-        grossAmountMinor: '1',
-        currency: 'IRR',
-        sourceType: 'ORDER',
-        sourceReference: `ORD_E2E_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
-        holdFunds: true,
-      },
+      path + '/dispute',
+      { reason: REASON },
     );
-    expect(refused.status).toBe(400);
-    expect(refused.body.code).toBe('VALIDATION_FAILED');
-    expect(refused.body.details).toEqual([
-      {
-        path: 'sourceType',
-        code: 'custom',
-        message: 'This source type is recorded only from its owning service',
-      },
-    ]);
+    expect(refused.status).toBe(422);
+    expect(refused.body.code).toBe('BUSINESS_RULE_VIOLATION');
+    const unchanged = await call<{ status: string }>(request, session.accessToken, 'get', path);
+    expect(unchanged.status).toBe(200);
+    expect(unchanged.body.status).toBe('HELD');
   });
+});
+
+test.describe('transaction creation boundaries', () => {
+  test.skip(process.env.WEB_LIVE_STACK_E2E !== 'true', 'needs the live portal stack');
+
+  for (const sourceType of ['ORDER', 'E2E_ORDER']) {
+    test(`the payer cannot originate a marketplace obligation with ${sourceType}`, async ({
+      context,
+      request,
+    }) => {
+      // Review of #334 round 1, F1: recorded first, a pending order's key made
+      // the saga's own obligation 409, and the saga then settled this one.
+      const session = await installLiveSession(context, 'orgAdmin');
+      const refused = await call<{ code: string; details: unknown[] }>(
+        request,
+        session.accessToken,
+        'post',
+        '/v1/transactions',
+        {
+          transactionType: 'MARKETPLACE_ORDER',
+          counterpartyOrganizationId: THIRD_ORGANIZATION,
+          grossAmountMinor: '1',
+          currency: 'IRR',
+          sourceType,
+          sourceReference: `ORD_E2E_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
+          holdFunds: true,
+        },
+      );
+      expect(refused.status).toBe(400);
+      expect(refused.body.code).toBe('VALIDATION_FAILED');
+      expect(refused.body.details).toEqual([
+        {
+          path: 'sourceType',
+          code: 'custom',
+          message: 'This source type is recorded only from its owning service',
+        },
+      ]);
+    });
+  }
+
+  for (const [transactionType, sourceType] of [
+    ['MAINTENANCE_SERVICE', 'E2E'],
+    ['PROCUREMENT_ORDER', 'PURCHASE_ORDER'],
+  ] as const) {
+    test(`the payer cannot originate ${transactionType}`, async ({ context, request }) => {
+      const session = await installLiveSession(context, 'orgAdmin');
+      const refused = await call<{ code: string }>(
+        request,
+        session.accessToken,
+        'post',
+        '/v1/transactions',
+        {
+          transactionType,
+          counterpartyOrganizationId: THIRD_ORGANIZATION,
+          grossAmountMinor: '1',
+          currency: 'IRR',
+          sourceType,
+          sourceReference: randomUUID(),
+          holdFunds: true,
+        },
+      );
+      expect(refused.status).toBe(403);
+      expect(refused.body.code).toBe('FORBIDDEN');
+    });
+  }
 });

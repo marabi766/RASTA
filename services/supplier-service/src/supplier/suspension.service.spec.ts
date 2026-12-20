@@ -9,6 +9,7 @@ import {
   FakeEvents,
   FakePrisma,
   FakeRepository,
+  PARTS_ENV,
   OTHER_ORG,
   SUPPLIER_ORG,
   type FakeSupplier,
@@ -38,6 +39,7 @@ function harness(supplier: FakeSupplier = aSupplier()) {
       prisma.asPrismaService(),
       repository.asRepository(),
       events.asEventPublisher(),
+      PARTS_ENV,
     ),
   };
 }

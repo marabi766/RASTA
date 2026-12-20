@@ -463,7 +463,7 @@ test.describe('a machine’s life, through the portal and the live stack', () =>
     });
   });
 
-  test('a machine with open maintenance work cannot be retired, even though its own status shows none', async ({
+  test('a machine with open maintenance work cannot be retired, even though its own status shows none @full-stack', async ({
     page,
     request,
     isMobile,

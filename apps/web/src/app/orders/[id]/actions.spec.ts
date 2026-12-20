@@ -4,6 +4,7 @@
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 
 import { RECEIPT_NOTE_REFUSAL } from '@/server/orders';
 
@@ -159,6 +160,63 @@ describe('what is refused before anything is called', () => {
     });
     expect(issueOrderCommand).not.toHaveBeenCalled();
   });
+});
+
+describe('receipt queue context', () => {
+  const queue = {
+    orderId: 'ORD_1',
+    role: 'BUYER',
+    status: 'AWAITING_RECEIPT_CONFIRMATION',
+    cursor: 'ORD_PREV',
+  };
+  const sign = (payload = queue, session: WebSession = SESSION, ttl = 60): string =>
+    signPayload(session, 'order-queue', payload, ttl);
+
+  it.each([
+    ['another order', () => [sign({ ...queue, orderId: 'ORD_2' })]],
+    ['another login', () => [sign(queue, { ...SESSION, csrfToken: 'earlier' })]],
+    [
+      'another organization',
+      () => [
+        sign(queue, {
+          ...SESSION,
+          organizationId: 'ORG_OTHER',
+          accessToken: actingAccessToken('ORG_OTHER'),
+        }),
+      ],
+    ],
+    ['expired', () => [sign(queue, SESSION, -1)]],
+    ['tampered', () => [`${sign()}x`]],
+    ['duplicate', () => [sign(), sign()]],
+    ['malformed cursor', () => [sign({ ...queue, cursor: '//foreign.test' })]],
+    ['unknown status', () => [sign({ ...queue, status: 'UNKNOWN' })]],
+    ['unknown role', () => [sign({ ...queue, role: 'ADMIN' })]],
+  ] as const)(
+    'drops %s context without changing the receipt or its confirmation',
+    async (_, tokens) => {
+      const form = formData(RECEIPT);
+      for (const token of tokens()) form.append('orderQueue', token);
+      form.set('returnTo', 'https://foreign.test');
+      form.set('role', 'SUPPLIER');
+      form.set('status', 'CONFIRMED');
+      form.set('cursor', 'ORD_OTHER');
+      form.set('flash', 'FULFILL');
+      await expect(submit(form)).rejects.toThrow(/NEXT_REDIRECT/);
+      expect(issueOrderCommand).toHaveBeenCalledWith(
+        SESSION,
+        'ORD_1',
+        { command: 'CONFIRM_RECEIPT', body: {} },
+        form.get(SUBMISSION_FIELD),
+      );
+      const [[url]] = redirect.mock.calls;
+      expect(landing(url, SESSION, 'ORD_1', ['CONFIRM_RECEIPT'])).toEqual({
+        path: '/orders/ORD_1',
+        query: {},
+        bound: true,
+        confirmed: 'CONFIRM_RECEIPT',
+      });
+    },
+  );
 });
 
 describe('what reaches the service', () => {

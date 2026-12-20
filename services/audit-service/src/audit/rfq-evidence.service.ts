@@ -1,6 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { RastaError, getContext } from '@rasta/nest-common';
+import { SERVICE_NAME, type AuditEnv } from '../config/env';
+import { ENV } from '../tokens';
 import { MAX_CHAIN_LINKS, RfqEvidenceRepository, type ChainLink } from './rfq-evidence.repository';
 import { genesisReceipt } from './rfq-evidence';
 
@@ -64,21 +66,37 @@ export function assertRfqEvidenceCaller(): string {
  */
 @Injectable()
 export class RfqEvidenceService {
-  constructor(private readonly repository: RfqEvidenceRepository) {}
+  constructor(
+    private readonly repository: RfqEvidenceRepository,
+    @Inject(ENV) private readonly env: Pick<AuditEnv, 'profile'>,
+  ) {}
 
   async chainOf(rfqId: string): Promise<RfqChainView> {
     const organizationId = assertRfqEvidenceCaller();
+    // A disabled evidence consumer must never look like a legitimate empty chain.
+    if (!this.env.profile.modules.includes('rfq')) {
+      throw RastaError.forbidden('Module disabled for this deployment');
+    }
 
     const links = await this.repository.chainOf(organizationId, rfqId);
+    if (links === null) throw RastaError.upstreamUnavailable(SERVICE_NAME);
     if (links.length > MAX_CHAIN_LINKS) {
       // Refused rather than cut: a truncated chain would be a wrong head.
       throw RastaError.internal('The RFQ chain is longer than this service will return');
     }
     const genesis = genesisReceipt(rfqId);
+    let head = genesis;
+    for (const [index, link] of links.entries()) {
+      // Never expose a prefix or let a nonempty chain return to its genesis.
+      if (link.seq !== index + 1 || link.previousReceipt !== head || link.receipt === genesis) {
+        throw RastaError.upstreamUnavailable(SERVICE_NAME);
+      }
+      head = link.receipt;
+    }
     return {
       rfqId,
       genesis,
-      head: links.at(-1)?.receipt ?? genesis,
+      head,
       links: links.map(toLinkView),
     };
   }

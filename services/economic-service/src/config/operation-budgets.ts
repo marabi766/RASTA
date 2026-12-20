@@ -46,7 +46,9 @@ export const FENCE_COMMIT_IDLE_MS = 30_000;
 export const AUDIT_TX_MAX_WAIT_MS = 30_000;
 export const AUDIT_TX_TIMEOUT_MS = 120_000;
 
-export function economicOperationBudgets(env: EconomicEnvInput): readonly OperationBudget[] {
+export function economicOperationBudgets(
+  env: Pick<EconomicEnvInput, 'OUTBOX_CLAIM_LEASE_SECONDS'>,
+): readonly OperationBudget[] {
   return [
     idempotencyClaimOperationBudget('CLAIM_WAIT_MS', CLAIM_WAIT_MS, WAIT_TRANSACTION_SLACK_MS),
     {

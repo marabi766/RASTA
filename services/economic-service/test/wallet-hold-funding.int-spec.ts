@@ -20,6 +20,7 @@ import {
   wire,
   type Wiring,
 } from './helpers';
+import { declinedRefund } from './payment-refund-replies';
 
 /**
  * Funding is money that is there, once, in the wallet's currency (#859 r1, F1;
@@ -366,15 +367,13 @@ describe('funding is money that is there, once, in the wallet’s currency (real
       ).rejects.toThrow(FINAL);
     });
 
-    it('a retry is a new hold with a new journal, and the provider declining twice returns each', async () => {
+    it('a confirmed decline returns its hold before a retry funds a new one', async () => {
       const made = await toppedUp();
-      const decline = () =>
-        spyOnRefund().mockResolvedValueOnce({
-          outcome: 'FAILED',
-          failureCode: 'DECLINED_BY_ISSUER',
-        } as never);
-      decline();
-      await expect(refund(made.intentId)).rejects.toThrow();
+      spyOnRefund().mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
+      await expect(refund(made.intentId)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        refusal: 'REFUND_DECLINED',
+      });
       const [first] = await owner.$queryRawUnsafe<
         { id: string; placed_journal_id: string; status: string }[]
       >(

@@ -14,6 +14,7 @@ import {
   setHandler,
   sleep,
 } from '@temporalio/workflow';
+import type { ReminderStage } from '../order/order.service';
 import type {
   AuthorisationResult,
   DisputedObligation,
@@ -1122,7 +1123,7 @@ export async function orderSaga(input: OrderSagaInput): Promise<string> {
    * (ADR-043): the window decides when to *notice*, never what to *do*.
    */
   async function waitWhile(
-    waitingIn: OrderStatus,
+    waitingIn: ReminderStage | 'DISPUTED',
     window?: { firstDays: number; thenDays: number },
     /**
      * For the dispute wait: the dispute it waits on. Past the marker, the wait
@@ -1211,10 +1212,17 @@ export async function orderSaga(input: OrderSagaInput): Promise<string> {
           continue;
         }
 
-        if (window && windowElapsed) {
+        if (window && windowElapsed && waitingIn !== 'DISPUTED') {
           windowElapsed = false;
           try {
-            await recordReminder(orderId);
+            const recorded = await recordReminder(orderId, waitingIn);
+            if (recorded === false) {
+              // Read again immediately. A dispute may have won the lock, so
+              // preserve the elapsed deadline for a resumed order (D-083).
+              windowElapsed = true;
+              continue;
+            }
+            // Old completed activities returned void and counted as recorded.
             status.remindersRecorded += 1;
           } catch (error) {
             const owed = owedWork();

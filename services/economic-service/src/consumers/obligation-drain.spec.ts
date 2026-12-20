@@ -47,7 +47,7 @@ describe.each([StatementSettlementConsumer, SettlementAuthorityConsumer, RewardT
       const consumer = new Consumer(
         () => ({ stop }) as unknown as EventConsumer,
         { client: { processedEvent: { findUnique } } } as never,
-        {} as never,
+        { grantsEnabled: true } as never,
         {} as never,
         null as never,
       );

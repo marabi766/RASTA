@@ -5,11 +5,32 @@ import type {
   BusinessLine,
   CommissionOutcome,
   Prisma,
+  Transaction,
   TransactionStatus,
   TransactionType,
 } from '../generated/prisma';
+import type { HistoryDimensions } from '../config/province-profile';
+import { transactionHistoryScope } from '../shared/history';
 import { after, resolveCursor } from '../shared/cursor';
 import { STATEMENT_SOURCE_TYPE } from './dto';
+
+const sourceObligationSelect = {
+  id: true,
+  organizationId: true,
+  sourceType: true,
+  sourceReference: true,
+  transactionType: true,
+  businessLine: true,
+  commission: { select: { businessLine: true } },
+  counterpartyOrganizationId: true,
+  grossAmountMinor: true,
+  currency: true,
+  occurredAt: true,
+} satisfies Prisma.TransactionSelect;
+
+export type SourceObligation = Prisma.TransactionGetPayload<{
+  select: typeof sourceObligationSelect;
+}>;
 
 /** How a transaction list may be narrowed. */
 export interface TransactionFilter {
@@ -207,8 +228,12 @@ export class TransactionRepository {
     return new Set(rows.map((row) => row.id));
   }
 
-  findByIdempotencyKey(organizationId: string, idempotencyKey: string) {
-    return this.client.transaction.findUnique({
+  findByIdempotencyKey(
+    organizationId: string,
+    idempotencyKey: string,
+    client: ExtendedPrismaClient = this.client,
+  ): Promise<Transaction | null> {
+    return client.transaction.findUnique({
       where: { organizationId_idempotencyKey: { organizationId, idempotencyKey } },
     });
   }
@@ -226,9 +251,12 @@ export class TransactionRepository {
     organizationId: string,
     sourceType: string,
     sourceReference: string,
-  ) {
+  ): Promise<SourceObligation | null> {
     return runUnscoped('an inbound event names its own organization, not the reader', () =>
-      tx.transaction.findFirst({ where: { organizationId, sourceType, sourceReference } }),
+      tx.transaction.findFirst({
+        where: { organizationId, sourceType, sourceReference },
+        select: sourceObligationSelect,
+      }),
     );
   }
 
@@ -285,6 +313,7 @@ export class TransactionRepository {
   async list(
     organizationId: string,
     filter: TransactionFilter,
+    dimensions: HistoryDimensions,
   ): Promise<{ items: TransactionRow[]; nextCursor: string | null; hasMore: boolean }> {
     const window: Prisma.TransactionWhereInput = {
       ...(filter.status ? { status: filter.status } : {}),
@@ -305,12 +334,17 @@ export class TransactionRepository {
     // on the row is the payer. It is narrowed to exactly the caller's own id on
     // the counterparty column, so it can only ever return rows the caller is a
     // party to.
-    const scope: Prisma.TransactionWhereInput = filter.includeIncoming
-      ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
-      : { organizationId };
+    // Deployment visibility belongs to both reads. Keep it separate from the
+    // caller's filter so an explicit transactionType cannot override it.
+    const scope: Prisma.TransactionWhereInput = {
+      ...(filter.includeIncoming
+        ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
+        : { organizationId }),
+      AND: transactionHistoryScope(dimensions),
+    };
 
     const read = async () => {
-      // The cursor is resolved in the list's party scope, not in its filter
+      // The cursor is resolved in the list's visibility scope, not in its filter
       // window: a transaction's status moves while a client pages, so a row
       // that matched `status=HELD` on page one may not on page two, and
       // refusing it then would break paging rather than protect anything.

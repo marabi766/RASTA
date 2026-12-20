@@ -6536,6 +6536,297 @@
         ]
       }
     },
+    "/v1/internal/return-requests/{id}/return-mirror": {
+      "get": {
+        "description": "Reserved for `marketplace-service`’s service token, sent in `X-Internal-Token` with no `Authorization` header and signed for the return request’s **supplier** — the organization in whose books its shipment would be; every other service and every user token is 403, and so is a token signed for no organization. Returns receipt and resolution in their inventory event payload formats, each null until recorded. Read only.",
+        "operationId": "InternalReturnRequestController_mirrorFacts_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "receipt": {
+                      "type": "object",
+                      "properties": {
+                        "returnShipmentId": {
+                          "type": "string",
+                          "pattern": "^RSP_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "organizationId": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "returnRequestId": {
+                          "type": "string",
+                          "pattern": "^RET_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "orderId": {
+                          "type": "string",
+                          "pattern": "^ORD_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "buyerOrganizationId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "ORG identifier"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                            }
+                          ]
+                        },
+                        "destinationWarehouseId": {
+                          "type": "string",
+                          "pattern": "^WHS_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "trackingEventId": {
+                          "type": "string",
+                          "pattern": "^RTK_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "returnShipmentVersion": {
+                          "const": 2
+                        },
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "orderLineId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "productId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "expectedQuantity": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "receivedQuantity": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            },
+                            "required": [
+                              "orderLineId",
+                              "productId",
+                              "expectedQuantity",
+                              "receivedQuantity"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "minItems": 1,
+                          "maxItems": 50,
+                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                        },
+                        "receivedBy": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "receivedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        }
+                      },
+                      "required": [
+                        "returnShipmentId",
+                        "organizationId",
+                        "returnRequestId",
+                        "orderId",
+                        "buyerOrganizationId",
+                        "destinationWarehouseId",
+                        "trackingEventId",
+                        "returnShipmentVersion",
+                        "lines",
+                        "receivedBy",
+                        "receivedAt"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true
+                    },
+                    "resolution": {
+                      "type": "object",
+                      "properties": {
+                        "returnShipmentId": {
+                          "type": "string",
+                          "pattern": "^RSP_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "organizationId": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "returnRequestId": {
+                          "type": "string",
+                          "pattern": "^RET_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "orderId": {
+                          "type": "string",
+                          "pattern": "^ORD_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "buyerOrganizationId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "ORG identifier"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                            }
+                          ]
+                        },
+                        "destinationWarehouseId": {
+                          "type": "string",
+                          "pattern": "^WHS_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "trackingEventId": {
+                          "type": "string",
+                          "pattern": "^RTK_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "returnShipmentVersion": {
+                          "const": 4
+                        },
+                        "dispositions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "orderLineId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "disposition": {
+                                "type": "string",
+                                "enum": [
+                                  "RESTOCK",
+                                  "REPAIR",
+                                  "REPLACE",
+                                  "RETURN_TO_SUPPLIER",
+                                  "SCRAP",
+                                  "RECYCLE"
+                                ]
+                              },
+                              "quantity": {
+                                "type": "integer",
+                                "minimum": 1
+                              }
+                            },
+                            "required": ["orderLineId", "disposition", "quantity"],
+                            "additionalProperties": false
+                          },
+                          "maxItems": 300,
+                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                        },
+                        "resolvedBy": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "resolvedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        }
+                      },
+                      "required": [
+                        "returnShipmentId",
+                        "organizationId",
+                        "returnRequestId",
+                        "orderId",
+                        "buyerOrganizationId",
+                        "destinationWarehouseId",
+                        "trackingEventId",
+                        "returnShipmentVersion",
+                        "dispositions",
+                        "resolvedBy",
+                        "resolvedAt"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true
+                    }
+                  },
+                  "required": ["receipt", "resolution"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The path names no return request (`RET_<ULID>`), or the body does not match the published schema.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated, but not the service this route answers: any user token (whatever its roles), another service’s internal token, or an internal token signed for no organization.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Verify historical return lines (internal)",
+        "tags": ["return-requests-internal"],
+        "security": [
+          {
+            "internalToken": []
+          }
+        ]
+      }
+    },
     "/v1/internal/return-requests/{id}/return-shipment": {
       "get": {
         "description": "Reserved for `marketplace-service`’s service token, sent in `X-Internal-Token` with no `Authorization` header and signed for the return request’s **supplier** — the organization in whose books its shipment would be; every other service and every user token is 403, and so is a token signed for no organization. Answers the return shipment recorded for the request, whatever its status, or `returnShipment: null` when there is none — never 404, so a missing route or a proxy can never be read as \"none\". Asked by marketplace before an AUTHORIZED return is cancelled (Q-133 (9)). Nothing is written.",

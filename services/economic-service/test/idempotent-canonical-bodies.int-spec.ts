@@ -1,6 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import type { EconomicEnv } from '../src/config/env';
+import { ENV } from '../src/tokens';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { PrismaClient } from '../src/generated/prisma';
@@ -21,7 +23,7 @@ import {
 } from '../src/payment/dto';
 import { createParticipationRuleSchema, createRecognitionRuleSchema } from '../src/reward/dto';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id, ITEST_ACTOR, ownerDatabaseUrl } from './helpers';
+import { cleanup, id, ITEST_ACTOR, ITEST_REWARD_PROFILE, ownerDatabaseUrl } from './helpers';
 
 /**
  * Every idempotent command but the reward rule's (`reward-rule-canonical`)
@@ -81,7 +83,10 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
   let walletId: string;
 
   beforeAll(async () => {
-    harness = await startApi({ paymentProvider: provider });
+    harness = await startApi({
+      paymentProvider: provider,
+      environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE },
+    });
     http = harness.app.getHttpServer() as Server;
     const wallet = await request(http)
       .get('/v1/wallets/me')
@@ -553,7 +558,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     return {
       by: {
         userId: claims.rastaUserId,
-        issuer: process.env.OIDC_ISSUER_URL,
+        issuer: harness.app.get<EconomicEnv>(ENV).OIDC_ISSUER_URL,
         subject: claims.sub,
       },
       body,

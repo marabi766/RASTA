@@ -17,8 +17,8 @@ import { PrismaClient } from '../src/generated/prisma';
  * migration applied, and `DATABASE_URL_PROCUREMENT_MIGRATOR` for cleanup.
  */
 
-export function databaseUrl(): string {
-  const url = process.env.DATABASE_URL ?? process.env.DATABASE_URL_PROCUREMENT;
+export function databaseUrl(source: NodeJS.ProcessEnv = process.env): string {
+  const url = source.DATABASE_URL ?? source.DATABASE_URL_PROCUREMENT;
   if (!url) {
     throw new Error(
       'DATABASE_URL_PROCUREMENT is not set. These tests run against a real PostgreSQL; start it ' +

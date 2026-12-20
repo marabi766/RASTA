@@ -84,8 +84,11 @@ describe('insurance money is never negative', () => {
 
     const repository = new AssetRepository(prisma);
     assets = new AssetService(repository);
-    insurance = new InsuranceService(repository, assets, 30);
-    claims = new ClaimService(repository, assets, {
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });

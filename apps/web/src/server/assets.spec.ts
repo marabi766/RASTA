@@ -119,6 +119,49 @@ describe('the list', () => {
     expect(JSON.stringify(result.data)).not.toContain('SER-0001');
     expect(JSON.stringify(result.data)).not.toContain('engineHours');
     expect(result.data.nextCursor).toBe('CUR_1');
+    expect(result.data.hasMore).toBe(true);
+  });
+
+  it.each([
+    { reason: 'another tenant', organizationId: 'ORG_2', query: {} },
+    { reason: 'no organization ID', organizationId: undefined, query: { q: 'لودر' } },
+    { reason: 'a null organization ID', organizationId: null, query: {} },
+  ])(
+    'withholds all rows and pagination when a later row has $reason',
+    async ({ organizationId, query }) => {
+      const { impl } = answering({
+        items: [ASSET, { ...ASSET, id: 'AST_2', organizationId }],
+        nextCursor: 'CUR_PRIVATE',
+        hasMore: true,
+      });
+
+      const result = await withFetch(impl, () => fetchAssets(SESSION, query));
+
+      expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    },
+  );
+
+  it('checks a single-tenant page against the active organization', async () => {
+    const session = {
+      ...SESSION,
+      organizationId: 'ORG_2',
+      accessToken: actingAccessToken('ORG_2'),
+    };
+    const { impl } = answering({ items: [ASSET], nextCursor: 'CUR_PRIVATE', hasMore: true });
+
+    const result = await withFetch(impl, () => fetchAssets(session));
+
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it('preserves pagination on an empty page', async () => {
+    const page = { items: [], nextCursor: 'CUR_2', hasMore: true };
+    const { impl, urls } = answering(page);
+
+    const result = await withFetch(impl, () => fetchAssets(SESSION, { cursor: 'CUR_1' }));
+
+    expect(new URL(urls[0]!).searchParams.get('cursor')).toBe('CUR_1');
+    expect(result).toStrictEqual({ kind: 'OK', data: page });
   });
 
   it('accepts a status this portal has never heard of', async () => {
@@ -155,7 +198,10 @@ describe('how a refusal comes back', () => {
   });
 
   it('refuses an answer that does not match the contract', async () => {
-    const { impl } = answering({ items: [{ id: 'AST_1' }], hasMore: false });
+    const { impl } = answering({
+      items: [{ id: 'AST_1', organizationId: 'ORG_1' }],
+      hasMore: false,
+    });
     expect((await withFetch(impl, () => fetchAssets(SESSION))).kind).toBe('MALFORMED');
   });
 });
@@ -216,9 +262,16 @@ describe('the dossier', () => {
 
   it('encodes the id into the path rather than interpolating it', async () => {
     const { impl, urls } = answering(DOSSIER);
-    await withFetch(impl, () => fetchDossier(SESSION, 'AST/../secret'));
+    await withFetch(impl, () => fetchDossier(SESSION, 'AST/1'));
     // An id with a slash would otherwise address a different endpoint.
-    expect(new URL(urls[0]!).pathname).toBe('/v1/assets/AST%2F..%2Fsecret/dossier');
+    expect(new URL(urls[0]!).pathname).toBe('/v1/assets/AST%2F1/dossier');
+  });
+
+  it('refuses an encoded traversal before sending credentials', async () => {
+    const { impl, urls } = answering(DOSSIER);
+    const result = await withFetch(impl, () => fetchDossier(SESSION, 'AST/../secret'));
+    expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it('keeps every blocker, not only the first', async () => {

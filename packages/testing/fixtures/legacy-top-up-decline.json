@@ -1,0 +1,12 @@
+{
+  "paymentIntentId": "PAY_00000000000000000000000004",
+  "transactionId": null,
+  "journalId": null,
+  "status": "FAILED",
+  "amountMinor": "50000",
+  "currency": "IRR",
+  "provider": "mock",
+  "simulated": true,
+  "failureReason": "DECLINED",
+  "balances": null
+}

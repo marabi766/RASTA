@@ -20,6 +20,9 @@ const DENIED = /Code: `42501`/;
 const GUARDS = [
   ['aggregation_setting', 'tg_aggregation_setting_guard'],
   ['aggregation_setting', 'tg_aggregation_setting_no_truncate'],
+  ['approval_policy', 'tg_approval_policy_guard'],
+  ['approval_policy', 'tg_approval_policy_preserve'],
+  ['approval_policy_audit', 'tg_approval_policy_audit_guard'],
   ['demand_aggregation', 'tg_demand_aggregation_born'],
   ['demand_aggregation', 'tg_demand_aggregation_snapshot'],
   ['demand_aggregation', 'tg_demand_aggregation_guard'],
@@ -54,7 +57,7 @@ describe('the runtime role cannot lift an integrity guard (D-045)', () => {
   });
 
   afterAll(async () => {
-    await runtime.$disconnect();
+    await runtime?.$disconnect();
   });
 
   const refused = (sql: string) => expect(runtime.$executeRawUnsafe(sql)).rejects.toThrow(DENIED);
@@ -80,14 +83,17 @@ describe('the runtime role cannot lift an integrity guard (D-045)', () => {
     });
   });
 
-  it('may not DISABLE any trigger in the schema — every one of them, the guards included', async () => {
-    const triggers = await runtime.$queryRaw<{ table: string; trigger: string }[]>`
-      SELECT c.relname AS "table", t.tgname AS "trigger"
+  it('keeps every guard enabled for ordinary writes and may not DISABLE any trigger', async () => {
+    const triggers = await runtime.$queryRaw<
+      { table: string; trigger: string; enabled: boolean }[]
+    >`
+      SELECT c.relname AS "table", t.tgname AS "trigger",
+             t.tgenabled IN ('O', 'A') AS enabled
         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
        WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace
        ORDER BY 1, 2`;
     for (const [table, trigger] of GUARDS) {
-      expect(triggers).toContainEqual({ table, trigger });
+      expect(triggers).toContainEqual({ table, trigger, enabled: true });
     }
     for (const { table, trigger } of triggers) {
       await refused(`ALTER TABLE "${table}" DISABLE TRIGGER "${trigger}"`);
@@ -151,11 +157,14 @@ describe('the runtime role cannot lift an integrity guard (D-045)', () => {
     expect(rows.map((row) => row.table)).toEqual([
       '_prisma_migrations',
       'aggregation_setting',
+      'approval_policy',
+      'approval_policy_audit',
       'demand_aggregation',
       'demand_request',
       'idempotency_key',
       'outbox_message',
       'outbox_stream_sequence',
+      'purchase_order_approval_request',
       'quotation',
       'quotation_receipt',
       'rfq',

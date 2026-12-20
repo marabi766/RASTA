@@ -34,7 +34,7 @@ export interface SweepStep {
 export interface SweepTarget {
   organizationId: string;
   aggregationId: string;
-  /** The sweeper's fencing token: verified first, so a worker whose lease lapsed does nothing. */
+  /** The sweeper's fencing token: a worker whose lease lapsed does nothing. */
   fence: string;
 }
 
@@ -114,9 +114,11 @@ export class WindowSweepService {
   ): Promise<SweepStep> {
     const { organizationId, aggregationId: id, fence } = target;
     const window = await this.sweeps.lockForSweep(tx, organizationId, id);
-    if (!window) return { result: 'NOT_FOUND', pending: false };
+    // A batch can share a fence across windows and tenants. Verify the claimed row first.
+    if (!window || window.organizationId !== organizationId || window.id !== id) {
+      return { result: 'NOT_FOUND', pending: false };
+    }
 
-    // First: nothing below may run for a worker that no longer owns the claim.
     if (window.sweepFence !== fence) return { result: 'NOT_OWNER', pending: false };
 
     const settle = async (step: SweepStep): Promise<SweepStep> => {

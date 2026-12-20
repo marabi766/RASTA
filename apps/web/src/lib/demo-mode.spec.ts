@@ -11,7 +11,7 @@ import { STATEMENT_COMMANDS } from './statement-fields';
 describe('mayOffer', () => {
   it.each([
     ['SIMULATED', 'SETTLEMENT', true],
-    ['REAL', 'HOLD', true],
+    ['REAL', 'HOLD', false],
     ['UNKNOWN', 'HOLD', false],
     ['UNKNOWN', 'SETTLEMENT', false],
     ['UNKNOWN', 'REFUND', false],
@@ -22,7 +22,8 @@ describe('mayOffer', () => {
     ['UNKNOWN', 'NONE', true],
     // An effect the table does not name counts as money (PR 361 r4).
     ['UNKNOWN', undefined, false],
-    ['REAL', undefined, true],
+    ['REAL', undefined, false],
+    ['SIMULATED', undefined, false],
   ] as const)('%s, %s → %s', (mode, effect, offered) => {
     expect(mayOffer(mode, effect)).toBe(offered);
   });

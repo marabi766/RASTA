@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, type StockMovementType } from '../generated/prisma';
+import { RastaError } from '@rasta/nest-common';
+import { Prisma, type StockMovement, type StockMovementType } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
 /** A stock item as the balance writes see it. */
@@ -45,6 +46,7 @@ const MOVEMENT_COLUMNS = Prisma.sql`
   "reserved_delta" AS "reservedDelta", "on_hand_after" AS "onHandAfter",
   "reserved_after" AS "reservedAfter", "item_version" AS "itemVersion",
   "reservation_id" AS "reservationId", "source_reference" AS "sourceReference",
+  "command_key_hash" AS "commandKeyHash", "correlation_id" AS "correlationId",
   "created_at" AS "createdAt", "created_by" AS "createdBy"`;
 
 /**
@@ -141,11 +143,13 @@ export class StockRepository {
    */
   async move(
     tx: ExtendedPrismaClient,
-    item: Pick<StockItemRow, 'organizationId' | 'id'>,
+    item: StockItemRow,
     deltas: { onHand: number; reserved: number },
     actor: string,
     at: Date,
   ): Promise<StockItemRow> {
+    const expectedOnHand = item.onHandQuantity + deltas.onHand;
+    const expectedReserved = item.reservedQuantity + deltas.reserved;
     const rows = await tx.$queryRaw<StockItemRow[]>`
       UPDATE "stock_item"
          SET "on_hand_quantity" = "on_hand_quantity" + ${deltas.onHand}::integer,
@@ -156,7 +160,20 @@ export class StockRepository {
        WHERE "organization_id" = ${item.organizationId} AND "id" = ${item.id}
        RETURNING ${ITEM_COLUMNS}`;
     const row = rows[0];
-    if (!row) throw new Error('move: the locked stock item vanished');
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.organizationId !== item.organizationId ||
+      row.id !== item.id ||
+      row.warehouseId !== item.warehouseId ||
+      row.productId !== item.productId ||
+      row.onHandQuantity !== expectedOnHand ||
+      row.reservedQuantity !== expectedReserved ||
+      row.availableQuantity !== expectedOnHand - expectedReserved ||
+      row.version !== item.version + 1
+    ) {
+      throw RastaError.internal('Stock balance update could not be verified');
+    }
     return row;
   }
 
@@ -177,7 +194,7 @@ export class StockRepository {
       at: Date;
     },
   ): Promise<StockMovementRow> {
-    const rows = await tx.$queryRaw<StockMovementRow[]>`
+    const rows = await tx.$queryRaw<StockMovement[]>`
       INSERT INTO "stock_movement" ("id", "organization_id", "warehouse_id", "stock_item_id",
                                     "type", "on_hand_delta", "reserved_delta",
                                     "on_hand_after", "reserved_after", "item_version",
@@ -190,13 +207,78 @@ export class StockRepository {
               ${input.item.version}::integer, ${input.reservationId}, ${input.sourceReference},
               ${input.commandKeyHash}, ${input.correlationId}, ${input.at}, ${input.actor})
       RETURNING ${MOVEMENT_COLUMNS}`;
-    return rows[0] as StockMovementRow;
+    const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
+    if (
+      !row ||
+      row.id !== input.id ||
+      row.organizationId !== input.item.organizationId ||
+      row.warehouseId !== input.item.warehouseId ||
+      row.stockItemId !== input.item.id ||
+      row.type !== input.type ||
+      row.onHandDelta !== input.onHandDelta ||
+      row.reservedDelta !== input.reservedDelta ||
+      row.onHandAfter !== input.item.onHandQuantity ||
+      row.reservedAfter !== input.item.reservedQuantity ||
+      row.itemVersion !== input.item.version ||
+      row.reservationId !== input.reservationId ||
+      row.sourceReference !== input.sourceReference ||
+      row.commandKeyHash !== input.commandKeyHash ||
+      row.correlationId !== input.correlationId ||
+      row.createdBy !== input.actor ||
+      !(row.createdAt instanceof Date) ||
+      row.createdAt.getTime() !== input.at.getTime()
+    ) {
+      throw RastaError.internal('Stock movement insert could not be verified');
+    }
+    // Internal command references are only needed to verify the write.
+    const { commandKeyHash: _hash, correlationId: _correlation, ...movement } = row;
+    return movement;
   }
 
   // -- reads (tenant-guarded) --------------------------------------------------------------
 
   async findItem(organizationId: string, id: string) {
     return this.prisma.client.stockItem.findFirst({ where: { organizationId, id } });
+  }
+
+  async findItemOwners(
+    organizationId: string,
+    ids: string[],
+  ): Promise<Pick<StockItemRow, 'id' | 'organizationId'>[]> {
+    return this.prisma.client.stockItem.findMany({
+      where: { organizationId, id: { in: ids } },
+      select: { id: true, organizationId: true },
+    });
+  }
+
+  async findCommandItem(
+    organizationId: string,
+    target: { id: string } | { warehouseId: string; productId: string },
+  ): Promise<StockItemRow | null> {
+    return this.prisma.client.stockItem.findFirst({ where: { ...target, organizationId } });
+  }
+
+  async findCommandMovement(
+    organizationId: string,
+    stockItemId: string,
+    commandKeyHash: string,
+  ): Promise<StockMovement | null> {
+    return this.prisma.client.stockMovement.findFirst({
+      where: { organizationId, stockItemId, commandKeyHash },
+    });
+  }
+
+  /** Reproduce move's monotonic timestamp through this version, excluding subsequent changes. */
+  async latestMovementTime(
+    organizationId: string,
+    stockItemId: string,
+    version: number,
+  ): Promise<Date | null> {
+    const history = await this.prisma.client.stockMovement.aggregate({
+      where: { organizationId, stockItemId, itemVersion: { lte: version } },
+      _max: { createdAt: true },
+    });
+    return history._max.createdAt;
   }
 
   async listItems(

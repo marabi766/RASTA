@@ -122,9 +122,7 @@ describe('what the person sees', () => {
 
     const message = getByText('پایان بازه باید پس از شروع آن باشد');
     expect(message).toHaveAttribute('role', 'alert');
-    // Queried by name rather than by role: a `datetime-local` input has no
-    // `textbox` role, which is a fact about the control, not about the wiring.
-    const input = container.querySelector('[name="periodEnd"]');
+    const input = container.querySelector('[data-jalali-for="periodEnd"]');
     expect(input).toHaveAttribute('aria-invalid', 'true');
     // The message is tied to the control it belongs to, so a screen reader
     // reads it instead of announcing a bare "invalid entry".
@@ -170,7 +168,7 @@ describe('what the person sees', () => {
 
   it('says the provider could not be read and nothing was sent when the action withheld it (PR 361 r4)', () => {
     const { getByText, queryByText } = renderForm({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
-    expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(getByText('درخواست ارسال نشد')).toBeInTheDocument();
     expect(getByText(/فرستاده نشد و چیزی تغییر نکرد/)).toBeInTheDocument();
     expect(queryByText(/این درخواست معتبر شناخته نشد/)).not.toBeInTheDocument();
   });

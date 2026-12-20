@@ -194,6 +194,232 @@ test('assertionScript stays silent about object kinds a service does not list', 
   assert.match(script, /tablename = 't_one'/);
 });
 
+test('purchase reservation objects are checked in both directions, with data only on up', () => {
+  const up = assertionScript(EXPECTED.economic, true, SCHEMA);
+  const down = assertionScript(EXPECTED.economic, false, SCHEMA);
+  for (const [kind, name] of [
+    ['table', 'reward_source_evaluation'],
+    ['table', 'reward_purchase_reservation_detail'],
+    ['constraint', 'fk_purchase_detail_evaluation'],
+    ['constraint', 'ck_purchase_detail_event'],
+    ['constraint', 'ck_purchase_detail_rule'],
+    ['constraint', 'ck_purchase_detail_points'],
+    ['constraint', 'ck_purchase_detail_period'],
+    ['trigger', 'tg_purchase_reward_detail_immutable'],
+    ['function', 'preserve_purchase_reward_detail'],
+  ]) {
+    assert.ok(up.includes(`${kind} % is missing', '${name}'`), name);
+    assert.ok(down.includes(`${kind} % is still present', '${name}'`), name);
+  }
+  assert.doesNotMatch(down, /INSERT INTO|UPDATE |DELETE FROM|\$probe\$/);
+  assert.doesNotMatch(assertionScript(SAMPLE, true, SCHEMA), /\$probe\$/);
+  assert.match(up, /BEGIN;\s+SET LOCAL search_path TO pg_catalog, "migration_check", pg_temp;/);
+  assert.match(up, /\$probe\$;\s+ROLLBACK;$/);
+  assert.doesNotMatch(up, /CREATE TABLE|COMMIT;|DISABLE TRIGGER/);
+  assert.match(up, /ON CONFLICT \(organization_id, trigger_event, source_reference, rule_id\)/);
+  assert.match(up, /IS DISTINCT FROM ARRAY\[15, 5\]/);
+  assert.match(up, /WHEN foreign_key_violation/);
+  assert.match(up, /failed_constraint IS DISTINCT FROM 'fk_purchase_detail_evaluation'/);
+  assert.match(up, /IS DISTINCT FROM invalid.expected THEN RAISE/);
+  assert.match(up, /'OTHER_EVENT', monthly, 5, period, 'ck_purchase_detail_event'/);
+  assert.match(up, /' {3}', 5, period, 'ck_purchase_detail_rule'/);
+  assert.match(up, /5, ' {3}', 'ck_purchase_detail_period'/);
+  assert.match(up, /UPDATE reward_purchase_reservation_detail/);
+  assert.match(up, /DELETE FROM reward_purchase_reservation_detail/);
+  assert.match(up, /TRUNCATE reward_purchase_reservation_detail/);
+  assert.equal(up.match(/EXCEPTION WHEN restrict_violation THEN NULL;/g)?.length, 3);
+});
+
+const APPROVAL_POLICY = '20261217090000_approval_policy';
+const POLICY_DOWN = join(
+  ROOT,
+  'services/procurement-service/prisma/migrations',
+  APPROVAL_POLICY,
+  'down.sql',
+);
+const POLICY_GUARDS = [
+  ['tg_approval_policy_guard', 'UPDATE', 'approval_policy', 'ROW', 'approval_policy_guard'],
+  [
+    'tg_approval_policy_preserve',
+    'DELETE OR TRUNCATE',
+    'approval_policy',
+    'STATEMENT',
+    'approval_policy_preserve_history',
+  ],
+  [
+    'tg_approval_policy_audit_guard',
+    'UPDATE OR DELETE OR TRUNCATE',
+    'approval_policy_audit',
+    'STATEMENT',
+    'approval_policy_preserve_history',
+  ],
+];
+const POLICY_OBJECTS = {
+  tables: ['approval_policy', 'approval_policy_audit'],
+  functions: ['approval_policy_guard', 'approval_policy_preserve_history'],
+  triggers: POLICY_GUARDS.map(([name]) => name),
+  indexes: ['ux_po_policy_sequence', 'ux_po_policy_active', 'ix_po_policy_hierarchy'],
+  constraints: [
+    'ck_po_policy_versions',
+    'ck_po_policy_status',
+    'ck_po_policy_active',
+    'ck_po_policy_evidence',
+    'ck_po_policy_audit_versions',
+    'fk_po_policy_audit_policy',
+  ],
+};
+
+test('approval policy objects are checked on both deploy and reversal', () => {
+  const up = assertionScript(EXPECTED.procurement, true, SCHEMA);
+  const down = assertionScript(EXPECTED.procurement, false, SCHEMA);
+  for (const [group, names] of Object.entries(POLICY_OBJECTS)) {
+    const kind = group === 'indexes' ? 'index' : group.slice(0, -1);
+    for (const name of names) {
+      assert.ok(up.includes(`${kind} % is missing', '${name}'`), name);
+      assert.ok(down.includes(`${kind} % is still present', '${name}'`), name);
+    }
+  }
+});
+
+for (const [name, events, table, scope, fn] of POLICY_GUARDS) {
+  test(`approval policy requires ${name} on ${table}`, () => {
+    const sql = withoutComments(serviceMigrations('procurement').read(APPROVAL_POLICY)).replace(
+      /\s+/g,
+      ' ',
+    );
+    assert.ok(
+      sql.includes(
+        `CREATE TRIGGER ${name} BEFORE ${events} ON ${table} FOR EACH ${scope} EXECUTE FUNCTION ${fn}();`,
+      ),
+    );
+    assert.ok(EXPECTED.procurement.triggers.includes(name));
+  });
+}
+
+test('approval policy rollback locks and checks both histories before dropping anything', () => {
+  const {
+    migration,
+    steps: [step],
+  } = EXPECTED.procurement.dataRollback;
+  assert.equal(migration, APPROVAL_POLICY);
+  assert.equal(step.runDownScript, true);
+  assert.equal(step.mustFail, `refusing to reverse ${migration}: policy history exists`);
+  assert.match(
+    step.refusalFixture,
+    /INSERT INTO approval_policy\s+[\s\S]+INSERT INTO approval_policy_audit\s+/,
+  );
+  const down = readFileSync(POLICY_DOWN, 'utf8');
+  assert.deepEqual(downFileMode(down), { mode: 'single-transaction', problems: [] });
+  const sql = withoutComments(down).trim().replace(/\s+/g, ' ');
+  assert.ok(
+    sql.startsWith(
+      'LOCK TABLE approval_policy, approval_policy_audit IN ACCESS EXCLUSIVE MODE; DO $$ BEGIN ' +
+        'IF EXISTS (SELECT 1 FROM approval_policy) OR EXISTS (SELECT 1 FROM approval_policy_audit) THEN ' +
+        `RAISE EXCEPTION '${step.mustFail}'; END IF; END $$;`,
+    ),
+  );
+  assert.deepEqual(ledgerDeletes(down), [migration]);
+});
+
+const PURCHASE_DETAIL = '20261217170000_purchase_reward_reservation_detail';
+const PURCHASE_DOWN = join(
+  ROOT,
+  'services/economic-service/prisma/migrations',
+  PURCHASE_DETAIL,
+  'down.sql',
+);
+
+test('purchase reservation rollback locks before checking for allocations and dropping objects', () => {
+  const { read } = serviceMigrations('economic');
+  const up = withoutComments(read(PURCHASE_DETAIL)).replace(/\s+/g, ' ');
+  assert.match(
+    up,
+    /FOREIGN KEY \(organization_id, trigger_event, source_reference\) REFERENCES reward_source_evaluation \(organization_id, trigger_event, source_reference\) ON UPDATE RESTRICT ON DELETE RESTRICT/,
+  );
+  assert.match(
+    up,
+    /BEFORE UPDATE OR DELETE OR TRUNCATE ON reward_purchase_reservation_detail FOR EACH STATEMENT EXECUTE FUNCTION preserve_purchase_reward_detail\(\)/,
+  );
+  assert.match(up, /ERRCODE = '23001'/);
+  const down = readFileSync(PURCHASE_DOWN, 'utf8');
+  assert.deepEqual(downFileMode(down), { mode: 'single-transaction', problems: [] });
+  const sql = withoutComments(down).trim().replace(/\s+/g, ' ');
+  assert.match(
+    sql,
+    /^LOCK TABLE reward_purchase_reservation_detail IN ACCESS EXCLUSIVE MODE; DO \$\$ BEGIN IF EXISTS \(SELECT 1 FROM reward_purchase_reservation_detail\) THEN RAISE EXCEPTION/,
+  );
+  assert.match(
+    sql,
+    /END IF; END \$\$; DROP TABLE reward_purchase_reservation_detail; DROP FUNCTION preserve_purchase_reward_detail\(\); DELETE FROM "_prisma_migrations"/,
+  );
+  assert.deepEqual(ledgerDeletes(down), [PURCHASE_DETAIL]);
+});
+
+test('purchase reservation refusal runs the fixture and the real down file in one transaction', (t) => {
+  const step = EXPECTED.economic.dataRollback.steps.find(
+    (s) => s.runDownScript?.[0] === PURCHASE_DETAIL,
+  );
+  assert.deepEqual(step.runDownScript, [PURCHASE_DETAIL]);
+  assert.equal(step.mustFail, 'refusing rollback: purchase reward reservation details exist');
+  assert.ok(
+    withoutComments(readFileSync(PURCHASE_DOWN, 'utf8')).includes(
+      `RAISE EXCEPTION '${step.mustFail}'`,
+    ),
+  );
+  assert.match(
+    step.refusalFixture,
+    /INSERT INTO reward_source_evaluation[\s\S]+INSERT INTO reward_purchase_reservation_detail/,
+  );
+  assert.doesNotMatch(step.refusalFixture, /COMMIT|DISABLE|TRUNCATE|DELETE|UPDATE/i);
+  const seen = interceptSpawnSync(t);
+  const run = psqlFileRunner('postgresql://db.example/scratch', SCHEMA);
+  run(PURCHASE_DOWN, step.refusalFixture);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].args.slice(-8), [
+    'ON_ERROR_STOP=1',
+    '--single-transaction',
+    '-c',
+    `SET search_path TO "${SCHEMA}"`,
+    '-c',
+    step.refusalFixture,
+    '--file',
+    PURCHASE_DOWN,
+  ]);
+  assert.equal(run(PURCHASE_DOWN, `${step.refusalFixture} COMMIT;`).ok, false);
+  const dir = mkdtempSync(join(tmpdir(), 'reservation-refusal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wrapped = join(dir, 'down.sql');
+  writeFileSync(wrapped, 'BEGIN; SELECT 1; COMMIT;');
+  assert.equal(run(wrapped, step.refusalFixture).ok, false);
+  assert.equal(seen.length, 1);
+  run(PURCHASE_DOWN);
+  assert.deepEqual(seen[1].args.slice(-5), [
+    '--single-transaction',
+    '-c',
+    `SET search_path TO "${SCHEMA}"`,
+    '--file',
+    PURCHASE_DOWN,
+  ]);
+});
+
+test('purchase reservation fixtures require a single down expected to fail', () => {
+  const { names, read } = serviceMigrations('economic');
+  const step = EXPECTED.economic.dataRollback.steps.find((s) => s.refusalFixture);
+  for (const invalid of [
+    { ...step, mustFail: false },
+    { ...step, runDownScript: [PURCHASE_DETAIL, names[0]] },
+  ]) {
+    const { problems } = downChainProblems({ steps: [invalid] }, names, read);
+    assert.match(problems.join('\n'), /a refusal fixture requires a single down that must fail/);
+  }
+});
+
+test('purchase reservation probe requires an isolated schema identifier', () => {
+  for (const schema of ['public', 'scratch", public, "other']) {
+    assert.throws(() => assertionScript(EXPECTED.economic, true, schema), /scratch schema/);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The AUD-003 entry
 // ---------------------------------------------------------------------------
@@ -575,17 +801,20 @@ function withoutComments(sql) {
   return sql.replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\n]*/g, '');
 }
 
+// PostgreSQL resolves the unquoted lowercase column to the same identifier.
+const LEDGER_PREDICATE = /(?:"migration_name"|\bmigration_name)\s*=\s*'([^']+)'/g;
+const LEDGER_DELETE = new RegExp(
+  String.raw`^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+${LEDGER_PREDICATE.source}\s*;`,
+  'gim',
+);
+
 /**
  * The names a script deletes from the ledger — only real `DELETE FROM
  * "_prisma_migrations" WHERE "migration_name" = '…'` statements, one or two
  * lines, outside comments.
  */
 function ledgerDeletes(sql) {
-  return [
-    ...withoutComments(sql).matchAll(
-      /^\s*DELETE\s+FROM\s+"_prisma_migrations"\s+WHERE\s+"migration_name"\s*=\s*'([^']+)'\s*;/gim,
-    ),
-  ].map((m) => m[1]);
+  return [...withoutComments(sql).matchAll(LEDGER_DELETE)].map((m) => m[1]);
 }
 
 test('every down.sql of every service deletes exactly its own ledger row', () => {
@@ -603,7 +832,7 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
         'utf8',
       );
       assert.deepEqual(ledgerDeletes(down), [name], `${service}/${name}/down.sql`);
-      const named = [...withoutComments(down).matchAll(/"migration_name"\s*=\s*'([^']+)'/g)];
+      const named = [...withoutComments(down).matchAll(LEDGER_PREDICATE)];
       assert.equal(
         named.length,
         1,
@@ -616,6 +845,16 @@ test('every down.sql of every service deletes exactly its own ledger row', () =>
 test('the ledger-delete matcher accepts only a real DELETE of the row', () => {
   const row = `"_prisma_migrations" WHERE "migration_name" = '20260101000000_a';`;
   assert.deepEqual(ledgerDeletes(`DELETE FROM ${row}`), ['20260101000000_a']);
+  const unquoted = row.replace('"migration_name"', 'migration_name');
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted}`), ['20260101000000_a']);
+  assert.equal(
+    [...`DELETE FROM ${row}\nSELECT 1 FROM ${unquoted}`.matchAll(LEDGER_PREDICATE)].length,
+    2,
+  );
+  for (const column of ['other_migration_name', 'migration_name"', '"migration_name']) {
+    assert.deepEqual(ledgerDeletes(`DELETE FROM ${row.replace('"migration_name"', column)}`), []);
+  }
+  assert.deepEqual(ledgerDeletes(`DELETE FROM ${unquoted.replace(';', ' OR true;')}`), []);
   assert.deepEqual(
     ledgerDeletes(
       `DELETE FROM "_prisma_migrations"\n WHERE "migration_name" = '20260101000000_a';`,
@@ -2409,6 +2648,68 @@ function freshScratch(label = 'drop') {
   return scratch;
 }
 
+test(
+  'approval policy PostgreSQL round trip rejects missing guards and preserves committed history',
+  { skip: noDatabase },
+  (t) => {
+    const scratch = freshScratch('approval_policy');
+    t.after(() => {
+      const dropped = dropAsOwner(scratch);
+      assert.equal(dropped.ok, true, dropped.output);
+    });
+    const target = new URL(libDatabaseUrl);
+    target.pathname = `/${scratch.name}`;
+    const run = psqlRunner(target.toString());
+    const down = psqlFileRunner(target.toString(), SCHEMA);
+    const searchPath = `SET search_path TO "${SCHEMA}";`;
+    const sql = (script) => {
+      const result = run(searchPath + script);
+      assert.equal(result.ok, true, result.output);
+      return result.stdout.trim();
+    };
+    sql(
+      `CREATE SCHEMA "${SCHEMA}"; CREATE TABLE "_prisma_migrations" (migration_name text PRIMARY KEY);`,
+    );
+    const present = assertionScript(POLICY_OBJECTS, true, SCHEMA);
+    const up = serviceMigrations('procurement').read(APPROVAL_POLICY);
+    const deploy = () =>
+      sql(`${up}
+    INSERT INTO "_prisma_migrations" VALUES ('${APPROVAL_POLICY}');
+    ${present}`);
+    deploy();
+    const empty = down(POLICY_DOWN);
+    assert.equal(empty.ok, true, empty.output);
+    sql(assertionScript(POLICY_OBJECTS, false, SCHEMA));
+    assert.equal(sql('SELECT count(*) FROM "_prisma_migrations"'), '0');
+    deploy();
+
+    for (const [name, , table] of POLICY_GUARDS) {
+      // The failed assertion rolls the DROP back in the same psql command.
+      const missing = run(`${searchPath} DROP TRIGGER ${name} ON ${table}; ${present}`);
+      assert.equal(missing.ok, false, name);
+      assert.ok(missing.output.includes(`trigger ${name} is missing`), missing.output);
+    }
+
+    // Commit in a separate session so refusal cannot roll back the fixture itself.
+    const [step] = EXPECTED.procurement.dataRollback.steps;
+    sql(step.refusalFixture);
+    const history = () =>
+      sql(`SELECT to_jsonb(p), to_jsonb(a), to_jsonb(m)
+           FROM approval_policy p
+           JOIN approval_policy_audit a ON a.organization_id = p.organization_id
+             AND a.workflow_key = p.workflow_key AND a.policy_id = p.id
+           CROSS JOIN "_prisma_migrations" m
+           WHERE p.organization_id = 'ORG-MIGCHECK'`);
+    const before = history();
+    assert.ok(before.includes(APPROVAL_POLICY));
+    const refused = down(POLICY_DOWN);
+    assert.equal(refused.ok, false);
+    assert.ok(refused.output.includes(step.mustFail), refused.output);
+    sql(present);
+    assert.equal(history(), before);
+  },
+);
+
 const exists = (database) =>
   scalarAt(`SELECT count(*) FROM pg_database WHERE datname = '${database}'`) === '1';
 const allowsConnections = (database) =>
@@ -3272,6 +3573,7 @@ test('every rollback against real data leaves no newer migration applied under w
     'identity',
     'maintenance',
     'marketplace',
+    'procurement',
   ]);
 });
 

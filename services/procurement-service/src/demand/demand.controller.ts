@@ -1,6 +1,18 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
+import { ProcurementEnabledGuard } from '../access/procurement-enabled.guard';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -13,6 +25,8 @@ import {
   submitDemandSchema,
   withdrawDemandSchema,
   type AggregationView,
+  type AuthenticatedCancellationReceipt,
+  type AuthenticatedDemandReceipt,
   type CancelAggregationDto,
   type CursorPage,
   type DemandView,
@@ -22,6 +36,7 @@ import {
   type WithdrawDemandDto,
 } from './dto';
 import { DemandService } from './demand.service';
+import { cancellationReceiptSigner, demandReceiptSigner } from './receipt-tag';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
 export const SUBMIT_DEMAND_ENDPOINT = 'POST /v1/demand-requests';
@@ -48,11 +63,13 @@ const COMMAND_NOTE =
  * handler names a role — who may act is `ProcurementAccess`, from configuration.
  */
 @ApiTags('demand-requests')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'demand-requests', version: '1' })
 export class DemandController {
   constructor(
     private readonly demands: DemandService,
     private readonly idempotency: IdempotencyStore,
+    private readonly access: ProcurementAccess,
   ) {}
 
   @RequirePlatformUserId()
@@ -85,17 +102,20 @@ export class DemandController {
   async submit(
     @Body(zodPipe(submitDemandSchema)) dto: SubmitDemandDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<DemandView> {
+  ): Promise<AuthenticatedDemandReceipt> {
+    // A conflicting key can return 409 before either the work or replay check runs.
+    const { organizationId } = this.access.assertBuyer();
     const key = idempotentRequest(headers);
+    const sign = demandReceiptSigner(headers['authorization'], organizationId, key.key);
     const { result } = await this.idempotency.execute<DemandView>(
       SUBMIT_DEMAND_ENDPOINT,
       key,
       dto,
       201,
       (fence) => this.demands.submit(dto, fence),
-      (stored) => this.demands.assertDemandVisible(stored.id),
+      { project: (stored, targetId) => this.demands.replaySubmission(dto, stored, targetId) },
     );
-    return result;
+    return sign(result);
   }
 
   @Get()
@@ -137,17 +157,21 @@ export class DemandController {
     @Param('id') id: string,
     @Body(zodPipe(withdrawDemandSchema)) dto: WithdrawDemandDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<DemandView> {
+  ): Promise<AuthenticatedDemandReceipt> {
+    const { organizationId } = this.access.assertBuyer();
     const key = idempotentRequest(headers);
+    const command = { id, ...dto };
+    const sign = demandReceiptSigner(headers['authorization'], organizationId, key.key, command);
+    await this.demands.assertDemandVisible(id);
     const { result } = await this.idempotency.execute<DemandView>(
       WITHDRAW_DEMAND_ENDPOINT,
       key,
-      { id, ...dto },
+      command,
       200,
       (fence) => this.demands.withdraw(id, dto, fence),
-      (stored) => this.demands.assertDemandVisible(stored.id),
+      { project: (stored) => this.demands.replayWithdrawal(id, dto, stored) },
     );
-    return result;
+    return sign(result);
   }
 }
 
@@ -156,11 +180,13 @@ export class DemandController {
  * window's end is the system's — the sweeper's, or the next demand's.
  */
 @ApiTags('aggregations')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'aggregations', version: '1' })
 export class AggregationController {
   constructor(
     private readonly demands: DemandService,
     private readonly idempotency: IdempotencyStore,
+    private readonly access: ProcurementAccess,
   ) {}
 
   @Get()
@@ -218,16 +244,25 @@ export class AggregationController {
     @Param('id') id: string,
     @Body(zodPipe(cancelAggregationSchema)) dto: CancelAggregationDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<AggregationView> {
+  ): Promise<AuthenticatedCancellationReceipt> {
+    const { organizationId } = this.access.assertRfqIssuer();
     const key = idempotentRequest(headers);
+    const command = { id, ...dto };
+    const sign = cancellationReceiptSigner(
+      headers['authorization'],
+      organizationId,
+      key.key,
+      command,
+    );
+    await this.demands.assertIssuerAggregationVisible(id);
     const { result } = await this.idempotency.execute<AggregationView>(
       CANCEL_AGGREGATION_ENDPOINT,
       key,
-      { id, ...dto },
+      command,
       200,
       (fence) => this.demands.cancelAggregation(id, dto, fence),
-      (stored) => this.demands.assertCancellationVisible(stored.id),
+      { project: (stored) => this.demands.replayCancellation(id, dto, stored) },
     );
-    return result;
+    return sign(result);
   }
 }

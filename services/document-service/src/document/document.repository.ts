@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
+import type { DocumentClass } from '../content/policy';
+import type { Document } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ListDocumentsQuery } from './dto';
 
@@ -73,26 +75,28 @@ export class DocumentRepository {
   /**
    * Redeems an intent, exactly once.
    *
-   * The `state: 'ISSUED'` predicate is the concurrency control: two requests
-   * finalizing the same intent race here, and the loser updates zero rows and
-   * is refused. Without it both would create a document against one object.
+   * Sealing can outlast the intent. Check expiry at the recorded redemption
+   * instant in the same write that excludes a competing finalizer.
    */
   async consumeIntent(
     tx: ExtendedPrismaClient,
     intentId: string,
     documentId: string,
   ): Promise<void> {
-    const changed = await runUnscoped('the intent is redeemed by the document it produced', () =>
-      tx.uploadIntent.updateMany({
-        where: { id: intentId, state: 'ISSUED' },
-        data: { state: 'CONSUMED', consumedAt: new Date(), consumedDocumentId: documentId },
-      }),
-    );
+    const consumedAt = new Date();
+    const changed = await tx.uploadIntent.updateMany({
+      where: {
+        id: intentId,
+        organizationId: getOrganizationId(),
+        state: 'ISSUED',
+        expiresAt: { gt: consumedAt },
+      },
+      data: { state: 'CONSUMED', consumedAt, consumedDocumentId: documentId },
+    });
 
-    if (changed.count === 0) {
-      // Rolls the whole transaction back, including the document row and its
-      // event — so a lost race leaves nothing behind.
-      throw RastaError.businessRule('This upload intent has already been used', {
+    if (changed.count !== 1) {
+      // Abort the document insert before the upload event can be enqueued.
+      throw RastaError.businessRule('This upload intent cannot be redeemed', {
         uploadIntentId: intentId,
       });
     }
@@ -162,13 +166,19 @@ export class DocumentRepository {
    * One row more than asked for, so the caller can tell whether another page
    * exists without a second count query.
    */
-  async list(organizationId: string, query: ListDocumentsQuery) {
+  async list(
+    organizationId: string,
+    query: ListDocumentsQuery,
+    visibleClasses: readonly DocumentClass[],
+  ) {
     return this.prisma.client.document.findMany({
       where: {
         organizationId,
         ...(query.includeDeleted ? {} : { status: 'REGISTERED' }),
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ...(query.documentClass ? { documentClass: query.documentClass as any } : {}),
+        // Intersect before taking the lookahead row, including for deleted records.
+        documentClass: {
+          in: visibleClasses.filter((kind) => !query.documentClass || kind === query.documentClass),
+        },
         ...(query.ownerResourceType ? { ownerResourceType: query.ownerResourceType } : {}),
         ...(query.ownerResourceId ? { ownerResourceId: query.ownerResourceId } : {}),
         ...(query.cursor ? { id: { lt: query.cursor } } : {}),
@@ -181,29 +191,23 @@ export class DocumentRepository {
   /**
    * Writes the deletion tombstone.
    *
-   * Conditional on the version, so two concurrent deletions cannot both
-   * believe they were the one that deleted it — and the second is answered
-   * from the row rather than by writing a second tombstone over the first,
-   * which would overwrite the original actor and reason.
+   * A concurrent loser gets a version conflict. A later retry reads the
+   * original actor and reason without overwriting either.
    */
   async markDeleted(
     tx: ExtendedPrismaClient,
-    documentId: string,
-    input: { deletedAt: Date; deletedBy: string; reason: string; expectedVersion: number },
-  ) {
-    // Unscoped for the same reason the id lookups above are: a platform
-    // operator may delete a document belonging to another organization
-    // (`assertDocumentWritable`, which admits platform scope), and that
-    // decision has already been made against the row before this runs. With
-    // the guard filtering by the caller's own organization, the operator's
-    // update would match zero rows and surface as an optimistic-lock failure
-    // — a wrong answer to a permitted act. The tenant that owns the row is
-    // still pinned by `id`, which is unique platform-wide.
+    document: Pick<Document, 'id' | 'organizationId' | 'documentClass' | 'objectKey' | 'version'>,
+    input: { deletedAt: Date; deletedBy: string; reason: string },
+  ): Promise<Document> {
+    // Platform operators may act across organizations. Pin both queries to
+    // the authorized row's tenant and sealed object, even for those callers.
+    const { id, organizationId, documentClass, objectKey, version } = document;
+    const identity = { id, organizationId, documentClass, objectKey };
     return runUnscoped(
       'a deletion the caller was already authorized for is applied to its row',
       async () => {
         const changed = await tx.document.updateMany({
-          where: { id: documentId, status: 'REGISTERED', version: input.expectedVersion },
+          where: { ...identity, status: 'REGISTERED', version },
           data: {
             status: 'DELETED',
             deletedAt: input.deletedAt,
@@ -213,11 +217,11 @@ export class DocumentRepository {
           },
         });
 
-        if (changed.count === 0) {
-          throw RastaError.optimisticLockFailed('Document', documentId);
+        if (changed.count !== 1) {
+          throw RastaError.optimisticLockFailed('Document', id);
         }
 
-        return tx.document.findUniqueOrThrow({ where: { id: documentId } });
+        return tx.document.findUniqueOrThrow({ where: identity });
       },
     );
   }

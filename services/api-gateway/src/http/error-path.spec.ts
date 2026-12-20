@@ -16,12 +16,13 @@ import {
 } from '@rasta/nest-common';
 import type { Logger } from '@rasta/logging';
 import request from 'supertest';
+import { testProfile } from '../../test/province';
 import { GatewayController } from '../proxy/gateway.controller';
 import { ProxyService } from '../proxy/proxy.service';
 import { RateLimiter, type RateLimitRule } from '../proxy/rate-limiter';
 import type { GatewayEnv } from '../config/env';
 import type { ServiceUrls } from '../config/routes';
-import { GATEWAY_ENV } from '../tokens';
+import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { RevocationGate } from '../revocation/revocation-gate';
 
 /**
@@ -85,6 +86,7 @@ function proxy(): ProxyService {
 @Module({
   controllers: [GatewayController],
   providers: [
+    { provide: PROVINCE_PROFILE, useValue: testProfile },
     { provide: ProxyService, useFactory: proxy },
     { provide: RateLimiter, useValue: limiter },
     { provide: GATEWAY_ENV, useValue: env },

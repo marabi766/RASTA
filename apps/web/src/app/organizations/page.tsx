@@ -3,7 +3,6 @@ import { redirect } from 'next/navigation';
 import {
   AppShell,
   Alert,
-  Button,
   EmptyState,
   ErrorState,
   NoAccessState,
@@ -13,14 +12,19 @@ import {
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchCurrentUser } from '@/server/identity';
-import { fetchOrganization, type Organization, type ReadResult } from '@/server/organizations';
+import {
+  fetchOrganization,
+  fetchOrganizationDirectory,
+  type Organization,
+  type ReadResult,
+} from '@/server/organizations';
 import { fetchMembers, type MemberListQuery } from '@/server/members';
 import { mintSubmissionId } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 
 import { MembersScreen } from './MembersScreen';
 import { OrganizationProfileForm } from './OrganizationProfileForm';
-import { actingOrganizationId, actingScope } from '@/server/session-organization';
+import { actingOrganizationId, actingScope, sessionRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
@@ -137,10 +141,16 @@ export default async function OrganizationsPage({
 
   const organizationId = actingOrganizationId(session);
 
-  const [currentUser, organization, members] = await Promise.all([
+  const roles = sessionRoles(session) ?? [];
+  const showDirectory = organizationId === null && roles.includes('SYSTEM_ADMIN');
+  const canReadMembers =
+    !roles.includes('AUDITOR') &&
+    roles.some((role) => ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'].includes(role));
+  const [currentUser, organization, members, directory] = await Promise.all([
     fetchCurrentUser(session),
     organizationId ? fetchOrganization(session, organizationId) : null,
-    fetchMembers(session, query),
+    organizationId && canReadMembers ? fetchMembers(session, query) : null,
+    showDirectory ? fetchOrganizationDirectory(session) : null,
   ]);
 
   // The caller's own ladder, as identity-service computed it. Empty when the
@@ -152,20 +162,26 @@ export default async function OrganizationsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={organizationId ?? 'بدون سازمان فعال'}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={
+            organization?.kind === 'OK' && organization.data.id === organizationId
+              ? organization.data.name
+              : organizationId
+                ? 'سازمان فعال'
+                : 'بدون سازمان فعال'
+          }
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/organizations" />}
     >
       <PageHeader
-        title="سازمان و اعضا"
-        description="مشخصات این سازمان، اعضای آن، و نقشی که هر عضو در آن دارد."
+        title={showDirectory ? 'فهرست سازمان‌ها' : canReadMembers ? 'سازمان و اعضا' : 'سازمان من'}
+        description={
+          showDirectory
+            ? 'سازمان‌های ثبت‌شده در سامانهٔ رستا.'
+            : 'مشخصات و دسترسی‌های سازمان فعال شما.'
+        }
       />
 
       <Confirmation
@@ -179,8 +195,7 @@ export default async function OrganizationsPage({
 
       {organizationId === null ? (
         <Alert tone="warning">
-          این نشست سازمان فعالی ندارد، پس چیزی برای مدیریت نیست. اگر عضو بیش از یک سازمانید، یکی را
-          انتخاب کنید و بازگردید.
+          برای مشاهده و مدیریت اعضای یک سازمان، این حساب باید در آن سازمان عضویت فعال داشته باشد.
         </Alert>
       ) : (
         <Section headingId="organization-profile" title="مشخصات سازمان" className="mt-4">
@@ -192,15 +207,54 @@ export default async function OrganizationsPage({
         </Section>
       )}
 
-      <div className="mt-4">
-        <MembersScreen
-          result={members}
-          query={{ ...query, context: pageContext(session) }}
-          grantableRoles={grantableRoles}
-          csrfToken={session.csrfToken}
-          mintSubmissionId={() => mintSubmissionId(session)}
-        />
-      </div>
+      {directory ? (
+        <Section headingId="organization-directory" title="سازمان‌های ثبت‌شده" className="mt-4">
+          {directory.kind === 'OK' && directory.data.length > 0 ? (
+            <ul className="grid gap-3 sm:grid-cols-2">
+              {directory.data.map((entry) => (
+                <li
+                  key={entry.id}
+                  className="rounded-xl border border-border bg-surface-raised p-4"
+                >
+                  <h3 className="font-bold text-content">{entry.name}</h3>
+                  {entry.metadata?.directoryOffice ? (
+                    <p className="mt-1 text-sm text-content-muted">
+                      {entry.metadata.directoryOffice}
+                    </p>
+                  ) : null}
+                  {entry.metadata?.directoryCounty ? (
+                    <p className="text-sm text-content-muted">{entry.metadata.directoryCounty}</p>
+                  ) : null}
+                  {entry.metadata?.directorySource ? (
+                    <a
+                      className="mt-2 inline-block text-sm underline underline-offset-4"
+                      href={entry.metadata.directorySource}
+                    >
+                      منبع ثبت سازمان
+                    </a>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : directory.kind === 'OK' ? (
+            <Alert tone="info">هنوز سازمانی در فهرست ثبت نشده است.</Alert>
+          ) : (
+            <Alert tone="warning">فهرست سازمان‌ها در دسترس نیست.</Alert>
+          )}
+        </Section>
+      ) : null}
+
+      {members ? (
+        <div className="mt-4">
+          <MembersScreen
+            result={members}
+            query={{ ...query, context: pageContext(session) }}
+            grantableRoles={grantableRoles}
+            csrfToken={session.csrfToken}
+            mintSubmissionId={() => mintSubmissionId(session)}
+          />
+        </div>
+      ) : null}
     </AppShell>
   );
 }

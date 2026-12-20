@@ -1,0 +1,927 @@
+/** @jest-environment node */
+import { renderToStaticMarkup } from 'react-dom/server';
+import { credentialFetch } from '@/server/credential-fetch';
+import { nonStandardSpelling } from '@/test/orthography';
+import { currentSession } from '@/server/current-session';
+import { pageContext } from '@/server/page-context';
+import {
+  canReadRewardRules,
+  fetchParticipationRules,
+  fetchRecognitionRules,
+  fetchRewardRules,
+} from '@/server/rewards-rules';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
+import RewardsPage from '../page';
+import { submitRewardRule } from './actions';
+import RewardRulesPage from './page';
+
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    WEB_ECONOMIC_IDEMPOTENCY_TTL_HOURS: 1,
+    WEB_DISPUTE_REPLAY_MARGIN_SECONDS: 60,
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 'test-only-reward-rules',
+  }),
+}));
+jest.mock('@/server/credential-fetch', () => ({
+  ...jest.requireActual<typeof import('@/server/credential-fetch')>('@/server/credential-fetch'),
+  credentialFetch: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
+  redirect: (url: string) => {
+    throw new Error(url);
+  },
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
+
+const gateway = jest.mocked(credentialFetch);
+const rulesUrl = 'http://gateway.test:3000/v1/rewards/rules';
+const versionsUrl = 'http://gateway.test:3000/v1/rewards/participation-rules';
+const recognitionUrl = 'http://gateway.test:3000/v1/rewards/recognition-rules';
+const ruleUrls = [versionsUrl, recognitionUrl, rulesUrl];
+const grants = jest.fn<Promise<Response>, []>();
+const versions = jest.fn<Promise<Response>, []>();
+const recognition = jest.fn<Promise<Response>, []>();
+const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
+function member(
+  roles: string[] = ['ORGANIZATION_ADMIN'],
+  claims: Record<string, unknown> = {},
+): WebSession {
+  return {
+    subject: 'subject',
+    username: 'test',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', roles, {
+      sub: 'subject',
+      rasta_uid: 'USR-A',
+      ...claims,
+    }),
+    accessTokenExpiresAt: 1900000600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+}
+
+beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
+  jest.mocked(currentSession).mockReset().mockResolvedValue(member());
+  for (const read of [grants, versions, recognition])
+    read.mockReset().mockImplementation(async () => Response.json({ items: [] }));
+  gateway.mockReset().mockImplementation(async (url) => {
+    if (String(url) === rulesUrl) return grants();
+    if (String(url) === versionsUrl) return versions();
+    if (String(url) === recognitionUrl) return recognition();
+    throw new Error('Unexpected rules request');
+  });
+});
+
+afterEach(() => {
+  if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+  else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
+});
+
+const platform = {
+  organizationId: null,
+  triggerEvent: 'USAGE_RECORDED',
+  status: 'ACTIVE',
+  points: 37,
+  validFrom: '2026-04-04T10:00:00.000Z',
+  validTo: null,
+  periodType: null,
+  periodCap: null,
+};
+const own = {
+  ...platform,
+  organizationId: 'ORG-A',
+  triggerEvent: 'MAINTENANCE_COMPLETED',
+  status: 'INACTIVE',
+  validTo: '2026-06-01T10:00:00.000Z',
+  periodType: 'WEEK',
+  periodCap: 500,
+};
+const system = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
+const usage = { triggerEvent: 'USAGE_RECORDED', weight: 5, maxPerWindow: null };
+const latest = {
+  version: 3,
+  createdAt: '2026-09-18T21:30:00.000Z',
+  windowDays: 30,
+  contributions: [usage, { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 12, maxPerWindow: 2 }],
+};
+const previous = {
+  version: 2,
+  createdAt: platform.validFrom,
+  windowDays: 90,
+  contributions: [usage],
+};
+
+async function render(params: Record<string, string | string[]> = {}): Promise<string> {
+  const html = renderToStaticMarkup(
+    await RewardRulesPage({ searchParams: Promise.resolve(params) }),
+  );
+  expect(nonStandardSpelling(html)).toBeNull();
+  return html;
+}
+
+describe('completed-order reward terms', () => {
+  const now = '2026-05-01T10:00:00.000Z';
+  const order = { ...own, triggerEvent: 'ORDER_COMPLETED', status: 'ACTIVE' };
+  const asOf = '2026-06-01T13:30';
+  const nextStart = '2026-06-01T10:00:00.001Z';
+  const scheduled = { ...order, validFrom: nextStart, validTo: null, points: 15 };
+  const filter = (): Record<string, string> => ({
+    trigger: order.triggerEvent,
+    ctx: pageContext(member()),
+  });
+  const effective = (): Record<string, string> => ({ ...filter(), validity: 'EFFECTIVE' });
+  const effectiveHref = (): string =>
+    `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;ctx=${filter().ctx}"`;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: Date.parse(now) });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('previews both scopes at the Tehran start instant using only rule reads', async () => {
+    const items = [
+      platform,
+      order,
+      scheduled,
+      { ...order, status: 'INACTIVE', validTo: null },
+      { ...platform, triggerEvent: order.triggerEvent, validFrom: order.validTo, points: 11 },
+      {
+        ...order,
+        validTo: nextStart,
+        points: 12,
+        condition: { note: 'private-text' },
+        creditPerPointMinor: '980007',
+      },
+    ];
+    grants.mockResolvedValueOnce(Response.json({ items }));
+    const html = await render({ ...effective(), asOf });
+    const form = html.match(/<form[^>]*action="\/rewards\/rules"[^>]*>.*?<\/form>/su)?.[0];
+    expect(form).toContain('method="get"');
+    expect(form).toContain(`name="ctx" value="${filter().ctx}"`);
+    expect(form).toContain('name="trigger" value="ORDER_COMPLETED"');
+    expect(form).toContain('name="validity" value="EFFECTIVE"');
+    expect(form).toContain('name="asOf"');
+    expect(form).toContain(`value="${asOf}"`);
+    expect(form).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
+    expect(html).toContain(`پیش‌نمایش اعتبار در <time dir="ltr" dateTime="${order.validTo}"`);
+    expect(html).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۰.۰۰۱');
+    expect(html).toContain('۱ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
+    expect(html).toContain('هم‌پوشانی دارند');
+    expect(html).toContain('دریافت امتیاز را تضمین نمی‌کند');
+    expect(html.match(/(?<=<dd>)[۰-۹]+ امتیاز/gu)).toEqual(['۱۱ امتیاز', '۱۲ امتیاز']);
+    expect(html).not.toMatch(/private-|980007|۹۸۰۰۰۷|ریال|پرداخت/);
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual(ruleUrls);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+  });
+
+  it('shows the gap at the exclusive end and retains the time when inspecting all order rules', async () => {
+    grants.mockImplementation(async () => Response.json({ items: [order, scheduled, platform] }));
+    const gap = 'در زمان انتخابی هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست';
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain(gap);
+    expect(html).not.toMatch(/۳۷ امتیاز|۱۵ امتیاز|هم‌پوشانی/);
+    const all = await render({ ...filter(), asOf });
+    expect(all).toContain(gap);
+    expect(all.match(/(?:معتبر|زمان‌بندی‌شده|منقضی|غیرفعال)(?=<\/span>)/gu)).toEqual([
+      'منقضی',
+      'زمان‌بندی‌شده',
+    ]);
+    expect(all).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    const later = await render({ ...effective(), asOf: asOf + ':01' });
+    expect(later).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۱');
+    expect(later).toContain('۰ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
+    expect(later).toContain('۱۵ امتیاز');
+    expect(later).not.toMatch(/۳۷ امتیاز|هم‌پوشانی/);
+  });
+
+  it.each([
+    { invalid: 'private-input' },
+    { invalid: '2026-02-29T13:30' },
+    { invalid: '2026-06-01T13:60' },
+    { invalid: '2021-03-22T00:10' },
+    { invalid: [asOf, asOf] },
+  ])(
+    'rejects invalid or repeated preview times without showing a current result (#$#)',
+    async ({ invalid }) => {
+      grants.mockResolvedValueOnce(Response.json({ items: [order] }));
+      const html = await render({ ...effective(), asOf: invalid });
+      expect(html).toContain('تاریخ و ساعت معتبر وارد کنید');
+      expect(html).not.toMatch(/private-input|۳۷ امتیاز|هیچ قاعده‌ای|پیش‌نمایش اعتبار|asOf=/);
+    },
+  );
+
+  it('keeps the preview on retry without reporting a gap for a rejected response', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [order, { ...own, organizationId: 'ORG-B' }] }),
+    );
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+    expect(html).not.toMatch(/هیچ قاعده‌ای|۳۷ امتیاز|هم‌پوشانی/);
+  });
+
+  it.each([
+    ['inclusive start', { validFrom: now }, 'معتبر'],
+    ['exclusive end', { validTo: now }, 'منقضی'],
+    ['before start', { validFrom: '2026-05-01T10:00:00.001Z' }, 'زمان‌بندی‌شده'],
+    ['before end', { validTo: '2026-05-01T10:00:00.001Z' }, 'معتبر'],
+    ['open end', { validTo: null }, 'معتبر'],
+    ['inactive in window', { status: 'INACTIVE' }, 'غیرفعال'],
+    ['inactive past end', { status: 'INACTIVE', validTo: now }, 'غیرفعال'],
+  ] as const)(
+    'shows %s alongside the cap without guaranteeing a grant',
+    async (_, patch, label) => {
+      grants.mockResolvedValueOnce(
+        Response.json({ items: [platform, own, { ...order, ...patch }] }),
+      );
+      versions.mockResolvedValueOnce(Response.json({ items: [previous] }));
+      const [terms, participation] = (await render(filter())).split(
+        'aria-labelledby="participation-rules"',
+      );
+      expect(terms).toContain('قواعد پاداش تکمیل سفارش');
+      expect(terms).toContain('نمایش همهٔ قواعد پاداش');
+      expect(terms).toContain('دریافت امتیاز را تضمین نمی‌کند');
+      expect(terms).toContain('۳۷ امتیاز');
+      expect(terms).toContain('هفتگی ۵۰۰ امتیاز');
+      expect(terms).not.toMatch(/ثبت کارکرد|تکمیل تعمیر|بدون سقف دوره‌ای/);
+      expect(terms?.match(/(?:معتبر|زمان‌بندی‌شده|منقضی|غیرفعال)(?=<\/span>)/gu)).toEqual([label]);
+      expect(participation).toContain('ثبت کارکرد');
+    },
+  );
+
+  it('filters at one instant and restores all order rules before resetting the trigger', async () => {
+    const justAfter = '2026-05-01T10:00:00.001Z';
+    const items = [
+      platform,
+      { ...order, validFrom: now, points: 11 },
+      { ...order, validTo: justAfter, points: 12 },
+      { ...order, organizationId: null, validTo: null, points: 13 },
+      { ...order, validFrom: justAfter, points: 14 },
+      { ...order, status: 'INACTIVE', points: 15 },
+      { ...order, validTo: now, points: 16 },
+      { ...order, validTo: '2026-04-30T10:00:00.000Z', points: 17 },
+    ];
+    grants.mockImplementation(async () => Response.json({ items }));
+    versions.mockResolvedValueOnce(Response.json({ items: [previous] }));
+    const pointsPerEvent = /(?<=<dd>)[۰-۹]+ امتیاز/gu;
+    const [terms, participation] = (await render(effective())).split(
+      'aria-labelledby="participation-rules"',
+    );
+    expect(terms).toContain('قواعد معتبر پاداش تکمیل سفارش');
+    expect(terms?.match(pointsPerEvent)).toEqual(['۱۱ امتیاز', '۱۲ امتیاز', '۱۳ امتیاز']);
+    expect(terms).not.toMatch(/ثبت کارکرد|زمان‌بندی‌شده|منقضی|غیرفعال/);
+    expect(participation).toContain('ثبت کارکرد');
+    expect(terms).toContain('نمایش همهٔ قواعد تکمیل سفارش');
+    expect(terms).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`,
+    );
+    const restored = await render(filter());
+    expect(restored).toContain(effectiveHref());
+    expect(restored).toContain('فقط قواعد معتبر در این لحظه');
+    expect(restored.match(pointsPerEvent)).toHaveLength(items.length - 1);
+    expect(restored).not.toContain('ثبت کارکرد');
+    expect(restored).toContain('href="/rewards/rules"');
+    const all = await render();
+    expect(all.match(pointsPerEvent)).toHaveLength(items.length);
+    expect(all).toContain('ثبت کارکرد');
+  });
+
+  it('offers the complete order list when no purchase rule is effective', async () => {
+    grants.mockResolvedValueOnce(Response.json({ items: [platform, { ...order, validTo: now }] }));
+    const html = await render(effective());
+    expect(html).toContain('اکنون هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست');
+    expect(html).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
+    expect(html).not.toMatch(/۳۷ امتیاز|تلاش دوباره/);
+  });
+
+  it('keeps both filters on each retry and rejects foreign rows before filtering', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [order, { ...order, status: 'INACTIVE', organizationId: 'ORG-B' }] }),
+    );
+    versions.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const html = await render({ ...effective(), extra: 'private-text' });
+    expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(html).toContain('دریافت قواعد مشارکت ممکن نشد');
+    expect(html.split(effectiveHref())).toHaveLength(3);
+    expect(html).not.toMatch(/۳۷ امتیاز|private-text|معتبر نیست/);
+  });
+
+  it('links to the scoped filter and offers a reset when no order rule matches', async () => {
+    grants.mockImplementation(async () => Response.json({ items: [platform, own] }));
+    const all = await render();
+    expect(all).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
+    const empty = await render(filter());
+    expect(empty).toContain('در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد');
+    expect(empty).toContain('href="/rewards/rules"');
+    expect(empty).toContain('نمایش همهٔ قواعد پاداش');
+    expect(empty).not.toMatch(/۳۷ امتیاز|هفتگی|تلاش دوباره/);
+  });
+
+  it('keeps global order rules and rejects a foreign row even if it would be filtered out', async () => {
+    const globalOrder = { ...platform, triggerEvent: order.triggerEvent };
+    grants
+      .mockResolvedValueOnce(Response.json({ items: [globalOrder, order] }))
+      .mockResolvedValueOnce(
+        Response.json({ items: [order, { ...own, organizationId: 'ORG-B' }] }),
+      );
+    const visible = await render(filter());
+    expect(visible).toContain('بدون سقف دوره‌ای');
+    expect(visible).toContain('هفتگی ۵۰۰ امتیاز');
+    const rejected = await render(filter());
+    expect(rejected).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(rejected).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`,
+    );
+    expect(rejected).not.toMatch(/۳۷ امتیاز|هفتگی|قاعده‌ای برای تکمیل سفارش وجود ندارد/);
+  });
+
+  it('drops the previous organization’s preview on switch and reads only the new scope', async () => {
+    const switched = {
+      ...member([], {
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:UNION_ADMIN'],
+      }),
+      organizationId: 'ORG-B',
+    };
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    grants.mockResolvedValueOnce(Response.json({ items: [{ ...own, organizationId: 'ORG-B' }] }));
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain('تکمیل تعمیر و نگهداری');
+    expect(html).not.toContain(filter().ctx);
+    expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار/);
+    expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
+    expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
+    for (const [, init] of gateway.mock.calls)
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+  });
+});
+
+it('reads only the configured rules with tenant credentials and omits financial and private fields', async () => {
+  const items = [
+    platform,
+    {
+      ...own,
+      id: 'private-id',
+      createdBy: 'private-author',
+      condition: { note: 'private-text' },
+      creditPerPointMinor: '980007',
+    },
+  ];
+  grants.mockImplementation(async () => Response.json({ items }));
+  const html = await render();
+  expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual(ruleUrls);
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
+  for (const text of [
+    'dir="rtl"',
+    'سراسری',
+    'ویژهٔ این سازمان',
+    'ثبت کارکرد',
+    'تکمیل تعمیر و نگهداری',
+    '۳۷ امتیاز',
+    'هفتگی ۵۰۰ امتیاز',
+    'بدون سقف دوره‌ای',
+    'بدون تاریخ پایان',
+    'غیرفعال',
+    platform.validFrom,
+    own.validTo,
+    'UTC',
+  ])
+    expect(html).toContain(text);
+  expect(html).not.toMatch(/private-|980007|۹۸۰۰۰۷|ریال|کیف پول|پرداخت/);
+  const result = await fetchRewardRules(member(['DRIVER'], system));
+  expect(result.kind).toBe('OK');
+  expect(JSON.stringify(result)).not.toMatch(/private-|980007|ORG-A/);
+});
+
+it('shows only scoring configuration in descending order, separately from grant points', async () => {
+  const items = [
+    {
+      ...latest,
+      id: 'private-id',
+      createdBy: 'private-person',
+      label: 'private-note',
+      recentFacts: [{ sourceReference: 'private-activity' }],
+      contributions: latest.contributions.map((term) => ({ ...term, facts: 98765 })),
+    },
+    previous,
+  ];
+  versions.mockImplementation(async () => Response.json({ items }));
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }));
+  const html = await render();
+  const [grantSection, scoring] = html.split('aria-labelledby="participation-rules"');
+  expect(grantSection).toContain('۳۷ امتیاز');
+  expect(grantSection).not.toContain('نسخهٔ ۳');
+  expect(scoring).toMatch(/نسخهٔ ۳.*جاری.*بازهٔ ۳۰ روزه.*نسخهٔ ۲.*پیشین.*بازهٔ ۹۰ روزه/u);
+  expect(scoring).toContain('قابل خرج کردن نیست');
+  expect(scoring).toContain('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰');
+  expect(scoring).toMatch(/ثبت کارکرد.*وزن هر رویداد ۵.*بدون سقف تعداد/u);
+  expect(scoring).toMatch(/تکمیل تعمیر و نگهداری.*وزن هر رویداد ۱۲.*حداکثر ۲ رویداد در هر بازه/u);
+  expect(scoring).not.toMatch(/۳۷ امتیاز|private-|98765|۹۸۷۶۵/u);
+  expect(await fetchParticipationRules(member(['DRIVER'], system))).toEqual({
+    kind: 'OK',
+    data: { items: [latest, previous] },
+  });
+});
+
+it.each([
+  [previous, latest],
+  [latest, latest],
+  [latest, { ...previous, version: 0 }],
+  [latest, { ...previous, createdAt: 'invalid' }],
+  [latest, { ...previous, windowDays: 367 }],
+  [latest, { ...previous, userId: 'USR-X' }],
+  [latest, { ...previous, contributions: [] }],
+  [latest, { ...previous, contributions: [usage, usage] }],
+  [latest, { ...previous, contributions: [{ ...usage, triggerEvent: 'ORDER_COMPLETED' }] }],
+  [latest, { ...previous, contributions: [{ ...usage, weight: 0 }] }],
+  [latest, { ...previous, contributions: [{ ...usage, maxPerWindow: 100001 }] }],
+  [latest, { ...previous, contributions: [{ ...usage, organizationId: 'ORG-B' }] }],
+])('rejects the entire inconsistent scoring history %#', async (first, second) => {
+  versions.mockResolvedValueOnce(Response.json({ items: [first, second] }));
+  const html = await render();
+  expect(html).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(html).not.toMatch(/نسخهٔ|وزن هر رویداد/u);
+});
+
+describe('level and badge rules', () => {
+  const firstLevel = { rank: 1, name: 'آغاز', threshold: 0 };
+  const badge = { code: 'PRIVATE_CODE', name: 'همراه', threshold: 42 };
+  const current = {
+    version: 4,
+    createdAt: latest.createdAt,
+    basis: 'PARTICIPATION_SCORE',
+    levels: [firstLevel, { rank: 2, name: 'پیشرو', threshold: 90 }],
+    badges: [badge],
+  };
+  const older = {
+    version: 3,
+    createdAt: previous.createdAt,
+    basis: 'REWARD_POINTS_CUMULATIVE',
+    levels: [{ rank: 1, name: 'فعال', threshold: 80 }],
+    badges: [{ code: 'OLDER', name: 'همکار', threshold: 75 }],
+  };
+  const error = 'دریافت قواعد سطح و نشان‌ها ممکن نشد';
+  const empty = 'برای سطح و نشان‌ها قاعده‌ای تعریف نشده است';
+
+  it('marks only the newest version current and keeps each threshold with its basis', async () => {
+    const items = [
+      {
+        ...current,
+        id: 'private-id',
+        createdBy: 'private-author',
+        label: 'private-note',
+        badges: [{ ...badge, member: 'private-person' }],
+        creditPerPointMinor: '980007',
+      },
+      older,
+    ];
+    recognition.mockImplementation(async () => Response.json({ items }));
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [{ ...own, triggerEvent: 'ORDER_COMPLETED' }] }),
+    );
+    const html = await render({ trigger: 'ORDER_COMPLETED', ctx: pageContext(member()) });
+    const [purchase, section] = html.split('aria-labelledby="recognition-rules"');
+    expect(purchase).toContain('۳۷ امتیاز');
+    expect(section).toMatch(/نسخهٔ ۴.*جاری.*شاخص مشارکت.*۱۴۰۵\/۰۶\/۲۸ ۰۱:۰۰/u);
+    expect(section).toMatch(/آغاز.*حد نصاب ۰.*پیشرو.*حد نصاب ۹۰.*همراه.*حد نصاب ۴۲.*نسخهٔ ۳/u);
+    expect(section).toMatch(
+      /نسخهٔ ۳.*پیشین.*مجموع امتیازهای پاداش.*فعال.*حد نصاب ۸۰.*همکار.*حد نصاب ۷۵/u,
+    );
+    expect(section?.match(/جاری/gu)).toHaveLength(1);
+    expect(section).not.toMatch(/<form|private-|PRIVATE_CODE|980007|۹۸۰۰۰۷/u);
+    const result = await fetchRecognitionRules(member(['UNION_ADMIN']));
+    expect(result.kind).toBe('OK');
+    expect(JSON.stringify(result)).not.toMatch(/private-|PRIVATE_CODE|980007/u);
+  });
+
+  it('keeps purchase rules visible during an outage and distinguishes empty history', async () => {
+    expect(await render()).toContain(empty);
+    recognition.mockResolvedValueOnce(Response.json({ items: [current] }, { status: 503 }));
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [{ ...own, triggerEvent: 'ORDER_COMPLETED' }] }),
+    );
+    const html = await render({ trigger: 'ORDER_COMPLETED', ctx: pageContext(member()) });
+    expect(html).toContain('۳۷ امتیاز');
+    expect(html).toContain(error);
+    expect(html).toContain('تلاش دوباره');
+    expect(html).not.toContain(empty);
+    expect(html).not.toContain('پیشرو');
+  });
+
+  it.each([
+    { version: 5 },
+    { version: current.version },
+    { organizationId: 'ORG-B' },
+    { basis: 'UNKNOWN' },
+    { levels: [], badges: [] },
+    { levels: [{ ...firstLevel, rank: 2 }] },
+    { levels: [firstLevel, { rank: 2, name: 'دوم', threshold: 0 }] },
+    { badges: [badge, badge] },
+    { badges: [{ ...badge, threshold: -1 }] },
+    { badges: [{ ...badge, userId: 'private-user' }] },
+  ])('withholds the whole history for an inconsistent version %#', async (patch) => {
+    recognition.mockResolvedValueOnce(Response.json({ items: [current, { ...older, ...patch }] }));
+    const html = await render();
+    expect(html).toContain(error);
+    expect(html).not.toMatch(/پیشرو|همکار|private-user|نسخهٔ/u);
+  });
+});
+
+it('shows daily caps and Tehran dates with UTC timestamps across midnight', async () => {
+  const validFrom = '2026-09-18T21:30:00.000Z';
+  grants.mockResolvedValue(
+    Response.json({ items: [{ ...platform, validFrom, periodType: 'DAY', periodCap: 90 }] }),
+  );
+  const html = await render();
+  expect(html).toContain('روزانه ۹۰ امتیاز');
+  expect(html).toContain('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰');
+  expect(html).toContain(`title="${validFrom}"`);
+});
+
+it('switches the pinned organization and rejects an entire response containing one stale row', async () => {
+  const session = member([], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:UNION_ADMIN'],
+  });
+  const switched = {
+    ...own,
+    organizationId: 'ORG-B',
+    triggerEvent: 'ORDER_COMPLETED',
+    periodType: 'MONTH',
+  };
+  jest.mocked(currentSession).mockResolvedValue(session);
+  grants
+    .mockResolvedValueOnce(Response.json({ items: [own] }))
+    .mockResolvedValueOnce(Response.json({ items: [switched, platform, own] }))
+    .mockResolvedValueOnce(Response.json({ items: [switched] }));
+  versions
+    .mockResolvedValueOnce(Response.json({ items: [previous] }))
+    .mockResolvedValueOnce(Response.json({ items: [{ ...previous, organizationId: 'ORG-A' }] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }));
+  const first = await render();
+  expect(first).toContain('هفتگی');
+  expect(first).toContain('نسخهٔ ۲');
+  jest.mocked(currentSession).mockResolvedValue({ ...session, organizationId: 'ORG-B' });
+  const mixed = await render();
+  expect(mixed).toContain('دریافت قواعد پاداش ممکن نشد');
+  expect(mixed).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(mixed).not.toContain('نسخهٔ ۲');
+  expect(mixed).not.toMatch(/ثبت کارکرد|تکمیل سفارش|تکمیل تعمیر|۳۷ امتیاز/);
+  const current = await render();
+  expect(current).toContain('تکمیل سفارش');
+  expect(current).toContain('ماهانه');
+  expect(current).not.toContain('هفتگی');
+  expect(current).toContain('نسخهٔ ۳');
+  expect(current).not.toContain('نسخهٔ ۲');
+  for (const endpoint of ruleUrls)
+    expect(
+      gateway.mock.calls
+        .filter(([url]) => String(url) === endpoint)
+        .map(([, init]) => new Headers(init.headers).get('x-organization-id')),
+    ).toEqual(['ORG-A', 'ORG-B', 'ORG-B']);
+});
+
+it.each([
+  { organizationId: undefined },
+  { triggerEvent: 'unknown' },
+  { status: 'unknown' },
+  { points: 1.5 },
+  { points: 0 },
+  { points: 1000001 },
+  { periodCap: null },
+  { periodType: null },
+  { periodCap: 10000001 },
+  { validFrom: 'invalid' },
+  { validTo: platform.validFrom },
+])('rejects invalid rule data %j', async (patch) => {
+  gateway.mockResolvedValue(Response.json({ items: [platform, { ...own, ...patch }] }));
+  expect(await fetchRewardRules(member())).toMatchObject({ kind: 'MALFORMED' });
+});
+
+it.each([
+  ['driver', member(['DRIVER'])],
+  ['operator', member(['OPERATOR'])],
+  ['fleet manager', member(['FLEET_MANAGER'])],
+  ['tenant system role', member(['DRIVER', 'SYSTEM_ADMIN'])],
+  ['auditor', member(['AUDITOR', 'UNION_ADMIN'], system)],
+  ['missing actor', member(['ORGANIZATION_ADMIN'], { sub: null, rasta_uid: null })],
+  ['missing pin', { ...member(), organizationId: null }],
+  ['revoked membership', { ...member(), organizationId: 'ORG-B' }],
+  [
+    'admin elsewhere',
+    {
+      ...member([], {
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:DRIVER'],
+      }),
+      organizationId: 'ORG-B',
+    },
+  ],
+] as const)('hides the page and sends no request for %s', async (_name, session) => {
+  jest.mocked(currentSession).mockResolvedValue(session);
+  expect(canReadRewardRules(session)).toBe(false);
+  expect(await fetchParticipationRules(session)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await fetchRecognitionRules(session)).toEqual({ kind: 'FORBIDDEN' });
+  await expect(render()).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('requires sign-in', async () => {
+  jest.mocked(currentSession).mockResolvedValue(null);
+  await expect(render()).rejects.toThrow('/login?returnTo=/rewards/rules');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('checks module availability before the session and before calling the gateway', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+  await jest.isolateModulesAsync(async () => {
+    const { default: page } = await import('./page');
+    const reader = await import('@/server/rewards-rules');
+    const { currentSession: session } = await import('@/server/current-session');
+    const { credentialFetch: request } = await import('@/server/credential-fetch');
+    await expect(page({ searchParams: Promise.resolve({}) })).rejects.toThrow('not found');
+    expect(session).not.toHaveBeenCalled();
+    expect(await reader.fetchRewardRules(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await reader.fetchParticipationRules(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await reader.fetchRecognitionRules(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+it.each([403, 404])('honors service refusal %i from each endpoint', async (status) => {
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }, { status }));
+  await expect(render()).rejects.toThrow('not found');
+  versions.mockResolvedValueOnce(Response.json({ items: [latest] }, { status }));
+  await expect(render()).rejects.toThrow('not found');
+  recognition.mockResolvedValueOnce(Response.json({ items: [] }, { status }));
+  await expect(render()).rejects.toThrow('not found');
+});
+
+it('distinguishes no configured rules from unavailable data', async () => {
+  grants
+    .mockResolvedValueOnce(Response.json({ items: [] }))
+    .mockResolvedValueOnce(Response.json({ items: [own] }, { status: 503 }));
+  versions
+    .mockResolvedValueOnce(Response.json({ items: [] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }, { status: 503 }));
+  const empty = await render();
+  expect(empty).toContain('قاعده‌ای برای نمایش');
+  expect(empty).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
+  const failed = await render();
+  expect(failed).toContain('تلاش دوباره');
+  expect(failed).toContain('نسخهٔ ۳');
+  expect(failed).not.toMatch(/قاعده‌ای برای نمایش|۳۷ امتیاز/);
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }));
+  const unavailable = await render();
+  expect(unavailable).toContain('۳۷ امتیاز');
+  expect(unavailable).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(unavailable).toContain('تلاش دوباره');
+  expect(unavailable).not.toMatch(/هنوز قاعده‌ای|نسخهٔ ۳/);
+});
+
+it('links only authorized members from their own rewards without preloading the rules', async () => {
+  const empty = {
+    organizationId: 'ORG-A',
+    userId: 'USR-A',
+    status: 'NO_RULE',
+    asOf: platform.validFrom,
+    spendable: false,
+    score: null,
+    rule: null,
+    window: null,
+    breakdown: [],
+    recentFacts: [],
+    basis: null,
+    level: null,
+    badges: [],
+  };
+  gateway.mockImplementation(async (url) =>
+    Response.json(String(url).endsWith('/me') ? { balance: null, rewards: [] } : empty),
+  );
+  const page = async (): Promise<string> =>
+    renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve({}) }));
+  expect(await page()).toContain('href="/rewards/rules"');
+  jest.mocked(currentSession).mockResolvedValue(member(['DRIVER']));
+  expect(await page()).not.toContain('/rewards/rules');
+  expect(gateway.mock.calls.every(([url]) => !String(url).includes('rules'))).toBe(true);
+});
+
+describe('inactive order rule creation', () => {
+  const admin = member(['DRIVER'], system);
+  const request = { ...own, triggerEvent: 'ORDER_COMPLETED', rewardType: 'POINTS' };
+  const receipt = {
+    ...request,
+    id: 'RWR_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    createdBy: 'USR-A',
+    label: null,
+    condition: null,
+    creditPerPointMinor: null,
+  };
+
+  async function drawnForm(): Promise<FormData> {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    const html = await render();
+    const markup =
+      html
+        .match(/<form[^>]*>[^]*?<\/form>/g)
+        ?.find((fragment) => fragment.includes('name="points"')) ?? '';
+    expect(markup).toContain('ثبت قاعدهٔ غیرفعال');
+    expect(markup).not.toMatch(
+      /name="(organizationId|status|triggerEvent|rewardType|creditPerPointMinor)"/,
+    );
+    const form = new FormData();
+    for (const name of ['csrf', 'submission', 'replay']) {
+      const value = markup.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
+      if (!value) throw new Error('Missing ' + name);
+      form.set(name, value);
+    }
+    for (const [name, value] of Object.entries({
+      points: '۳۷',
+      periodType: 'WEEK',
+      periodCap: '٥٠٠',
+      validFrom: '2026-04-04T13:30',
+      validTo: '2026-06-01T13:30',
+    })) {
+      expect(markup).toContain('name="' + name + '"');
+      form.set(name, value);
+    }
+    gateway.mockReset();
+    return form;
+  }
+
+  it('replays a lost receipt for exactly one inactive tenant rule with no credit or grant', async () => {
+    const form = await drawnForm();
+    const stored = new Map<string, typeof receipt>();
+    gateway.mockImplementation(async (_url, init) => {
+      const key = new Headers(init.headers).get('idempotency-key') ?? '';
+      const existing = stored.get(key);
+      if (existing) return Response.json(existing, { status: 201 });
+      stored.set(key, { ...receipt, ...JSON.parse(String(init.body)) });
+      return new Response(null, { status: 503 });
+    });
+    const first = await submitRewardRule(form);
+    expect(first).toEqual({ kind: 'UNCONFIRMED' });
+    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url, init] of gateway.mock.calls) {
+      const headers = new Headers(init.headers);
+      expect(String(url)).toBe(rulesUrl);
+      expect(init.method).toBe('POST');
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(JSON.parse(String(init.body))).toStrictEqual(request);
+    }
+    expect([...stored.values()]).toEqual([receipt]);
+  });
+
+  it('omits empty optional fields and verifies their null response', async () => {
+    const form = await drawnForm();
+    for (const name of ['periodType', 'periodCap', 'validTo']) form.set(name, '');
+    gateway.mockResolvedValue(
+      Response.json(
+        { ...receipt, periodType: null, periodCap: null, validTo: null },
+        { status: 201 },
+      ),
+    );
+    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    expect(JSON.parse(String(gateway.mock.calls[0]?.[1].body))).toStrictEqual({
+      organizationId: 'ORG-A',
+      triggerEvent: 'ORDER_COMPLETED',
+      rewardType: 'POINTS',
+      status: 'INACTIVE',
+      points: 37,
+      validFrom: platform.validFrom,
+    });
+  });
+
+  it.each([
+    ['organizationId', 'ORG-B'],
+    ['organizationId', ''],
+    ['status', 'ACTIVE'],
+    ['triggerEvent', 'USAGE_RECORDED'],
+    ['creditPerPointMinor', '100'],
+    ['rewardType', 'CREDIT'],
+    ['condition', '{}'],
+    ['points', '1e3'],
+    ['points', '1000001'],
+    ['points', '0'],
+    ['periodCap', '10000001'],
+    ['periodCap', ''],
+    ['periodType', ''],
+    ['periodType', 'YEAR'],
+    ['validFrom', '2026-02-30T12:00'],
+    ['validFrom', ''],
+    ['validTo', '2026-04-04T13:30'],
+    ['validTo', '2026-04-04T13:29'],
+    ['csrf', 'forged'],
+    ['submission', 'forged'],
+    ['replay', 'forged'],
+  ])('refuses %s = %s locally', async (name, value) => {
+    const form = await drawnForm();
+    form.set(name, value);
+    expect((await submitRewardRule(form)).kind).toBe(
+      ['csrf', 'submission', 'replay'].includes(name) ? 'REFUSED' : 'INVALID',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('blocks duplicate inputs and expired requests before dispatch', async () => {
+    const form = await drawnForm();
+    form.append('points', '12');
+    expect(await submitRewardRule(form)).toEqual({ kind: 'INVALID' });
+    form.set('points', '37');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    try {
+      expect(await submitRewardRule(form)).toEqual({ kind: 'EXPIRED' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('keeps rule readers read-only and rechecks session, membership and module on submit', async () => {
+    for (const role of ['ORGANIZATION_ADMIN', 'UNION_ADMIN']) {
+      jest.mocked(currentSession).mockResolvedValue(member([role]));
+      expect(await render()).not.toContain('name="points"');
+    }
+    const form = await drawnForm();
+    for (const session of [
+      member(),
+      member(['UNION_ADMIN']),
+      member(['SYSTEM_ADMIN', 'DRIVER']),
+      member(['AUDITOR'], system),
+      { ...admin, organizationId: 'ORG-B' },
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED' });
+    }
+    jest.mocked(currentSession).mockResolvedValue(null);
+    expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expect(gateway).not.toHaveBeenCalled();
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+    await jest.isolateModulesAsync(async () => {
+      const { submitRewardRule: disabled } = await import('./actions');
+      const { currentSession: session } = await import('@/server/current-session');
+      const { credentialFetch: request } = await import('@/server/credential-fetch');
+      jest.mocked(session).mockResolvedValue(admin);
+      expect(await disabled(form)).toEqual({ kind: 'REFUSED' });
+      expect(request).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    { organizationId: null },
+    { organizationId: 'ORG-B' },
+    { status: 'ACTIVE' },
+    { points: 10 },
+    { creditPerPointMinor: '1' },
+    { createdBy: 'USR-B' },
+  ])('never confirms a mismatched receipt %j', async (change) => {
+    const form = await drawnForm();
+    gateway.mockResolvedValue(Response.json({ ...receipt, ...change }, { status: 201 }));
+    expect(await submitRewardRule(form)).toEqual({ kind: 'UNCONFIRMED' });
+  });
+});

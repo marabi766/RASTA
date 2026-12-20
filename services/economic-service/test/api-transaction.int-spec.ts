@@ -1,7 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { admin, apiTenant, auditor, platformAdmin, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { asActor, cleanup, id, testEnv, wire } from './helpers';
 
 /**
  * The transaction and settlement HTTP surface — every state transition the
@@ -92,6 +92,47 @@ describe('transaction and settlement API', () => {
     }).expect(201);
 
     expect(response.body.status).toBe('HELD');
+  });
+
+  it('hides order holds from rewards history but keeps them recoverable', async () => {
+    const order = await createTransaction({ grossAmountMinor: '25000', holdFunds: true }).expect(
+      201,
+    );
+    const shipping = await createTransaction({
+      transactionType: 'LOGISTICS',
+      grossAmountMinor: '5000',
+      holdFunds: true,
+    }).expect(201);
+    const wallet = await request(http)
+      .get('/v1/wallets/me')
+      .set('authorization', asPayer())
+      .expect(200);
+    const walletId: string = wallet.body.id;
+    const enabled = await request(http)
+      .get(`/v1/wallets/${walletId}/holds?status=ACTIVE`)
+      .set('authorization', asPayer())
+      .expect(200);
+    expect(enabled.body.items).toContainEqual(
+      expect.objectContaining({ reference: order.body.id }),
+    );
+
+    const { wallets, walletRepository } = wire(harness.prisma, testEnv(['rewards']));
+    await asActor({ organizationId: payer }, async () => {
+      const visible = await wallets.listHolds(walletId, 'ACTIVE');
+      const references = visible.map((hold) => hold.reference);
+      expect(references).toContain(shipping.body.id);
+      expect(references).not.toContain(order.body.id);
+      const active = await walletRepository.findActiveHold(harness.prisma.client, {
+        organizationId: payer,
+        walletId,
+        referenceType: 'TRANSACTION',
+        reference: order.body.id,
+      });
+      expect(active?.amountMinor).toBe(25000n);
+      expect((await wallets.getById(walletId)).pendingBalanceMinor.toString()).toBe(
+        wallet.body.pendingBalanceMinor,
+      );
+    });
   });
 
   it('refuses a hold with no payee, because nothing would ever release it', async () => {

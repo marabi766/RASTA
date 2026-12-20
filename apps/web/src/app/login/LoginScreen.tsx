@@ -1,4 +1,7 @@
+import { ArrowLeft, Building2, KeyRound } from 'lucide-react';
 import { Alert, ButtonLink, PageHeader, ThemeSwitch } from '@/ui';
+import { PortalBrand } from '../PortalBrand';
+import styles from '../portal-premium.module.css';
 import { ownText } from '@/lib/own-key';
 
 /**
@@ -50,30 +53,51 @@ export function LoginScreen({ reason, returnTo }: { reason?: string; returnTo?: 
       : '/auth/login';
 
   return (
-    <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center gap-6 p-6">
-      <PageHeader title="ورود به رستا" description="برای ادامه با حساب سازمانی خود وارد شوید." />
-
-      {message ? (
-        <Alert tone="warning" title="ورود انجام نشد">
-          {message}
-        </Alert>
-      ) : null}
-
-      <ButtonLink href={loginHref} className="py-3 text-base">
-        ورود با حساب سازمانی
-      </ButtonLink>
-
-      <p className="text-sm text-content-muted">
-        گذرواژهٔ شما هرگز به این پورتال وارد نمی‌شود؛ احراز هویت در سامانهٔ مرکزی سازمان انجام
-        می‌گیرد.
-      </p>
-
-      {/* Outside any form (there is none) and after the way in, so the first
-          control reached by keyboard is still the sign-in link. This screen has
-          no shell and so no skip link to follow. */}
-      <div className="flex">
-        <ThemeSwitch />
+    <main className={styles.login}>
+      <div className={styles.loginPanel}>
+        <div className={styles.loginContent}>
+          <span className={styles.iconTile} aria-hidden="true">
+            <KeyRound />
+          </span>
+          <PageHeader
+            title="ورود به رستا"
+            description="برای ادامه با حساب سازمانی خود وارد شوید."
+          />
+          {message ? (
+            <Alert tone="warning" title="ورود انجام نشد">
+              {message}
+            </Alert>
+          ) : null}
+          <ButtonLink href={loginHref} className={styles.loginAction}>
+            ورود با حساب سازمانی
+            <ArrowLeft size={20} aria-hidden="true" />
+          </ButtonLink>
+          <p className={styles.loginNote}>
+            گذرواژهٔ شما هرگز به این پورتال وارد نمی‌شود؛ احراز هویت در سامانهٔ مرکزی سازمان انجام
+            می‌گیرد.
+          </p>
+        </div>
+        <div className={styles.loginHeader}>
+          <PortalBrand />
+          <ThemeSwitch iconOnly />
+        </div>
       </div>
+      <aside className={styles.editorial} aria-label="پورتال رستا">
+        <div className={styles.editorialTop}>
+          <Building2 size={22} aria-hidden="true" />
+          <span>پورتال سازمانی</span>
+        </div>
+        <div className={styles.editorialBody}>
+          <h2 className={styles.editorialTitle}>
+            مدیریت ناوگان،
+            <br />
+            زنجیرهٔ تأمین
+            <br />
+            <span>و عملیات عمرانی</span>
+          </h2>
+          <div className={styles.editorialNetwork} aria-hidden="true" />
+        </div>
+      </aside>
     </main>
   );
 }

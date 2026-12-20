@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import type { DemandAggregation, DemandRequest } from '../generated/prisma';
@@ -37,24 +38,56 @@ export class DemandRepository {
     organizationId: string,
     productId: string,
   ): Promise<DemandAggregation | null> {
-    const locked = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM demand_aggregation
+    type Selection = Pick<DemandAggregation, 'id' | 'organizationId' | 'productId' | 'status'>;
+    const locked = await tx.$queryRaw<Selection[]>`
+      SELECT id, organization_id AS "organizationId", product_id AS "productId", status
+      FROM demand_aggregation
       WHERE organization_id = ${organizationId} AND product_id = ${productId} AND status = 'OPEN'
       FOR UPDATE`;
-    const id = locked[0]?.id;
-    if (!id) return null;
-    return tx.demandAggregation.findFirst({ where: { organizationId, id } });
+    // Only an empty lock result permits creation. A lost or substituted row must abort submission.
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (
+      locked.length !== 1 ||
+      typeof row?.id !== 'string' ||
+      !row.id.trim() ||
+      row.organizationId !== organizationId ||
+      row.productId !== productId ||
+      row.status !== 'OPEN'
+    ) {
+      throw new RastaError('OPTIMISTIC_LOCK_FAILED', 'Inconsistent open demand aggregation lock');
+    }
+
+    const { id } = row;
+    const window = await tx.demandAggregation.findFirst({
+      where: { organizationId, productId, id, status: 'OPEN' },
+    });
+    if (
+      window?.id !== id ||
+      window.organizationId !== organizationId ||
+      window.productId !== productId ||
+      window.status !== 'OPEN'
+    ) {
+      throw RastaError.optimisticLockFailed('DemandAggregation', id);
+    }
+    return window;
   }
 
-  /** One aggregation, locked (the first lock of a withdrawal), or null when it is not the caller's. */
+  /** Reread only the caller's locked window. A later read could see a row the lock missed. */
   async lockWindow(
     tx: ExtendedPrismaClient,
     organizationId: string,
     id: string,
   ): Promise<DemandAggregation | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM demand_aggregation WHERE organization_id = ${organizationId} AND id = ${id}
+    const locked = await tx.$queryRaw<Pick<DemandAggregation, 'organizationId' | 'id'>[]>`
+      SELECT organization_id AS "organizationId", id FROM demand_aggregation
+      WHERE organization_id = ${organizationId} AND id = ${id}
       FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (locked.length !== 1 || row?.organizationId !== organizationId || row.id !== id) {
+      throw RastaError.optimisticLockFailed('DemandAggregation', id);
+    }
     return tx.demandAggregation.findFirst({ where: { organizationId, id } });
   }
 
@@ -91,31 +124,46 @@ export class DemandRepository {
   }
 
   /** A demand joins the window it holds the lock of: the total and the count move with it. */
-  async join(
+  join(
     tx: ExtendedPrismaClient,
     window: DemandAggregation,
     quantity: number,
     at: Date,
   ): Promise<void> {
-    await this.moveWindow(tx, window, 'OPEN', {
+    return this.updateMembership(tx, window, at, {
       totalQuantity: window.totalQuantity + BigInt(quantity),
       demandCount: window.demandCount + 1,
-      updatedAt: at,
     });
   }
 
   /** A withdrawn demand leaves the open window it holds the lock of. */
-  async leave(
+  leave(
     tx: ExtendedPrismaClient,
     window: DemandAggregation,
     quantity: number,
     at: Date,
   ): Promise<void> {
-    await this.moveWindow(tx, window, 'OPEN', {
+    return this.updateMembership(tx, window, at, {
       totalQuantity: window.totalQuantity - BigInt(quantity),
       demandCount: window.demandCount - 1,
-      updatedAt: at,
     });
+  }
+
+  /** Verify the entire locked window before publishing DEMAND_SUBMITTED or DEMAND_WITHDRAWN. */
+  private async updateMembership(
+    tx: ExtendedPrismaClient,
+    window: DemandAggregation,
+    at: Date,
+    counters: Pick<DemandAggregation, 'totalQuantity' | 'demandCount'>,
+  ): Promise<void> {
+    const expected = { ...window, ...counters, updatedAt: at, version: window.version + 1 };
+    await this.moveWindow(tx, window, 'OPEN', { ...counters, updatedAt: new Date(at) });
+    const after = await tx.demandAggregation.findFirst({
+      where: { organizationId: window.organizationId, id: window.id },
+    });
+    if (!isDeepStrictEqual(after, expected)) {
+      throw RastaError.internal('Inconsistent aggregation after demand membership change');
+    }
   }
 
   /**
@@ -167,6 +215,22 @@ export class DemandRepository {
     at: Date,
   ): Promise<void> {
     await this.moveWindow(tx, window, 'RFQ_ISSUED', { rfqId, updatedAt: at });
+
+    // Verify the buyer's link before the caller can enqueue RFQ_ISSUED or complete the receipt.
+    const after = await tx.demandAggregation.findFirst({
+      where: { organizationId: window.organizationId, id: window.id },
+      select: { organizationId: true, id: true, status: true, version: true, rfqId: true },
+    });
+    if (
+      !after ||
+      after.organizationId !== window.organizationId ||
+      after.id !== window.id ||
+      after.status !== 'RFQ_ISSUED' ||
+      after.version !== window.version + 1 ||
+      after.rfqId !== rfqId
+    ) {
+      throw RastaError.internal('Inconsistent aggregation transition at RFQ issue');
+    }
   }
 
   /** The end of a window under EXTEND: it moves on by `windows` of its own length; it stays OPEN. */
@@ -255,6 +319,15 @@ export class DemandRepository {
     window: DemandAggregation,
     written: { digest: string; counted: number },
   ): Promise<void> {
+    // Only the digest bookkeeping may change. The event also relies on the locked window's
+    // tenant, outcome, totals and closing instant, so verify them in the same transaction.
+    const expected = structuredClone({
+      ...window,
+      demandIdsSha256: written.digest,
+      endDigestCounted: window.demandCount,
+      endDigestState: null,
+      endDigestCursor: null,
+    } satisfies DemandAggregation);
     const changed = await tx.$executeRaw`
       UPDATE demand_aggregation
          SET demand_ids_sha256 = ${written.digest}, end_digest_state = NULL,
@@ -263,6 +336,12 @@ export class DemandRepository {
          AND status = ${window.status} AND end_digest_state IS NOT NULL
          AND end_digest_counted = ${window.endDigestCounted}`;
     if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
+    const saved = await tx.demandAggregation.findFirst({
+      where: { organizationId: expected.organizationId, id: expected.id },
+    });
+    if (!isDeepStrictEqual(structuredClone(saved), expected)) {
+      throw RastaError.internal('Inconsistent aggregation after digest finalization');
+    }
   }
 
   /**
@@ -316,12 +395,14 @@ export class DemandRepository {
          AND status = ${window.status} AND demands_to_follow = ${window.demandsToFollow}`;
     if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
     if (remaining === 0) {
-      const left = await tx.$queryRaw<{ left: boolean }[]>`
+      const rows = await tx.$queryRaw<unknown>`
         SELECT EXISTS (SELECT 1 FROM demand_request
                         WHERE organization_id = ${window.organizationId}
                           AND aggregation_id = ${window.id} AND status = 'SUBMITTED') AS left`;
-      if (left[0]?.left) {
-        throw new Error(`window ${window.id} has followed in full but still holds a live demand`);
+      if (!isDeepStrictEqual(rows, [{ left: false }])) {
+        throw RastaError.internal(
+          'Could not confirm absence of submitted demands after final batch',
+        );
       }
     }
   }
@@ -365,9 +446,15 @@ export class DemandRepository {
     organizationId: string,
     id: string,
   ): Promise<DemandRequest | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM demand_request WHERE organization_id = ${organizationId} AND id = ${id}
+    const locked = await tx.$queryRaw<Pick<DemandRequest, 'organizationId' | 'id'>[]>`
+      SELECT organization_id AS "organizationId", id FROM demand_request
+      WHERE organization_id = ${organizationId} AND id = ${id}
       FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (locked.length !== 1 || row?.organizationId !== organizationId || row.id !== id) {
+      throw RastaError.optimisticLockFailed('DemandRequest', id);
+    }
     return tx.demandRequest.findFirst({ where: { organizationId, id } });
   }
 

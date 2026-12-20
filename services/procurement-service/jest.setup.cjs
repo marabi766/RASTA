@@ -1,3 +1,8 @@
+process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+  provinceId: 'آزمایش',
+  modules: ['parts', 'procurement', 'rfq'],
+});
+
 /**
  * Quiets Nest's logger during tests.
  *

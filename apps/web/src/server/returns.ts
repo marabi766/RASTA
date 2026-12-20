@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 
 import {
@@ -14,9 +15,15 @@ import type { ReturnableLine, ReturnRequestBody } from '@/lib/return-request';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential, sessionAuthority, type SessionTokens } from './session-organization';
+import {
+  actingOrganizationId,
+  tenantCredential,
+  sessionAuthority,
+  type SessionTokens,
+} from './session-organization';
 import { renderableDate } from './instant';
 import type { Order } from './orders';
+import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -164,14 +171,25 @@ export function fetchReturns(
   session: WebSession,
   query: ReturnListQuery,
 ): Promise<ReadResult<ReturnPage>> {
+  const organizationId = actingOrganizationId(session);
+  const { side, orderId } = query;
   const search = new URLSearchParams({
-    role: query.side,
+    role: side,
     limit: String(query.limit ?? RETURNS_PER_PAGE),
   });
   if (query.status) search.set('status', query.status);
-  if (query.orderId) search.set('orderId', query.orderId);
+  if (orderId !== undefined) search.set('orderId', orderId);
   if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/returns?${search.toString()}`, returnPageSchema);
+  // Dropping a mismatched row would leave a misleading count of returnable units.
+  const schema = returnPageSchema.refine(({ items }) =>
+    items.every(
+      (request) =>
+        (orderId === undefined || request.orderId === orderId) &&
+        ((side === 'BUYER' && request.buyerOrganizationId === organizationId) ||
+          (side === 'SUPPLIER' && request.supplierOrganizationId === organizationId)),
+    ),
+  );
+  return read(session, `/v1/returns?${search.toString()}`, schema);
 }
 
 /**
@@ -231,7 +249,14 @@ export function fetchReturn(
   session: WebSession,
   returnId: string,
 ): Promise<ReadResult<ReturnRequest>> {
-  return read(session, `/v1/returns/${encodeURIComponent(returnId)}`, returnRequestSchema);
+  const organizationId = actingOrganizationId(session);
+  const schema = returnRequestSchema.refine(
+    (request) =>
+      request.id === returnId &&
+      (request.buyerOrganizationId === organizationId ||
+        request.supplierOrganizationId === organizationId),
+  );
+  return read(session, `/v1/returns/${encodeURIComponent(returnId)}`, schema);
 }
 
 // -- the goods coming back (inventory-service, read only) -------------------
@@ -525,16 +550,21 @@ export function sideOf(
   return null;
 }
 
+function mayRequestFor(caller: ReturnCaller, buyerOrganizationId: string): boolean {
+  return (
+    caller.organizationId === buyerOrganizationId &&
+    rolesGuardAdmits(caller.roles, RETURN_REQUEST_ROLES) &&
+    holdsAny(caller.roles, BUYER_ROLES)
+  );
+}
+
 /**
  * Whether marketplace-service would take a return request of `order` from
  * this caller — the window aside, which it alone knows (Q-132).
  */
 export function canRequestReturn(caller: ReturnCaller, order: Order): boolean {
   return (
-    caller.organizationId !== null &&
-    rolesGuardAdmits(caller.roles, RETURN_REQUEST_ROLES) &&
-    holdsAny(caller.roles, BUYER_ROLES) &&
-    caller.organizationId === order.buyerOrganizationId &&
+    mayRequestFor(caller, order.buyerOrganizationId) &&
     order.status === RETURNABLE_ORDER_STATUS &&
     order.completedAt !== null &&
     order.lines.some((line) => line.id !== null)
@@ -551,6 +581,14 @@ function mayWithdraw(caller: ReturnCaller, request: ReturnRequest): boolean {
     rolesGuardAdmits(caller.roles, RETURN_CANCEL_ROLES) &&
     holdsAny(caller.roles, BUYER_ROLES) &&
     caller.organizationId === request.buyerOrganizationId
+  );
+}
+
+function mayDecide(caller: ReturnCaller, request: ReturnRequest): boolean {
+  return (
+    caller.organizationId === request.supplierOrganizationId &&
+    rolesGuardAdmits(caller.roles, RETURN_DECISION_ROLES) &&
+    holdsAny(caller.roles, SUPPLIER_ROLES)
   );
 }
 
@@ -578,11 +616,7 @@ export function returnCommandsFor(
   if (caller.organizationId === null) return [];
   const status = request.status as ReturnStatus;
   const commands: ReturnDecisionCommand[] = [];
-  const supplier =
-    rolesGuardAdmits(caller.roles, RETURN_DECISION_ROLES) &&
-    holdsAny(caller.roles, SUPPLIER_ROLES) &&
-    caller.organizationId === request.supplierOrganizationId;
-  if (supplier) {
+  if (mayDecide(caller, request)) {
     for (const command of ['AUTHORIZE', 'REJECT'] as const) {
       if (RETURN_COMMAND_FROM[command].includes(status)) commands.push(command);
     }
@@ -713,11 +747,37 @@ export const RETURN_COMMAND_FIELD_MAPPING: FieldMapping<string> = {
   fallback: TEXT.FALLBACK,
 };
 
-/** What a confirmed command answers with: the request, of which a redirect needs only the id. */
-const answerSchema = z.object({ id: z.string().min(1), status: z.string().min(1) });
+// Both a fresh write and a replay carry the original marketplace snapshot.
+// Check it before projecting the two public fields used by the action.
+const confirmationSchema = returnRequestSchema
+  .extend({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    buyerOrganizationId: z.string().regex(/^\S+$/),
+    supplierOrganizationId: z.string().regex(/^\S+$/),
+    lines: z.array(returnLineSchema).min(1),
+    returnProof: z.string(),
+  })
+  .refine((request) => request.buyerOrganizationId !== request.supplierOrganizationId);
+
+type ReturnAnswer = Pick<ReturnRequest, 'id' | 'status'>;
+
+function publicAnswer({ id, status }: ReturnRequest): ReturnAnswer {
+  return { id, status };
+}
+
+/** Match quantities by line id exactly once, independent of the service's row order. */
+function matchesReturnLines(request: ReturnRequest, body: ReturnRequestBody): boolean {
+  if (request.lines.length !== body.lines.length) return false;
+  const remaining = new Map(body.lines.map((line) => [line.orderLineId, line.quantity]));
+  for (const { orderLineId, quantity } of request.lines) {
+    if (remaining.get(orderLineId) !== quantity) return false;
+    remaining.delete(orderLineId);
+  }
+  return remaining.size === 0;
+}
 
 export type ReturnWriteResult = Exclude<
-  WriteResult<z.infer<typeof answerSchema>, string>,
+  WriteResult<ReturnAnswer, string>,
   { readonly kind: 'UNAVAILABLE' }
 >;
 
@@ -727,13 +787,29 @@ export type ReturnWriteResult = Exclude<
  * definite refusal (a 4xx with a code) means "nothing was written": every
  * `UNAVAILABLE` — a 5xx, or a status with no problem body — is unconfirmed.
  */
-function unconfirmedUnlessDefinite(
-  result: WriteResult<z.infer<typeof answerSchema>, string>,
-): ReturnWriteResult {
+function unconfirmedUnlessDefinite(result: WriteResult<ReturnAnswer, string>): ReturnWriteResult {
   return result.kind === 'UNAVAILABLE'
     ? { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId }
     : result;
 }
+
+function verifiedReceipt(
+  session: WebSession,
+  caller: ReturnCaller,
+  submissionId: string,
+  returnProof: string,
+  endpoint: string,
+  fields: readonly unknown[],
+): boolean {
+  const actorId = tokenPerson(session.accessToken)?.actorId;
+  if (!actorId || !caller.organizationId || !/^[0-9a-f]{64}$/.test(returnProof)) return false;
+  const expected = createHmac('sha256', submissionId)
+    .update(JSON.stringify([endpoint, caller.organizationId, 'USER', actorId, null, ...fields]))
+    .digest();
+  return timingSafeEqual(expected, Buffer.from(returnProof, 'hex'));
+}
+
+const REQUEST_ENDPOINT = 'POST /v1/orders/:id/returns';
 
 /** `POST /v1/orders/:orderId/returns` — the body exactly as `createReturnSchema` takes it. */
 export async function issueReturnRequest(
@@ -743,12 +819,37 @@ export async function issueReturnRequest(
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<ReturnWriteResult> {
+  const caller = returnCallerOf(session);
+  const schema = confirmationSchema
+    .refine(
+      (request) =>
+        request.status === 'REQUESTED' &&
+        request.orderId === orderId &&
+        mayRequestFor(caller, request.buyerOrganizationId) &&
+        request.reason === body.reason &&
+        matchesReturnLines(request, body),
+    )
+    .refine(({ supplierOrganizationId, id, returnProof }) => {
+      // Reconstruct the marketplace proof from this session and the submitted terms.
+      // Sort a projection so the original body remains identical on retry.
+      const lines = body.lines
+        .map(({ orderLineId, quantity }): [string, number] => [orderLineId, quantity])
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return verifiedReceipt(session, caller, submissionId, returnProof, REQUEST_ENDPOINT, [
+        orderId,
+        id,
+        supplierOrganizationId,
+        body.reason,
+        lines,
+      ]);
+    })
+    .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {
       path: `/v1/orders/${encodeURIComponent(orderId)}/returns`,
       body: { reason: body.reason, lines: body.lines },
       submissionId,
-      schema: answerSchema,
+      schema,
       mapping: returnRequestFieldMapping(body),
       fetchImpl,
     }),
@@ -768,6 +869,12 @@ export const RETURN_COMMAND_REQUESTS: Readonly<
   CANCEL: { path: 'cancellation', body: { expectedStatus: 'REQUESTED' } },
 };
 
+const CONFIRMED_STATUS: Readonly<Record<ReturnDecisionCommand, ReturnStatus>> = {
+  AUTHORIZE: 'AUTHORIZED',
+  REJECT: 'REJECTED',
+  CANCEL: 'CANCELLED',
+};
+
 /** Authorize, reject or cancel `returnId`. */
 export async function issueReturnCommand(
   session: WebSession,
@@ -777,12 +884,41 @@ export async function issueReturnCommand(
   fetchImpl?: typeof fetch,
 ): Promise<ReturnWriteResult> {
   const { path, body } = RETURN_COMMAND_REQUESTS[command];
+  const caller = returnCallerOf(session);
+  const schema = confirmationSchema
+    .refine(
+      (request) =>
+        request.id === returnId &&
+        request.status === CONFIRMED_STATUS[command] &&
+        (command === 'CANCEL'
+          ? mayWithdraw(caller, request) && request.cancelledFrom === body.expectedStatus
+          : mayDecide(caller, request) && request.cancelledFrom === null),
+    )
+    .refine((request) =>
+      verifiedReceipt(
+        session,
+        caller,
+        submissionId,
+        request.returnProof,
+        `POST /v1/returns/:id/${path}`,
+        [
+          returnId,
+          command,
+          command === 'CANCEL' ? body.expectedStatus : 'REQUESTED',
+          request.status,
+          request.orderId,
+          request.buyerOrganizationId,
+          request.supplierOrganizationId,
+        ],
+      ),
+    )
+    .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {
       path: `/v1/returns/${encodeURIComponent(returnId)}/${path}`,
       body,
       submissionId,
-      schema: answerSchema,
+      schema,
       mapping: RETURN_COMMAND_FIELD_MAPPING,
       fetchImpl,
     }),

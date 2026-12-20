@@ -1,6 +1,9 @@
 /**
  * @jest-environment node
  */
+import { createHash, createHmac } from 'node:crypto';
+import { insurancePolicyReceiptMessage, insurancePolicyReceiptProof } from '@rasta/contracts';
+import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import {
   END_NOT_AFTER_START_MESSAGE,
   POLICY_ALREADY_RECORDED_MESSAGE,
@@ -9,6 +12,9 @@ import {
   canRecordAssetCompliance,
   fetchInspections,
   fetchInsurancePolicies,
+  fetchInsuranceQuotes,
+  freshInsuranceComparisonHref,
+  insuranceComparisonTarget,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
   recordInspection,
@@ -22,6 +28,18 @@ import type { WebSession } from './session';
 import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
 import { actingAccessToken } from '@/test/session-token';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import {
+  submitInsuranceReview,
+  type InsuranceReviewState,
+} from '@/app/assets/[id]/insurance-actions';
+import { pageContext, pageParamsWithContext } from './page-context';
+import { currentSession } from './current-session';
+
+jest.mock('./current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
@@ -36,7 +54,7 @@ const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
  * enforcement (`asset-records.contract.spec.ts` pins the two together).
  */
 
-const SESSION: WebSession = {
+const SESSION = {
   subject: 'USR_1',
   username: 'manager',
   organizationId: 'ORG_1',
@@ -45,10 +63,17 @@ const SESSION: WebSession = {
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf',
   issuedAt: 1_900_000_000,
-};
+} satisfies WebSession;
+
+const previousProfile = process.env.RASTA_PROVINCE_PROFILE;
+afterEach(() => {
+  if (previousProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+  else process.env.RASTA_PROVINCE_PROFILE = previousProfile;
+});
 
 beforeEach(() => {
   Object.assign(process.env, {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['insurance'] }),
     API_GATEWAY_URL: 'http://gateway.test:3000',
     OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
     OIDC_CLIENT_ID: 'rasta-web',
@@ -294,6 +319,14 @@ describe('the inspection form', () => {
   });
 });
 
+const POLICY_BODY = {
+  policyNumber: 'POL-۱',
+  insurerName: 'بيـمه  ايران',
+  coverage: 'THIRD_PARTY' as const,
+  validFrom: '2026-09-30T20:30:00.000Z',
+  validTo: '2027-09-30T20:30:00.000Z',
+};
+
 describe('sending', () => {
   interface Recorded {
     url: string;
@@ -319,40 +352,131 @@ describe('sending', () => {
     return { impl, calls };
   }
 
-  const POLICY_BODY = {
-    policyNumber: 'POL-1',
-    insurerName: 'بیمه ایران',
-    coverage: 'THIRD_PARTY' as const,
-    validFrom: '2026-09-30T20:30:00.000Z',
-    validTo: '2027-09-30T20:30:00.000Z',
-  };
+  it('accepts the asset controller’s fixed receipts only with the issuing bearer', async () => {
+    const { scope, body, receipt, original, rotated } = policyWire;
+    const { organizationId, assetId, idempotencyKey } = scope;
+    const send = async (
+      accessToken: string,
+      receiptProof: string,
+      expected: object,
+    ): Promise<void> => {
+      const { impl, calls } = recording(201, { ...body, ...receipt, receiptProof });
+      const result = await recordInsurancePolicy(
+        { ...SESSION, organizationId, accessToken },
+        assetId,
+        { ...body, coverage: 'THIRD_PARTY' },
+        idempotencyKey,
+        impl,
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        method: 'POST',
+        url: `http://gateway.test:3000/v1/assets/${assetId}/insurance-policies`,
+        headers: { authorization: `Bearer ${accessToken}`, 'idempotency-key': idempotencyKey },
+        body,
+      });
+      expect(result).toEqual({ ...expected, correlationId: calls[0]!.headers['x-correlation-id'] });
+    };
+    const confirmed = { kind: 'CREATED', data: { id: receipt.id } };
+    await send(original.bearer, original.receiptProof, confirmed);
+    await send(rotated.bearer, original.receiptProof, { kind: 'UNKNOWN_OUTCOME' });
+    await send(rotated.bearer, rotated.receiptProof, confirmed);
+  });
+
   const INSPECTION_BODY = {
-    certificateNo: 'INSP-1',
+    certificateNo: 'INSP-۱',
     inspectedAt: '2026-09-19T20:30:00.000Z',
     validTo: '2027-09-19T20:30:00.000Z',
     result: 'PASSED' as const,
   };
-  const CREATED = { id: 'INS_01J', policyNumber: 'POL-1' };
+  const CREATED = {
+    ...POLICY_BODY,
+    id: 'INS_01J',
+    policyNumber: 'POL-1',
+    insurerName: 'بیمه ایران',
+    premiumMinor: null,
+    insuredValueMinor: null,
+    status: 'ACTIVE',
+    daysUntilExpiry: 32,
+  };
+  // Pin the wire format independently of the shared encoder. Even a correctly
+  // signed response must still match the exact terms submitted by this caller.
+  function signedPolicy(
+    change: object = {},
+    { organization = 'ORG_1', asset = ASSET, key = 'sub_a', token = ACCESS_TOKEN_VALUE } = {},
+  ) {
+    const receipt = { ...CREATED, ...change };
+    const message = JSON.stringify([
+      'rasta:insurance-policy:v1',
+      organization,
+      asset,
+      key,
+      receipt.id,
+      receipt.policyNumber,
+      receipt.insurerName,
+      receipt.coverage,
+      receipt.premiumMinor,
+      receipt.insuredValueMinor,
+      receipt.validFrom,
+      receipt.validTo,
+      receipt.status,
+      receipt.daysUntilExpiry,
+    ]);
+    const receiptProof = createHmac('sha256', token).update(message).digest('base64url');
+    return { ...receipt, receiptProof };
+  }
+
+  const INSPECTION_CREATED = {
+    ...INSPECTION_BODY,
+    id: 'INSP_01J',
+    centerName: null,
+    notes: null,
+    daysUntilExpiry: -1,
+  };
+  const POLICY_VIEW = {
+    ...CREATED,
+    id: 'INS_01J',
+    status: 'ACTIVE' as const,
+    premiumMinor: null,
+    insuredValueMinor: null,
+    daysUntilExpiry: 362,
+  };
+  const POLICY_RECEIPT = {
+    ...POLICY_VIEW,
+    receiptProof: insurancePolicyReceiptProof(
+      SESSION.organizationId,
+      ASSET,
+      'sub_abcd',
+      POLICY_VIEW,
+      SESSION.accessToken,
+    ),
+  };
 
   it.each([
     [
       'a policy',
       'insurance-policies',
-      (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl),
+      (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
       POLICY_BODY,
+      POLICY_RECEIPT,
     ],
     [
       'an inspection',
       'inspections',
-      (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abc', impl),
+      (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abcd', impl),
       INSPECTION_BODY,
+      INSPECTION_CREATED,
     ],
   ])(
     '%s: a POST to its own path, under the submission id as the key, with the token',
-    async (_what, path, call, body) => {
-      const { impl, calls } = recording(201, CREATED);
+    async (_what, path, call, body, reply) => {
+      const { impl, calls } = recording(201, reply);
 
-      expect(await call(impl)).toMatchObject({ kind: 'CREATED', data: { id: 'INS_01J' } });
+      expect(await call(impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: reply.id },
+        correlationId: calls[0]!.headers['x-correlation-id'],
+      });
 
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
@@ -360,25 +484,329 @@ describe('sending', () => {
         method: 'POST',
         body,
       });
-      expect(calls[0]!.headers['idempotency-key']).toBe('sub_abc');
+      expect(calls[0]!.headers['idempotency-key']).toBe('sub_abcd');
       expect(calls[0]!.headers.authorization).toBe(`Bearer ${ACCESS_TOKEN_VALUE}`);
     },
   );
 
+  it.each([
+    { id: ' ' },
+    { policyNumber: 'POL-۱' },
+    { insurerName: 'بیمه دیگر' },
+    { coverage: 'COMPREHENSIVE' },
+    { premiumMinor: '0' },
+    { insuredValueMinor: undefined },
+    { validFrom: INSPECTION_BODY.inspectedAt },
+    { validTo: INSPECTION_BODY.validTo },
+    { status: 'CANCELLED' },
+    { daysUntilExpiry: 1.5 },
+    { organizationId: 'ORG_OTHER' },
+  ])('does not confirm a policy with %j', async (change) => {
+    const { impl, calls } = recording(201, signedPolicy(change));
+    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_a', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: calls[0]!.headers['x-correlation-id'],
+    });
+  });
+
+  it('only confirms a replay re-signed for the refreshed credential and pinned tenant', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER'], {
+        org_ids: ['ORG_1', 'ORG_2'],
+        org_roles: ['ORG_1:FLEET_MANAGER', 'ORG_2:FLEET_MANAGER'],
+        jti: 'refreshed',
+      }),
+    };
+    const scope = { organizationId: 'ORG_1', assetId: ASSET, idempotencyKey: 'sub_a' };
+    const issue = (accessToken: string, organizationId: string) => ({
+      ...CREATED,
+      receiptProof: insurancePolicyReceiptProof(
+        createHmac,
+        accessToken,
+        { ...scope, organizationId },
+        CREATED,
+      ),
+    });
+    const send = (session: WebSession, reply: object) =>
+      recordInsurancePolicy(session, ASSET, POLICY_BODY, 'sub_a', recording(201, reply).impl);
+    const original = issue(SESSION.accessToken, 'ORG_1');
+    expect(await send(SESSION, original)).toMatchObject({
+      kind: 'CREATED',
+      data: { id: CREATED.id },
+    });
+    expect((await send(refreshed, original)).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send(refreshed, issue(refreshed.accessToken, 'ORG_2'))).kind).toBe(
+      'UNKNOWN_OUTCOME',
+    );
+    expect(await send(refreshed, issue(refreshed.accessToken, 'ORG_1'))).toMatchObject({
+      kind: 'CREATED',
+      data: { id: CREATED.id },
+    });
+  });
+
+  const message = insurancePolicyReceiptMessage('ORG_1', ASSET, 'sub_a', CREATED);
+  it.each([
+    ['missing proof', CREATED],
+    [
+      'unkeyed hex digest',
+      { ...CREATED, receiptProof: createHash('sha256').update(message).digest('hex') },
+    ],
+    [
+      'unkeyed base64url digest',
+      { ...CREATED, receiptProof: createHash('sha256').update(message).digest('base64url') },
+    ],
+    ['short proof', { ...CREATED, receiptProof: 'x' }],
+    ['non-ASCII proof', { ...CREATED, receiptProof: 'ش'.repeat(43) }],
+    ['another organization', signedPolicy({}, { organization: 'ORG_2' })],
+    ['another asset', signedPolicy({}, { asset: 'AST_OTHER' })],
+    ['another submission', signedPolicy({}, { key: 'sub_b' })],
+    ['a previous bearer', signedPolicy({}, { token: 'previous-test-token' })],
+    ['substituted ID', { ...signedPolicy(), id: 'INS_OTHER' }],
+    ['changed countdown', { ...signedPolicy(), daysUntilExpiry: 31 }],
+  ] as const)('never confirms identical terms with %s, including on retry', async (_, reply) => {
+    const { impl, calls } = recording(201, reply);
+    for (const attempt of [0, 1]) {
+      expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_a', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: calls[attempt]!.headers['x-correlation-id'],
+      });
+    }
+  });
+
+  it('compares exact rial strings including zero and values beyond safe integer precision', async () => {
+    const amounts = { premiumMinor: '0', insuredValueMinor: '9007199254740993' };
+    const send = (change: object) =>
+      recordInsurancePolicy(
+        SESSION,
+        ASSET,
+        { ...POLICY_BODY, ...amounts },
+        'sub_a',
+        recording(201, signedPolicy({ ...amounts, ...change })).impl,
+      );
+    expect((await send({})).kind).toBe('CREATED');
+    expect((await send({ premiumMinor: null })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ premiumMinor: 0 })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ insuredValueMinor: '9007199254740992' })).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it('rejects a matching premium substituted after signing', async () => {
+    const premiumMinor = '9007199254740993';
+    const reply = { ...signedPolicy({ premiumMinor: '9007199254740992' }), premiumMinor };
+    const { impl } = recording(201, reply);
+    const result = await recordInsurancePolicy(
+      SESSION,
+      ASSET,
+      { ...POLICY_BODY, premiumMinor },
+      'sub_a',
+      impl,
+    );
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it.each([
+    { id: '' },
+    { certificateNo: 'INSP-1' },
+    { centerName: undefined },
+    { inspectedAt: POLICY_BODY.validFrom },
+    { validTo: POLICY_BODY.validTo },
+    { result: 'FAILED' },
+    { notes: '' },
+    { daysUntilExpiry: undefined },
+    { assetId: 'AST_OTHER' },
+  ])('does not confirm an inspection with %j', async (change) => {
+    const { impl, calls } = recording(201, { ...INSPECTION_CREATED, ...change });
+    expect(await recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_a', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: calls[0]!.headers['x-correlation-id'],
+    });
+  });
+
+  it('requires submitted inspection text to survive the write', async () => {
+    const text = { centerName: 'مرکز ۱', notes: 'یادداشت' };
+    const send = (change: object) =>
+      recordInspection(
+        SESSION,
+        ASSET,
+        { ...INSPECTION_BODY, ...text },
+        'sub_a',
+        recording(201, { ...INSPECTION_CREATED, ...text, ...change }).impl,
+      );
+    expect((await send({})).kind).toBe('CREATED');
+    expect((await send({ centerName: 'مرکز 1' })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ notes: null })).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
   it('sends the same key and body for the same submission every time, which is what makes a replay a replay', async () => {
-    const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
-    await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
+    const { impl, calls } = recording(201, signedPolicy({}, { key: 'sub_same' }));
+    const send = () => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_same', impl);
+    expect((await send()).kind).toBe('CREATED');
+    expect((await send()).kind).toBe('CREATED');
     expect(calls[1]!.headers['idempotency-key']).toBe(calls[0]!.headers['idempotency-key']);
     expect(calls[1]!.body).toEqual(calls[0]!.body);
   });
 
-  it('encodes the asset id into the path, so an id with a slash cannot address another endpoint', async () => {
+  it.each([
+    [
+      'tenant',
+      { ...SESSION, organizationId: 'ORG_OTHER', accessToken: actingAccessToken('ORG_OTHER') },
+      ASSET,
+      'sub_abcd',
+    ],
+    ['asset', SESSION, 'AST_OTHER', 'sub_abcd'],
+    ['submission', SESSION, ASSET, 'sub_xyzz'],
+  ] as const)(
+    'rejects the original receipt for identical terms under a different %s',
+    async (_what, session, asset, key) => {
+      const { impl } = recording(201, POLICY_RECEIPT);
+      expect(await recordInsurancePolicy(session, asset, POLICY_BODY, key, impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it.each([
+    ['read view without proof', POLICY_VIEW],
+    ['raw scope alone', { ...POLICY_VIEW, assetId: ASSET, organizationId: SESSION.organizationId }],
+    ['raw key', { ...POLICY_RECEIPT, submissionId: 'sub_abcd' }],
+    ['wrong proof', { ...POLICY_RECEIPT, receiptProof: '0'.repeat(64) }],
+    ['swapped policy id', { ...POLICY_RECEIPT, id: 'INS_OTHER' }],
+    ['id only', { id: POLICY_RECEIPT.id }],
+    ['inspection', INSPECTION_CREATED],
+    ['blank id', { ...POLICY_RECEIPT, id: ' ' }],
+    ['missing premium', { ...POLICY_RECEIPT, premiumMinor: undefined }],
+    ['missing insured value', { ...POLICY_RECEIPT, insuredValueMinor: undefined }],
+    ['unexpected zero premium', { ...POLICY_RECEIPT, premiumMinor: '0' }],
+    ['unexpected insured value', { ...POLICY_RECEIPT, insuredValueMinor: '1' }],
+    ['inactive policy', { ...POLICY_RECEIPT, status: 'CANCELLED' }],
+    ['another number', { ...POLICY_RECEIPT, policyNumber: 'pol-1' }],
+    ['another insurer', { ...POLICY_RECEIPT, insurerName: 'بیمه دیگر' }],
+    ['another coverage', { ...POLICY_RECEIPT, coverage: 'LIABILITY' }],
+    ['another start', { ...POLICY_RECEIPT, validFrom: '2026-09-30T20:30:00.001Z' }],
+    ['another end', { ...POLICY_RECEIPT, validTo: '2027-09-30T20:30:00.001Z' }],
+    ['another asset', { ...POLICY_RECEIPT, assetId: 'AST_OTHER' }],
+    ['another tenant', { ...POLICY_RECEIPT, organizationId: 'ORG_OTHER' }],
+  ])('leaves a 201 with %s unresolved without exposing the receipt', async (_what, receipt) => {
+    const { impl } = recording(201, receipt);
+    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([null, 0, '00', '1'])(
+    'rejects %p in place of a zero rial premium',
+    async (premiumMinor) => {
+      const body = { ...POLICY_BODY, premiumMinor: '0' };
+      const { impl } = recording(201, { ...POLICY_RECEIPT, premiumMinor });
+      expect(await recordInsurancePolicy(SESSION, ASSET, body, 'sub_abcd', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('requires the refreshed credential and the exact submitted premium on a retry', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, ['OPERATOR'], { jti: 'rotated' }),
+    };
+    const body = { ...POLICY_BODY, premiumMinor: '9007199254740993' };
+    const view = { ...POLICY_VIEW, premiumMinor: body.premiumMinor };
+    const changed = { ...view, premiumMinor: '9007199254740992' };
+    const sign = (policy: typeof view, token: string) => ({
+      ...policy,
+      receiptProof: insurancePolicyReceiptProof(
+        SESSION.organizationId,
+        ASSET,
+        'sub_abcd',
+        policy,
+        token,
+      ),
+    });
+    const receipt = sign(view, refreshed.accessToken);
+    for (const response of [
+      sign(view, SESSION.accessToken),
+      sign(changed, refreshed.accessToken),
+      { ...view, receiptProof: sign(changed, refreshed.accessToken).receiptProof },
+      { ...receipt, daysUntilExpiry: view.daysUntilExpiry + 1 },
+    ]) {
+      const { impl } = recording(201, response);
+      expect(await recordInsurancePolicy(refreshed, ASSET, body, 'sub_abcd', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    }
+    const { impl, calls } = recording(201, receipt);
+    expect(await recordInsurancePolicy(refreshed, ASSET, body, 'sub_abcd', impl)).toEqual({
+      kind: 'CREATED',
+      data: { id: view.id },
+      correlationId: expect.any(String),
+    });
+    expect(calls[0]!.headers.authorization).toBe(`Bearer ${refreshed.accessToken}`);
+  });
+
+  it('confirms only the matching canonical receipt on a same-key retry of the original body', async () => {
+    const body = {
+      ...POLICY_BODY,
+      policyNumber: 'Ｐ-\u0643\u0640\u064a   ۱\u0662',
+      insurerName: 'بیمه ۳',
+      premiumMinor: '0',
+      insuredValueMinor: '9007199254740993',
+    };
+    const view = {
+      ...POLICY_VIEW,
+      ...body,
+      policyNumber: 'P-کی 12',
+      insurerName: 'بیمه 3',
+    };
+    const receipt = {
+      ...view,
+      receiptProof: insurancePolicyReceiptProof(
+        SESSION.organizationId,
+        ASSET,
+        'sub_same',
+        view,
+        SESSION.accessToken,
+      ),
+    };
+    const first = recording(201, { ...receipt, insuredValueMinor: '9007199254740992' });
+    const retry = recording(201, receipt);
+    const send = (impl: typeof fetch) =>
+      recordInsurancePolicy(SESSION, ASSET, body, 'sub_same', impl);
+
+    expect(await send(first.impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+    expect(await send(retry.impl)).toEqual({
+      kind: 'CREATED',
+      data: { id: receipt.id },
+      correlationId: expect.any(String),
+    });
+    for (const { calls } of [first, retry]) {
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.headers['idempotency-key']).toBe('sub_same');
+      expect(calls[0]!.body).toEqual(body);
+    }
+  });
+
+  it('forbids decoded dot segments before sending a policy', async () => {
     const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, '../../drivers/x', POLICY_BODY, 's', impl);
-    expect(calls[0]!.url).toBe(
-      'http://gateway.test:3000/v1/assets/..%2F..%2Fdrivers%2Fx/insurance-policies',
+    const result = await recordInsurancePolicy(SESSION, '../../drivers/x', POLICY_BODY, 's', impl);
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('encodes a slash in the asset id when sending a policy', async () => {
+    const { impl, calls } = recording(201, signedPolicy({}, { asset: 'A/B', key: 's' }));
+    expect((await recordInsurancePolicy(SESSION, 'A/B', POLICY_BODY, 's', impl)).kind).toBe(
+      'CREATED',
     );
+    expect(calls.map(({ url }) => url)).toEqual([
+      'http://gateway.test:3000/v1/assets/A%2FB/insurance-policies',
+    ]);
   });
 
   it('treats an answer that does not look like the record as unconfirmed, never as "nothing happened"', async () => {
@@ -522,6 +950,1152 @@ describe('reading', () => {
     return { impl, urls };
   }
 
+  describe('insurance comparison', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ now: new Date('2027-01-10T23:59:59.999Z') });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    const comparison = {
+      source: 'FIXTURE',
+      window: {
+        coverage: 'THIRD_PARTY',
+        validFrom: '2027-01-11T00:00:00Z',
+        validTo: '2028-01-11T00:00:00Z',
+      },
+      offers: {
+        sampleA: {
+          status: 'AVAILABLE',
+          currency: 'IRR',
+          premiumMinor: '500000',
+          deductibleMinor: '0',
+        },
+        sampleB: { status: 'UNAVAILABLE' },
+      },
+    };
+
+    const renewal = {
+      id: 'INS_01J00000000000000000000000',
+      policyNumber: 'POL-PRIVATE',
+      renewalEligible: true,
+      insurerName: 'نمونه',
+      coverage: 'THIRD_PARTY',
+      premiumMinor: null,
+      insuredValueMinor: null,
+      validFrom: '2026-03-01T00:00:00Z',
+      validTo: '2027-01-11T20:30:00Z',
+      status: 'ACTIVE',
+      daysUntilExpiry: 1,
+    } as const;
+
+    describe('signed insurance review', () => {
+      const manager = {
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId, ['FLEET_MANAGER']),
+      };
+      const selected = {
+        ...comparison.offers.sampleA,
+        premiumMinor: '9223372036854775807',
+        deductibleMinor: '35000',
+      };
+      const original = {
+        premiumMinor: selected.premiumMinor,
+        deductibleMinor: selected.deductibleMinor,
+      };
+      const fresh = { premiumMinor: '9223372036854775806', deductibleMinor: '35001' };
+      const both = { ...comparison, offers: { ...comparison.offers, sampleB: selected } };
+      const repriced = {
+        ...both,
+        offers: { ...both.offers, sampleB: { ...selected, ...fresh } },
+      };
+      const renewing = {
+        ...both,
+        window: {
+          ...both.window,
+          validFrom: '2027-01-12T00:00:00Z',
+          validTo: '2028-01-12T00:00:00Z',
+        },
+      };
+      const otherPolicy = 'INS_01J00000000000000000000001';
+      const repricedRenewal = { ...renewing, offers: repriced.offers };
+      const submit = (form: FormData, id = ASSET, renewalPolicyId: string | null = null) =>
+        submitInsuranceReview(id, renewalPolicyId, { kind: 'IDLE' }, form);
+
+      function expectRecovery(
+        result: InsuranceReviewState,
+        kind: 'CHANGED' | 'UNAVAILABLE',
+        renewalPolicyId?: string,
+      ): Record<string, string> {
+        expect(result).toEqual({ kind, comparisonHref: expect.any(String) });
+        if (!('comparisonHref' in result) || !result.comparisonHref)
+          throw new Error('Missing link');
+        const url = new URL(result.comparisonHref, 'https://web.test');
+        expect(url.origin).toBe('https://web.test');
+        expect(url.pathname).toBe(`/assets/${ASSET}`);
+        expect(url.hash).toBe('#insurance-quotes');
+        const query = Object.fromEntries(url.searchParams);
+        expect(query).toEqual({
+          ...(renewalPolicyId && { renewalPolicyId }),
+          recompare: expect.any(String),
+          ctx: pageContext(manager),
+        });
+        expect(url.searchParams.size).toBe(Object.keys(query).length);
+        return query;
+      }
+
+      beforeEach(() => {
+        jest.mocked(currentSession).mockResolvedValue(manager);
+      });
+
+      async function selection(
+        forRenewal = false,
+        sample: keyof typeof both.offers = 'sampleB',
+      ): Promise<FormData> {
+        const page = await withFetch(answering(forRenewal ? renewing : both).impl, () =>
+          fetchInsuranceQuotes(manager, ASSET, forRenewal ? renewal : undefined),
+        );
+        const token = page?.review?.tokens[sample];
+        if (!token) throw new Error('Missing selection');
+        const form = new FormData();
+        form.set(CSRF_FIELD, manager.csrfToken);
+        form.set(BASELINE_FIELD, token);
+        return form;
+      }
+
+      async function confirmationForm(
+        sample: keyof typeof both.offers = 'sampleB',
+      ): Promise<FormData> {
+        const baseline = await selection(false, sample);
+        const reviewed = await withFetch(answering(both).impl, () => submit(baseline));
+        if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+          throw new Error('Missing new-sale confirmation');
+        const form = new FormData();
+        form.set(CSRF_FIELD, manager.csrfToken);
+        form.set(SUBMISSION_FIELD, reviewed.confirmation);
+        return form;
+      }
+
+      it('rechecks a fresh purchase with overlap using only scoped quote reads', async () => {
+        const href = freshInsuranceComparisonHref(pageContext(manager), ASSET, null);
+        const query = Object.fromEntries(new URL(href, 'https://web.test').searchParams);
+        const expired = {
+          ...renewal,
+          validTo: '2027-01-10T00:00:00Z',
+          daysUntilExpiry: 0,
+          renewalEligible: false,
+          renewalUnavailableReason: 'EXPIRED' as const,
+        };
+        const policies = { kind: 'OK' as const, data: [expired] };
+        const page = await pageParamsWithContext(manager, query);
+        const target = insuranceComparisonTarget(page, policies);
+        expect(target).toEqual({ renewal: undefined, requireSelection: true });
+        const switched = {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        };
+        const rejected = await pageParamsWithContext(switched, query);
+        expect(insuranceComparisonTarget(rejected, policies)).toBeUndefined();
+
+        const { impl, urls } = answering({ ...both, coverageOverlap: true });
+        await withFetch(
+          async (url, init) => {
+            expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+            expect(init?.body).toBeUndefined();
+            const headers = new Headers(init?.headers);
+            expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+            expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+            return impl(url, init);
+          },
+          async () => {
+            if (!target || target.renewal === null) throw new Error('Rejected comparison');
+            const quotes = await fetchInsuranceQuotes(manager, ASSET, target.renewal);
+            expect(quotes).toMatchObject({
+              kind: 'OK',
+              data: { source: 'FIXTURE', coverageOverlap: true },
+              review: { renewalPolicyId: null },
+            });
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            form.set(BASELINE_FIELD, quotes?.review?.tokens.sampleB ?? 'missing');
+            expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+            jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(urls).toHaveLength(1);
+            expect(await submit(form)).toEqual({
+              kind: 'REVIEWED',
+              confirmation: expect.any(String),
+              sample: 'sampleB',
+              window: both.window,
+              offer: selected,
+            });
+          },
+        );
+        const endpoint = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
+        expect(urls).toEqual([endpoint, endpoint]);
+      });
+
+      it('offers only available choices and minimal renewal terms to an admitted role', async () => {
+        const { impl } = answering(comparison);
+        await withFetch(impl, async () => {
+          expect((await fetchInsuranceQuotes(manager, ASSET))?.review).toEqual({
+            assetId: ASSET,
+            renewalPolicyId: null,
+            csrfToken: manager.csrfToken,
+            tokens: { sampleA: expect.any(String) },
+          });
+          expect((await fetchInsuranceQuotes(SESSION, ASSET))?.review).toBeUndefined();
+          const adjacent = {
+            ...renewal,
+            validTo: comparison.window.validFrom,
+            premiumMinor: '9223372036854775807',
+          };
+          expect((await fetchInsuranceQuotes(manager, ASSET, adjacent))?.review).toEqual({
+            assetId: ASSET,
+            renewalPolicyId: renewal.id,
+            csrfToken: manager.csrfToken,
+            tokens: { sampleA: expect.any(String) },
+            preview: {
+              current: {
+                coverage: adjacent.coverage,
+                validFrom: adjacent.validFrom,
+                validTo: adjacent.validTo,
+                premiumMinor: adjacent.premiumMinor,
+                insuredValueMinor: null,
+              },
+              window: comparison.window,
+              offers: comparison.offers,
+            },
+          });
+          expect((await fetchInsuranceQuotes(SESSION, ASSET, adjacent))?.review).toBeUndefined();
+        });
+      });
+
+      it('rechecks the scoped policy and fresh terms on every renewal review without issuing', async () => {
+        const form = await selection(true);
+        const payload = Buffer.from(
+          String(form.get(BASELINE_FIELD)).split('.')[0]!,
+          'base64url',
+        ).toString();
+        expect(JSON.parse(payload)).toEqual({
+          assetId: ASSET,
+          renewalPolicyId: renewal.id,
+          sample: 'sampleB',
+          original,
+          terms: expect.stringMatching(/^[\w-]{43}$/),
+          exp: expect.any(Number),
+        });
+        form.set('renewalPolicyId', otherPolicy);
+        form.set('premiumMinor', '1');
+        const base = `http://gateway.test:3000/v1/assets/${ASSET}`;
+        const policies = `${base}/insurance-policies`;
+        const quotes = `${base}/insurance-quotes?renewalPolicyId=${renewal.id}&bindOwnership=true`;
+        const calls: RequestInit[] = [];
+        const urls: string[] = [];
+        await withFetch(
+          async (url, init) => {
+            calls.push(init ?? {});
+            urls.push(String(url));
+            return answering(String(url) === policies ? [renewal] : renewing).impl(url, init);
+          },
+          async () => {
+            const expected = {
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: renewing.window,
+              offer: selected,
+            };
+            expect(await submit(form, ASSET, renewal.id)).toEqual(expected);
+            expect(await submit(form, ASSET, renewal.id)).toEqual(expected);
+          },
+        );
+        expect(urls).toEqual([policies, quotes, policies, quotes]);
+        for (const call of calls) {
+          expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(call.body).toBeUndefined();
+          const headers = new Headers(call.headers);
+          expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+          expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+        }
+      });
+
+      it.each([
+        ['missing', []],
+        ['foreign', [{ ...renewal, id: otherPolicy }]],
+        ['ambiguous', [renewal, renewal]],
+        ['ineligible', [{ ...renewal, renewalEligible: false }]],
+        ['cancelled', [{ ...renewal, status: 'CANCELLED' }]],
+        ['expired', [{ ...renewal, validTo: '2027-01-10T00:00:00Z' }]],
+      ] as const)('never requests a quote for a %s policy', async (_, policies) => {
+        const form = await selection(true);
+        const { impl, urls } = answering(policies);
+        expectRecovery(
+          await withFetch(impl, () => submit(form, ASSET, renewal.id)),
+          'UNAVAILABLE',
+          renewal.id,
+        );
+        expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
+      });
+
+      it.each([
+        { premiumMinor: fresh.premiumMinor },
+        { deductibleMinor: fresh.deductibleMinor },
+        fresh,
+      ])(
+        'requires fresh renewal review and compares only signed fixture amounts for %j',
+        async (change) => {
+          const form = await selection(true);
+          form.set('premiumMinor', '1');
+          form.set('deductibleMinor', '2');
+          form.set('sample', 'sampleA');
+          const quote = {
+            ...renewing,
+            offers: { ...renewing.offers, sampleB: { ...selected, ...change } },
+          };
+          const policies = answering([renewal]);
+          const quotes = answering(quote);
+          await withFetch(
+            (url, init) =>
+              (String(url).endsWith('/insurance-policies') ? policies : quotes).impl(url, init),
+            async () => {
+              const result = await submit(form, ASSET, renewal.id);
+              if (result.kind !== 'CHANGED') throw new Error('Expected fresh renewal selection');
+              const { repricing, ...recovery } = result;
+              expect(repricing).toEqual({
+                sample: 'sampleB',
+                original,
+                fresh: { ...original, ...change },
+              });
+              expectRecovery(recovery, 'CHANGED', renewal.id);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await submitInsuranceReview(ASSET, renewal.id, result, form)).toEqual({
+                kind: 'UNAVAILABLE',
+              });
+            },
+          );
+          expect(policies.urls).toHaveLength(1);
+          expect(quotes.urls).toHaveLength(1);
+        },
+      );
+
+      it.each([
+        [
+          'repriced after a premium change',
+          { ...renewal, premiumMinor: '1' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced after an insured value change',
+          { ...renewal, insuredValueMinor: '0' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced with a different gap',
+          { ...renewal, validTo: '2027-01-11T21:30:00Z' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced with shifted dates',
+          { ...renewal, validTo: both.window.validFrom },
+          repriced,
+          200,
+          'CHANGED',
+        ],
+        [
+          'different gap',
+          { ...renewal, validTo: '2027-01-11T21:30:00Z' },
+          renewing,
+          200,
+          'CHANGED',
+        ],
+        ['shifted dates', { ...renewal, validTo: both.window.validFrom }, both, 200, 'CHANGED'],
+        ['new policy premium', { ...renewal, premiumMinor: '1' }, renewing, 200, 'CHANGED'],
+        ['new insured value', { ...renewal, insuredValueMinor: '0' }, renewing, 200, 'CHANGED'],
+        ['overlapping dates', renewal, both, 200, 'UNAVAILABLE'],
+        ['new conflicting coverage', renewal, renewing, 422, 'UNAVAILABLE'],
+        ['lost ownership', renewal, renewing, 404, 'UNAVAILABLE'],
+        ['inaccessible offer', renewal, renewing, 403, 'UNAVAILABLE'],
+      ] as const)('withholds renewal terms on %s', async (_, policy, quote, status, kind) => {
+        const form = await selection(true);
+        const result = await withFetch(
+          async (url, init) =>
+            String(url).endsWith('/insurance-policies')
+              ? answering([policy]).impl(url, init)
+              : answering(quote, status).impl(url, init),
+          () => submit(form, ASSET, renewal.id),
+        );
+        if (status === 403 || status === 404) expect(result).toEqual({ kind: 'UNAVAILABLE' });
+        else expectRecovery(result, kind, renewal.id);
+      });
+
+      it.each([403, 404])('does not link to an inaccessible policy list (%i)', async (status) => {
+        const form = await selection(true);
+        const { impl, urls } = answering([renewal], status);
+        expect(await withFetch(impl, () => submit(form, ASSET, renewal.id))).toEqual({
+          kind: 'UNAVAILABLE',
+        });
+        expect(urls).toHaveLength(1);
+      });
+
+      it('resolves a renewal retry only in its original organization and with one matching policy', async () => {
+        const form = await selection(true);
+        const result = await withFetch(answering([]).impl, () => submit(form, ASSET, renewal.id));
+        const query = expectRecovery(result, 'UNAVAILABLE', renewal.id);
+        const page = await pageParamsWithContext(manager, query);
+        const policies = { kind: 'OK' as const, data: [renewal] };
+        expect(insuranceComparisonTarget(page, policies)).toEqual({
+          renewal,
+          requireSelection: true,
+        });
+        for (const data of [[], [renewal, renewal]]) {
+          expect(insuranceComparisonTarget(page, { kind: 'OK', data })?.renewal).toBeNull();
+        }
+        const switched = {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        };
+        const rejected = await pageParamsWithContext(switched, query);
+        expect(insuranceComparisonTarget(rejected, policies)).toBeUndefined();
+      });
+
+      it('withholds the preview if ownership changes between listing and quoting', async () => {
+        const gateway = answering(renewing, 404);
+        const page = await withFetch(gateway.impl, () =>
+          fetchInsuranceQuotes(manager, ASSET, renewal),
+        );
+        expect(page?.kind).toBe('NOT_FOUND');
+        expect(page?.review).toBeUndefined();
+        expect(gateway.urls).toEqual([
+          `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?renewalPolicyId=${renewal.id}&bindOwnership=true`,
+        ]);
+      });
+
+      it('rejects substitutions of policy, asset, organization or review mode before reading', async () => {
+        const form = await selection(true);
+        const fresh = await selection();
+        const { impl, urls } = answering(renewing);
+        const denied = { kind: 'UNAVAILABLE' };
+        await withFetch(impl, async () => {
+          expect(await submit(form)).toEqual(denied);
+          expect(await submit(fresh, ASSET, renewal.id)).toEqual(denied);
+          expect(await submit(form, ASSET, otherPolicy)).toEqual(denied);
+          expect(await submit(form, 'AST_01J00000000000000000000001', renewal.id)).toEqual(denied);
+          jest.mocked(currentSession).mockResolvedValueOnce({
+            ...manager,
+            organizationId: 'ORG_2',
+            accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+          });
+          expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+          form.delete(CSRF_FIELD);
+          expect(await submit(form, ASSET, renewal.id)).toEqual({
+            kind: 'REFUSED',
+            reason: 'CSRF',
+          });
+        });
+        expect(urls).toEqual([]);
+      });
+
+      it('rereads only through the pinned GET and returns the chosen terms and confirmation', async () => {
+        const form = await selection();
+        form.set('premiumMinor', '1');
+        form.set('sample', 'sampleA');
+        const gateway = answering({
+          ...both,
+          offers: { sampleA: comparison.offers.sampleB, sampleB: selected },
+        });
+        const calls: RequestInit[] = [];
+        await withFetch(
+          async (url, init) => {
+            calls.push(init ?? {});
+            return gateway.impl(url, init);
+          },
+          async () => {
+            const expected = {
+              kind: 'REVIEWED',
+              confirmation: expect.any(String),
+              sample: 'sampleB',
+              window: comparison.window,
+              offer: selected,
+            };
+            expect(await submit(form)).toEqual(expected);
+            expect(await submit(form)).toEqual(expected);
+          },
+        );
+        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
+        expect(gateway.urls).toEqual([url, url]);
+        for (const call of calls) {
+          expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(call.body).toBeUndefined();
+          const headers = new Headers(call.headers);
+          expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+          expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+        }
+      });
+
+      it('requires a new review if coverage starts overlapping while offers are unchanged', async () => {
+        const form = await selection();
+        const { impl } = answering({ ...both, coverageOverlap: true });
+        expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
+      });
+
+      describe('explicit fixture simulation', () => {
+        const endpoint = `http://gateway.test:3000/v1/assets/${ASSET}`;
+        const receipt = {
+          status: 'SIMULATED',
+          reference: 'SIM-00000000-0000-4000-8000-000000000001',
+        };
+
+        function boundReceipt(
+          headers: Headers,
+          sample: keyof typeof both.offers,
+          changes: Record<string, string> = {},
+        ): typeof receipt & { receiptProof: string } {
+          const fields = {
+            purpose: 'rasta:insurance-simulation:v1',
+            organization: manager.organizationId,
+            asset: ASSET,
+            key: headers.get('Idempotency-Key'),
+            reference: receipt.reference,
+            sample,
+            coverage: both.window.coverage,
+            validFrom: both.window.validFrom,
+            validTo: both.window.validTo,
+            currency: both.offers[sample].currency,
+            premiumMinor: both.offers[sample].premiumMinor,
+            deductibleMinor: both.offers[sample].deductibleMinor,
+            ...changes,
+          };
+          const receiptProof = createHmac('sha256', manager.accessToken)
+            .update(JSON.stringify(Object.values(fields)))
+            .digest('base64url');
+          return { ...receipt, receiptProof };
+        }
+
+        const binding = 'A'.repeat(43);
+        const boundRenewal = { ...renewing, ownershipBinding: binding };
+        async function renewalConfirmation(): Promise<FormData> {
+          const page = await withFetch(answering(boundRenewal).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          expect(JSON.stringify(page)).not.toContain(binding);
+          const baseline = page?.review?.tokens.sampleB;
+          if (!baseline) throw new Error('Missing renewal review');
+          const form = new FormData();
+          form.set(CSRF_FIELD, manager.csrfToken);
+          form.set(BASELINE_FIELD, baseline);
+          const result = await withFetch(
+            async (url, init) =>
+              answering(
+                String(url).endsWith('/insurance-policies') ? [renewal] : boundRenewal,
+              ).impl(url, init),
+            () => submit(form, ASSET, renewal.id),
+          );
+          if (result.kind !== 'REVIEWED' || !result.confirmation)
+            throw new Error('Missing confirmation');
+          for (const token of [baseline, result.confirmation]) {
+            const payload = Buffer.from(token.split('.')[0]!, 'base64url').toString();
+            expect(payload).not.toMatch(/ownershipBinding|ownershipGeneration/);
+            expect(payload).not.toContain(binding);
+          }
+          form.delete(BASELINE_FIELD);
+          form.set(SUBMISSION_FIELD, result.confirmation);
+          return form;
+        }
+
+        it('confirms only the scoped renewal receipt and reuses the same key after a mismatched proof', async () => {
+          const form = await renewalConfirmation();
+          form.set('premiumMinor', '1');
+          form.set('ownershipGeneration', '9');
+          const keys: (string | null)[] = [];
+          await withFetch(
+            async (url, init) => {
+              const headers = new Headers(init?.headers);
+              expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+              expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+              if (init?.method === 'GET') {
+                if (String(url) === endpoint + '/insurance-policies')
+                  return answering([renewal]).impl(url, init);
+                expect(String(url)).toBe(
+                  endpoint +
+                    '/insurance-quotes?renewalPolicyId=' +
+                    renewal.id +
+                    '&bindOwnership=true',
+                );
+                return answering(boundRenewal).impl(url, init);
+              }
+              expect(String(url)).toBe(endpoint + '/insurance-simulations');
+              expect(init?.method).toBe('POST');
+              keys.push(headers.get('Idempotency-Key'));
+              expect(JSON.parse(String(init?.body))).toEqual({
+                operation: 'RENEWAL_SIMULATION',
+                receipt: 'BOUND_V1',
+                renewalPolicyId: renewal.id,
+                ownershipBinding: binding,
+                selection: {
+                  kind: 'REVIEWED',
+                  sample: 'sampleB',
+                  window: renewing.window,
+                  offer: selected,
+                },
+              });
+              return answering(
+                boundReceipt(headers, 'sampleB', {
+                  validFrom: renewing.window.validFrom,
+                  validTo: renewing.window.validTo,
+                  renewalPolicyId: renewal.id,
+                  ownershipBinding: keys.length === 1 ? 'B'.repeat(43) : binding,
+                }),
+              ).impl(url, init);
+            },
+            async () => {
+              expect(await submit(form, ASSET, renewal.id)).toEqual({
+                kind: 'RETRY',
+                confirmation: form.get(SUBMISSION_FIELD),
+              });
+              expect(await submit(form, ASSET, renewal.id)).toEqual({
+                kind: 'SIMULATED',
+                sample: 'sampleB',
+                window: renewing.window,
+                offer: selected,
+              });
+            },
+          );
+          expect(keys).toEqual([expect.any(String), keys[0]]);
+        });
+
+        it.each([
+          ['repricing', { ...repricedRenewal, ownershipBinding: binding }],
+          ['transfer and return', { ...renewing, ownershipBinding: 'B'.repeat(43) }],
+          ['missing binding', renewing],
+        ] as const)('blocks renewal dispatch on %s', async (_reason, current) => {
+          const form = await renewalConfirmation();
+          const methods: (string | undefined)[] = [];
+          const result = await withFetch(
+            async (url, init) => {
+              methods.push(init?.method);
+              return answering(
+                String(url).endsWith('/insurance-policies') ? [renewal] : current,
+              ).impl(url, init);
+            },
+            () => submit(form, ASSET, renewal.id),
+          );
+          expectRecovery(result, 'CHANGED', renewal.id);
+          expect(methods).toEqual(['GET', 'GET']);
+        });
+
+        it('refuses renewal substitution, downgrade, role loss and invalid CSRF before I/O', async () => {
+          const form = await renewalConfirmation();
+          const gateway = answering(boundRenewal);
+          await withFetch(gateway.impl, async () => {
+            const denied = { kind: 'UNAVAILABLE' };
+            expect(await submit(form)).toEqual(denied);
+            expect(await submit(form, ASSET, otherPolicy)).toEqual(denied);
+            jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+            expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+            form.set(CSRF_FIELD, 'wrong');
+            expect(await submit(form, ASSET, renewal.id)).toEqual({
+              kind: 'REFUSED',
+              reason: 'CSRF',
+            });
+          });
+          expect(gateway.urls).toHaveLength(0);
+        });
+
+        it.each(['sampleA', 'sampleB'] as const)(
+          'posts only scoped %s terms and returns the same receipt on replay',
+          async (sample) => {
+            const form = await confirmationForm(sample);
+            form.set('sample', sample === 'sampleA' ? 'sampleB' : 'sampleA');
+            form.set('premiumMinor', '1');
+            const retry = { kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) };
+            const confirmed = {
+              kind: 'SIMULATED',
+              sample,
+              window: both.window,
+              offer: both.offers[sample],
+            };
+            const calls: { url: string; init: RequestInit }[] = [];
+            let attempt = 0;
+            await withFetch(
+              async (url, init) => {
+                calls.push({ url: String(url), init: init ?? {} });
+                if (init?.method === 'GET') return answering(both).impl(url, init);
+                const reply = boundReceipt(new Headers(init?.headers), sample);
+                attempt++;
+                if (attempt === 1) return answering({}, 504).impl(url, init);
+                if (attempt === 2)
+                  return answering({ ...reply, policyNumber: 'private' }).impl(url, init);
+                return answering(reply).impl(url, init);
+              },
+              async () => {
+                expect(await submit(form)).toEqual(retry);
+                expect(await submit(form)).toEqual(retry);
+                expect(await submit(form)).toEqual(confirmed);
+                expect(await submit(form)).toEqual(confirmed);
+              },
+            );
+            const pair = [
+              `GET ${endpoint}/insurance-quotes?includeOverlap=true`,
+              `POST ${endpoint}/insurance-simulations`,
+            ];
+            expect(calls.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
+              ...pair,
+              ...pair,
+              ...pair,
+              ...pair,
+            ]);
+            const keys: (string | null)[] = [];
+            for (const { init } of calls) {
+              const headers = new Headers(init.headers);
+              expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+              expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+              if (init.method === 'GET') continue;
+              keys.push(headers.get('Idempotency-Key'));
+              expect(JSON.parse(String(init.body))).toEqual({
+                receipt: 'BOUND_V1',
+                selection: {
+                  kind: 'REVIEWED',
+                  sample,
+                  window: both.window,
+                  offer: both.offers[sample],
+                },
+              });
+            }
+            expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+            expect(keys).toEqual([keys[0], keys[0], keys[0], keys[0]]);
+          },
+        );
+
+        it.each([
+          ['missing proof', null],
+          ['another sample', { sample: 'sampleA' }],
+          ['another organization', { organization: 'ORG_2' }],
+          ['another asset', { asset: 'AST_01J00000000000000000000001' }],
+          ['another submission', { key: '00000000-0000-4000-8000-000000000002' }],
+          ['another reference', { reference: 'SIM-00000000-0000-4000-8000-000000000002' }],
+          ['different coverage', { coverage: 'OTHER' }],
+          ['different start', { validFrom: '2027-01-12T00:00:00Z' }],
+          ['different end', { validTo: '2028-01-12T00:00:00Z' }],
+          ['different currency', { currency: 'USD' }],
+          ['one rial off premium', { premiumMinor: fresh.premiumMinor }],
+          ['one rial off deductible', { deductibleMinor: fresh.deductibleMinor }],
+        ] as const)(
+          'withholds receipt for %s and preserves only the retry token',
+          async (_, changes) => {
+            const form = await confirmationForm();
+            const outcome = await withFetch(
+              (url, init) => {
+                if (init?.method === 'GET') return answering(both).impl(url, init);
+                const reply = changes
+                  ? boundReceipt(new Headers(init?.headers), 'sampleB', changes)
+                  : receipt;
+                return answering(reply).impl(url, init);
+              },
+              () => submit(form),
+            );
+            expect(outcome).toEqual({ kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) });
+          },
+        );
+
+        it('rejects invalid CSRF, mixed forms, wrong purpose, asset, renewal, role and tenant before I/O', async () => {
+          const form = await confirmationForm();
+          const token = String(form.get(SUBMISSION_FIELD));
+          const baseline = await selection();
+          const gateway = answering(both);
+          const denied = { kind: 'UNAVAILABLE' };
+          await withFetch(gateway.impl, async () => {
+            form.set(CSRF_FIELD, 'wrong');
+            expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+            form.set(CSRF_FIELD, manager.csrfToken);
+            expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual(denied);
+            expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+            jest
+              .mocked(currentSession)
+              .mockResolvedValueOnce(SESSION)
+              .mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+            expect(await submit(form)).toEqual(denied);
+            expect(await submit(form)).toEqual(denied);
+            form.append(SUBMISSION_FIELD, token);
+            expect(await submit(form)).toEqual(denied);
+            form.set(SUBMISSION_FIELD, String(baseline.get(BASELINE_FIELD)));
+            expect(await submit(form)).toEqual(denied);
+            form.set(SUBMISSION_FIELD, token + 'x');
+            expect(await submit(form)).toEqual(denied);
+            baseline.set(SUBMISSION_FIELD, token);
+            expect(await submit(baseline)).toEqual(denied);
+          });
+          expect(gateway.urls).toEqual([]);
+        });
+
+        it.each([repriced, { ...both, coverageOverlap: true }, comparison])(
+          'requires fresh review before POST on changed terms or withdrawal %#',
+          async (changed) => {
+            const form = await confirmationForm();
+            const gateway = answering(changed);
+            expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
+            expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
+          },
+        );
+
+        it('keeps an unverified receipt terminal and requires fresh review on a last-moment refusal', async () => {
+          const confirm = async (reply: typeof fetch): Promise<InsuranceReviewState> => {
+            const form = await confirmationForm();
+            return withFetch(
+              (url, init) => (init?.method === 'GET' ? answering(both).impl : reply)(url, init),
+              () => submit(form),
+            );
+          };
+          expect(await confirm(answering({ status: 'UNVERIFIED' }).impl)).toEqual({
+            kind: 'UNVERIFIED',
+          });
+          const refused = answering(
+            { code: 'BUSINESS_RULE_VIOLATION', message: 'Insurance offer changed or unavailable' },
+            422,
+          );
+          expectRecovery(await confirm(refused.impl), 'UNAVAILABLE');
+        });
+      });
+
+      it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
+        'requires a fresh selection and compares both amounts on a one-rial change %j',
+        async (change) => {
+          const form = await selection();
+          form.set('premiumMinor', '1');
+          form.set('deductibleMinor', '2');
+          form.set('sample', 'sampleA');
+          const { impl } = answering({
+            ...both,
+            offers: { ...both.offers, sampleB: { ...selected, ...change } },
+          });
+          const result = await withFetch(impl, () => submit(form));
+          expect(result).toEqual({
+            kind: 'CHANGED',
+            repricing: { sample: 'sampleB', original, fresh: { ...original, ...change } },
+            comparisonHref: expect.any(String),
+          });
+        },
+      );
+
+      it('only reads on replay and drops prior prices when the organization or access changes', async () => {
+        const form = await selection();
+        const gateway = answering(repriced);
+        const denied = answering(repriced, 403);
+        const calls: RequestInit[] = [];
+        await withFetch(
+          async (url, init) => {
+            calls.push(init ?? {});
+            return (calls.length <= 2 ? gateway : denied).impl(url, init);
+          },
+          async () => {
+            const first = await submit(form);
+            const replay = () => submitInsuranceReview(ASSET, null, first, form);
+            const second = await replay();
+            for (const result of [first, second]) {
+              if (result.kind !== 'CHANGED') throw new Error('Expected fresh selection');
+              const { repricing, ...recovery } = result;
+              expect(repricing).toEqual({
+                sample: 'sampleB',
+                original,
+                fresh: { premiumMinor: '9223372036854775806', deductibleMinor: '35001' },
+              });
+              expectRecovery(recovery, 'CHANGED');
+            }
+            jest.mocked(currentSession).mockResolvedValueOnce({
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            });
+            expect(await replay()).toEqual({ kind: 'UNAVAILABLE' });
+            expect(calls).toHaveLength(2);
+            expect(await replay()).toEqual({ kind: 'UNAVAILABLE' });
+          },
+        );
+        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
+        expect(gateway.urls).toEqual([url, url]);
+        expect(denied.urls).toEqual([url]);
+        for (const call of calls) {
+          expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(call.body).toBeUndefined();
+        }
+      });
+
+      it('withholds both prices when the overlap changes alongside them', async () => {
+        const form = await selection();
+        const { impl } = answering({ ...repriced, coverageOverlap: true });
+        expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
+      });
+
+      it('withholds even a valid new window after UTC midnight', async () => {
+        const form = await selection();
+        jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+        const window = {
+          ...both.window,
+          validFrom: '2027-01-12T00:00:00Z',
+          validTo: '2028-01-12T00:00:00Z',
+        };
+        expectRecovery(
+          await withFetch(answering({ ...repriced, window }).impl, () => submit(form)),
+          'CHANGED',
+        );
+      });
+
+      it('gives each expired offer a fresh new-policy URL without replaying the selection', async () => {
+        const form = await selection();
+        jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+        const { impl, urls } = answering(both);
+        const first = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
+        const second = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
+        expect(first.recompare).not.toBe(second.recompare);
+        expect(urls).toHaveLength(2);
+        const policies = { kind: 'OK' as const, data: [renewal] };
+        expect(
+          insuranceComparisonTarget(await pageParamsWithContext(manager, first), policies),
+        ).toEqual({
+          renewal: undefined,
+          requireSelection: true,
+        });
+        const ambiguous = { ...first, recompare: ['one', 'two'] };
+        expect(
+          insuranceComparisonTarget(await pageParamsWithContext(manager, ambiguous), policies),
+        ).toBeUndefined();
+      });
+
+      it.each([
+        [200, comparison],
+        [200, { ...both, source: 'LIVE' }],
+        [403, both],
+        [404, both],
+        [503, both],
+      ] as const)(
+        'discloses nothing on unavailable, malformed or inaccessible offers (%i)',
+        async (status, data) => {
+          const form = await selection();
+          const { impl, urls } = answering(data, status);
+          const result = await withFetch(impl, () => submit(form));
+          if (status === 403 || status === 404) expect(result).toEqual({ kind: 'UNAVAILABLE' });
+          else expectRecovery(result, 'UNAVAILABLE');
+          expect(urls).toHaveLength(1);
+        },
+      );
+
+      it('rejects missing, wrong or ambiguous CSRF before contacting the gateway', async () => {
+        const form = await selection();
+        const { impl, urls } = answering(both);
+        await withFetch(impl, async () => {
+          for (const values of [[], ['wrong'], [manager.csrfToken, 'wrong']]) {
+            form.delete(CSRF_FIELD);
+            for (const value of values) form.append(CSRF_FIELD, value);
+            expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+          }
+        });
+        expect(urls).toEqual([]);
+      });
+
+      it('rejects foreign assets, changed authority, tampering and ambiguous choices before any read', async () => {
+        const form = await selection();
+        const { impl, urls } = answering(both);
+        await withFetch(impl, async () => {
+          expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual({
+            kind: 'UNAVAILABLE',
+          });
+          for (const session of [
+            SESSION,
+            { ...manager, subject: 'USR_2' },
+            {
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            },
+          ]) {
+            jest.mocked(currentSession).mockResolvedValueOnce(session);
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+          }
+          form.append(BASELINE_FIELD, 'forged');
+          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+          form.set(BASELINE_FIELD, 'forged');
+          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+        });
+        expect(urls).toEqual([]);
+      });
+    });
+
+    it.each([
+      ['2027-01-11T20:30:00Z', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+      ['2027-01-12T00:00:00Z', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+    ])(
+      'binds the renewal window to expiry %s and sends only identifiers',
+      async (expiry, validFrom, validTo) => {
+        const data = { ...comparison, window: { ...comparison.window, validFrom, validTo } };
+        const { impl, urls } = answering(data);
+        expect(
+          await withFetch(impl, () =>
+            fetchInsuranceQuotes(SESSION, ASSET, { ...renewal, validTo: expiry }),
+          ),
+        ).toMatchObject({ kind: 'OK', data });
+        expect(urls).toEqual([
+          `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?renewalPolicyId=${renewal.id}&bindOwnership=true`,
+        ]);
+      },
+    );
+
+    it('discards a general comparison starting before policy expiry', async () => {
+      const { impl } = answering(comparison);
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, renewal)),
+      ).toMatchObject({ kind: 'MALFORMED' });
+    });
+
+    it.each([
+      { renewalEligible: false },
+      { renewalEligible: undefined },
+      { renewalUnavailableReason: 'OVERLAP' as const },
+      { renewalBlockingPolicyIds: ['INS-BLOCK'] },
+      { renewalOpensAt: '2027-01-11T00:00:00Z' },
+      { id: 'POL-PRIVATE' },
+      { coverage: 'COMPREHENSIVE' },
+      { status: 'CANCELLED' as const },
+      { status: 'EXPIRED' as const },
+      { validFrom: '2027-01-11T00:00:00Z' },
+      { validTo: '2027-01-10T23:59:59.999Z' },
+    ])('never queries a locally ineligible renewal %j', async (over) => {
+      const { impl, urls } = answering(comparison);
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, { ...renewal, ...over })),
+      ).toEqual({ kind: 'NOT_FOUND' });
+      expect(urls).toEqual([]);
+    });
+
+    it.each([
+      undefined,
+      '',
+      'invalid',
+      '{"provinceId":"test","modules":["parts"]}',
+      '{"provinceId":"test","modules":["insurance","insurance"]}',
+    ])('skips requests without an explicit opt-in (%s)', async (profile) => {
+      if (profile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+      else process.env.RASTA_PROVINCE_PROFILE = profile;
+      const { impl, urls } = answering(comparison);
+      // Province selection is cached per server bundle. Give each deployment its own cache.
+      await jest.isolateModulesAsync(async () => {
+        const records = await import('./asset-records');
+        expect(
+          await withFetch(impl, () => records.fetchInsuranceQuotes(SESSION, ASSET)),
+        ).toBeUndefined();
+        expect(
+          await withFetch(impl, () => records.fetchInsuranceQuotes(SESSION, ASSET, renewal)),
+        ).toBeUndefined();
+        expect(
+          await withFetch(impl, () => records.fetchInsurancePolicies(SESSION, ASSET)),
+        ).toBeUndefined();
+        expect(
+          await records.recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
+        ).toMatchObject({ kind: 'FORBIDDEN' });
+      });
+      expect(urls).toEqual([]);
+    });
+
+    it('rejects a new-sale warning on a renewal comparison', async () => {
+      const { impl } = answering({ ...comparison, coverageOverlap: true });
+      const adjacent = { ...renewal, validTo: comparison.window.validFrom };
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, adjacent)),
+      ).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
+
+    it('reads the new-sale warning with the asset comparison through the session gateway', async () => {
+      const data = { ...comparison, coverageOverlap: true };
+      const { impl, urls } = answering(data);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'OK',
+        data,
+      });
+      expect(urls).toEqual([
+        `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`,
+      ]);
+    });
+
+    it.each([
+      ['short', comparison.window.validFrom, '2027-01-11T01:00:00Z'],
+      ['extended', comparison.window.validFrom, '2028-01-12T00:00:00Z'],
+      ['shifted', '2027-01-11T05:00:00Z', '2028-01-11T05:00:00Z'],
+      ['day after tomorrow', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+    ])('discards the entire response for a wrong term (%s)', async (_, validFrom, validTo) => {
+      const { impl } = answering({
+        ...comparison,
+        window: { ...comparison.window, validFrom, validTo },
+      });
+      const result = await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET));
+      expect(result).toMatchObject({ kind: 'MALFORMED' });
+      expect(result).not.toHaveProperty('data');
+    });
+
+    it('checks tomorrow when the response arrives across UTC midnight', async () => {
+      const { impl } = answering(comparison);
+      const delayed: typeof fetch = (...args) => {
+        jest.setSystemTime(new Date(comparison.window.validFrom));
+        return impl(...args);
+      };
+      expect(await withFetch(delayed, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
+
+    it('accepts a year rollover with exactly 365 days across a leap day', async () => {
+      jest.setSystemTime(new Date('2027-12-31T23:59:59.999Z'));
+      const payload = {
+        ...comparison,
+        window: {
+          ...comparison.window,
+          validFrom: '2028-01-01T00:00:00.000Z',
+          validTo: '2028-12-31T00:00:00.000Z',
+        },
+      };
+      const { impl } = answering(payload);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toEqual({
+        kind: 'OK',
+        data: payload,
+      });
+    });
+
+    it.each([
+      { source: 'LIVE' },
+      { policyNumber: 'private' },
+      { coverageOverlap: 'true' },
+      { coverageOverlap: { id: 'private' } },
+    ])('refuses a response outside the fixture contract', async (extra) => {
+      const { impl } = answering({ ...comparison, ...extra });
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
+
+    it('preserves the service refusal', async () => {
+      const { impl } = answering({}, 403);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'FORBIDDEN',
+      });
+    });
+  });
+
   const POLICY = {
     id: 'INS_1',
     assetId: ASSET,
@@ -550,15 +2124,171 @@ describe('reading', () => {
   };
 
   it('reads the policies of this asset and keeps only what a screen renders', async () => {
-    const { impl, urls } = answering([POLICY]);
+    const verification = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED' };
+    const { impl, urls } = answering([{ ...POLICY, renewalEligible: true, verification }]);
     const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
 
     expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
-    expect(result.kind).toBe('OK');
-    if (result.kind !== 'OK') return;
+    expect(result?.kind).toBe('OK');
+    if (result?.kind !== 'OK') return;
     expect(result.data).toHaveLength(1);
+    expect(result.data[0]?.renewalEligible).toBe(true);
+    expect(result.data[0]?.verification).toEqual(verification);
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
   });
+
+  it('preserves only allowed comparison fields on a fixture mismatch', async () => {
+    const verification = {
+      source: 'FIXTURE',
+      result: 'MISMATCH',
+      live: 'UNCONFIRMED',
+      mismatchedFields: ['policyNumber', 'insurerName', 'coverage'],
+    };
+    const { impl } = answering([{ ...POLICY, verification }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [{ verification }],
+    });
+  });
+
+  it.each([
+    { source: 'LIVE' },
+    { live: 'CONFIRMED' },
+    { result: 'VALID' },
+    { raw: 'private-test-marker' },
+    { mismatchedFields: ['coverage'] },
+    { result: 'UNAVAILABLE', mismatchedFields: ['policyNumber'] },
+    { result: 'MISMATCH', mismatchedFields: [] },
+    { result: 'MISMATCH', mismatchedFields: ['coverage', 'coverage'] },
+    { result: 'MISMATCH', mismatchedFields: ['policyNumber', 'premiumMinor'] },
+    { result: 'MISMATCH', mismatchedFields: ['private-test-marker'] },
+    { result: 'MISMATCH', mismatchedFields: ['coverage'], reference: { organizationId: 'ORG_B' } },
+  ])('rejects unsupported or over-disclosing verification #%#', async (override) => {
+    const verification = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED', ...override };
+    const { impl } = answering([{ ...POLICY, verification }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('keeps the service opening and the closed reason code for a blocked renewal', async () => {
+    const decision = {
+      renewalEligible: false,
+      renewalOpensAt: '2027-09-23T20:30:00.000Z',
+      renewalUnavailableReason: 'TOO_EARLY',
+    };
+    const { impl } = answering([{ ...POLICY, ...decision }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [decision],
+    });
+  });
+
+  const overlap = {
+    renewalEligible: false,
+    renewalOpensAt: '2027-09-23T20:30:00.000Z',
+    renewalUnavailableReason: 'OVERLAP',
+    renewalBlockingPolicyIds: ['INS-BLOCK'],
+  };
+  const blocker = {
+    ...POLICY,
+    id: 'INS-BLOCK',
+    policyNumber: 'BLOCK',
+    validFrom: '2027-10-01T00:00:00Z',
+    validTo: '2028-10-01T00:00:00Z',
+  };
+  it('keeps only references to blockers in the returned list', async () => {
+    const { impl } = answering([{ ...POLICY, ...overlap }, blocker]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [overlap, { id: blocker.id, policyNumber: blocker.policyNumber }],
+    });
+  });
+
+  it.each([
+    { ...overlap, renewalUnavailableReason: 'TOO_EARLY' },
+    { ...overlap, renewalBlockingPolicyIds: [] },
+    { ...overlap, renewalBlockingPolicyIds: [blocker.id, blocker.id] },
+    { ...overlap, renewalBlockingPolicyIds: ['INS-SOURCE'] },
+    { ...overlap, renewalBlockingPolicyIds: ['INS-MISSING'] },
+    { ...overlap, renewalBlockingPolicyIds: [blocker] },
+  ])('rejects invalid blocker references #%#', async (decision) => {
+    const { impl } = answering([{ ...POLICY, id: 'INS-SOURCE', ...decision }, blocker]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    { renewalEligible: 'false' },
+    { renewalEligible: false, renewalUnavailableReason: 'private-test-marker' },
+    { renewalEligible: true, renewalUnavailableReason: 'EXPIRED' },
+    { renewalEligible: false, renewalUnavailableReason: 'TOO_EARLY' },
+    { renewalEligible: true, renewalOpensAt: '2027-09-23T20:30:00' },
+    { renewalEligible: true, renewalOpensAt: POLICY.validTo },
+    { renewalEligible: true, renewalOpensAt: '2026-09-29T20:30:00Z' },
+  ])('rejects a malformed renewal decision #%#', async (decision) => {
+    const { impl } = answering([{ ...POLICY, ...decision }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'MALFORMED',
+    });
+  });
+
+  describe.each(['premiumMinor', 'insuredValueMinor'] as const)('policy %s', (field) => {
+    it.each([
+      '-1',
+      '-0',
+      '1.5',
+      'private-test-marker',
+      '',
+      ' 1',
+      '1\n',
+      '01',
+      '+1',
+      '1e3',
+      '0x10',
+      '۱۲',
+      '9223372036854775808',
+      '9'.repeat(1000),
+      1,
+    ])('rejects malformed amount #%# without disclosing any policy data', async (amount) => {
+      const { impl } = answering([POLICY, { ...POLICY, id: 'INS_2', [field]: amount }]);
+      const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+      expect(result).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      });
+    });
+
+    it.each([null, undefined, '0', '9007199254740993', '9223372036854775807'])(
+      'preserves %p exactly and treats an omitted amount as null',
+      async (amount) => {
+        const { impl } = answering([{ ...POLICY, [field]: amount }]);
+        const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+        expect(result).toMatchObject({ kind: 'OK', data: [{ [field]: amount ?? null }] });
+      },
+    );
+  });
+
+  it.each(['ACTIVE', 'EXPIRED', 'CANCELLED'])('preserves the policy status %s', async (status) => {
+    const { impl } = answering([{ ...POLICY, status }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [{ status }],
+    });
+  });
+
+  it.each(['SUSPENDED', 'active', 'ACTIVE ', null, undefined])(
+    'rejects the whole policy list for an unrecognised status %p',
+    async (status) => {
+      const { impl } = answering([POLICY, { ...POLICY, id: 'INS_2', status }]);
+      const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+      expect(result?.kind).toBe('MALFORMED');
+      expect(result).not.toHaveProperty('data');
+    },
+  );
 
   it('reads the inspections of this asset', async () => {
     const { impl, urls } = answering([INSPECTION]);
@@ -567,10 +2297,17 @@ describe('reading', () => {
     expect(result).toMatchObject({ kind: 'OK', data: [{ certificateNo: 'INSP-1' }] });
   });
 
-  it('encodes the asset id into the path', async () => {
+  it('forbids decoded dot segments before requesting inspections', async () => {
     const { impl, urls } = answering([]);
-    await withFetch(impl, () => fetchInspections(SESSION, '../x'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/assets/..%2Fx/inspections');
+    const result = await withFetch(impl, () => fetchInspections(SESSION, '../x'));
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(urls).toHaveLength(0);
+  });
+
+  it('encodes a slash in the asset id when requesting inspections', async () => {
+    const { impl, urls } = answering([]);
+    await withFetch(impl, () => fetchInspections(SESSION, 'A/B'));
+    expect(urls).toEqual(['http://gateway.test:3000/v1/assets/A%2FB/inspections']);
   });
 
   it('an empty list is an answer, not a failure', async () => {

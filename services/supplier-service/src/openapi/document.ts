@@ -20,6 +20,7 @@ import {
   rejectQualificationSchema,
   reviewQueueQuerySchema,
   searchSuppliersQuerySchema,
+  orderEligibilitySchema,
   standingOfSchema,
   standingSnapshotPageSchema,
   standingSnapshotQuerySchema,
@@ -86,7 +87,8 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
     status: '200',
     schema: cursorPageOf(reviewQueueEntrySchema),
   },
-  // Service-to-service (construction-service only): identifiers and instants, no words.
+  // Service reads return only the decision or the permitted standing projection.
+  'GET /v1/suppliers/order-eligibility': { status: '200', schema: orderEligibilitySchema },
   'GET /v1/suppliers/standing-snapshot': { status: '200', schema: standingSnapshotPageSchema },
   'GET /v1/suppliers/standing-snapshot/{organizationId}': {
     status: '200',
@@ -133,10 +135,10 @@ const ERROR_DESCRIPTIONS: Record<number, string> = {
  * Every `@AllowService` route (FU-075) and whether a user token is still admitted there. Which
  * token a route takes is read from the guard's own metadata (`applyOperationSecurity`,
  * @rasta/nest-common); this table states only what no decorator does — `users-refused` is
- * enforced in the service (`access.ts`, `assertCallerIsConstructionService` and
- * `assertCallerMayReadStandingOf`) — and must match the decorators exactly.
+ * enforced by the service checks in `access.ts`.
  */
 export const SERVICE_ROUTES: Readonly<Record<string, ServiceRouteUsers>> = {
+  'GET /v1/suppliers/order-eligibility': 'users-refused',
   'GET /v1/suppliers/standing-snapshot': 'users-refused',
   'GET /v1/suppliers/standing-snapshot/{organizationId}': 'users-refused',
 };
@@ -154,10 +156,9 @@ export function publishOperationSecurity(
     description?: string;
   };
   scheme.description =
-    'A signed internal service token minted for supplier-service and for no tenant: by ' +
-    'construction-service for the standing snapshot routes, or by procurement-service for ' +
-    'the single-organization one, sent without an `Authorization` header. Those routes ' +
-    'accept it and nothing else.';
+    'Internal token for supplier-service without an Authorization header. Marketplace-service ' +
+    'must sign the seller organization for order eligibility. Standing snapshots require a ' +
+    'tenant-less construction-service token or, for one organization only, procurement-service.';
   return document;
 }
 

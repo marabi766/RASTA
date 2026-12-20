@@ -1,0 +1,252 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { z } from 'zod';
+import { assetIdSchema } from '@rasta/contracts';
+import {
+  insuranceComparisonSchema,
+  insuranceOfferSchema,
+  insuranceWindowSchema,
+} from '@rasta/contracts/dist/common/insurance-quotes';
+import { getContext, RastaError } from '@rasta/nest-common';
+import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import {
+  recheckAccess,
+  type AttemptKey,
+  type NewSaleAttemptStore,
+  type Simulation,
+} from './new-sale-attempt-store';
+import type { InsuranceService } from './insurance.service';
+
+export const fixtureCommandSchema = z.strictObject({
+  assetId: assetIdSchema,
+  idempotencyKey: z.string(),
+  selection: z.strictObject({
+    kind: z.literal('REVIEWED'),
+    sample: z.enum(['sampleA', 'sampleB']),
+    window: insuranceWindowSchema,
+    offer: insuranceOfferSchema,
+  }),
+});
+
+export const insuranceSimulationBodySchema = fixtureCommandSchema.pick({ selection: true });
+export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
+export const insuranceSimulationQuerySchema = z.strictObject({});
+
+const replySchema = z.strictObject({
+  source: z.literal('FIXTURE'),
+  binding: z.string(),
+  reference: z.uuidv4(),
+});
+type FixtureReply = Readonly<z.infer<typeof replySchema>>;
+type Operation = 'simulate' | 'lookup';
+
+export interface NewSaleProvider {
+  simulate(binding: string): Promise<unknown>;
+  lookup(binding: string): Promise<unknown>;
+}
+
+// ADR-046: the double only acknowledges an opaque request. It cannot register
+// a policy, collect a premium or disclose asset or customer details.
+export class FixtureNewSaleProvider implements NewSaleProvider {
+  private readonly replies = new Map<string, FixtureReply>();
+
+  simulate(binding: string): Promise<FixtureReply> {
+    const reply =
+      this.replies.get(binding) ??
+      Object.freeze({ source: 'FIXTURE', binding, reference: randomUUID() } as const);
+    this.replies.set(binding, reply);
+    return Promise.resolve(reply);
+  }
+
+  lookup(binding: string): Promise<unknown> {
+    return Promise.resolve(this.replies.get(binding));
+  }
+}
+
+const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
+// The existing sealed TIMED_OUT state covers any dispatch without a reply.
+// Only an explicit lookup can reconcile it, never another dispatch.
+const missingReply = Object.freeze({ status: 'TIMED_OUT' } as const);
+const initialPollMs = 50;
+const maxPollMs = 500;
+
+// Fixture only. No policy or payment.
+export type PreparedSimulation = {
+  request: AttemptKey;
+  beforeClaim?: () => void;
+  beforeDispatch: () => Promise<void>;
+};
+
+export abstract class FixtureIssuanceAdapter {
+  // Coalesce overlapping calls here only. The database owns every decision
+  // to dispatch, including on another replica or after a restart.
+  private readonly inFlight = new Map<string, Promise<Simulation>>();
+
+  constructor(
+    protected readonly insurance: Pick<InsuranceService, 'compareQuotes'>,
+    private readonly provider: NewSaleProvider,
+    private readonly timeoutMs: number,
+    private readonly attempts: NewSaleAttemptStore,
+  ) {
+    if (!z.int32().positive().safeParse(timeoutMs).success) {
+      throw RastaError.validation([], 'Invalid simulation timeout');
+    }
+  }
+
+  async issue(input: unknown): Promise<Simulation> {
+    return this.run(input, 'simulate');
+  }
+
+  async status(input: unknown): Promise<Simulation> {
+    return this.run(input, 'lookup');
+  }
+
+  protected abstract prepare(input: unknown): Promise<PreparedSimulation>;
+
+  private async run(input: unknown, operation: Operation): Promise<Simulation> {
+    const prepared = await this.prepare(input);
+    const flight = operation + prepared.request.requestHash;
+    let pending = this.inFlight.get(flight);
+    if (!pending) {
+      pending = this.resolveAttempt(prepared, operation).finally(() =>
+        this.inFlight.delete(flight),
+      );
+      this.inFlight.set(flight, pending);
+    }
+    try {
+      const result = await pending;
+      // Share the durable outcome, never the caller's authorization. A transfer
+      // can happen during provider I/O, the completion write or a replay read.
+      if (result.status === 'SIMULATED') await recheckAccess(prepared.request);
+      return result;
+    } catch (error) {
+      if (error instanceof RastaError) throw error;
+      throw RastaError.internal('Insurance simulation store unavailable');
+    }
+  }
+
+  protected assertFresh(
+    comparison: unknown,
+    selection: z.infer<typeof fixtureCommandSchema>['selection'],
+  ): void {
+    const fresh = insuranceComparisonSchema.safeParse(comparison);
+    const offer = fresh.data?.offers[selection.sample];
+    if (
+      !fresh.data ||
+      offer?.status !== 'AVAILABLE' ||
+      hashRequest([fresh.data.window, offer]) !== hashRequest([selection.window, selection.offer])
+    ) {
+      throw RastaError.businessRule('Insurance offer changed or unavailable');
+    }
+  }
+
+  private async resolveAttempt(
+    prepared: PreparedSimulation,
+    operation: Operation,
+  ): Promise<Simulation> {
+    const { request } = prepared;
+    let prior = await this.attempts.read(request);
+    if (!prior) {
+      if (operation === 'lookup') return unverified;
+      prepared.beforeClaim?.();
+      const token = await this.attempts.claim(request);
+      if (token) {
+        try {
+          await prepared.beforeDispatch();
+        } catch (error) {
+          // Close a claim invalidated while waiting for the durable insert.
+          await this.attempts.finish(request, token, unverified);
+          throw error;
+        }
+        const outcome = await this.request(request.requestHash, 'simulate');
+        if (await this.attempts.finish(request, token, outcome)) {
+          return outcome.status === 'TIMED_OUT' ? unverified : outcome;
+        }
+      }
+      prior = await this.attempts.read(request);
+    }
+
+    // Wait for a concurrent writer, but never take over a stranded claim.
+    const deadline = performance.now() + IN_FLIGHT_WAIT_MS;
+    let pollMs = initialPollMs;
+    while (prior && !prior.outcome) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollMs, remaining));
+      pollMs = Math.min(maxPollMs, pollMs * 2);
+      prior = await this.attempts.read(request);
+    }
+    if (!prior) return unverified;
+    if (prior.outcome && prior.outcome.status !== 'TIMED_OUT') return prior.outcome;
+    if (operation !== 'lookup') return unverified;
+
+    // A missing or invalid lookup reply leaves the original claim recoverable.
+    await recheckAccess(request);
+    const reply = await this.request(request.requestHash, 'lookup');
+    if (reply.status !== 'SIMULATED') return unverified;
+    if (await this.attempts.finish(request, prior.token, reply)) return reply;
+    const winner = await this.attempts.read(request);
+    return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
+  }
+
+  private async request(
+    binding: string,
+    operation: Operation,
+  ): Promise<Simulation | typeof missingReply> {
+    let timer: NodeJS.Timeout | undefined;
+    let reply: unknown;
+    try {
+      const deadline = new Promise<typeof missingReply>((resolve) => {
+        timer = setTimeout(() => resolve(missingReply), this.timeoutMs);
+      });
+      reply = await Promise.race([this.provider[operation](binding), deadline]);
+    } catch {
+      // The provider may have recorded the request before disconnecting.
+      // Never retain or disclose transport error details.
+      return missingReply;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (reply === missingReply) return missingReply;
+    try {
+      const { data } = replySchema.safeParse(reply);
+      if (!data || data.binding !== binding) return unverified;
+      return Object.freeze({ status: 'SIMULATED', reference: `SIM-${data.reference}` } as const);
+    } catch {
+      // Unreadable evidence is an invalid reply, even if validation throws.
+      return unverified;
+    }
+  }
+}
+
+export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
+  protected async prepare(input: unknown): Promise<PreparedSimulation> {
+    const { organizationId, userId, authType } = getContext();
+    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
+    const { data } = fixtureCommandSchema.safeParse(input);
+    if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
+    const { assetId, selection } = data;
+    const key = requiredIdempotencyKey(data.idempotencyKey);
+
+    // Recheck the module, role and current asset ownership even on replay.
+    // Omitting renewalPolicyId always obtains the new-sale window.
+    const compare = () => this.insurance.compareQuotes(assetId);
+    const comparison = await compare();
+    const scope = hashRequest({ organizationId, key });
+    const binding = hashRequest({ scope, userId, assetId, selection });
+    return {
+      request: {
+        key: scope,
+        requestHash: binding,
+        // Historical receipts remain available to authorized callers after expiry.
+        recheckNewSale: async () => {
+          await compare();
+        },
+      },
+      beforeClaim: () => this.assertFresh(comparison, selection),
+      beforeDispatch: async () => this.assertFresh(await compare(), selection),
+    };
+  }
+}

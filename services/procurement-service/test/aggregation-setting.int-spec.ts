@@ -91,14 +91,16 @@ describe('aggregation settings (plan PR 3)', () => {
       shortfallPolicy: 'REFER',
     });
     expect(recorded.status).toBe(201);
-    expect(recorded.body).toEqual({
+    const { receiptTag, ...view } = recorded.body;
+    expect(receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    expect(view).toEqual({
       windowHours: 72,
       minQuantity: 500,
       shortfallPolicy: 'REFER',
       settingVersion: 1,
       recordedAt: T0.toISOString(),
     });
-    expect((await client(api, buyer(organizationId)).setting()).body).toEqual(recorded.body);
+    expect((await client(api, buyer(organizationId)).setting()).body).toEqual(view);
     expect(await events(organizationId)).toEqual([
       {
         organizationId,
@@ -385,6 +387,42 @@ describe('aggregation settings (plan PR 3)', () => {
     );
   });
 
+  it('rolls back a mismatched insert, releases its key and accepts a clean retry', async () => {
+    const organizationId = org();
+    const otherOrganizationId = org();
+    const setter = admin(organizationId);
+    const k = key();
+    const body = { minQuantity: 5 };
+    const repository = api.app.get(AggregationSettingRepository);
+    const record = repository.record.bind(repository);
+    const spy = jest.spyOn(repository, 'record').mockImplementationOnce(async (tx, setting) => {
+      const row = await record(tx, setting);
+      return { ...row, organizationId: otherOrganizationId, version: 9, minQuantity: 998 };
+    });
+    try {
+      await setter.recordSetting(body, k).expect(500);
+      expect(spy).toHaveBeenCalledTimes(1);
+      await expect(spy.mock.results[0]!.value).resolves.toMatchObject({ version: 9 });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await versions(organizationId)).toEqual([]);
+    expect(await events(organizationId)).toEqual([]);
+    expect(await events(otherOrganizationId)).toEqual([]);
+    const receipts = await runUnscoped('inspect the test organization’s failed claim', () =>
+      api.prisma.client.idempotencyKey.count({ where: { organizationId } }),
+    );
+    expect(receipts).toBe(0);
+
+    const retry = await setter.recordSetting(body, k).expect(201);
+    expect(retry.body).toMatchObject({ settingVersion: 1, minQuantity: 5 });
+    expect(await versions(organizationId)).toHaveLength(1);
+    const { receiptTag, ...view } = retry.body;
+    expect(receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    expect(await events(organizationId)).toEqual([expect.objectContaining(view)]);
+  });
+
   it('is idempotent under its key: the same answer, one version; another body under it is refused', async () => {
     const organizationId = org();
     const setter = admin(organizationId);
@@ -399,6 +437,12 @@ describe('aggregation settings (plan PR 3)', () => {
     expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
     expect(await versions(organizationId)).toHaveLength(1);
     expect(await events(organizationId)).toHaveLength(1);
+
+    await setter.recordSetting({ windowHours: 24, expectedCurrentVersion: 1 }).expect(201);
+    const historical = await setter.recordSetting({ windowHours: 12 }, k).expect(201);
+    expect(historical.body).toStrictEqual(first.body);
+    expect(await versions(organizationId)).toHaveLength(2);
+    expect(await events(organizationId)).toHaveLength(2);
   });
 
   it('holds the bounds of R2-1: MAX_QUANTITY accepted, one more refused; the length 1 to 8760; a closed policy', async () => {

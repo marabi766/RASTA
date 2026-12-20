@@ -1,12 +1,16 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
+import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { ID_PREFIX, newId } from '../events/publisher';
 import { returnRefusalsTotal } from '../observability/metrics';
 import { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import type { ReturnDispatchSourceView } from './dto';
-import { ReturnRepository, type ReturnRequestRow } from './return.repository';
+import { ReturnRepository, type LockedReturnRow, type ReturnRequestRow } from './return.repository';
+import { hasBoundLines } from './return.service';
 import { toReturnDispatchSourceView } from './views';
 
 /**
@@ -59,6 +63,31 @@ export function assertDispatchSourceCaller(): void {
 /** The status whose goods may be dispatched: the supplier agreed to take them back. */
 const DISPATCHABLE_STATUS = 'AUTHORIZED';
 
+function unverifiedReservation(): RastaError {
+  return new RastaError(
+    ERROR_CODES.INTERNAL_ERROR,
+    'Return dispatch reservation could not be verified',
+  );
+}
+
+/** A retry must reuse the whole reservation, including its original audit attribution. */
+function hasConsistentReservation(row: ReturnRequestRow): boolean {
+  if (row.dispatchReservedAt === null) {
+    return (
+      row.dispatchReservationId === null &&
+      row.dispatchReservedBy === null &&
+      row.dispatchReservedCorrelationId === null
+    );
+  }
+  return (
+    row.dispatchReservedAt instanceof Date &&
+    Number.isFinite(row.dispatchReservedAt.getTime()) &&
+    !!row.dispatchReservationId &&
+    row.dispatchReservedBy === DISPATCH_SOURCE_CALLER &&
+    !!row.dispatchReservedCorrelationId
+  );
+}
+
 @Injectable()
 export class ReturnDispatchSourceService {
   constructor(
@@ -70,8 +99,10 @@ export class ReturnDispatchSourceService {
   /** The request as it stands, whatever its status: inventory decides, and refuses all but AUTHORIZED. */
   async read(id: string): Promise<ReturnDispatchSourceView> {
     const supplier = this.supplier();
-    const row = await this.repository.findWithLines(id);
-    return this.view(this.ownRequest(row, supplier, id));
+    const row = this.ownRequest(await this.repository.findWithLines(id), supplier, id);
+    if (!hasBoundLines(row)) throw RastaError.notFound('ReturnRequest', id);
+    if (!hasConsistentReservation(row)) throw unverifiedReservation();
+    return this.view(row);
   }
 
   /**
@@ -86,10 +117,11 @@ export class ReturnDispatchSourceService {
     const context = getContext();
 
     return this.prisma.transaction(async (tx) => {
-      const locked = await this.repository.lockRequest(tx, id);
-      if (!locked || locked.supplierOrganizationId !== supplier) {
-        throw RastaError.notFound('ReturnRequest', id);
-      }
+      const locked = this.ownRequest(
+        await this.repository.lockRequest(tx, id, { supplierOrganizationId: supplier }),
+        supplier,
+        id,
+      );
       if (locked.status !== DISPATCHABLE_STATUS) {
         returnRefusalsTotal.inc({ service: SERVICE_NAME, reason: 'NOT_DISPATCHABLE' });
         throw RastaError.businessRule(
@@ -97,21 +129,36 @@ export class ReturnDispatchSourceService {
           { returnRequestId: id, status: locked.status },
         );
       }
+      // The lock projects lifecycle fields only. Capture the buyer's filing before any write.
+      const before = await this.repository.snapshotForDecision(tx, locked);
+      if (
+        !before ||
+        !isDeepStrictEqual(before, { ...before, ...locked }) ||
+        !hasBoundLines(before) ||
+        !hasConsistentReservation(before)
+      ) {
+        throw unverifiedReservation();
+      }
+      const expected = { ...before, lines: before.lines.map((line) => ({ ...line })) };
       if (locked.dispatchReservedAt === null) {
         // Never before what it follows, as every move of the request (`ReturnService.decide`).
         const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
+        expected.dispatchReservationId = newId(ID_PREFIX.returnDispatchReservation);
+        expected.dispatchReservedAt = at;
+        expected.dispatchReservedBy = DISPATCH_SOURCE_CALLER;
+        expected.dispatchReservedCorrelationId = context.correlationId;
+        expected.updatedAt = at;
         const reserved = await this.repository.reserveDispatch(tx, locked, {
-          // A fresh id per reservation: the one inventory's shipment carries, and the one a
-          // reconciliation withdraws there (Q-133 (9)(a)).
-          reservationId: newId(ID_PREFIX.returnDispatchReservation),
+          reservationId: expected.dispatchReservationId,
           at,
-          by: context.callerService ?? DISPATCH_SOURCE_CALLER,
+          by: expected.dispatchReservedBy,
           correlationId: context.correlationId,
         });
         if (!reserved) throw RastaError.optimisticLockFailed('ReturnRequest', id);
       }
-      const row = await this.repository.findWithLines(id, tx);
-      if (!row) throw new Error(`Return request ${id} vanished inside its own transaction`);
+      // A retry changes nothing. A first reservation changes only the fields above.
+      const row = await this.repository.findWithLines(id, tx, expected.organizationId);
+      if (!row || !isDeepStrictEqual(row, expected)) throw unverifiedReservation();
       return this.view(row);
     });
   }
@@ -119,11 +166,16 @@ export class ReturnDispatchSourceService {
   /** Resolved before any query, so a token minted with no organization is a 403 that reads nothing. */
   private supplier(): string {
     assertDispatchSourceCaller();
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return getOrganizationId();
   }
 
-  private ownRequest(row: ReturnRequestRow | null, supplier: string, id: string): ReturnRequestRow {
-    if (!row || row.supplierOrganizationId !== supplier)
+  private ownRequest<T extends Pick<LockedReturnRow, 'id' | 'supplierOrganizationId'>>(
+    row: T | null,
+    supplier: string,
+    id: string,
+  ): T {
+    if (!row || row.id !== id || row.supplierOrganizationId !== supplier)
       throw RastaError.notFound('ReturnRequest', id);
     return row;
   }

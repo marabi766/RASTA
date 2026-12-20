@@ -1,5 +1,7 @@
-import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
+import { isDeepStrictEqual } from 'node:util';
+import { DLQ_REASONS, ERROR_CODES, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
 import {
+  RastaError,
   UnprocessableEventError,
   type EventConsumer,
   type EventHandler,
@@ -7,16 +9,35 @@ import {
   type OutboxStopOptions,
 } from '@rasta/nest-common';
 import type { Logger } from '@rasta/logging';
-import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
+import { brokerConnectionIsAuthenticated, SERVICE_NAME, type MarketplaceEnv } from '../config/env';
+import { returnShipmentsSelected } from '../config/return-shipments';
 import { MARKETPLACE_EVENTS } from '../events/events';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { returnMirrorEventsTotal, returnTransitionsTotal } from '../observability/metrics';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
-import { decideMirror, mirrorStepOf, type MirrorRules, type MirrorStep } from './return-mirror';
+import {
+  assertMirrorSource,
+  decideMirror,
+  LineEvidenceMismatch,
+  ownerLineEvidence,
+  type MirrorDecision,
+  mirrorLineEvidence,
+  mirrorStepOf,
+  type MirrorRules,
+  type MirrorStep,
+} from './return-mirror';
+import type { ReturnGoodsClient } from './return-goods';
 import { ReturnRepository, type LockedReturnRow, type ReturnRequestRow } from './return.repository';
-import { commandKeyHash, facts } from './return.service';
-import { versionAfter } from './state-machine';
+import { commandKeyHash, facts, hasBoundLines } from './return.service';
+import { canMoveReturn, PHYSICAL_RETURN_STATUSES, versionAfter } from './state-machine';
+
+function unverifiedMirror(): RastaError {
+  return new RastaError(
+    ERROR_CODES.INTERNAL_ERROR,
+    'Return mirror transition could not be verified',
+  );
+}
 
 /** The consumer group, and this consumer's key in `processed_event`. */
 export const RETURN_MIRROR_CONSUMER = 'marketplace-service.return-mirror';
@@ -28,26 +49,53 @@ export const RETURN_MIRROR_CONSUMED_TOPICS = ['rasta.inventory.v1'] as const;
 export const MARKETPLACE_DEAD_LETTER_TOPIC = 'rasta.marketplace.v1.dlq';
 
 /** Built by the module; `null` while the consumer is disabled. Same shape as supplier-service's. */
-export type EventConsumerFactory = (handler: EventHandler) => EventConsumer;
+type Subscription = Pick<EventConsumer, 'start' | 'stop'>;
+export type EventConsumerFactory = (handler: EventHandler) => Subscription;
 
 /** Logged at startup while the consumer is off — which is the default. */
 export const RETURN_MIRROR_DISABLED =
-  'Return mirror not started: MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED is false (the default). ' +
+  'Return mirror not started: requires MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED and a valid ' +
+  'RASTA_PROVINCE_PROFILE selecting return-shipments. ' +
   'It moves a buyer’s return request on an inventory-service event in the supplier’s name; ' +
   'enabling it is a deployment decision, allowed only over this service’s own SASL credential and ' +
   'TLS to a broker that enforces per-topic ACLs (ADR-061 § 3, RUN-006).';
 
-/** The broker-facing half, or `null` — no subscription at all — unless the flag is on. */
+/** Snapshot permission before joining the group. Disabled deployments leave offsets untouched. */
 export function returnMirrorConsumerFactory(
-  env: Pick<MarketplaceEnv, 'MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED'>,
+  env: Pick<
+    MarketplaceEnv,
+    'MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED' | 'RASTA_PROVINCE_PROFILE'
+  > &
+    Parameters<typeof brokerConnectionIsAuthenticated>[0],
   build: EventConsumerFactory,
 ): EventConsumerFactory | null {
-  return env.MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED ? build : null;
+  if (!env.MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED || !brokerConnectionIsAuthenticated(env)) {
+    return null;
+  }
+  return returnShipmentsSelected(env.RASTA_PROVINCE_PROFILE) ? build : null;
 }
 
 /** Thrown for a step that arrived before the one it follows: retried, never applied early. */
 export class ReturnStepAheadError extends Error {
   override readonly name = 'ReturnStepAheadError';
+}
+
+const LEGACY_PROOF = RETURN_MIRROR_CONSUMER + '.legacy';
+const EVENT_ROUTE = 'EVENT rasta.inventory.v1';
+type PriorStatus = 'IN_TRANSIT' | 'RECEIVED';
+
+function proofId(locked: LockedReturnRow, status: PriorStatus, hash: string): string {
+  return commandKeyHash(
+    LEGACY_PROOF,
+    JSON.stringify([
+      locked.organizationId,
+      locked.supplierOrganizationId,
+      locked.id,
+      locked.returnShipmentId,
+      status,
+    ]),
+    hash,
+  );
 }
 
 /** The index that keeps one shipment on one request of a buyer. */
@@ -75,7 +123,7 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *
  * No step here has a financial effect: no Hold, Refund or Reversal is asked for, and `RESOLVED`
  * is not a refund (ADR-048 § 3). A refund for a settled order has no economic operation yet
- * (docs/10 § 10.4, Q-76). So § 4's verify-at-source is not required, and no source is read.
+ * (docs/10 § 10.4, Q-76). Only legacy line commitments require a read from inventory.
  *
  * ## Idempotency and order (ADR-032; the contract's ordering rule)
  *
@@ -86,17 +134,17 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *   - the next step applies: the move, its history row, its outbox event and the
  *     `processed_event` marker commit together;
  *   - a step at or below it is a duplicate or a stale redelivery and has no effect (`SKIPPED`,
- *     unmarked — there is no effect to record);
+ *     an original legacy event can restore a proof of its identity for the next step);
  *   - a step beyond the next is **not applied out of order**: it fails as retriable, the consumer
  *     retries it, and if its predecessor still has not been applied it is dead-lettered
  *     (`MAX_RETRIES_EXCEEDED`) to be replayed once that predecessor is. Nothing is parked here.
  *
  * A marker for an event whose step was not applied is a contradiction and is refused, rolled back
- * with this delivery, rather than silently "repaired". The history row's key is the event's id,
- * hashed, so even a lost marker cannot record a step twice.
+ * with this delivery. History is unique per request version even if a marker is lost.
+ * Dispatch and receipt keys commit to line evidence; the marker and outbox retain event identity.
  */
 export class ReturnMirrorConsumer {
-  private consumer?: EventConsumer;
+  private consumer?: Subscription;
 
   constructor(
     private readonly consumerFactory: EventConsumerFactory | null,
@@ -105,6 +153,7 @@ export class ReturnMirrorConsumer {
     private readonly events: EventPublisher,
     private readonly rules: MirrorRules,
     private readonly logger: Pick<Logger, 'info' | 'warn' | 'debug'>,
+    private readonly goods?: Pick<ReturnGoodsClient, 'mirrorFacts'>,
   ) {}
 
   async start(): Promise<void> {
@@ -127,6 +176,8 @@ export class ReturnMirrorConsumer {
 
   /** One event. Public so a test can drive it without a broker. */
   async handle(envelope: EventEnvelope): Promise<HandlerOutcome> {
+    // Even a direct delivery must not enter a transaction while this deployment is disabled.
+    if (!this.consumerFactory) return 'SKIPPED';
     let step: MirrorStep | null;
     try {
       step = mirrorStepOf(envelope);
@@ -163,22 +214,79 @@ export class ReturnMirrorConsumer {
   ): Promise<'applied' | 'duplicate' | 'stale'> {
     const payload = step.payload;
     // The row lock serialises every delivery about this request, the same event twice included.
-    const locked = await this.repository.lockRequest(tx, payload.returnRequestId);
-    const row = locked ? await this.repository.findWithLines(locked.id, tx) : null;
-    const decision = decideMirror(
-      envelope,
-      step,
-      locked && row ? { ...locked, lines: row.lines } : null,
-      this.rules,
+    const locked = await this.repository.lockRequest(
+      tx,
+      payload.returnRequestId,
+      payload.buyerOrganizationId,
     );
+    assertMirrorSource(envelope, step, locked);
+    const before = await this.repository.findWithLines(locked.id, tx, locked.organizationId);
+    const physical = PHYSICAL_RETURN_STATUSES.some((status) => status === locked.status);
+    if (
+      !before ||
+      !isDeepStrictEqual(before, { ...before, ...locked }) ||
+      !hasBoundLines(before) ||
+      new Set(before.lines.map((line) => line.orderLineId)).size !== before.lines.length ||
+      (physical && !locked.returnShipmentId) ||
+      (locked.status === 'AUTHORIZED' && locked.returnShipmentId !== null) ||
+      ((physical || locked.status === 'AUTHORIZED') &&
+        locked.version !== versionAfter(locked.status, locked.status))
+    ) {
+      throw unverifiedMirror();
+    }
+    const request = { ...locked, lines: before.lines };
+    const prior =
+      locked.status === 'IN_TRANSIT' && step.to === 'RECEIVED'
+        ? 'IN_TRANSIT'
+        : locked.status === 'INSPECTED' && step.to === 'RESOLVED'
+          ? 'RECEIVED'
+          : null;
+    const hash = prior && (await this.repository.mirrorLineHash(tx, locked, prior));
+    let decision: MirrorDecision;
+    try {
+      decision = decideMirror(envelope, step, request, this.rules, hash);
+    } catch (error) {
+      if (
+        !(error instanceof LineEvidenceMismatch) ||
+        !prior ||
+        !hash ||
+        !this.goods ||
+        !(await this.legacyProven(tx, locked, prior, hash))
+      )
+        throw error;
+      const source = await this.goods.mirrorFacts(locked.supplierOrganizationId, locked.id);
+      const recovered = source && ownerLineEvidence(step, source, request, before.receivedAt);
+      if (!recovered)
+        throw new UnprocessableEventError(
+          DLQ_REASONS.SOURCE_UNCONFIRMED,
+          `Return shipment ${payload.returnShipmentId} could not be confirmed by inventory`,
+        );
+      decision = decideMirror(envelope, step, request, this.rules, recovered);
+    }
     const marked = await this.isMarked(tx, envelope.eventId);
 
-    if (decision === 'STALE') return marked ? 'duplicate' : 'stale';
+    if (decision === 'STALE') {
+      // An expired outbox row can be replaced by proof from the original delivery.
+      // No domain transition or line data is written. The request lock serializes replays.
+      if (
+        (step.to === 'IN_TRANSIT' && locked.status === 'IN_TRANSIT') ||
+        (step.to === 'RECEIVED' && (locked.status === 'RECEIVED' || locked.status === 'INSPECTED'))
+      ) {
+        const stored = await this.repository.mirrorLineHash(tx, locked, step.to);
+        if (stored === commandKeyHash(EVENT_ROUTE, payload.returnShipmentId, envelope.eventId)) {
+          const eventId = proofId(locked, step.to, stored);
+          if (!(await this.isMarked(tx, eventId, LEGACY_PROOF))) {
+            await tx.processedEvent.create({ data: { eventId, consumerName: LEGACY_PROOF } });
+          }
+        }
+      }
+      return marked ? 'duplicate' : 'stale';
+    }
     if (decision === 'AHEAD') {
       throw new ReturnStepAheadError(
         `${envelope.eventName} ${envelope.eventId} is step ${step.seq} of return shipment ` +
-          `${payload.returnShipmentId}, but return request ${locked!.id} is at version ` +
-          `${locked!.version}: its earlier step has not been applied; replay it after that one`,
+          `${payload.returnShipmentId}, but return request ${locked.id} is at version ` +
+          `${locked.version}: its earlier step has not been applied; replay it after that one`,
       );
     }
     if (marked) {
@@ -188,16 +296,49 @@ export class ReturnMirrorConsumer {
       );
     }
 
-    await this.move(tx, envelope, step, locked!);
+    await this.move(tx, envelope, step, locked, before);
     await tx.processedEvent.create({
       data: { eventId: envelope.eventId, consumerName: RETURN_MIRROR_CONSUMER },
     });
     return 'applied';
   }
 
-  private async isMarked(tx: ExtendedPrismaClient, eventId: string): Promise<boolean> {
+  /** A mismatch alone cannot distinguish a bad modern event from an old command hash. */
+  private async legacyProven(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+    prior: PriorStatus,
+    hash: string,
+  ): Promise<boolean> {
+    if (!locked.returnShipmentId) return false;
+    if (await this.isMarked(tx, proofId(locked, prior, hash), LEGACY_PROOF)) return true;
+    const row = await tx.outboxMessage.findFirst({
+      where: {
+        organizationId: locked.organizationId,
+        aggregateId: locked.id,
+        eventName:
+          prior === 'IN_TRANSIT'
+            ? MARKETPLACE_EVENTS.RETURN_IN_TRANSIT
+            : MARKETPLACE_EVENTS.RETURN_RECEIVED,
+      },
+      select: { headers: true },
+    });
+    const headers = row?.headers;
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return false;
+    const eventId = headers[EVENT_HEADERS.causationId];
+    return (
+      typeof eventId === 'string' &&
+      hash === commandKeyHash(EVENT_ROUTE, locked.returnShipmentId, eventId)
+    );
+  }
+
+  private async isMarked(
+    tx: ExtendedPrismaClient,
+    eventId: string,
+    consumerName = RETURN_MIRROR_CONSUMER,
+  ): Promise<boolean> {
     const marker = await tx.processedEvent.findUnique({
-      where: { eventId_consumerName: { eventId, consumerName: RETURN_MIRROR_CONSUMER } },
+      where: { eventId_consumerName: { eventId, consumerName } },
       select: { eventId: true },
     });
     return marker !== null;
@@ -208,17 +349,23 @@ export class ReturnMirrorConsumer {
     envelope: EventEnvelope,
     step: MirrorStep,
     locked: LockedReturnRow,
+    before: ReturnRequestRow,
   ): Promise<void> {
     // The mirror's own clock orders the history (never before the step it follows); the step's
     // instant is inventory's fact and is stored as reported.
     const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
     const version = versionAfter(step.to, locked.status);
-    const moved = await this.repository.advance(tx, locked, {
+    if (!canMoveReturn(locked.status, step.to) || version !== locked.version + 1) {
+      throw unverifiedMirror();
+    }
+    const change = {
       status: step.to,
       version,
       updatedAt: at,
       ...stepColumns(step),
-    });
+    };
+    const expected = { ...before, ...change, lines: before.lines.map((line) => ({ ...line })) };
+    const moved = await this.repository.advance(tx, locked, { ...change });
     if (!moved) throw new Error(`Return request ${locked.id} changed under its own lock`);
 
     await this.repository.insertHistory(tx, {
@@ -230,16 +377,20 @@ export class ReturnMirrorConsumer {
       version,
       actorId: actorOf(step),
       correlationId: envelope.correlationId,
-      commandKeyHash: commandKeyHash(
-        'EVENT rasta.inventory.v1',
-        step.payload.returnShipmentId,
-        envelope.eventId,
-      ),
+      commandKeyHash:
+        mirrorLineEvidence(step) ??
+        commandKeyHash(EVENT_ROUTE, step.payload.returnShipmentId, envelope.eventId),
       occurredAt: at,
     });
 
-    const row = await this.repository.findWithLines(locked.id, tx);
-    if (!row) throw new Error(`Return request ${locked.id} vanished inside its own transaction`);
+    const row = await this.repository.findWithLines(locked.id, tx, locked.organizationId);
+    if (
+      !row ||
+      row.returnShipmentId !== step.payload.returnShipmentId ||
+      !isDeepStrictEqual(row, expected)
+    ) {
+      throw unverifiedMirror();
+    }
     await this.publish(tx, envelope, step, row);
     returnTransitionsTotal.inc({ service: SERVICE_NAME, to: step.to });
   }

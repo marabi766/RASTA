@@ -6,6 +6,8 @@ import {
   AUTH_OPTIONS,
   EventConsumer,
   installGracefulShutdown,
+  kafkaConnection,
+  type OutboxStopOptions,
   OutboxPurgeScheduler,
   OutboxRelay,
   type AuthGuardOptions,
@@ -17,16 +19,24 @@ import {
 } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
-import { ENV, SOURCE_FACTS } from '../src/tokens';
-import { loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from '../src/config/env';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { TransactionService } from '../src/transaction/transaction.service';
+import {
+  ECONOMIC_DLQ_TOPIC,
+  loadEconomicEnv,
+  SERVICE_NAME,
+  type EconomicEnv,
+} from '../src/config/env';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaOutboxStore } from '../src/outbox/outbox.store';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authority.consumer';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
 import type { SourceFacts } from '../src/provenance/source-facts.client';
-import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
+import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 
 /**
  * The whole shutdown path through the real AppModule, with both Kafka
@@ -38,8 +48,8 @@ import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
  * the payment sweep in the destroy phase. kafkajs's `disconnect()` waits for
  * the message in flight, so a handler still running when the drain ended — one
  * still waiting on maintenance-service or fleet-service, say — held the close
- * past SHUTDOWN_TIMEOUT_MS into the forced exit. Both consumers are now
- * `OutboxShutdown` workers, stopped beside the relay and the purge by the one
+ * past SHUTDOWN_TIMEOUT_MS into the forced exit. This fixture registers both
+ * as `OutboxShutdown` workers, stopped beside the relay and the purge by one
  * deadline (#270's `stop({ deadlineAt })`); their own hooks only join that
  * stop, and a message they abandon is not committed — the group delivers it
  * again.
@@ -55,8 +65,8 @@ import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
  * fleet-service as the facts' owners; and kafkajs under the real
  * `EventConsumer` — a fake that, as kafkajs does, commits a message only when
  * its `eachMessage` returned, so no broker is reached and the shared groups are
- * left alone. The consumers' wiring, their handlers and the close are the real
- * ones; each handler is held on the owner's answer.
+ * left alone. Only this fixture adds the legacy workers to the provincial
+ * graph. Their handlers and the shutdown coordinator are real.
  */
 const SHUTDOWN_TIMEOUT_MS = 9000;
 const GRACE_SECONDS = 6;
@@ -191,8 +201,6 @@ interface Booted {
   rewards: FakeKafkaConsumer;
 }
 
-const inert = { start: () => undefined, stop: async () => undefined };
-
 /**
  * The real AppModule with the stand-ins above. `maintenanceRequest` and
  * `usageRecord` answer for the facts' owners, and `relayRow` decides whether
@@ -205,6 +213,7 @@ async function boot(options: {
 }): Promise<Booted> {
   const source: NodeJS.ProcessEnv = {
     ...process.env,
+    RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE,
     NODE_ENV: 'test',
     DATABASE_URL: databaseUrl(),
     KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? 'localhost:9092',
@@ -214,10 +223,6 @@ async function boot(options: {
     OIDC_JWKS_URI: 'http://economictest.invalid/realms/rasta/certs',
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: `itest-${'x'.repeat(40)}`,
-    // Never dialled: SOURCE_FACTS is the stand-in below.
-    MAINTENANCE_SERVICE_URL: 'http://127.0.0.1:9',
-    FLEET_SERVICE_URL: 'http://127.0.0.1:9',
-    CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ECONOMIC_PLATFORM_ORGANIZATION_ID: PLATFORM_ORGANIZATION_ID,
     // The balance audit's own stop is not this suite's (and not this PR's).
     ECONOMIC_BALANCE_AUDIT_ENABLED: 'false',
@@ -252,27 +257,37 @@ async function boot(options: {
     },
   };
 
-  // The real EventConsumers the AppModule builds, each with kafkajs swapped for
-  // its own fake before it connects. No dead letter is reached here.
+  // Replace kafkajs before any test worker connects.
   const fakes = new Map<string, FakeKafkaConsumer>([
     [SettlementAuthorityConsumer.CONSUMER_NAME, new FakeKafkaConsumer('rasta.maintenance.v1')],
     [RewardTriggerConsumer.CONSUMER_NAME, new FakeKafkaConsumer('rasta.fleet.v1')],
     // Idle here: it stops with the rest; its handler is proven in statement-settlement.int-spec.ts.
     [StatementSettlementConsumer.CONSUMER_NAME, new FakeKafkaConsumer('rasta.contract.v1')],
   ]);
-  const realStart = EventConsumer.prototype.start;
-  jest.spyOn(EventConsumer.prototype, 'start').mockImplementation(function (this: EventConsumer) {
-    const { groupId } = (this as unknown as { options: { groupId: string } }).options;
-    const fake = fakes.get(groupId);
-    if (!fake) throw new Error(`no fake broker for ${groupId}`);
-    (this as unknown as { kafka: unknown }).kafka = {
-      consumer: () => fake,
-      producer: () => {
-        throw new Error('no dead letter is expected in this suite');
-      },
+  const build =
+    (groupId: string, topics: string[]) =>
+    (handler: ConstructorParameters<typeof EventConsumer>[1]): EventConsumer => {
+      const fake = fakes.get(groupId);
+      if (!fake) throw new Error('missing fake broker for ' + groupId);
+      const consumer = new EventConsumer(
+        {
+          ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
+          groupId,
+          topics,
+          deadLetterTopic: ECONOMIC_DLQ_TOPIC,
+          fromBeginning: true,
+        },
+        handler,
+        { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      );
+      (consumer as unknown as { kafka: unknown }).kafka = {
+        consumer: () => fake,
+        producer: () => {
+          throw new Error('no dead letter is expected in this suite');
+        },
+      };
+      return consumer;
     };
-    return realStart.call(this);
-  });
   const sources: SourceFacts = {
     maintenanceRequest: () => {
       calls.maintenance += 1;
@@ -285,9 +300,9 @@ async function boot(options: {
     statement: () => Promise.reject(new Error('no statement is asked in this suite')),
   };
 
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
-    .overrideProvider(ENV)
-    .useValue(env)
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
+    .overrideProvider(RewardService)
+    .useClass(LegacyRewardService)
     .overrideProvider(PrismaOutboxStore)
     .useValue(store)
     .overrideProvider(KafkaEventPublisher)
@@ -300,10 +315,45 @@ async function boot(options: {
       // OutboxShutdown closes the publisher after the drain (D-052 phase 4b).
       stop: async () => undefined,
     })
-    .overrideProvider(SOURCE_FACTS)
-    .useValue(sources)
+    // Exercise the real deadline via the test's otherwise inert sweep worker.
     .overrideProvider(PaymentReconciliationSweeper)
-    .useValue({ ...inert, onModuleInit: () => undefined })
+    .useFactory({
+      inject: [PrismaService, TransactionService, RewardService],
+      factory: (
+        prisma: PrismaService,
+        transactions: TransactionService,
+        rewards: RewardService,
+      ) => {
+        const workers = [
+          new SettlementAuthorityConsumer(
+            build(SettlementAuthorityConsumer.CONSUMER_NAME, ['rasta.maintenance.v1']),
+            prisma,
+            transactions,
+            sources,
+          ),
+          new StatementSettlementConsumer(
+            build(StatementSettlementConsumer.CONSUMER_NAME, ['rasta.contract.v1']),
+            prisma,
+            transactions,
+            sources,
+            null,
+          ),
+          new RewardTriggerConsumer(
+            build(RewardTriggerConsumer.CONSUMER_NAME, ['rasta.fleet.v1', 'rasta.maintenance.v1']),
+            prisma,
+            rewards,
+            sources,
+          ),
+        ];
+        return {
+          onModuleInit: () => Promise.all(workers.map((worker) => worker.onModuleInit())),
+          stop: (budget: OutboxStopOptions) =>
+            Promise.all(workers.map((worker) => worker.stop(budget))),
+          onApplicationShutdown: () =>
+            Promise.all(workers.map((worker) => worker.onApplicationShutdown())),
+        };
+      },
+    })
     .overrideProvider(AUTH_OPTIONS)
     .useValue({
       serviceName: SERVICE_NAME,

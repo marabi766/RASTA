@@ -44,6 +44,7 @@ export function GET(request: Request): NextResponse {
       nonce: attempt.nonce,
       challenge: attempt.challenge,
       prompt,
+      uiLocale: 'fa',
     }),
   );
 

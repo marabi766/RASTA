@@ -166,6 +166,56 @@ describe('IdentityHttpRecipientAdapter', () => {
     ]);
   });
 
+  it('ignores missing, empty and mismatched roles before counting or truncating recipients', async () => {
+    const { roles: _omitted, ...withoutRoles } = user('USR_1', []);
+    const { fetch } = fakeFetch(() =>
+      jsonResponse({
+        items: [
+          withoutRoles,
+          user('USR_2', []),
+          user('USR_3', ['ORGANIZATION_ADMIN']),
+          user('USR_4', ['ORGANIZATION_ADMIN', 'FLEET_MANAGER']),
+          user('USR_5', ['fleet_manager']),
+        ],
+        hasMore: false,
+      }),
+    );
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+
+    const result = await adapter.resolve({ ...query, roles: ['FLEET_MANAGER'], limit: 1 });
+    expect(result).toEqual({
+      recipients: [{ userId: 'USR_4', role: 'FLEET_MANAGER', email: 'usr_4@example.test' }],
+      truncated: false,
+    });
+  });
+
+  it('takes the role and address from the first matching response for a repeated user', async () => {
+    const admin = user('USR_1', ['ORGANIZATION_ADMIN']);
+    const { fetch } = fakeFetch((url) =>
+      jsonResponse({
+        items:
+          url.searchParams.get('role') === 'FLEET_MANAGER'
+            ? [{ ...admin, email: 'unverified@example.test' }]
+            : [admin],
+        hasMore: false,
+      }),
+    );
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+
+    await expect(adapter.resolve(query)).resolves.toEqual({
+      recipients: [{ userId: 'USR_1', role: 'ORGANIZATION_ADMIN', email: admin.email }],
+      truncated: false,
+    });
+  });
+
   it('follows the cursor across pages', async () => {
     const { fetch, calls } = fakeFetch((url) => {
       const cursor = url.searchParams.get('cursor');
@@ -192,6 +242,84 @@ describe('IdentityHttpRecipientAdapter', () => {
     const result = await adapter.resolve(query);
     expect(result.recipients.map((r) => r.userId)).toEqual(['USR_1', 'USR_2']);
     expect(calls.filter((c) => c.url.searchParams.get('cursor') === 'MEM_1')).toHaveLength(1);
+  });
+
+  describe('pagination integrity', () => {
+    const options = { baseUrl: 'http://identity.test', timeoutMs: 1000 };
+    const singleRole = { ...query, roles: ['FLEET_MANAGER'], limit: 1 };
+    const first = user('USR_1', singleRole.roles);
+    const pageCeiling = 50;
+
+    it.each([
+      { kind: 'omitted', cursors: [undefined] },
+      { kind: 'null', cursors: [null] },
+      { kind: 'empty', cursors: [''] },
+      { kind: 'blank', cursors: ['  '] },
+      { kind: 'repeated', cursors: ['MEM_A', 'MEM_A'] },
+      { kind: 'cyclic', cursors: ['MEM_A', 'MEM_B', 'MEM_A'] },
+    ])('rejects $kind cursors even when the list is exactly full', async ({ cursors }) => {
+      const { fetch, calls } = fakeFetch((_, call) =>
+        jsonResponse({ items: [first], hasMore: true, nextCursor: cursors[call - 1] }),
+      );
+      const adapter = new IdentityHttpRecipientAdapter(options, tokens, fetch);
+
+      const resolution = adapter.resolve(singleRole);
+      await expect(resolution).rejects.toBeInstanceOf(RecipientResolutionError);
+      await expect(resolution).rejects.toMatchObject({
+        reason: 'MALFORMED_RESPONSE',
+        message: expect.not.stringMatching(/MEM_|USR_|example\.test/i),
+      });
+      expect(calls).toHaveLength(cursors.length);
+    });
+
+    it('rejects unresolved continuation at the page ceiling without fetching another page', async () => {
+      const { fetch, calls } = fakeFetch((_, call) =>
+        jsonResponse({
+          items: call === 1 ? [first] : [],
+          hasMore: true,
+          nextCursor: `MEM_${call}`,
+        }),
+      );
+      const adapter = new IdentityHttpRecipientAdapter(options, tokens, fetch);
+
+      await expect(adapter.resolve(singleRole)).rejects.toMatchObject({
+        name: 'RecipientResolutionError',
+        reason: 'MALFORMED_RESPONSE',
+      });
+      expect(calls).toHaveLength(pageCeiling);
+    });
+
+    it('accepts a final page at the ceiling after empty pages, with cursors scoped per role', async () => {
+      const { fetch, calls } = fakeFetch((url, call) => {
+        const role = url.searchParams.get('role')!;
+        const page = ((call - 1) % pageCeiling) + 1;
+        return page === pageCeiling
+          ? jsonResponse({ items: [user(role, [role])], hasMore: false })
+          : jsonResponse({ items: [], hasMore: true, nextCursor: `MEM_${page}` });
+      });
+      const adapter = new IdentityHttpRecipientAdapter(options, tokens, fetch);
+
+      const result = await adapter.resolve(query);
+      expect(result.recipients.map((recipient) => recipient.role)).toEqual(query.roles);
+      expect(result.truncated).toBe(false);
+      expect(calls).toHaveLength(pageCeiling * query.roles.length);
+    });
+
+    it('stops at a proven recipient overflow even when the last allowed page has more', async () => {
+      const { fetch, calls } = fakeFetch((_, call) =>
+        jsonResponse({
+          items: call === pageCeiling ? [user('USR_2', singleRole.roles)] : [first],
+          hasMore: true,
+          nextCursor: `MEM_${call}`,
+        }),
+      );
+      const adapter = new IdentityHttpRecipientAdapter(options, tokens, fetch);
+
+      const result = await adapter.resolve(singleRole);
+      expect(result.recipients.map((recipient) => recipient.userId)).toEqual([first.id]);
+      expect(result.truncated).toBe(true);
+      expect(calls).toHaveLength(pageCeiling);
+    });
   });
 
   it('drops a non-ACTIVE user even if identity returned it', async () => {

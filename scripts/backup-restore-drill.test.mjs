@@ -37,6 +37,7 @@ import {
   ledgerPassed,
   compareLedgers,
   checkDatabaseCoverage,
+  matchRestoreTargets,
   summarizeTables,
   ForeignArtifact,
   InputFileError,
@@ -278,6 +279,46 @@ test('database coverage fails on unexpected, missing or malformed databases', ()
     ['rasta_economic', 'rasta_economic'],
   ]) {
     assert.throws(() => checkDatabaseCoverage(actual, ['rasta_economic']));
+  }
+});
+
+test('explicit restore coverage neither inherits cluster exclusions nor narrows the full drill', () => {
+  const selected = ['procurement', 'supplier'];
+  const targets = ['rasta_supplier', 'rasta_procurement'];
+  const full = [...targets, 'rasta_economic'];
+  assert.deepEqual(matchRestoreTargets(selected, targets), [
+    { service: 'procurement', database: 'rasta_procurement' },
+    { service: 'supplier', database: 'rasta_supplier' },
+  ]);
+  assert.throws(() => checkDatabaseCoverage(targets, full), /Database coverage mismatch/);
+  for (const excluded of ['keycloak', 'temporal', 'temporal_visibility']) {
+    checkDatabaseCoverage([...full, excluded], full);
+    assert.throws(() => matchRestoreTargets(selected, [...targets, excluded]), /coverage mismatch/);
+  }
+});
+
+test('restore coverage requires a nonempty one-to-one mapping without coercion', () => {
+  const mismatch = { message: 'Restore target coverage mismatch.' };
+  assert.throws(() => matchRestoreTargets([], []), mismatch);
+  for (const targets of [
+    ['rasta_asset'],
+    ['rasta_asset', 'rasta_asset'],
+    ['rasta_asset', 'rasta_foreign'],
+  ]) {
+    assert.throws(() => matchRestoreTargets(['asset', 'audit'], targets), mismatch);
+  }
+  assert.throws(
+    () => matchRestoreTargets(['asset', 'asset'], ['rasta_asset', 'rasta_audit']),
+    mismatch,
+  );
+  for (const targets of [
+    null,
+    'rasta_asset',
+    [['rasta_asset']],
+    ['RASTA_ASSET'],
+    ['rasta_asset '],
+  ]) {
+    assert.throws(() => matchRestoreTargets(['asset'], targets), mismatch);
   }
 });
 

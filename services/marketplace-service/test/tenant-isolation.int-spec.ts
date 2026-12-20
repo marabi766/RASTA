@@ -200,11 +200,15 @@ describe('tenant isolation (real database)', () => {
 
   describe('offers belong to the supplier that published them', () => {
     it('refuses another supplier the right to reprice one, with 404', async () => {
-      const { offerId } = await publishOffer(wiring, org.supplier);
+      const { offerId, revision } = await publishOffer(wiring, org.supplier);
 
       await expect(
         asActor({ organizationId: org.other, roles: ['SUPPLIER'] }, () =>
-          wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '1' }),
+          wiring.catalogue.updateOffer(offerId, {
+            expectedVersion: 1,
+            expectedRevision: revision,
+            unitPriceMinor: '1',
+          }),
         ),
       ).rejects.toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
 
@@ -216,9 +220,13 @@ describe('tenant isolation (real database)', () => {
 
     it('shows a supplier only its own offers', async () => {
       await publishOffer(wiring, org.supplier);
-      await publishOffer(wiring, org.other);
+      const { offerId } = await publishOffer(wiring, org.other);
 
-      const own = await asSupplier(() => wiring.catalogue.listOwnOffers());
+      const { items: own } = await asSupplier(() => wiring.catalogue.listOwnOffers({ limit: 100 }));
+      expect(own.length).toBeGreaterThan(0);
+      await expect(
+        asSupplier(() => wiring.catalogue.listOwnOffers({ limit: 1, cursor: offerId })),
+      ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
       expect(own.every((offer) => offer.supplierOrganizationId === org.supplier)).toBe(true);
     });
 

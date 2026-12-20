@@ -25,7 +25,7 @@ import {
   kafkaConnection,
   StrictQueryParserInstaller,
 } from '@rasta/nest-common';
-import { outboxShutdownBudgetMs } from '@rasta/config';
+import { loadProvinceProfile, outboxShutdownBudgetMs, provinceServices } from '@rasta/config';
 import { createLogger, setLogContextProvider, type Logger } from '@rasta/logging';
 import {
   outboxAckFencedTotal,
@@ -146,10 +146,10 @@ import { loadSupplierEnv, SERVICE_NAME, type SupplierEnv } from './config/env';
         outcomes: ConcludedOutcomeRepository,
       ) =>
         new PerformanceConsumer(
-          // Disabled by default, and refused at startup without an
-          // authenticated broker (Codex review of #126, finding 1).
+          // Procurement also runs supplier-service without the marketplace.
           performanceConsumerFactory(
             env,
+            provinceServices(loadProvinceProfile()),
             (handler) =>
               new EventConsumer(
                 {

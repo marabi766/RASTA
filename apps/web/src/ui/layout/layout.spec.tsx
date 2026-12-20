@@ -66,8 +66,7 @@ describe('AppShell', () => {
 });
 
 describe('TopBar', () => {
-  it('carries the light / dark switch before the page’s own controls, with or without them', () => {
-    // The page names whose preference the switch keeps (`PageThemeOwner`); without it, no switch.
+  it('keeps the theme first and renders accessible icons for theme and sign-out', () => {
     const owner = <ThemeOwner cookieName="rasta_theme" secure={false} />;
     const { container, rerender } = renderInDirection(
       <>
@@ -76,18 +75,32 @@ describe('TopBar', () => {
       </>,
       'rtl',
     );
-    expect(screen.getByRole('button', { name: 'حالت تیره' })).toHaveAttribute('type', 'button');
+    const theme = screen.getByRole('button', { name: 'حالت تیره' });
+    expect(theme).toHaveAttribute('type', 'button');
+    expect(theme.querySelector('svg')).toBeInTheDocument();
+    expect(theme.textContent).toBe('');
+    expect(screen.queryByRole('button', { name: 'خروج' })).not.toBeInTheDocument();
 
     rerender(
       <>
         {owner}
-        <TopBar>
-          <button type="button">خروج</button>
+        <TopBar logoutCsrfToken="session-token">
+          <button type="button">اعلان‌ها</button>
         </TopBar>
       </>,
     );
-    const buttons = [...container.querySelectorAll('header button')].map((b) => b.textContent);
-    expect(buttons).toEqual(['حالت تیره', 'خروج']);
+    const buttons = container.querySelectorAll('header button');
+    expect(buttons[0]).toBe(screen.getByRole('button', { name: 'حالت تیره' }));
+    expect(buttons[1]).toBe(screen.getByRole('button', { name: 'اعلان‌ها' }));
+    const logout = screen.getByRole('button', { name: 'خروج' });
+    expect(buttons[2]).toBe(logout);
+    expect(logout.textContent).toBe('');
+    expect(logout.querySelector('svg')).toBeInTheDocument();
+    expect(logout.closest('form')).toHaveAttribute('method', 'post');
+    expect(logout.closest('form')).toHaveAttribute('action', '/auth/logout');
+    expect(logout.closest('form')?.querySelector('input[name="csrf"]')).toHaveValue(
+      'session-token',
+    );
   });
 });
 

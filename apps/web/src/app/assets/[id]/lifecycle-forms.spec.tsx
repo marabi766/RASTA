@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { provincePageEnabled } from '@/server/province';
 
 import { ActivateAssetForm, ChangeStatusForm, DecommissionAssetForm } from './AssetLifecycleForms';
 import { LifecycleControls } from './LifecycleControls';
@@ -15,6 +16,11 @@ import type { LifecycleFormState } from './lifecycle-form-state';
 
 let currentState: LifecycleFormState<unknown, string> = { kind: 'IDLE' };
 let pending = false;
+
+jest.mock('@/server/province', () => {
+  const province = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...province, provincePageEnabled: jest.fn(province.provincePageEnabled) };
+});
 
 jest.mock('react', () => {
   const actual = jest.requireActual('react');
@@ -325,7 +331,7 @@ describe('LifecycleControls', () => {
     ['ASSIGNED', 'این دارایی تخصیص باز دارد', '/drivers'],
     ['IN_MAINTENANCE', 'این دارایی در تعمیر است', '/maintenance'],
   ] as const)('an asset with open work (%s) — docs/24 Q-94', (status, title, href) => {
-    it('says whose work it is and where to end it, and draws no form', () => {
+    it('keeps the restriction without directing the user to an excluded service', () => {
       const { container } = render(
         <LifecycleControls
           assetId={ASSET}
@@ -337,21 +343,25 @@ describe('LifecycleControls', () => {
       );
       expect(screen.getByText(title)).toBeInTheDocument();
       expect(screen.getByText(/وضعیت یا اسقاط آن از اینجا ممکن نیست/)).toBeInTheDocument();
-      expect(screen.getByRole('link', { name: 'رفتن به بخش مربوط' })).toHaveAttribute('href', href);
+      expect(screen.queryByText(/نخست تخصیص|نخست تعمیر/)).toBeNull();
+      expect(screen.queryByRole('link')).toBeNull();
       expect(container.querySelector('form')).toBeNull();
       expect(container.querySelector('button')).toBeNull();
     });
 
-    it('draws no status form even if it was handed a baseline for one', () => {
+    it('links to an enabled owner but never offers commands, even with baselines', () => {
+      jest.mocked(provincePageEnabled).mockImplementationOnce((target) => target === href);
       const { container } = render(
         <LifecycleControls
           assetId={ASSET}
           assetName={NAME}
           status={status}
           csrfToken={CSRF}
-          tokens={{ status: token('A') }}
+          tokens={{ activate: token('A'), status: token('B'), decommission: token('C') }}
         />,
       );
+      expect(screen.getByRole('link', { name: 'رفتن به بخش مربوط' })).toHaveAttribute('href', href);
+      expect(screen.getByText(/نخست تخصیص|نخست تعمیر/)).toBeInTheDocument();
       expect(container.querySelector('form')).toBeNull();
     });
 

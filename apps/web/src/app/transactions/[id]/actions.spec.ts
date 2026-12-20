@@ -56,14 +56,14 @@ const SESSION = {
   subject: 'user-1',
   username: 'payer',
   organizationId: 'ORG-DEH-0001',
-  accessToken: actingAccessToken('ORG-DEH-0001'),
+  accessToken: actingAccessToken('ORG-DEH-0001', ['UNION_ADMIN']),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
 
-const TXN = 'TXN_1';
+const TXN = 'TXN-1';
 const REASON = 'کالا تحویل نشده و پاسخی هم نیامده است';
 const GOOD = { command: 'DISPUTE', reason: REASON };
 
@@ -483,6 +483,7 @@ describe('the replay deadline, decided here (PR 319 review 2, finding 2)', () =>
  * INVALID_STATE_TRANSITION`, under the row lock.
  */
 describe('a resolution names the dispute its form was drawn for', () => {
+  const parties = { organizationId: 'ORG-PAYER', counterpartyOrganizationId: null };
   const RESOLUTION = 'بررسی شد؛ تحویل با تأخیر انجام شده بود';
   const RESOLVE = { command: 'RESOLVE_DISPUTE', resolution: RESOLUTION };
   const actual = jest.requireActual(
@@ -490,7 +491,7 @@ describe('a resolution names the dispute its form was drawn for', () => {
   ) as typeof import('@/server/transactions');
 
   /** economic-service holding `held`: what it answers a resolution, and every body it was sent. */
-  function economicHolding(held: string) {
+  function economicHolding(held: string, resolvedDisputeId = held) {
     const bodies: unknown[] = [];
     const fetchImpl = jest.fn(async (_url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { disputeId?: string };
@@ -507,10 +508,21 @@ describe('a resolution names the dispute its form was drawn for', () => {
           { status: 409, headers: { 'content-type': 'application/json' } },
         );
       }
-      return new Response(JSON.stringify({ id: TXN, status: 'PENDING_SETTLEMENT' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({
+          id: TXN,
+          transactionType: 'PROCUREMENT_ORDER',
+          businessLine: 'PROCUREMENT',
+          ...parties,
+          status: 'PENDING_SETTLEMENT',
+          disputeId: held,
+          resolvedDisputeId,
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
     });
     issueDisputeCommand.mockImplementation(
       (session: WebSession, transactionId: string, request: never, key: string) =>
@@ -522,7 +534,7 @@ describe('a resolution names the dispute its form was drawn for', () => {
   /** The form as the page drew it while the transaction held `disputeId`. */
   function resolutionForm(disputeId: string | null, extra: Record<string, string> = {}) {
     const submission = mintSubmissionId(SESSION);
-    const stamp = mintReplayStamp(SESSION, { transactionId: TXN, disputeId }, submission);
+    const stamp = mintReplayStamp(SESSION, { transactionId: TXN, disputeId, parties }, submission);
     return {
       submission,
       stamp,
@@ -557,6 +569,19 @@ describe('a resolution names the dispute its form was drawn for', () => {
     expect(redirect).not.toHaveBeenCalled();
   });
 
+  it('keeps the original key and stamp when both fresh and stored answers name another decision', async () => {
+    const bodies = economicHolding('TXD_A', 'TXD_B');
+    const { form, submission, stamp } = resolutionForm('TXD_A');
+    const first = await submitDisputeCommand(TXN, IDLE_DISPUTE_FORM, form);
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: submission, replay: stamp });
+    const retry = formData(RESOLVE, { submission, replay: stamp.token });
+    expect(await submitDisputeCommand(TXN, first, retry)).toEqual({ ...first, retryUnknown: true });
+    expect(issueDisputeCommand.mock.calls.map((args) => args[3])).toEqual([submission, submission]);
+    const body = { resolution: RESOLUTION, disputeId: 'TXD_A' };
+    expect(bodies).toEqual([body, body]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
   it('the retry path keeps A’s identity: same key, same body, never the dispute held now', async () => {
     const bodies = economicHolding('TXD_B');
     const { form, submission, stamp } = resolutionForm('TXD_A');
@@ -583,7 +608,11 @@ describe('a resolution names the dispute its form was drawn for', () => {
     expect(issueDisputeCommand).toHaveBeenLastCalledWith(
       SESSION,
       TXN,
-      { command: 'RESOLVE_DISPUTE', body: { resolution: RESOLUTION, disputeId: 'TXD_A' } },
+      {
+        command: 'RESOLVE_DISPUTE',
+        partyTag: expect.any(String),
+        body: { resolution: RESOLUTION, disputeId: 'TXD_A' },
+      },
       submission,
     );
   });

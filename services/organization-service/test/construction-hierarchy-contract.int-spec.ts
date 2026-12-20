@@ -28,9 +28,9 @@ import { asActor, databaseUrl } from './helpers';
  * contract proven here is the one a deployment answers:
  *
  *   construction-service token signed for U, GET /v1/organizations/T
- *     T is U, or beneath U   → 200 { id: T }, and nothing else
+ *     T is U, or beneath U   → 200 { id: T, hierarchyVersion }, and nothing else
  *     anything else          → 404
- *   any other calling service → 403 (no @AllowService)
+ *   service outside the hierarchy allowlist → 403
  *
  * construction-service's consumer test (`organization-directory.int-spec.ts`)
  * holds its client to exactly these answers. Only the Kafka publisher and the
@@ -286,16 +286,17 @@ describe('GET /v1/organizations/:id for construction-service (Q-70 (7) contract)
       .expect(403);
   });
 
-  it.each([['economic-service'], ['marketplace-service']])(
-    'answers %s the same question the same way (docs/24 Q-136): { id, hierarchyVersion } within, its own 404 outside and upward',
+  it.each([['economic-service'], ['marketplace-service'], ['procurement-service']])(
+    'answers %s with { id, hierarchyVersion } within, its own 404 outside and upward',
     async (caller) => {
       const token = await serviceToken(caller, union);
-      const within = await http()
-        .get(`/v1/organizations/${dehyari}`)
-        .set('x-internal-token', token)
-        .expect(200);
-      expect(within.body).toEqual({ id: dehyari, hierarchyVersion: expect.any(Number) });
-      // The caller reads only this body as "not within"; any other answer is 503 there.
+      for (const id of [union, county, dehyari]) {
+        const within = await http()
+          .get(`/v1/organizations/${id}`)
+          .set('x-internal-token', token)
+          .expect(200);
+        expect(within.body).toEqual({ id, hierarchyVersion: expect.any(Number) });
+      }
       const outside = await http()
         .get(`/v1/organizations/${stranger}`)
         .set('x-internal-token', token)
@@ -315,7 +316,7 @@ describe('GET /v1/organizations/:id for construction-service (Q-70 (7) contract)
     },
   );
 
-  it('refuses every other calling service (403): only construction-service, contract-service, economic-service and marketplace-service may ask', async () => {
+  it('refuses a service outside the hierarchy allowlist (403)', async () => {
     const token = await serviceToken('fleet-service', union);
     await http().get(`/v1/organizations/${dehyari}`).set('x-internal-token', token).expect(403);
   });

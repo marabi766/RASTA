@@ -2300,6 +2300,7 @@ test('every rebuilt child environment carries the suppression', () => {
   const startsNoPackageManager = {
     'apps/web/scripts/build-group.mjs': 'the signal sender; the build is sent the full environment',
     'scripts/marketplace-saga-drain-check.mjs': 'psql only',
+    'scripts/province-integration-inputs.mjs': 'local Git object inspection only',
   };
   const rebuilt = [];
   for (const file of authoredFiles(root)) {

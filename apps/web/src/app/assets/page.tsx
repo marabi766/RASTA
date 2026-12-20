@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
@@ -7,16 +7,13 @@ import { fetchAssets, type AssetListQuery } from '@/server/assets';
 import { canManageAssets } from '@/server/asset-commands';
 import { assetRegistrationRequest } from '@/server/create-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { ASSET_STATUSES, ASSET_TYPES, oneOf } from '@/lib/asset-fields';
 import { AssetsScreen } from './AssetsScreen';
 import { releaseUnresolvedAssetRegistration } from './actions';
 import { UnresolvedRegistrationNotice } from '@/app/UnresolvedRegistrationNotice';
 import { RegisterAssetForm } from './RegisterAssetForm';
-import {
-  actingOrganizationLabel,
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -71,14 +68,10 @@ export default async function AssetsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >

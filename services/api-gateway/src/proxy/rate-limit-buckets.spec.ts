@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { RateLimiter, RateLimitRule } from './rate-limiter';
@@ -90,7 +91,7 @@ const response = () =>
 
 function gateway() {
   const { limiter, clock } = slidingWindowLimiter();
-  const controller = new GatewayController(proxy, limiter, env, RevocationGate.off());
+  const controller = new GatewayController(proxy, limiter, env, RevocationGate.off(), testProfile);
   /** 'ok', or 'limited' for the gateway's 429. */
   const send = async (context: RequestContext, method: string, url: string) => {
     const request = {

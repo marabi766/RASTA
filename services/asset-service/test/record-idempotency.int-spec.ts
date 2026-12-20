@@ -9,10 +9,16 @@ import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
-import { AssetController } from '../src/asset/asset.controller';
+import {
+  AssetController,
+  ATTACH_DOCUMENT_ENDPOINT,
+  RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
+} from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { ClaimService } from '../src/insurance/claim.service';
@@ -162,7 +168,10 @@ describe('recording an insurance policy, an inspection or a document reference u
         sourceEvent: 'itest',
       });
     }
-    const insurance = new InsuranceService(repository, assets, 30);
+    const insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     const store = new IdempotencyStore(prisma, {
       ASSET_IDEMPOTENCY_TTL_HOURS: 24,
       ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
@@ -253,10 +262,14 @@ describe('recording an insurance policy, an inspection or a document reference u
     org?: string;
     user?: string;
     roles?: string;
+    credential?: string;
   }
 
   const post = (path: string, body: object, key: string | undefined, caller: Caller = {}) => {
-    let req = request(http.getHttpServer()).post(path).send(body);
+    let req = request(http.getHttpServer())
+      .post(path)
+      .set('Authorization', `Bearer ${caller.credential ?? 'synthetic-record-test'}`)
+      .send(body);
     if (key !== undefined) req = req.set('Idempotency-Key', key);
     if (caller.org) req = req.set('x-test-org', caller.org);
     if (caller.user) req = req.set('x-test-user', caller.user);
@@ -338,6 +351,59 @@ describe('recording an insurance policy, an inspection or a document reference u
     message: body.message,
     details: body.details,
     fields: Object.keys(body).sort(),
+  });
+
+  it('refreshes only the proof on retry and refuses a one-rial change under the same key', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY({ premiumMinor: '9007199254740993' });
+    const original = { credential: 'synthetic-original' };
+    const renewed = { credential: 'synthetic-renewed' };
+    const first = await post(path, body, k, original).expect(201);
+    const retry = await post(path, body, k, renewed).expect(201);
+    const { receiptProof, ...view } = scopedPolicyReceiptSchema(
+      org.a,
+      assetId,
+      k,
+      original.credential,
+    ).parse(first.body);
+    const schema = scopedPolicyReceiptSchema(org.a, assetId, k, renewed.credential);
+    expect(schema.safeParse(first.body).success).toBe(false);
+    const replay = schema.parse(retry.body);
+    expect(replay.receiptProof).not.toBe(receiptProof);
+    expect(replay).toMatchObject(view);
+    const changed = await post(
+      path,
+      { ...body, premiumMinor: '9007199254740992' },
+      k,
+      renewed,
+    ).expect(409);
+    expect(changed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(changed.text).not.toMatch(/900719925474099|synthetic|receiptProof/);
+    expect(await rows(route, assetId)).toEqual([view.id]);
+    expect(await events(route, assetId)).toEqual({ [route.recordedEvent]: 1 });
+    expect(await timeline(assetId, route.recordedEvent)).toBe(1);
+  });
+
+  it('refuses to sign altered remaining days without replaying the policy write', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY();
+    const first = await post(path, body, k).expect(201);
+    const before = await footprint(route);
+    const updated = await prisma.client.$executeRaw`
+      UPDATE idempotency_key SET response_body = jsonb_set(response_body, '{daysUntilExpiry}', '9999999'::jsonb)
+      WHERE organization_id = ${org.a} AND endpoint = ${RECORD_POLICY_ENDPOINT}
+        AND key = ${k} AND state = 'COMPLETED'`;
+    expect(updated).toBe(1);
+    const refused = await post(path, body, k, { credential: 'synthetic-renewed' }).expect(503);
+    expect(refused.text).not.toMatch(/9999999|synthetic|receiptProof|recordedAt/);
+    expect(await footprint(route)).toEqual(before);
+    expect(await rows(route, assetId)).toEqual([first.body.id]);
   });
 
   describe.each(ROUTES)('$name', (route) => {
@@ -558,6 +624,90 @@ describe('recording an insurance policy, an inspection or a document reference u
     });
   });
 
+  it('rejects a changed policy countdown or legacy receipt without duplicating effects', async () => {
+    const route = ROUTES[0]!;
+    const assetId = await machine();
+    const body = route.body({ validTo: new Date(Date.now() + 30 * day).toISOString() });
+    const k = key();
+    const submit = () => post(route.path(assetId), body, k);
+    const first = await submit().expect(201);
+    const { receiptProof, ...snapshot } = first.body;
+    expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const before = await footprint(route);
+    const stored = await asActor(manager, () =>
+      prisma.client.idempotencyKey.findFirstOrThrow({
+        where: {
+          organizationId: org.a,
+          endpoint: RECORD_POLICY_ENDPOINT,
+          key: k,
+          state: 'COMPLETED',
+        },
+        select: { responseBody: true },
+      }),
+    );
+    expect(stored.responseBody).toEqual({ ...snapshot, recordedAt: expect.any(String) });
+    const recorded = stored.responseBody as Record<string, string | number | null>;
+    for (const data of [
+      { responseBody: { ...recorded, daysUntilExpiry: 999999 } },
+      { responseBody: snapshot },
+      { responseBody: recorded, claimToken: 'legacy-claim-token' },
+    ]) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: RECORD_POLICY_ENDPOINT,
+            key: k,
+            state: 'COMPLETED',
+          },
+          data,
+        }),
+      );
+      expect(changed.count).toBe(1);
+      const rejected = await submit().expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(first.body.id);
+      expect(rejected.text).not.toContain(first.body.premiumMinor);
+    }
+    expect(await footprint(route)).toEqual(before);
+  });
+
+  it('rejects a substituted inspection ID or countdown without recording or publishing again', async () => {
+    const route = ROUTES[1]!;
+    const assetId = await machine();
+    const body = route.body();
+    const first = key();
+    const second = key();
+    const submit = (k: string) => post(route.path(assetId), body, k);
+    const a = await submit(first).expect(201);
+    const b = await submit(second).expect(201);
+    expect(a.body.id).not.toBe(b.body.id);
+    const before = await footprint(route);
+    for (const responseBody of [
+      { ...a.body, id: b.body.id },
+      { ...a.body, daysUntilExpiry: 999999 },
+    ]) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: RECORD_INSPECTION_ENDPOINT,
+            key: first,
+            state: 'COMPLETED',
+          },
+          data: { responseBody },
+        }),
+      );
+      expect(changed.count).toBe(1);
+      const rejected = await submit(first).expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(a.body.id);
+      expect(rejected.text).not.toContain(b.body.id);
+    }
+    await submit(second).expect(201, b.body);
+    expect(await footprint(route)).toEqual(before);
+  });
+
   it('a failed inspection announces its failure once, however often the form is replayed', async () => {
     const route = ROUTES[1]!;
     const assetId = await machine();
@@ -709,8 +859,9 @@ describe('attaching a document: whose it is is asked of document-service first',
   const refs = async (assetId: string) =>
     (
       await prisma.client.$queryRawUnsafe<{ document_id: string }[]>(
-        `SELECT document_id FROM asset_document_ref WHERE asset_id = $1`,
+        `SELECT document_id FROM asset_document_ref WHERE asset_id = $1 AND organization_id = $2`,
         assetId,
+        org.a,
       )
     ).map((row) => row.document_id);
 
@@ -718,8 +869,9 @@ describe('attaching a document: whose it is is asked of document-service first',
     (
       await prisma.client.$queryRawUnsafe<{ n: number }[]>(
         `SELECT count(*)::int AS n FROM outbox_message
-         WHERE aggregate_id = $1 AND event_name = 'ASSET_DOCUMENT_ATTACHED'`,
+         WHERE aggregate_id = $1 AND organization_id = $2 AND event_name = 'ASSET_DOCUMENT_ATTACHED'`,
         assetId,
+        org.a,
       )
     )[0]!.n;
 
@@ -820,20 +972,64 @@ describe('attaching a document: whose it is is asked of document-service first',
     expect(await refs(assetId)).toEqual([documentId]);
   });
 
-  it('does not ask again to replay: the stored answer is the original one, nothing more is attached', async () => {
+  it('binds identical attachments to separate keys even if their response IDs are swapped', async () => {
+    const assetId = await machine();
+    const documentId = `DOC_${ulid()}`;
+    documents.ownedBy(documentId, org.a);
+    const first = key();
+    const second = key();
+    const a = await attach(assetId, documentId, first).expect(201);
+    const b = await attach(assetId, documentId, second).expect(201);
+    expect(a.body.id).not.toBe(b.body.id);
+    expect(b.body).toEqual({ ...a.body, id: b.body.id });
+    await attach(assetId, documentId, first).expect(201, a.body);
+    await attach(assetId, documentId, second).expect(201, b.body);
+
+    for (const [k, responseBody] of [
+      [first, b.body],
+      [second, a.body],
+    ] as const) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: ATTACH_DOCUMENT_ENDPOINT,
+            key: k,
+            state: 'COMPLETED',
+          },
+          data: { responseBody },
+        }),
+      );
+      expect(changed.count).toBe(1);
+    }
+    for (const k of [first, second]) {
+      const rejected = await attach(assetId, documentId, k).expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(a.body.id);
+      expect(rejected.text).not.toContain(b.body.id);
+    }
+    expect(await attachedEvents(assetId)).toBe(2);
+    expect(await refs(assetId)).toEqual([documentId, documentId]);
+  });
+
+  it('requires current document access for replay and preserves the completed key across an outage', async () => {
     const assetId = await machine();
     const documentId = `DOC_${ulid()}`;
     documents.ownedBy(documentId, org.a);
     const k = key();
 
     const first = await attach(assetId, documentId, k);
-    const askedBefore = documents.asked.length;
-    documents.unavailable(); // even with the service down, a replay is the stored 201
+    expect(first.status).toBe(201);
+    documents.unavailable();
+    const down = await attach(assetId, documentId, k);
+    expect(down.status).toBe(503);
+    expect(down.text).not.toContain(first.body.id);
+    documents.unavailable(false);
     const second = await attach(assetId, documentId, k);
 
     expect(second.status).toBe(201);
     expect(second.body).toEqual(first.body);
-    expect(documents.asked.length).toBe(askedBefore);
+    expect(await attachedEvents(assetId)).toBe(1);
     expect(await refs(assetId)).toEqual([documentId]);
   });
 });

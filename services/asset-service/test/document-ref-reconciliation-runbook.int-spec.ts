@@ -449,7 +449,10 @@ describe('runbook: asset document reference reconciliation (#234 round 2)', () =
     await legacyCarry(assetId, org.b);
     refsOfAsset.set(refA, assetId);
     // … and B, before the runbook ran, put the asset into service with it: the marker is B's.
-    const insurance = new InsuranceService(repository, assets, 30);
+    const insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
     await asActor(manager(org.b), () =>
       insurance.recordPolicy(assetId, {
         policyNumber: `POL-${ulid().slice(-8)}`,

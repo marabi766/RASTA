@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
 
 import {
@@ -160,13 +161,13 @@ export function TransactionDetailScreen({
             <Identifier>{t.id}</Identifier>
           </Row>
           <Row term="پرداخت‌کننده">
-            <Identifier>{t.organizationId}</Identifier>
+            <OrganizationReference id={t.organizationId} />
           </Row>
           <Row term="دریافت‌کننده">
             {t.counterpartyOrganizationId === null ? (
               'ثبت نشده'
             ) : (
-              <Identifier>{t.counterpartyOrganizationId}</Identifier>
+              <OrganizationReference id={t.counterpartyOrganizationId} />
             )}
           </Row>
           {t.sourceType !== null || t.sourceReference !== null ? (

@@ -33,7 +33,12 @@ const SUBMISSION = 'sub_AAAAAAAAAAAAAAAAAAAA';
 const ASSET = 'AST_01J00000000000000000000000';
 /** Opaque to the form: it renders the token the page signed and nothing else of it. */
 const BASELINE = 'eyJzaWduZWQiOiJieS10aGUtcGFnZSJ9.sig';
-const IDENTITY = { assetId: ASSET, csrfToken: CSRF, submissionId: SUBMISSION, baseline: BASELINE };
+const IDENTITY = {
+  assetId: ASSET,
+  csrfToken: CSRF,
+  submissionId: SUBMISSION,
+  baseline: BASELINE,
+};
 
 /** Physical-direction utilities that would break the right-to-left layout. */
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
@@ -95,7 +100,10 @@ describe.each(FORMS)('$name', (form) => {
   it('requires what the service requires', () => {
     const { container } = form.render();
     for (const name of form.fields) {
-      expect(container.querySelector(`[name="${name}"]`)).toBeRequired();
+      expect(
+        container.querySelector(`[data-jalali-for="${name}"]`) ??
+          container.querySelector(`[name="${name}"]`),
+      ).toBeRequired();
     }
   });
 
@@ -181,8 +189,14 @@ describe('the policy form', () => {
 
   it('takes the two dates as calendar days, and says what the end date means', () => {
     const { container } = render(<RecordPolicyForm {...IDENTITY} />);
-    expect(container.querySelector('input[name="validFrom"]')).toHaveAttribute('type', 'date');
-    expect(container.querySelector('input[name="validTo"]')).toHaveAttribute('type', 'date');
+    expect(container.querySelector('input[data-jalali-for="validFrom"]')).toHaveAttribute(
+      'type',
+      'text',
+    );
+    expect(container.querySelector('input[data-jalali-for="validTo"]')).toHaveAttribute(
+      'type',
+      'text',
+    );
     expect(screen.getByText(/از آغاز این روز دیگر معتبر شمرده نمی‌شود/)).toBeInTheDocument();
   });
 
@@ -255,7 +269,9 @@ describe('the inspection form', () => {
         result: 'FAILED',
         notes: 'لنت',
       },
-      fieldErrors: { validTo: 'تاریخ پایان اعتبار باید پس از تاریخ معاینه باشد' },
+      fieldErrors: {
+        validTo: 'تاریخ پایان اعتبار باید پس از تاریخ معاینه باشد',
+      },
       message: null,
     });
     const { container } = render(<RecordInspectionForm {...IDENTITY} />);

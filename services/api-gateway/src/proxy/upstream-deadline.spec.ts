@@ -10,6 +10,7 @@ import {
 } from '@rasta/nest-common';
 import { loadGatewayEnv, type GatewayEnv } from '../config/env';
 import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
+import { testGatewaySource, testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { ProxyService, proxyOptionsOf } from './proxy.service';
 import type { RateLimiter, RateLimitRule } from './rate-limiter';
@@ -37,17 +38,7 @@ const BOUNDED_TENDER_DEADLINE_MS = 5_000;
 /** Late for every route but the two tender routes. */
 const SLOW_UPSTREAM_MS = 1_200;
 
-const BASE_ENV: NodeJS.ProcessEnv = {
-  ...Object.fromEntries(
-    SERVICE_NAMES.map((name) => [`${name.toUpperCase()}_SERVICE_URL`, 'http://unused:3000']),
-  ),
-  REDIS_URL: 'redis://localhost:6379',
-  OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
-  OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
-  OIDC_AUDIENCE: 'rasta-api',
-  INTERNAL_TOKEN_SECRET: 'a_secret_that_is_at_least_thirty_two_chars',
-  NODE_ENV: 'test',
-};
+const BASE_ENV = testGatewaySource();
 
 const userContext: RequestContext = {
   correlationId: 'req-sample-correlation',
@@ -109,7 +100,13 @@ async function startGateway(upstream: Upstream, env: GatewayEnv) {
     new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300),
     proxyOptionsOf(env),
   );
-  const controller = new GatewayController(proxy, allowingLimiter, env, RevocationGate.off());
+  const controller = new GatewayController(
+    proxy,
+    allowingLimiter,
+    env,
+    RevocationGate.off(),
+    testProfile,
+  );
 
   const app = new ExpressAdapter().getInstance();
   app.all(/^\/v1\/.*/, (req: never, res: never) => {

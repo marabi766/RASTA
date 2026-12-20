@@ -1,9 +1,11 @@
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 
-import type { DisputeTarget } from '@/lib/transaction-dispute-fields';
+import type { DisputeParties, DisputeTarget } from '@/lib/transaction-dispute-fields';
 import type { DisputeSubmission, ReplayStamp } from '@/lib/unresolved-dispute';
 
 import { webServerEnv, type WebServerEnv } from './env';
+import { provinceProfile, transactionScope } from './province';
 import { signPayload, verifyPayload } from './signed-payload';
 import type { WebSession } from './session';
 import { mintSubmissionId } from './submission';
@@ -59,7 +61,11 @@ import { mintSubmissionId } from './submission';
  * whoever holds it (nothing secret in it), not a credential for anything.
  */
 
-const PURPOSE = 'dispute-replay';
+// Only the checked detail page mints forms. Reject older forms if the deployment
+// or its financial scope changes, without another read inside the replay window.
+function replayPurpose(): string {
+  return JSON.stringify(['dispute-replay', provinceProfile().provinceId, transactionScope()]);
+}
 
 const replaySchema = z.object({
   transactionId: z.string().min(1).max(200),
@@ -70,11 +76,24 @@ const replaySchema = z.object({
   until: z.number().int(),
   /** The dispute a resolution decides; absent or null when it decides none. */
   disputeId: z.string().min(1).max(64).nullable().optional(),
+  /** Older stamps can retry under their original key but cannot prove the parties. */
+  partyTag: z.string().min(1).optional(),
 });
 
-/** A transaction id alone is a target that decides no dispute. */
-const targetOf = (target: DisputeTarget | string): DisputeTarget =>
-  typeof target === 'string' ? { transactionId: target, disputeId: null } : target;
+/** Bind both parties in order, without exposing their ids in the browser's readable stamp. */
+export function disputePartyTag(submissionId: string, parties: DisputeParties): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        replayPurpose(),
+        'parties',
+        submissionId,
+        parties.organizationId,
+        parties.counterpartyOrganizationId,
+      ]),
+    )
+    .digest('base64url');
+}
 
 type ReplayEnv = Pick<
   WebServerEnv,
@@ -94,7 +113,10 @@ export function mintReplayStamp(
   now: number = Date.now(),
   env: ReplayEnv = webServerEnv(),
 ): ReplayStamp {
-  const { transactionId, disputeId } = targetOf(target);
+  const { transactionId, disputeId, partyTag } =
+    typeof target === 'string'
+      ? { transactionId: target, disputeId: null, partyTag: undefined }
+      : { ...target, partyTag: disputePartyTag(submissionId, target.parties) };
   const window = replayWindowSeconds(env);
   // The same instant `signPayload` signs as its expiry. Advisory in the
   // browser; the action decides from the signed expiry itself.
@@ -102,8 +124,8 @@ export function mintReplayStamp(
   return {
     token: signPayload(
       session,
-      PURPOSE,
-      { transactionId, submissionId, issuedAt: now, until, disputeId },
+      replayPurpose(),
+      { transactionId, submissionId, issuedAt: now, until, disputeId, partyTag },
       window,
       now,
     ),
@@ -114,7 +136,7 @@ export function mintReplayStamp(
 /** A fresh submission id for a dispute form on the target, with its stamp. */
 export function mintDisputeSubmission(
   session: WebSession,
-  target: DisputeTarget | string,
+  target: DisputeTarget,
   now: number = Date.now(),
 ): DisputeSubmission {
   const id = mintSubmissionId(session);
@@ -124,6 +146,7 @@ export function mintDisputeSubmission(
 /** A stamp the action verified, with the dispute it binds the request to. */
 export interface VerifiedReplayStamp extends ReplayStamp {
   readonly disputeId: string | null;
+  readonly partyTag: string | undefined;
 }
 
 /**
@@ -142,7 +165,7 @@ export function verifyReplayStamp(
   now: number = Date.now(),
   env: ReplayEnv = webServerEnv(),
 ): VerifiedReplayStamp | null {
-  const payload = verifyPayload(session, PURPOSE, token, replaySchema, now);
+  const payload = verifyPayload(session, replayPurpose(), token, replaySchema, now);
   if (
     payload === null ||
     payload.transactionId !== transactionId ||
@@ -153,5 +176,10 @@ export function verifyReplayStamp(
   }
   const current = payload.issuedAt + replayWindowSeconds(env) * 1000;
   if (now > current) return null;
-  return { token, until: Math.min(payload.until, current), disputeId: payload.disputeId ?? null };
+  return {
+    token,
+    until: Math.min(payload.until, current),
+    disputeId: payload.disputeId ?? null,
+    partyTag: payload.partyTag,
+  };
 }

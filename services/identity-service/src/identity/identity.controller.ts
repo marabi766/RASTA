@@ -9,7 +9,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiOperation, ApiSecurity, ApiTags } from '@nestjs/swagger';
+import { ApiOperation, ApiParam, ApiSecurity, ApiTags } from '@nestjs/swagger';
 import { AllowService, AuditorSelfService, Public, Roles, zodPipe } from '@rasta/nest-common';
 import {
   IdentityService,
@@ -21,6 +21,10 @@ import {
   approveRegistrationSchema,
   createMembershipSchema,
   createUserSchema,
+  directoryParams,
+  directoryQuery,
+  type DirectoryQuery,
+  type OrganizationDirectoryView,
   listRegistrationRequestsQuerySchema,
   listUsersQuerySchema,
   membershipWindowQuerySchema,
@@ -62,6 +66,17 @@ export const INTERNAL_TOKEN_SCHEME = 'internalToken';
 @Controller({ path: 'users', version: '1' })
 export class UserController {
   constructor(private readonly identity: IdentityService) {}
+
+  @Get('organization-directory/:id')
+  @Roles('SYSTEM_ADMIN')
+  @ApiOperation({ summary: 'List active members and pending applicants of one organization' })
+  @ApiParam({ name: 'id', type: String, description: 'Organization ID' })
+  directory(
+    @Param(zodPipe(directoryParams)) params: { id: string },
+    @Query(zodPipe(directoryQuery)) query: DirectoryQuery,
+  ): Promise<OrganizationDirectoryView> {
+    return this.identity.organizationDirectory(params.id, query);
+  }
 
   @Get('me')
   @AuditorSelfService('the caller reads their own profile and memberships')

@@ -1,0 +1,354 @@
+'use client';
+
+import { digitsToBigInt, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { useActionState, useId, useState, type ReactElement } from 'react';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { CatalogueChoice } from '@/server/marketplace';
+import type { SellerOffer } from '@/server/seller-offers';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import { submitSellerOffer, type OfferState } from './actions';
+
+// Mirror seller-offers' declaration fields. Restored stock can exceed this limit.
+const MAX_DECLARED_QUANTITY = 10_000_000;
+const MAX_PRICE_DIGITS = 30;
+
+function declaredQuantity(raw: string, saved?: number): number | null {
+  const digits = toLatinDigits(raw.trim());
+  if (saved !== undefined && digits === String(saved)) return saved;
+  if (!/^\d{1,8}$/.test(digits)) return null;
+  const count = Number(digits);
+  return count <= MAX_DECLARED_QUANTITY ? count : null;
+}
+
+function quantityLabel(count: number): string {
+  return toPersianDigits(groupDigits(String(count)));
+}
+
+function orderGuidance(
+  values: { availableQuantity: string; minimumQuantity: string; unitPriceMinor: string },
+  offer: SellerOffer | null,
+): string | null {
+  const minimum = offer?.minimumQuantity ?? declaredQuantity(values.minimumQuantity);
+  if (!minimum) return null;
+  const stock = declaredQuantity(values.availableQuantity, offer?.availableQuantity);
+  const rawPrice = toLatinDigits(values.unitPriceMinor.trim());
+  const price = rawPrice.length <= MAX_PRICE_DIGITS ? digitsToBigInt(rawPrice) : undefined;
+  const limit = PLACE_ORDER_LIMITS.quantity.max;
+  const issues: string[] = [];
+  if (stock !== null && stock < minimum) {
+    issues.push(`برای حداقل سفارش، ${quantityLabel(minimum - stock)} عدد کم دارید.`);
+  }
+  if (minimum > limit) {
+    issues.push(`حداقل سفارش از سقف ${quantityLabel(limit)} عدد در هر سفارش بیشتر است.`);
+  }
+  if (price === 0n) issues.push('قیمت واحد باید بیشتر از صفر باشد.');
+  if (price !== undefined && price * BigInt(minimum) > MAX_AMOUNT_MINOR) {
+    issues.push('مبلغ حداقل سفارش از سقف مجاز بیشتر است. قیمت واحد را کاهش دهید.');
+  }
+  if (issues.length) return issues.join(' ');
+  if (stock === null || !price) return null;
+
+  const available = Math.min(stock, limit);
+  const affordable = MAX_AMOUNT_MINOR / price;
+  const maximum = affordable < BigInt(available) ? Number(affordable) : available;
+  const range =
+    minimum === maximum
+      ? `فقط ${quantityLabel(minimum)}`
+      : `از ${quantityLabel(minimum)} تا ${quantityLabel(maximum)}`;
+  return `با این شرایط، تعداد مجاز در هر سفارش ${range} عدد است.`;
+}
+
+function feedback(state: OfferState): string | null {
+  switch (state.kind) {
+    case 'IDLE':
+      return null;
+    case 'UNCHANGED':
+      return 'برای ذخیره، قیمت، موجودی، زمان تأمین یا وضعیت انتشار را تغییر دهید.';
+    case 'INVALID':
+      return 'کالا یا خدمت و مقادیر را بررسی کنید. قیمت، تعداد و زمان تأمین باید عدد صحیح و بدون جداکننده باشند.';
+    case 'FORBIDDEN':
+      return 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
+    case 'STALE':
+      return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. صفحه را تازه کنید و پیش از ثبت دوباره، موجودی، قیمت و زمان تأمین را بررسی کنید.';
+    case 'REFUSED':
+      return state.reason === 'CSRF'
+        ? 'صفحه را تازه کنید و دوباره تلاش کنید.'
+        : SESSION_REFUSAL_MESSAGES[state.reason];
+    case 'UNAVAILABLE':
+      return 'ارسال ممکن نشد. کمی بعد دوباره تلاش کنید.';
+    case 'UNCONFIRMED':
+      return 'نتیجهٔ ثبت مشخص نیست. فقط همین درخواست را دوباره بفرستید. پیش از ساخت پیشنهاد تازه، فهرست را بررسی کنید.';
+  }
+}
+
+interface Props {
+  csrfToken: string;
+  submissionId: string;
+  stamp: string;
+  offer: SellerOffer | null;
+  products?: readonly CatalogueChoice[];
+}
+
+export function OfferForm({
+  csrfToken,
+  submissionId,
+  stamp,
+  offer,
+  products = [],
+}: Props): ReactElement {
+  const [state, action, pending] = useActionState(submitSellerOffer, { kind: 'IDLE' });
+  const choiceId = useId();
+  const [productId, setProductId] = useState('');
+  const [values, setValues] = useState({
+    unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
+    availableQuantity: toPersianDigits(offer ? String(offer.availableQuantity) : ''),
+    minimumQuantity: '۱',
+    leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
+  });
+  const visibilityId = useId();
+  const receiptId = useId();
+  const receiptLabel = 'افزودن کالای دریافتی به موجودی';
+  // Only the absolute quantity belongs in the signed edit. Recompute it from
+  // the same snapshot on every keystroke, including after an uncertain save.
+  const [received, setReceived] = useState<string | null>(null);
+  const receiving = offer !== null && received !== null;
+  const units = receiving ? declaredQuantity(received) : null;
+  const total =
+    receiving && units && units <= MAX_DECLARED_QUANTITY - offer.availableQuantity
+      ? offer.availableQuantity + units
+      : null;
+  const quantityEdited =
+    offer !== null &&
+    toLatinDigits(values.availableQuantity.trim()) !== String(offer.availableQuantity);
+  const visibilityLabel =
+    offer?.status === 'DRAFT'
+      ? 'انتشار پیش‌نویس برای خریداران'
+      : 'توقف انتشار و بازگرداندن پیشنهاد به پیش‌نویس';
+  const [changeVisibility, setChangeVisibility] = useState(false);
+  const publish = changeVisibility && offer?.status === 'DRAFT';
+  const withdraw = changeVisibility && offer?.status === 'PUBLISHED';
+  const hasPublishedEdits =
+    offer?.status === 'PUBLISHED' &&
+    (toLatinDigits(values.unitPriceMinor.trim()) !== offer.unitPriceMinor ||
+      quantityEdited ||
+      receiving ||
+      toLatinDigits(values.leadTimeDays.trim()) !== String(offer.leadTimeDays));
+  const retry = state.kind === 'UNCONFIRMED';
+  const retryPublish = retry && typeof state.publish === 'boolean' ? state.publish : undefined;
+  const stale = offer !== null && state.kind === 'STALE';
+  const locked = pending || retry || stale;
+  const message = feedback(state);
+  function field(name: keyof typeof values, label: string, hint?: string): ReactElement {
+    return (
+      <Field label={label} hint={hint} required>
+        {(control) => (
+          <input
+            {...control}
+            name={name}
+            dir="ltr"
+            required
+            disabled={withdraw}
+            readOnly={locked}
+            inputMode="numeric"
+            className={controlClassName}
+            value={values[name]}
+            onChange={(event) => setValues({ ...values, [name]: event.target.value })}
+          />
+        )}
+      </Field>
+    );
+  }
+  return (
+    <form
+      action={action}
+      aria-busy={pending}
+      className="grid gap-3 py-3"
+      // Action resets can clear the checkbox while the signed edit is still pending confirmation.
+      onReset={offer ? (event) => event.preventDefault() : undefined}
+    >
+      <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
+      <input type="hidden" name={BASELINE_FIELD} value={stamp} />
+      {!offer && (
+        <fieldset disabled={locked} className="grid min-w-0 gap-2">
+          <legend className="mb-2 font-medium">کالا یا خدمت را با بررسی کد آن انتخاب کنید</legend>
+          {products.map((product) => (
+            <label
+              key={product.id}
+              htmlFor={`${choiceId}-option-${product.id}`}
+              className="flex items-center gap-3 rounded-lg border border-border p-3 has-checked:bg-surface-sunken"
+            >
+              <input
+                id={`${choiceId}-option-${product.id}`}
+                type="radio"
+                aria-labelledby={`${choiceId}-text-${product.id}`}
+                name="productId"
+                value={product.id}
+                required
+                checked={productId === product.id}
+                onChange={() => setProductId(product.id)}
+              />
+              <span
+                id={`${choiceId}-text-${product.id}`}
+                className="grid min-w-0 gap-1 wrap-anywhere"
+              >
+                <span>
+                  نام <IsolatedText>{product.name}</IsolatedText>
+                </span>
+                <span className="text-sm text-content-muted">
+                  کد <Identifier>{product.sku}</Identifier> ·{' '}
+                  <IsolatedText>{product.category}</IsolatedText> · واحد{' '}
+                  <IsolatedText>{product.unit}</IsolatedText> · شناسه{' '}
+                  <Identifier>{product.id}</Identifier>
+                </span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {!offer && locked && <input type="hidden" name="productId" value={productId} />}
+      <div className={offer ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-3'}>
+        {field('unitPriceMinor', 'قیمت واحد (ریال)', 'عدد صحیح بدون جداکننده')}
+        {offer && offer.availableQuantity < MAX_DECLARED_QUANTITY && (
+          <label htmlFor={receiptId} className="flex items-center gap-2">
+            <input
+              id={receiptId}
+              aria-label={receiptLabel}
+              type="checkbox"
+              checked={receiving}
+              disabled={locked || withdraw || quantityEdited}
+              onChange={(event) => setReceived(event.target.checked ? '' : null)}
+            />
+            {receiptLabel}
+          </label>
+        )}
+        {receiving ? (
+          <Field
+            label="تعداد دریافتی"
+            hint={`موجودی فعلی ${quantityLabel(offer.availableQuantity)} عدد است. پس از بررسی موجودی جدید، تغییرات را ذخیره کنید.`}
+            required
+            error={
+              received !== '' && total === null
+                ? `عدد صحیحی از ۱ تا ${quantityLabel(MAX_DECLARED_QUANTITY - offer.availableQuantity)} بدون جداکننده وارد کنید.`
+                : undefined
+            }
+          >
+            {(control) => (
+              <input
+                {...control}
+                dir="ltr"
+                required
+                readOnly={locked}
+                inputMode="numeric"
+                className={controlClassName}
+                value={received}
+                onChange={(event) => setReceived(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') event.preventDefault();
+                }}
+              />
+            )}
+          </Field>
+        ) : (
+          field(
+            'availableQuantity',
+            'موجودی اعلام‌شده',
+            'برای اعلام موجودی جدید، عددی از صفر تا ۱۰٬۰۰۰٬۰۰۰ وارد کنید.',
+          )
+        )}
+        {total !== null && <input type="hidden" name="availableQuantity" value={total} />}
+        {!offer && field('minimumQuantity', 'حداقل تعداد سفارش', 'از ۱ تا ۱۰٬۰۰۰٬۰۰۰')}
+        {field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
+      </div>
+      {offer && (
+        <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
+          <dt>حداقل تعداد سفارش</dt>
+          <dd>{quantityLabel(offer.minimumQuantity)}</dd>
+        </dl>
+      )}
+      <p
+        role="status"
+        aria-label="راهنمای تعداد سفارش"
+        className="text-sm text-content-muted empty:sr-only"
+      >
+        {total !== null && `موجودی پس از دریافت ${quantityLabel(total)} عدد خواهد بود. `}
+        {!withdraw && !receiving && orderGuidance(values, offer)}
+        {total !== null && orderGuidance({ ...values, availableQuantity: String(total) }, offer)}
+      </p>
+      {(offer?.status === 'DRAFT' || offer?.status === 'PUBLISHED') && (
+        <label htmlFor={visibilityId} className="flex items-center gap-2">
+          <input
+            id={visibilityId}
+            aria-label={visibilityLabel}
+            type="checkbox"
+            checked={changeVisibility}
+            disabled={locked || hasPublishedEdits}
+            onChange={(event) => setChangeVisibility(event.target.checked)}
+          />
+          {visibilityLabel}
+          {publish && <input type="hidden" name="publish" value="yes" />}
+          {withdraw && <input type="hidden" name="withdraw" value="yes" />}
+        </label>
+      )}
+      {(hasPublishedEdits || withdraw) && (
+        <p className="text-sm text-content-muted">
+          {withdraw
+            ? 'تا انتشار دوباره، خریداران این پیشنهاد را نمی‌بینند و نمی‌توانند آن را سفارش دهند. شرایط پیشنهاد حفظ می‌شود.'
+            : 'برای توقف انتشار، ابتدا تغییرات را ذخیره کنید یا مقادیر قبلی را برگردانید.'}
+        </p>
+      )}
+      {!offer && retryPublish !== undefined && (
+        <>
+          <input type="hidden" name="publish" value={retryPublish ? 'yes' : 'no'} />
+          <p>{retryPublish ? 'درخواست انتشار پیشنهاد' : 'درخواست ذخیرهٔ پیش‌نویس'}</p>
+        </>
+      )}
+      {message && (
+        <Alert tone="warning" title={retry ? 'در انتظار تأیید' : 'بررسی پیشنهاد'}>
+          {message}
+        </Alert>
+      )}
+      {!offer && !retry ? (
+        <div className="flex flex-wrap gap-2">
+          {/* Implicit submission with Enter must never publish an offer. */}
+          <Button
+            type="submit"
+            tone="secondary"
+            name="publish"
+            value="no"
+            disabled={pending || !productId}
+          >
+            ذخیره پیش‌نویس
+          </Button>
+          <Button type="submit" name="publish" value="yes" disabled={pending || !productId}>
+            ثبت و انتشار پیشنهاد
+          </Button>
+        </div>
+      ) : (
+        <Button
+          className="justify-self-start"
+          type="submit"
+          disabled={
+            pending ||
+            stale ||
+            (receiving && total === null) ||
+            (!offer && (!productId || retryPublish === undefined))
+          }
+        >
+          {pending
+            ? 'در حال ارسال…'
+            : retry
+              ? 'تلاش دوباره با همین مقادیر'
+              : withdraw
+                ? 'توقف انتشار'
+                : publish
+                  ? 'ذخیره و انتشار'
+                  : 'ذخیره تغییرات'}
+        </Button>
+      )}
+    </form>
+  );
+}

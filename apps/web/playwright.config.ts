@@ -37,8 +37,16 @@ const LAYOUT_SPEC = /mobile-layout\.spec\.ts$/;
  * the rule can be tested without loading Playwright.
  */
 const ci = Boolean(process.env.CI);
+// Whole suites with top-level live-service guards must be excluded before import.
+const provincial = process.env.RASTA_PROVINCIAL_E2E === 'true';
+const fullStackOnly = provincial
+  ? [
+      /(?:^|[/\\])(?:contract-commands|contract-statements|driver-membership|maintenance|usage|project-needs|tender-bids|tender-owner|tender-evaluation)\.spec\.ts$/,
+    ]
+  : [];
 
 export default defineConfig({
+  ...(provincial ? { grepInvert: /@full-stack/ } : {}),
   testDir: './e2e',
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
@@ -56,7 +64,11 @@ export default defineConfig({
     timezoneId: 'Asia/Tehran',
   },
   projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] }, testIgnore: LAYOUT_SPEC },
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+      testIgnore: [LAYOUT_SPEC, ...fullStackOnly],
+    },
     {
       // Populated pages at explicit 360, 390 and 1280 px widths, with no live
       // stack (see LAYOUT_SPEC). The viewport is set by the spec itself.
@@ -88,6 +100,7 @@ export default defineConfig({
       name: 'mobile',
       use: { ...devices['Pixel 5'] },
       testMatch: MOBILE_SPECS,
+      testIgnore: fullStackOnly,
     },
   ],
   webServer: webServers(ci),

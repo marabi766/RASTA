@@ -1,16 +1,31 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { ID_PREFIXES, ULID_REGEX, plainText, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import {
   DEMAND_INVALID_MESSAGE,
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
+  MAX_QUANTITY,
+  PRODUCT_ID_PATTERN,
   type DemandBody,
   type DemandField,
 } from '@/lib/demand-commands';
 
+import type { DemandRecord } from './demands';
 import type { WebServerEnv } from './env';
+import { utcInstant } from './instant';
+import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResult } from './write';
+
+const MIN_REASON_LENGTH = 8;
+const MAX_REASON_LENGTH = 500;
+export const demandReasonSchema = plainText().refine((value) => {
+  const length = Array.from(value).length;
+  return !value.includes('\0') && length >= MIN_REASON_LENGTH && length <= MAX_REASON_LENGTH;
+});
 
 /**
  * Submitting a demand through the gateway (EXP-004, COM-007;
@@ -32,8 +47,16 @@ import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResu
  * (PR-830 r1 F2). The portal's margin stays as a second guard.
  */
 
-/** Never on the buyer side, whatever the configuration says (procurement-service `access.ts`). */
+/** Never on either side, whatever the configuration says (procurement-service `access.ts`). */
 const REFUSED_ROLES: readonly string[] = ['AUDITOR', 'SYSTEM_ADMIN'];
+
+export function hasProcurementRole(
+  roles: readonly string[] | null,
+  grants: readonly string[],
+): boolean {
+  if (roles === null || roles.some((role) => REFUSED_ROLES.includes(role))) return false;
+  return roles.some((role) => grants.includes(role));
+}
 
 /**
  * Whether the demand screens and form are worth drawing: a role
@@ -46,8 +69,7 @@ export function canUseDemands(
   roles: readonly string[] | null,
   env: Pick<WebServerEnv, 'WEB_PROCUREMENT_DEMAND_ROLES'>,
 ): boolean {
-  if (roles === null || roles.some((role) => REFUSED_ROLES.includes(role))) return false;
-  return roles.some((role) => env.WEB_PROCUREMENT_DEMAND_ROLES.includes(role));
+  return hasProcurementRole(roles, env.WEB_PROCUREMENT_DEMAND_ROLES);
 }
 
 export const DEMAND_FIELD_MAPPING: FieldMapping<DemandField> = {
@@ -73,8 +95,65 @@ export function provenUnwritten(status: number, code: string | undefined): boole
   return isProvenRefusal(status, code);
 }
 
-const answerSchema = z.object({ id: z.string().min(1) });
-export type WrittenDemand = z.infer<typeof answerSchema>;
+// A replay returns the original creation snapshot, even after a later withdrawal.
+// Only a matching snapshot may release the submission key.
+const AGGREGATION_PREFIX = 'AGG_';
+export const demandReceiptTag = z.string().regex(/^[0-9a-f]{64}$/);
+
+const creationSchema = z.strictObject({
+  id: prefixedIdSchema(ID_PREFIXES.demandRequest),
+  organizationId: z.string(),
+  productId: z.string().regex(PRODUCT_ID_PATTERN),
+  quantity: z.number().int().min(1).max(MAX_QUANTITY),
+  note: z.string().nullable(),
+  aggregationId: z
+    .string()
+    .startsWith(AGGREGATION_PREFIX)
+    .refine((id) => ULID_REGEX.test(id.slice(AGGREGATION_PREFIX.length))),
+  status: z.literal('SUBMITTED'),
+  submittedAt: utcInstant,
+  withdrawnAt: z.null(),
+  withdrawReason: z.null(),
+  version: z.literal(1),
+  receiptTag: demandReceiptTag,
+});
+
+// Mirror procurement's demand/receipt-tag.ts. A replay uses the current bearer
+// and the original submission key, even when the buyer has refreshed the token.
+export function matchesDemandReceipt(
+  session: WebSession,
+  submissionId: string,
+  view: DemandRecord & { receiptTag: string },
+  withdrawal?: { id: string; expectedVersion: number; reason: string },
+): boolean {
+  const actor = tokenPerson(session.accessToken);
+  if (!actor?.platformUser || !actor.actorId || !session.subject) return false;
+  const key = createHmac('sha256', session.accessToken)
+    .update(withdrawal ? 'demand-withdrawal-receipt:v1' : 'demand-submission-receipt:v1')
+    .digest();
+  const tuple = [
+    actor.actorId,
+    session.subject,
+    view.organizationId,
+    submissionId,
+    ...(withdrawal ? [withdrawal.id, withdrawal.expectedVersion, withdrawal.reason] : []),
+    view.id,
+    view.productId,
+    view.quantity,
+    view.note,
+    view.aggregationId,
+    view.status,
+    view.submittedAt,
+    view.withdrawnAt,
+    view.withdrawReason,
+    view.version,
+  ];
+  const expected = createHmac('sha256', key).update(JSON.stringify(tuple)).digest();
+  const received = Buffer.from(view.receiptTag, 'hex');
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+export type WrittenDemand = Pick<z.infer<typeof creationSchema>, 'id'>;
 
 export const submitDemand = (
   session: WebSession,
@@ -88,7 +167,16 @@ export const submitDemand = (
     body,
     submissionId,
     replayDeadline,
-    schema: answerSchema,
+    schema: creationSchema
+      .refine(
+        (view) =>
+          view.organizationId === actingOrganizationId(session) &&
+          view.productId === body.productId &&
+          view.quantity === body.quantity &&
+          view.note === (body.note ?? null) &&
+          matchesDemandReceipt(session, submissionId, view),
+      )
+      .transform(({ id }) => ({ id })),
     mapping: DEMAND_FIELD_MAPPING,
     fetchImpl,
   });

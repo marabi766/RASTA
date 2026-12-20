@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { parsableUrl, legacyParse } from '@rasta/contracts';
 
+import { isTenantRole } from './realm-roles';
 import {
   MAX_BOOTABLE_CONSTRUCTION_RETENTION_HOURS,
   MAX_REPLAY_MARGIN_SECONDS,
@@ -253,8 +254,8 @@ const schema = z.object({
    *
    * These **mirror** inventory-service's `INVENTORY_OPERATOR_ROLES` and
    * `INVENTORY_READER_ROLES` (both default `ORGANIZATION_ADMIN`, Q-103) and
-   * must be changed together with them. They decide only whether a link is
-   * drawn; the service still decides who may read. The service refuses
+   * must be changed together with them. They gate warehouse reads and origin
+   * shipment visibility in the portal. The service independently refuses
    * `AUDITOR` and `SYSTEM_ADMIN` whatever the configuration says and refuses to
    * start naming either, so the portal does the same.
    */
@@ -501,6 +502,23 @@ const schema = z.object({
     'PROCUREMENT_USER,ORGANIZATION_ADMIN',
     [PLATFORM_ROLE],
   ),
+  // Mirror PROCUREMENT_AGGREGATION_SETTING_ROLES. Demand roles also have read access.
+  WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: roleList(
+    'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES',
+    'ORGANIZATION_ADMIN',
+    [PLATFORM_ROLE],
+  ).refine((roles) => roles.length > 0 && roles.every(isTenantRole), {
+    message: 'Expected a non-empty list of known tenant roles',
+  }),
+  // Mirror the procurement service's buyer and invited-supplier list grants.
+  WEB_PROCUREMENT_RFQ_ISSUER_ROLES: roleList(
+    'WEB_PROCUREMENT_RFQ_ISSUER_ROLES',
+    'ORGANIZATION_ADMIN',
+    [PLATFORM_ROLE],
+  ),
+  WEB_PROCUREMENT_SUPPLIER_ROLES: roleList('WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER', [
+    PLATFORM_ROLE,
+  ]),
 
   /**
    * How long, in hours, procurement-service answers a demand command re-sent

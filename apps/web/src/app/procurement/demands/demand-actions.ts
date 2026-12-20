@@ -1,10 +1,11 @@
 'use server';
 
-import { redirect } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 
 import { currentSession } from '@/server/current-session';
 import { DEMAND_SUBMIT_RELEASE } from '@/server/demand-replay';
 import { settleRelease } from '@/server/release-feedback';
+import { discoveryViews } from '@/server/rfq-capability';
 
 import { type DemandFormState } from './demand-form-state';
 import { runSubmitDemand } from './demand-runner';
@@ -33,6 +34,8 @@ export async function releaseUnresolvedDemand(form: FormData): Promise<void> {
   const back = '/procurement/demands';
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(back)}`);
+  // The token identifies the hold. Access to the demand list can lapse after it was issued.
+  if (!discoveryViews(session).includes('aggregations')) notFound();
   return settleRelease({
     session,
     form,

@@ -4,7 +4,7 @@ import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swag
 import { publishApiErrors } from '@rasta/nest-common';
 import { GatewayHealthController, GatewayMetricsController } from '../app.module';
 import { GatewayController } from '../proxy/gateway.controller';
-import { GATEWAY_ENV } from '../tokens';
+import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { ProxyService } from '../proxy/proxy.service';
 import { RateLimiter } from '../proxy/rate-limiter';
 import { RevocationGate } from '../revocation/revocation-gate';
@@ -39,6 +39,7 @@ export function buildGatewayOpenApiDocument(
   providers: [
     ...[ProxyService, RateLimiter, RevocationGate].map((provide) => ({ provide, useValue: {} })),
     { provide: GATEWAY_ENV, useValue: {} },
+    { provide: PROVINCE_PROFILE, useValue: {} },
   ],
 })
 export class DocumentationModule {}

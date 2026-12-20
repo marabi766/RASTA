@@ -16,6 +16,11 @@ import { randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
+import {
+  loadProcurementRuntimeEnv,
+  SERVICE_NAME,
+  type ProcurementRuntimeEnv,
+} from '../src/config/env';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
@@ -128,8 +133,6 @@ const decodeClaims = (token: string): TestClaims => {
 /** The shared secret for service-to-service tokens, minted per run (AGENTS.md S-01). */
 const INTERNAL_SECRET = randomBytes(24).toString('hex');
 
-const SERVICE_NAME = 'procurement-service';
-
 export function internalToken(callerService: string, organizationId?: string): Promise<string> {
   return mintTestInternalToken(
     { secret: INTERNAL_SECRET, issuer: 'rasta-internal', ttlSeconds: 300 },
@@ -140,26 +143,54 @@ export function internalToken(callerService: string, organizationId?: string): P
   );
 }
 
-function applyEnvironment(overrides: Record<string, string>): () => void {
-  const wanted = { ...overrides };
-  const before = new Map(Object.keys(wanted).map((name) => [name, process.env[name]]));
-  Object.assign(process.env, wanted);
-  process.env.DATABASE_URL = databaseUrl();
-  process.env.SERVICE_NAME ??= SERVICE_NAME;
-  process.env.PORT ??= '3107';
-  process.env.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
-  process.env.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
-  process.env.OIDC_AUDIENCE ??= 'rasta-api';
-  process.env.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
-  process.env.KAFKA_BROKERS ??= 'localhost:9092';
-  // Nothing built here reaches the broker, so the app may be built without this service's
-  // credential: the explicit opt-out, honoured only under NODE_ENV test (RUN-006).
-  process.env.KAFKA_ALLOW_PLAINTEXT ??= 'true';
-  return () => {
-    for (const [name, value] of before) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
+export function apiEnvironment(overrides: Record<string, string>): ProcurementRuntimeEnv {
+  const source: NodeJS.ProcessEnv = { ...process.env, ...overrides };
+  source.DATABASE_URL = databaseUrl(source);
+  source.SERVICE_NAME ??= SERVICE_NAME;
+  source.PORT ??= '3107';
+  source.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
+  source.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
+  source.OIDC_AUDIENCE ??= 'rasta-api';
+  source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
+  source.KAFKA_BROKERS ??= 'localhost:9092';
+  // Nothing built here reaches the broker. The opt-out is valid only under NODE_ENV test.
+  source.KAFKA_ALLOW_PLAINTEXT ??= 'true';
+  return loadProcurementRuntimeEnv(source);
+}
+
+/** Both HTTP harnesses must preserve platform identities, roles and tenant selection. */
+export function apiAuthOptions(startup: ProcurementRuntimeEnv): AuthGuardOptions {
+  return {
+    serviceName: SERVICE_NAME,
+    // Real: an internal token is an HS256 JWT signed with a shared secret and scoped to one
+    // target service, so the Zero Trust path (ADR-020, ADR-035) is exercised for what it is.
+    internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
+    tokenVerifier: {
+      verifyUserToken: async (token: string) => {
+        const claims = decodeClaims(token);
+        const organizationIds = [
+          ...new Set(
+            [claims.organizationId, ...(claims.organizationIds ?? [])].filter(
+              (id): id is string => typeof id === 'string' && id.length > 0,
+            ),
+          ),
+        ];
+        return {
+          sub: claims.sub,
+          rastaUserId: claims.rastaUserId,
+          issuer: startup.OIDC_ISSUER_URL,
+          organizationId: claims.organizationId,
+          organizationIds,
+          // ADR-060: every role the actor holds in each membership.
+          organizationRoles: organizationIds.flatMap((organizationId) =>
+            claims.roles.map((role) => `${organizationId}:${role}`),
+          ),
+          roles: claims.roles,
+          username: claims.username,
+          expiresAt: Date.now() + 60_000,
+        };
+      },
+    } as unknown as TokenVerifier,
   };
 }
 
@@ -169,10 +200,13 @@ export async function startApi(
   env: Record<string, string> = {},
   options: { clock?: TestClock } = {},
 ): Promise<ApiHarness> {
-  const restoreEnvironment = applyEnvironment(env);
+  const startup = apiEnvironment({
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement'] }),
+    ...env,
+  });
   const publisher = new InMemoryEventPublisher();
 
-  let builder = Test.createTestingModule({ imports: [AppModule] })
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })
     .overrideProvider(KafkaEventPublisher)
     .useValue(publisher)
     .overrideProvider(OutboxRelay)
@@ -186,62 +220,20 @@ export async function startApi(
     .overrideProvider(RfqCloseSweeper)
     .useValue(inert)
     .overrideProvider(AUTH_OPTIONS)
-    .useFactory({
-      factory: (): AuthGuardOptions => ({
-        serviceName: SERVICE_NAME,
-        // Real: an internal token is an HS256 JWT signed with a shared secret and scoped to one
-        // target service, so the Zero Trust path (ADR-020, ADR-035) is exercised for what it is.
-        internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
-        tokenVerifier: {
-          verifyUserToken: async (token: string) => {
-            const claims = decodeClaims(token);
-            const organizationIds = [
-              ...new Set(
-                [claims.organizationId, ...(claims.organizationIds ?? [])].filter(
-                  (id): id is string => typeof id === 'string' && id.length > 0,
-                ),
-              ),
-            ];
-            return {
-              sub: claims.sub,
-              rastaUserId: claims.rastaUserId,
-              issuer: process.env.OIDC_ISSUER_URL,
-              organizationId: claims.organizationId,
-              organizationIds,
-              // ADR-060: every role the actor holds in each membership.
-              organizationRoles: organizationIds.flatMap((organizationId) =>
-                claims.roles.map((role) => `${organizationId}:${role}`),
-              ),
-              roles: claims.roles,
-              username: claims.username,
-              expiresAt: Date.now() + 60_000,
-            };
-          },
-        } as unknown as TokenVerifier,
-      }),
-    });
+    .useValue(apiAuthOptions(startup));
   if (options.clock) builder = builder.overrideProvider(DatabaseClock).useValue(options.clock);
 
-  let app: INestApplication;
-  let moduleRef: Awaited<ReturnType<typeof builder.compile>>;
-  try {
-    moduleRef = await builder.compile();
-    const created = moduleRef.createNestApplication<NestExpressApplication>();
-    app = created;
-    // Same as main.ts: the suites must meet the transport limit production has.
-    useProcurementBodyParser(created);
-    // Same as main.ts: without it every `@Controller({ version: '1' })` route is mounted at a
-    // path no client uses, and the whole suite would 404.
-    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-    // Listening once, on an ephemeral port: handed a server that is not listening, supertest
-    // binds it anew for every request, and a request parked on a lock would hold the next one's
-    // close.
-    await app.listen(0, '127.0.0.1');
-  } catch (error) {
-    // A configuration refused at startup must not leak into the next suite's environment.
-    restoreEnvironment();
-    throw error;
-  }
+  const moduleRef = await builder.compile();
+  const app = moduleRef.createNestApplication<NestExpressApplication>();
+  // Same as main.ts: the suites must meet the transport limit production has.
+  useProcurementBodyParser(app);
+  // Same as main.ts: without it every `@Controller({ version: '1' })` route is mounted at a
+  // path no client uses, and the whole suite would 404.
+  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  // Listening once, on an ephemeral port: handed a server that is not listening, supertest
+  // binds it anew for every request, and a request parked on a lock would hold the next one's
+  // close.
+  await app.listen(0, '127.0.0.1');
 
   return {
     app,
@@ -272,10 +264,7 @@ export async function startApi(
         ...overrides,
       }),
     get: (token) => moduleRef.get(token),
-    close: async () => {
-      await app.close();
-      restoreEnvironment();
-    },
+    close: () => app.close(),
   };
 }
 
@@ -286,7 +275,11 @@ export const key = (): string => `key-${ulid()}`;
  * Shortcuts over the HTTP API for the suites, as one caller. Each returns the supertest response,
  * so a suite asserts the status itself.
  */
-export function client(api: ApiHarness, token: string, headers: Record<string, string> = {}) {
+export function client(
+  api: Pick<ApiHarness, 'app'>,
+  token: string,
+  headers: Record<string, string> = {},
+) {
   const http = () => request(api.app.getHttpServer());
   const withHeaders = (test: request.Test) => {
     let built = test.set('authorization', `Bearer ${token}`);
@@ -314,6 +307,13 @@ export function client(api: ApiHarness, token: string, headers: Record<string, s
     rfq: (id: string) => get(`/v1/rfqs/${id}`),
     rfqs: (query = '?side=BUYER') => get(`/v1/rfqs${query}`),
     closeRfq: (id: string, k?: string) => post(`/v1/rfqs/${id}/close`, {}, k),
+    openQuotations: (id: string, body: object, k?: string) =>
+      post(`/v1/rfqs/${id}/open-quotations`, body, k),
+    quotations: (id: string) => get(`/v1/rfqs/${id}/quotations`),
+    evaluation: (id: string) => get(`/v1/rfqs/${id}/evaluation`),
+    recordEvaluation: (id: string, body: object, k?: string) =>
+      post(`/v1/rfqs/${id}/evaluations`, body, k),
+    evaluate: (id: string, body: object, k?: string) => post(`/v1/rfqs/${id}/evaluate`, body, k),
     cancelRfq: (
       id: string,
       expectedVersion: number,

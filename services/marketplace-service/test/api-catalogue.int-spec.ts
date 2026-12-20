@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -27,16 +28,17 @@ describe('catalogue API', () => {
   let http: Server;
 
   const supplierOrg = apiTenant('CAT-SUP');
+  const suspendedOrg = apiTenant('CAT-SUSPENDED');
   const otherSupplierOrg = apiTenant('CAT-SUP2');
   const buyerOrg = apiTenant('CAT-BUY');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi([supplierOrg, otherSupplierOrg]);
     http = harness.app.getHttpServer() as Server;
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [supplierOrg, otherSupplierOrg, buyerOrg]);
+    await cleanup(harness.prisma, [supplierOrg, otherSupplierOrg, suspendedOrg, buyerOrg]);
     await harness.close();
   });
 
@@ -223,7 +225,11 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ unitPriceMinor: '175000' })
+        .send({
+          expectedVersion: 1,
+          expectedRevision: offer.body.revision,
+          unitPriceMinor: '175000',
+        })
         .expect(200);
 
       expect(updated.body.unitPriceMinor).toBe('175000');
@@ -249,9 +255,10 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ availableQuantity: 99 })
+        .send({ availableQuantity: 99, expectedRevision: offer.body.revision })
         .expect(200);
 
+      expect(updated.body.revision).not.toBe(offer.body.revision);
       expect(updated.body.availableQuantity).toBe(99);
       expect(updated.body.version).toBe(1);
     });
@@ -296,7 +303,7 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(otherSupplierOrg)}`)
-        .send({ unitPriceMinor: '1' });
+        .send({ expectedVersion: 1, expectedRevision: offer.body.revision, unitPriceMinor: '1' });
 
       expect(response.status).toBe(404);
 
@@ -311,7 +318,11 @@ describe('catalogue API', () => {
         .patch('/v1/offers/OFR_NOT_REAL')
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ unitPriceMinor: '1000' })
+        .send({
+          expectedVersion: 1,
+          expectedRevision: '2026-10-20T12:00:00.000Z',
+          unitPriceMinor: '1000',
+        })
         .expect(404);
     });
 
@@ -326,7 +337,7 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${platformAdmin()}`)
-        .send({ unitPriceMinor: '1000' })
+        .send({ expectedVersion: 1, expectedRevision: offer.body.revision, unitPriceMinor: '1000' })
         .expect(200);
 
       // The correction must not move the offer, or the history it writes, into
@@ -347,6 +358,126 @@ describe('catalogue API', () => {
   });
 
   describe('GET /v1/offers', () => {
+    it('pages only the seller’s published low stock and removes a replenished offer', async () => {
+      const marker = sku();
+      const create = async (availableQuantity: number, org = supplierOrg, published = true) => {
+        const product = await createProduct(org, { name: marker });
+        expect(product.status).toBe(201);
+        const result = await publish(product.body.id, org, {
+          availableQuantity,
+          minimumQuantity: 3,
+          publish: published,
+        });
+        expect(result.status).toBe(201);
+        return {
+          id: String(result.body.id),
+          revision: String(result.body.revision),
+          availableQuantity,
+        };
+      };
+      const zero = await create(0);
+      const low = await create(2);
+      const excluded = [
+        await create(3),
+        await create(0, supplierOrg, false),
+        await create(0, otherSupplierOrg),
+      ];
+      const [first, last] = zero.id > low.id ? ([zero, low] as const) : ([low, zero] as const);
+      const read = () =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'LOW_STOCK', q: marker, limit: 1 })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      expect((await read().expect(200)).body).toMatchObject({
+        items: [{ ...first, status: 'PUBLISHED', supplierOrganizationId: supplierOrg }],
+        nextCursor: first.id,
+      });
+      expect((await read().query({ cursor: first.id }).expect(200)).body).toMatchObject({
+        items: [{ ...last, status: 'PUBLISHED', supplierOrganizationId: supplierOrg }],
+        nextCursor: null,
+      });
+      for (const { id } of excluded) await read().query({ cursor: id }).expect(400);
+
+      const key = apiKey('catalogue');
+      const save = () =>
+        request(http)
+          .patch(`/v1/offers/${zero.id}`)
+          .set('idempotency-key', key)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .send({ availableQuantity: 3, expectedRevision: zero.revision });
+      const saved = await save().expect(200);
+      expect(saved.body).toMatchObject({ id: zero.id, availableQuantity: 3, version: 1 });
+      expect((await save().expect(200)).body).toEqual(saved.body);
+      await read().query({ cursor: zero.id }).expect(400);
+      expect((await read().expect(200)).body).toMatchObject({ items: [low], nextCursor: null });
+    });
+
+    it('finds a later-page draft by name or SKU within the seller and status', async () => {
+      const marker = sku();
+      const createDraft = async (part: string, code: string) => {
+        const name = `فیلتر ${part} ${marker}`;
+        const productSku = `${marker}-${code}-01`;
+        const product = await createProduct(otherSupplierOrg, { name, sku: productSku });
+        expect(product.status).toBe(201);
+        const draft = await publish(product.body.id, supplierOrg, { publish: false });
+        expect(draft.status).toBe(201);
+        return { id: String(draft.body.id), productId: String(product.body.id), part, code };
+      };
+      const oil = await createDraft('روغن', 'OIL');
+      const air = await createDraft('هوا', 'AIR');
+      const [first, later] = oil.id > air.id ? ([oil, air] as const) : ([air, oil] as const);
+      const rival = await publish(later.productId, otherSupplierOrg, { publish: false });
+      const published = await publish(later.productId);
+      expect(rival.status).toBe(201);
+      expect(published.status).toBe(201);
+
+      const read = (q: string) =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'DRAFT', q, limit: 1 })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      const page = await read(marker).expect(200);
+      expect(page.body).toMatchObject({ items: [{ id: first.id }], nextCursor: first.id });
+      const target = {
+        items: [{ id: later.id, supplierOrganizationId: supplierOrg }],
+        nextCursor: null,
+      };
+      const next = await read(marker).query({ cursor: first.id }).expect(200);
+      expect(next.body).toMatchObject(target);
+      const byName = `${later.part} ${marker}`;
+      const bySku = `${marker}-${later.code}`.toLowerCase();
+      for (const q of [byName, bySku]) {
+        expect((await read(q).expect(200)).body).toMatchObject(target);
+      }
+      for (const cursor of [first.id, rival.body.id, published.body.id]) {
+        await read(byName).query({ cursor }).expect(400);
+      }
+      expect((await read(`${marker}-%_`).expect(200)).body).toEqual({
+        items: [],
+        nextCursor: null,
+      });
+    });
+
+    it('restricts filtered rows and cursors to the same seller and status', async () => {
+      const product = await createProduct();
+      const draft = await publish(product.body.id, supplierOrg, { publish: false });
+      const foreign = await publish(product.body.id, otherSupplierOrg, { publish: false });
+      const published = await publish((await createProduct()).body.id);
+      const readDrafts = () =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'DRAFT' })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      const response = await readDrafts().expect(200);
+      expect(response.body.items).toContainEqual(expect.objectContaining({ id: draft.body.id }));
+      for (const row of response.body.items) {
+        expect(row).toMatchObject({ status: 'DRAFT', supplierOrganizationId: supplierOrg });
+      }
+      for (const cursor of [foreign.body.id, published.body.id]) {
+        await readDrafts().query({ cursor }).expect(400);
+      }
+    });
+
     it('shows a supplier its own offers, drafts included', async () => {
       const product = await createProduct();
       const draft = await publish(product.body.id, supplierOrg, { publish: false });
@@ -362,6 +493,18 @@ describe('catalogue API', () => {
           (o: { supplierOrganizationId: string }) => o.supplierOrganizationId === supplierOrg,
         ),
       ).toBe(true);
+    });
+
+    it('rejects another supplier’s cursor and out-of-range limits', async () => {
+      const product = await createProduct();
+      const foreign = await publish(product.body.id, otherSupplierOrg);
+      for (const query of [{ cursor: foreign.body.id }, { limit: '101' }]) {
+        await request(http)
+          .get('/v1/offers')
+          .query(query)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .expect(400);
+      }
     });
 
     it('refuses a buyer role with 403', async () => {
@@ -386,6 +529,52 @@ describe('catalogue API', () => {
       // The offers come with it, so a buyer can compare without a second call.
       const found = response.body.items.find((p: { id: string }) => p.id === product.body.id);
       expect(found.offers.length).toBeGreaterThan(0);
+    });
+
+    it.each([
+      ['B_12', 'BX12'],
+      ['B%12', 'BXYZ12'],
+      ['B\\12', 'B12'],
+    ])('matches %s literally before ranking and limiting, excluding %s', async (q, decoy) => {
+      const category = sku();
+      const list = async (
+        code: string,
+        unitPriceMinor: string,
+        visible = true,
+      ): Promise<string> => {
+        const product = await createProduct(supplierOrg, { category, name: `قطعه مدل ${code}-A` });
+        expect(product.status).toBe(201);
+        const offer = await publish(product.body.id, supplierOrg, {
+          unitPriceMinor,
+          publish: visible,
+        });
+        expect(offer.status).toBe(201);
+        return String(product.body.id);
+      };
+
+      // Both a wildcard hit and a private offer would displace the real minimum.
+      await list(decoy, '1');
+      await list(q, '2', false);
+      const expensive = await list(q, '400000');
+      const cheap = await list(q.toLowerCase(), '300000');
+      const draft = await publish(expensive, otherSupplierOrg, {
+        unitPriceMinor: '3',
+        publish: false,
+      });
+      expect(draft.status).toBe(201);
+
+      const search = (limit: number) =>
+        request(http)
+          .get('/v1/products')
+          .query({ q, category, sort: 'PRICE_ASC', limit })
+          .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+          .expect(200);
+      const expected = [
+        { id: cheap, offers: [{ unitPriceMinor: '300000' }] },
+        { id: expensive, offers: [{ unitPriceMinor: '400000' }] },
+      ];
+      expect((await search(1)).body.items).toMatchObject(expected.slice(0, 1));
+      expect((await search(4)).body.items).toMatchObject(expected);
     });
 
     it('filters by category', async () => {
@@ -416,13 +605,170 @@ describe('catalogue API', () => {
       expect(response.body.items.map((p: { id: string }) => p.id)).not.toContain(product.body.id);
     });
 
-    it.each(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'])('sorts by %s', async (sort) => {
-      const response = await request(http)
-        .get(`/v1/products?sort=${sort}&limit=10`)
+    it('ranks attainable minima before limiting and fills spare slots with unavailable products by ID', async () => {
+      const category = sku();
+      const ids: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const product = await createProduct(supplierOrg, { category });
+        expect(product.status).toBe(201);
+        ids.push(product.body.id);
+      }
+      const [a, b, c, d, e, f] = ids.sort();
+      // The cheapest product also has the most expensive and fastest offer.
+      // A private draft on the costliest product must affect neither ranking nor output.
+      const low = '9007199254740995';
+      const mid = '9007199254740996';
+      const high = '9007199254740997';
+      const premium = '10000000000000000';
+      for (const [id, org, unitPriceMinor, leadTimeDays, visible] of [
+        // The lowest price and fastest delivery belong to an ineligible seller.
+        // On c this must not displace b at limit one or lower c's descending rank.
+        [c, suspendedOrg, '1', 0, true],
+        [e, suspendedOrg, '1', 0, true],
+        [a, supplierOrg, mid, 3, true],
+        [b, supplierOrg, low, 5, true],
+        [b, otherSupplierOrg, premium, 1, true],
+        [c, supplierOrg, high, 4, true],
+        [c, otherSupplierOrg, '1', 0, false],
+        [d, supplierOrg, mid, 2, true],
+      ] as const) {
+        const offer = await publish(id, org, { unitPriceMinor, leadTimeDays, publish: visible });
+        expect(offer.status).toBe(201);
+      }
+
+      for (const [id, unitPriceMinor, availableQuantity, minimumQuantity] of [
+        [a, '1', 0, 1],
+        [d, '2', 2, 3],
+        [e, premium, 4, 5],
+        [f, '1', 0, 1],
+      ] as const) {
+        const offer = await publish(id, otherSupplierOrg, {
+          unitPriceMinor,
+          leadTimeDays: 0,
+          availableQuantity,
+          minimumQuantity,
+        });
+        expect(offer.status).toBe(201);
+      }
+
+      for (const [sort, expected] of [
+        ['PRICE_ASC', [b, a, d, c, e, f]],
+        ['PRICE_DESC', [c, a, d, b, e, f]],
+        ['LEAD_TIME_ASC', [b, d, a, c, e, f]],
+      ] as const) {
+        for (const limit of [1, 2, 4, 5, 6]) {
+          const response = await request(http)
+            .get('/v1/products')
+            .query({ category, sort, limit })
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .expect(200);
+          const items: { id: string; offers: { unitPriceMinor: string }[] }[] = response.body.items;
+          expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+          if (limit === 4) {
+            const prices = (id: string) =>
+              items.find((item) => item.id === id)?.offers.map((offer) => offer.unitPriceMinor);
+            expect(prices(a)).toEqual([mid, '1']);
+            expect(prices(d)).toEqual([mid, '2']);
+            expect(prices(b)).toEqual(sort === 'PRICE_ASC' ? [low, premium] : [premium, low]);
+            expect(prices(c)).toEqual([high, '1']);
+            expect(items.find(({ id }) => id === c)?.offers).toMatchObject([
+              { supplierOrganizationId: supplierOrg, supplierQualification: 'QUALIFIED' },
+              { supplierOrganizationId: suspendedOrg, supplierQualification: 'UNAVAILABLE' },
+            ]);
+          }
+        }
+      }
+    });
+
+    it('ranks goods from other suppliers before LIMIT while retaining all published comparisons', async () => {
+      const category = sku();
+      const service = (await createProduct(supplierOrg, { category, kind: 'SERVICE' })).body.id;
+      const own = (await createProduct(supplierOrg, { category })).body.id;
+      const mixed = (await createProduct(supplierOrg, { category })).body.id;
+      const single = (await createProduct(supplierOrg, { category })).body.id;
+      for (const [id, org, unitPriceMinor, leadTimeDays] of [
+        [service, otherSupplierOrg, '1', 0],
+        [own, supplierOrg, '2', 1],
+        [mixed, supplierOrg, '3', 2],
+        [mixed, otherSupplierOrg, '9', 6],
+        [single, otherSupplierOrg, '6', 4],
+      ] as const) {
+        expect((await publish(id, org, { unitPriceMinor, leadTimeDays })).status).toBe(201);
+      }
+
+      for (const [org, other, first, second, unavailable] of [
+        [supplierOrg, otherSupplierOrg, single, mixed, own],
+        [otherSupplierOrg, supplierOrg, own, mixed, single],
+      ] as const) {
+        const authorization = `Bearer ${buyer(org)}`;
+        const comparison = [{ supplierOrganizationId: other }, { supplierOrganizationId: org }];
+        for (const sort of ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC']) {
+          const ranked = sort === 'PRICE_DESC' ? [second, first] : [first, second];
+          const expected = [...ranked, ...[unavailable, service].sort()];
+          for (const limit of [1, 2, 4]) {
+            const response = await request(http)
+              .get('/v1/products')
+              .query({ category, sort, limit })
+              .set('authorization', authorization)
+              .expect(200);
+            const items: { id: string; offers: { supplierOrganizationId: string }[] }[] =
+              response.body.items;
+            expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+            if (limit === 4) {
+              const offers = (id: string) => items.find((item) => item.id === id)?.offers;
+              expect(offers(mixed)).toMatchObject(comparison);
+              expect(offers(unavailable)).toMatchObject([{ supplierOrganizationId: org }]);
+              expect(offers(service)).toMatchObject([{ supplierOrganizationId: otherSupplierOrg }]);
+            }
+          }
+        }
+        const detail = await request(http)
+          .get(`/v1/products/${mixed}/offers`)
+          .set('authorization', authorization)
+          .expect(200);
+        expect(detail.body.items).toMatchObject(comparison);
+      }
+    });
+
+    it('ranks by orderable offers before LIMIT even at the BIGINT boundary', async () => {
+      const category = sku();
+      const mixed = (await createProduct(supplierOrg, { category })).body.id;
+      const single = (await createProduct(supplierOrg, { category })).body.id;
+      const unavailable = (await createProduct(supplierOrg, { category })).body.id;
+      const tooHigh = '5000000000000000000';
+      const ceiling = String(MAX_AMOUNT_MINOR);
+      for (const [id, org, unitPriceMinor, minimumQuantity, leadTimeDays] of [
+        [mixed, supplierOrg, tooHigh, 2, 0],
+        [mixed, otherSupplierOrg, ceiling, 1, 4],
+        [single, supplierOrg, '6000000000000000000', 1, 2],
+        [unavailable, supplierOrg, String(MAX_AMOUNT_MINOR / 2n + 1n), 2, 0],
+      ] as const) {
+        const response = await publish(id, org, { unitPriceMinor, minimumQuantity, leadTimeDays });
+        expect(response.status).toBe(201);
+      }
+      const comparison = [{ unitPriceMinor: ceiling }, { unitPriceMinor: tooHigh }];
+      for (const [sort, expected] of [
+        ['PRICE_ASC', [single, mixed, unavailable]],
+        ['PRICE_DESC', [mixed, single, unavailable]],
+        ['LEAD_TIME_ASC', [single, mixed, unavailable]],
+      ] as const) {
+        for (const limit of [1, 3]) {
+          const response = await request(http)
+            .get('/v1/products')
+            .query({ category, sort, limit })
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .expect(200);
+          const items: { id: string; offers: { unitPriceMinor: string }[] }[] = response.body.items;
+          expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+          if (limit === 3)
+            expect(items.find(({ id }) => id === mixed)?.offers).toMatchObject(comparison);
+        }
+      }
+      const detail = await request(http)
+        .get(`/v1/products/${mixed}/offers`)
         .set('authorization', `Bearer ${buyer(buyerOrg)}`)
         .expect(200);
-
-      expect(Array.isArray(response.body.items)).toBe(true);
+      expect(detail.body.items).toMatchObject(comparison);
     });
 
     it('orders offers cheapest first by default', async () => {

@@ -68,6 +68,15 @@ describe('routing table integrity', () => {
     }
   });
 
+  it('requires authenticated aggregation settings and keyed writes with roles decided by procurement', () => {
+    const route = resolveRoute('/aggregation-settings');
+    expect(route?.service).toBe('procurement');
+    expect(route?.publicReason).toBeUndefined();
+    expect(route?.requiresIdempotencyKey).toBe(true);
+    // Demand readers and settings writers have separate configurable grants.
+    expect(route?.roles).toBeUndefined();
+  });
+
   it('does not require an idempotency key on read-only prefixes', () => {
     for (const prefix of ['commissions', 'rewards', 'dashboards', 'kpis']) {
       expect(ROUTES.find((r) => r.prefix === prefix)?.requiresIdempotencyKey).toBeUndefined();

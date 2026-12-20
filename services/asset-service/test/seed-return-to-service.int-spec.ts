@@ -71,7 +71,10 @@ describe('a seeded commissioned asset returns to service (#234 round 3)', () => 
     await prisma.onModuleInit();
     const repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners(), new FakeDocuments());
-    insurance = new InsuranceService(repository, assets, 30);
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
   }, 120_000);
 
   afterAll(async () => {

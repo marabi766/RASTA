@@ -1,0 +1,118 @@
+import { currentActor, getContext, RastaError } from '@rasta/nest-common';
+import { isDeepStrictEqual } from 'node:util';
+import { ulid } from 'ulid';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { PolicySnapshot } from '../policy/policy.state-machine';
+import type { DatabaseClock } from '../shared/clock';
+import type { ApprovalTerms } from './approval-terms';
+
+export interface ApprovalRequestPreview {
+  readonly terms: ApprovalTerms;
+  readonly policy: PolicySnapshot;
+  readonly steps: PolicySnapshot['steps'];
+}
+
+export type ApprovalReceipt = Readonly<{ approvalId: string }>;
+type Replay = Readonly<{ stored: unknown; targetId: string | undefined }>;
+
+export interface ApprovalRequestAudit {
+  readonly action: 'REQUESTED';
+  readonly organizationId: string;
+  readonly rfqId: string;
+  readonly approvalId: string;
+  readonly actorId: string;
+  readonly requestedAt: string;
+  readonly requestId: string;
+  readonly correlationId: string;
+}
+
+export type EnqueueRequestAudit = (
+  tx: ExtendedPrismaClient,
+  audit: ApprovalRequestAudit,
+) => Promise<void>;
+
+function stale(): never {
+  const message = 'Purchase order approval changed';
+  throw new RastaError('CONFLICT', message, {
+    details: [{ path: 'purchaseOrder', code: 'APPROVAL_STALE', message }],
+    internalContext: { refusals: ['APPROVAL_STALE'] },
+  });
+}
+
+/**
+ * Internal writer, after the buyer, selection and policy checks under the RFQ lock.
+ * Serialize even different keys on that RFQ. Compare inside PostgreSQL so reads
+ * never bring a different requester's terms into the response or replay cache.
+ */
+export async function recordApprovalRequest(
+  tx: ExtendedPrismaClient,
+  { terms, policy, steps }: ApprovalRequestPreview,
+  deps: { readonly clock: Pick<DatabaseClock, 'now'>; readonly enqueueAudit: EnqueueRequestAudit },
+  replay?: Replay,
+): Promise<ApprovalReceipt> {
+  const { organizationId, requestId, correlationId, authType } = getContext();
+  if (
+    authType !== 'USER' ||
+    !organizationId ||
+    organizationId !== terms.organizationId ||
+    organizationId !== policy.organizationId
+  )
+    throw RastaError.notFound('PurchaseOrderApproval');
+  const actor = currentActor({ requirePlatformUserId: true });
+  const { rfqId, quotationId } = terms;
+  const first = steps[0];
+  if (!first) stale();
+  const requester = JSON.stringify(actor);
+  const frozen = JSON.stringify(terms);
+  const snapshot = JSON.stringify(policy);
+  const ordered = JSON.stringify(steps);
+  const rows = await tx.$queryRaw<{ id: string; matches: boolean }[]>`
+    SELECT id, (status = 'PENDING' AND quotation_id = ${quotationId}
+      AND requester = ${requester}::jsonb AND terms = ${frozen}::jsonb
+      AND policy_snapshot = ${snapshot}::jsonb AND steps = ${ordered}::jsonb) AS matches
+    FROM purchase_order_approval_request
+    WHERE organization_id = ${organizationId} AND rfq_id = ${rfqId}
+      AND status IN ('PENDING', 'APPROVED', 'CONSUMED')
+    FOR UPDATE`.catch(() => {
+    throw RastaError.internal('Could not read purchase order approval');
+  });
+  const existing = rows[0];
+  if (existing) {
+    if (
+      rows.length !== 1 ||
+      existing.matches !== true ||
+      !/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(existing.id)
+    )
+      stale();
+    const receipt = { approvalId: existing.id };
+    if (replay && (replay.targetId !== existing.id || !isDeepStrictEqual(replay.stored, receipt)))
+      stale();
+    return receipt;
+  }
+  // An old key must never resurrect a rejected or superseded round.
+  if (replay) stale();
+
+  const now = await deps.clock.now(tx);
+  const approvalId = 'POA_' + ulid();
+  const inserted = await tx.$executeRaw`
+    INSERT INTO purchase_order_approval_request
+      (organization_id, id, rfq_id, quotation_id, status, current_step_order,
+       requester, terms, policy_snapshot, steps, requested_at, request_id, correlation_id)
+    VALUES (${organizationId}, ${approvalId}, ${rfqId}, ${quotationId}, 'PENDING',
+      ${first.stepOrder}, ${requester}::jsonb, ${frozen}::jsonb, ${snapshot}::jsonb,
+      ${ordered}::jsonb, ${now}, ${requestId}, ${correlationId})`.catch(() => {
+    throw RastaError.internal('Could not store purchase order approval');
+  });
+  if (inserted !== 1) stale();
+  await deps.enqueueAudit(tx, {
+    action: 'REQUESTED',
+    organizationId,
+    rfqId,
+    approvalId,
+    actorId: actor.userId,
+    requestedAt: now.toISOString(),
+    requestId,
+    correlationId,
+  });
+  return { approvalId };
+}

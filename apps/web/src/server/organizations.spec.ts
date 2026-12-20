@@ -94,6 +94,14 @@ describe('fetchOrganization', () => {
     expect(seen[0]!.url).toContain('/v1/organizations/ORG_1');
   });
 
+  it('discards a valid profile returned for the wrong organization', async () => {
+    const { impl } = answering({ ...ORGANIZATION, id: 'ORG_2' });
+    const result = await withFetch(impl, () => fetchOrganization(SESSION, 'ORG_1'));
+
+    expect(result.kind).toBe('MALFORMED');
+    expect(result).not.toHaveProperty('data');
+  });
+
   it('drops metadata rather than carrying it into the page', async () => {
     // Free-form and unrendered, and a React tree is serialized into the page
     // (`docs/07` § 7.3).

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ID_PREFIXES } from '@rasta/contracts';
 import {
@@ -11,6 +11,7 @@ import {
   type OutboxStopOptions,
 } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { PaymentIntent, WalletHold } from '../generated/prisma';
 import { LedgerService } from '../ledger/ledger.service';
 import { isUniqueViolation } from '../ledger/ledger.repository';
 import { WalletRepository, type HoldPurpose, type LockedWallet } from './wallet.repository';
@@ -18,7 +19,42 @@ import { assertSufficient, balancesFrom, type Balances } from './balances';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
 import { holdsActiveTotal, holdsRefusedTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { visibleHistoryDimensions } from '../config/province-profile';
+import type { HoldRow } from '../shared/views';
+import { ENV } from '../tokens';
+import type { ListHoldsQuery } from './dto';
+
+export const REFUND_HOLD_REFERENCE_TYPE = 'PAYMENT_REFUND';
+
+type RefundIntent = Pick<
+  PaymentIntent,
+  'id' | 'walletId' | 'organizationId' | 'amountMinor' | 'currency' | 'transactionId'
+>;
+
+/** Funding alone cannot distinguish two payments on the same wallet. */
+export function matchesPaymentRefundHold(
+  hold: WalletHold,
+  intent: RefundIntent,
+  wallet: LockedWallet,
+  expectedId?: string,
+): boolean {
+  return (
+    !!hold.id &&
+    (expectedId === undefined || hold.id === expectedId) &&
+    hold.status === 'ACTIVE' &&
+    hold.referenceType === REFUND_HOLD_REFERENCE_TYPE &&
+    hold.reference === intent.id &&
+    hold.walletId === intent.walletId &&
+    hold.walletId === wallet.id &&
+    hold.organizationId === intent.organizationId &&
+    hold.organizationId === wallet.organizationId &&
+    hold.currency === intent.currency &&
+    hold.currency === wallet.currency &&
+    hold.amountMinor > 0n &&
+    hold.amountMinor === intent.amountMinor
+  );
+}
 
 /** Fixed words, which a payee can read: the hold's id goes to the log alone. */
 export const HOLD_NOT_FUNDED =
@@ -63,6 +99,7 @@ export class WalletService {
     private readonly repository: WalletRepository,
     private readonly ledger: LedgerService,
     private readonly prisma: PrismaService,
+    @Inject(ENV) private readonly env: Pick<EconomicEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   // ==========================================================================
@@ -468,22 +505,33 @@ export class WalletService {
     input: {
       wallet: LockedWallet;
       holdId: string;
-      referenceType: HoldPurpose;
       transactionId: string;
       note: string;
       resolvedBy: string;
-    },
+    } & (
+      | { referenceType: 'TRANSACTION' }
+      | { referenceType: typeof REFUND_HOLD_REFERENCE_TYPE; intent: RefundIntent }
+    ),
   ): Promise<{ journalId: string; amountMinor: bigint; balances: Balances } | null> {
-    const hold = await this.repository.findHoldById(tx, input.holdId);
-    if (!hold) throw RastaError.notFound('WalletHold', input.holdId);
+    const hold = await this.repository.findHoldById(tx, input.holdId, input.wallet.organizationId);
+    if (!hold) {
+      if (input.referenceType === 'TRANSACTION')
+        throw RastaError.notFound('WalletHold', input.holdId);
+      throw RastaError.internal('Missing hold for the refund wallet');
+    }
     // The journal below is the wallet's and for this purpose, whatever the hold
     // says: refused before anything is built from a hold that is not that.
     if (
+      hold.id !== input.holdId ||
       hold.walletId !== input.wallet.id ||
       hold.organizationId !== input.wallet.organizationId ||
-      hold.referenceType !== input.referenceType
+      hold.referenceType !== input.referenceType ||
+      (input.referenceType === REFUND_HOLD_REFERENCE_TYPE &&
+        (!input.intent ||
+          input.intent.transactionId !== input.transactionId ||
+          !matchesPaymentRefundHold(hold, input.intent, input.wallet, input.holdId)))
     ) {
-      throw RastaError.internal('A refund names a hold of another wallet or purpose');
+      throw RastaError.internal('A refund does not match the requested hold');
     }
     // Already resolved — by a concurrent request, or by a retry of this one.
     // Reporting "nothing to do" rather than throwing keeps the caller
@@ -539,7 +587,7 @@ export class WalletService {
     );
 
     const resolvedAt = new Date();
-    const changed = await this.repository.resolveHold(tx, input.holdId, {
+    const changed = await this.repository.resolveHold(tx, hold, {
       status: 'REFUNDED',
       resolvedJournalId: journal.id,
       resolvedAt,
@@ -600,13 +648,17 @@ export class WalletService {
     },
   ): Promise<void> {
     const resolvedAt = new Date();
-    const changed = await this.repository.resolveHold(tx, input.hold.id, {
-      status: 'RELEASED',
-      resolvedJournalId: input.settlementJournalId,
-      resolvedAt,
-      resolvedBy: input.resolvedBy,
-      resolutionNote: 'Released by settlement',
-    });
+    const changed = await this.repository.resolveHold(
+      tx,
+      { ...input.hold, referenceType: 'TRANSACTION' },
+      {
+        status: 'RELEASED',
+        resolvedJournalId: input.settlementJournalId,
+        resolvedAt,
+        resolvedBy: input.resolvedBy,
+        resolutionNote: 'Released by settlement',
+      },
+    );
 
     if (changed === 0) {
       throw RastaError.optimisticLockFailed('WalletHold', input.hold.id);
@@ -640,8 +692,13 @@ export class WalletService {
     return wallet;
   }
 
-  listHolds(walletId: string, status?: 'ACTIVE' | 'RELEASED' | 'REFUNDED') {
-    return this.repository.listHolds(walletId, status);
+  listHolds(walletId: string, status?: ListHoldsQuery['status']): Promise<HoldRow[]> {
+    return this.repository.listHolds(
+      getOrganizationId(),
+      walletId,
+      status,
+      visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE),
+    );
   }
 
   /** Operational gauges. Cross-tenant by nature; no tenant ever sees them. */

@@ -1,6 +1,7 @@
 import { eligibilityClockWrite } from '@rasta/testing';
 import request from 'supertest';
 import { rfqCancelledPayloadSchema, rfqClosedPayloadSchema } from '@rasta/contracts';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { RfqRepository } from '../src/rfq/rfq.repository';
 import { RfqCloseService } from '../src/rfq/rfq-close.service';
 import { actor, buyer, client, key } from './api-helpers';
@@ -429,6 +430,24 @@ describe('closing and cancelling an RFQ', () => {
     });
   });
 
+  it('audits a dual role and a revoked replay without exposing the private reason', async () => {
+    const { organizationId, rfq } = await issued();
+    const admin = h.admin(organizationId);
+    const dual = client(h.api, actor(organizationId, ['ORGANIZATION_ADMIN', 'SUPPLIER']));
+    const k = key();
+    expect((await dual.cancelRfq(rfq.id, 1)).status).toBe(403);
+    expect((await admin.cancelRfq(rfq.id, 1, 'private reason', k)).status).toBe(200);
+    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValueOnce({
+      asOf: (await h.clock.now(h.api.prisma.client)).toISOString(),
+      memberships: [],
+    });
+    const denied = await admin.cancelRfq(rfq.id, 1, 'private reason', k);
+    expect(denied.status).toBe(403);
+    expect(denied.text).not.toContain('private reason');
+    expect(await h.events(organizationId, 'RFQ_CANCELLED')).toHaveLength(1);
+    expect(await h.events(organizationId, 'RFQ_CANCELLATION_DENIED')).toHaveLength(2);
+  });
+
   it('a cancel is idempotent under its key; another role is 403; a supplier and a third organization 404', async () => {
     const { organizationId, rfq, invitees } = await issued();
     const k = key();
@@ -475,8 +494,7 @@ describe('closing and cancelling an RFQ', () => {
       const close = started(h.admin(organizationId).closeRfq(rfq.id));
       await gate.reached;
       const cancel = started(h.admin(organizationId).cancelRfq(rfq.id, 1));
-      await waitForLockWaiter(h.api, LOCK);
-      gate.release();
+      await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
       const [c, x] = await Promise.all([close, cancel]);
       expect([c.status, x.status]).toEqual([200, 409]);
@@ -494,8 +512,7 @@ describe('closing and cancelling an RFQ', () => {
       const cancel = started(h.admin(organizationId).cancelRfq(rfq.id, 1));
       await gate.reached;
       const close = started(h.admin(organizationId).closeRfq(rfq.id));
-      await waitForLockWaiter(h.api, LOCK);
-      gate.release();
+      await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
       const [x, c] = await Promise.all([cancel, close]);
       expect([x.status, c.status]).toEqual([200, 422]);
@@ -527,8 +544,7 @@ describe('closing and cancelling an RFQ', () => {
         const swept = sweep();
         await gate.reached;
         const close = started(h.admin(organizationId).closeRfq(rfq.id));
-        await waitForLockWaiter(h.api, LOCK);
-        gate.release();
+        await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
         const [result, c] = await Promise.all([swept, close]);
         expect([result, c.status]).toEqual(['CLOSED', 200]);
@@ -545,8 +561,7 @@ describe('closing and cancelling an RFQ', () => {
         const close = started(h.admin(organizationId, 'USR-FIRST').closeRfq(rfq.id));
         await gate.reached;
         const swept = sweep();
-        await waitForLockWaiter(h.api, LOCK);
-        gate.release();
+        await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
         const [c, result] = await Promise.all([close, swept]);
         expect([c.status, result]).toEqual([200, 'NOOP']);
@@ -562,8 +577,7 @@ describe('closing and cancelling an RFQ', () => {
         const swept = sweep();
         await gate.reached;
         const cancel = started(h.admin(organizationId).cancelRfq(rfq.id, 1));
-        await waitForLockWaiter(h.api, LOCK);
-        gate.release();
+        await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
         const [result, x] = await Promise.all([swept, cancel]);
         expect([result, x.status]).toEqual(['CLOSED', 409]);
@@ -579,8 +593,7 @@ describe('closing and cancelling an RFQ', () => {
         const cancel = started(h.admin(organizationId).cancelRfq(rfq.id, 1));
         await gate.reached;
         const swept = sweep();
-        await waitForLockWaiter(h.api, LOCK);
-        gate.release();
+        await waitForLockWaiter(h.api, LOCK).finally(gate.release);
 
         const [x, result] = await Promise.all([cancel, swept]);
         expect([x.status, result]).toEqual([200, 'NOOP']);

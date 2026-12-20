@@ -5,6 +5,21 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import type { RfqStateName } from './rfq.state-machine';
 import type { Criterion } from './dto';
 
+type InvitationScope = Pick<RfqInvitation, 'organizationId' | 'rfqId' | 'supplierOrganizationId'>;
+
+function isInvitationFor(invitation: InvitationScope, supplierOrganizationId: string): boolean {
+  return (
+    invitation.supplierOrganizationId === supplierOrganizationId &&
+    invitation.organizationId !== supplierOrganizationId &&
+    !!invitation.organizationId?.trim() &&
+    !!invitation.rfqId?.trim()
+  );
+}
+
+function matchesInvitation(rfq: Rfq, invitation: InvitationScope): boolean {
+  return rfq.organizationId === invitation.organizationId && rfq.id === invitation.rfqId;
+}
+
 /** An RFQ with what it was issued with: its criteria in order, and — buyer side — its invitations. */
 export interface RfqRecord {
   readonly rfq: Rfq;
@@ -133,8 +148,14 @@ export class RfqRepository {
 
   /** One RFQ, locked for the rest of the transaction, or null when it is not the caller's. */
   async lockRfq(tx: ExtendedPrismaClient, organizationId: string, id: string): Promise<Rfq | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM rfq WHERE organization_id = ${organizationId} AND id = ${id} FOR UPDATE`;
+    const rows = await tx.$queryRaw<Pick<Rfq, 'id' | 'organizationId'>[]>`
+      SELECT id, organization_id AS "organizationId" FROM rfq
+       WHERE organization_id = ${organizationId} AND id = ${id} FOR UPDATE`;
+    // A later read could see a newly inserted row that this transaction never locked.
+    if (rows.length === 0) return null;
+    const [locked] = rows;
+    if (rows.length !== 1 || locked?.organizationId !== organizationId || locked.id !== id)
+      throw RastaError.internal('RFQ lock result is inconsistent');
     return tx.rfq.findFirst({ where: { organizationId, id } });
   }
 
@@ -166,23 +187,32 @@ export class RfqRepository {
   }
 
   /** The criteria of each RFQ of a page, by RFQ id. */
-  async criteriaOf(rfqs: readonly Rfq[], unscoped: boolean): Promise<Map<string, RfqCriterion[]>> {
+  criteriaOf(rfqs: readonly Rfq[], unscoped: boolean): Promise<Map<string, RfqCriterion[]>> {
+    return unscoped
+      ? runUnscoped(
+          'an invited supplier reads the criteria of the RFQs it is invited to (ADR-070 § 10): each named by its buyer and id, both read from an invitation of the caller organization',
+          () => this.loadCriteria(rfqs),
+        )
+      : this.loadCriteria(rfqs);
+  }
+
+  private async loadCriteria(rfqs: readonly Rfq[]): Promise<Map<string, RfqCriterion[]>> {
     const byRfq = new Map<string, RfqCriterion[]>(rfqs.map((rfq) => [rfq.id, []]));
     if (rfqs.length === 0) return byRfq;
-    const read = () =>
-      this.prisma.client.rfqCriterion.findMany({
-        where: {
-          OR: rfqs.map((rfq) => ({ organizationId: rfq.organizationId, rfqId: rfq.id })),
-        },
-        orderBy: [{ rfqId: 'asc' }, { position: 'asc' }],
-      });
-    const rows = unscoped
-      ? await runUnscoped(
-          'an invited supplier reads the criteria of the RFQs it is invited to (ADR-070 § 10): each named by its buyer and id, both read from an invitation of the caller organization',
-          read,
-        )
-      : await read();
-    for (const row of rows) byRfq.get(row.rfqId)?.push(row);
+    const buyers = new Map(rfqs.map((rfq) => [rfq.id, rfq.organizationId]));
+    const rows = await this.prisma.client.rfqCriterion.findMany({
+      where: {
+        OR: rfqs.map((rfq) => ({ organizationId: rfq.organizationId, rfqId: rfq.id })),
+      },
+      orderBy: [{ rfqId: 'asc' }, { position: 'asc' }],
+    });
+    for (const row of rows) {
+      const criteria = byRfq.get(row.rfqId);
+      if (!criteria || buyers.get(row.rfqId) !== row.organizationId) {
+        throw RastaError.internal('RFQ criteria are inconsistent');
+      }
+      criteria.push(row);
+    }
     return byRfq;
   }
 
@@ -209,16 +239,19 @@ export class RfqRepository {
         const invitation = await this.prisma.client.rfqInvitation.findFirst({
           where: { rfqId: id, supplierOrganizationId },
         });
-        if (!invitation) return null;
+        if (
+          !invitation ||
+          !isInvitationFor(invitation, supplierOrganizationId) ||
+          invitation.rfqId !== id
+        ) {
+          return null;
+        }
         const rfq = await this.prisma.client.rfq.findFirst({
           where: { organizationId: invitation.organizationId, id },
         });
-        if (!rfq) return null;
-        const criteria = await this.prisma.client.rfqCriterion.findMany({
-          where: { organizationId: rfq.organizationId, rfqId: rfq.id },
-          orderBy: { position: 'asc' },
-        });
-        return { rfq, criteria };
+        if (!rfq || !matchesInvitation(rfq, invitation)) return null;
+        const criteria = await this.loadCriteria([rfq]);
+        return { rfq, criteria: criteria.get(id) ?? [] };
       },
     );
   }
@@ -228,19 +261,51 @@ export class RfqRepository {
     return runUnscoped(
       'an invited supplier lists the RFQs it is invited to (ADR-070 § 10); the predicate is its own invitations, from the organization the token names',
       async () => {
-        const ids = await this.prisma.client.$queryRaw<{ id: string }[]>`
-          SELECT r.id FROM rfq_invitation i
+        const take = filter.limit + 1;
+        const invitations = await this.prisma.client.$queryRaw<InvitationScope[]>`
+          SELECT i.organization_id AS "organizationId", i.rfq_id AS "rfqId",
+                 i.supplier_organization_id AS "supplierOrganizationId"
+            FROM rfq_invitation i
             JOIN rfq r ON r.organization_id = i.organization_id AND r.id = i.rfq_id
            WHERE i.supplier_organization_id = ${supplierOrganizationId}
              AND (${filter.status ?? null}::text IS NULL OR r.status = ${filter.status ?? null}::text)
              AND (${filter.cursor ?? null}::text IS NULL OR r.id < ${filter.cursor ?? null}::text)
            ORDER BY r.id DESC
-           LIMIT ${filter.limit + 1}`;
-        if (ids.length === 0) return [];
+           LIMIT ${take}`;
+        if (invitations.length === 0) return [];
+        const inconsistent = (): RastaError =>
+          RastaError.internal('RFQ invitations are inconsistent');
+        if (invitations.length > take) throw inconsistent();
+        let upperBound = filter.cursor;
+        for (const row of invitations) {
+          if (
+            !isInvitationFor(row, supplierOrganizationId) ||
+            (upperBound !== undefined && row.rfqId >= upperBound)
+          ) {
+            throw inconsistent();
+          }
+          upperBound = row.rfqId;
+        }
         const rows = await this.prisma.client.rfq.findMany({
-          where: { id: { in: ids.map((row) => row.id) } },
+          where: {
+            ...(filter.status !== undefined ? { status: filter.status } : {}),
+            OR: invitations.map(({ organizationId, rfqId }) => ({ organizationId, id: rfqId })),
+          },
         });
-        return rows.sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+        // RFQ IDs are globally unique. Match every invitation once, including the lookahead.
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        if (rows.length !== invitations.length || byId.size !== rows.length) throw inconsistent();
+        return invitations.map((invitation) => {
+          const rfq = byId.get(invitation.rfqId);
+          if (
+            !rfq ||
+            !matchesInvitation(rfq, invitation) ||
+            (filter.status !== undefined && rfq.status !== filter.status)
+          ) {
+            throw inconsistent();
+          }
+          return rfq;
+        });
       },
     );
   }
@@ -278,6 +343,24 @@ export class RfqRepository {
     });
     if (!after) throw new Error(`rfq ${rfq.id} vanished inside its own transaction`);
     return after;
+  }
+
+  /** ADR-070 § 5 includes withdrawn bids. Verify every bid's scope before deduplicating suppliers. */
+  async bidderIds(
+    rfq: Rfq | { organizationId: string; ids: string[] },
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<Set<string>> {
+    const { organizationId } = rfq;
+    const requestedIds = new Set('ids' in rfq ? rfq.ids : [rfq.id]);
+    const rows = await tx.quotation.findMany({
+      where: { organizationId, rfqId: 'ids' in rfq ? { in: rfq.ids } : rfq.id },
+      select: { organizationId: true, rfqId: true, supplierOrganizationId: true },
+    });
+    for (const row of rows) {
+      if (row.organizationId !== organizationId || !requestedIds.has(row.rfqId))
+        throw RastaError.internal('RFQ bidder scope is inconsistent');
+    }
+    return new Set(rows.map((row) => row.supplierOrganizationId));
   }
 
   /** The quotations standing on the buyer's RFQ — SUBMITTED, not withdrawn (plan PR 8). */
@@ -324,17 +407,18 @@ export class RfqRepository {
     );
   }
 
-  /** Lets go of the claim; its failures are forgotten. Only the holder's fence matches. */
+  /** The locked claim must be released in the same transaction as the close and its event. */
   async release(
     tx: ExtendedPrismaClient,
     rfq: { organizationId: string; id: string },
     fence: string,
-  ) {
-    await tx.$executeRaw`
+  ): Promise<void> {
+    const changed = await tx.$executeRaw`
       UPDATE rfq
          SET sweep_lease_until = NULL, sweep_fence = NULL, sweep_attempts = 0,
              sweep_next_attempt_at = NULL
        WHERE organization_id = ${rfq.organizationId} AND id = ${rfq.id} AND sweep_fence = ${fence}`;
+    if (changed !== 1) throw RastaError.optimisticLockFailed('Rfq', rfq.id);
   }
 
   /**

@@ -252,7 +252,9 @@ export class ProxyService {
    * status, a redirect, a timeout, a network error — is not ready.
    */
   private async ready(service: ServiceName): Promise<boolean> {
-    const target = `${serviceUrl(this.urls, service)}${READINESS_PATH}`;
+    const url = serviceUrl(this.urls, service);
+    if (!url) return false;
+    const target = `${url}${READINESS_PATH}`;
     try {
       return await exchangeWithDeadline(
         this.options.timeoutMs,
@@ -275,13 +277,15 @@ export class ProxyService {
    * the network, so nothing here can be counted against the service.
    */
   private prepare(request: ProxyRequest): PreparedRequest {
+    const url = serviceUrl(this.urls, request.service);
+    if (!url) throw RastaError.forbidden('This operation is disabled for this deployment');
     if (!FORWARDABLE_METHODS.includes(request.method.toUpperCase())) {
       throw new MethodNotAllowedException('This method is not supported');
     }
     if (`${request.path}${request.query}`.includes(ENCODED_NUL)) throw unstorableText();
     const body = this.bodyFor(request.method, request.body);
     const context = getContext();
-    const target = `${serviceUrl(this.urls, request.service)}${request.path}${request.query}`;
+    const target = `${url}${request.path}${request.query}`;
     const headers: Record<string, string> = {
       ...this.forwardableHeaders(request.headers),
       // Two tokens, carrying two different claims:

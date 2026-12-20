@@ -1,0 +1,133 @@
+.page {
+  display: grid;
+  gap: clamp(1rem, 2vw, 1.5rem);
+  inline-size: 100%;
+  max-inline-size: 78rem;
+  margin-inline: auto;
+}
+
+.intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-2xl);
+  background: linear-gradient(140deg, var(--color-surface-raised), var(--color-muted-surface));
+}
+
+.intro > div {
+  flex: 1 1 18rem;
+  min-inline-size: 0;
+}
+
+.introIcon {
+  flex-shrink: 0;
+  inline-size: 3.25rem;
+  block-size: 3.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  background: var(--color-surface-raised);
+  color: var(--color-accent-on-surface);
+}
+
+.scope,
+.routeDescription,
+.itinerary dd,
+.steps {
+  color: var(--color-content-muted);
+  font-size: var(--text-sm);
+  line-height: 1.85;
+}
+
+.scope {
+  max-inline-size: 64ch;
+  margin-block-start: 0.5rem;
+}
+
+.jump,
+.heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.jump {
+  min-block-size: 2.75rem;
+  padding-inline: 1rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  background: var(--color-surface-raised);
+  color: var(--color-content);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.heading svg,
+.routeArrow {
+  flex-shrink: 0;
+  color: var(--color-accent-on-surface);
+}
+
+.routes,
+.lower {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 1rem;
+}
+
+.route {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-block-size: 100%;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  background: var(--color-surface-raised);
+}
+
+.route:hover,
+.jump:hover {
+  background: var(--color-surface-sunken);
+}
+
+.routeName,
+.routeDescription {
+  display: block;
+}
+
+.routeName,
+.itinerary dt {
+  color: var(--color-content);
+  font-weight: 700;
+}
+
+.routeDescription,
+.itinerary dd {
+  margin-block-start: 0.2rem;
+}
+
+.itinerary,
+.steps {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.itinerary > div + div {
+  padding-block-start: 0.85rem;
+  border-block-start: 1px solid var(--color-border);
+}
+
+.steps {
+  padding-inline-start: 1.4rem;
+  list-style: decimal;
+}
+
+.steps li::marker {
+  color: var(--color-accent-on-surface);
+  font-weight: 700;
+}

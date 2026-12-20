@@ -1,8 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
-import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { ERROR_CODES } from '@rasta/contracts';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { Prisma } from '../generated/prisma';
-import type { ReturnStatus } from './state-machine';
+import { Prisma } from '../generated/prisma';
+import type { OrderParties } from '../access/access';
+import { PARTY_SELECT, partyWhere, readOrderParties } from '../access/party-lookup';
+import type { ReturnParties } from './return-access';
+import { versionAfter, type ReturnStatus } from './state-machine';
 
 /**
  * Data access for return requests.
@@ -72,6 +77,55 @@ interface RawLockedReturn {
 export class ReturnRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Read just the parties before key access and again before replay. */
+  findOrderParties(id: string): Promise<OrderParties | null> {
+    return readOrderParties(this.prisma.client, id);
+  }
+
+  async findReturnParties(id: string): Promise<ReturnParties | null> {
+    const where = partyWhere(id);
+    return runUnscoped(
+      'a return is visible to either named organization and platform operators',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where,
+          select: { ...PARTY_SELECT, orderId: true },
+        }),
+    );
+  }
+
+  /** Bind a receipt to the authorized parties and the command committed alongside it. */
+  async findRecordedReturn(
+    parties: ReturnParties,
+    commandKeyHash: string,
+    actor: string,
+    outcome: { status: ReturnStatus; version: number } | 'release',
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId } = parties;
+    const proof = { organizationId, returnRequestId: id, commandKeyHash };
+    const recorded =
+      outcome === 'release'
+        ? { releases: { some: { ...proof, releasedBy: actor } } }
+        : {
+            history: {
+              some: {
+                ...proof,
+                actorId: actor,
+                toStatus: outcome.status,
+                version: outcome.version,
+              },
+            },
+          };
+    return runUnscoped(
+      'a supplier may verify a command only on its authorized buyer-owned return',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, ...recorded },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
+  }
+
   /**
    * Locks the order a request is made against, so two requests for one order serialise — and an
    * order that moves on (a dispute, say) is read in the state the request is judged against.
@@ -109,10 +163,18 @@ export class ReturnRepository {
   }
 
   /**
-   * Locks one request `FOR UPDATE`. Unscoped because the supplier decides a request the buyer
-   * owns; the caller checks both visibility and the party before anything is written.
+   * Pin the known buyer, or the signed supplier when inventory reserves a dispatch.
+   * The caller checks visibility and the acting party before writing.
    */
-  async lockRequest(tx: ExtendedPrismaClient, id: string): Promise<LockedReturnRow | null> {
+  async lockRequest(
+    tx: ExtendedPrismaClient,
+    id: string,
+    tenant?: string | Pick<LockedReturnRow, 'supplierOrganizationId'>,
+  ): Promise<LockedReturnRow | null> {
+    let scope = Prisma.empty;
+    if (typeof tenant === 'string') scope = Prisma.sql`AND organization_id = ${tenant}`;
+    else if (tenant)
+      scope = Prisma.sql`AND supplier_organization_id = ${tenant.supplierOrganizationId}`;
     const rows = await runUnscoped(
       'a return request names two organizations and its supplier decides it; the party check follows in access',
       () => tx.$queryRaw<RawLockedReturn[]>`
@@ -120,7 +182,7 @@ export class ReturnRepository {
                authorized_at, return_shipment_id, dispatch_reservation_id, dispatch_reserved_at,
                dispatch_reserved_by, dispatch_reserved_correlation_id, updated_at
         FROM "return_request"
-        WHERE id = ${id}
+        WHERE id = ${id} ${scope}
         FOR UPDATE
       `,
     );
@@ -143,6 +205,22 @@ export class ReturnRepository {
     };
   }
 
+  /** Capture the original filing under the request lock before a decision, reservation or release. */
+  async snapshotForDecision(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId, status, version } = locked;
+    return runUnscoped(
+      'an authorized party reads the buyer filing scoped to the locked request and both parties',
+      () =>
+        tx.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, status, version },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
+  }
+
   async insertRequest(
     tx: ExtendedPrismaClient,
     data: Prisma.ReturnRequestUncheckedCreateInput,
@@ -157,14 +235,47 @@ export class ReturnRepository {
     await tx.returnLine.create({ data });
   }
 
+  async mirrorLineHash(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+    toStatus: 'IN_TRANSIT' | 'RECEIVED',
+  ): Promise<string | null> {
+    const row = await runUnscoped(
+      'the verified supplier event needs the locked buyer request’s own shipment history',
+      () =>
+        tx.returnStatusHistory.findFirst({
+          where: {
+            organizationId: locked.organizationId,
+            returnRequestId: locked.id,
+            toStatus,
+            version: versionAfter(toStatus, toStatus),
+          },
+          select: { commandKeyHash: true },
+        }),
+    );
+    return row?.commandKeyHash ?? null;
+  }
+
   async insertHistory(
     tx: ExtendedPrismaClient,
     data: Prisma.ReturnStatusHistoryUncheckedCreateInput,
   ): Promise<void> {
-    await runUnscoped(
+    // Snapshot before create, including the mutable Date shared with the request update.
+    const expected = {
+      ...data,
+      fromStatus: data.fromStatus ?? null,
+      occurredAt: new Date(data.occurredAt),
+    };
+    const saved = await runUnscoped(
       'history mirrors the request it belongs to, whichever party moved it, and carries the buyer tenant',
       () => tx.returnStatusHistory.create({ data }),
     );
+    if (!isDeepStrictEqual(saved, expected)) {
+      throw new RastaError(
+        ERROR_CODES.INTERNAL_ERROR,
+        'Return status history could not be verified',
+      );
+    }
   }
 
   /**
@@ -181,7 +292,7 @@ export class ReturnRepository {
       'the supplier decides, or the buyer withdraws, a request locked above under its version',
       () =>
         tx.returnRequest.updateMany({
-          where: { id: locked.id, version: locked.version },
+          where: { id: locked.id, organizationId: locked.organizationId, version: locked.version },
           data,
         }),
     );
@@ -204,7 +315,16 @@ export class ReturnRepository {
       'the supplier’s inventory reserves the dispatch of a request locked above under its version',
       () =>
         tx.returnRequest.updateMany({
-          where: { id: locked.id, version: locked.version, dispatchReservedAt: null },
+          where: {
+            id: locked.id,
+            organizationId: locked.organizationId,
+            supplierOrganizationId: locked.supplierOrganizationId,
+            orderId: locked.orderId,
+            status: locked.status,
+            version: locked.version,
+            dispatchReservationId: null,
+            dispatchReservedAt: null,
+          },
           data: {
             dispatchReservationId: data.reservationId,
             dispatchReservedAt: data.at,
@@ -245,25 +365,40 @@ export class ReturnRepository {
     return runUnscoped(
       'a party reconciles the dispatch of a request locked above, on inventory’s answer',
       async () => {
-        await tx.returnDispatchRelease.create({
+        const expected = {
+          id: data.id,
+          organizationId: locked.organizationId,
+          returnRequestId: locked.id,
+          reservationId: locked.dispatchReservationId,
+          reservedAt: locked.dispatchReservedAt,
+          reservedBy: locked.dispatchReservedBy,
+          reservedCorrelationId: locked.dispatchReservedCorrelationId,
+          withdrawnAt: data.withdrawnAt,
+          releasedAt: data.at,
+          releasedBy: data.by,
+          releasedCorrelationId: data.correlationId,
+          commandKeyHash: data.commandKeyHash,
+        };
+        // Keep the insert independent of the dates used for verification and the audit event.
+        const saved = await tx.returnDispatchRelease.create({
           data: {
-            id: data.id,
-            organizationId: locked.organizationId,
-            returnRequestId: locked.id,
-            reservationId: locked.dispatchReservationId,
-            reservedAt: locked.dispatchReservedAt,
-            reservedBy: locked.dispatchReservedBy,
-            reservedCorrelationId: locked.dispatchReservedCorrelationId,
-            withdrawnAt: data.withdrawnAt,
-            releasedAt: data.at,
-            releasedBy: data.by,
-            releasedCorrelationId: data.correlationId,
-            commandKeyHash: data.commandKeyHash,
+            ...expected,
+            reservedAt: new Date(expected.reservedAt),
+            withdrawnAt: new Date(expected.withdrawnAt),
+            releasedAt: new Date(expected.releasedAt),
           },
         });
+        if (!isDeepStrictEqual(saved, expected)) {
+          throw new RastaError(
+            ERROR_CODES.INTERNAL_ERROR,
+            'Return dispatch release could not be verified',
+          );
+        }
         const { count } = await tx.returnRequest.updateMany({
           where: {
             id: locked.id,
+            organizationId: locked.organizationId,
+            status: locked.status,
             version: locked.version,
             dispatchReservationId: locked.dispatchReservationId,
           },
@@ -281,14 +416,20 @@ export class ReturnRepository {
   }
 
   /** One request with its lines, for either party — the caller checks which. */
-  async findWithLines(id: string, tx?: ExtendedPrismaClient): Promise<ReturnRequestRow | null> {
+  async findWithLines(
+    id: string,
+    tx?: ExtendedPrismaClient,
+    organizationId?: string,
+  ): Promise<ReturnRequestRow | null> {
     const client = tx ?? this.prisma.client;
+    const scope = organizationId === undefined ? {} : { organizationId };
+    const where = tx ? { id, ...scope } : { ...partyWhere(id), ...scope };
     return runUnscoped(
       'a return request names two organizations and the seller is one of them; the party check follows in access',
       () =>
         client.returnRequest.findUnique({
-          where: { id },
-          include: { lines: { orderBy: { id: 'asc' } } },
+          where,
+          include: { lines: { where: scope, orderBy: { id: 'asc' } } },
         }),
     );
   }

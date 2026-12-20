@@ -127,3 +127,21 @@ export {
 } from './credential-environment';
 
 export { CLAIM_TRANSACTION_MAX_WAIT_MS, claimedItemBudgetMs } from './claimed-item-budget';
+
+export {
+  PROVINCE_MODULE_REGISTRY,
+  PROVINCE_SERVICE_NAMES,
+  loadProvinceProfile,
+  parseProvinceProfile,
+  provinceApiModule,
+  provinceAssetOperation,
+  provinceServices,
+} from './province-profile';
+export {
+  ASSET_DOCUMENT_CLASSES,
+  isPublicAssetDocument,
+  restrictedAssetDossier,
+  restrictedAssetRefusal,
+  restrictedAssetTimeline,
+} from './province-asset-views';
+export type { ProvinceModule, ProvinceProfile, ProvinceService } from './province-profile';

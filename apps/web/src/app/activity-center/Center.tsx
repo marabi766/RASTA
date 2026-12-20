@@ -1,0 +1,158 @@
+import { redirect } from 'next/navigation';
+
+import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
+import { Presentation } from '@/app/Presentation';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { toPersianDigits, withoutBidiControls } from '@/lib/format';
+import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
+import { currentJalaliDate } from '@/lib/format/jalali-input';
+import { contextHref } from '@/lib/page-context';
+import { personalInbox } from '@/server/notifications';
+import { pageContext } from '@/server/page-context';
+import { canReadPlatformOrganizations } from '@/server/platform-organizations';
+import { registrationAgenda } from '@/server/province-overview';
+import type { WebSession } from '@/server/session';
+import { actingOrganizationId, actingScope } from '@/server/session-organization';
+import { mintSubmissionId } from '@/server/submission';
+import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
+import { Alert, AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+
+import { markNotificationRead } from './actions';
+import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
+
+export async function Center({
+  session,
+  calendar,
+  initialDate,
+  unreadOnly = false,
+  failed = false,
+}: {
+  session: WebSession;
+  calendar: boolean;
+  initialDate?: JalaliDay;
+  unreadOnly?: boolean;
+  failed?: boolean;
+}): Promise<React.JSX.Element> {
+  const personal = actingOrganizationId(session) !== null;
+  if (!personal && !canReadPlatformOrganizations(session)) redirect(NO_ORGANIZATION_PATH);
+
+  const context = pageContext(session);
+  const inbox = personal ? await personalInbox(session, unreadOnly) : null;
+  const registrations = personal ? null : await registrationAgenda(session);
+  const items: AgendaItem[] = personal
+    ? (inbox?.items ?? []).map((message) => ({
+        key: message.id,
+        title: withoutBidiControls(message.title),
+        body: withoutBidiControls(message.body),
+        date: formatJalaliDate(message.createdAt),
+        stamp: formatJalaliDateTime(message.createdAt),
+        unread: message.state === 'UNREAD',
+        priority: message.severity !== 'INFO',
+        action:
+          !calendar && message.state === 'UNREAD' ? (
+            <form action={markNotificationRead}>
+              <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+              <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
+              <input type="hidden" name="notification" value={message.id} />
+              <Button type="submit" tone="secondary">
+                علامت‌گذاری به‌عنوان خوانده‌شده
+              </Button>
+            </form>
+          ) : null,
+      }))
+    : (registrations ?? [])
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map(({ county, date, count }) => ({
+          key: date + county,
+          count,
+          date,
+          stamp: date,
+          title: 'شهرستان ' + county,
+          body: toPersianDigits(String(count)) + ' درخواست در انتظار تأیید هویت',
+        }));
+
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={
+        <PortalSidebar
+          session={session}
+          currentHref={calendar ? '/calendar' : '/activity-center'}
+        />
+      }
+    >
+      <PageHeader
+        title={calendar ? 'تقویم شمسی' : 'مرکز اعلان‌ها'}
+        description={
+          personal
+            ? 'اعلان‌های شخصی شما در سازمان جاری، به وقت تهران'
+            : 'درخواست‌های در انتظار استان به تفکیک شهرستان و تاریخ ثبت، به وقت تهران'
+        }
+        actions={
+          <>
+            <Presentation />
+            <ButtonLink tone="secondary" href={calendar ? '/activity-center' : '/calendar'}>
+              {calendar ? 'مرکز اعلان‌ها' : 'تقویم شمسی'}
+            </ButtonLink>
+          </>
+        }
+      />
+      {personal && failed && (
+        <Alert tone="warning">
+          تغییر وضعیت تأیید نشد. پیش از تلاش دوباره، وضعیت اعلان و سازمان جاری را بررسی کنید.
+        </Alert>
+      )}
+      {personal && !calendar && (
+        <nav aria-label="فیلتر اعلان‌ها" className="flex flex-wrap gap-2">
+          <ButtonLink
+            href="/activity-center"
+            tone={unreadOnly ? 'secondary' : 'primary'}
+            aria-current={unreadOnly ? undefined : 'page'}
+          >
+            همهٔ اعلان‌ها
+          </ButtonLink>
+          <ButtonLink
+            href={contextHref(context, '/activity-center', { state: 'UNREAD' })}
+            tone={unreadOnly ? 'primary' : 'secondary'}
+            aria-current={unreadOnly ? 'page' : undefined}
+          >
+            فقط خوانده‌نشده‌ها
+          </ButtonLink>
+        </nav>
+      )}
+      {inbox?.hasMore && (
+        <Alert tone="warning">
+          {unreadOnly
+            ? 'فقط ۱۰۰ اعلان خوانده‌نشدهٔ اخیر نمایش داده می‌شود.'
+            : 'فقط ۱۰۰ اعلان اخیر در این نما نمایش داده می‌شود.'}
+        </Alert>
+      )}
+      {inbox || registrations ? (
+        <Agenda
+          key={JSON.stringify([unreadOnly, initialDate])}
+          context={context}
+          items={items}
+          personal={personal}
+          calendar={calendar}
+          initialDate={initialDate}
+          unreadOnly={unreadOnly}
+          today={currentJalaliDate()}
+        />
+      ) : (
+        <Alert tone="warning">دریافت اطلاعات کامل نشد. کمی بعد دوباره تلاش کنید.</Alert>
+      )}
+      {!personal && (
+        <ButtonLink href="/platform/organizations/pending" tone="secondary">
+          بررسی درخواست‌ها
+        </ButtonLink>
+      )}
+    </AppShell>
+  );
+}

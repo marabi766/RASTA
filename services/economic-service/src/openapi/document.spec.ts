@@ -1,6 +1,11 @@
-import { enrichOpenApiDocument } from './document';
+import { VersioningType, type Type } from '@nestjs/common';
+import { MODULE_METADATA } from '@nestjs/common/constants';
+import { NestFactory } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { documentationModuleFor } from '@rasta/nest-common';
+import { enrichOpenApiDocument, publishOperationSecurity } from './document';
+import { AppModule } from '../app.module';
 import { INVALID_CURSOR_MESSAGE } from '../shared/cursor';
-import type { OpenAPIObject } from '@nestjs/swagger';
 
 /**
  * The published contract, assembled.
@@ -13,7 +18,8 @@ import type { OpenAPIObject } from '@nestjs/swagger';
  * every generated client.
  *
  * `api-operability.int-spec.ts` proves the document generates against the real
- * application. This file covers the shapes that application does not produce:
+ * application. Alongside the generated reward history contract, this file
+ * covers the shapes that application does not produce:
  * a document with no paths, an operation that is not one, a route that already
  * carries parameters, and the fallbacks for a route nobody registered.
  */
@@ -110,10 +116,20 @@ describe('enrichOpenApiDocument', () => {
     const document = emptyDocument();
     document.paths = {
       '/v1/commissions/rules': { post: nest('201'), get: nest('200') },
+      '/v1/commissions/rules/{id}': { patch: nest('200') },
       '/v1/commissions': { get: nest('200') },
     } as never;
 
     const enriched = enrichOpenApiDocument(document);
+    for (const operation of [
+      enriched.paths['/v1/commissions/rules']?.post,
+      enriched.paths['/v1/commissions/rules/{id}']?.patch,
+    ]) {
+      expect(operation?.parameters).toContainEqual(
+        expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true }),
+      );
+      expect(operation?.responses['409']).toHaveProperty(['headers', 'Retry-After']);
+    }
     const rules = enriched.paths['/v1/commissions/rules'] as Record<string, never>;
     const body = JSON.stringify((rules.post as unknown as { requestBody: unknown }).requestBody);
     // Required, closed to the seven lines of the contract — never free text.
@@ -153,23 +169,24 @@ describe('enrichOpenApiDocument', () => {
     },
   );
 
-  it('publishes reward rule creation as idempotent, with its key’s errors (economic audit F1)', () => {
-    // The service requires the key itself: the gateway's `rewards` prefix
-    // does not (api-gateway routes.ts), so it is this document that tells a
-    // client a retry is safe only with one.
+  it.each([
+    ['/v1/rewards/rules', 'post', '201'],
+    ['/v1/rewards/rules/{id}', 'patch', '200'],
+    ['/v1/commissions/rules', 'post', '201'],
+    ['/v1/commissions/rules/{id}', 'patch', '200'],
+  ] as const)('publishes idempotency headers and errors for %s %s', (path, method, status) => {
     const document = emptyDocument();
-    document.paths = { '/v1/rewards/rules': { post: nest('201') } } as never;
+    document.paths = { [path]: { [method]: nest(status) } } as never;
 
     const enriched = enrichOpenApiDocument(document);
-    const create = (enriched.paths['/v1/rewards/rules'] as Record<string, never>)
-      .post as unknown as {
+    const create = (enriched.paths[path] as Record<string, never>)[method] as unknown as {
       parameters: { name: string; in: string; required: boolean }[];
       responses: Record<string, { description?: string; headers?: Record<string, unknown> }>;
     };
     const key = create.parameters.find((parameter) => parameter.name === 'Idempotency-Key');
     expect(key).toMatchObject({ in: 'header', required: true });
     expect(Object.keys(create.responses).sort()).toEqual(
-      ['201', '400', '401', '403', '404', '409', '422', '500'].sort(),
+      [status, '400', '401', '403', '404', '409', '422', '500'].sort(),
     );
     expect(create.responses['400']?.description).toContain('Idempotency-Key');
     expect(create.responses['409']?.description).toContain('idempotency key reused');
@@ -215,6 +232,17 @@ describe('enrichOpenApiDocument', () => {
     expect(() => enrichOpenApiDocument(document)).toThrow(
       /POST \/v1\/transactions\/\{id\}\/refund declares \d success statuses/,
     );
+  });
+
+  it.each([
+    ['/v1/rewards/me', {}],
+    ['/v1/rewards/me', { '200': {}, '201': {}, '400': {} }],
+    ['/v1/transactions', { '400': {} }],
+  ] as const)('refuses to infer a success for GET %s with responses %j', (path, responses) => {
+    const document = emptyDocument();
+    document.paths = { [path]: { get: { responses } } } as never;
+
+    expect(() => enrichOpenApiDocument(document)).toThrow('exactly one is needed');
   });
 
   it('declares an optional integer Retry-After on an idempotent route’s 409, and only there', () => {
@@ -304,11 +332,50 @@ describe('enrichOpenApiDocument', () => {
     expect(unprocessable('/v1/settlements')).not.toContain('BUSINESS_LINE_REQUIRED');
   });
 
+  it('publishes reward history pagination, invalid queries and access errors together', async () => {
+    const controllers = Reflect.getMetadata(MODULE_METADATA.CONTROLLERS, AppModule) as Type[];
+    const app = await NestFactory.create(documentationModuleFor(controllers), { logger: false });
+    try {
+      app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+      const built = SwaggerModule.createDocument(
+        app,
+        new DocumentBuilder().addBearerAuth().build(),
+      );
+      const document = publishOperationSecurity(enrichOpenApiDocument(built), app);
+      const operation = document.paths['/v1/rewards/me']!.get!;
+
+      expect(operation.security).toEqual([{ bearer: [] }]);
+      expect(operation.parameters).toEqual(
+        expect.arrayContaining(
+          ['limit', 'cursor', 'triggerEvent'].map((name) =>
+            expect.objectContaining({ name, in: 'query', required: false }),
+          ),
+        ),
+      );
+      expect(operation.description).toContain('nextCursor');
+      expect(Object.keys(operation.responses).sort()).toEqual(['200', '400', '401', '403', '500']);
+      expect(operation.responses['200']).toMatchObject({
+        content: { 'application/json': {} },
+      });
+      expect(operation.responses['400']).toMatchObject({
+        description: expect.stringContaining('VALIDATION_FAILED'),
+      });
+      for (const status of ['400', '401', '403']) {
+        expect(operation.responses[status]).toMatchObject({
+          content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each([
     '/v1/transactions',
     '/v1/settlements',
     '/v1/ledger/accounts/{id}/entries',
     '/v1/commissions',
+    '/v1/rewards/me',
     '/v1/payment-intents',
   ])('publishes the out-of-scope cursor refusal on %s', (path) => {
     // Every cursor-paginated list resolves its cursor in its own scope and

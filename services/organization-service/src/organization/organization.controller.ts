@@ -43,6 +43,16 @@ export const ECONOMIC_SERVICE = 'economic-service';
  * the same question and answer.
  */
 export const MARKETPLACE_SERVICE = 'marketplace-service';
+/** Purchase order checks need only proof of membership in the signed subtree. */
+export const PROCUREMENT_SERVICE = 'procurement-service';
+
+const HIERARCHY_CALLERS = [
+  CONSTRUCTION_SERVICE,
+  CONTRACT_SERVICE,
+  ECONOMIC_SERVICE,
+  MARKETPLACE_SERVICE,
+  PROCUREMENT_SERVICE,
+] as const;
 
 const subtreeQuerySchema = z
   .object({ maxDepth: numberInput(z.number().int().min(1).max(10)).optional() })
@@ -76,22 +86,15 @@ export class OrganizationController {
   }
 
   /**
-   * One organization, for a person; for construction-service, contract-service,
-   * economic-service and marketplace-service, only a yes.
-   *
-   * Each asks one question here (Q-70 (7), decided 2026-09-26): is this
-   * organization the one its service token is signed for, or beneath it? It
-   * calls with an `X-Internal-Token` signed for the union's organization, and
-   * gets `{ id }` or 404 — never the organization's record, locations or
-   * contacts. A person's request is unchanged.
+   * Only a person may receive the organization record, locations or contacts.
+   * Services can confirm membership in their signed subtree (Q-70 (7)).
    */
   @Get(':id')
-  @AllowService(CONSTRUCTION_SERVICE, CONTRACT_SERVICE, ECONOMIC_SERVICE, MARKETPLACE_SERVICE)
+  @AllowService(...HIERARCHY_CALLERS)
   @ApiOperation({
     summary: 'Get one organization with locations and contacts',
     description:
-      'Service callers (construction-service, contract-service, economic-service and marketplace-service only) ' +
-      'receive ' +
+      `Service callers (${HIERARCHY_CALLERS.join(', ')} only) receive ` +
       '`{ id, hierarchyVersion }` when the organization is ' +
       'the one their token is signed for or beneath it, and 404 otherwise.',
   })

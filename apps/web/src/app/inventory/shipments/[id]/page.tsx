@@ -1,12 +1,12 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { INVENTORY_COMMANDS } from '@/lib/inventory-commands';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { fetchShipment, fetchShipmentTracking } from '@/server/inventory';
+import { fetchShipment, fetchShipmentTracking, matchesShipmentRequest } from '@/server/inventory';
 import {
   inventoryCallerOf,
   isConsigneeOnly,
@@ -16,20 +16,20 @@ import {
 import { mintInventorySubmission } from '@/server/inventory-replay';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
 import { ShipmentScreen } from './ShipmentScreen';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 
 /**
  * The `/inventory/shipments/[id]` route — one shipment and its tracking
  * (ADR-056 § 2, § 5), with the dispatch and the delivery.
  *
- * **No role check on the read.** inventory-service lets the owner of the origin
- * warehouse and the shipment's consignee read it, each through its own roles,
- * and answers `404` to everyone else, exactly as for an id that does not exist;
- * the screen says the same for both.
+ * The service authorizes the origin and consignee through their own roles.
+ * Recheck the request and acting role before using the detail. A mismatch
+ * gets the same screen as a missing shipment.
  *
  * Which moves are drawn is `shipmentMovesFor`: a copy of the service's own
  * checks — an operator of the origin warehouse's owner, from the status the
@@ -60,10 +60,14 @@ export default async function ShipmentPage({
     INVENTORY_COMMANDS,
   );
 
-  const [shipment, tracking] = await Promise.all([
-    fetchShipment(session, id),
-    fetchShipmentTracking(session, id),
-  ]);
+  const detail = await fetchShipment(session, id);
+  const shipment =
+    detail.kind === 'OK' && !matchesShipmentRequest(session, id, detail.data)
+      ? ({ kind: 'NOT_FOUND' } as const)
+      : detail;
+  // A second lookup could authorize tracking for a different warehouse or consignee.
+  const tracking =
+    shipment.kind === 'OK' ? await fetchShipmentTracking(session, id, shipment.data) : shipment;
 
   const caller = inventoryCallerOf(session);
   const offered: OfferedInventoryCommand[] =
@@ -82,14 +86,10 @@ export default async function ShipmentPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
     >

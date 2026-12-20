@@ -18,6 +18,9 @@ function offer(overrides: Partial<PriceableOffer> = {}): PriceableOffer {
     id: 'OFR_1',
     organizationId: SUPPLIER,
     productId: 'PRD_1',
+    productStatus: 'ACTIVE',
+    productKind: 'GOOD',
+    productName: 'واشر',
     unitPriceMinor: 250_000n,
     currency: 'IRR',
     availableQuantity: 10,
@@ -42,6 +45,7 @@ describe('the price comes from the offer', () => {
 
     expect(priced.totalAmountMinor).toBe(1_000_000n);
     expect(priced.lines[0]?.unitPriceMinor).toBe(250_000n);
+    expect(priced.lines[0]?.productName).toBe('واشر');
     expect(priced.lines[0]?.lineTotalMinor).toBe(1_000_000n);
   });
 
@@ -82,7 +86,35 @@ describe('the price comes from the offer', () => {
   });
 });
 
+describe('parts orders require goods', () => {
+  it.each(['SERVICE', 'UNKNOWN', ''])('refuses product kind "%s"', (productKind) => {
+    expect(() =>
+      priceOrder(
+        [{ offerId: 'OFR_1', offerVersion: 3, quantity: 1 }],
+        catalogue(offer({ productKind })),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'BUSINESS_RULE_VIOLATION' }));
+  });
+
+  it('does not disclose the kind of an unpublished offer', () => {
+    expect(() =>
+      priceOrder(
+        [{ offerId: 'OFR_1', offerVersion: 3, quantity: 1 }],
+        catalogue(offer({ productKind: 'SERVICE', status: 'DRAFT' })),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
+  });
+});
+
 describe('an offer that is not for sale does not exist', () => {
+  it.each([3, 2])('hides an archived product even at offer version %i', (offerVersion) => {
+    const displayed = offer();
+    const archived = { ...displayed, productStatus: 'ARCHIVED' };
+    expect(() =>
+      priceOrder([{ offerId: displayed.id, offerVersion, quantity: 1 }], catalogue(archived)),
+    ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
+  });
+
   it.each(['DRAFT', 'SUSPENDED', 'WITHDRAWN'])('reports 404 for a %s offer', (status) => {
     // 404 rather than 422: to this buyer an unpublished offer is not a refused
     // purchase, it is an offer they were never shown.

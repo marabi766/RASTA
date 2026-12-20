@@ -137,6 +137,7 @@ export class FakeDocuments implements DocumentLookup {
       id: documentId,
       organizationId,
       status: 'REGISTERED',
+      documentClass: 'OTHER',
       ownerResourceType: null,
       ownerResourceId: null,
       ...this.details.get(documentId),

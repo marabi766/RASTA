@@ -456,6 +456,7 @@
         "REGISTRATION_INTAKE_BATCH_SIZE",
         "CONSTRUCTION_*",
         "GATEWAY_*",
+        "RASTA_PROVINCE_PROFILE",
         "PORT",
         "PORT_API_GATEWAY",
         "SHUTDOWN_TIMEOUT_MS",

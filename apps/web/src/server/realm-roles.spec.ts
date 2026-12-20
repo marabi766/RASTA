@@ -88,6 +88,14 @@ describe('tokenAuthority — the roles the service will act on, from the token',
   const ORG = 'ORG-DEH-0001';
   const OTHER = 'ORG-DEH-0002';
 
+  it('refuses a global pair as the only local grant and keeps valid roles in mixed grants', () => {
+    const claims = { org_id: ORG, org_ids: [ORG, OTHER] };
+    const pairs = [`${ORG}:SYSTEM_ADMIN`, `${OTHER}:UNION_ADMIN`];
+    expect(sessionRoles(pinnedTokens(token({ ...claims, org_roles: pairs })))).toBeNull();
+    const mixed = token({ ...claims, org_roles: [...pairs, `${ORG}:DRIVER`] });
+    expect(sessionRoles(pinnedTokens(mixed))).toEqual(['DRIVER']);
+  });
+
   it('is the resolved organization’s org_roles plus the global realm roles', () => {
     const jwt = token({
       org_id: ORG,

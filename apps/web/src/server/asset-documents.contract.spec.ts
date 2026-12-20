@@ -246,6 +246,31 @@ describe('the file in document-service', () => {
     expect('Asset'.length).toBeLessThanOrEqual(64);
   });
 
+  it('returns the stored organization, class and owner on registration and replay', () => {
+    const lifecycle = parseSource(lifecycleSource);
+    const finalize = squash(handlerOf(lifecycle, 'finalize').getText());
+    expect(finalize).toContain('returntoView(created)');
+    expect(finalize).toContain('returntoView(existing)');
+
+    const view = collect(lifecycle, ts.isFunctionDeclaration).find(
+      (fn) => fn.name?.text === 'toView',
+    );
+    const mapping = squash(view?.getText());
+    const properties = schemaProperties(documentDto, 'documentViewSchema');
+    for (const field of [
+      'id',
+      'organizationId',
+      'documentClass',
+      'ownerResourceType',
+      'ownerResourceId',
+    ]) {
+      expect(squash(properties.get(field))).toBe(
+        field.startsWith('owner') ? 'z.string().nullable()' : 'z.string()',
+      );
+      expect(mapping).toContain(`${field}:row.${field},`);
+    }
+  });
+
   it('says every sentence the portal words, in the place the portal says it was found', () => {
     for (const sentence of Object.keys(DOCUMENT_SERVICE_MESSAGES)) {
       const literal = collect(

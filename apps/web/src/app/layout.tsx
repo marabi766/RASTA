@@ -4,8 +4,10 @@ import { Suspense, type ReactNode } from 'react';
 import { readThemePreference } from '@/server/theme';
 
 import { AccountGuard } from './AccountGuard';
+import { PortalIntro } from './PortalIntro';
 import { vazirmatn } from './fonts';
 import './globals.css';
+import './brand/motion.css';
 
 export const metadata: Metadata = {
   title: 'رستا',
@@ -40,15 +42,37 @@ export const metadata: Metadata = {
  * an account change in the same document, are declared by each page
  * (`PageThemeOwner`), not by anything above it (PR 595 review, F1).
  */
-export default async function RootLayout({ children }: { children: ReactNode }) {
+function CopyrightFooter(): React.JSX.Element {
+  const year = new Date().getUTCFullYear();
+  const persianYear = new Intl.NumberFormat('fa-IR', { useGrouping: false }).format(year);
+
+  return (
+    <footer className="rasta-site-footer">
+      <p lang="fa" dir="rtl">
+        © {persianYear} شرکت رستا نوآور انفورماتیک. تمامی حقوق محفوظ است.
+      </p>
+      <p lang="en" dir="ltr">
+        © {year} Rasta Noavar Informatics Co. All rights reserved.
+      </p>
+    </footer>
+  );
+}
+
+export default async function RootLayout({
+  children,
+}: {
+  children: ReactNode;
+}): Promise<React.JSX.Element> {
   const { theme } = await readThemePreference();
   return (
     <html lang="fa" dir="rtl" data-theme={theme} className={vazirmatn.variable}>
       <body>
+        <PortalIntro />
         {children}
         <Suspense fallback={null}>
           <AccountGuard />
         </Suspense>
+        <CopyrightFooter />
       </body>
     </html>
   );

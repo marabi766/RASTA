@@ -22,6 +22,7 @@ import {
   walletHoldStatusLabel,
 } from '@/lib/labels';
 import { formatJalaliDateLong, formatMoney } from '@/lib/format';
+import { transactionScope } from '@/server/province';
 import type {
   HoldsPage,
   PaymentProviderDisclosure,
@@ -166,6 +167,7 @@ function HoldRows({ holds }: { holds: HoldsPage }) {
 }
 
 function TransactionFilters({ query }: { query: InContext<TransactionListQuery> }) {
+  const { types } = transactionScope();
   return (
     <form
       method="get"
@@ -200,11 +202,13 @@ function TransactionFilters({ query }: { query: InContext<TransactionListQuery> 
           className={CONTROL}
         >
           <option value="">همه</option>
-          {transactionTypeOptions.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
+          {transactionTypeOptions
+            .filter(({ value }) => types.includes(value))
+            .map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
         </select>
       </label>
 
@@ -314,6 +318,11 @@ export function WalletScreen({
       {/* Over the balances and the history too, whichever of them read (Q-14): «حالت نمایشی», or
           that the provider is unknown — never an unlabelled balance. */}
       <DemoModeNotice mode={demoModeOf(provider)} />
+      {demoModeOf(provider) === 'UNKNOWN' ? (
+        <p role="status" className="text-sm text-content-muted">
+          اطلاعات پرداخت موقتاً در دسترس نیست.
+        </p>
+      ) : null}
 
       {wallet.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
       {wallet.kind === 'UNAVAILABLE' ? (

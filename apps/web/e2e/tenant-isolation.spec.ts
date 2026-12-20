@@ -217,7 +217,7 @@ test.describe('tenant isolation through the live stack', () => {
       expect(foreign).not.toContain(OTHER_TENANT_ASSET_TAG);
     });
 
-    test('another organization’s driver is answered exactly as a driver that does not exist', async ({
+    test('another organization’s driver is answered exactly as a driver that does not exist @full-stack', async ({
       page,
     }) => {
       await page.goto('/drivers/DRV-SEED-0003');
@@ -232,7 +232,7 @@ test.describe('tenant isolation through the live stack', () => {
       expect(foreign).not.toContain('USR-SEED-DEHYARI2-ADMIN');
     });
 
-    test('the driver list holds its own drivers and not the other organization’s', async ({
+    test('the driver list holds its own drivers and not the other organization’s @full-stack', async ({
       page,
     }) => {
       await page.goto('/drivers');
@@ -285,7 +285,7 @@ test.describe('tenant isolation through the live stack', () => {
     });
   });
 
-  test.describe('repair orders', () => {
+  test.describe('repair orders @full-stack', () => {
     // Every repair-order write needs an Idempotency-Key at the gateway; each
     // call here is its own request, so each gets its own.
     const headers = (token: string) => ({
@@ -397,7 +397,7 @@ test.describe('tenant isolation through the live stack', () => {
       expect(foreign).not.toContain(OWN_ASSET_TAG);
     });
 
-    test('has no maintenance requests, and ORG-DEH-0001’s are answered as missing ones', async ({
+    test('has no maintenance requests, and ORG-DEH-0001’s are answered as missing ones @full-stack', async ({
       page,
     }) => {
       await page.goto('/maintenance');
@@ -414,7 +414,9 @@ test.describe('tenant isolation through the live stack', () => {
       expect(foreign).toBe(missing);
     });
 
-    test('the driver list holds its own driver and not ORG-DEH-0001’s', async ({ page }) => {
+    test('the driver list holds its own driver and not ORG-DEH-0001’s @full-stack', async ({
+      page,
+    }) => {
       await page.goto('/drivers');
       await expect(page.getByRole('heading', { level: 1 })).toHaveText('راننده و تخصیص');
 
@@ -467,7 +469,8 @@ test.describe('tenant isolation through the live stack', () => {
    * Under `CI`, a skip of this block fails the job: see the guard at the top
    * of this file (`LIVE_STACK_FLAGS`), which checks both flags.
    */
-  test.describe('EXP-004 — projects and inventory, created live for this run', () => {
+  test.describe('EXP-004 — tenant isolation for enabled modules', () => {
+    const projectsEnabled = process.env.RASTA_PROVINCIAL_E2E !== 'true';
     test.skip(
       process.env.WEB_LIVE_STACK_E2E_EXP004 !== 'true',
       'needs construction-service and inventory-service alongside the usual live stack — set ' +
@@ -538,9 +541,13 @@ test.describe('tenant isolation through the live stack', () => {
       const contextB = await browser.newContext();
       const sessionB = await installLiveSession(contextB, 'orgAdminB');
 
-      [projectA, projectB, warehouseA, warehouseB] = await Promise.all([
-        createProject(request, sessionA.accessToken, PROJECT_A_TITLE),
-        createProject(request, sessionB.accessToken, PROJECT_B_TITLE),
+      if (projectsEnabled) {
+        [projectA, projectB] = await Promise.all([
+          createProject(request, sessionA.accessToken, PROJECT_A_TITLE),
+          createProject(request, sessionB.accessToken, PROJECT_B_TITLE),
+        ]);
+      }
+      [warehouseA, warehouseB] = await Promise.all([
         createWarehouse(request, sessionA.accessToken, WAREHOUSE_A_NAME),
         createWarehouse(request, sessionB.accessToken, WAREHOUSE_B_NAME),
       ]);
@@ -549,16 +556,16 @@ test.describe('tenant isolation through the live stack', () => {
       await contextB.close();
     });
 
-    test('ORG-DEH-0001 sees its own project and warehouse, not ORG-DEH-0002’s', async ({
-      page,
-    }) => {
+    test('ORG-DEH-0001 sees its own entries, not ORG-DEH-0002’s', async ({ page }) => {
       await installLiveSession(page.context(), 'orgAdmin');
 
-      await page.goto('/projects');
-      await expect(page.getByRole('heading', { level: 1 })).toHaveText('پروژه‌های عمرانی');
-      const projects = await mainText(page);
-      expect(projects).toContain(PROJECT_A_TITLE);
-      expect(projects).not.toContain(PROJECT_B_TITLE);
+      if (projectsEnabled) {
+        await page.goto('/projects');
+        await expect(page.getByRole('heading', { level: 1 })).toHaveText('پروژه‌های عمرانی');
+        const projects = await mainText(page);
+        expect(projects).toContain(PROJECT_A_TITLE);
+        expect(projects).not.toContain(PROJECT_B_TITLE);
+      }
 
       await page.goto('/inventory');
       await expect(page.getByRole('heading', { level: 1 })).toHaveText('انبار');
@@ -567,19 +574,21 @@ test.describe('tenant isolation through the live stack', () => {
       expect(warehouses).not.toContain(WAREHOUSE_B_NAME);
     });
 
-    test('ORG-DEH-0001’s own project and warehouse are shown, not refused', async ({ page }) => {
+    test('ORG-DEH-0001’s own details are shown, not refused', async ({ page }) => {
       const live = await installLiveSession(page.context(), 'orgAdmin');
 
-      await page.goto(`/projects/${projectA}`);
-      await expect(page.getByText('این پروژه پیدا نشد')).toHaveCount(0);
-      expect(await mainText(page)).toContain(PROJECT_A_TITLE);
+      if (projectsEnabled) {
+        await page.goto(`/projects/${projectA}`);
+        await expect(page.getByText('این پروژه پیدا نشد')).toHaveCount(0);
+        expect(await mainText(page)).toContain(PROJECT_A_TITLE);
+      }
 
       await page.goto(withContext(live.context, `/inventory?warehouse=${warehouseA}`));
       await expect(page.getByText('انبار یافت نشد')).toHaveCount(0);
       expect(await mainText(page)).toContain(WAREHOUSE_A_NAME);
     });
 
-    test('ORG-DEH-0002’s project is answered exactly as a project that does not exist', async ({
+    test('ORG-DEH-0002’s project is answered exactly as a project that does not exist @full-stack', async ({
       page,
     }) => {
       await installLiveSession(page.context(), 'orgAdmin');
@@ -630,14 +639,16 @@ test.describe('tenant isolation through the live stack', () => {
     }) => {
       const live = await installLiveSession(page.context(), 'orgAdminB');
 
-      await page.goto('/projects');
-      const projects = await mainText(page);
-      expect(projects).toContain(PROJECT_B_TITLE);
-      expect(projects).not.toContain(PROJECT_A_TITLE);
+      if (projectsEnabled) {
+        await page.goto('/projects');
+        const projects = await mainText(page);
+        expect(projects).toContain(PROJECT_B_TITLE);
+        expect(projects).not.toContain(PROJECT_A_TITLE);
 
-      await page.goto(`/projects/${projectA}`);
-      await expect(page.getByText('این پروژه پیدا نشد')).toBeVisible();
-      expect(await mainText(page)).not.toContain(PROJECT_A_TITLE);
+        await page.goto(`/projects/${projectA}`);
+        await expect(page.getByText('این پروژه پیدا نشد')).toBeVisible();
+        expect(await mainText(page)).not.toContain(PROJECT_A_TITLE);
+      }
 
       await page.goto('/inventory');
       const warehouses = await mainText(page);

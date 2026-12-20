@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import type { Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher } from '../events/publisher';
@@ -31,6 +32,20 @@ export class RfqClose {
       closedBy,
       updatedAt: now,
     });
+    // Both callers must abort the transaction if the read-back cannot attest this exact close.
+    if (
+      closed.id !== rfq.id ||
+      closed.organizationId !== rfq.organizationId ||
+      closed.aggregationId !== rfq.aggregationId ||
+      closed.status !== 'CLOSED' ||
+      closed.version !== rfq.version + 1 ||
+      !(closed.closedAt instanceof Date) ||
+      closed.closedAt.getTime() !== now.getTime() ||
+      closed.closedBy !== closedBy
+    ) {
+      throw RastaError.internal('Persisted RFQ close is inconsistent');
+    }
+
     await this.publisher.enqueue(tx, {
       eventName: 'RFQ_CLOSED',
       aggregateId: rfq.id,

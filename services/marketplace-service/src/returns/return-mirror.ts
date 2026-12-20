@@ -1,7 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { MirrorFacts } from './return-goods';
+import { createHash } from 'node:crypto';
 import {
   DLQ_REASONS,
   INVENTORY_RETURN_EVENTS,
   INVENTORY_RETURN_EVENT_SCHEMAS,
+  RETURN_SHIPMENT_AGGREGATE,
   type EventEnvelope,
   type InventoryReturnEventName,
   type ReturnShipmentDispatchedPayload,
@@ -113,6 +117,13 @@ export function mirrorStepOf(envelope: EventEnvelope): MirrorStep | null {
       'the envelope tenant is not the payload organizationId (ADR-061 § 5)',
     );
   }
+  if (
+    envelope.aggregateType !== RETURN_SHIPMENT_AGGREGATE ||
+    envelope.aggregateId !== payload.returnShipmentId ||
+    (envelope.streamKey !== undefined && envelope.streamKey !== payload.returnShipmentId)
+  ) {
+    throw refuse(DLQ_REASONS.SOURCE_UNCONFIRMED, envelope, 'shipment identity mismatch');
+  }
   const step = STEP_OF[envelope.eventName];
   if (payload.returnShipmentVersion !== step.seq) {
     // The schema's literal makes this unreachable; kept so a contract change cannot skew the map.
@@ -167,6 +178,82 @@ function stepReached(request: MirroredRequest): number {
 
 const PHYSICAL: readonly ReturnStatus[] = ['IN_TRANSIT', 'RECEIVED', 'INSPECTED', 'RESOLVED'];
 
+type MirrorIdentity = Pick<
+  MirroredRequest,
+  'id' | 'organizationId' | 'supplierOrganizationId' | 'orderId'
+>;
+
+/** Check the lock before loading buyer lines. A miss in the buyer's scope reveals no other tenant. */
+export function assertMirrorSource(
+  envelope: EventEnvelope,
+  step: MirrorStep,
+  request: MirrorIdentity | null,
+): asserts request is MirrorIdentity {
+  const payload = step.payload;
+  if (
+    !request ||
+    request.id !== payload.returnRequestId ||
+    request.supplierOrganizationId !== envelope.tenantId ||
+    request.organizationId !== payload.buyerOrganizationId ||
+    request.orderId !== payload.orderId
+  ) {
+    throw refuse(DLQ_REASONS.SOURCE_UNCONFIRMED, envelope, 'return request identity mismatch');
+  }
+}
+
+// The append-only history command key commits to the shipment facts needed by the next
+// check. Keep this encoding stable across deployments. Line order is not significant.
+function lineHash(
+  payload: MirrorStep['payload'],
+  status: 'IN_TRANSIT' | 'RECEIVED',
+  lines: ([string, string, number] | [string, number])[],
+): string {
+  lines.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'return-mirror.lines.v1',
+        status,
+        payload.buyerOrganizationId,
+        payload.organizationId,
+        payload.orderId,
+        payload.returnRequestId,
+        payload.returnShipmentId,
+        payload.destinationWarehouseId,
+        lines,
+      ]),
+    )
+    .digest('hex');
+}
+
+function dispatchHash(
+  payload: ReturnShipmentDispatchedPayload | ReturnShipmentReceivedPayload,
+): string {
+  return lineHash(
+    payload,
+    'IN_TRANSIT',
+    payload.lines.map((line) => [line.orderLineId, line.productId, line.expectedQuantity]),
+  );
+}
+
+export function mirrorLineEvidence(step: MirrorStep): string | null {
+  switch (step.to) {
+    case 'IN_TRANSIT':
+      return dispatchHash(step.payload);
+    case 'RECEIVED':
+      // The full line set was checked against dispatch. Zero receipts have no disposition.
+      return lineHash(
+        step.payload,
+        'RECEIVED',
+        step.payload.lines
+          .filter((line) => line.receivedQuantity > 0)
+          .map((line) => [line.orderLineId, line.receivedQuantity]),
+      );
+    default:
+      return null;
+  }
+}
+
 /**
  * Checks a step against the request it names (Q-133 (2)): it exists, its parties are the
  * event's, it was authorized and not withdrawn, the shipment is the one already on it, and —
@@ -181,26 +268,10 @@ export function decideMirror(
   step: MirrorStep,
   request: MirroredRequest | null,
   rules: MirrorRules,
+  priorLineHash: string | null = null,
 ): MirrorDecision {
   const payload = step.payload;
-  if (!request) {
-    throw refuse(
-      DLQ_REASONS.BUSINESS_RULE_VIOLATION,
-      envelope,
-      `return request ${payload.returnRequestId} does not exist here`,
-    );
-  }
-  if (
-    request.supplierOrganizationId !== envelope.tenantId ||
-    request.organizationId !== payload.buyerOrganizationId ||
-    request.orderId !== payload.orderId
-  ) {
-    throw refuse(
-      DLQ_REASONS.SOURCE_UNCONFIRMED,
-      envelope,
-      `return request ${request.id} is not between the event's organizations or of its order`,
-    );
-  }
+  assertMirrorSource(envelope, step, request);
   if (request.status !== 'AUTHORIZED' && !PHYSICAL.includes(request.status)) {
     throw refuse(
       DLQ_REASONS.BUSINESS_RULE_VIOLATION,
@@ -220,7 +291,7 @@ export function decideMirror(
   if (step.seq <= reached) return 'STALE';
   if (step.seq > reached + 1) return 'AHEAD';
 
-  assertLinesOfRequest(envelope, step, request, rules);
+  assertLinesOfRequest(envelope, step, request, rules, priorLineHash);
   return 'APPLY';
 }
 
@@ -229,6 +300,7 @@ function assertLinesOfRequest(
   step: MirrorStep,
   request: MirroredRequest,
   rules: MirrorRules,
+  priorLineHash: string | null,
 ): void {
   const requested = new Map(request.lines.map((line) => [line.orderLineId, line]));
   const notOfRequest = (orderLineId: string) =>
@@ -266,6 +338,9 @@ function assertLinesOfRequest(
           );
         }
       }
+      if (step.to === 'RECEIVED' && dispatchHash(step.payload) !== priorLineHash) {
+        throw new LineEvidenceMismatch(envelope, 'receipt lines differ from dispatch');
+      }
       if (step.eventName === 'RETURN_SHIPMENT_DISPATCHED' && !rules.partialDispatchAllowed) {
         const shipped = new Set(step.payload.lines.map((line) => line.orderLineId));
         const missing = request.lines.find((line) => !shipped.has(line.orderLineId));
@@ -285,15 +360,66 @@ function assertLinesOfRequest(
     case 'RETURN_SHIPMENT_RESOLVED': {
       const units = new Map<string, number>();
       for (const row of step.payload.dispositions) {
-        if (!requested.has(row.orderLineId)) throw notOfRequest(row.orderLineId);
-        units.set(row.orderLineId, (units.get(row.orderLineId) ?? 0) + row.quantity);
+        const own = requested.get(row.orderLineId);
+        if (!own) throw notOfRequest(row.orderLineId);
+        const quantity = (units.get(row.orderLineId) ?? 0) + row.quantity;
+        if (quantity > own.quantity) throw exceeds(row.orderLineId, 'disposition quantity');
+        units.set(row.orderLineId, quantity);
       }
-      for (const [orderLineId, quantity] of units) {
-        if (quantity > requested.get(orderLineId)!.quantity) {
-          throw exceeds(orderLineId, 'disposition quantity');
-        }
+      if (lineHash(step.payload, 'RECEIVED', [...units]) !== priorLineHash) {
+        throw new LineEvidenceMismatch(envelope, 'disposition totals differ from receipt lines');
       }
       return;
     }
   }
+}
+
+// Only these two checks may need reconciliation. All other refusals remain final.
+export class LineEvidenceMismatch extends UnprocessableEventError {
+  constructor(envelope: EventEnvelope, why: string) {
+    super(DLQ_REASONS.BUSINESS_RULE_VIOLATION, `${envelope.eventName} ${envelope.eventId}: ${why}`);
+  }
+}
+
+/** Rebuild the missing commitment from inventory, never from a replay's quantities.
+ * The caller still runs the ordinary line checks with the recovered hash. */
+export function ownerLineEvidence(
+  step: MirrorStep,
+  facts: MirrorFacts,
+  request: MirroredRequest,
+  receivedAt: Date | null,
+): string | null {
+  const { receipt, resolution } = facts;
+  if (step.to === 'RECEIVED') {
+    // Both sides have passed the same contract (unique lines, order insignificant).
+    return isDeepStrictEqual(
+      { ...receipt, lines: new Set(receipt.lines) },
+      { ...step.payload, lines: new Set(step.payload.lines) },
+    )
+      ? dispatchHash(receipt)
+      : null;
+  }
+  if (
+    step.to !== 'RESOLVED' ||
+    !resolution ||
+    receivedAt?.getTime() !== Date.parse(receipt.receivedAt) ||
+    !isDeepStrictEqual(
+      { ...resolution, dispositions: new Set(resolution.dispositions) },
+      { ...step.payload, dispositions: new Set(step.payload.dispositions) },
+    )
+  )
+    return null;
+  for (const line of receipt.lines) {
+    const own = request.lines.find((row) => row.orderLineId === line.orderLineId);
+    if (!own || own.productId !== line.productId || line.expectedQuantity > own.quantity)
+      return null;
+  }
+  // The receipt hash binds both parties, request, order, shipment and warehouse
+  // to the resolution as well as the per-line totals (including zero receipts).
+  return mirrorLineEvidence({
+    eventName: 'RETURN_SHIPMENT_RECEIVED',
+    seq: 2,
+    to: 'RECEIVED',
+    payload: receipt,
+  });
 }

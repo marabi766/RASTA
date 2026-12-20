@@ -1,6 +1,7 @@
 import { VersioningType } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { ENV } from '../tokens';
 import { IdempotencyStore } from '../shared/idempotency';
 import { OrderReturnsController, ReturnController } from '../returns/return.controller';
 import { ReturnService } from '../returns/return.service';
@@ -21,6 +22,7 @@ async function servedDocument(): Promise<OpenAPIObject> {
   const moduleRef = await Test.createTestingModule({
     controllers: [OrderReturnsController, ReturnController, InternalReturnController],
     providers: [
+      { provide: ENV, useValue: {} },
       { provide: ReturnService, useValue: {} },
       { provide: ReturnDispatchSourceService, useValue: {} },
       { provide: IdempotencyStore, useValue: {} },
@@ -92,9 +94,31 @@ describe('the served return-request routes', () => {
     ]);
   });
 
+  it.each([
+    ['/v1/orders/{orderId}/returns', '201'],
+    ['/v1/returns/{id}/decisions', '200'],
+    ['/v1/returns/{id}/cancellation', '200'],
+  ])('publishes the required return proof for %s', (path, status) => {
+    expect(operation(path, 'post').responses[status]?.content).toMatchObject({
+      'application/json': {
+        schema: {
+          required: expect.arrayContaining([
+            'receiptProof',
+            'id',
+            'orderId',
+            'status',
+            'cancelledFrom',
+            'lines',
+          ]),
+        },
+      },
+    });
+  });
+
   it('describes the creation body, requires its key, and answers 201 only', () => {
     const create = operation('/v1/orders/{orderId}/returns', 'post');
 
+    expect(create.responses['403']?.description).toContain('Parts must be enabled');
     expect(create.requestBody?.required).toBe(true);
     const schema = create.requestBody?.content['application/json'].schema;
     expect(Object.keys(schema?.properties ?? {}).sort()).toEqual(['lines', 'reason']);
@@ -107,6 +131,7 @@ describe('the served return-request routes', () => {
 
   it('describes the decision body, requires its key, and answers 200 only', () => {
     const decide = operation('/v1/returns/{id}/decisions', 'post');
+    expect(decide.responses['403']?.description).toContain('Parts must be enabled');
 
     const schema = decide.requestBody?.content['application/json'].schema;
     expect(schema?.properties).toHaveProperty('decision');
@@ -119,6 +144,7 @@ describe('the served return-request routes', () => {
 
   it('describes a cancellation as conditional — the expected status required in its body — requires its key, and answers 200 (Codex r1 on #339)', () => {
     const cancel = operation('/v1/returns/{id}/cancellation', 'post');
+    expect(cancel.responses['403']?.description).toContain('Parts must be enabled');
 
     expect(cancel.requestBody?.required).toBe(true);
     const schema = cancel.requestBody?.content['application/json'].schema as {
@@ -156,6 +182,7 @@ describe('the served return-request routes', () => {
 
   it('publishes the list filters and pagination as query parameters, and no key on a read', () => {
     const list = operation('/v1/returns', 'get');
+    expect(list.responses['403']?.description).toContain('Parts must be enabled');
 
     const query = (list.parameters ?? []).filter((p) => p.in === 'query').map((p) => p.name);
     expect(query.sort()).toEqual(['cursor', 'limit', 'orderId', 'role', 'status']);
@@ -164,6 +191,7 @@ describe('the served return-request routes', () => {
     expect(errorsOf(list)).toEqual(['400', '401', '403', '500']);
 
     const read = operation('/v1/returns/{id}', 'get');
+    expect(read.responses['403']?.description).toContain('Parts must be enabled');
     expect(keyOf(read)).toBeUndefined();
     expect(successOf(read)).toEqual(['200']);
     expect(errorsOf(read)).toEqual(['401', '403', '404', '500']);

@@ -1,9 +1,14 @@
 import { z } from 'zod';
+import { MAX_WINDOW_HOURS, SHORTFALL_OPTIONS } from '@/lib/aggregation-settings';
+import { MAX_QUANTITY } from '@/lib/demand-commands';
 
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { discoveryViews } from './rfq-capability';
+import { compareRfqInstants } from './rfq-instant';
+import { aggregationIdSchema, hasConsistentRfqLink, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -50,32 +55,79 @@ export type DemandRecord = z.infer<typeof demandSchema>;
 
 const demandPageSchema = z.object({
   items: z.array(demandSchema),
-  nextCursor: z.string().min(1).nullable(),
+  // The demand route trims query values. An opaque cursor must survive that round trip.
+  nextCursor: z
+    .string()
+    .min(1)
+    .refine((cursor) => cursor.trim() === cursor)
+    .nullable(),
 });
 
-const aggregationSchema = z.object({
-  id: z.string().min(1),
+const aggregationFields = z.object({
+  id: aggregationIdSchema,
   organizationId: z.string().min(1),
   productId: z.string(),
-  status: z.string(),
+  status: z.enum(['OPEN', 'READY', 'RFQ_ISSUED', 'REFERRED', 'LAPSED', 'CANCELLED']),
   openedAt: utcInstant,
   closesAt: utcInstant,
-  totalQuantity: z.number().int().min(0),
+  totalQuantity: z.number().int().min(0).max(MAX_QUANTITY),
   demandCount: z.number().int().min(0),
   extensionCount: z.number().int().min(0),
   setting: z.object({
-    windowHours: z.number().int(),
-    minQuantity: z.number().int(),
-    shortfallPolicy: z.string(),
-    settingVersion: z.number().int().nullable(),
+    windowHours: z.number().int().min(1).max(MAX_WINDOW_HOURS),
+    minQuantity: z.number().int().min(0).max(MAX_QUANTITY),
+    shortfallPolicy: z.enum(SHORTFALL_OPTIONS),
+    settingVersion: z.number().int().min(1).nullable(),
   }),
   closedAt: utcInstant.nullable(),
   cancelledAt: utcInstant.nullable(),
   cancelReason: z.string().nullable(),
-  rfqId: z.string().nullable(),
+  rfqId: rfqIdSchema.nullable(),
   version: z.number().int().min(1),
 });
-export type AggregationRecord = z.infer<typeof aggregationSchema>;
+export type AggregationRecord = z.infer<typeof aggregationFields>;
+
+/** ADR-070 § 2: validate the service outcome against its original window snapshot. */
+function hasConsistentWindow(row: AggregationRecord): boolean {
+  const { demandCount, totalQuantity, extensionCount, setting, status, closedAt } = row;
+  const empty = demandCount === 0;
+  if (demandCount > totalQuantity || (empty && totalQuantity !== 0)) return false;
+
+  // Only a nonempty shortfall can extend, and each live demand contributes at least one.
+  const { minQuantity, shortfallPolicy, windowHours } = setting;
+  if (extensionCount > 0 && (shortfallPolicy !== 'EXTEND' || minQuantity <= 1)) return false;
+  const duration = windowHours * (extensionCount + 1);
+  if (compareRfqInstants(row.closesAt, row.openedAt, duration) !== 0) return false;
+  if (status !== 'CANCELLED' && (row.cancelledAt !== null || row.cancelReason !== null))
+    return false;
+  if (status === 'OPEN') return closedAt === null;
+  if (closedAt === null || compareRfqInstants(closedAt, row.closesAt) < 0) return false;
+
+  const reached = !empty && totalQuantity >= minQuantity;
+  switch (status) {
+    case 'LAPSED':
+      return empty || (!reached && shortfallPolicy === 'CLOSE');
+    case 'REFERRED':
+      return !empty && !reached && shortfallPolicy === 'REFER';
+    case 'CANCELLED':
+      return (
+        reached &&
+        !!row.cancelReason?.trim() &&
+        row.cancelledAt !== null &&
+        compareRfqInstants(row.cancelledAt, closedAt) >= 0
+      );
+    case 'READY':
+    case 'RFQ_ISSUED':
+      return reached;
+  }
+}
+
+export const aggregationSchema = aggregationFields.refine(hasConsistentWindow);
+export const readyAggregationSchema = aggregationSchema.safeExtend({
+  status: z.literal('READY'),
+  productId: z.string().min(1),
+  rfqId: z.null(),
+});
 
 export const DEMANDS_PER_PAGE = 20;
 
@@ -108,10 +160,13 @@ async function readOwned<S extends z.ZodTypeAny>(
   schema: S,
   owned: (data: z.infer<S>, organizationId: string) => boolean,
   foreign: 'NOT_FOUND' | 'MALFORMED',
+  views = discoveryViews(session),
 ): Promise<ReadResult<z.infer<S>>> {
   const organizationId = actingOrganizationId(session);
   // No organization to be the buyer: nothing of any buyer's is this session's.
   if (organizationId === null) return { kind: 'NOT_FOUND' };
+  // The aggregation grant requires procurement and the current pin's demand role.
+  if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -140,15 +195,26 @@ export async function fetchDemands(
   session: WebSession,
   query: DemandListQuery = {},
 ): Promise<ReadResult<DemandPage>> {
+  const { status } = query;
   let cursor = query.cursor ?? null;
+  const requested = new Set<string>();
+  // Validate the filter and cursor on every page before exposing any rows or continuation.
+  const pageSchema = demandPageSchema.refine(
+    ({ items, nextCursor }) =>
+      (nextCursor === null || !requested.has(nextCursor)) &&
+      (!status || items.every((item) => item.status === status)),
+  );
   for (let page = 1; ; page += 1) {
     const search = new URLSearchParams({ limit: String(DEMANDS_PER_PAGE) });
-    if (query.status) search.set('status', query.status);
-    if (cursor) search.set('cursor', cursor);
+    if (status) search.set('status', status);
+    if (cursor) {
+      requested.add(cursor);
+      search.set('cursor', cursor);
+    }
     const result = await readOwned(
       session,
       `/v1/demand-requests?${search.toString()}`,
-      demandPageSchema,
+      pageSchema,
       // Another organization's row in this organization's list: show none of it.
       (data, organizationId) => data.items.every((item) => item.organizationId === organizationId),
       'MALFORMED',
@@ -176,20 +242,39 @@ export function fetchDemand(
   );
 }
 
-/**
- * The aggregation `demand` joined: the one it names, of this organization, or it
- * is answered as absent.
- */
-export function fetchDemandAggregation(
+/** Standalone discovery identifies a window by its id in the acting organization. */
+export async function fetchAggregation(
   session: WebSession,
-  demand: Pick<DemandRecord, 'aggregationId'>,
+  aggregationId: string,
 ): Promise<ReadResult<AggregationRecord>> {
-  return readOwned(
+  if (!aggregationIdSchema.safeParse(aggregationId).success) return { kind: 'NOT_FOUND' };
+  const views = discoveryViews(session);
+  const canReadRfq = views.includes('buyer');
+  const result = await readOwned(
     session,
-    `/v1/aggregations/${encodeURIComponent(demand.aggregationId)}`,
-    aggregationSchema,
-    (data, organizationId) =>
-      data.id === demand.aggregationId && data.organizationId === organizationId,
+    `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
+    aggregationSchema.refine((row) => hasConsistentRfqLink(row, canReadRfq)),
+    (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
+    views,
   );
+  if (result.kind === 'OK' && !canReadRfq) result.data.rfqId = null;
+  return result;
+}
+
+/** Only expose the window and its RFQ link for the product this demand joined. */
+export async function fetchDemandAggregation(
+  session: WebSession,
+  demand: Pick<DemandRecord, 'aggregationId' | 'organizationId' | 'productId'>,
+): Promise<ReadResult<AggregationRecord>> {
+  if (actingOrganizationId(session) !== demand.organizationId) return { kind: 'NOT_FOUND' };
+  const result = await fetchAggregation(session, demand.aggregationId);
+  if (result.kind !== 'OK') return result;
+  if (
+    result.data.organizationId !== demand.organizationId ||
+    result.data.productId !== demand.productId
+  ) {
+    return { kind: 'NOT_FOUND' };
+  }
+  return result;
 }

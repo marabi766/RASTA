@@ -1,0 +1,731 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { test } from 'node:test';
+
+const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
+const combined = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'];
+const marker = 'offline-private-canary';
+const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
+const url = assetServer + '/rasta_asset';
+const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
+const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
+const loginPage = 'app/login/page.js';
+const ordersPage = 'app/orders/page.js';
+const demandsPage = 'app/procurement/demands/page.js';
+const sellerPages = {
+  '/marketplace/offers/page': 'app/marketplace/offers/page.js',
+  '/marketplace/products/new/page': 'app/marketplace/products/new/page.js',
+};
+const rfqRoute = '/procurement/discovery/[id]/page';
+const rfqPage = 'app/procurement/discovery/[id]/page.js';
+const routeCode = 'throw Error("must not load route");';
+
+/** @param {string[]} modules @returns {Record<string, string>} */
+function appPathsFor(modules) {
+  /** @type {Record<string, string>} */
+  const paths = {
+    '/login/page': loginPage,
+    '/auth/login/route': 'app/auth/login/route.js',
+    '/auth/callback/route': 'app/auth/callback/route.js',
+    '/auth/session/route': 'app/auth/session/route.js',
+    '/auth/logout/route': 'app/auth/logout/route.js',
+  };
+  if (modules.includes('parts')) {
+    paths['/marketplace/page'] = 'app/marketplace/page.js';
+    paths['/marketplace/[productId]/page'] = 'app/marketplace/[productId]/page.js';
+    Object.assign(paths, sellerPages);
+    paths['/orders/page'] = ordersPage;
+    paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
+  }
+  if (modules.includes('procurement')) {
+    paths['/procurement/demands/page'] = demandsPage;
+    paths['/procurement/demands/[id]/page'] = 'app/procurement/demands/[id]/page.js';
+    paths['/procurement/discovery/page'] = 'app/procurement/discovery/page.js';
+    paths['/procurement/discovery/aggregations/[id]/page'] =
+      'app/procurement/discovery/aggregations/[id]/page.js';
+  }
+  if (modules.includes('rfq')) paths[rfqRoute] = rfqPage;
+  return paths;
+}
+
+/** @param {string} name */
+function workspaceVersion(name) {
+  const file = resolve(
+    import.meta.dirname,
+    '../packages',
+    name.slice('@rasta/'.length),
+    'package.json',
+  );
+  return JSON.parse(readFileSync(file, 'utf8')).version;
+}
+
+/** @param {string[]} modules @param {string} [provinceId] */
+function profile(modules, provinceId = 'آزمایش') {
+  return JSON.stringify({ provinceId, modules });
+}
+
+/** @param {string} path @param {string} data */
+function put(path, data = '') {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, data);
+}
+
+/** @param {string} script @param {string[]} args @param {NodeJS.ProcessEnv} env */
+function run(script, args, env) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: dirname(script),
+    env,
+    timeout: 15_000,
+    encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.doesNotMatch(result.stdout + result.stderr, /offline-private-canary|آزمایش/);
+  return result;
+}
+
+/** @param {string} build @param {string} selection */
+function measure(build, selection) {
+  const measured = run(join(import.meta.dirname, 'province-build-digest.mjs'), [build], {
+    RASTA_PROVINCE_PROFILE: selection,
+  });
+  assert.equal(measured.status, 0, measured.stderr);
+  assert.match(measured.stdout, /^[a-f0-9]{64}\n$/);
+  return measured.stdout.trim();
+}
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {string[]} buildModules
+ * @param {(build: string) => void} [prepareBuild]
+ */
+function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild) {
+  const root = mkdtempSync(join(import.meta.dirname, '.province-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const build = join(root, 'trusted-build');
+  const stage = join(root, 'staging');
+  const output = join(root, 'bundle');
+  const runtime = join(output, 'runtime');
+  const apps = ['web', 'api-gateway', ...combined.map((name) => name + '-service')];
+  for (const app of apps) {
+    const dir = join(build, app);
+    const web = app === 'web';
+    const manifest = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, '..', web ? 'apps' : 'services', app, 'package.json'),
+        'utf8',
+      ),
+    );
+    put(
+      join(dir, 'package.json'),
+      JSON.stringify({
+        name: manifest.name,
+        version: manifest.version,
+        scripts: { start: marker },
+      }),
+    );
+    put(join(dir, '.env.migrator'), marker);
+    put(join(dir, 'prisma/migrations/fixture.sql'), marker);
+    const deps = join(dir, 'node_modules');
+    for (const name of Object.keys(manifest.dependencies)) {
+      if (name === '@rasta/config') continue;
+      const workspace = name.startsWith('@rasta/');
+      let version = workspace ? workspaceVersion(name) : undefined;
+      if (web && name === 'next') version = manifest.dependencies.next;
+      put(join(deps, name, 'package.json'), JSON.stringify({ name, version }));
+      if (workspace) put(join(deps, name, 'dist/index.js'));
+    }
+    // A portable pnpm link and a synthetic entry point. Only the guard loads real config.
+    put(
+      join(deps, '.pnpm/config/dist/index.js'),
+      'module.exports = require(process.env.FIXTURE_CONFIG);',
+    );
+    const configManifest = JSON.stringify({
+      name: '@rasta/config',
+      version: workspaceVersion('@rasta/config'),
+      main: 'dist/index.js',
+    });
+    put(join(deps, '.pnpm/config/package.json'), configManifest);
+    symlinkSync('../.pnpm/config', join(deps, '@rasta/config'));
+    const sentinel = 'process.stdout.write(process.env.NODE_ENV)';
+    if (web) {
+      for (const file of [
+        '.next/BUILD_ID',
+        '.next/required-server-files.json',
+        '.next/server/server-reference-manifest.json',
+        '.next/static/fixture.js',
+        'public/fixture.svg',
+        'next.config.mjs',
+        'discovery-pages.cjs',
+        'upload-limit.cjs',
+      ])
+        put(join(dir, file));
+      const paths = appPathsFor(buildModules);
+      put(join(build, appPathsManifest), JSON.stringify(paths));
+      for (const page of Object.values(paths))
+        put(join(build, dirname(appPathsManifest), page), routeCode);
+      put(join(dir, '.next/cache/fixture'), marker);
+      put(join(deps, 'next/dist/bin/next'), sentinel);
+    } else {
+      put(join(dir, 'dist/main.js'), sentinel);
+      if (app === 'api-gateway') {
+        put(join(dir, 'dist/proxy/gateway.controller.js'), 'throw Error("must not load");');
+        put(join(deps, '.pnpm/other/package.json'), configManifest);
+        put(join(deps, '.pnpm/other/dist/index.js'), 'throw Error("other build");');
+      } else put(join(dir, 'dist/generated/prisma/index.js'));
+    }
+  }
+  prepareBuild?.(build);
+  const pin = measure(build, profile(buildModules));
+  renameSync(build, stage);
+  put(join(stage, 'construction-service/dist/main.js'), marker);
+  /** @param {string[]} modules @param {string | null} digest @param {string} [provinceId] */
+  function pack(modules = buildModules, digest = pin, provinceId) {
+    return run(join(import.meta.dirname, 'province-bundle.mjs'), [stage, output], {
+      RASTA_PROVINCE_PROFILE: profile(modules, provinceId),
+      RASTA_PROVINCE_BUILD_SHA256: digest ?? undefined,
+      DATABASE_URL_ASSET: url,
+      DATABASE_URL_ASSET_MIGRATOR: marker,
+      POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
+    });
+  }
+  /** @param {string} app @param {NodeJS.ProcessEnv} env */
+  function start(app, env) {
+    return run(join(runtime, app, 'start.mjs'), [], {
+      FIXTURE_CONFIG: config,
+      RASTA_PROVINCE_PROFILE: profile(['rfq', 'parts', 'procurement']),
+      ...env,
+    });
+  }
+  return { stage, output, runtime, pack, start, pin };
+}
+
+for (const [modules, services] of [
+  [['procurement'], [...shared, 'procurement', 'supplier']],
+  [
+    ['procurement', 'rfq'],
+    [...shared, 'economic', 'procurement', 'supplier'],
+  ],
+  [['parts'], [...shared, 'economic', 'marketplace', 'supplier']],
+  [['rfq', 'procurement', 'parts'], combined],
+]) {
+  test(modules.join('+') + ' ships only selected applications and splits settings', (t) => {
+    const { pack, stage, output, runtime } = fixture(t, modules);
+    const result = pack(modules);
+    assert.equal(result.status, 0, result.stderr);
+    const relocatedManifest = join(runtime, appPathsManifest);
+    assert.ok(lstatSync(relocatedManifest).isFile());
+    const paths = appPathsFor(modules);
+    assert.equal(readFileSync(relocatedManifest, 'utf8'), JSON.stringify(paths));
+    for (const page of Object.values(paths)) {
+      const relocatedPage = join(dirname(relocatedManifest), page);
+      assert.ok(lstatSync(relocatedPage).isFile());
+      assert.equal(readFileSync(relocatedPage, 'utf8'), routeCode);
+    }
+    const next = join(runtime, 'web/node_modules/next/package.json');
+    const web = resolve(import.meta.dirname, '../apps/web/package.json');
+    assert.equal(
+      JSON.parse(readFileSync(next, 'utf8')).version,
+      JSON.parse(readFileSync(web, 'utf8')).dependencies.next,
+    );
+    assert.deepEqual(
+      readdirSync(runtime).sort(),
+      ['web', 'api-gateway', ...services.map((name) => name + '-service')].sort(),
+    );
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(output, 'provisioning.json'), 'utf8')),
+      services
+        .flatMap((name) =>
+          ['DATABASE_URL_', 'POSTGRES_PASSWORD_'].map(
+            (prefix) => prefix + name.toUpperCase() + '_MIGRATOR',
+          ),
+        )
+        .sort(),
+    );
+    for (const file of readdirSync(output, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const path = join(file.parentPath, file.name);
+      const data = readFileSync(path, 'utf8');
+      assert.doesNotMatch(data, /offline-private-canary|آزمایش/);
+      if (relative(output, path) !== 'provisioning.json') assert.doesNotMatch(data, /_MIGRATOR/);
+    }
+    for (const app of readdirSync(runtime)) {
+      const staged = JSON.parse(readFileSync(join(stage, app, 'package.json'), 'utf8'));
+      const bundled = JSON.parse(readFileSync(join(runtime, app, 'package.json'), 'utf8'));
+      assert.equal(bundled.version, staged.version);
+      const linked = join(runtime, app, 'node_modules/@rasta/config');
+      assert.ok(lstatSync(linked).isSymbolicLink());
+      assert.equal(
+        JSON.parse(readFileSync(join(linked, 'package.json'), 'utf8')).version,
+        workspaceVersion('@rasta/config'),
+      );
+      const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
+      assert.equal(
+        selection.databaseSetting,
+        app.endsWith('-service') ? 'DATABASE_URL_' + app.split('-')[0].toUpperCase() : null,
+      );
+    }
+    assert.equal(pack(['insurance']).status, 1);
+    assert.ok(existsSync(join(runtime, 'supplier-service/dist/main.js')));
+  });
+}
+
+for (const { change, modules, provinceId } of [
+  { change: 'province', modules: ['parts'], provinceId: marker },
+  { change: 'modules', modules: ['parts', 'rewards'] },
+]) {
+  test('a change of ' + change + ' invalidates the pin even with identical services', (t) => {
+    const { pack, stage, output, pin } = fixture(t, ['parts']);
+    const changed = measure(stage, profile(modules, provinceId));
+    assert.notEqual(changed, pin);
+    const result = pack(modules, pin, provinceId);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(existsSync(output), false);
+    const matching = pack(modules, changed, provinceId);
+    assert.equal(matching.status, 0, matching.stderr);
+  });
+}
+
+test('only an independent, well-formed matching build pin authorizes assembly', (t) => {
+  const { pack, stage, output, pin } = fixture(t);
+  const wrongPin = '0'.repeat(64);
+  put(join(stage, 'RASTA_PROVINCE_BUILD_SHA256'), wrongPin);
+  for (const digest of [null, marker, wrongPin]) {
+    const result = pack(undefined, digest);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(
+      result.stderr,
+      digest === wrongPin
+        ? 'Incomplete or unsafe province deployment (build digest).\n'
+        : 'Missing or invalid province build digest.\n',
+    );
+    assert.equal(existsSync(output), false);
+  }
+  // Neither module order nor ignored build cache is part of the shipped tree.
+  put(join(stage, 'web/.next/cache/fixture'), 'different');
+  const reordered = ['rfq', 'procurement', 'parts'];
+  assert.equal(measure(stage, profile(reordered)), pin);
+  const result = pack(reordered);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+});
+
+for (const path of [
+  'api-gateway/dist/main.js',
+  'api-gateway/dist/proxy/gateway.controller.js',
+  'web/.next/static/fixture.js',
+  join(dirname(appPathsManifest), ordersPage),
+  'marketplace-service/dist/main.js',
+  'procurement-service/dist/generated/prisma/index.js',
+  'api-gateway/node_modules/@rasta/contracts/dist/index.js',
+  'web/node_modules/.pnpm/config/dist/index.js',
+  'supplier-service/node_modules/.pnpm/config/dist/extra.js',
+]) {
+  test('same-version mixed build fails without loading ' + path, (t) => {
+    const { pack, stage, output } = fixture(t);
+    put(join(stage, path), 'process.stdout.write("' + marker + '"); process.exit(93);');
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
+test('retargeting a workspace link to another internal copy invalidates the pin', (t) => {
+  const { pack, stage, output } = fixture(t);
+  const link = join(stage, 'api-gateway/node_modules/@rasta/config');
+  rmSync(link);
+  symlinkSync('../.pnpm/other', link);
+  const result = pack();
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+  assert.equal(existsSync(output), false);
+});
+
+test('parts marketplace requires a supplier origin without disclosing invalid settings', (t) => {
+  const modules = ['parts'];
+  const { pack, start } = fixture(t, modules);
+  assert.equal(pack().status, 0);
+  const env = {
+    RASTA_PROVINCE_PROFILE: profile(modules),
+    DATABASE_URL_MARKETPLACE: url.replaceAll('rasta_asset', 'rasta_marketplace'),
+  };
+  for (const supplier of [
+    undefined,
+    marker,
+    'ftp://supplier.invalid',
+    'https://user:' + marker + '@supplier.invalid',
+    'https://supplier.invalid/v1',
+    'https://supplier.invalid/?' + marker,
+    'https://supplier.invalid/#' + marker,
+  ]) {
+    const result = start('marketplace-service', { ...env, SUPPLIER_SERVICE_URL: supplier });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+  }
+  const result = start('marketplace-service', {
+    ...env,
+    SUPPLIER_SERVICE_URL: 'https://supplier.invalid/',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'production');
+});
+
+test('launch guard binds the province and accepts only its own runtime role', (t) => {
+  const { pack, start } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  for (const app of ['api-gateway', 'web']) {
+    const result = start(app, {});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'production');
+  }
+  for (const service of combined) {
+    const result = start(service + '-service', {
+      ...(service === 'marketplace'
+        ? { SUPPLIER_SERVICE_URL: 'http://supplier.invalid:3108' }
+        : {}),
+      ['DATABASE_URL_' + service.toUpperCase()]: url.replaceAll('rasta_asset', 'rasta_' + service),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'production');
+  }
+  assert.equal(start('web', { DATABASE_URL_ASSET: url }).status, 1);
+  for (const extra of [
+    { DATABASE_URL_ASSET: undefined },
+    { DATABASE_URL_ASSET: marker },
+    { DATABASE_URL_ASSET: url.replace('postgresql:', 'https:') },
+    { DATABASE_URL_ASSET: url.replace('rasta_asset', 'rasta_identity') },
+    { PGDATABASE: 'rasta_identity' },
+    { DATABASE_URL: url },
+    { DATABASE_URL_INVENTORY: url },
+    { OTHER: url.replace('rasta_asset', 'rasta_asset_migrator') },
+    { POSTGRES_PASSWORD_ASSET_MIGRATOR: marker },
+    { RASTA_PROVINCE_PROFILE: profile(['parts']) },
+    { RASTA_PROVINCE_PROFILE: profile(['parts', 'procurement', 'rfq']).replace('آزمایش', marker) },
+  ]) {
+    const result = start('asset-service', { DATABASE_URL_ASSET: url, ...extra });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+  }
+});
+
+test('launch guard requires one explicit restore target for the runtime role', async (t) => {
+  const { pack, start } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  for (const target of [
+    '',
+    '/',
+    '/rasta_identity',
+    '/unlisted',
+    '/rasta_asset/',
+    '/rasta_asset/rasta_identity',
+    '/rasta_asset%2Frasta_identity',
+    '/rasta_identity/../rasta_asset',
+    '/unlisted/%2e%2e/rasta_asset',
+    '/rasta_asset#rasta_identity',
+    '/rasta_asset?dbname=rasta_identity',
+    '/rasta_asset?db=unlisted',
+    '/rasta_asset?database=rasta_asset&data%62ase=unlisted',
+    '/rasta_asset?DBNAME=rasta_asset',
+    '/rasta_asset?service=other',
+    '/rasta_asset?user=rasta_asset',
+    '/rasta_asset?host=other.invalid',
+    '/rasta_asset?hostaddr=192.0.2.1',
+    '/rasta_asset?port=6543',
+    '/rasta_asset?HoSt=db.invalid',
+    '/rasta_asset?HostAddr=192.0.2.1',
+    '/rasta_asset?PoRt=5432',
+    '/rasta_asset?schema=public&h%6Fst=other.invalid',
+    '/rasta_asset?host%61ddr=192.0.2.1',
+    '/rasta_asset?sslmode=require&%70ort=6543',
+    '/rasta_asset?host=db.invalid&host=other.invalid',
+    '/rasta_asset?hostaddr=192.0.2.1&hostaddr=192.0.2.2',
+    '/rasta_asset?port=6543&port=5432',
+  ]) {
+    await t.test(target || 'absent path', () => {
+      const result = start('asset-service', { DATABASE_URL_ASSET: assetServer + target });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    });
+  }
+  const matching = start('asset-service', {
+    DATABASE_URL_ASSET: url.replace('postgresql:', 'postgres:') + '?schema=public&sslmode=require',
+  });
+  assert.equal(matching.status, 0, matching.stderr);
+  assert.equal(matching.stdout, 'production');
+});
+
+const assetEnv = { DATABASE_URL_ASSET: url };
+const identityEnv = { DATABASE_URL_IDENTITY: url.replaceAll('rasta_asset', 'rasta_identity') };
+for (const { app, databaseSetting, forgedEnv, validEnv } of [
+  {
+    app: 'asset-service',
+    databaseSetting: 'DATABASE_URL_IDENTITY',
+    forgedEnv: identityEnv,
+    validEnv: assetEnv,
+  },
+  { app: 'identity-service', databaseSetting: null, forgedEnv: {}, validEnv: identityEnv },
+  { app: 'web', databaseSetting: 'DATABASE_URL_ASSET', forgedEnv: assetEnv, validEnv: {} },
+  { app: 'api-gateway', databaseSetting: 'DATABASE_URL_ASSET', forgedEnv: assetEnv, validEnv: {} },
+]) {
+  test(app + ' refuses inconsistent database metadata before loading its entry point', (t) => {
+    const { pack, runtime, start } = fixture(t);
+    assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+    const path = join(runtime, app, 'selection.json');
+    const selection = JSON.parse(readFileSync(path, 'utf8'));
+    put(path, JSON.stringify({ ...selection, databaseSetting }));
+    // Neither honoring the forgery nor silently ignoring it is safe.
+    for (const env of [forgedEnv, validEnv]) {
+      const result = start(app, env);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    }
+  });
+}
+
+test('a matching database setting cannot enable a service outside the profile', (t) => {
+  const { pack, runtime, start } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  const dir = join(runtime, 'asset-service');
+  put(join(dir, 'package.json'), JSON.stringify({ name: '@rasta/inventory-service' }));
+  const path = join(dir, 'selection.json');
+  const { digest } = JSON.parse(readFileSync(path, 'utf8'));
+  put(path, JSON.stringify({ digest, databaseSetting: 'DATABASE_URL_INVENTORY' }));
+  const result = start('asset-service', {
+    DATABASE_URL_INVENTORY: url.replaceAll('rasta_asset', 'rasta_inventory'),
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+});
+
+for (const app of ['web', 'api-gateway', 'procurement-service']) {
+  for (const problem of ['missing', 'mismatched']) {
+    test(`${app} with a ${problem} version leaves no output`, (t) => {
+      const { pack, stage, output } = fixture(t);
+      const path = join(stage, app, 'package.json');
+      const staged = JSON.parse(readFileSync(path, 'utf8'));
+      if (problem === 'missing') delete staged.version;
+      else staged.version = '0.0.0-' + marker;
+      put(path, JSON.stringify(staged));
+
+      const result = pack(['parts', 'procurement', 'rfq']);
+      assert.equal(result.status, 1);
+      assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
+
+for (const [app, dependency] of [
+  ['web', 'next'],
+  ['web', '@rasta/config'],
+  ['api-gateway', '@rasta/contracts'],
+  ['procurement-service', '@rasta/sealing'],
+]) {
+  for (const problem of ['missing', 'mismatched']) {
+    test(`${app} rejects a ${problem} ${dependency} version even with a matching pin`, (t) => {
+      const { pack, output } = fixture(t, ['procurement'], (build) => {
+        const path = join(build, app, 'node_modules', dependency, 'package.json');
+        const staged = JSON.parse(readFileSync(path, 'utf8'));
+        if (problem === 'missing') delete staged.version;
+        else staged.version = '0.0.0-' + marker;
+        put(path, JSON.stringify(staged));
+      });
+      const result = pack();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
+
+for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq']]) {
+  for (const route of Object.keys(appPathsFor(modules))) {
+    test(`${modules.join('+')} rejects a pinned manifest missing ${route}`, (t) => {
+      const { pack, output } = fixture(t, modules, (build) => {
+        // Keep the compiled file and remove only its manifest entry before measuring the pin.
+        const paths = appPathsFor(modules);
+        delete paths[route];
+        put(join(build, appPathsManifest), JSON.stringify(paths));
+      });
+      const result = pack();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
+
+for (const page of Object.values(sellerPages)) {
+  test(`parts rejects a pinned manifest without the compiled file ${page}`, (t) => {
+    const { pack, output } = fixture(t, ['parts'], (build) => {
+      rmSync(join(build, dirname(appPathsManifest), page));
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
+for (const problem of ['missing', 'swapped']) {
+  test(`RFQ rejects a pinned build with a ${problem} compiled discovery detail page`, (t) => {
+    const modules = ['procurement', 'rfq'];
+    const { pack, output } = fixture(t, modules, (build) => {
+      const server = join(build, dirname(appPathsManifest));
+      if (problem === 'missing') {
+        rmSync(join(server, rfqPage));
+        return;
+      }
+      // Orders is optional here, so only the RFQ route check can detect this swap.
+      put(join(server, ordersPage), routeCode);
+      const paths = { ...appPathsFor(modules), [rfqRoute]: ordersPage, '/orders/page': rfqPage };
+      put(join(build, appPathsManifest), JSON.stringify(paths));
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
+/** @param {unknown} target @returns {string} */
+function withDemandsTarget(target) {
+  return JSON.stringify({
+    ...appPathsFor(['parts', 'procurement']),
+    '/procurement/demands/page': target,
+  });
+}
+
+/** @type {[string, string | ((manifest: string) => void)][]} */
+const invalidAppPaths = [
+  ['missing', (path) => rmSync(path)],
+  [
+    'directory',
+    (path) => {
+      rmSync(path);
+      mkdirSync(path);
+    },
+  ],
+  [
+    'linked parent outside server',
+    (path) => {
+      symlinkSync('../static', join(dirname(path), 'linked'));
+      put(path, withDemandsTarget('linked/fixture.js'));
+    },
+  ],
+  ['malformed JSON', '{'],
+  ['null', 'null'],
+  ['array', JSON.stringify([ordersPage])],
+  ['empty object', '{}'],
+  [
+    'swapped login and orders pages',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/login/page': ordersPage,
+      '/orders/page': loginPage,
+    }),
+  ],
+  ['demands page aliases orders page', withDemandsTarget(ordersPage)],
+  [
+    'swapped seller pages',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/marketplace/offers/page': sellerPages['/marketplace/products/new/page'],
+      '/marketplace/products/new/page': sellerPages['/marketplace/offers/page'],
+    }),
+  ],
+  [
+    'session handler aliases logout handler',
+    JSON.stringify({
+      ...appPathsFor(['parts', 'procurement']),
+      '/auth/session/route': 'app/auth/logout/route.js',
+    }),
+  ],
+  [
+    'invalid route key',
+    JSON.stringify({ ...appPathsFor(['parts', 'procurement']), '': ordersPage }),
+  ],
+  ['non-string target', withDemandsTarget([ordersPage])],
+  ['blank target', withDemandsTarget(' ')],
+  ['missing target', withDemandsTarget('app/procurement/demands/missing.js')],
+  ['directory target', withDemandsTarget('app/orders')],
+  ['absolute target', withDemandsTarget('/' + ordersPage)],
+  ['escaping target', withDemandsTarget('../static/fixture.js')],
+];
+
+for (const [problem, change] of invalidAppPaths) {
+  test(`web rejects app paths manifest with matching pin: ${problem}`, (t) => {
+    const { pack, output } = fixture(t, ['parts', 'procurement'], (build) => {
+      const path = join(build, appPathsManifest);
+      if (typeof change === 'string') put(path, change);
+      else change(path);
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
+test('missing module, artifact or production dependency leaves no output', (t) => {
+  const { pack, stage, output } = fixture(t, ['procurement']);
+  assert.equal(pack(['rfq']).status, 1);
+  assert.equal(existsSync(output), false);
+  for (const entry of [
+    'supplier-service',
+    'asset-service/dist/generated/prisma/index.js',
+    'web/.next/required-server-files.json',
+    'api-gateway/node_modules/@rasta/contracts/dist/index.js',
+    'api-gateway/node_modules/helmet/package.json',
+  ]) {
+    renameSync(join(stage, entry), join(stage, 'removed'));
+    assert.equal(pack(['procurement']).status, 1);
+    assert.equal(existsSync(output), false);
+    renameSync(join(stage, 'removed'), join(stage, entry));
+  }
+});
+
+test('rejects credentials in copied trees and links escaping a deployment', (t) => {
+  const { pack, stage, output } = fixture(t, ['parts']);
+  const hidden = join(stage, 'asset-service/dist/.env.production');
+  put(hidden, marker);
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+  rmSync(hidden);
+  const nested = join(stage, 'asset-service/node_modules/@rasta/construction-service');
+  put(join(nested, 'dist/main.js'), marker);
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+  rmSync(nested, { recursive: true });
+  symlinkSync('../../construction-service', join(stage, 'asset-service/node_modules/other'));
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+});

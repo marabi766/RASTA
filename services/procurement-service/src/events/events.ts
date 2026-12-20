@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  ERROR_CODES,
   isoDateTime,
+  organizationIdSchema,
   PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   PROCUREMENT_QUOTATION_EVENTS,
   PROCUREMENT_RFQ_EVENT_SCHEMAS,
@@ -9,6 +11,8 @@ import {
   describeLegacyRefusal,
   legacyParse,
 } from '@rasta/contracts';
+import { policyId } from '../policy/dto';
+import { policyStatuses } from '../policy/policy.state-machine';
 
 /**
  * Events published by procurement-service, on `rasta.procurement.v1` (ADR-070 § 9).
@@ -49,8 +53,19 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_LAPSED: 'AGGREGATION_LAPSED',
   AGGREGATION_CANCELLED: 'AGGREGATION_CANCELLED',
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
+  PURCHASE_ORDER_POLICY_CHANGED: 'PURCHASE_ORDER_POLICY_CHANGED',
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
+  RFQ_ISSUE_DENIED: 'RFQ_ISSUE_DENIED',
+  RFQ_BUYER_ACCESS_DENIED: 'RFQ_BUYER_ACCESS_DENIED',
+  RFQ_BUYER_LIST_DENIED: 'RFQ_BUYER_LIST_DENIED',
+  RFQ_CANCELLATION_DENIED: 'RFQ_CANCELLATION_DENIED',
+  RFQ_OPENING: 'RFQ_OPENING',
+  RFQ_QUALIFICATION: 'RFQ_QUALIFICATION',
+  RFQ_SCORING: 'RFQ_SCORING',
+  QUOTATIONS_EVALUATED: 'QUOTATIONS_EVALUATED',
+  RFQ_EVALUATION_DENIED: 'RFQ_EVALUATION_DENIED',
+  QUOTATIONS_OPENED: 'QUOTATIONS_OPENED',
 } as const;
 
 export type ProcurementEventName = keyof typeof PROCUREMENT_EVENTS;
@@ -209,6 +224,13 @@ export const aggregationSettingChangedPayload = z
     message: 'previousVersion is the version before settingVersion, null before the first',
   });
 
+const rfqDecisionFields = {
+  actorId: id,
+  rfqId: id,
+  organizationId: id,
+  rfqVersion: z.number().int().positive(),
+};
+
 export const PROCUREMENT_EVENT_SCHEMAS = {
   DEMAND_SUBMITTED: demandSubmittedPayload,
   DEMAND_WITHDRAWN: demandWithdrawnPayload,
@@ -218,8 +240,80 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
   AGGREGATION_LAPSED: aggregationLapsedPayload,
   AGGREGATION_CANCELLED: aggregationCancelledPayload,
   AGGREGATION_SETTING_CHANGED: aggregationSettingChangedPayload,
+  PURCHASE_ORDER_POLICY_CHANGED: z.strictObject({
+    organizationId: organizationIdSchema,
+    policyId,
+    policyVersion: z.int().positive(),
+    version: z.int().positive(),
+    hierarchyVersion: z.int().positive(),
+    status: z.enum(policyStatuses),
+  }),
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
+  RFQ_ISSUE_DENIED: z.strictObject({
+    aggregationId: id,
+    organizationId: id,
+    actorId: id,
+    refusalCode: z.enum(ERROR_CODES),
+  }),
+  RFQ_BUYER_ACCESS_DENIED: z.strictObject({
+    ...rfqDecisionFields,
+    action: z.enum(['read', 'close', 'issueReplay']),
+    refusalCode: z.enum(ERROR_CODES),
+  }),
+  RFQ_BUYER_LIST_DENIED: z.strictObject({
+    actorId: id,
+    organizationId: id,
+    refusalCode: z.enum(ERROR_CODES),
+  }),
+  RFQ_CANCELLATION_DENIED: z.strictObject({
+    ...rfqDecisionFields,
+    refusalCode: z.enum(ERROR_CODES),
+  }),
+  RFQ_OPENING: z.discriminatedUnion('outcome', [
+    z.strictObject({ ...rfqDecisionFields, outcome: z.literal('PROPOSED') }),
+    z.strictObject({
+      ...rfqDecisionFields,
+      outcome: z.literal('DENIED'),
+      refusalCode: z.enum(ERROR_CODES),
+    }),
+  ]),
+  RFQ_QUALIFICATION: z.discriminatedUnion('outcome', [
+    z.strictObject({
+      ...rfqDecisionFields,
+      quotationId: id,
+      outcome: z.enum(['QUALIFIED', 'DISQUALIFIED']),
+    }),
+    z.strictObject({
+      ...rfqDecisionFields,
+      outcome: z.literal('DENIED'),
+      refusalCode: z.enum(ERROR_CODES),
+    }),
+  ]),
+  RFQ_SCORING: z.discriminatedUnion('outcome', [
+    z.strictObject({
+      ...rfqDecisionFields,
+      quotationId: id,
+      outcome: z.enum(['SCORED', 'RECUSED']),
+    }),
+    z.strictObject({
+      ...rfqDecisionFields,
+      outcome: z.literal('DENIED'),
+      refusalCode: z.enum(ERROR_CODES),
+    }),
+  ]),
+  QUOTATIONS_EVALUATED: z.strictObject({
+    ...rfqDecisionFields,
+    quotationCount: z.number().int().positive(),
+    matrixDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+  RFQ_EVALUATION_DENIED: z.strictObject({ ...rfqDecisionFields, refusalCode: z.enum(ERROR_CODES) }),
+  QUOTATIONS_OPENED: z.strictObject({
+    ...rfqDecisionFields,
+    outcome: z.literal('OPENED'),
+    proposedBy: id,
+    quotationCount: z.number().int().nonnegative(),
+  }),
 } as const satisfies Record<ProcurementEventName, z.ZodTypeAny>;
 
 export type ProcurementEventPayload<N extends ProcurementEventName> = z.infer<

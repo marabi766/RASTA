@@ -1,3 +1,4 @@
+import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
@@ -13,14 +14,13 @@ import type { ReadResult } from './assets';
  * compare, never list-your-own-offers or publish — those are `SUPPLIER`
  * actions this portal does not reach from here.
  *
- * `supplierQualification` is always `'UNAVAILABLE'` on the wire
- * (`services/marketplace-service/src/offer/dto.ts`): supplier-service does
- * not exist yet, so nothing has been checked. The schema keeps the value
- * rather than dropping it, precisely so a screen can say that plainly instead
- * of rendering a checkmark nobody earned.
+ * Only QUALIFIED confirms current GOODS_SUPPLY eligibility for a buyer.
+ * Keep other values visible for comparison without advertising their terms.
  */
 
 export const OFFER_SORTS = ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'] as const;
+export const PRODUCT_SEARCH_LIMITS = [25, 50, 100] as const;
+const DEFAULT_SEARCH_LIMIT = PRODUCT_SEARCH_LIMITS[0];
 
 const offerSchema = z.object({
   id: z.string(),
@@ -46,18 +46,39 @@ const productSchema = z.object({
   category: z.string(),
   kind: z.string(),
   unit: z.string(),
-  // Sorted by the same `sort` the search query carried, so the first entry is
-  // "the price this row leads with" without a second request.
+  // Includes unavailable comparisons. Only qualified, orderable offers set the starting price.
   offers: z.array(offerSchema).prefault([]),
 });
 
 export type Product = z.infer<typeof productSchema>;
 
-const productPageSchema = z.object({
-  items: z.array(productSchema),
-});
+function productPageSchema(limit: number) {
+  return z.object({ items: z.array(productSchema).max(limit) });
+}
 
-export type ProductPage = z.infer<typeof productPageSchema>;
+export type ProductPage = z.infer<ReturnType<typeof productPageSchema>>;
+
+export const MAX_CATALOGUE_QUERY = 200;
+export const catalogueQuery = plainText().min(1).max(MAX_CATALOGUE_QUERY);
+
+const productIdentifier = seedIdSchema(ID_PREFIXES.product);
+// Only send selection fields to the seller's client form, never the comparison offers.
+const catalogueChoice = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  sku: plainText().min(1).max(64),
+  name: plainText().min(1).max(200),
+  category: plainText().min(1).max(100),
+  unit: plainText().min(1).max(32),
+});
+export type CatalogueChoice = z.infer<typeof catalogueChoice>;
+function catalogueChoices(limit: number) {
+  return z.object({
+    items: z
+      .array(catalogueChoice)
+      .max(limit)
+      .refine((items) => new Set(items.map(({ id }) => id)).size === items.length),
+  });
+}
 
 const offersPageSchema = z.object({
   items: z.array(offerSchema),
@@ -98,19 +119,57 @@ export interface ProductSearchQuery {
   readonly q?: string;
   readonly category?: string;
   readonly sort?: (typeof OFFER_SORTS)[number];
+  readonly limit?: (typeof PRODUCT_SEARCH_LIMITS)[number];
+}
+
+function productSearchPath(query: ProductSearchQuery): string {
+  const params = new URLSearchParams();
+  if (query.q) params.set('q', query.q);
+  if (query.category) params.set('category', query.category);
+  if (query.sort) params.set('sort', query.sort);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  const search = params.toString();
+
+  return `/v1/products${search ? `?${search}` : ''}`;
 }
 
 export function searchProducts(
   session: WebSession,
   query: ProductSearchQuery = {},
 ): Promise<ReadResult<ProductPage>> {
-  const params = new URLSearchParams();
-  if (query.q) params.set('q', query.q);
-  if (query.category) params.set('category', query.category);
-  if (query.sort) params.set('sort', query.sort);
-  const search = params.toString();
+  return read(
+    session,
+    productSearchPath(query),
+    productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT),
+  );
+}
 
-  return read(session, `/v1/products${search ? `?${search}` : ''}`, productPageSchema);
+export async function searchCatalogueChoices(
+  session: WebSession,
+  q: string,
+  limit?: ProductSearchQuery['limit'],
+): Promise<ReadResult<{ items: CatalogueChoice[] }>> {
+  const result = await read(
+    session,
+    productSearchPath({ q, limit }),
+    catalogueChoices(limit ?? DEFAULT_SEARCH_LIMIT),
+  );
+  // A published SKU may match the ID of a product awaiting its first offer.
+  if (
+    result.kind !== 'OK' ||
+    !productIdentifier.safeParse(q).success ||
+    result.data.items.some(({ id }) => id === q)
+  ) {
+    return result;
+  }
+  const exact = await read(
+    session,
+    `/v1/products/${encodeURIComponent(q)}`,
+    catalogueChoice.refine(({ id }) => id === q),
+  );
+  if (exact.kind === 'NOT_FOUND') return result;
+  if (exact.kind !== 'OK') return exact;
+  return { kind: 'OK', data: { items: [exact.data, ...result.data.items] } };
 }
 
 export function fetchProduct(session: WebSession, productId: string): Promise<ReadResult<Product>> {

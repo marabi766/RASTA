@@ -1,4 +1,6 @@
 import { runUnscoped } from '@rasta/nest-common';
+import { AssetController } from '../src/asset/asset.controller';
+import { IdempotencyStore } from '../src/asset/idempotency';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
 import { InsuranceService } from '../src/insurance/insurance.service';
@@ -38,6 +40,8 @@ describe('insurance claims', () => {
   let assetA: string;
   let assetA2: string;
   let assetB: string;
+  let retryAssetB: string;
+  let retryPolicyB: string;
   let policyA: string;
   let policyA2: string;
   let policyB: string;
@@ -96,8 +100,11 @@ describe('insurance claims', () => {
 
     const repository = new AssetRepository(prisma);
     assets = new AssetService(repository);
-    insurance = new InsuranceService(repository, assets, 30);
-    claims = new ClaimService(repository, assets, {
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
@@ -108,6 +115,9 @@ describe('insurance claims', () => {
     policyA = await policy(org.a, assetA);
     policyA2 = await policy(org.a, assetA2);
     policyB = await policy(org.b, assetB);
+    // Keep the receipt replay fixture independent of the exact tenant listing below.
+    retryAssetB = await machine(org.b, 'لودر ب-۲');
+    retryPolicyB = await policy(org.b, retryAssetB);
   });
 
   afterAll(async () => {
@@ -118,13 +128,14 @@ describe('insurance claims', () => {
         select: { id: true },
       }),
     );
-    const assetIds = [assetA, assetA2, assetB];
+    const assetIds = [assetA, assetA2, assetB, retryAssetB];
 
     await prisma.client.$executeRawUnsafe(
       `DELETE FROM outbox_message WHERE aggregate_id = ANY($1::text[])`,
-      [...claimIds.map((c) => c.id), policyA, policyA2, policyB, ...assetIds],
+      [...claimIds.map((c) => c.id), policyA, policyA2, policyB, retryPolicyB, ...assetIds],
     );
     for (const table of [
+      'idempotency_key',
       'asset_timeline_entry',
       'insurance_claim',
       'insurance_policy',
@@ -137,6 +148,66 @@ describe('insurance claims', () => {
       );
     }
     await prisma.stop();
+  });
+
+  describe('filing receipts', () => {
+    const userId = 'USR-CLAIM-TEST';
+    const controllerFor = () => {
+      const store = new IdempotencyStore(prisma, {
+        ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+        ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+      });
+      return { store, controller: new AssetController(assets, insurance, claims, store) };
+    };
+
+    it('commits one filing per tenant across overlapping requests and a lost response', async () => {
+      const { controller } = controllerFor();
+      const key = id('claim-retry');
+      const file = (organizationId: string, assetId: string, policyId: string) =>
+        asActor({ ...fleetManager(organizationId), userId }, () =>
+          controller.submitClaim(
+            assetId,
+            {
+              policyId,
+              incidentAt,
+              description: 'خسارت بدنه در حین کار',
+              claimedAmountMinor: '9007199254740993',
+            },
+            key,
+          ),
+        );
+      const retry = () => file(org.a, assetA, policyA);
+      const [first, second] = await Promise.all([retry(), retry()]);
+      expect(second).toEqual(first);
+      expect(await retry()).toEqual(first);
+      expect((await file(org.b, retryAssetB, retryPolicyB)).id).not.toBe(first.id);
+      const detail = await asActor({ ...fleetManager(org.a), userId }, () =>
+        claims.getClaim(assetA, first.id),
+      );
+      expect(detail.history.map((entry) => entry.status)).toEqual(['SUBMITTED']);
+      expect((await outboxFor(first.id)).map((event) => event.eventName)).toEqual([
+        INSURANCE_EVENTS.INSURANCE_CLAIM_OPENED,
+      ]);
+    });
+
+    it('rolls back the filing when receipt completion fails and releases the key', async () => {
+      const { controller, store } = controllerFor();
+      const key = id('claim-rollback');
+      const actor = { ...fleetManager(org.a), userId };
+      const dto = { policyId: policyA, incidentAt, description: 'شکستگی شیشه در محل کار' };
+      const file = () => asActor(actor, () => controller.submitClaim(assetA, dto, key));
+      const count = () =>
+        asActor(actor, () =>
+          prisma.client.insuranceClaim.count({
+            where: { organizationId: org.a, assetId: assetA, description: dto.description },
+          }),
+        );
+      jest.spyOn(store, 'storeResponse').mockRejectedValueOnce(new Error('receipt failed'));
+      await expect(file()).rejects.toThrow('receipt failed');
+      expect(await count()).toBe(0);
+      await expect(file()).resolves.toMatchObject({ status: 'SUBMITTED' });
+      expect(await count()).toBe(1);
+    });
   });
 
   it('walks a claim from filed to settled, writing one row, four events and four dossier lines', async () => {
@@ -209,6 +280,52 @@ describe('insurance claims', () => {
       actor: admin(org.a).userId,
       notes: 'مطابق ارزیابی کارشناس',
     });
+  });
+
+  it('rolls back a different persisted amount on decision and settlement, then retries once', async () => {
+    const filed = await submit(org.a, assetA, policyA);
+    await asActor(admin(org.a), () => claims.startReview(assetA, filed.id, {}));
+    const read = () => asActor(admin(org.a), () => claims.getClaim(assetA, filed.id));
+    const decide = () =>
+      asActor(admin(org.a), () =>
+        claims.decide(assetA, filed.id, { decision: 'APPROVED', approvedAmountMinor: '100' }),
+      );
+    const settle = () =>
+      asActor(admin(org.a), () =>
+        claims.recordSettlement(assetA, filed.id, { settlementReference: 'REF-1' }),
+      );
+
+    // Change the actual write so a failed rollback is visible on the next read.
+    const altered = prisma.client.$extends({
+      query: {
+        insuranceClaim: {
+          updateMany({ args, query }) {
+            return query({ ...args, data: { ...args.data, approvedAmountMinor: 900n } });
+          },
+        },
+      },
+    });
+    for (const command of [decide, settle]) {
+      const before = await read();
+      const events = await outboxFor(filed.id);
+      const replacement = jest.replaceProperty(prisma, 'client', altered);
+      try {
+        await expect(command()).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Insurance claim transition could not be verified',
+        });
+      } finally {
+        replacement.restore();
+      }
+      expect(await read()).toEqual(before);
+      expect(await outboxFor(filed.id)).toEqual(events);
+      await expect(command()).resolves.toMatchObject({
+        policyId: policyA,
+        approvedAmountMinor: '100',
+      });
+      expect(await outboxFor(filed.id)).toHaveLength(events.length + 1);
+      expect((await read()).history).toHaveLength(before.history.length + 1);
+    }
   });
 
   describe('tenant isolation', () => {

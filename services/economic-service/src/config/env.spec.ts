@@ -1,5 +1,6 @@
 import { EnvValidationError, envEnumProbes } from '@rasta/config';
 import { corsOrigins, economicEnvSchema, loadEconomicEnv } from './env';
+import { ECONOMIC_TEST_SOURCE as base, TEST_PROVINCE } from '../../test/province';
 import { economicOperationBudgets } from './operation-budgets';
 import { withUtcSession } from '@rasta/config';
 
@@ -13,20 +14,23 @@ import { withUtcSession } from '@rasta/config';
  * audited (ADR-023). An environment variable holding a commission rate would
  * be a hard-coded rate with extra steps.
  */
-/** Everything the schema demands, with nothing optional decided. */
-const base = {
-  DATABASE_URL: 'postgresql://u:p@localhost:5432/rasta_economic?schema=public',
-  KAFKA_BROKERS: 'localhost:9092',
-  OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
-  OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
-  OIDC_AUDIENCE: 'rasta-api',
-  INTERNAL_TOKEN_SECRET: 'a_secret_that_is_at_least_thirty_two_chars',
-  MAINTENANCE_SERVICE_URL: 'http://localhost:3105',
-  FLEET_SERVICE_URL: 'http://localhost:3104',
-  CONTRACT_SERVICE_URL: 'http://localhost:3111',
-} as NodeJS.ProcessEnv;
-
 describe('loadEconomicEnv', () => {
+  it('exposes a single immutable deployment selection from the supplied source', () => {
+    const { RASTA_PROVINCE_PROFILE: profile } = loadEconomicEnv(base);
+    expect(profile).toEqual(JSON.parse(TEST_PROVINCE));
+    expect(Object.isFrozen(profile)).toBe(true);
+    expect(Object.isFrozen(profile.modules)).toBe(true);
+  });
+
+  it.each([undefined, 'private-sentinel', '{"provinceId":"test","modules":["rfq"]}'])(
+    'rejects a missing, malformed or incomplete deployment profile at startup (case %#)',
+    (profile) => {
+      const load = (): unknown => loadEconomicEnv({ ...base, RASTA_PROVINCE_PROFILE: profile });
+      expect(load).toThrow(EnvValidationError);
+      expect(load).not.toThrow(/private-sentinel/);
+    },
+  );
+
   it('fills in this service’s own identity and port', () => {
     const env = loadEconomicEnv(base);
 
@@ -50,16 +54,40 @@ describe('loadEconomicEnv', () => {
     expect(env.PORT).toBe(4112);
   });
 
-  it('will not start without the services that own the facts it makes money from', () => {
-    // ADR-061 § 4. With no maintenance-service to ask, no approval can be
-    // confirmed and every obligation would dead-letter. Refused at boot.
-    for (const name of ['MAINTENANCE_SERVICE_URL', 'FLEET_SERVICE_URL', 'CONTRACT_SERVICE_URL']) {
-      expect(() => loadEconomicEnv({ ...base, [name]: undefined })).toThrow(EnvValidationError);
-      expect(() => loadEconomicEnv({ ...base, [name]: 'maintenance-service' })).toThrow(
-        EnvValidationError,
-      );
+  it('ignores excluded owners even when rewards and legacy service URLs are present', () => {
+    for (const name of [
+      'MAINTENANCE_SERVICE_URL',
+      'FLEET_SERVICE_URL',
+      'CONTRACT_SERVICE_URL',
+    ] as const) {
+      for (const url of [undefined, 'invalid', base[name]]) {
+        expect(loadEconomicEnv({ ...base, [name]: url })).not.toHaveProperty(name);
+      }
     }
     expect(loadEconomicEnv(base).ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS).toBe(3000);
+  });
+
+  it.each(['99', '30001', '100.5'])(
+    'rejects invalid source timeout %s even with no owners',
+    (ms) => {
+      expect(() => loadEconomicEnv({ ...base, ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: ms })).toThrow(
+        EnvValidationError,
+      );
+    },
+  );
+
+  it('boots without excluded sources and ignores legacy URLs while retaining auth checks', () => {
+    const legacy = {
+      MAINTENANCE_SERVICE_URL: 'https://maintenance.invalid',
+      FLEET_SERVICE_URL: 'https://fleet.invalid',
+      CONTRACT_SERVICE_URL: 'https://contract.invalid',
+    };
+    const env = loadEconomicEnv(base);
+    for (const name of Object.keys(legacy)) expect(env).not.toHaveProperty(name);
+    expect(loadEconomicEnv({ ...base, ...legacy })).toEqual(env);
+    expect(() => loadEconomicEnv({ ...base, INTERNAL_TOKEN_SECRET: undefined })).toThrow(
+      EnvValidationError,
+    );
   });
 
   it('records a statement under no business line unless one is configured (Q-130), and only a declared one', () => {

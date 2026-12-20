@@ -1,5 +1,8 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import type { ReactElement } from 'react';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { canonicalQuantity, PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
+import type { WebSession } from '@/server/session';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { canPlaceOrder } from '@/server/place-order';
@@ -9,14 +12,14 @@ import { stampOffer } from '@/server/offer-stamp';
 import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { fetchOffers, fetchProduct, OFFER_SORTS } from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { OffersScreen } from './OffersScreen';
 import {
   actingOrganizationId,
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/marketplace/[productId]` route — مقایسه پیشنهادها (docs/16 §
@@ -35,6 +38,14 @@ function sortOf(value: string | string[] | undefined): (typeof OFFER_SORTS)[numb
     : undefined;
 }
 
+// Only accept a single count in the exact format emitted by the order link.
+function quantityOf(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== 'string' || value.length > String(PLACE_ORDER_LIMITS.quantity.max).length) {
+    return undefined;
+  }
+  return canonicalQuantity(value) === value ? value : undefined;
+}
+
 export default async function ProductOffersPage({
   params,
   searchParams,
@@ -49,7 +60,21 @@ export default async function ProductOffersPage({
     redirect(`/login?returnTo=${encodeURIComponent(`/marketplace/${productId}`)}`);
   }
 
-  const search = await pageParams(session, searchParams);
+  const { kind, params: search } = await pageParamsWithContext(session, searchParams);
+  if (kind === 'rejected') {
+    return renderOffersPage(
+      session,
+      <>
+        <PageHeader
+          title="مقایسهٔ پیشنهادها"
+          description="این پیوند برای سازمان فعلی معتبر نیست. کالا را دوباره از بازار انتخاب کنید."
+        />
+        <ButtonLink href="/marketplace" tone="quiet">
+          بازگشت به بازار
+        </ButtonLink>
+      </>,
+    );
+  }
   const sort = sortOf(search.sort);
 
   const [product, offers] = await Promise.all([
@@ -72,42 +97,46 @@ export default async function ProductOffersPage({
     offers.kind === 'OK' ? offers.data.items.map((offer) => offer.supplierOrganizationId) : [],
   );
 
+  return renderOffersPage(
+    session,
+    <OffersScreen
+      context={pageContext(session)}
+      product={product}
+      offers={offers}
+      suppliers={suppliers}
+      productId={productId}
+      sort={sort}
+      demoMode={demoMode}
+      ordering={
+        canOrder
+          ? {
+              initialQuantity: quantityOf(search.quantity),
+              csrfToken: session.csrfToken,
+              mintSubmissionId: () => mintSubmissionId(session),
+              stampOffer: (offer) => stampOffer(session, offer),
+              organizationId: actingOrganizationId(session),
+              binding: submissionBinding(session),
+              sessionMaxAgeSeconds: webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+            }
+          : undefined
+      }
+    />,
+  );
+}
+
+function renderOffersPage(session: WebSession, content: ReactElement): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/marketplace" />}
     >
-      <OffersScreen
-        context={pageContext(session)}
-        product={product}
-        offers={offers}
-        suppliers={suppliers}
-        productId={productId}
-        sort={sort}
-        demoMode={demoMode}
-        ordering={
-          canOrder
-            ? {
-                csrfToken: session.csrfToken,
-                mintSubmissionId: () => mintSubmissionId(session),
-                stampOffer: (offer) => stampOffer(session, offer),
-                organizationId: actingOrganizationId(session),
-                binding: submissionBinding(session),
-                sessionMaxAgeSeconds: webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
-              }
-            : undefined
-        }
-      />
+      {content}
     </AppShell>
   );
 }

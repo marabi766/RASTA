@@ -217,7 +217,7 @@ describe('a union administrator decides a dispute only within its union (docs/24
     previousUrl = process.env.ORGANIZATION_SERVICE_URL;
     process.env.ORGANIZATION_SERVICE_URL = `http://127.0.0.1:${(organizationService.address() as AddressInfo).port}`;
 
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 
@@ -260,14 +260,13 @@ describe('a union administrator decides a dispute only within its union (docs/24
         resolvedEvents: 1,
         completedKeys: 1,
       });
-      // One question, signed for U by marketplace-service, about B — never C.
-      expect(asked).toEqual([
-        {
-          scope: union,
-          caller: 'marketplace-service',
-          path: `/v1/organizations/${encodeURIComponent(buyerOrg)}`,
-        },
-      ]);
+      // Before the economic probe and again before deciding, both about B.
+      const question = {
+        scope: union,
+        caller: 'marketplace-service',
+        path: `/v1/organizations/${encodeURIComponent(buyerOrg)}`,
+      };
+      expect(asked).toEqual([question, question]);
       const records = log.mock.calls
         .map(([message]) => String(message))
         .filter((message) => message.startsWith('Dispute decision '));

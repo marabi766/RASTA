@@ -114,7 +114,8 @@ const CASES: [string, { safeParse(input: unknown): unknown }, unknown][] = [
   [
     'updateOfferSchema m0 availableQuantity=0.5 (no refinement can fail with it)',
     updateOfferSchema,
-    { availableQuantity: 0.5 },
+    // Supply the required stock revision so this still isolates the integer diagnostic.
+    { availableQuantity: 0.5, expectedRevision: '2026-10-20T12:00:00.000Z' },
   ],
 ];
 

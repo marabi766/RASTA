@@ -1,11 +1,27 @@
-import { render } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { cleanup, fireEvent, render, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 
+import { formatMoney } from '@/lib/format';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { offerStampField } from '@/lib/place-order-fields';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
+import { drawnOffer, stampOffer as signOffer } from '@/server/offer-stamp';
+import { pageContext } from '@/server/page-context';
+import { mintSubmissionId } from '@/server/submission';
+import type { WebSession } from '@/server/session';
+import type { SupplierSummary } from '@/server/suppliers';
 import type { DemoMode } from '@/lib/demo-mode';
+import { saveUnresolvedOrder } from '@/lib/unresolved-order';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 
-import { OffersScreen } from './OffersScreen';
+import { OffersScreen, type OffersScreenProps } from './OffersScreen';
+import ProductOffersPage from './page';
+import { submitPlaceOrder } from './place-order-actions';
 import { bindingOf } from '@/test/unresolved-binding';
+import { actingAccessToken } from '@/test/session-token';
 import { TEST_CONTEXT } from '@/test/page-context';
 
 /**
@@ -14,6 +30,8 @@ import { TEST_CONTEXT } from '@/test/page-context';
  */
 
 jest.mock('./place-order-actions', () => ({ submitPlaceOrder: jest.fn() }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
 
 const OFFER = (id: string, supplier: string): Offer => ({
   id,
@@ -25,7 +43,7 @@ const OFFER = (id: string, supplier: string): Offer => ({
   leadTimeDays: 5,
   minimumQuantity: 1,
   version: 1,
-  supplierQualification: 'UNAVAILABLE',
+  supplierQualification: 'QUALIFIED',
 });
 
 const PRODUCT: Product = {
@@ -42,17 +60,35 @@ const PRODUCT: Product = {
 const ORDERING = {
   csrfToken: 'csrf-token-for-this-session',
   mintSubmissionId: () => 'sub_AAAAAAAAAAAAAAAAAAAA',
-  stampOffer: (offer: { id: string }) => `stamp-${offer.id}`,
+  stampOffer: (offer: Offer) => `stamp-${offer.id}`,
   organizationId: 'ORG-DEH-0001',
   binding: bindingOf('owner-tag', 'session-tag'),
   sessionMaxAgeSeconds: 3600,
 };
 
+function qualified(organizationId: string): SupplierSummary {
+  return {
+    id: 'SUP_' + organizationId,
+    organizationId,
+    displayName: 'بازرگانی البرز',
+    status: 'ACTIVE',
+    capabilities: ['GOODS_SUPPLY'],
+    qualifiedFor: ['GOODS_SUPPLY'],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+  };
+}
+
 function screen(
   offers: ReadResult<OffersPage>,
-  ordering: typeof ORDERING | null = ORDERING,
+  ordering: OffersScreenProps['ordering'] | null = ORDERING,
   product: ReadResult<Product> = { kind: 'OK', data: PRODUCT },
-  demoMode: DemoMode = 'REAL',
+  demoMode: DemoMode = 'SIMULATED',
+  suppliers = new Map(
+    (offers.kind === 'OK' ? offers.data.items : []).map(({ supplierOrganizationId: id }) => [
+      id,
+      qualified(id),
+    ]),
+  ),
 ) {
   return render(
     <OffersScreen
@@ -60,6 +96,7 @@ function screen(
       demoMode={demoMode}
       product={product}
       offers={offers}
+      suppliers={suppliers}
       productId="PRD_1"
       sort="PRICE_ASC"
       ordering={ordering ?? undefined}
@@ -69,18 +106,69 @@ function screen(
 
 const page = (...items: Offer[]): ReadResult<OffersPage> => ({ kind: 'OK', data: { items } });
 
-describe('the order section while the provider is unknown (Q-14)', () => {
-  it('withholds the form — placing an order holds its amount — and says the provider is unknown', () => {
-    const { getByText, queryByRole } = screen(
+describe('pilot order placement (Q-14)', () => {
+  it.each(['SERVICE', 'UNKNOWN'])('keeps %s readable without applying goods approval', (kind) => {
+    const ordering = {
+      ...ORDERING,
+      mintSubmissionId: jest.fn(ORDERING.mintSubmissionId),
+      stampOffer: jest.fn(ORDERING.stampOffer),
+    };
+    const { getByText, getByRole, queryByRole, queryByText } = screen(
       page(OFFER('OFR_1', 'ORG-DEH-0002')),
-      ORDERING,
-      { kind: 'OK', data: PRODUCT },
-      'UNKNOWN',
+      ordering,
+      { kind: 'OK', data: { ...PRODUCT, kind, name: 'تعمیر پمپ' } },
     );
-    expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
-    expect(getByText('ثبت سفارش اکنون در دسترس نیست')).toBeInTheDocument();
+    expect(getByRole('table')).toBeInTheDocument();
+    expect(getByText('بازرگانی البرز')).toBeInTheDocument();
+    expect(queryByText('واجد صلاحیت')).toBeNull();
+    expect(getByText('وضعیت نامشخص')).toBeInTheDocument();
+    expect(getByText('سفارش قطعات فقط برای کالاهاست')).toBeInTheDocument();
     expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(ordering.mintSubmissionId).not.toHaveBeenCalled();
+    expect(ordering.stampOffer).not.toHaveBeenCalled();
   });
+
+  it('still shows a suspended supplier on a service offer', () => {
+    const supplier = { ...qualified('ORG-DEH-0002'), status: 'SUSPENDED' as const };
+    const { getByText } = screen(
+      page(OFFER('OFR_1', supplier.organizationId)),
+      ORDERING,
+      { kind: 'OK', data: { ...PRODUCT, kind: 'SERVICE' } },
+      'SIMULATED',
+      new Map([[supplier.organizationId, supplier]]),
+    );
+    expect(getByText('معلق')).toBeInTheDocument();
+  });
+
+  it.each(['REAL', 'UNKNOWN'] as const)(
+    'keeps offers readable without minting order credentials for %s',
+    (mode) => {
+      const ordering = {
+        ...ORDERING,
+        mintSubmissionId: jest.fn(ORDERING.mintSubmissionId),
+        stampOffer: jest.fn(ORDERING.stampOffer),
+      };
+      const { getByText, getByRole, queryByRole, queryByText } = screen(
+        page(OFFER('OFR_1', 'ORG-DEH-0002')),
+        ordering,
+        { kind: 'OK', data: PRODUCT },
+        mode,
+      );
+      expect(getByRole('table')).toBeInTheDocument();
+      expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+      expect(queryByText('حالت نمایشی')).toBeNull();
+      expect(getByText('ثبت سفارش اکنون در دسترس نیست')).toBeInTheDocument();
+      expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
+      expect(
+        getByText(
+          mode === 'REAL' ? /فقط با پرداخت شبیه‌سازی‌شده/ : /اطلاعات روش پرداخت خوانده نشد/,
+        ),
+      ).toBeInTheDocument();
+      expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(ordering.mintSubmissionId).not.toHaveBeenCalled();
+      expect(ordering.stampOffer).not.toHaveBeenCalled();
+    },
+  );
 
   it('offers it, labelled, while the provider is simulated', () => {
     const { getByText, getByRole } = screen(
@@ -95,6 +183,484 @@ describe('the order section while the provider is unknown (Q-14)', () => {
 });
 
 describe('the order section', () => {
+  const first = OFFER('OFR_1', 'ORG_OTHER');
+
+  function signedBuyer() {
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      API_GATEWAY_URL: 'http://gateway.test:3000',
+      OIDC_ISSUER_URL: 'http://issuer.test/realms/rasta',
+      OIDC_CLIENT_ID: 'rasta-web',
+      WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+      WEB_SESSION_SECRET: 'synthetic-order-selection-key-for-tests-only',
+    });
+    const session: WebSession = {
+      subject: 'user-1',
+      username: 'buyer',
+      organizationId: ORDERING.organizationId,
+      csrfToken: ORDERING.csrfToken,
+      accessToken: actingAccessToken(ORDERING.organizationId, ['PROCUREMENT_USER']),
+      refreshToken: 'test-refresh',
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+      issuedAt: Math.floor(Date.now() / 1000),
+    };
+    return { env, session };
+  }
+
+  it('carries repeat and edited counts through sorting and prices only the refreshed rows', async () => {
+    const { env, session } = signedBuyer();
+    try {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const ctx = pageContext(session);
+      const cheaper = OFFER('OFR_1', 'ORG-SELLER');
+      const second = { ...OFFER('OFR_2', 'ORG-FRESH'), unitPriceMinor: '9007199254740993' };
+
+      async function visit(query: Record<string, string>, ...items: Offer[]) {
+        const sellers = items.map((item) => qualified(item.supplierOrganizationId));
+        const gateway = jest.mocked(callGateway).mockClear();
+        gateway
+          .mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' })
+          .mockResolvedValueOnce({ data: { items }, correlationId: 'offers' })
+          .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
+          .mockResolvedValueOnce({
+            data: { items: sellers, nextCursor: null, hasMore: false },
+            correlationId: 'directory',
+          });
+        const tree = await ProductOffersPage({
+          params: Promise.resolve({ productId: PRODUCT.id }),
+          searchParams: Promise.resolve(query),
+        });
+        cleanup();
+        const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
+        expect(gateway.mock.calls[1]?.[0].path).toBe(
+          `/v1/products/PRD_1/offers?sort=${query.sort}`,
+        );
+        for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        const checkout = within(view.getByRole('form', { name: 'ثبت سفارش' }));
+        expect(checkout.getByRole('combobox')).toHaveValue('');
+        expect(checkout.getByRole('button')).toBeDisabled();
+        expect(checkout.getByRole('textbox')).toHaveValue(query.quantity);
+        const comparison = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
+        expect(comparison).toHaveValue(query.quantity);
+        return {
+          checkout,
+          comparison,
+          rows: within(view.getByRole('table')).getAllByRole('row').slice(1),
+          sort: view.getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement,
+        };
+      }
+
+      function apply(
+        form: HTMLFormElement,
+        sort: string,
+        quantity: string,
+      ): Record<string, string> {
+        expect(form.method).toBe('get');
+        expect(form.getAttribute('action')).toBe('/marketplace/PRD_1');
+        fireEvent.change(within(form).getByRole('combobox'), { target: { value: sort } });
+        const submitted = jest.fn((event: Event) => event.preventDefault());
+        form.addEventListener('submit', submitted, { once: true });
+        fireEvent.click(within(form).getByRole('button'));
+        expect(submitted).toHaveBeenCalledTimes(1);
+        const data = new FormData(form);
+        expect([...data.keys()].sort()).toEqual(['ctx', 'quantity', 'sort']);
+        const query = Object.fromEntries(data);
+        expect(query).toEqual({ ctx, sort, quantity });
+        return query as Record<string, string>;
+      }
+
+      const repeat = await visit({ ctx, sort: 'PRICE_ASC', quantity: '3' }, cheaper, second);
+      const byTime = await visit(apply(repeat.sort, 'LEAD_TIME_ASC', '3'), cheaper, second);
+      expect(byTime.rows[0]).toHaveTextContent(formatMoney(900000n));
+      fireEvent.change(byTime.comparison, { target: { value: '۵' } });
+      fireEvent.click(within(byTime.rows[0]!).getByRole('button'));
+      expect(byTime.checkout.getByRole('combobox')).toHaveValue(cheaper.id);
+
+      const repriced = { ...second, version: 2, unitPriceMinor: '9007199254740995' };
+      const reduced = { ...cheaper, version: 2, availableQuantity: 4 };
+      const desc = await visit(apply(byTime.sort, 'PRICE_DESC', '5'), repriced, reduced);
+      expect(desc.rows[0]).toHaveTextContent(`جمع برآوردی: ${formatMoney(45035996273704975n)}`);
+      expect(desc.rows[1]).toHaveTextContent('موجودی کافی نیست');
+      expect(desc.rows[1]).not.toHaveTextContent('جمع برآوردی');
+
+      fireEvent.change(desc.checkout.getByRole('textbox'), { target: { value: '۴' } });
+      const asc = await visit(
+        apply(desc.sort, 'PRICE_ASC', '4'),
+        { ...reduced, version: 3, unitPriceMinor: '320001' },
+        repriced,
+      );
+      expect(asc.rows[0]).toHaveTextContent(`جمع برآوردی: ${formatMoney(1280004n)}`);
+      expect(asc.rows[1]).toHaveTextContent(`جمع برآوردی: ${formatMoney(36028797018963980n)}`);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('omits invalid or cleared input from sorting without restoring the repeat count', () => {
+    const { getByRole } = screen(page(first), { ...ORDERING, initialQuantity: '5' });
+    const sort = getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement;
+    const comparison = getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    expect(new FormData(sort).getAll('quantity')).toEqual(['5']);
+    for (const value of ['۰', '-1', '۱٫۵', '1e2', '1000001', '']) {
+      fireEvent.change(comparison, { target: { value } });
+      expect(new FormData(sort).has('quantity')).toBe(false);
+      expect(getByRole('table')).not.toHaveTextContent('جمع برآوردی');
+    }
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  });
+
+  it('compares five units before selection and keeps the second signed offer without sending', () => {
+    const { env, session } = signedBuyer();
+    try {
+      const second = {
+        ...OFFER('OFR_2', 'ORG_2'),
+        unitPriceMinor: '9007199254740993',
+        minimumQuantity: 5,
+        availableQuantity: 5,
+        version: 7,
+      };
+      const short = { ...OFFER('OFR_3', 'ORG_3'), availableQuantity: 4 };
+      const bulk = { ...OFFER('OFR_4', 'ORG_4'), minimumQuantity: 6 };
+      const { getByRole } = screen(page(first, second, short, bulk), {
+        ...ORDERING,
+        stampOffer: (item) => signOffer(session, item),
+      });
+      const checkout = getByRole('form', { name: 'ثبت سفارش' });
+      const select = within(checkout).getByRole('combobox');
+      const before = new FormData(checkout as HTMLFormElement);
+      fireEvent.change(getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+        target: { value: '۵' },
+      });
+      expect(select).toHaveValue('');
+      const rows = within(getByRole('table')).getAllByRole('row').slice(1);
+      expect(rows[0]).toHaveTextContent(`جمع برآوردی: ${formatMoney(1500000n)}`);
+      const exact = formatMoney(45035996273704965n);
+      expect(rows[1]).toHaveTextContent(`جمع برآوردی: ${exact}`);
+      expect(rows[2]).toHaveTextContent('موجودی کافی نیست');
+      expect(rows[3]).toHaveTextContent('تعداد کمتر از حداقل سفارش است');
+      for (const row of rows.slice(2)) {
+        expect(row).not.toHaveTextContent('جمع برآوردی');
+        expect(within(row).getByRole('button')).toBeDisabled();
+      }
+
+      fireEvent.click(within(rows[1]!).getByRole('button'));
+      expect(select).toHaveValue(second.id);
+      expect(within(checkout).getByRole('textbox')).toHaveValue('۵');
+      expect(within(checkout).getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+        exact,
+      );
+      const data = new FormData(checkout as HTMLFormElement);
+      expect(data.getAll('quantity')).toEqual(['۵']);
+      expect(data.getAll('offerId')).toEqual([second.id]);
+      const stamp = data.get(offerStampField(second.id));
+      expect(stamp).toBe(before.get(offerStampField(second.id)));
+      expect(drawnOffer(session, stamp, second.id)).toMatchObject({ version: second.version });
+      expect(drawnOffer(session, stamp, first.id)).toBeNull();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('clears invalid estimates and reflects checkout edits at the rial limit', () => {
+    const capped = { ...first, unitPriceMinor: String(MAX_AMOUNT_MINOR) };
+    const { getByRole } = screen(page(capped));
+    const comparison = getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    const form = within(getByRole('form', { name: 'ثبت سفارش' }));
+    const table = getByRole('table');
+    const choose = within(table).getByRole('button');
+    fireEvent.change(comparison, { target: { value: '1' } });
+    expect(table).toHaveTextContent(`جمع برآوردی: ${formatMoney(MAX_AMOUNT_MINOR)}`);
+    fireEvent.click(choose);
+    fireEvent.change(form.getByRole('textbox'), { target: { value: '2' } });
+    expect(comparison).toHaveValue('2');
+    expect(table).toHaveTextContent('مبلغ سفارش از سقف مجاز بیشتر است');
+    expect(choose).toBeDisabled();
+    expect(form.getByRole('button')).toBeDisabled();
+    fireEvent.change(comparison, { target: { value: '۱٫۵' } });
+    expect(comparison).toHaveAttribute('aria-invalid', 'true');
+    expect(table).not.toHaveTextContent('جمع برآوردی');
+    expect(choose).toBeDisabled();
+    expect(form.getByRole('button')).toBeDisabled();
+  });
+
+  it('selects by row, submits the faster offer’s signed version once and stops on repricing', async () => {
+    const { env, session } = signedBuyer();
+    const submit = jest.mocked(submitPlaceOrder);
+    try {
+      const fast = { ...first, id: 'OFR_2', leadTimeDays: 2, version: 7 };
+      const submission = mintSubmissionId(session);
+      submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+      const { getByRole, findByRole, queryByRole } = screen(page(first, fast), {
+        ...ORDERING,
+        mintSubmissionId: () => submission,
+        stampOffer: (item) => signOffer(session, item),
+      });
+      const form = within(getByRole('form', { name: 'ثبت سفارش' }));
+      const select = form.getByRole('combobox');
+      const row = getByRole('row', { name: /۲ روز/ });
+      const choose = within(row).getByRole('button', { name: /انتخاب پیشنهاد/ });
+      fireEvent.change(select, { target: { value: first.id } });
+      fireEvent.change(form.getByRole('textbox'), { target: { value: '۳' } });
+      expect(form.getByText('زمان تحویل: ۵ روز')).toBeInTheDocument();
+      fireEvent.click(choose);
+      expect(choose).toHaveAttribute('aria-pressed', 'true');
+      expect(select).toHaveFocus();
+      expect(select).toHaveValue(fast.id);
+      expect(form.getByRole('option', { selected: true })).toHaveTextContent('تحویل ۲ روز');
+      const summary = form.getByRole('region', { name: 'خلاصهٔ سفارش' });
+      expect(summary).toHaveTextContent('زمان تحویل: ۲ روز');
+      expect(summary).toHaveTextContent(formatMoney(fast.unitPriceMinor));
+      expect(summary).toHaveTextContent(formatMoney(900000n));
+      expect(submit).not.toHaveBeenCalled();
+
+      fireEvent.click(form.getByRole('button', { name: 'ثبت سفارش' }));
+      expect(await findByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toBeVisible();
+      expect(submit).toHaveBeenCalledTimes(1);
+      const payload = submit.mock.calls[0]![1];
+      expect(payload.getAll('offerId')).toEqual([fast.id]);
+      expect(payload.getAll('quantity')).toEqual(['۳']);
+      expect(payload.get(SUBMISSION_FIELD)).toBe(submission);
+      expect(payload.get(CSRF_FIELD)).toBe(session.csrfToken);
+      expect(payload.has('unitPriceMinor')).toBe(false);
+      const stamp = payload.get(offerStampField(fast.id));
+      expect(drawnOffer(session, stamp, fast.id)).toMatchObject({
+        offerId: fast.id,
+        version: fast.version,
+      });
+      expect(drawnOffer(session, stamp, first.id)).toBeNull();
+      expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
+      expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    } finally {
+      submit.mockReset();
+      window.sessionStorage.clear();
+      env.restore();
+    }
+  });
+
+  it('removes a withdrawn row from selection and allows another without resending', async () => {
+    const submit = jest.mocked(submitPlaceOrder);
+    try {
+      submit.mockResolvedValueOnce({
+        kind: 'NOT_FOUND',
+        submissionId: 'sub_BBBBBBBBBBBBBBBBBBBB',
+        values: { offerId: first.id, quantity: '3', offerStamp: ORDERING.stampOffer(first) },
+      });
+      const other = { ...first, id: 'OFR_2', leadTimeDays: 2 };
+      const { getByRole, findByText, queryByRole } = screen(page(first, other));
+      fireEvent.click(getByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ }));
+      fireEvent.change(within(getByRole('form', { name: 'ثبت سفارش' })).getByRole('textbox'), {
+        target: { value: '3' },
+      });
+      fireEvent.click(getByRole('button', { name: 'ثبت سفارش' }));
+      expect(await findByText(/این پیشنهاد در دسترس نیست؛/)).toBeVisible();
+      expect(queryByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ })).toBeNull();
+      expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+      fireEvent.click(getByRole('button', { name: /انتخاب پیشنهاد.*۲ روزه/ }));
+      const form = within(getByRole('form', { name: 'ثبت سفارش' }));
+      expect(form.getByRole('combobox')).toHaveValue(other.id);
+      expect(form.getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally {
+      submit.mockReset();
+      window.sessionStorage.clear();
+    }
+  });
+
+  it.each([
+    ['a duplicate with a later price', [first, { ...first, version: 2, unitPriceMinor: '400000' }]],
+    ['another product', [{ ...first, productId: 'PRD_OTHER' }]],
+    ['an ambiguous id', [first, { ...first, id: ` ${first.id}` }]],
+    ['an invalid minimum', [{ ...first, minimumQuantity: 0 }]],
+    ['a version outside the stamp range', [{ ...first, version: 2_147_483_648 }]],
+    ['an unsupported currency', [{ ...first, currency: 'USD' }]],
+    ['a malformed amount', [{ ...first, unitPriceMinor: '12.5' }]],
+  ] as const)('does not stamp or present %s as orderable', (_case, items) => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const { queryByRole, getByText } = screen(page(...items), { ...ORDERING, stampOffer });
+    expect(stampOffer).not.toHaveBeenCalled();
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(getByText(/اطلاعات پیشنهادها معتبر نیست/)).toBeInTheDocument();
+  });
+
+  it('does not present a different product under the requested product id', () => {
+    const { queryByRole, getByText } = screen(page(first), ORDERING, {
+      kind: 'OK',
+      data: { ...PRODUCT, id: 'PRD_OTHER' },
+    });
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(getByText(/اطلاعات پیشنهادها معتبر نیست/)).toBeInTheDocument();
+  });
+
+  const active = qualified(first.supplierOrganizationId);
+  const suspended: SupplierSummary = {
+    ...active,
+    status: 'SUSPENDED',
+  };
+
+  it.each(['UNAVAILABLE', 'UNKNOWN'])(
+    'keeps an %s offer comparison-only even with a qualified directory entry',
+    (supplierQualification) => {
+      const stampOffer = jest.fn(ORDERING.stampOffer);
+      const { getByRole, queryByRole } = screen(page({ ...first, supplierQualification }), {
+        ...ORDERING,
+        stampOffer,
+      });
+      expect(getByRole('table')).toHaveTextContent('بازرگانی البرز');
+      expect(stampOffer).not.toHaveBeenCalled();
+      expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(getByRole('table')).toHaveTextContent('فقط برای مقایسه');
+    },
+  );
+
+  it('only signs and presents external offers confirmed by both sources for new orders', () => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const valid = { ...OFFER('OFR_5', 'ORG_5'), leadTimeDays: 2 };
+    const unavailable = { ...OFFER('OFR_6', 'ORG_6'), supplierQualification: 'UNAVAILABLE' };
+    const { getByRole, getByText } = screen(
+      page(
+        first,
+        OFFER('OFR_2', 'ORG_2'),
+        OFFER('OFR_3', 'ORG_3'),
+        OFFER('OFR_4', 'ORG_4'),
+        valid,
+        unavailable,
+        OFFER('OFR_OWN', ORDERING.organizationId),
+      ),
+      { ...ORDERING, stampOffer },
+      undefined,
+      undefined,
+      new Map<string, SupplierSummary>([
+        [suspended.organizationId, suspended],
+        ['ORG_2', { ...qualified('ORG_2'), qualifiedFor: [] }],
+        ['ORG_3', qualified('ORG_5')],
+        ['ORG_5', qualified('ORG_5')],
+        ['ORG_6', qualified('ORG_6')],
+        [ORDERING.organizationId, qualified(ORDERING.organizationId)],
+      ]),
+    );
+    expect(getByText('معلق')).toBeInTheDocument();
+    const choose = within(getByRole('table')).getByRole('button', { name: /انتخاب پیشنهاد/ });
+    expect(choose.closest('tr')).toHaveTextContent('۲ روز');
+    fireEvent.change(getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+      target: { value: '۵' },
+    });
+    expect(within(getByRole('table')).getAllByText(/جمع برآوردی/)).toHaveLength(1);
+    expect(stampOffer.mock.calls).toEqual([[valid]]);
+    const form = getByRole('form', { name: 'ثبت سفارش' });
+    expect([...form.querySelectorAll('option')].map((option) => option.value)).toEqual([
+      '',
+      valid.id,
+    ]);
+    expect(form.querySelectorAll('[name^="offerStamp:"]')).toHaveLength(1);
+    expect(form.querySelector('[name="offerStamp:OFR_5"]')).toHaveValue('stamp-OFR_5');
+  });
+
+  it.each([
+    [{ unitPriceMinor: '0' }, 'مبلغ سفارش باید بیشتر از صفر باشد'],
+    [{ unitPriceMinor: '0000' }, 'مبلغ سفارش باید بیشتر از صفر باشد'],
+    [{ availableQuantity: 0 }, 'ناموجود'],
+    [{ availableQuantity: 2, minimumQuantity: 3 }, 'موجودی کمتر از حداقل سفارش'],
+    [{ minimumQuantity: 1_000_001, availableQuantity: 1_000_001 }, 'حداقل سفارش بیش از سقف مجاز'],
+    [
+      { unitPriceMinor: String(MAX_AMOUNT_MINOR / 2n + 1n), minimumQuantity: 2 },
+      'مبلغ حداقل سفارش از سقف مجاز بیشتر است',
+    ],
+  ] as const)('keeps %j comparison-only and signs the payable alternative', (changes, reason) => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const excluded = { ...first, ...changes };
+    const valid = {
+      ...OFFER('OFR_2', 'ORG_2'),
+      unitPriceMinor: `00${MAX_AMOUNT_MINOR / 7n}`,
+      minimumQuantity: 7,
+      availableQuantity: 7,
+    };
+    const { getByRole, getByText } = screen(page(excluded, valid), { ...ORDERING, stampOffer });
+    const row = getByText(reason).closest('tr');
+    expect(row).toHaveTextContent(formatMoney(excluded.unitPriceMinor));
+    expect(row).toHaveTextContent('فقط برای مقایسه');
+    expect(row?.querySelector('button')).toBeNull();
+    expect(stampOffer.mock.calls).toEqual([[valid]]);
+    const form = getByRole('form', { name: 'ثبت سفارش' });
+    expect(form.querySelector('[name="offerStamp:OFR_1"]')).toBeNull();
+    expect(form.querySelector('[name="offerStamp:OFR_2"]')).toHaveValue('stamp-OFR_2');
+    expect([...form.querySelectorAll('option')].map((option) => option.value)).toEqual([
+      '',
+      valid.id,
+    ]);
+  });
+
+  it('does not sign offers when the directory is unavailable', () => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const { queryByRole } = screen(
+      page(first),
+      { ...ORDERING, stampOffer },
+      undefined,
+      undefined,
+      new Map(),
+    );
+    expect(stampOffer).not.toHaveBeenCalled();
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+  });
+
+  it('keeps new offers comparison-only while a previous request awaits recovery', () => {
+    try {
+      saveUnresolvedOrder(
+        'PRD_1',
+        {
+          submissionId: 'sub_PREVIOUS_ORDER',
+          values: { offerId: 'OFR_OLD', quantity: '3', offerStamp: 'stamp-original' },
+          correlationId: null,
+        },
+        ORDERING.binding,
+      );
+      const { getByRole, queryByRole } = screen(page(first), { ...ORDERING, initialQuantity: '5' });
+      const retry = getByRole('form', { name: 'ثبت سفارش' });
+      expect(retry.querySelector('[name="quantity"]')).toHaveValue('3');
+      const sort = getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement;
+      expect(new FormData(sort).has('quantity')).toBe(false);
+      expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
+      expect(queryByRole('textbox', { name: /تعداد برای مقایسه/ })).toBeNull();
+      expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
+    } finally {
+      window.sessionStorage.clear();
+    }
+  });
+
+  it.each([
+    ['withdrawal', page(), active],
+    ['suspension', page(first), suspended],
+    ['zero price', page({ ...first, unitPriceMinor: '000' }), active],
+    ['lost stock', page({ ...first, availableQuantity: 0 }), active],
+  ] as const)('keeps recovery available after %s', (_reason, offers, supplier) => {
+    const submissionId = 'sub_PREVIOUS_ORDER';
+    const values = { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-original' };
+    try {
+      saveUnresolvedOrder('PRD_1', { submissionId, values, correlationId: null }, ORDERING.binding);
+      const stampOffer = jest.fn(ORDERING.stampOffer);
+      const { getByRole, queryByText } = screen(
+        offers,
+        { ...ORDERING, stampOffer },
+        undefined,
+        undefined,
+        new Map([[supplier.organizationId, supplier]]),
+      );
+      expect(stampOffer).not.toHaveBeenCalled();
+      const form = getByRole('form', { name: 'ثبت سفارش' });
+      expect(form).toHaveTextContent(/ممکن است سفارش ثبت شده باشد/);
+      expect(form.querySelector('[name="submission"]')).toHaveValue(submissionId);
+      expect(form.querySelector('[name="quantity"]')).toHaveValue(values.quantity);
+      expect(form.querySelector('[name="offerId"]')).toHaveValue(values.offerId);
+      expect(form.querySelector('[name="offerStamp:OFR_1"]')).toHaveValue(values.offerStamp);
+      expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
+      expect(queryByText('شروع سفارش تازه')).toBeNull();
+      expect(form.querySelector('select')).toBeNull();
+    } finally {
+      window.sessionStorage.clear();
+    }
+  });
+
   it('offers the form with the offers of other organizations', () => {
     const { getByRole, container } = screen(
       page(OFFER('OFR_1', 'ORG-DEH-0002'), OFFER('OFR_2', 'ORG-DEH-0003')),
@@ -122,6 +688,7 @@ describe('the order section', () => {
 
   it('is not rendered when the page does not offer ordering (no role, or only comparing)', () => {
     const { queryByRole, queryByText } = screen(page(OFFER('OFR_1', 'ORG-DEH-0002')), null);
+    expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
     expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
     expect(queryByText('سفارش از یکی از پیشنهادها')).toBeNull();
   });

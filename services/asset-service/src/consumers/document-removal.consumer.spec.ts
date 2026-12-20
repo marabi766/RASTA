@@ -4,6 +4,8 @@ import { DocumentRemovalConsumer } from './document-removal.consumer';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import type { DocumentLookup, ResolvedDocument } from '../asset/document-lookup';
+import { assetEnvSchema } from '../config/env';
+import { createInsuranceService } from '../insurance/insurance.service';
 
 /**
  * document-service deleted a file: the claim's reference to it is marked
@@ -53,6 +55,7 @@ function harness(
   options: {
     refs?: Ref[];
     alreadyProcessed?: boolean;
+    profile?: string | undefined;
     /** What document-service answers; `undefined` throws as an outage. */
     answer?: ResolvedDocument | null | undefined;
   } = {},
@@ -101,8 +104,24 @@ function harness(
       return options.answer === undefined ? null : options.answer;
     }),
   };
+  const profile =
+    'profile' in options ? options.profile : '{"provinceId":"example","modules":["insurance"]}';
+  const insurance = createInsuranceService(repository, assets, {
+    EXPIRY_WARNING_DAYS: 30,
+    RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile),
+  });
+  const factory = jest.fn(() => {
+    throw new Error('Unexpected subscription');
+  });
   return {
-    consumer: new DocumentRemovalConsumer(null, repository, assets, lookup),
+    consumer: new DocumentRemovalConsumer(
+      factory,
+      repository,
+      assets,
+      lookup,
+      insurance.insuranceEnabled,
+    ),
+    factory,
     refs,
     appended,
     lookup,
@@ -115,11 +134,38 @@ const resolved = (status: 'REGISTERED' | 'DELETED'): ResolvedDocument => ({
   id: DOC,
   organizationId: DEH1,
   status,
+  documentClass: 'OTHER',
   ownerResourceType: null,
   ownerResourceId: null,
 });
 
 describe('DocumentRemovalConsumer', () => {
+  describe.each([
+    ['disabled', '{"provinceId":"example","modules":["parts","procurement","rfq"]}'],
+    ['missing', undefined],
+    ['invalid', '{"provinceId":"example","modules":["insurance","insurance"]}'],
+  ])('with a %s insurance profile', (_label, profile) => {
+    it('never constructs a subscriber', async () => {
+      const h = harness({ profile });
+      await h.consumer.onModuleInit();
+      expect(h.factory).not.toHaveBeenCalled();
+      await h.consumer.onApplicationShutdown();
+    });
+
+    it('skips direct delivery and replay before any read or write', async () => {
+      const h = harness({ profile });
+      const event = envelope();
+      await expect(h.consumer.handle(event)).resolves.toBe('SKIPPED');
+      await expect(h.consumer.handle(event)).resolves.toBe('SKIPPED');
+      expect(h.table.findMany).not.toHaveBeenCalled();
+      expect(h.lookup.find).not.toHaveBeenCalled();
+      expect(h.repository.transaction).not.toHaveBeenCalled();
+      expect(h.repository.markEventProcessed).not.toHaveBeenCalled();
+      expect(h.table.updateMany).not.toHaveBeenCalled();
+      expect(h.appended).toHaveLength(0);
+    });
+  });
+
   it('marks the reference removed, keeps it, and writes one dossier line', async () => {
     const h = harness({ answer: null });
     await h.consumer.handle(envelope());
@@ -177,6 +223,9 @@ describe('DocumentRemovalConsumer', () => {
     const done = harness({ answer: null });
     await done.consumer.handle(envelope());
     await expect(done.consumer.handle(envelope())).resolves.toBe('SKIPPED');
+    expect(done.lookup.find).toHaveBeenCalledTimes(1);
+    expect(done.repository.markEventProcessed).toHaveBeenCalledTimes(1);
+    expect(done.table.updateMany).toHaveBeenCalledTimes(1);
     expect(done.appended).toHaveLength(1);
   });
 

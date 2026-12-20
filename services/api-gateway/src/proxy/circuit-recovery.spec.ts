@@ -1,3 +1,4 @@
+import type { Request, Response } from 'express';
 import { randomBytes } from 'node:crypto';
 import {
   createServer,
@@ -16,6 +17,7 @@ import {
 } from '@rasta/nest-common';
 import type { GatewayEnv } from '../config/env';
 import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { ProxyService, READINESS_PATH, type ProxyOptions } from './proxy.service';
 import { RevocationGate } from '../revocation/revocation-gate';
@@ -210,11 +212,17 @@ async function startGateway(
     // These specs are about recovery. Who may open a circuit: circuit-organizations.spec.ts.
     proxyOptions,
   );
-  const controller = new GatewayController(proxy, limiter, PLATFORM_ENV, RevocationGate.off());
+  const controller = new GatewayController(
+    proxy,
+    limiter,
+    PLATFORM_ENV,
+    RevocationGate.off(),
+    testProfile,
+  );
   const filter = new AllExceptionsFilter(quietLogger as never);
 
   const app = new ExpressAdapter().getInstance();
-  app.all(/^\/v1\/.*/, (req: import('express').Request, res: import('express').Response) => {
+  app.all(/^\/v1\/.*/, (req: Request, res: Response) => {
     const caller = CALLERS[String(req.headers['x-test-caller'] ?? 'A')]!;
     void runWithContext({ ...caller }, async () => {
       try {

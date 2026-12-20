@@ -1,8 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
-import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { admin, apiTenant, bearer, internalToken, startApi, type ApiHarness } from './api-helpers';
+import { cleanup, id, ORDER_HOLD_DEADLINE } from './helpers';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 
 /**
@@ -115,6 +115,7 @@ describe('a declined refund replayed over HTTP (real database)', () => {
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'REFUND_DECLINED' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
 
     // The same request, the same key: the recorded refusal, and nothing run.
@@ -154,18 +155,23 @@ describe('a declined refund replayed over HTTP (real database)', () => {
     const w = await wallet();
     const available = BigInt(w.body.availableBalanceMinor);
     const key = id('terminal-insufficient');
+    const marketplace = await internalToken('marketplace-service', { organizationId: org });
+    const order = {
+      transactionType: 'MARKETPLACE_ORDER',
+      sourceType: 'ORDER',
+      sourceReference: id('ORD'),
+      holdNotAfter: ORDER_HOLD_DEADLINE,
+      counterpartyOrganizationId: payee,
+      grossAmountMinor: (available + 1000n).toString(),
+      currency: 'IRR',
+      holdFunds: true,
+    };
     const create = () =>
       request(http)
         .post('/v1/transactions')
-        .set('authorization', `Bearer ${admin(org)}`)
+        .set('x-internal-token', marketplace)
         .set('idempotency-key', key)
-        .send({
-          transactionType: 'MARKETPLACE_ORDER',
-          counterpartyOrganizationId: payee,
-          grossAmountMinor: (available + 1000n).toString(),
-          currency: 'IRR',
-          holdFunds: true,
-        });
+        .send(order);
 
     const refused = await create().expect(422);
     expect(refused.body.code).toBe('INSUFFICIENT_BALANCE');

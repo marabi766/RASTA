@@ -1,10 +1,28 @@
-import { render } from '@testing-library/react';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { globalFetchStub } from '@rasta/testing';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactElement } from 'react';
 
 import { MarketplaceScreen } from './MarketplaceScreen';
+import MarketplacePage from './page';
 import { formatMoney } from '@/lib/format';
-import type { ProductPage, ReadResult } from '@/server/marketplace';
-import { TEST_CONTEXT } from '@/test/page-context';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
+import type { Offer, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
+import { credentialHeaders } from '@/server/session-organization';
+import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
+import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => 'UNKNOWN' }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+  }),
+}));
 
 /**
  * The marketplace search screen, in every state the service can put it in.
@@ -21,7 +39,7 @@ const OFFER = {
   leadTimeDays: 5,
   minimumQuantity: 1,
   version: 1,
-  supplierQualification: 'UNAVAILABLE',
+  supplierQualification: 'QUALIFIED',
 };
 
 const PRODUCT = {
@@ -40,10 +58,130 @@ const page = (overrides: Partial<ProductPage> = {}): ReadResult<ProductPage> => 
   data: { items: [PRODUCT], ...overrides },
 });
 
+describe('ranked marketplace results', () => {
+  const buyer = {
+    subject: 'USR_1',
+    username: 'buyer',
+    organizationId: 'ORG_BUYER',
+    accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const filters = { q: 'شیلنگ', category: 'PARTS', sort: 'LEAD_TIME_ASC' };
+  function rankedProduct(rank: number): ProductPage['items'][number] {
+    const id = `PRD_${rank}`;
+    return {
+      ...PRODUCT,
+      id,
+      name: `شیلنگ مدل ${rank}`,
+      sku: `SKU-${rank}`,
+      offers: [{ ...OFFER, productId: id, id: `OFR_${rank}`, leadTimeDays: rank }],
+    };
+  }
+  const matches = Array.from({ length: 26 }, (_, index) => rankedProduct(index + 1));
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    jest.mocked(callGateway).mockImplementation(async ({ path }) => {
+      const { searchParams } = new URL(path, 'http://gateway.test');
+      const limit = Number(searchParams.get('limit') ?? 25);
+      return { data: { items: matches.slice(0, limit) }, correlationId: 'test-search' };
+    });
+  });
+
+  async function results(params: ReturnType<typeof boundQuery>): Promise<ReactElement> {
+    const shell = await MarketplacePage({ searchParams: Promise.resolve(params) });
+    return (shell.props as { children: ReactElement }).children;
+  }
+
+  it.each(['50', '100'])('expands 25 to %s through the bound search form', async (limit) => {
+    const initial = boundQuery(buyer, filters);
+    const view = render(await results(initial));
+    const select = screen.getByRole('combobox', { name: 'تعداد نتایج' });
+    expect(select).toHaveValue('25');
+    expect(screen.getAllByRole('link')).toHaveLength(25);
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    expect(screen.getByText(/حداکثر ۱۰۰ نتیجه/)).toBeVisible();
+    expect(screen.getByText(/تعداد نتایج را افزایش دهید/)).toBeVisible();
+    fireEvent.change(select, { target: { value: limit } });
+    const form = screen.getByRole<HTMLFormElement>('form');
+    const submitted = Object.fromEntries(
+      Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
+    );
+    expect(submitted).toEqual({ ...initial, limit });
+    view.rerender(await results(submitted));
+
+    const [{ path, credential }] = jest.mocked(callGateway).mock.calls[1];
+    expect(path).toBe(`/v1/products?${new URLSearchParams({ ...filters, limit })}`);
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(buyer.organizationId);
+    expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(limit);
+    const links = screen.getAllByRole('link');
+    expect(links).toHaveLength(26);
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+    expect(links[25]).toHaveTextContent('شیلنگ مدل 26');
+    expect(links[25]).toHaveAttribute(
+      'href',
+      `/marketplace/PRD_26?sort=LEAD_TIME_ASC&ctx=${initial.ctx}`,
+    );
+  });
+
+  it('suggests narrowing the search when the ranked results reach the cap', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: Array.from({ length: 100 }, (_, index) => rankedProduct(index + 1)) },
+      correlationId: 'test-cap',
+    });
+    render(await results(boundQuery(buyer, { ...filters, limit: '100' })));
+    expect(screen.getByText('شیلنگ مدل 100')).toBeVisible();
+    expect(screen.getByText(/واژهٔ جست‌وجو یا دسته را دقیق‌تر کنید/)).toBeVisible();
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+  });
+
+  it.each(['0', '26', '101', '050', '50.0', '100x', ['50', '100']].map((limit) => ({ limit })))(
+    'uses the API default for invalid limit $limit',
+    async ({ limit }) => {
+      render(await results(boundQuery(buyer, { limit })));
+      expect(jest.mocked(callGateway).mock.calls[0][0].path).toBe('/v1/products');
+      expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
+      expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    },
+  );
+
+  it('discards the expanded search after switching organizations', async () => {
+    const other = {
+      ...buyer,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER'),
+    };
+    jest.mocked(currentSession).mockResolvedValue(other);
+    render(await results(boundQuery(buyer, { ...filters, limit: '100' })));
+    const [{ path, credential }] = jest.mocked(callGateway).mock.calls[0];
+    expect(path).toBe('/v1/products');
+    expect(credentialHeaders(credential)['x-organization-id']).toBe('ORG_OTHER');
+    expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
+  });
+
+  it('withholds a response exceeding the requested window', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: matches },
+      correlationId: 'test-oversize',
+    });
+    render(await results(boundQuery(buyer, { limit: '25' })));
+    expect(screen.getByText(/test-oversize/)).toBeVisible();
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+  });
+});
+
 describe('the marketplace search', () => {
   it('shows a row per product, linking to its compare page', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(getByRole('link', { name: 'شیلنگ هیدرولیک صنعتی' })).toHaveAttribute(
       'href',
@@ -51,28 +189,226 @@ describe('the marketplace search', () => {
     );
   });
 
-  it('leads with the cheapest offer, without a second request', () => {
-    const { getByText } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
-    );
-    expect(getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
-  });
+  describe('starting price', () => {
+    // These two prices differ by one rial but round to the same Number.
+    const cheapest = { ...OFFER, unitPriceMinor: '9007199254740995' };
+    const fastest = {
+      ...OFFER,
+      id: 'OFR_2',
+      supplierOrganizationId: 'ORG_2',
+      unitPriceMinor: '9007199254740996',
+      leadTimeDays: 1,
+    };
+    const highest = {
+      ...OFFER,
+      id: 'OFR_3',
+      supplierOrganizationId: 'ORG_3',
+      unitPriceMinor: '10000000000000000',
+      leadTimeDays: 9,
+    };
+    const unavailable = [
+      { ...OFFER, id: 'OFR_4', availableQuantity: 0, leadTimeDays: 0 },
+      { ...OFFER, id: 'OFR_5', availableQuantity: 2, minimumQuantity: 3, leadTimeDays: 0 },
+      {
+        ...OFFER,
+        id: 'OFR_6',
+        availableQuantity: 1_000_001,
+        minimumQuantity: 1_000_001,
+        leadTimeDays: 0,
+      },
+    ];
+    const transport = globalFetchStub();
+    const send = jest.fn();
 
-  it('shows a dash rather than a price for a product with no offer', () => {
-    const { getByRole } = render(
-      <MarketplaceScreen
-        demoMode="REAL"
-        result={page({ items: [{ ...PRODUCT, offers: [] }] })}
-        query={{ context: TEST_CONTEXT }}
-      />,
+    beforeEach(() => {
+      send.mockClear();
+      transport.replace(send);
+    });
+    afterEach(transport.restore);
+
+    function expectPrice(offers: Offer[], price: string, sort?: ProductSearchQuery['sort']): void {
+      const { getByRole } = render(
+        <MarketplaceScreen
+          buyerOrganizationId="ORG_BUYER"
+          demoMode="REAL"
+          result={page({ items: [{ ...PRODUCT, offers }] })}
+          query={{ context: TEST_CONTEXT, sort }}
+        />,
+      );
+      expect(getByRole('cell', { name: price })).toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+    }
+
+    it('takes price and delivery minima independently from offers that can meet the minimum', () => {
+      expectPrice(
+        [...unavailable, fastest, { ...cheapest, minimumQuantity: 15 }],
+        formatMoney(cheapest.unitPriceMinor),
+      );
+      expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+    });
+
+    it.each(['SUSPENDED', 'EXPIRED', 'UNKNOWN', 'UNAVAILABLE'])(
+      'keeps %s in the comparison count without advertising its price or lead time',
+      (supplierQualification) => {
+        const excluded = { ...cheapest, supplierQualification, leadTimeDays: 0 };
+        expectPrice([excluded, fastest, highest], formatMoney(fastest.unitPriceMinor));
+        expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+        expect(screen.getByRole('cell', { name: '۳' })).toBeInTheDocument();
+      },
     );
-    const row = getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ });
-    expect(row).toHaveTextContent('—');
+
+    it('shows no order terms if no seller was verified', () => {
+      expectPrice([{ ...cheapest, supplierQualification: 'UNAVAILABLE' }], 'ناموجود برای سفارش');
+      expect(screen.queryByText('۵ روز')).not.toBeInTheDocument();
+    });
+
+    const excessive = {
+      ...OFFER,
+      unitPriceMinor: '5000000000000000000',
+      minimumQuantity: 2,
+      leadTimeDays: 0,
+    };
+    it('excludes an overflowing minimum from both starting price and delivery', () => {
+      const single = { ...OFFER, id: 'OFR_2', unitPriceMinor: '6000000000000000000' };
+      expectPrice([excessive, single], formatMoney(single.unitPriceMinor));
+      expect(screen.getByRole('cell', { name: '۵ روز' })).toBeInTheDocument();
+    });
+
+    it('keeps an exact maximum total eligible for the starting price', () => {
+      const unitPriceMinor = String(MAX_AMOUNT_MINOR / 7n);
+      expectPrice([{ ...OFFER, unitPriceMinor, minimumQuantity: 7 }], formatMoney(unitPriceMinor));
+    });
+
+    it('shows no price or delivery promise when every offer is unavailable', () => {
+      expectPrice([...unavailable, { ...excessive, id: 'OFR_7' }], 'ناموجود برای سفارش');
+      expect(screen.queryByText(/ریال|روز/)).not.toBeInTheDocument();
+    });
+
+    it('validates unavailable rows before calculating a price', () => {
+      expectPrice([cheapest, { ...unavailable[0], unitPriceMinor: '12.5' }], '—');
+    });
+
+    it.each([
+      { sort: 'PRICE_ASC', offers: [cheapest, fastest, highest] },
+      { sort: 'PRICE_DESC', offers: [highest, fastest, cheapest] },
+      { sort: 'LEAD_TIME_ASC', offers: [fastest, cheapest, highest] },
+    ] as const)('shows the exact minimum for $sort', ({ sort, offers }) => {
+      expectPrice([...offers], formatMoney(cheapest.unitPriceMinor), sort);
+    });
+
+    it.each([
+      { sort: 'PRICE_ASC', offers: [cheapest, highest], expected: ['PRD_1', 'PRD_2'] },
+      { sort: 'PRICE_DESC', offers: [highest, cheapest], expected: ['PRD_2', 'PRD_1'] },
+      { sort: 'LEAD_TIME_ASC', offers: [cheapest, highest], expected: ['PRD_2', 'PRD_1'] },
+    ] as const)(
+      'keeps the catalogue rank and opens comparison with $sort',
+      ({ sort, offers, expected }) => {
+        const mixed = { ...PRODUCT, offers: [...offers] };
+        const other = {
+          ...PRODUCT,
+          id: 'PRD_2',
+          name: 'واشر گیربکس',
+          offers: [{ ...fastest, productId: 'PRD_2' }],
+        };
+        const items = sort === 'PRICE_ASC' ? [mixed, other] : [other, mixed];
+        const { getAllByRole, getByRole } = render(
+          <MarketplaceScreen
+            buyerOrganizationId="ORG_BUYER"
+            demoMode="REAL"
+            result={page({ items })}
+            query={{ context: TEST_CONTEXT, sort, q: 'قطعه', category: 'PARTS' }}
+          />,
+        );
+        expect(getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+          expected.map((id) => `/marketplace/${id}?sort=${sort}&ctx=${TEST_CONTEXT}`),
+        );
+        expect(getByRole('columnheader', { name: 'شروع قیمت' })).toBeInTheDocument();
+        expect(getByRole('link', { name: mixed.name }).closest('tr')).toHaveTextContent(
+          formatMoney(cheapest.unitPriceMinor),
+        );
+        expect(send).not.toHaveBeenCalled();
+      },
+    );
+
+    it('recomputes both minima for the acting buyer without dropping comparison rows', () => {
+      const offers = [cheapest, fastest];
+      const result = page({ items: [{ ...PRODUCT, offers }] });
+      const view = (buyerOrganizationId: string) => (
+        <MarketplaceScreen
+          buyerOrganizationId={buyerOrganizationId}
+          demoMode="REAL"
+          result={result}
+          query={{ context: TEST_CONTEXT }}
+        />
+      );
+      const { rerender, getByRole } = render(view(cheapest.supplierOrganizationId));
+      expect(getByRole('cell', { name: formatMoney(fastest.unitPriceMinor) })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۲' })).toBeInTheDocument();
+      rerender(view(fastest.supplierOrganizationId));
+      expect(getByRole('cell', { name: formatMoney(cheapest.unitPriceMinor) })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۵ روز' })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۲' })).toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { kind: 'SERVICE', buyer: 'ORG_BUYER' },
+      { kind: 'UNKNOWN', buyer: 'ORG_BUYER' },
+      { kind: 'GOOD', buyer: OFFER.supplierOrganizationId },
+      { kind: 'GOOD', buyer: null },
+    ])('keeps $kind comparable without quoting a direct order for $buyer', ({ kind, buyer }) => {
+      render(
+        <MarketplaceScreen
+          buyerOrganizationId={buyer}
+          demoMode="REAL"
+          result={page({ items: [{ ...PRODUCT, kind }] })}
+          query={{ context: TEST_CONTEXT }}
+        />,
+      );
+      expect(screen.getByRole('link', { name: PRODUCT.name })).toHaveAttribute(
+        'href',
+        '/marketplace/PRD_1',
+      );
+      expect(screen.getByRole('cell', { name: 'ناموجود برای سفارش' })).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: '۱' })).toBeInTheDocument();
+      expect(screen.queryByText(formatMoney(OFFER.unitPriceMinor))).not.toBeInTheDocument();
+      expect(screen.queryByText('۵ روز')).not.toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each(['0', '0000'])('advertises neither price nor delivery for %s', (unitPriceMinor) => {
+      expectPrice([{ ...OFFER, unitPriceMinor }], 'ناموجود برای سفارش');
+      expect(screen.queryByText(/ریال|روز/)).not.toBeInTheDocument();
+    });
+
+    it('keeps zero prices in the count while advertising only the payable alternative', () => {
+      expectPrice(
+        [{ ...OFFER, unitPriceMinor: '0000', leadTimeDays: 0 }, fastest],
+        formatMoney(fastest.unitPriceMinor),
+      );
+      expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: '۲' })).toBeInTheDocument();
+    });
+
+    it.each([
+      { reason: 'no offers', offers: [] },
+      { reason: 'a fractional price', offers: [OFFER, { ...fastest, unitPriceMinor: '12.5' }] },
+      { reason: 'a duplicate ID', offers: [OFFER, { ...fastest, id: OFFER.id }] },
+      { reason: 'another product', offers: [OFFER, { ...fastest, productId: 'PRD_2' }] },
+    ])('shows a dash for $reason', ({ offers }) => {
+      expectPrice(offers, '—');
+    });
   });
 
   it('translates the kind without translating the data', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     const row = getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ });
     expect(row).toHaveTextContent('کالا');
@@ -82,12 +418,18 @@ describe('the marketplace search', () => {
     const empty = page({ items: [] });
 
     const unfiltered = render(
-      <MarketplaceScreen demoMode="REAL" result={empty} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={empty}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(unfiltered.getByText('هنوز کالا یا خدمتی عرضه نشده')).toBeInTheDocument();
 
     const filtered = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={empty}
         query={{ context: TEST_CONTEXT, q: 'nothing' }}
@@ -99,6 +441,7 @@ describe('the marketplace search', () => {
   it('renders a refusal as a refusal and an outage as an outage', () => {
     const forbidden = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={{ kind: 'FORBIDDEN' }}
         query={{ context: TEST_CONTEXT }}
@@ -108,6 +451,7 @@ describe('the marketplace search', () => {
 
     const down = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={{ kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_9' }}
         query={{ context: TEST_CONTEXT }}
@@ -118,7 +462,12 @@ describe('the marketplace search', () => {
 
   it('searches through the URL, with no javascript', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     const form = getByRole('form', { name: 'جست‌وجوی کالا و خدمت' });
     expect(form).toHaveAttribute('method', 'get');
@@ -127,7 +476,12 @@ describe('the marketplace search', () => {
 
   it('has no accessibility violations', async () => {
     const { container } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(await axe(container)).toHaveNoViolations();
   });
@@ -136,14 +490,24 @@ describe('the marketplace search', () => {
 describe('the marketplace search: «حالت نمایشی» (Q-14)', () => {
   it('is drawn when the provider is simulated', () => {
     const view = render(
-      <MarketplaceScreen result={page()} query={{ context: TEST_CONTEXT }} demoMode="SIMULATED" />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+        demoMode="SIMULATED"
+      />,
     );
     expect(view.getByText('حالت نمایشی')).toBeInTheDocument();
   });
 
   it('is absent when it is not', () => {
     const view = render(
-      <MarketplaceScreen result={page()} query={{ context: TEST_CONTEXT }} demoMode="REAL" />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+        demoMode="REAL"
+      />,
     );
     expect(view.queryByText('حالت نمایشی')).toBeNull();
   });

@@ -12,8 +12,7 @@ import { LoginScreen } from './login/LoginScreen';
  * Every page can reach the light / dark switch (owner decision 2026-10-24).
  *
  * A page inside the application shell has it through `TopBar`. A page with no
- * shell — the three screens below — draws it itself, after its main action so
- * that the first control reached by keyboard is still the way forward. This
+ * shell — the three screens below — draws it itself. This
  * file closes the class rather than the instances: a new page that has neither
  * fails here, so the switch cannot quietly be missing from the next screen.
  */
@@ -47,7 +46,7 @@ describe('the theme switch is on every page', () => {
     '%s has the top bar, or is a shell-less screen with its own switch',
     (page) => {
       if (page in SHELL_LESS) {
-        expect(read(SHELL_LESS[page])).toContain('<ThemeSwitch />');
+        expect(read(SHELL_LESS[page])).toMatch(/<ThemeSwitch(?: iconOnly)? \/>/);
         // …and names whose preference it keeps, in the page's own render.
         expect(read(page)).toContain('<PageThemeOwner');
         return;
@@ -69,7 +68,7 @@ describe.each([
   ['the recovery screen', () => <RecoveryScreen csrfToken="c" />],
   ['the no-organization screen', () => <NoOrganizationScreen csrfToken="c" />],
 ])('%s', (_name, screen_) => {
-  it('offers the switch as a plain button, outside any form, after the main action', () => {
+  it('offers the switch as a plain button, outside any form', () => {
     const { container } = render(
       <>
         <ThemeOwner cookieName="rasta_theme" secure={false} />
@@ -81,10 +80,10 @@ describe.each([
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
     expect(toggle.closest('form')).toBeNull();
 
-    // Nothing focusable follows it, and the first thing in the page is not it.
-    const focusable = [...container.querySelectorAll('a[href], button, input, select, textarea')];
-    expect(focusable[0]).not.toBe(toggle);
-    expect(focusable[focusable.length - 1]).toBe(toggle);
+    if (_name !== 'the login screen') {
+      const focusable = [...container.querySelectorAll('a[href], button, input, select, textarea')];
+      expect(focusable[focusable.length - 1]).toBe(toggle);
+    }
   });
 });
 

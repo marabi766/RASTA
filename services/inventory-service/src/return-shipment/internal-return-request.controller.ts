@@ -1,7 +1,14 @@
-import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Inject, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, zodPipe } from '@rasta/nest-common';
-import { DISPATCH_FENCE_CALLER, ReturnDispatchFenceService } from './dispatch-fence';
+import type { InventoryEnv } from '../config/env';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
+import { ENV } from '../tokens';
+import {
+  type MirrorFactsView,
+  DISPATCH_FENCE_CALLER,
+  ReturnDispatchFenceService,
+} from './dispatch-fence';
 import {
   withdrawDispatchSchema,
   type DispatchWithdrawalView,
@@ -22,7 +29,23 @@ const CALLER_RULE =
 @ApiTags('return-requests-internal')
 @Controller({ path: 'internal/return-requests', version: '1' })
 export class InternalReturnRequestController {
-  constructor(private readonly fence: ReturnDispatchFenceService) {}
+  constructor(
+    private readonly fence: ReturnDispatchFenceService,
+    @Inject(ENV) private readonly env: Pick<InventoryEnv, 'RASTA_PROVINCE_PROFILE'>,
+  ) {}
+
+  @Get(':id/return-mirror')
+  @AllowService(DISPATCH_FENCE_CALLER)
+  @ApiOperation({
+    summary: 'Verify historical return lines (internal)',
+    description:
+      CALLER_RULE +
+      ' Returns receipt and resolution in their inventory event payload formats, each null until recorded. Read only.',
+  })
+  async mirrorFacts(@Param('id') id: string): Promise<MirrorFactsView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    return this.fence.mirrorFacts(id);
+  }
 
   @Get(':id/return-shipment')
   @AllowService(DISPATCH_FENCE_CALLER)
@@ -34,7 +57,8 @@ export class InternalReturnRequestController {
       'can never be read as "none". Asked by marketplace before an AUTHORIZED return is ' +
       'cancelled (Q-133 (9)). Nothing is written.',
   })
-  shipmentOf(@Param('id') id: string): Promise<ReturnRequestShipmentView> {
+  async shipmentOf(@Param('id') id: string): Promise<ReturnRequestShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.fence.shipmentOf(id);
   }
 
@@ -53,10 +77,11 @@ export class InternalReturnRequestController {
       'was. Marketplace releases its reservation only on WITHDRAWN (Q-133 (9)(a)). No ' +
       'Idempotency-Key: the withdrawal is its own idempotency.',
   })
-  withdraw(
+  async withdraw(
     @Param('id') id: string,
     @Body(zodPipe(withdrawDispatchSchema)) dto: WithdrawDispatchDto,
   ): Promise<DispatchWithdrawalView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.fence.withdraw(id, dto);
   }
 }

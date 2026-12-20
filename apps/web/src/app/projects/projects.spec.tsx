@@ -317,8 +317,8 @@ describe('the project list and the project: «حالت نمایشی» over the e
 
   it.each([
     ['SIMULATED', LABEL],
-    ['UNKNOWN', UNKNOWN],
-  ] as const)('draws %s’s notice on both', (demoMode, text) => {
+    ['UNKNOWN', null],
+  ] as const)('uses the payment label for provider mode %s', (demoMode, text) => {
     const list = render(
       <ProjectsScreen
         demoMode={demoMode}
@@ -326,10 +326,12 @@ describe('the project list and the project: «حالت نمایشی» over the e
         query={{ context: TEST_CONTEXT }}
       />,
     );
-    expect(list.getByText(text)).toBeInTheDocument();
+    if (text) expect(list.getByText(text)).toBeInTheDocument();
+    expect(list.queryByText(UNKNOWN)).toBeNull();
     list.unmount();
     render(<ProjectDetailScreen demoMode={demoMode} result={{ kind: 'OK', data: DETAIL }} />);
-    expect(screen.getByText(text)).toBeInTheDocument();
+    if (text) expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.queryByText(UNKNOWN)).toBeNull();
   });
 
   it('draws none on either once the provider is real', () => {

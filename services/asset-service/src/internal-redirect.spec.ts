@@ -20,6 +20,7 @@ describe('document lookup rejects authenticated redirects', () => {
             id: 'DOC_1',
             organizationId: 'ORG_A',
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: 'Asset',
             ownerResourceId: 'AST_1',
           },

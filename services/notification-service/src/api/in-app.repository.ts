@@ -1,9 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import type { InAppNotification, Prisma } from '../generated/prisma';
+import { RastaError } from '@rasta/nest-common';
+import { type InAppNotification, Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { NotificationActor } from '../access/access';
+import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { requireVisible } from './notification.visibility';
 import type { InAppState } from './notification.dto';
 import type { NotificationCursor } from './notification.cursor';
 
@@ -13,12 +16,9 @@ import type { NotificationCursor } from './notification.cursor';
  * ## The one predicate every query carries
  *
  * `userId = actor.userId AND organizationId = actor.organizationId`, written
- * explicitly in every `where` even though the tenant guard would inject the
- * organization anyway. Two reasons: a reader of any single method can see the
- * whole ownership rule without knowing the guard exists, and the guard proves
- * the *tenant* half only — the *user* half (S-03, "two users in one
- * organization must not see each other's rows") is this file's job and
- * nobody else's.
+ * explicitly on every read and write. The model guard covers the tenant for
+ * Prisma model operations. Raw SQL must bind both fields from the verified
+ * request context itself.
  *
  * ## Transitions are conditional updates, not read-then-write
  *
@@ -41,23 +41,19 @@ import type { NotificationCursor } from './notification.cursor';
  * `AGENTS.md` S-06 requires an audit record for every state-changing action,
  * and `audit-service` has one input: the event log. `ADR-054 § 3` recorded the
  * absence of these events as a deviation from a binding rule and refused to
- * accept `NTF-002` until it closed. The event is written here rather than in
- * the service layer for a reason that is not stylistic: **only this file knows
- * whether anything actually moved**.
+ * accept `NTF-002` until it closed.
  *
- * The conditional update is what makes these endpoints idempotent, and it is
- * also what makes "did this call change the world" a number rather than a
- * guess. Two concurrent requests can both see an unread row, both call
- * `markRead`, and exactly one `UPDATE` will match. Publishing from the service
- * layer — which sees only the row afterwards — would announce the same read
- * twice. Publishing on `count > 0`, inside the transaction that produced the
- * count, announces it once or not at all.
+ * Two requests can see the same row before and after the write. Only the
+ * conditional update count identifies the winner. It gates the outbox event
+ * here and the service's metric and log after commit.
  */
 
-const IN_APP_ORDER: Prisma.InAppNotificationOrderByWithRelationInput[] = [
-  { createdAt: 'desc' },
-  { id: 'desc' },
-];
+export type InboxRow = InAppNotification & NotificationCursor;
+
+interface TransitionResult {
+  readonly row: InAppNotification;
+  readonly updated: boolean;
+}
 
 export interface ListPageInput {
   readonly actor: NotificationActor;
@@ -69,59 +65,75 @@ export interface ListPageInput {
 
 @Injectable()
 export class InAppRepository {
+  private readonly activeRuleKeys: string[];
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventPublisher,
-  ) {}
+    rules: ActiveRules = rulesForProfile(),
+  ) {
+    // The deployment map is keyed by event name. Retained rows store rule keys.
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+  }
 
   private owned(actor: NotificationActor, now: Date): Prisma.InAppNotificationWhereInput {
     return {
       userId: actor.userId,
       organizationId: actor.organizationId,
       expiresAt: { gt: now },
+      // Exclude paused notices before page limits, unread caps and all transitions.
+      ruleKey: { in: this.activeRuleKeys },
     };
   }
 
-  private stateFilter(state: InAppState | undefined): Prisma.InAppNotificationWhereInput {
+  private stateFilter(state: InAppState | undefined): Prisma.Sql {
     switch (state) {
       case 'UNREAD':
-        return { readAt: null, dismissedAt: null };
+        return Prisma.sql`read_at IS NULL AND dismissed_at IS NULL`;
       case 'READ':
-        return { readAt: { not: null }, dismissedAt: null };
+        return Prisma.sql`read_at IS NOT NULL AND dismissed_at IS NULL`;
       case 'DISMISSED':
-        return { dismissedAt: { not: null } };
+        return Prisma.sql`dismissed_at IS NOT NULL`;
       default:
-        return { dismissedAt: null };
+        return Prisma.sql`dismissed_at IS NULL`;
     }
   }
 
-  /** One page, newest first, plus one extra row to learn whether another page exists. */
-  async listPage(input: ListPageInput): Promise<{ rows: InAppNotification[]; hasMore: boolean }> {
-    const where: Prisma.InAppNotificationWhereInput = {
-      ...this.owned(input.actor, input.now),
-      ...this.stateFilter(input.state),
-    };
-
-    if (input.cursor) {
-      // Strictly after the cursor position in `(createdAt DESC, id DESC)`
-      // order. Written as an OR of two ranges rather than a row-value
-      // comparison because Prisma's filter language has no tuple operator.
-      where.AND = [
-        {
-          OR: [
-            { createdAt: { lt: input.cursor.createdAt } },
-            { createdAt: input.cursor.createdAt, id: { lt: input.cursor.id } },
-          ],
-        },
-      ];
+  async listPage(input: ListPageInput): Promise<{ rows: InboxRow[]; hasMore: boolean }> {
+    const actor = resolveActor();
+    if (
+      actor.organizationId !== input.actor.organizationId ||
+      actor.userId !== input.actor.userId
+    ) {
+      throw RastaError.notFound('Notification');
     }
+    if (!this.activeRuleKeys.length) return { rows: [], hasMore: false };
 
-    const rows = await this.prisma.client.inAppNotification.findMany({
-      where,
-      orderBy: IN_APP_ORDER,
-      take: input.limit + 1,
-    });
-
+    // Prisma DateTime loses the last three digits of timestamptz(6). Carry
+    // the exact UTC instant separately and bind it as text on the next read.
+    // C collation matches the service's comparison of ASCII notification IDs.
+    const { cursor } = input;
+    const boundary = cursor
+      ? Prisma.sql`AND (created_at, id COLLATE "C") < (${cursor.createdAtUtc}::timestamptz, ${cursor.id})`
+      : Prisma.empty;
+    const rows = await this.prisma.client.$queryRaw<InboxRow[]>(Prisma.sql`
+      SELECT id, delivery_id AS "deliveryId", intent_id AS "intentId",
+             organization_id AS "organizationId", user_id AS "userId",
+             rule_key AS "ruleKey", severity::text AS severity,
+             classification::text AS classification, subject_type AS "subjectType",
+             subject_id AS "subjectId", title, body, action_path AS "actionPath",
+             occurred_at AS "occurredAt", read_at AS "readAt", dismissed_at AS "dismissedAt",
+             expires_at AS "expiresAt", created_at AS "createdAt",
+             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"
+      FROM in_app_notification
+      WHERE organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
+        AND expires_at > ${input.now.toISOString()}::timestamptz
+        AND rule_key IN (${Prisma.join(this.activeRuleKeys)})
+        AND ${this.stateFilter(input.state)}
+        ${boundary}
+      ORDER BY created_at DESC, id COLLATE "C" DESC
+      LIMIT ${input.limit + 1}
+    `);
     return { rows: rows.slice(0, input.limit), hasMore: rows.length > input.limit };
   }
 
@@ -154,21 +166,26 @@ export class InAppRepository {
   /**
    * Sets `readAt` if unset, and announces the read when it moved a row.
    *
-   * Returns the row afterwards, or null when the caller owns no such row — the
-   * two outcomes a 404 must not distinguish.
+   * A missing or invisible row returns null. A retry returns the original
+   * timestamps with updated set to false.
    */
   async markRead(
     actor: NotificationActor,
     id: string,
     now: Date,
-  ): Promise<InAppNotification | null> {
+  ): Promise<TransitionResult | null> {
     return this.prisma.transaction(async (tx) => {
       const moved = await tx.inAppNotification.updateMany({
         where: { ...this.owned(actor, now), id, readAt: null },
         data: { readAt: now },
       });
 
-      if (moved.count > 0) {
+      const result = await this.readTransition(tx, actor, id, now, moved.count);
+      if (result?.updated) {
+        const { row } = result;
+        if (row.readAt?.getTime() !== now.getTime() || row.dismissedAt !== null) {
+          throw RastaError.notFound('Notification', id);
+        }
         await this.events.enqueue(tx, {
           eventName: NOTIFICATION_EVENTS.NOTIFICATION_READ,
           aggregateId: id,
@@ -182,7 +199,7 @@ export class InAppRepository {
         });
       }
 
-      return this.findOwnedIn(tx, actor, id, now);
+      return result;
     });
   }
 
@@ -197,11 +214,7 @@ export class InAppRepository {
    * shapes it had. Emitting a separate `NOTIFICATION_READ` alongside it would
    * make one click look like two decisions in the audit trail.
    */
-  async dismiss(
-    actor: NotificationActor,
-    id: string,
-    now: Date,
-  ): Promise<InAppNotification | null> {
+  async dismiss(actor: NotificationActor, id: string, now: Date): Promise<TransitionResult | null> {
     return this.prisma.transaction(async (tx) => {
       const readAndDismissed = await tx.inAppNotification.updateMany({
         where: { ...this.owned(actor, now), id, readAt: null, dismissedAt: null },
@@ -213,7 +226,17 @@ export class InAppRepository {
       });
 
       const moved = readAndDismissed.count + dismissedOnly.count;
-      if (moved > 0) {
+      const result = await this.readTransition(tx, actor, id, now, moved);
+      if (result === null) return null;
+      const { row } = result;
+      if (row.dismissedAt === null) throw RastaError.notFound('Notification', id);
+      if (result.updated) {
+        if (
+          row.dismissedAt.getTime() !== now.getTime() ||
+          (readAndDismissed.count > 0 && row.readAt?.getTime() !== now.getTime())
+        ) {
+          throw RastaError.notFound('Notification', id);
+        }
         await this.events.enqueue(tx, {
           eventName: NOTIFICATION_EVENTS.NOTIFICATION_DISMISSED,
           aggregateId: id,
@@ -228,7 +251,7 @@ export class InAppRepository {
         });
       }
 
-      return this.findOwnedIn(tx, actor, id, now);
+      return result;
     });
   }
 
@@ -268,13 +291,24 @@ export class InAppRepository {
     });
   }
 
-  /** `findOwned`, bound to a transaction so a caller reads its own writes. */
-  private findOwnedIn(
+  /**
+   * A miss is harmless only when nothing moved. Throw inside the transaction
+   * on any inconsistent result, before allocating an outbox sequence. A
+   * concurrent winner can supply the original read time on a no-op retry.
+   */
+  private async readTransition(
     tx: ExtendedPrismaClient,
     actor: NotificationActor,
     id: string,
     now: Date,
-  ): Promise<InAppNotification | null> {
-    return tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
+    moved: number,
+  ): Promise<TransitionResult | null> {
+    const row = await tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
+    if (row === null && moved === 0) return null;
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
+    if (row.expiresAt <= now || row.readAt === null || (moved !== 0 && moved !== 1)) {
+      throw RastaError.notFound('Notification', id);
+    }
+    return { row, updated: moved === 1 };
   }
 }

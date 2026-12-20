@@ -1,0 +1,623 @@
+import { EnvValidationError } from '@rasta/config';
+import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
+import { z } from 'zod';
+import { readFromGateway, type ReadResult } from './assets';
+import { localDateFromIso } from './drivers';
+import { utcInstant } from './instant';
+import { moduleEnabled } from './province';
+import { tokenPerson } from './realm-roles';
+import type { WebSession } from './session';
+import { signPayload, verifyPayload } from './signed-payload';
+import { sessionAuthority } from './session-organization';
+import { writeThroughGateway } from './write';
+
+const readerRoles = new Set([
+  'SYSTEM_ADMIN',
+  'UNION_ADMIN',
+  'ORGANIZATION_ADMIN',
+  'FLEET_MANAGER',
+  'OPERATOR',
+  'DRIVER',
+]);
+
+export function rewardsEnabled(): boolean {
+  try {
+    return moduleEnabled('rewards');
+  } catch (error) {
+    if (error instanceof EnvValidationError) return false;
+    throw error;
+  }
+}
+
+// Match the economic service's per-rule limit and cumulative integer ceiling.
+const maxGrantPoints = 1_000_000;
+const maxTotalPoints = 2_147_483_647;
+const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
+const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
+export const PURCHASE_HISTORY = 'purchases';
+const purchaseTrigger = 'ORDER_COMPLETED';
+const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
+const grant = z.object({
+  points: z.number().int().positive().max(maxGrantPoints),
+  grantedAt: utcInstant,
+  triggerEvent: grantTrigger,
+});
+const ruleSubtotal = z
+  .object({
+    grossPoints: z.number().int().positive().safe(),
+    grantCount: z.number().int().positive().safe(),
+  })
+  .strict();
+
+const purchasePurpose = 'reward-purchase';
+const purchaseLinkSeconds = 60 * 60;
+const purchaseLink = z.object({ grantId: grantCursor });
+const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
+
+function purchaseToken(session: WebSession, grantId: string): string {
+  return signPayload(session, purchasePurpose, { grantId }, purchaseLinkSeconds);
+}
+
+export interface PurchaseGroup {
+  readonly detailToken?: string;
+  subtotal: number;
+  grants: { points: number; grantedAt: string }[];
+}
+
+interface MyRewards {
+  readonly balance: number | null;
+  readonly purchaseSummary?: {
+    grossPoints: number;
+    orderCount: number;
+    byRule: z.infer<typeof ruleSubtotal>[];
+  };
+  readonly purchaseGroups?: PurchaseGroup[];
+  readonly rewards: z.infer<typeof grant>[];
+  readonly nextCursor?: string;
+}
+
+// Only called for validated purchase pages. Keep the opaque source on the server
+// and preserve first appearance and grant order even for interleaved rules.
+function groupPurchases(
+  session: WebSession,
+  rows: readonly { id: string; sourceReference: unknown; points: number; grantedAt: string }[],
+): PurchaseGroup[] {
+  const groups = new Map<unknown, PurchaseGroup>();
+  for (const { id, sourceReference, points, grantedAt } of rows) {
+    let group = groups.get(sourceReference);
+    if (!group) {
+      group = {
+        subtotal: 0,
+        grants: [],
+        detailToken: purchaseToken(session, id),
+      };
+      groups.set(sourceReference, group);
+    }
+    group.subtotal += points;
+    group.grants.push({ points, grantedAt });
+  }
+  return [...groups.values()];
+}
+
+// GET /me defaults to the latest 25 grants or 25 distinct purchases. Never derive the total from this window.
+export const RECENT_GRANT_LIMIT = 25;
+export const EXPANDED_GRANT_LIMIT = 100;
+
+function rewardOwner(session: WebSession): {
+  organizationId: z.ZodLiteral<string>;
+  userId: z.ZodLiteral<string>;
+} | null {
+  const authority = sessionAuthority(session);
+  const userId = tokenPerson(session.accessToken)?.actorId;
+  if (
+    !rewardsEnabled() ||
+    !authority?.organizationId ||
+    !userId ||
+    authority.roles.includes('AUDITOR') ||
+    !authority.roles.some((role) => readerRoles.has(role))
+  ) {
+    return null;
+  }
+
+  // Check both keys on every object before projecting away identifiers and credit details.
+  return {
+    organizationId: z.literal(authority.organizationId),
+    userId: z.literal(userId),
+  };
+}
+
+export async function lookupPurchase(
+  session: WebSession,
+  orderId: unknown,
+): Promise<{ detail: string } | { lookup: 'invalid' | 'missing' | 'unavailable' }> {
+  const owner = rewardOwner(session);
+  if (!owner) return { lookup: 'unavailable' };
+  const parsed = purchaseOrderId.safeParse(orderId);
+  if (!parsed.success) return { lookup: 'invalid' };
+  // This read uses POST solely to keep the private order ID out of request URLs.
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/lookup',
+    idempotency: 'NONE',
+    body: { orderId: parsed.data },
+    schema: z.object({ ...owner, grantId: grantCursor.nullable() }).strict(),
+    mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
+  });
+  if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
+  if (reply.data.grantId === null) return { lookup: 'missing' };
+  return { detail: purchaseToken(session, reply.data.grantId) };
+}
+
+const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
+const grantRange = z
+  .object({
+    grantedFrom: grantDay.optional(),
+    grantedThrough: grantDay.optional(),
+  })
+  .strict()
+  .refine(
+    ({ grantedFrom, grantedThrough }) =>
+      !grantedFrom || !grantedThrough || grantedFrom <= grantedThrough,
+  );
+
+export async function fetchMyRewards(
+  session: WebSession,
+  requestedLimit?: number,
+  cursor?: string | string[],
+  history?: string | string[],
+  detail?: string | string[],
+  range: {
+    grantedFrom?: string | string[] | undefined;
+    grantedThrough?: string | string[] | undefined;
+  } = {},
+): Promise<
+  | ReadResult<MyRewards>
+  | { kind: 'INVALID_HISTORY'; correlationId?: string }
+  | { kind: 'INVALID_RANGE' }
+> {
+  const owner = rewardOwner(session);
+  if (!owner) return { kind: 'FORBIDDEN' };
+  const dates = grantRange.safeParse(range);
+  if (!dates.success) return { kind: 'INVALID_RANGE' };
+  const { grantedFrom, grantedThrough } = dates.data;
+  if ((grantedFrom || grantedThrough) && history !== PURCHASE_HISTORY)
+    return { kind: 'INVALID_RANGE' };
+  if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
+  const purchases = history === PURCHASE_HISTORY;
+  const expanded = requestedLimit !== undefined;
+  if (
+    expanded &&
+    (!Number.isInteger(requestedLimit) ||
+      requestedLimit < 1 ||
+      requestedLimit > EXPANDED_GRANT_LIMIT ||
+      (!purchases && requestedLimit !== EXPANDED_GRANT_LIMIT))
+  ) {
+    return { kind: 'INVALID_HISTORY' };
+  }
+  if (
+    cursor !== undefined &&
+    (!expanded || typeof cursor !== 'string' || !grantCursor.safeParse(cursor).success)
+  ) {
+    return { kind: 'INVALID_HISTORY' };
+  }
+  const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
+  if (detail !== undefined) {
+    const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
+    if (!link) return { kind: 'INVALID_HISTORY' };
+    const detailSchema = z
+      .object({
+        ...owner,
+        totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
+        grossPoints: z.number().int().positive().safe(),
+        grants: z.array(
+          grant
+            .extend({ ...owner, id: grantCursor, triggerEvent: z.literal(purchaseTrigger) })
+            .strict(),
+        ),
+      })
+      .strict()
+      .refine(({ grossPoints, grants }) => {
+        const ids = new Set(grants.map((row) => row.id));
+        return (
+          ids.has(link.grantId) &&
+          ids.size === grants.length &&
+          grants.reduce((sum, row) => sum + row.points, 0) === grossPoints
+        );
+      });
+    const result = await readFromGateway(
+      session,
+      '/v1/rewards/me/purchase?' + new URLSearchParams(link),
+      detailSchema,
+    );
+    if (result.kind === 'UNAVAILABLE' && result.status === 400)
+      return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
+    if (result.kind !== 'OK') return result;
+    const { totalPoints, grossPoints, grants } = result.data;
+    const rewards = grants.map(({ points, grantedAt, triggerEvent }) => ({
+      points,
+      grantedAt,
+      triggerEvent,
+    }));
+    return {
+      kind: 'OK',
+      data: {
+        balance: totalPoints,
+        rewards,
+        purchaseGroups: [{ subtotal: grossPoints, grants: rewards }],
+      },
+    };
+  }
+  const schema = z
+    .object({
+      balance: z
+        .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
+        .nullable(),
+      purchaseSummary: z
+        .object({
+          ...owner,
+          triggerEvent: z.literal(purchaseTrigger),
+          grossPoints: z.number().int().nonnegative().safe(),
+          orderCount: z.number().int().nonnegative().safe(),
+          byRule: z.array(ruleSubtotal),
+        })
+        .optional(),
+      rewards: z.array(
+        grant.extend({
+          ...owner,
+          id: purchases ? grantCursor : z.string().regex(/^\S+$/u),
+          sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
+        }),
+      ),
+      nextCursor: grantCursor.optional(),
+    })
+    .refine(({ balance, rewards, nextCursor, purchaseSummary }) => {
+      if (purchases !== (purchaseSummary !== undefined)) return false;
+      // The first appearance of each order is its newest matching grant.
+      // Later rows may belong to any of the orders already on this page.
+      const heads = new Map<unknown, string>();
+      if (purchases) {
+        for (const { sourceReference, id } of rewards) {
+          if (!heads.has(sourceReference)) heads.set(sourceReference, id);
+        }
+      }
+      const size = purchases ? heads.size : rewards.length;
+      if (size > limit) return false;
+      if (nextCursor !== undefined) {
+        const last = purchases ? [...heads.values()].at(-1) : rewards.at(-1)?.id;
+        if (size !== limit || last !== nextCursor) return false;
+      }
+      if (!balance && rewards.length > 0) return false;
+      const ids = new Set(rewards.map(({ id }) => id));
+      if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
+      const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
+      if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
+      if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
+      if (
+        (grantedFrom || grantedThrough) &&
+        rewards.some(({ grantedAt }) => {
+          const day = localDateFromIso(grantedAt);
+          return (grantedFrom && day < grantedFrom) || (grantedThrough && day > grantedThrough);
+        })
+      )
+        return false;
+      const { grossPoints, orderCount, byRule } = purchaseSummary;
+      let totalPoints = 0;
+      let totalGrants = 0;
+      let previousPoints = grossPoints;
+      for (const rule of byRule) {
+        if (
+          rule.grantCount > orderCount ||
+          rule.grossPoints < rule.grantCount ||
+          rule.grossPoints > rule.grantCount * maxGrantPoints ||
+          rule.grossPoints > previousPoints
+        )
+          return false;
+        previousPoints = rule.grossPoints;
+        totalPoints += rule.grossPoints;
+        totalGrants += rule.grantCount;
+      }
+      if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
+      const orders = heads.size;
+      if (!cursor && !nextCursor)
+        return (
+          grossPoints === recentPoints && orderCount === orders && totalGrants === rewards.length
+        );
+      // Every adjacent page needs another distinct order and at least one grant.
+      const unseenPoints = grossPoints - recentPoints;
+      const unseenGrants = totalGrants - rewards.length;
+      return (
+        !!balance &&
+        orderCount - orders >= Number(!!cursor) + Number(!!nextCursor) &&
+        unseenPoints >= unseenGrants &&
+        unseenPoints <= unseenGrants * maxGrantPoints &&
+        orderCount - orders <= unseenGrants
+      );
+    });
+
+  const path = '/v1/rewards/me';
+  const query = new URLSearchParams();
+  if (expanded) query.set('limit', String(limit));
+  if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
+  if (grantedFrom) query.set('grantedFrom', grantedFrom);
+  if (grantedThrough) query.set('grantedThrough', grantedThrough);
+  if (cursor) query.set('cursor', cursor);
+  const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
+  if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)
+    return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
+  if (result.kind !== 'OK') return result;
+  const { balance, rewards, nextCursor, purchaseSummary } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      balance: balance?.totalPoints ?? null,
+      ...(purchaseSummary
+        ? {
+            purchaseGroups: groupPurchases(session, rewards),
+            purchaseSummary: {
+              grossPoints: purchaseSummary.grossPoints,
+              orderCount: purchaseSummary.orderCount,
+              byRule: purchaseSummary.byRule,
+            },
+          }
+        : {}),
+      ...(nextCursor ? { nextCursor } : {}),
+      rewards: rewards.map(({ points, grantedAt, triggerEvent }) => ({
+        points,
+        grantedAt,
+        triggerEvent,
+      })),
+    },
+  };
+}
+
+// ADR-047. Verify the explanation against the returned rule, never the recent facts page.
+const dayMs = 24 * 60 * 60 * 1000;
+const maxWindowDays = 366;
+const maxWeight = 1000;
+const maxPerWindow = 100_000;
+const term = z.object({
+  triggerEvent: participationTrigger,
+  weight: z.number().int().positive().max(maxWeight),
+  maxPerWindow: z.number().int().positive().max(maxPerWindow).nullable(),
+});
+
+// Platform configuration has no owner. Keep only scoring terms and version metadata.
+const platformOnly = { organizationId: z.never().optional(), userId: z.never().optional() };
+const participationVersion = z.object({
+  ...platformOnly,
+  version: z.int32().positive(),
+  createdAt: utcInstant,
+  windowDays: z.int().positive().max(maxWindowDays),
+  contributions: z
+    .array(term.extend(platformOnly))
+    .min(1)
+    .max(participationTrigger.options.length)
+    .refine((items) => new Set(items.map((item) => item.triggerEvent)).size === items.length),
+});
+
+// The API identifies the version in force by position. Never guess from a reordered list.
+export const participationRulesSchema = z.object({
+  ...platformOnly,
+  items: z.array(participationVersion).refine((items) =>
+    items.every((rule, i) => {
+      const previous = items[i - 1];
+      return i === 0 || (previous !== undefined && rule.version < previous.version);
+    }),
+  ),
+});
+
+const count = z.int().nonnegative();
+// The service returns count(*)::int per event. Their sum fits a safe integer.
+const line = term.extend({ facts: z.int32().nonnegative(), counted: count, contribution: count });
+// GET /me/participation defaults to the latest 25 facts, independently of grant history.
+const recentFactLimit = 25;
+const recentFact = z.object({
+  triggerEvent: participationTrigger,
+  sourceReference: z.string().min(1),
+  occurredAt: utcInstant,
+  counted: z.boolean(),
+  effect: count.max(maxWeight),
+  // The API binds ownership on the envelope only. Refuse per-row overrides.
+  organizationId: z.never().optional(),
+  userId: z.never().optional(),
+});
+
+function validRecentFacts(
+  facts: z.infer<typeof recentFact>[],
+  breakdown: z.infer<typeof line>[],
+  from: number,
+  to: number,
+): boolean {
+  // The service applies caps oldest first, then returns the newest rows first.
+  // The full count gives the newest ordinal even when history is truncated.
+  const remaining = new Map(
+    breakdown.map(({ triggerEvent, facts, counted, weight }) => [
+      triggerEvent,
+      { ordinal: facts, counted, weight },
+    ]),
+  );
+  const seen = new Set<string>();
+  let latest = to;
+  for (const fact of facts) {
+    const time = Date.parse(fact.occurredAt);
+    const key = `${fact.triggerEvent}:${fact.sourceReference}`;
+    if (time <= from || time > latest || seen.has(key)) return false;
+    const row = remaining.get(fact.triggerEvent);
+    if (!row || row.ordinal === 0) return false;
+    const shouldCount = row.ordinal <= row.counted;
+    if (fact.counted !== shouldCount) return false;
+    if (fact.effect !== (fact.counted ? row.weight : 0)) return false;
+    row.ordinal -= 1;
+    seen.add(key);
+    latest = time;
+  }
+  return true;
+}
+
+const scored = z
+  .object({
+    status: z.literal('SCORED'),
+    asOf: utcInstant,
+    score: count,
+    window: z.object({ from: utcInstant, to: utcInstant }),
+    rule: z.object({
+      windowDays: z.number().int().positive().max(maxWindowDays),
+      contributions: z.array(term).min(1).max(participationTrigger.options.length),
+    }),
+    breakdown: z.array(line).min(1).max(participationTrigger.options.length),
+    recentFacts: z.array(recentFact).max(recentFactLimit),
+  })
+  .refine(({ rule, window, asOf, score, breakdown, recentFacts }) => {
+    const start = Date.parse(window.from);
+    const end = Date.parse(window.to);
+    if (end !== Date.parse(asOf) || end - start !== rule.windowDays * dayMs) return false;
+    const terms = new Map(rule.contributions.map((item) => [item.triggerEvent, item]));
+    if (terms.size !== rule.contributions.length || terms.size !== breakdown.length) return false;
+    let total = 0;
+    for (const row of breakdown) {
+      const expected = terms.get(row.triggerEvent);
+      if (!expected || expected.weight !== row.weight || expected.maxPerWindow !== row.maxPerWindow)
+        return false;
+      terms.delete(row.triggerEvent);
+      const counted = Math.min(row.facts, row.maxPerWindow ?? row.facts);
+      if (row.counted !== counted || row.contribution !== counted * row.weight) return false;
+      total += row.contribution;
+    }
+    return total === score && validRecentFacts(recentFacts, breakdown, start, end);
+  });
+const noRule = z.object({
+  status: z.literal('NO_RULE'),
+  asOf: utcInstant,
+  score: z.null(),
+  rule: z.null(),
+  window: z.null(),
+  breakdown: z.tuple([]),
+  recentFacts: z.tuple([]),
+});
+
+type Participation =
+  | { status: 'NO_RULE' }
+  | (Pick<z.infer<typeof scored>, 'status' | 'score' | 'window' | 'breakdown'> & {
+      recentFacts: Pick<
+        z.infer<typeof recentFact>,
+        'triggerEvent' | 'occurredAt' | 'counted' | 'effect'
+      >[];
+    });
+
+export async function fetchMyParticipation(
+  session: WebSession,
+): Promise<ReadResult<Participation>> {
+  const owner = rewardOwner(session);
+  if (!owner) return { kind: 'FORBIDDEN' };
+  const schema = z
+    .object({ ...owner, spendable: z.literal(false) })
+    .and(z.discriminatedUnion('status', [noRule, scored]));
+  const result = await readFromGateway(session, '/v1/rewards/me/participation', schema);
+  if (result.kind !== 'OK') return result;
+  if (result.data.status === 'NO_RULE') return { kind: 'OK', data: { status: 'NO_RULE' } };
+  const { status, score, window, breakdown, recentFacts } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      status,
+      score,
+      window,
+      breakdown,
+      recentFacts: recentFacts.map(({ triggerEvent, occurredAt, counted, effect }) => ({
+        triggerEvent,
+        occurredAt,
+        counted,
+        effect,
+      })),
+    },
+  };
+}
+
+// ADR-047. Compare only against the recognition snapshot. The other two reads
+// can straddle a grant or a change to the participation window.
+const maxLevels = 50;
+const maxBadges = 100;
+const maxRecognitionName = 80;
+const recognitionValue = count.max(maxTotalPoints);
+const held = z.object({
+  name: z.string().trim().min(1).max(maxRecognitionName),
+  threshold: recognitionValue,
+});
+const badge = held.extend({ code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/) });
+const participationBasis = z.literal('PARTICIPATION_SCORE');
+const pointsBasis = z.literal('REWARD_POINTS_CUMULATIVE');
+const version = z.int().positive();
+const noRecognition = z.object({
+  status: z.literal('NO_RULE'),
+  rule: z.null(),
+  basis: z.null(),
+  level: z.null(),
+  badges: z.tuple([]),
+});
+const noBasis = noRecognition.extend({
+  status: z.literal('NO_BASIS'),
+  rule: z.object({ version, basis: participationBasis }),
+  basis: z.object({
+    kind: participationBasis,
+    value: z.null(),
+    participationRuleVersion: z.null(),
+  }),
+});
+const evaluated = z
+  .object({
+    status: z.literal('EVALUATED'),
+    rule: z.object({ version, basis: z.union([participationBasis, pointsBasis]) }),
+    basis: z.discriminatedUnion('kind', [
+      z.object({
+        kind: participationBasis,
+        value: recognitionValue,
+        participationRuleVersion: version,
+      }),
+      z.object({ kind: pointsBasis, value: recognitionValue, participationRuleVersion: z.null() }),
+    ]),
+    level: held.extend({ rank: z.int().positive().max(maxLevels) }).nullable(),
+    badges: z.array(badge).max(maxBadges),
+  })
+  .refine(
+    ({ rule, basis, level, badges }) =>
+      rule.basis === basis.kind &&
+      (!level || level.threshold <= basis.value) &&
+      badges.every((item) => item.threshold <= basis.value) &&
+      new Set(badges.map((item) => item.code)).size === badges.length,
+  );
+
+type MyRecognition =
+  | { status: 'NO_RULE' }
+  | { status: 'NO_BASIS' }
+  | {
+      status: 'EVALUATED';
+      asOf: string;
+      version: number;
+      basis: z.infer<typeof evaluated>['basis'];
+      level: z.infer<typeof held> | null;
+      badges: z.infer<typeof held>[];
+    };
+
+export async function fetchMyRecognition(session: WebSession): Promise<ReadResult<MyRecognition>> {
+  const owner = rewardOwner(session);
+  if (!owner) return { kind: 'FORBIDDEN' };
+  const schema = z
+    .object({ ...owner, asOf: utcInstant })
+    .and(z.discriminatedUnion('status', [noRecognition, noBasis, evaluated]));
+  const result = await readFromGateway(session, '/v1/rewards/me/recognition', schema);
+  if (result.kind !== 'OK') return result;
+  if (result.data.status !== 'EVALUATED')
+    return { kind: 'OK', data: { status: result.data.status } };
+  const { status, asOf, rule, basis, level, badges } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      status,
+      asOf,
+      version: rule.version,
+      basis,
+      level: level && { name: level.name, threshold: level.threshold },
+      badges: badges.map(({ name, threshold }) => ({ name, threshold })),
+    },
+  };
+}

@@ -3,6 +3,7 @@
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import ts from 'typescript';
 
 import type { WebSession } from './session';
 import {
@@ -15,11 +16,13 @@ import {
   organizationLost,
   personalCredential,
   pinnedOrganizationFor,
+  platformCredential,
   sessionAuthority,
   sessionOrganization,
   sessionRoles,
   sessionWriteRoles,
   tenantCredential,
+  workReportScope,
 } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -101,6 +104,7 @@ describe('the one answer every consumer reads', () => {
   });
 
   it.each([
+    ['the pin is malformed', session('ORG_A:X')],
     ['the membership in A was removed', session('ORG_A', { accessToken: activeInB(null) })],
     ['every role in A was removed', session('ORG_A', { accessToken: activeInB([]) })],
     ['the token names none', session('ORG_A', { accessToken: actingAccessToken(null) })],
@@ -117,6 +121,8 @@ describe('the one answer every consumer reads', () => {
     expect(sessionAuthority(value)).toBeNull();
     expect(() => tenantCredential(value)).toThrow(UnresolvedSessionOrganization);
     expect(() => personalCredential(value)).toThrow(UnresolvedSessionOrganization);
+    expect(() => platformCredential(value)).toThrow(UnresolvedSessionOrganization);
+    expect(workReportScope(value)).toBeNull();
   });
 
   it('says the organization was lost only for a pinned one the token no longer grants', () => {
@@ -165,6 +171,13 @@ describe('what a gateway call is sent with', () => {
 
   it('a session pinned to none sends no tenant call at all — never a header-less one', () => {
     expect(() => tenantCredential(session(null))).toThrow(NoActingOrganization);
+  });
+
+  it('derives union report access only from the pinned organization after a switch', () => {
+    const accessToken = activeInB(['OPERATOR'], ['UNION_ADMIN']);
+    expect(workReportScope(session(null, { accessToken }))).toBeNull();
+    expect(workReportScope(session('ORG_A', { accessToken }))).toBeNull();
+    expect(workReportScope(session('ORG_B', { accessToken }))).toBe('tenant');
   });
 
   it('the person’s own record: the pinned organization when there is one, no header otherwise', () => {
@@ -233,32 +246,76 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(READS.some((pattern) => pattern.test('contract.organizationId'))).toBe(false);
   });
 
+  function usesSessionCredential(body: string, beforeCall: string): boolean {
+    if (/\baccessToken\b/.test(body) || body.match(/\bcredential\b/g)?.length !== 1) return false;
+    if (
+      /\bcredential: (tenantCredential|personalCredential|platformCredential)\(session\),/.test(
+        body,
+      )
+    )
+      return true;
+    // A caller can retain the minted credential to check the response tenant.
+    // Reject a binding from a previous function or a shadowed session/credential.
+    // The binding can be inside the reader's try block. Respect that block's
+    // closing brace at any indentation, just like a function's closing brace.
+    const mint = /^[ \t]+const credential = tenantCredential\(session\);[ \t]*$/gm;
+    const binding = [...beforeCall.matchAll(mint)].at(-1);
+    if (!binding || !/^\s*credential,\s*$/m.test(body)) return false;
+    const between = beforeCall.slice(binding.index + binding[0].length);
+    return !/\b(?:session|credential)\b|^[ \t]*\}/m.test(between);
+  }
+
   /**
    * Every gateway call names the session's organization (task 118): the
    * credential is the only way to send a bearer, and every call site mints it
-   * from the session — `personalCredential` only for the person's own record.
+   * from the session. The gateway also checks the resolved target of personal and platform reads.
    */
-  it('every callGateway call passes a credential minted from the session', () => {
+  function gatewayCalls(): { file: string; body: string; verified: boolean }[] {
     const CALL = /callGateway(?:<[^>]*>)?\(\{([\s\S]*?)\}\)/g;
-    const calls = sources(SRC)
+    return sources(SRC)
       .filter((path) => !path.endsWith('server/gateway.ts'))
       .flatMap((path) =>
         [...readFileSync(path, 'utf8').matchAll(CALL)].map((match) => ({
           file: relative(SRC, path),
           body: match[1]!,
+          verified: usesSessionCredential(match[1]!, match.input.slice(0, match.index)),
         })),
       );
+  }
+
+  it('every callGateway call passes a credential minted from the session', () => {
+    const calls = gatewayCalls();
     expect(calls.length).toBeGreaterThanOrEqual(24);
-    const offenders = calls.filter(
-      ({ body }) =>
-        !/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body) ||
-        /\baccessToken\b/.test(body),
-    );
+    const offenders = calls.filter(({ verified }) => !verified);
     expect(offenders).toEqual([]);
-    const personal = calls.filter(({ body }) => body.includes('personalCredential('));
-    expect(
-      personal.map(({ file, body }) => ({ file, me: body.includes("'/v1/users/me'") })),
-    ).toEqual([{ file: 'server/identity.ts', me: true }]);
+  });
+
+  it('limits personal credentials to the profile', () => {
+    const personal = gatewayCalls().filter(({ body }) => body.includes('personalCredential('));
+    expect(personal.map(({ file, body }) => [file, body.trim().replace(/\s+/g, ' ')])).toEqual([
+      [
+        'server/identity.ts',
+        "baseUrl: env.API_GATEWAY_URL, path: '/v1/users/me', credential: personalCredential(session),",
+      ],
+    ]);
+  });
+
+  it('limits platform credentials to the organization directory, administration and report reads', () => {
+    const platform = gatewayCalls().filter(({ body }) => body.includes('platformCredential('));
+    expect(platform.map(({ file, body }) => [file, body.trim().replace(/\s+/g, ' ')])).toEqual([
+      [
+        'server/organizations.ts',
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/organizations?limit=100', credential: platformCredential(session),",
+      ],
+      [
+        'server/platform-organizations.ts',
+        'baseUrl: webServerEnv().API_GATEWAY_URL, path, credential: platformCredential(session),',
+      ],
+      [
+        'server/work-report.ts',
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/audit-events?' + params, credential: platformCredential(session),",
+      ],
+    ]);
   });
 
   it('no source but the boundary names the header, mints a credential or reads authority from a bare token', () => {
@@ -289,26 +346,242 @@ describe('nothing outside the boundary reads the stored copy', () => {
         CALL,
       ),
     ][0]![1]!;
-    expect(/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body)).toBe(
+    expect(usesSessionCredential(body, '')).toBe(false);
+    const binding = '\n  const credential = tenantCredential(session);';
+    expect(usesSessionCredential('credential,', binding)).toBe(true);
+    const nested = '\n  try {\n    const credential = tenantCredential(session);';
+    expect(usesSessionCredential('credential,', nested + '\n    const response = await ')).toBe(
+      true,
+    );
+    expect(usesSessionCredential('credential,', nested + '\n  } catch {\n    ')).toBe(false);
+    expect(usesSessionCredential('credential,', nested.replace('session', 'other'))).toBe(false);
+    expect(usesSessionCredential('credential,', binding.replace('session', 'other'))).toBe(false);
+    expect(usesSessionCredential('credential,', binding + '\n}\nfunction other() {')).toBe(false);
+    expect(usesSessionCredential('credential,', binding + '\n{ const credential = other;')).toBe(
+      false,
+    );
+    expect(usesSessionCredential('credential,', binding + '\n{ const session = other;')).toBe(
       false,
     );
     expect(/x-organization-id/i.test("headers: { 'X-Organization-Id': org }")).toBe(true);
   });
 
-  it('the 33 pages read the organization through the helper', () => {
+  it('the shared tenant label only shows the pinned organization', () => {
+    const label = readFileSync(join(SRC, 'app/PortalTenantName.tsx'), 'utf8');
+    expect(label).toContain('const id = actingOrganizationId(session)');
+    expect(label).toContain('<OrganizationName session={session} id={id} />');
+    expect(label).toContain('fetchOrganization(session, id)');
+    expect(label).toContain('result.data.id === id');
+  });
+
+  type Tag = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+
+  function unwrap(value: ts.Expression): ts.Expression {
+    return ts.isParenthesizedExpression(value) ? unwrap(value.expression) : value;
+  }
+
+  function prop(tag: Tag, name: string): ts.Expression | undefined {
+    const attributes = tag.attributes.properties;
+    if (attributes.some(ts.isJsxSpreadAttribute)) return undefined;
+    const matches = attributes.filter((p) => ts.isJsxAttribute(p) && p.name.getText() === name);
+    const attribute = matches[0];
+    if (matches.length !== 1 || !attribute || !ts.isJsxAttribute(attribute)) return undefined;
+    const init = attribute.initializer;
+    const value = init && ts.isJsxExpression(init) ? init.expression : init;
+    return value && unwrap(value);
+  }
+
+  // Only an earlier const in this block can attest to a binding. Never
+  // borrow a binding from another function or across a shadowing boundary.
+  function localConst(tag: Tag, name: string): ts.Expression | undefined {
+    const block = ts.findAncestor(tag, (node) => ts.isBlock(node) || ts.isFunctionLike(node));
+    if (!block || !ts.isBlock(block)) return undefined;
+    for (const statement of block.statements) {
+      if (statement.end > tag.pos) break;
+      if (!ts.isVariableStatement(statement)) continue;
+      const list = statement.declarationList;
+      if (!(list.flags & ts.NodeFlags.Const)) continue;
+      const binding = list.declarations.find((d) => d.name.getText() === name);
+      if (binding?.initializer) return unwrap(binding.initializer);
+    }
+    return undefined;
+  }
+
+  function pinnedName(value: ts.Expression): boolean {
+    if (ts.isJsxSelfClosingElement(value)) {
+      return (
+        value.tagName.getText() === 'PortalTenantName' &&
+        prop(value, 'session')?.getText() === 'session'
+      );
+    }
+    return /^actingOrganization(Label|Id)\(session\)$/.test(value.getText());
+  }
+
+  function tenantLabel(tag: Tag, label: ts.Expression, path: string): boolean {
+    if (pinnedName(label)) return true;
+    if (path === 'app/wallet/page.tsx') {
+      const value = ts.isIdentifier(label) ? localConst(tag, label.text) : label;
+      if (!value || !ts.isConditionalExpression(value)) return false;
+      // A conditional must never let a different tenant supply the other arm.
+      const branches = [unwrap(value.whenTrue), unwrap(value.whenFalse)];
+      return (
+        branches.some(pinnedName) &&
+        branches.every(
+          (branch) =>
+            pinnedName(branch) ||
+            branch.kind === ts.SyntaxKind.NullKeyword ||
+            branch.getText() === 'undefined' ||
+            (ts.isStringLiteral(branch) &&
+              ['سازمان فعال', 'بدون سازمان فعال'].includes(branch.text)),
+        )
+      );
+    }
+    // Three pages already have the organization's name from a session-bound read.
+    const text = label.getText().replace(/\s+/g, ' ');
+    const pinned = (name: string): boolean =>
+      localConst(tag, name)?.getText() === 'actingOrganizationId(session)';
+    switch (path) {
+      case 'app/page.tsx':
+        return (
+          pinned('actingOrganization') &&
+          text ===
+            "organizationName ?? (actingOrganization ? 'سازمان فعال' : actingOrganizationLabel(session))"
+        );
+      case 'app/organizations/page.tsx':
+        return (
+          pinned('organizationId') &&
+          text ===
+            "organization?.kind === 'OK' && organization.data.id === organizationId ? organization.data.name : organizationId ? 'سازمان فعال' : 'بدون سازمان فعال'"
+        );
+      case 'app/search/page.tsx':
+        return (
+          text === 'organizationName' &&
+          localConst(tag, text)?.getText().replace(/\s+/g, ' ') ===
+            "actingOrganizationId(session) ? entries.find(({ group }) => group === 'organization')?.title ?? 'سازمان فعال' : actingOrganizationLabel(session)"
+        );
+      default:
+        return false;
+    }
+  }
+
+  const platformPages = new Set([
+    'app/platform/organizations/page.tsx',
+    'app/platform/organizations/[id]/members/page.tsx',
+    'app/platform/organizations/pending/page.tsx',
+  ]);
+
+  function shells(text: string, path: string): { scoped: boolean; labelled: boolean }[] {
+    const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+    const results: { scoped: boolean; labelled: boolean }[] = [];
+    function visit(node: ts.Node): void {
+      if (
+        (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+        node.tagName.getText() === 'AppShell'
+      ) {
+        const key = prop(node, 'key');
+        const scope = key && ts.isIdentifier(key) ? localConst(node, key.text) : key;
+        const bar = prop(node, 'topBar');
+        const label =
+          bar && ts.isJsxSelfClosingElement(bar) && bar.tagName.getText() === 'TopBar'
+            ? prop(bar, 'organizationName')
+            : undefined;
+        results.push({
+          scoped: scope?.getText() === 'actingScope(session)',
+          labelled:
+            !!label &&
+            (platformPages.has(path)
+              ? ts.isStringLiteral(label) && label.text === 'مدیریت سامانه'
+              : tenantLabel(node, label, path)),
+        });
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return results;
+  }
+
+  const tenant = '<PortalTenantName session={session} />';
+  const walletPath = 'app/wallet/page.tsx';
+  const settingsPath = 'app/procurement/aggregation-settings/page.tsx';
+  const shell = (key: string, label: string = tenant): string =>
+    `<AppShell ${key} topBar={<TopBar organizationName={${label}} />} />`;
+
+  it('accepts a pinned conditional wallet label and a settings key minted in the same block', () => {
+    const wallet = shell(
+      'key={actingScope(session)}',
+      `visible ? (${tenant}) : 'بدون سازمان فعال'`,
+    );
+    const settings = `function Page() {
+      const scope = actingScope(session);
+      return ${shell('key={scope}')};
+    }`;
+    expect(shells(wallet, walletPath)).toEqual([{ scoped: true, labelled: true }]);
+    expect(shells(settings, settingsPath)).toEqual([{ scoped: true, labelled: true }]);
+  });
+
+  it.each([
+    ['', 'const scope = actingScope(session);'],
+    ['key={actingScope(other)}', ''],
+    ['key={scope}', 'const scope = actingScope(other);'],
+    ['key={scope}', 'let scope = actingScope(session);'],
+    ['key={scope}', 'function other() { const scope = actingScope(session); }'],
+  ])('rejects an unverified key %s after %s', (key, before) => {
+    const page = `function Page() { ${before} return ${shell(key)}; }`;
+    expect(shells(page, settingsPath)).toEqual([{ scoped: false, labelled: true }]);
+  });
+
+  it('rejects a spread that can replace both the key and the top bar', () => {
+    const spread = `<AppShell key={actingScope(session)} topBar={<TopBar organizationName={${tenant}} />} {...props} />`;
+    expect(shells(spread, settingsPath)).toEqual([{ scoped: false, labelled: false }]);
+  });
+
+  it('checks both branches when the wallet label is bound locally', () => {
+    const page = (fallback: string): string => `function Page() {
+      const label = hidden ? ${fallback} : ${tenant};
+      return ${shell('key={actingScope(session)}', 'label')};
+    }`;
+    expect(shells(page('null'), walletPath)).toEqual([{ scoped: true, labelled: true }]);
+    expect(shells(page('other.name'), walletPath)).toEqual([{ scoped: true, labelled: false }]);
+  });
+
+  it('does not trust an outer scope shadowed by a callback parameter', () => {
+    const page = `function Page() {
+      const scope = actingScope(session);
+      return (scope) => ${shell('key={scope}')};
+    }`;
+    expect(shells(page, settingsPath)).toEqual([{ scoped: false, labelled: true }]);
+  });
+
+  it.each([
+    'other.name',
+    'actingOrganizationLabel(other)',
+    '<PortalTenantName session={other} />',
+    `visible ? ${tenant} : other.name`,
+    `visible ? <PortalTenantName session={other} /> : ${tenant}`,
+    `visible ? ${tenant} : 'ORG_B'`,
+  ])('rejects a foreign label %s even with another pinned shell and helper call', (label) => {
+    const key = 'key={actingScope(session)}';
+    const page = `actingOrganizationId(session); <>${shell(key)}${shell(key, label)}</>`;
+    expect(shells(page, walletPath)).toEqual([
+      { scoped: true, labelled: true },
+      { scoped: true, labelled: false },
+    ]);
+  });
+
+  it('scopes every shell and labels tenant pages through the session helpers', () => {
     const pages = sources(join(SRC, 'app')).filter((path) => path.endsWith('page.tsx'));
-    const shells = pages.filter((path) => readFileSync(path, 'utf8').includes('<AppShell'));
-    expect(shells).toHaveLength(33);
-    for (const path of shells) {
-      const text = readFileSync(path, 'utf8');
-      expect({ path, scoped: /<AppShell\s+key=\{actingScope\(session\)\}/.test(text) }).toEqual({
-        path,
-        scoped: true,
-      });
-      expect({ path, labelled: /actingOrganization(Label|Id)\(session\)/.test(text) }).toEqual({
-        path,
-        labelled: true,
-      });
+    const shellPages = pages.filter((path) => readFileSync(path, 'utf8').includes('<AppShell'));
+    expect(shellPages.length).toBeGreaterThanOrEqual(39);
+    for (const file of shellPages) {
+      const path = relative(SRC, file);
+      const text = readFileSync(file, 'utf8');
+      if (platformPages.has(path))
+        expect(text).toContain('if (!canReadPlatformOrganizations(session)) notFound()');
+      const checks = shells(text, path);
+      expect(checks.length).toBeGreaterThan(0);
+      for (const check of checks) {
+        expect({ path, ...check }).toEqual({ path, scoped: true, labelled: true });
+      }
     }
   });
 });

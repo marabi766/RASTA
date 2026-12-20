@@ -66,9 +66,11 @@ export class DocumentRemovalConsumer implements OnModuleInit, OnApplicationShutd
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     private readonly lookup: DocumentLookup = UNCONFIGURED_DOCUMENT_LOOKUP,
+    private readonly insuranceEnabled = false,
   ) {}
 
   async onModuleInit(): Promise<void> {
+    if (!this.insuranceEnabled) return;
     if (!this.consumerFactory) {
       this.logger.warn('Document removal consumer disabled — no Kafka broker configured');
       return;
@@ -87,7 +89,8 @@ export class DocumentRemovalConsumer implements OnModuleInit, OnApplicationShutd
 
   /** Exposed so a test can drive it with a hand-built envelope, no broker. */
   async handle(envelope: EventEnvelope): Promise<void | 'SKIPPED'> {
-    if (envelope.eventName !== DOCUMENT_DELETED_EVENT) return 'SKIPPED';
+    // Replays can reach the handler independently of the Kafka subscription.
+    if (!this.insuranceEnabled || envelope.eventName !== DOCUMENT_DELETED_EVENT) return 'SKIPPED';
 
     const parsed = legacyParse(deletedSchema, envelope.payload);
     if (!parsed.success) throw invalidPayloadError(envelope, parsed.refusal, DELETED_FIELDS);

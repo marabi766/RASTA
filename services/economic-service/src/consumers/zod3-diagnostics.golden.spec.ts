@@ -228,7 +228,13 @@ describe('dead-letter reasons name zod 3’s codes, through the real consumers',
   ])('reward-trigger %s: an empty payload', async (eventName, payload) => {
     const { prisma } = untouchablePrisma();
     const { deliver, dlq } = deliverThrough(
-      (build) => new RewardTriggerConsumer(build, prisma, {} as RewardService, {} as SourceFacts),
+      (build) =>
+        new RewardTriggerConsumer(
+          build,
+          prisma,
+          { grantsEnabled: true } as RewardService,
+          {} as SourceFacts,
+        ),
       envelope(eventName, payload),
     );
     await deliver();

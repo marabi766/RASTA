@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import type { DemandAggregation } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
@@ -95,9 +95,15 @@ export class WindowSweepRepository {
     organizationId: string,
     id: string,
   ): Promise<DemandAggregation | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM demand_aggregation WHERE organization_id = ${organizationId} AND id = ${id}
+    const locked = await tx.$queryRaw<Pick<ClaimedWindow, 'organizationId' | 'id'>[]>`
+      SELECT organization_id AS "organizationId", id FROM demand_aggregation
+      WHERE organization_id = ${organizationId} AND id = ${id}
       FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (locked.length !== 1 || row?.organizationId !== organizationId || row.id !== id) {
+      throw RastaError.optimisticLockFailed('DemandAggregation', id);
+    }
     return tx.demandAggregation.findFirst({ where: { organizationId, id } });
   }
 
@@ -108,11 +114,12 @@ export class WindowSweepRepository {
     fence: string,
     leaseSeconds: number,
   ): Promise<void> {
-    await tx.$executeRaw`
+    const changed = await tx.$executeRaw`
       UPDATE demand_aggregation
          SET sweep_lease_until = clock_timestamp() + (${leaseSeconds}::int * interval '1 second')
        WHERE organization_id = ${window.organizationId} AND id = ${window.id}
          AND sweep_fence = ${fence}`;
+    if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
   }
 
   /**
@@ -124,12 +131,13 @@ export class WindowSweepRepository {
     window: { organizationId: string; id: string },
     fence: string,
   ): Promise<void> {
-    await tx.$executeRaw`
+    const changed = await tx.$executeRaw`
       UPDATE demand_aggregation
          SET sweep_lease_until = NULL, sweep_fence = NULL, sweep_attempts = 0,
              sweep_next_attempt_at = NULL
        WHERE organization_id = ${window.organizationId} AND id = ${window.id}
          AND sweep_fence = ${fence}`;
+    if (changed !== 1) throw RastaError.optimisticLockFailed('DemandAggregation', window.id);
   }
 
   /**

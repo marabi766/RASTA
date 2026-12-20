@@ -28,6 +28,9 @@ import type { AvailabilityNotice } from '@/lib/fleet-availability-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { contextHref } from '@/lib/page-context';
+import { provincePageEnabled } from '@/server/province';
+
+const REPORT_REQUEST_PATH = '/maintenance#report-request';
 
 /**
  * The electronic dossier (docs/16 § 16.6, `/assets/[id]`).
@@ -43,8 +46,6 @@ import { contextHref } from '@/lib/page-context';
  * reason it is false**, not only the first. The screen keeps that shape: an
  * operator who renews the insurance and comes back to find an expired
  * inspection waiting has been told twice what could have been said once.
- *
- * Pure, like the list next to it: every state is reachable in a test.
  */
 
 export interface DossierScreenProps {
@@ -147,25 +148,27 @@ function Compliance({ dossier }: { dossier: AssetDossier }) {
       )}
 
       <Grid columns={2}>
-        <dl className="flex flex-col gap-2">
-          <dt className="text-sm text-content-subtle">بیمه‌نامهٔ فعال</dt>
-          <dd className="text-content">
-            {compliance.activeInsurance ? (
-              <>
-                <Identifier>{compliance.activeInsurance.policyNumber}</Identifier>
-                <span className="mx-2 text-content-muted">
-                  {compliance.activeInsurance.insurerName}
-                </span>
-                <span className="block text-sm text-content-muted">
-                  اعتبار تا {formatJalaliDateLong(compliance.activeInsurance.validTo)} —{' '}
-                  {expiryWording(compliance.activeInsurance.daysUntilExpiry)}
-                </span>
-              </>
-            ) : (
-              'ثبت نشده'
-            )}
-          </dd>
-        </dl>
+        {compliance.activeInsurance !== undefined ? (
+          <dl className="flex flex-col gap-2">
+            <dt className="text-sm text-content-subtle">بیمه‌نامهٔ فعال</dt>
+            <dd className="text-content">
+              {compliance.activeInsurance ? (
+                <>
+                  <Identifier>{compliance.activeInsurance.policyNumber}</Identifier>
+                  <span className="mx-2 text-content-muted">
+                    {compliance.activeInsurance.insurerName}
+                  </span>
+                  <span className="block text-sm text-content-muted">
+                    اعتبار تا {formatJalaliDateLong(compliance.activeInsurance.validTo)} —{' '}
+                    {expiryWording(compliance.activeInsurance.daysUntilExpiry)}
+                  </span>
+                </>
+              ) : (
+                'ثبت نشده'
+              )}
+            </dd>
+          </dl>
+        ) : null}
 
         <dl className="flex flex-col gap-2">
           <dt className="text-sm text-content-subtle">آخرین معاینهٔ فنی</dt>
@@ -267,16 +270,15 @@ export function DossierScreen({
         title={asset.name}
         description={`${assetTypeLabel(asset.type)} — ${result.data.organizationName ?? 'سازمان نامشخص'}`}
         actions={
-          // Only a link. Whether this person may report work is decided on the
-          // page it leads to, which offers the form to the roles that can use
-          // it and nothing to the rest — so there is no role check to keep in
-          // step with maintenance-service here.
-          <ButtonLink
-            tone="secondary"
-            href={contextHref(context, '/maintenance#report-request', { assetId })}
-          >
-            ثبت درخواست نگهداری
-          </ButtonLink>
+          // The destination still decides which roles may report work.
+          provincePageEnabled(REPORT_REQUEST_PATH) ? (
+            <ButtonLink
+              tone="secondary"
+              href={contextHref(context, REPORT_REQUEST_PATH, { assetId })}
+            >
+              ثبت درخواست نگهداری
+            </ButtonLink>
+          ) : null
         }
       />
 
@@ -346,11 +348,13 @@ export function DossierScreen({
       {availability}
 
       <Section headingId="costs" title="هزینه‌ها">
-        <Grid columns={3}>
-          <div className="flex flex-col gap-1">
-            <span className="text-sm text-content-subtle">مجموع</span>
-            <span className="text-xl text-content">{formatMoney(costs.totalMinor)}</span>
-          </div>
+        <Grid columns={costs.totalMinor === undefined ? 2 : 3}>
+          {costs.totalMinor !== undefined ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-sm text-content-subtle">مجموع</span>
+              <span className="text-xl text-content">{formatMoney(costs.totalMinor)}</span>
+            </div>
+          ) : null}
           <div className="flex flex-col gap-1">
             <span className="text-sm text-content-subtle">نگهداری و تعمیرات</span>
             <span className="text-xl text-content">{formatMoney(costs.maintenanceMinor)}</span>
@@ -360,9 +364,11 @@ export function DossierScreen({
             <span className="text-xl text-content">{formatMoney(costs.partsAndOrdersMinor)}</span>
           </div>
         </Grid>
-        <p className="mt-4 text-sm text-content-muted">
-          بر پایهٔ {toPersianDigits(String(costs.entryCount))} رویداد ثبت‌شده روی این دارایی.
-        </p>
+        {costs.entryCount !== undefined ? (
+          <p className="mt-4 text-sm text-content-muted">
+            بر پایهٔ {toPersianDigits(String(costs.entryCount))} رویداد ثبت‌شده روی این دارایی.
+          </p>
+        ) : null}
       </Section>
 
       <Section

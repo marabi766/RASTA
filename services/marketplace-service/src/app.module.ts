@@ -5,7 +5,7 @@ import {
   type OnApplicationShutdown,
   type OnModuleInit,
 } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import {
   AllExceptionsFilter,
   AuthGuard,
@@ -39,8 +39,10 @@ import { PrismaService } from './prisma/prisma.service';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
+import { ReturnReceiptInterceptor } from './shared/return-receipt';
 import { IdempotencyStore } from './shared/idempotency';
 import { OrderRepository } from './order/order.repository';
+import { OrderSupplierStanding } from './order/order-supplier-standing';
 import { OrderService } from './order/order.service';
 import { OrderController } from './order/order.controller';
 import { ReturnDispatchSourceService } from './returns/dispatch-source';
@@ -133,7 +135,9 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
     PrismaOutboxStore,
     EventPublisher,
     IdempotencyStore,
+    { provide: APP_INTERCEPTOR, useClass: ReturnReceiptInterceptor },
     OrderRepository,
+    OrderSupplierStanding,
     OrderService,
     ReturnRepository,
     ReturnService,
@@ -145,13 +149,14 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
 
     {
       provide: ReturnMirrorConsumer,
-      inject: [ENV, LOGGER, PrismaService, ReturnRepository, EventPublisher],
+      inject: [ENV, LOGGER, PrismaService, ReturnRepository, EventPublisher, RETURN_GOODS_OWNER],
       useFactory: (
         env: MarketplaceEnv,
         logger: Logger,
         prisma: PrismaService,
         repository: ReturnRepository,
         events: EventPublisher,
+        goods: ReturnGoodsClient,
       ) =>
         new ReturnMirrorConsumer(
           // Disabled by default, and refused at startup without an authenticated broker.
@@ -182,6 +187,7 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
           events,
           { partialDispatchAllowed: env.MARKETPLACE_RETURN_PARTIAL_DISPATCH_ALLOWED },
           logger,
+          goods,
         ),
     },
 

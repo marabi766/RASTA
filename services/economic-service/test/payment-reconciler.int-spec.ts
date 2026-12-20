@@ -25,6 +25,7 @@ import type { HealCursor } from '../src/payment/payment-reconciliation.repositor
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { LedgerBalanceAudit } from '../src/wallet/balance-audit';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { declinedRefund } from './payment-refund-replies';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import type { EconomicEnv } from '../src/config/env';
 import type { PrismaService, ExtendedPrismaClient } from '../src/prisma/prisma.service';
@@ -53,7 +54,7 @@ class AbsenceVouchingProvider extends MockPaymentProvider {
   override async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     const answer = await super.getRefundStatus(query);
     return answer.refund === 'UNKNOWN'
-      ? { refund: 'NOT_FOUND', authoritative: true, simulated: true }
+      ? { ...query, refund: 'NOT_FOUND', authoritative: true, simulated: true }
       : answer;
   }
 }
@@ -492,11 +493,14 @@ describe('the payment reconciler (real database)', () => {
     it('does not act on a NOT_FOUND from a provider that never declared it can vouch', async () => {
       const organizationId = `${org.a}-NO-CAPABILITY`;
       const made = await unknownButRefunded(organizationId, 630n);
-      jest.spyOn(provider, 'getRefundStatus').mockResolvedValueOnce({
-        refund: 'NOT_FOUND',
-        authoritative: true,
-        simulated: true,
-      });
+      jest
+        .spyOn(provider, 'getRefundStatus')
+        .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
+          ...query,
+          refund: 'NOT_FOUND',
+          authoritative: true,
+          simulated: true,
+        }));
 
       await sweeperWith().runOnce();
 
@@ -509,12 +513,15 @@ describe('the payment reconciler (real database)', () => {
     it('returns the hold when the provider says it declined', async () => {
       const organizationId = `${org.a}-DECLINED`;
       const made = await unknownButRefunded(organizationId, 350n);
-      jest.spyOn(provider, 'getRefundStatus').mockResolvedValueOnce({
-        refund: 'DECLINED',
-        authoritative: true,
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest
+        .spyOn(provider, 'getRefundStatus')
+        .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
+          ...query,
+          refund: 'DECLINED',
+          authoritative: true,
+          failureCode: 'NOT_PERMITTED',
+          simulated: true,
+        }));
 
       await sweeperWith().runOnce();
 
@@ -590,12 +597,7 @@ describe('the payment reconciler (real database)', () => {
     it('returns a declined refund’s hold the request path could not return', async () => {
       const organizationId = `${org.b}-RELEASE`;
       const made = await topUp(organizationId, 650n);
-      jest.spyOn(provider, 'refund').mockResolvedValueOnce({
-        outcome: 'FAILED',
-        providerReference: 'x',
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest.spyOn(provider, 'refund').mockImplementationOnce(declinedRefund('NOT_PERMITTED'));
       jest.spyOn(wiring.wallets, 'refundHold').mockRejectedValueOnce(new Error('connection reset'));
       await expect(refundBy(organizationId, made.intentId)).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
@@ -719,7 +721,7 @@ describe('the payment reconciler (real database)', () => {
       if (lose) loseRefundResponse();
       else jest.spyOn(provider, 'refund').mockRejectedValueOnce(new Error('connect ETIMEDOUT'));
       await expect(
-        asActor({ organizationId }, () =>
+        asActor({ organizationId, subject: 'sample-top-up-creator' }, () =>
           payments.topUp(wallet.id, { amountMinor: '800', idempotencyKey: key }),
         ),
       ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
@@ -765,7 +767,7 @@ describe('the payment reconciler (real database)', () => {
         expect.objectContaining({ status: 'DONE', resolution: 'UNCREDITED_NOT_REACHED' }),
       ]);
 
-      const retried = await asActor({ organizationId }, () =>
+      const retried = await asActor({ organizationId, subject: 'sample-top-up-creator' }, () =>
         payments.topUp(made.walletId, { amountMinor: '800', idempotencyKey: made.key }),
       );
       expect(retried).toMatchObject({ paymentIntentId: made.intentId, status: 'CAPTURED' });

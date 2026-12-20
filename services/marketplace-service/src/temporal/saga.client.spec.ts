@@ -46,8 +46,13 @@ jest.mock('@temporalio/client', () => {
 
 const store = {} as SagaStartStore;
 
+function profile(...modules: string[]): string {
+  return JSON.stringify({ provinceId: 'test', modules });
+}
+
 function env(overrides: Partial<MarketplaceEnv> = {}): MarketplaceEnv {
   return {
+    RASTA_PROVINCE_PROFILE: profile('parts'),
     MARKETPLACE_TEMPORAL_ENABLED: true,
     TEMPORAL_ADDRESS: 'temporal.invalid:7233',
     TEMPORAL_NAMESPACE: 'rasta',
@@ -111,7 +116,7 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-describe('the economic-service prerequisite (#824 r1, F3)', () => {
+describe('deployment and economic-service prerequisites for order starts', () => {
   const claim = {
     id: 'ORD_30',
     organization_id: 'ORG_BUYER',
@@ -131,6 +136,88 @@ describe('the economic-service prerequisite (#824 r1, F3)', () => {
       createSystemContext({ organizationId: 'ORG_BUYER', correlationId: 'prerequisite-test' }),
       act,
     );
+
+  it.each([
+    ['absent', undefined],
+    ['malformed', '{'],
+    ['insurance only', profile('insurance')],
+    ['grouped demands and RFQ only', profile('procurement', 'rfq')],
+    ['duplicate parts', profile('parts', 'parts')],
+    ['invalid RFQ dependency', profile('parts', 'rfq')],
+    ['unknown module', profile('parts', 'unknown')],
+  ])('leaves retained orders untouched with profile %s', async (_label, raw) => {
+    const temporal = stubTemporal();
+    const store = claims();
+    const provesHeldFunds = jest.fn(async () => true);
+    const client = new OrderSagaClient(env({ RASTA_PROVINCE_PROFILE: raw }), store, {
+      provesHeldFunds,
+    });
+    const interval = jest.spyOn(global, 'setInterval');
+    try {
+      client.startPolling();
+      await client.tick();
+      await client.sampleState();
+      await inContext(() => client.start(claim.id));
+      await client.signal(claim.id, 'confirmed');
+      const accepted = await client.deliver(claim.id);
+
+      expect(provesHeldFunds).not.toHaveBeenCalled();
+      expect(interval).not.toHaveBeenCalled();
+      expect(store.backlog).not.toHaveBeenCalled();
+      expect(store.unresolved).not.toHaveBeenCalled();
+      expect(store.claim).not.toHaveBeenCalled();
+      expect(store.finish).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(temporal.start).not.toHaveBeenCalled();
+      expect(temporal.signal).not.toHaveBeenCalled();
+      expect(accepted).toBe(false);
+    } finally {
+      await client.onModuleDestroy();
+    }
+  });
+
+  it('rechecks selection after the economic probe before claiming a retained order', async () => {
+    const config = env();
+    const store = claims();
+    const provesHeldFunds = jest.fn(async () => {
+      config.RASTA_PROVINCE_PROFILE = profile('insurance');
+      return true;
+    });
+    const client = new OrderSagaClient(config, store, { provesHeldFunds });
+    await client.tick();
+    await client.onModuleDestroy();
+    expect(provesHeldFunds).toHaveBeenCalledTimes(1);
+    expect(store.claim).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('recovers once across overlapping polls and a later retry after parts reactivation', async () => {
+    const temporal = stubTemporal();
+    const store = claims();
+    let delivered = false;
+    store.claim.mockImplementation(async () => (delivered ? [] : [claim]));
+    store.finish.mockImplementation(async (_claim, accepted) => {
+      delivered = accepted;
+      return 1;
+    });
+    const config = env({ RASTA_PROVINCE_PROFILE: profile('insurance') });
+    const client = new OrderSagaClient(config, store, economicReady);
+    await client.tick();
+    expect(store.claim).not.toHaveBeenCalled();
+    config.RASTA_PROVINCE_PROFILE = profile('parts', 'procurement', 'rfq');
+    await Promise.all([client.tick(), client.tick()]);
+    await client.tick();
+    await client.onModuleDestroy();
+
+    expect(store.claim).toHaveBeenCalledTimes(2);
+    expect(temporal.start).toHaveBeenCalledTimes(1);
+    expect(temporal.start).toHaveBeenCalledWith(
+      'orderSaga',
+      expect.objectContaining({ workflowId: OrderSagaClient.workflowIdFor(claim.id) }),
+    );
+    expect(store.finish).toHaveBeenCalledTimes(1);
+    expect(store.finish).toHaveBeenCalledWith(claim, true);
+  });
 
   // Not even claimed: a claim starts the clock after which a start is presumed to have happened.
   it('claims and starts no order against an economic-service that cannot prove a hold', async () => {

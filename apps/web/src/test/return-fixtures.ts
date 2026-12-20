@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import type { Order } from '@/server/orders';
 import type { ReturnRequest, ReturnShipment } from '@/server/returns';
 
@@ -13,8 +14,8 @@ import type { ReturnRequest, ReturnShipment } from '@/server/returns';
 export const BUYER = 'ORG-DEH-0001';
 export const SUPPLIER = 'ORG-DEH-0002';
 export const STRANGER = 'ORG-DEH-0003';
-export const ORDER_ID = 'ORD_01JORDERAAAAAAAAAAAAAAAAA';
-export const RETURN_ID = 'RET_01JRETURNAAAAAAAAAAAAAAAA';
+export const ORDER_ID = 'ORD_01J0000000000000000000000A';
+export const RETURN_ID = 'RET_01J0000000000000000000000B';
 export const LINE_A = 'OLN_01JLINEAAAAAAAAAAAAAAAAA';
 export const LINE_B = 'OLN_01JLINEBBBBBBBBBBBBBBBBB';
 
@@ -105,6 +106,34 @@ export const CANCELLED: ReturnRequest = {
   cancelledFrom: 'AUTHORIZED',
 };
 
+export function commandProof(
+  key: string,
+  actor: string,
+  command: 'AUTHORIZE' | 'REJECT' | 'CANCEL',
+  status: string,
+  from = 'REQUESTED',
+): string {
+  const withdrawal = command === 'CANCEL';
+  return createHmac('sha256', key)
+    .update(
+      JSON.stringify([
+        withdrawal ? 'POST /v1/returns/:id/cancellation' : 'POST /v1/returns/:id/decisions',
+        withdrawal ? BUYER : SUPPLIER,
+        'USER',
+        actor,
+        null,
+        RETURN_ID,
+        command,
+        from,
+        status,
+        ORDER_ID,
+        BUYER,
+        SUPPLIER,
+      ]),
+    )
+    .digest('hex');
+}
+
 /** The goods of {@link AUTHORIZED} — every line, as authorized — received and inspected. */
 export const INSPECTED_SHIPMENT: ReturnShipment = {
   id: 'RSP_01JSHIPMENTAAAAAAAAAAAAAA',
@@ -136,7 +165,11 @@ export function accessToken(organizationId: string | null, roles: readonly strin
       : {
           org_id: organizationId,
           org_ids: [organizationId],
-          org_roles: roles.map((role) => `${organizationId}:${role}`),
+          // A realm administrator still needs a tenant membership.
+          ...(roles.includes('SYSTEM_ADMIN') ? { realm_access: { roles: ['SYSTEM_ADMIN'] } } : {}),
+          org_roles: roles.map(
+            (role) => organizationId + ':' + (role === 'SYSTEM_ADMIN' ? 'OPERATOR' : role),
+          ),
         };
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return `${encode({ alg: 'none' })}.${encode(claims)}.signature`;

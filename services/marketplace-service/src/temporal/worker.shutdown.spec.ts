@@ -16,6 +16,7 @@ jest.mock('@temporalio/worker', () => ({
  * SHUTDOWN_TIMEOUT_MS.
  */
 const env = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
   MARKETPLACE_TEMPORAL_ENABLED: true,
   TEMPORAL_ADDRESS: 'localhost:7233',
   TEMPORAL_NAMESPACE: 'default',

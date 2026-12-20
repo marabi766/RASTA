@@ -6,6 +6,7 @@ import { dedupeKeyFor } from '../rules/dedupe';
 import { sanitiseContext, type ContextData } from '../rules/context-sanitiser';
 import {
   ruleForEvent,
+  type ActiveRules,
   type Classification,
   type NotificationRule,
   type Severity,
@@ -86,8 +87,12 @@ export type IntakeDecision =
   | { readonly kind: 'IGNORED' }
   | { readonly kind: 'INTENT'; readonly rule: NotificationRule; readonly intent: IntentInput };
 
-export function decideIntake(envelope: EventEnvelope, delivery: EventDelivery): IntakeDecision {
-  const rule = ruleForEvent(envelope.eventName);
+export function decideIntake(
+  envelope: EventEnvelope,
+  delivery: EventDelivery,
+  rules?: ActiveRules,
+): IntakeDecision {
+  const rule = ruleForEvent(envelope.eventName, rules);
   if (!rule) return { kind: 'IGNORED' };
 
   if (!envelope.tenantId) {

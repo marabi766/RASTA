@@ -7,8 +7,10 @@ import {
   fixedEnvMessages,
   redisEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  type ProvinceProfile,
 } from '@rasta/config';
-import { serviceUrlEnvSchema } from './routes';
+import { loadServiceUrls, type ServiceUrls } from './routes';
 import { TRUSTED_PROXY_REFUSED, trustedProxiesSchema } from '../http/trust-proxy';
 
 /** The fixed texts this schema refuses with; `loadEnv` keeps only these verbatim (#385 r2 F2). */
@@ -59,7 +61,6 @@ const MAX_GATEWAY_DURATION_MS = 2_147_483_647;
 export const gatewayEnvSchema = baseEnvSchema
   .merge(redisEnvSchema)
   .merge(authEnvSchema)
-  .merge(serviceUrlEnvSchema)
   .extend({
     GATEWAY_CORS_ORIGINS: z.string().prefault(''),
 
@@ -190,7 +191,10 @@ export const gatewayEnvSchema = baseEnvSchema
 
 export const GATEWAY_ENV_MESSAGES = seal();
 
-export type GatewayEnv = z.infer<typeof gatewayEnvSchema>;
+export type GatewayEnv = z.infer<typeof gatewayEnvSchema> & {
+  readonly profile: ProvinceProfile;
+  readonly upstreams: ServiceUrls;
+};
 
 export function loadGatewayEnv(source: NodeJS.ProcessEnv = process.env): GatewayEnv {
   // The raw NODE_ENV, not the schema's default: an unset NODE_ENV is not a
@@ -206,7 +210,8 @@ export function loadGatewayEnv(source: NodeJS.ProcessEnv = process.env): Gateway
     source.KEYCLOAK_ATTRIBUTE_PROPAGATION_SECONDS === undefined && developmentOrTest
       ? { KEYCLOAK_ATTRIBUTE_PROPAGATION_SECONDS: DEFAULT_KEYCLOAK_ATTRIBUTE_PROPAGATION_SECONDS }
       : {};
-  return loadEnv(
+  const profile = loadProvinceProfile(source);
+  const env = loadEnv(
     gatewayEnvSchema,
     {
       ...source,
@@ -217,6 +222,7 @@ export function loadGatewayEnv(source: NodeJS.ProcessEnv = process.env): Gateway
     },
     { fixedMessages: GATEWAY_ENV_MESSAGES },
   );
+  return { ...env, profile, upstreams: loadServiceUrls(profile, source) };
 }
 
 export function corsOrigins(env: GatewayEnv): string[] {

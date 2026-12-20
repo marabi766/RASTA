@@ -31,6 +31,7 @@ export function Section({
 }) {
   return (
     <section
+      data-workspace-section
       aria-labelledby={headingId}
       className={cn(
         'flex flex-col gap-4 rounded-lg border border-border bg-surface-raised p-6 shadow-sm',

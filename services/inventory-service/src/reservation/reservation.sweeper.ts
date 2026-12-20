@@ -66,7 +66,7 @@ export class ReservationSweeper {
   ) {}
 
   start(): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || !this.expiry.enabled) return;
     this.timer = setInterval(() => {
       if (this.inFlight || this.stopped) return;
       this.inFlight = this.runOnce()
@@ -115,17 +115,18 @@ export class ReservationSweeper {
 
   /** One sweep. Public so a test, or an operator's tool, can drive it. */
   async runOnce(): Promise<SweepOutcome> {
-    const startedAt = Date.now();
-    const due = await this.reservations.dueItems(this.options.batchSize);
     const outcome: SweepOutcome = {
-      due: due.length,
+      due: 0,
       expired: 0,
       skipped: 0,
       failed: 0,
       backlogged: 0,
     };
 
-    let pending: DueItem[] = due;
+    if (!this.expiry.enabled) return outcome;
+    const startedAt = Date.now();
+    let pending = await this.reservations.dueItems(this.options.batchSize);
+    outcome.due = pending.length;
     while (pending.length > 0) {
       const again: DueItem[] = [];
       for (const target of pending) {

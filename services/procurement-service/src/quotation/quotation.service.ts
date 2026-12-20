@@ -1,4 +1,6 @@
+import { isUint8Array } from 'node:util/types';
 import { Inject, Injectable } from '@nestjs/common';
+import { ERROR_CODES, prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { SealingError, canonicalize, type SealedEnvelope } from '@rasta/sealing';
 import type { Quotation } from '../generated/prisma';
@@ -6,6 +8,7 @@ import { ProcurementAccess, type Acting } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { DatabaseClock } from '../shared/clock';
+import type { ReceiptScope } from './receipt-tag';
 import type { ClaimFence, RequestHasher } from '../shared/idempotency';
 import { isGuardRefusal, isUniqueViolationOf, type UniqueIndex } from '../shared/prisma-errors';
 import { ruleRefusal, type ReasonOf } from '../shared/refusal';
@@ -13,20 +16,127 @@ import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
 import { QUOTATION_RECEIPT_CHAIN_LIMIT, SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { rfqCommandsTotal } from '../observability/metrics';
 import type { RfqKeyProvider } from '../rfq/key-provider';
+import { matchesIssuedCriteria } from '../rfq/views';
 import { RfqRepository, type RfqRecord } from '../rfq/rfq.repository';
-import { deadlinePassed } from '../rfq/rfq.state-machine';
-import { inviteeVerdictOf, type SupplierStandingSource } from '../rfq/supplier-standing.client';
+import {
+  assertFreshStanding,
+  inviteeVerdictOf,
+  withStandingAudit,
+  type SupplierStandingSource,
+} from '../rfq/supplier-standing.client';
 import {
   MAX_AMOUNT_MINOR,
+  quotationReceiptViewSchema,
   type PutQuotationDto,
   type QuotationContent,
   type QuotationReceiptView,
   type WithdrawQuotationDto,
 } from './dto';
-import { QuotationRepository, type LockedRfqForQuotation } from './quotation.repository';
-import { QUOTATION_SEALING } from './sealing';
+import {
+  QuotationRepository,
+  QuotationWindowClosed,
+  type LockedRfqForQuotation,
+  type ReceiptSnapshot,
+} from './quotation.repository';
+import { recordQuotationAccess } from './quotation-access-log';
+import { confirmsWithdrawal, recordWithdrawal } from './withdrawal-evidence';
+import { matchesReceipt, QUOTATION_SEALING, SHA256_HEX } from './sealing';
 
 type QuotationRefusal = ReasonOf<'quotation'>;
+
+const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
+const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
+const replayReceiptSchema = quotationReceiptViewSchema.strip();
+const INCONSISTENT_RECEIPT = 'Quotation receipt is inconsistent';
+const INCONSISTENT_RFQ_IDENTITY = 'RFQ identity is inconsistent';
+type ReplayCommand =
+  | { command: 'PUT'; expectedRevision: number | undefined }
+  | { command: 'WITHDRAW'; expectedRevision: number };
+
+function sameInstant(value: Date, expected: Date): boolean {
+  return value instanceof Date && value.getTime() === expected.getTime();
+}
+
+function matchesSeal(row: Quotation, sealed: SealedEnvelope): boolean {
+  return (
+    row.sealVersion === sealed.version &&
+    row.keyId === sealed.keyId &&
+    row.contentCommitment === sealed.contentCommitment &&
+    row.ciphertextSha256 === sealed.ciphertextSha256 &&
+    isUint8Array(row.nonce) &&
+    sealed.nonce.equals(row.nonce) &&
+    isUint8Array(row.ciphertext) &&
+    sealed.ciphertext.equals(row.ciphertext) &&
+    isUint8Array(row.tag) &&
+    sealed.tag.equals(row.tag) &&
+    isUint8Array(row.wrappedContentKey) &&
+    sealed.wrappedContentKey.equals(row.wrappedContentKey)
+  );
+}
+
+function inReceiptWindow(row: ReceiptSnapshot, at: Date | null): at is Date {
+  return (
+    row.issuedAt instanceof Date &&
+    row.quotationClosingAt instanceof Date &&
+    at instanceof Date &&
+    row.issuedAt <= at &&
+    at < row.quotationClosingAt
+  );
+}
+
+function projectReceipt(
+  rfqId: string,
+  row: ReceiptSnapshot,
+  allowed: boolean,
+  supplierOrganizationId: string,
+  keys: RfqKeyProvider,
+):
+  | { outcome: 'READ'; receipt: QuotationReceiptView }
+  | { outcome: 'EMPTY' | 'DENIED' | 'INCONSISTENT' } {
+  if (!allowed || !row.invited) return { outcome: 'DENIED' };
+  if (row.quotationId === null) return { outcome: 'EMPTY' };
+  if (
+    !inReceiptWindow(row, row.receivedAt) ||
+    (row.withdrawnAt !== null &&
+      (!inReceiptWindow(row, row.withdrawnAt) || row.withdrawnAt < row.receivedAt))
+  )
+    return { outcome: 'INCONSISTENT' };
+  const parsed = quotationReceiptViewSchema.safeParse({
+    rfqId,
+    quotationId: row.quotationId,
+    status: row.status,
+    revision: row.revision,
+    receivedAt: row.receivedAt.toISOString(),
+    withdrawnAt: row.withdrawnAt?.toISOString() ?? null,
+    contentCommitment: row.contentCommitment,
+    receipt: row.receipt,
+  });
+  if (
+    !parsed.success ||
+    !receiptQuotationId.safeParse(parsed.data.quotationId).success ||
+    !matchesReceipt(rfqId, parsed.data.quotationId, parsed.data.revision, row) ||
+    (parsed.data.status === 'WITHDRAWN') !== (row.withdrawnAt !== null)
+  )
+    return { outcome: 'INCONSISTENT' };
+  if (row.withdrawnAt !== null) {
+    if (
+      !row.key ||
+      !row.updatedBy ||
+      row.updatedAt?.getTime() !== row.withdrawnAt.getTime() ||
+      !confirmsWithdrawal(keys, row, {
+        organizationId: row.organizationId,
+        rfqId,
+        quotationId: parsed.data.quotationId,
+        supplierOrganizationId,
+        revision: parsed.data.revision,
+        withdrawnBy: row.updatedBy,
+        withdrawnAt: row.withdrawnAt.toISOString(),
+      })
+    )
+      return { outcome: 'INCONSISTENT' };
+  } else if (row.key !== null) return { outcome: 'INCONSISTENT' };
+  return { outcome: 'READ', receipt: parsed.data };
+}
 
 /**
  * Sealed quotations on an issued RFQ: the invited supplier submits one, revises it, withdraws it —
@@ -77,18 +187,77 @@ export class QuotationService {
     @Inject(ENV) private readonly env: ProcurementEnv,
   ) {}
 
+  /** Only the recorded actions must fall within the RFQ window. Re-authorize the person and invitation
+   * on every read. Commit both access records before returning data or raising a refusal. */
+  async readOwnReceipt(
+    rfqId: string,
+  ): Promise<(ReceiptScope & { receipt: QuotationReceiptView }) | null> {
+    const { organizationId } = getContext();
+    if (!organizationId) throw RastaError.forbidden('An organization is required');
+    if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
+    let refusal: RastaError | undefined;
+    try {
+      this.access.assertQuotationSupplier();
+    } catch (error) {
+      if (
+        !(error instanceof RastaError) ||
+        (error.code !== ERROR_CODES.FORBIDDEN && error.code !== ERROR_CODES.INSUFFICIENT_ROLE)
+      ) {
+        throw error;
+      }
+      refusal = error;
+    }
+
+    const result = await this.prisma.transaction(async (tx) => {
+      const row = await this.repository.receiptSnapshot(tx, organizationId, rfqId, !refusal);
+      if (!row) return null;
+      const isBuyer = row.organizationId === organizationId;
+      if (!isBuyer && !row.invited) return null;
+      const projection = projectReceipt(
+        rfqId,
+        row,
+        !refusal && !isBuyer,
+        organizationId,
+        this.keys,
+      );
+      await recordQuotationAccess(tx, this.publisher, this.keys, {
+        organizationId: row.organizationId,
+        rfqId,
+        at: await this.clock.now(tx),
+        outcome: projection.outcome,
+        missingRole: refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE,
+      });
+      return { ...projection, isBuyer, organizationId: row.organizationId };
+    });
+    // Only the buyer may learn about a missing grant on its own RFQ. A foreign
+    // invitation can justify a denial audit, but must never change the response.
+    if (result?.isBuyer && refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE) throw refusal;
+    if (!result || result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
+    if (result.outcome === 'EMPTY') return null;
+    if (result.outcome !== 'READ') throw RastaError.internal(INCONSISTENT_RECEIPT);
+    return {
+      receipt: result.receipt,
+      organizationId: result.organizationId,
+      supplierOrganizationId: organizationId,
+    };
+  }
+
   /**
    * The idempotency store's recogniser for this caller's quotation requests — keyed, salted and
    * bound to the organization and the user (`RfqKeyProvider.requestDigest`): the request is the
-   * price. The role is judged first, so a key is claimed only for an invited supplier's person.
+   * price. Check the role and invitation before even a key conflict can be observed.
+   * The write and replay still recheck access after any wait for a claim.
    */
-  requestHasher(): RequestHasher {
+  async requestHasher(rfqId: string): Promise<RequestHasher & ReceiptScope> {
     const acting = this.access.assertQuotationSupplier();
     const requester = {
       organizationId: acting.organizationId,
       userId: currentActor({ requirePlatformUserId: true }).userId,
     };
+    const { rfq } = await this.findInvited(acting, rfqId);
     return {
+      organizationId: rfq.organizationId,
+      supplierOrganizationId: acting.organizationId,
       hash: (body) => {
         try {
           return this.keys.requestDigest(requester, canonicalize(body));
@@ -117,11 +286,32 @@ export class QuotationService {
     const seen = await this.findInvited(supplier, rfqId);
     if (seen.rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
     assertSealable(seen, dto.content);
-    const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
     const revising = dto.expectedRevision !== undefined;
+    const view = await withStandingAudit(revising ? 'revise' : 'submit', rfqId, () =>
+      this.putAuthorized(rfqId, dto, fence, supplier, actor, seen.rfq),
+    );
+    rfqCommandsTotal.inc({
+      service: SERVICE_NAME,
+      command: revising ? 'quotation-revise' : 'quotation-submit',
+    });
+    return view;
+  }
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at) => {
-      const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
+  private async putAuthorized(
+    rfqId: string,
+    dto: PutQuotationDto,
+    fence: ClaimFence<QuotationReceiptView>,
+    supplier: Acting,
+    actor: string,
+    issued: Pick<LockedRfqForQuotation, 'organizationId' | 'criteriaDigest'>,
+  ): Promise<QuotationReceiptView> {
+    const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
+    const expected = {
+      organizationId: issued.organizationId,
+      seal: { criteriaDigest: issued.criteriaDigest, content: dto.content },
+    };
+    return this.inWindow(rfqId, supplier, fence, expected, async (tx, rfq, at, own) => {
+      assertFreshStanding(eligibleAsOf, at, this.env);
       let quotationId: string;
       let revision: number;
       if (dto.expectedRevision === undefined) {
@@ -129,11 +319,15 @@ export class QuotationService {
         quotationId = newId(ID_PREFIX.quotation);
         revision = 1;
       } else {
-        const current = this.assertCurrent(own, rfqId, dto.expectedRevision);
+        const current = this.assertCurrent(own, rfq, supplier, dto.expectedRevision, at);
         quotationId = current.id;
         revision = current.revision + 1;
         if (revision > this.env.PROCUREMENT_QUOTATION_MAX_REVISIONS) {
           throw refused(rfqId, 'QUOTATION_REVISION_LIMIT');
+        }
+        // Verify the locked seal before replacing it. The RFQ head may belong to another supplier.
+        if (!(await this.repository.receiptOf(tx, current))) {
+          throw RastaError.internal(INCONSISTENT_RECEIPT);
         }
       }
 
@@ -155,6 +349,27 @@ export class QuotationService {
         throw RastaError.optimisticLockFailed('Quotation', own.id);
       }
 
+      // Revisions preserve the first submission. Confirm the new seal before extending the chain.
+      const saved = await this.repository.findOwn(tx, rfq, supplier.organizationId);
+      if (
+        !saved ||
+        saved.id !== quotationId ||
+        saved.organizationId !== rfq.organizationId ||
+        saved.rfqId !== rfq.id ||
+        saved.supplierOrganizationId !== supplier.organizationId ||
+        saved.revision !== revision ||
+        saved.status !== 'SUBMITTED' ||
+        saved.withdrawnAt !== null ||
+        saved.submittedBy !== (own ? own.submittedBy : actor) ||
+        !sameInstant(saved.submittedAt, own ? own.submittedAt : at) ||
+        saved.updatedBy !== actor ||
+        !sameInstant(saved.updatedAt, at) ||
+        !sameInstant(saved.receivedAt, at) ||
+        !matchesSeal(saved, sealed)
+      ) {
+        throw RastaError.internal(INCONSISTENT_RECEIPT);
+      }
+
       const link = await this.appendReceipt(tx, rfq, {
         quotationId,
         revision,
@@ -162,6 +377,8 @@ export class QuotationService {
         at,
         eligibleAsOf,
       });
+      const receipt = await this.ownView(tx, saved);
+      if (receipt.receipt !== link.receipt) throw RastaError.internal(INCONSISTENT_RECEIPT);
       await this.publisher.enqueue(tx, {
         eventName: revision === 1 ? 'QUOTATION_SUBMITTED' : 'QUOTATION_REVISED',
         aggregateId: rfq.id,
@@ -181,13 +398,8 @@ export class QuotationService {
           submittedBy: actor,
         },
       });
-      return this.ownView(tx, rfq, supplier.organizationId);
+      return receipt;
     });
-    rfqCommandsTotal.inc({
-      service: SERVICE_NAME,
-      command: revising ? 'quotation-revise' : 'quotation-submit',
-    });
-    return view;
   }
 
   /**
@@ -202,44 +414,118 @@ export class QuotationService {
   ): Promise<QuotationReceiptView> {
     const supplier = this.access.assertQuotationSupplier();
     const actor = currentActor({ requirePlatformUserId: true }).userId;
-    await this.findInvited(supplier, rfqId);
+    const seen = await this.findInvited(supplier, rfqId);
+    const expected = { organizationId: seen.rfq.organizationId, seal: null };
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at) => {
-      const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
-      const current = this.assertCurrent(own, rfqId, dto.expectedRevision);
+    const view = await this.inWindow(rfqId, supplier, fence, expected, async (tx, rfq, at, own) => {
+      const current = this.assertCurrent(own, rfq, supplier, dto.expectedRevision, at);
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
       }
-      await this.publisher.enqueue(tx, {
-        eventName: 'QUOTATION_WITHDRAWN',
-        aggregateId: rfq.id,
+      // Confirm the write against the locked revision's immutable receipt in this transaction.
+      const lockedReceipt = await this.verifiedReceipt(tx, current);
+      // Check scope before using the reloaded row to look up its receipt.
+      const withdrawn = await this.repository.findOwn(tx, rfq, supplier.organizationId);
+      if (
+        !withdrawn ||
+        withdrawn.id !== current.id ||
+        withdrawn.organizationId !== current.organizationId ||
+        withdrawn.rfqId !== current.rfqId ||
+        withdrawn.supplierOrganizationId !== current.supplierOrganizationId ||
+        withdrawn.revision !== current.revision ||
+        withdrawn.status !== 'WITHDRAWN' ||
+        withdrawn.updatedBy !== actor ||
+        withdrawn.updatedAt.getTime() !== at.getTime() ||
+        withdrawn.withdrawnAt?.getTime() !== at.getTime() ||
+        withdrawn.submittedBy !== current.submittedBy ||
+        withdrawn.submittedAt.getTime() !== current.submittedAt.getTime() ||
+        withdrawn.receivedAt.getTime() !== current.receivedAt.getTime() ||
+        withdrawn.sealVersion !== current.sealVersion ||
+        withdrawn.contentCommitment !== current.contentCommitment ||
+        withdrawn.ciphertextSha256 !== current.ciphertextSha256
+      ) {
+        throw RastaError.internal(INCONSISTENT_RECEIPT);
+      }
+      const receipt = await this.ownView(tx, withdrawn);
+      if (receipt.receipt !== lockedReceipt) throw RastaError.internal(INCONSISTENT_RECEIPT);
+      await recordWithdrawal(tx, this.publisher, this.keys, {
+        rfqId: rfq.id,
+        quotationId: current.id,
         organizationId: rfq.organizationId,
-        occurredAt: at,
-        payload: {
-          rfqId: rfq.id,
-          quotationId: current.id,
-          organizationId: rfq.organizationId,
-          supplierOrganizationId: supplier.organizationId,
-          revision: current.revision,
-          withdrawnBy: actor,
-          withdrawnAt: at.toISOString(),
-        },
+        supplierOrganizationId: supplier.organizationId,
+        revision: current.revision,
+        withdrawnBy: actor,
+        withdrawnAt: at.toISOString(),
       });
-      return this.ownView(tx, rfq, supplier.organizationId);
+      return receipt;
     });
     rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'quotation-withdraw' });
     return view;
   }
 
-  /**
-   * Whether the caller may still see a stored quotation response before it is replayed: the rule a
-   * fresh command applies now — an invited supplier's person whose organization's quotation it is.
-   */
-  async assertReplayVisible(stored: QuotationReceiptView): Promise<void> {
+  /** Reauthorize on the requested RFQ. A PUT keeps its original SUBMITTED receipt even
+   * after a revision or withdrawal. Withdrawal itself never appends a receipt link. */
+  async replayReceipt(
+    rfqId: string,
+    request: ReplayCommand,
+    stored: unknown,
+  ): Promise<QuotationReceiptView> {
     const supplier = this.access.assertQuotationSupplier();
-    const { rfq } = await this.findInvited(supplier, stored.rfqId);
-    const own = await this.repository.findOwn(this.prisma.client, rfq, supplier.organizationId);
-    if (own?.id !== stored.quotationId) throw RastaError.notFound('Quotation', stored.rfqId);
+    if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
+    const row = await this.repository.receiptSnapshot(
+      this.prisma.client,
+      supplier.organizationId,
+      rfqId,
+      true,
+    );
+    if (!row?.invited || !row.quotationId) throw RastaError.notFound('Quotation', rfqId);
+
+    const current = projectReceipt(rfqId, row, true, supplier.organizationId, this.keys);
+    const parsed = replayReceiptSchema.safeParse(stored);
+    const invalid = () => RastaError.internal(INCONSISTENT_RECEIPT);
+    if (current.outcome !== 'READ' || !parsed.success) throw invalid();
+    const receipt = parsed.data;
+    const withdrawing = request.command === 'WITHDRAW';
+    const revision = withdrawing ? request.expectedRevision : (request.expectedRevision ?? 0) + 1;
+    if (
+      receipt.rfqId !== rfqId ||
+      receipt.quotationId !== current.receipt.quotationId ||
+      receipt.status !== (withdrawing ? 'WITHDRAWN' : 'SUBMITTED') ||
+      receipt.withdrawnAt !== (withdrawing ? current.receipt.withdrawnAt : null) ||
+      receipt.revision !== revision ||
+      revision < 1 ||
+      revision > current.receipt.revision ||
+      (withdrawing &&
+        (current.receipt.status !== 'WITHDRAWN' ||
+          revision !== current.receipt.revision ||
+          row.updatedBy !== currentActor({ requirePlatformUserId: true }).userId)) ||
+      !SHA256_HEX.test(receipt.receipt) ||
+      !SHA256_HEX.test(receipt.contentCommitment)
+    )
+      throw invalid();
+
+    const link =
+      revision === current.receipt.revision
+        ? row
+        : await this.repository.historicalReceipt(this.prisma.client, {
+            organizationId: row.organizationId,
+            rfqId,
+            quotationId: row.quotationId,
+            revision,
+          });
+    if (
+      !link ||
+      (revision !== current.receipt.revision &&
+        !matchesReceipt(rfqId, row.quotationId, revision, link)) ||
+      !inReceiptWindow(row, link.receivedAt) ||
+      !row.receivedAt ||
+      link.receivedAt > row.receivedAt ||
+      receipt.receivedAt !== link.receivedAt.toISOString() ||
+      receipt.receipt !== link.receipt ||
+      receipt.contentCommitment !== link.contentCommitment
+    )
+      throw invalid();
+    return receipt;
   }
 
   // -- the steps ---------------------------------------------------------------------------------
@@ -248,12 +534,13 @@ export class QuotationService {
   private async findInvited(supplier: Acting, rfqId: string): Promise<RfqRecord> {
     const record = await this.rfqs.invitedRecord(supplier.organizationId, rfqId);
     if (!record) throw RastaError.notFound('Rfq', rfqId);
+    if (record.rfq.id !== rfqId) throw RastaError.internal(INCONSISTENT_RFQ_IDENTITY);
     return record;
   }
 
   /**
    * One transaction: the claim held, the RFQ share-locked through the invitation, the clock read
-   * after the lock and the half-open deadline judged on it, then `work`. A write the database
+   * after all required locks and the half-open deadline judged on it, then `work`. A write the database
    * refuses on its own clock after that is the same 422; a second quotation that raced past
    * `lockOwnQuotation` is the 409 the first one's existence is.
    */
@@ -261,10 +548,15 @@ export class QuotationService {
     rfqId: string,
     supplier: Acting,
     fence: ClaimFence<QuotationReceiptView>,
+    expected: {
+      organizationId: string;
+      seal: { criteriaDigest: string; content: QuotationContent } | null;
+    },
     work: (
       tx: ExtendedPrismaClient,
       rfq: LockedRfqForQuotation,
       at: Date,
+      own: Quotation | null,
     ) => Promise<QuotationReceiptView>,
   ): Promise<QuotationReceiptView> {
     try {
@@ -272,14 +564,27 @@ export class QuotationService {
         await fence.hold(tx);
         const rfq = await this.repository.lockInvitedRfq(tx, supplier.organizationId, rfqId);
         if (!rfq) throw RastaError.notFound('Rfq', rfqId);
+        if (rfq.id !== rfqId || rfq.organizationId !== expected.organizationId) {
+          throw RastaError.internal(INCONSISTENT_RFQ_IDENTITY);
+        }
+        if (rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
+        const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
+        const { seal } = expected;
+        if (seal) {
+          if (rfq.criteriaDigest !== seal.criteriaDigest) {
+            throw RastaError.internal('RFQ criteria are inconsistent');
+          }
+          const criteria = await this.repository.lockCriteria(tx, rfq);
+          assertSealable({ rfq, criteria }, seal.content);
+        }
         const at = await this.clock.now(tx);
-        if (rfq.status !== 'PUBLISHED' || deadlinePassed(rfq.quotationClosingAt, at)) {
+        if (!(rfq.issuedAt <= at && at < rfq.quotationClosingAt)) {
           throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
         }
-        return fence.complete(tx, await work(tx, rfq, at));
+        return fence.complete(tx, await work(tx, rfq, at, own));
       });
     } catch (error) {
-      if (isGuardRefusal(error, 'ck_quotation_window')) {
+      if (error instanceof QuotationWindowClosed || isGuardRefusal(error, 'ck_quotation_window')) {
         throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
       }
       if (isUniqueViolationOf(error, UX_QUOTATION_RFQ_SUPPLIER)) {
@@ -290,11 +595,36 @@ export class QuotationService {
   }
 
   /** The caller's own quotation as `expectedRevision` names it: none 404, moved 409, not SUBMITTED 422. */
-  private assertCurrent(own: Quotation | null, rfqId: string, expectedRevision: number): Quotation {
+  private assertCurrent(
+    own: Quotation | null,
+    rfq: LockedRfqForQuotation,
+    supplier: Acting,
+    expectedRevision: number,
+    at: Date,
+  ): Quotation {
+    const rfqId = rfq.id;
     if (!own) throw RastaError.notFound('Quotation', rfqId);
     if (own.revision !== expectedRevision)
       throw RastaError.optimisticLockFailed('Quotation', own.id);
+    if (
+      own.rfqId !== rfqId ||
+      own.organizationId !== rfq.organizationId ||
+      own.supplierOrganizationId !== supplier.organizationId
+    ) {
+      throw RastaError.internal('Quotation identity is inconsistent');
+    }
     if (own.status !== 'SUBMITTED') throw refused(rfqId, 'QUOTATION_NOT_SUBMITTED');
+    if (
+      !(
+        rfq.issuedAt <= own.submittedAt &&
+        own.submittedAt <= own.receivedAt &&
+        own.receivedAt <= at
+      ) ||
+      own.updatedAt.getTime() !== own.receivedAt.getTime() ||
+      (own.revision === 1 && own.submittedAt.getTime() !== own.receivedAt.getTime())
+    ) {
+      throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
+    }
     return own;
   }
 
@@ -304,7 +634,10 @@ export class QuotationService {
    */
   private async assertEligible(rfqId: string, supplierOrganizationId: string): Promise<Date> {
     const standing = await this.standing.fetchStanding(supplierOrganizationId);
-    if (inviteeVerdictOf(standing) !== 'ELIGIBLE') throw refused(rfqId, 'SUPPLIER_NOT_ELIGIBLE');
+    const now = await this.clock.now(this.prisma.client);
+    if (inviteeVerdictOf(standing, now, this.env) !== 'ELIGIBLE') {
+      throw refused(rfqId, 'SUPPLIER_NOT_ELIGIBLE');
+    }
     return new Date(standing.asOf);
   }
 
@@ -377,16 +710,17 @@ export class QuotationService {
     return { previousReceipt, receipt };
   }
 
+  private async verifiedReceipt(tx: ExtendedPrismaClient, quotation: Quotation): Promise<string> {
+    const receipt = await this.repository.receiptOf(tx, quotation);
+    if (!receipt) {
+      throw RastaError.internal(`quotation ${quotation.id} has no receipt for its revision`);
+    }
+    return receipt;
+  }
+
   /** The supplier's own quotation, read in the transaction that wrote it. */
-  private async ownView(
-    tx: ExtendedPrismaClient,
-    rfq: LockedRfqForQuotation,
-    supplierOrganizationId: string,
-  ): Promise<QuotationReceiptView> {
-    const own = await this.repository.findOwn(tx, rfq, supplierOrganizationId);
-    if (!own) throw new Error(`quotation of ${rfq.id} vanished inside its own transaction`);
-    const receipt = await this.repository.receiptOf(tx, own);
-    if (!receipt) throw new Error(`quotation ${own.id} has no receipt for its revision`);
+  private async ownView(tx: ExtendedPrismaClient, own: Quotation): Promise<QuotationReceiptView> {
+    const receipt = await this.verifiedReceipt(tx, own);
     return {
       quotationId: own.id,
       rfqId: own.rfqId,
@@ -401,12 +735,24 @@ export class QuotationService {
 }
 
 /**
- * The content against what the RFQ was issued with — frozen, so judged once, before anything is
- * sealed: every answer names one of its criteria and each criterion is answered (Q-120), and the
+ * Check the issued criteria before fetching standing and again under lock before sealing.
+ * For valid criteria, every answer names one of its criteria and each criterion is answered (Q-120), and the
  * amount the quotation states — `unitPriceMinor × totalQuantity`, exact in bigint — fits the
  * platform's `bigint` (ADR-070 § 4, § 8). The refusals name a closed code, never a value.
  */
-export function assertSealable(record: RfqRecord, content: QuotationContent): void {
+export function assertSealable(
+  record: {
+    rfq: Pick<
+      LockedRfqForQuotation,
+      'id' | 'organizationId' | 'criteriaCount' | 'criteriaDigest' | 'totalQuantity'
+    >;
+    criteria: RfqRecord['criteria'];
+  },
+  content: QuotationContent,
+): void {
+  if (!matchesIssuedCriteria(record.rfq, record.criteria)) {
+    throw RastaError.internal('RFQ criteria are inconsistent');
+  }
   const codes = new Set(record.criteria.map((criterion) => criterion.code));
   const answered = new Set(content.answers.map((answer) => answer.criterionCode));
   if ([...answered].some((code) => !codes.has(code))) {

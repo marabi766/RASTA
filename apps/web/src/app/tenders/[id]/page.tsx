@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { BID_COMMANDS } from '@/lib/bid-fields';
 import { OWNER_DONE } from '@/lib/tender-owner-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -58,6 +58,7 @@ import {
 import type { WebSession } from '@/server/session';
 import { tenderDetailPath } from '@/lib/tender-fields';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 
 import { BidCommands } from './BidCommands';
@@ -79,7 +80,7 @@ import {
   PublicationSection,
 } from './OwnerSections';
 import { OpenTenderDetailScreen, OwnBidSection, OwnTenderDetailScreen } from './TenderDetailScreen';
-import { actingOrganizationLabel, actingScope, sessionRoles } from '@/server/session-organization';
+import { actingScope, sessionRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 import { withContext } from '@/lib/page-context';
 
@@ -207,14 +208,10 @@ export default async function TenderPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/tenders" />}
     >

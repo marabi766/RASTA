@@ -1,9 +1,15 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '../generated/prisma';
+import type { HistoryDimensions } from '../config/province-profile';
+import { Prisma, type WalletHold } from '../generated/prisma';
+import { transactionHistorySql } from '../shared/history';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { balancesFrom, type Balances } from './balances';
+import type { HoldRow } from '../shared/views';
+import type { ListHoldsQuery } from './dto';
+
+const HOLD_LIST_LIMIT = 100;
 
 /**
  * What a hold this service places is for: `wallet_hold.reference_type`. The
@@ -46,15 +52,25 @@ export class WalletRepository {
    * sufficient, and both succeed — which is the overspend the mandatory
    * concurrency test in docs/10 § 10.12 exists to catch.
    *
-   * Runs unscoped because a settlement legitimately locks two organizations'
-   * wallets, and the ids were resolved under tenant checks before this point.
+   * Single-tenant payments bind the organization directly in the raw SQL.
+   * Settlements can lock two organizations' wallets after checking both ids.
    */
-  async lock(tx: ExtendedPrismaClient, walletIds: readonly string[]): Promise<LockedWallet[]> {
+  async lock(
+    tx: ExtendedPrismaClient,
+    walletIds: readonly string[],
+    organizationId?: string,
+  ): Promise<LockedWallet[]> {
     if (walletIds.length === 0) return [];
     const ordered = [...new Set(walletIds)].sort();
 
+    const scope =
+      organizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${organizationId}`;
     return runUnscoped(
-      'a settlement locks the payer and payee wallets, which belong to two organizations',
+      organizationId === undefined
+        ? 'a settlement locks the payer and payee wallets, which belong to two organizations'
+        : 'the wallet lock explicitly filters by the requesting organization',
       () =>
         tx.$queryRaw<LockedWallet[]>`
           SELECT id,
@@ -66,7 +82,7 @@ export class WalletRepository {
                  pending_balance_minor   AS "pendingBalanceMinor",
                  available_balance_minor AS "availableBalanceMinor"
           FROM wallet
-          WHERE id = ANY(${ordered})
+          WHERE id = ANY(${ordered}) ${scope}
           ORDER BY id
           FOR UPDATE
         `,
@@ -279,7 +295,16 @@ export class WalletRepository {
    */
   async resolveHold(
     tx: ExtendedPrismaClient,
-    holdId: string,
+    hold: Pick<
+      WalletHold,
+      | 'id'
+      | 'walletId'
+      | 'organizationId'
+      | 'reference'
+      | 'referenceType'
+      | 'amountMinor'
+      | 'currency'
+    >,
     data: {
       status: 'RELEASED' | 'REFUNDED';
       resolvedJournalId: string;
@@ -292,7 +317,16 @@ export class WalletRepository {
       'a hold is resolved during a settlement that spans two organizations',
       () =>
         tx.walletHold.updateMany({
-          where: { id: holdId, status: 'ACTIVE' },
+          where: {
+            id: hold.id,
+            organizationId: hold.organizationId,
+            walletId: hold.walletId,
+            reference: hold.reference,
+            referenceType: hold.referenceType,
+            amountMinor: hold.amountMinor,
+            currency: hold.currency,
+            status: 'ACTIVE',
+          },
           data,
         }),
     );
@@ -331,9 +365,13 @@ export class WalletRepository {
     );
   }
 
-  findHoldById(tx: ExtendedPrismaClient, id: string) {
+  findHoldById(
+    tx: ExtendedPrismaClient,
+    id: string,
+    organizationId: string,
+  ): Promise<WalletHold | null> {
     return runUnscoped('a hold lookup happens inside a cross-tenant settlement', () =>
-      tx.walletHold.findUnique({ where: { id } }),
+      tx.walletHold.findUnique({ where: { id, organizationId } }),
     );
   }
 
@@ -351,12 +389,35 @@ export class WalletRepository {
     return this.client.walletHold.findFirst({ where: { placedJournalId: journalId } });
   }
 
-  listHolds(walletId: string, status?: Prisma.WalletHoldWhereInput['status']) {
-    return this.client.walletHold.findMany({
-      where: { walletId, ...(status ? { status } : {}) },
-      orderBy: { placedAt: 'desc' },
-      take: 100,
-    });
+  /** Public history only. Escrow accounting and recovery must see every hold. */
+  listHolds(
+    organizationId: string,
+    walletId: string,
+    status: ListHoldsQuery['status'],
+    dimensions: HistoryDimensions,
+  ): Promise<HoldRow[]> {
+    // Prove the transaction belongs to this tenant and a selected domain before limiting.
+    const visibility = Prisma.sql`AND (
+          h.reference_type = 'PAYMENT_REFUND' OR (
+            h.reference_type = 'TRANSACTION' AND EXISTS (
+              SELECT 1 FROM "transaction" t
+              WHERE t.organization_id = h.organization_id AND t.id = h.reference
+                AND ${transactionHistorySql(dimensions)}
+            )
+          )
+        )`;
+    return this.client.$queryRaw<HoldRow[]>(Prisma.sql`
+      SELECT h.id, h.wallet_id AS "walletId", h.amount_minor AS "amountMinor",
+             h.currency, h.status, h.reference, h.reference_type AS "referenceType",
+             h.placed_at AS "placedAt", h.placed_by AS "placedBy",
+             h.resolved_at AS "resolvedAt", h.resolution_note AS "resolutionNote"
+      FROM wallet_hold h
+      WHERE h.organization_id = ${organizationId} AND h.wallet_id = ${walletId}
+        ${status ? Prisma.sql`AND h.status = ${status}::"HoldStatus"` : Prisma.empty}
+        ${visibility}
+      ORDER BY h.placed_at DESC, h.id DESC
+      LIMIT ${HOLD_LIST_LIMIT}
+    `);
   }
 
   /**

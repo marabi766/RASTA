@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Context, CancelledFailure } from '@temporalio/activity';
 import { foreignFailure } from '../temporal/foreign-failure';
-import { InternalHttpClient, exchangeWithDeadline } from '@rasta/nest-common';
+import { InternalHttpClient, exchangeWithDeadline, tryGetContext } from '@rasta/nest-common';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { BoundedBodyCollector, InternalTokenService, RastaError } from '@rasta/nest-common';
 import { ERROR_CODES, type ApiError, type ErrorCode } from '@rasta/contracts';
@@ -460,6 +460,13 @@ export class EconomicClient {
     return this.capability('orderHoldDeadlineRequired');
   }
 
+  // Never reuse a previous probe. A missing flag also denies new financial work.
+  async assertSimulated(organizationId: string): Promise<void> {
+    if ((await this.capability('simulated', organizationId)) !== true) {
+      throw RastaError.upstreamUnavailable(ECONOMIC_SERVICE);
+    }
+  }
+
   /**
    * The capability's answer: the field's own boolean; false when it is absent from a release
    * that answers `heldProven: true` (one from before the field); undefined otherwise, when
@@ -467,7 +474,8 @@ export class EconomicClient {
    * question is cancelled, not unanswered.
    */
   private async capability(
-    name: 'heldProven' | 'orderHoldDeadlineRequired',
+    name: 'heldProven' | 'orderHoldDeadlineRequired' | 'simulated',
+    organizationId?: string,
   ): Promise<boolean | undefined> {
     try {
       const answer = await this.call<unknown>(
@@ -475,7 +483,8 @@ export class EconomicClient {
         {
           method: 'GET',
           path: '/v1/transactions/capabilities',
-          correlationId: randomUUID(),
+          organizationId,
+          correlationId: tryGetContext()?.correlationId ?? randomUUID(),
         },
         CAPABILITY_TIMEOUT_MS,
       );
@@ -484,7 +493,7 @@ export class EconomicClient {
       if (typeof value === 'boolean') return value;
       if (
         value === undefined &&
-        name !== 'heldProven' &&
+        name === 'orderHoldDeadlineRequired' &&
         Reflect.get(answer, 'heldProven') === true
       ) {
         return false;

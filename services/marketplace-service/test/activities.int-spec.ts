@@ -95,11 +95,14 @@ describe('order saga activities (real database)', () => {
       // economic-service with the D-150 rule, which the row's proof needs (FU-233).
       requiresOrderHoldDeadline: async () => true,
       authoriseSettlement: method('authoriseSettlement', undefined),
-      settle: method('settle', {
+      settle: method('settle', (input: Record<string, unknown>) => ({
+        transactionId: input.transactionId,
+        grossAmountMinor: '500000',
+        currency: 'IRR',
         settlementId: `STL_${ulid().slice(-8)}`,
         commissionAmountMinor: '12500',
         netAmountMinor: '487500',
-      }),
+      })),
       refund: method('refund', undefined),
       cancel: method('cancel', undefined),
       dispute: method('dispute', { disputeId: 'TXD_STUB' }),
@@ -414,6 +417,7 @@ describe('order saga activities (real database)', () => {
         // doubt, the obligation is asked before anything is sent (FU-178).
         'readObligation',
         'authoriseSettlement',
+        'readObligation',
         'settle',
       ]);
       // Every economic call acted for the buyer, none for whoever happened to
@@ -751,7 +755,7 @@ describe('order saga activities (real database)', () => {
       const held = await acts.createObligation(orderId);
       await acts.markFundsHeld(orderId, held.transactionId);
 
-      await acts.recordReminder(orderId);
+      await acts.recordReminder(orderId, 'FUNDS_HELD');
 
       const row = await runUnscoped('the suite reads the reminded order', () =>
         prisma.client.order.findUniqueOrThrow({ where: { id: orderId } }),

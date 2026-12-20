@@ -1,24 +1,26 @@
-import { redirect } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { DEMAND_NOTICES } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { withContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
+import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
+import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { DemandDetailScreen } from './DemandDetailScreen';
 
 /**
  * The `/procurement/demands/[id]` route — one demand and the window it joined.
  *
- * **No role check on the read**: procurement-service decides, and another
- * organization's demand is `404`, rendered as absent (`server/demands.ts`
- * refuses to render one even if it were answered).
+ * The pinned aggregation grant admits the reader. Ownership of the demand
+ * and its window is checked separately in `server/demands.ts`.
  */
 export const dynamic = 'force-dynamic';
 
@@ -28,12 +30,15 @@ export default async function DemandPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
+  if (!procurementEnabled()) notFound();
   const { id } = await params;
   const session = await currentSession();
   if (!session) {
     redirect(`/login?returnTo=${encodeURIComponent(`/procurement/demands/${id}`)}`);
   }
+  const views = discoveryViews(session);
+  if (!views.includes('aggregations')) notFound();
   const query = await pageParams(session, searchParams);
 
   const result = await fetchDemand(session, id);
@@ -45,14 +50,10 @@ export default async function DemandPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >
@@ -67,8 +68,15 @@ export default async function DemandPage({
       </div>
       <div className="mt-4">
         <DemandDetailScreen
+          context={pageContext(session)}
           result={result}
           aggregation={aggregation}
+          withdrawal={
+            result.kind === 'OK' && aggregation?.kind === 'OK'
+              ? mintWithdrawal(session, result.data, aggregation.data)
+              : null
+          }
+          allowBuyerRfq={views.includes('buyer')}
           notice={readFlash(
             session,
             typeof flash === 'string' ? flash : undefined,

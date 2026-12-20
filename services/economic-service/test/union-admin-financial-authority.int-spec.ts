@@ -54,6 +54,8 @@ describe('a union administrator acts financially only within its union (docs/24 
   const parent = new Map<string, string>();
   /** The hierarchy version organization-service would answer for B. */
   let payerVersion = 5;
+  // Transaction commands first check access before claiming a key.
+  const LOCKED_AUTHORITY_CHECK = 2;
   let mode: 'contract' | 'down' | 'hold' = 'contract';
   let release: () => void = () => undefined;
   const asked: { scope: string; caller: string; path: string }[] = [];
@@ -80,7 +82,8 @@ describe('a union administrator acts financially only within its union (docs/24 
     }
     const path = req.url ?? '';
     asked.push({ scope: claims.organizationId, caller: claims.callerService ?? '', path });
-    if (mode === 'hold') await new Promise<void>((resolve) => (release = resolve));
+    if (mode === 'hold' && asked.length === LOCKED_AUTHORITY_CHECK)
+      await new Promise<void>((resolve) => (release = resolve));
     const organizationId = decodeURIComponent(path.replace('/v1/organizations/', ''));
     if (!within(claims.organizationId, organizationId)) {
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -336,7 +339,8 @@ describe('a union administrator acts financially only within its union (docs/24 
       const replay = await issue(command, transactionId, token, key);
       expect(replay.status).toBe(command.status);
       expect(replay.body).toEqual(first.body);
-      expect(asked).toHaveLength(1);
+      // Only transaction routes also preauthorize before the replay lookup.
+      expect(asked).toHaveLength(command.name === 'settle' ? 1 : 2);
 
       // B moved out of U: the stored answer is refused like a fresh request.
       parent.delete(payer);
@@ -446,17 +450,18 @@ describe('a union administrator acts financially only within its union (docs/24 
     async ({ name, from, competitor }) => {
       const command = COMMANDS.find((candidate) => candidate.name === name)!;
       const transactionId = await transaction(from);
+      asked.length = 0;
       mode = 'hold';
 
       const unionCall = issue(command, transactionId, asUnionAdmin(), id('ufa-race-union')).then(
         (response) => response,
       );
-      // The union's request has the row lock once organization-service is asked.
+      // The second hierarchy question runs under the transaction row lock.
       // Bounded: a command that never asks fails here rather than hanging the suite.
-      for (let waited = 0; asked.length === 0 && waited < 5_000; waited += 10) {
+      for (let waited = 0; asked.length < LOCKED_AUTHORITY_CHECK && waited < 5_000; waited += 10) {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      expect(asked).toHaveLength(1);
+      expect(asked).toHaveLength(LOCKED_AUTHORITY_CHECK);
 
       let competitorDone = false;
       const competitorCall = issue(command, transactionId, competitor(), id('ufa-race-other')).then(

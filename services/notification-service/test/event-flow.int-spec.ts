@@ -3,15 +3,14 @@ import { ulid } from 'ulid';
 import { EventConsumer, kafkaClientConfig, kafkaConnectionFor } from '@rasta/nest-common';
 import { DLQ_HEADERS, producersOf, type EventEnvelope } from '@rasta/contracts';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
-import { SUBSCRIBED_TOPICS } from '../src/rules/rules';
+import { rulesForProfile, subscribedTopics } from '../src/rules/rules';
 import {
   cleanup,
   brokers,
   DEDUPE_RETENTION_DAYS,
   insuranceExpiring,
   INSURANCE_TOPIC,
-  maintenanceDue,
-  MAINTENANCE_TOPIC,
+  inspectionExpiring,
   newOrganizationId,
   newUserId,
   rowsFor,
@@ -57,8 +56,7 @@ if (!brokerList) {
 describeWithKafka('event flow over Kafka', () => {
   let w: Wiring;
   let dispatcher: DispatcherConsumer;
-  // RUN-006: one producer per topic owner — the broker lets only asset-service
-  // write the insurance topic and only maintenance-service the maintenance one.
+  // RUN-006: publish each active topic as its owner.
   const producers = new Map<string, Producer>();
   let kafka: Kafka;
   const organizations: string[] = [];
@@ -91,7 +89,8 @@ describeWithKafka('event flow over Kafka', () => {
     w = wire();
     await w.prisma.onModuleInit();
 
-    for (const topic of [INSURANCE_TOPIC, MAINTENANCE_TOPIC]) {
+    const topics = subscribedTopics(rulesForProfile());
+    for (const topic of topics) {
       const [owner] = producersOf(topic);
       const client = new Kafka({
         ...kafkaClientConfig(kafkaConnectionFor(owner!, `notification-itest-${owner}`)),
@@ -113,7 +112,7 @@ describeWithKafka('event flow over Kafka', () => {
           {
             ...kafkaConnectionFor('notification-service', 'notification-itest'),
             groupId,
-            topics: [...SUBSCRIBED_TOPICS],
+            topics,
             fromBeginning: false,
             deadLetterTopic: dlqTopic,
             maxRetries: 2,
@@ -155,24 +154,20 @@ describeWithKafka('event flow over Kafka', () => {
     await w.prisma.stop();
   }, 120_000);
 
-  it('MAINTENANCE_DUE → intent → resolution → in-app row, with the correlation id carried through', async () => {
+  it('INSPECTION_EXPIRING → intent → resolution → in-app row, with the correlation id carried through', async () => {
     const organizationId = organization();
     const user = newUserId();
     w.recipients.answers.set(organizationId, [{ userId: user, role: 'FLEET_MANAGER' }]);
-    const envelope = maintenanceDue({
-      organizationId,
-      scheduleId: `SCH_${ulid()}`,
-      correlationId: `COR_${ulid()}`,
-    });
+    const envelope = inspectionExpiring(organizationId);
 
-    await publish(MAINTENANCE_TOPIC, envelope);
+    await publish(INSURANCE_TOPIC, envelope);
     const intent = await waitFor(
-      'the maintenance intent',
+      'the inspection intent',
       intentFor(envelope.eventId),
       DELIVERY_TIMEOUT_MS,
       250,
     );
-    expect(intent.sourceTopic).toBe(MAINTENANCE_TOPIC);
+    expect(intent.sourceTopic).toBe(INSURANCE_TOPIC);
     expect(intent.correlationId).toBe(envelope.correlationId);
     expect(intent.status).toBe('PENDING');
 
@@ -184,7 +179,7 @@ describeWithKafka('event flow over Kafka', () => {
     expect(rows.inApp[0]).toMatchObject({
       userId: user,
       intentId: intent.id,
-      ruleKey: 'maintenance.due',
+      ruleKey: 'inspection.expiring',
     });
     // The worker is cross-tenant, so the last query may belong to another
     // suite's event on the shared broker; the claim is that *this* intent's

@@ -1,5 +1,16 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { isWithin, legacyParse } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  currencySchema,
+  isWithin,
+  legacyParse,
+  MAX_AMOUNT_MINOR,
+  orderReviewReceiptMessage,
+  orderReviewReceiptProof,
+  orderReviewReceiptSchema,
+  plainText,
+} from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { normalizePersianText, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -15,11 +26,14 @@ import {
   type OrderCommandFormValues,
   type OrderListRole,
 } from '@/lib/order-fields';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { tokenPerson } from './realm-roles';
+import { OVERSIGHT_ROLE, rolesGuardAdmits, SUPER_ROLE } from './roles-guard';
+import { sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
-import { renderableDate } from './instant';
+import { renderableDate, utcInstant } from './instant';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -39,19 +53,22 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay strings end to end (ADR-022). The schema below checks they are
- * whole numbers of minor units and nothing converts them to `number` — a
- * rial total past 2^53 would lose digits silently, and a total a buyer is
- * about to release against must not be approximately right. `formatMoney`
- * takes the string as it arrived.
+ * Amounts travel as strings (ADR-022). Reconcile the snapshot with bigint
+ * before showing any action. `formatMoney` takes the string as it arrived.
  */
 
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
 
-/** Whole minor units as a string — never parsed into a `number` here. */
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
+// Match marketplace's createOrderSchema and canonical OrderView amounts.
+const MAX_ORDER_LINES = 50;
+// Abort before the order refinement can pass malformed strings to BigInt.
+const minorUnits = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^[1-9]\d*$/, { abort: true })
+  .pipe(amountMinorSchema);
 
 const orderLineSchema = z.object({
   /**
@@ -62,20 +79,20 @@ const orderLineSchema = z.object({
   offerId: z.string(),
   productId: z.string(),
   productName: z.string(),
-  quantity: z.number().int(),
+  quantity: z.number().int().positive().max(PLACE_ORDER_LIMITS.quantity.max),
   unitPriceMinor: minorUnits,
   lineTotalMinor: minorUnits,
-  currency: z.string(),
+  currency: currencySchema,
 });
 
-const orderSchema = z.object({
+const orderFields = z.object({
   id: z.string(),
   status: z.string(),
   buyerOrganizationId: z.string(),
   supplierOrganizationId: z.string(),
   totalAmountMinor: minorUnits,
-  currency: z.string(),
-  lines: z.array(orderLineSchema).prefault([]),
+  currency: currencySchema,
+  lines: z.array(orderLineSchema).min(1).max(MAX_ORDER_LINES),
   confirmedAt: z.string().nullable().prefault(null),
   fulfilledAt: z.string().nullable().prefault(null),
   receiptConfirmedAt: z.string().nullable().prefault(null),
@@ -103,12 +120,55 @@ const orderSchema = z.object({
     .transform((actions) => actions.filter(isOrderCommand)),
 });
 
+const orderSchema = orderFields.refine(({ lines, currency, totalAmountMinor }) => {
+  let total = 0n;
+  for (const line of lines) {
+    if (line.currency !== currency) return false;
+    const subtotal = BigInt(line.unitPriceMinor) * BigInt(line.quantity);
+    if (subtotal !== BigInt(line.lineTotalMinor)) return false;
+    total += subtotal;
+  }
+  return total === BigInt(totalAmountMinor);
+});
+
 /**
  * `placedBy`, `economicTransactionId`, `economicSettlementId`, reminder counts
  * and `supplierQualification` are not declared, so Zod drops them: the screens
  * do not render them, and a React tree is serialized into the page.
  */
 export type Order = z.infer<typeof orderSchema>;
+
+const orderDetailSchema = orderSchema
+  .safeExtend({
+    trackingReference: plainText().min(1).max(LIMITS.trackingReference.max).optional(),
+  })
+  .refine((order) => !order.trackingReference || utcInstant.safeParse(order.fulfilledAt).success);
+export type OrderDetail = z.infer<typeof orderDetailSchema>;
+
+// These references are needed only to verify a return. Keep them out of Order.
+const returnOrderSchema = orderSchema.safeExtend({
+  economicTransactionId: z.string().nullish(),
+  economicSettlementId: z.string().nullish(),
+});
+export type ReturnOrder = z.infer<typeof returnOrderSchema>;
+
+function isOrderParty(order: Order, organizationId: string): boolean {
+  return (
+    order.buyerOrganizationId === organizationId || order.supplierOrganizationId === organizationId
+  );
+}
+
+export function fetchReturnOrder(
+  session: WebSession,
+  orderId: string,
+): Promise<ReadResult<ReturnOrder>> {
+  return read(
+    session,
+    `/v1/orders/${encodeURIComponent(orderId)}`,
+    returnOrderSchema,
+    (order, organizationId) => order.id === orderId && isOrderParty(order, organizationId),
+  );
+}
 export type OrderLine = z.infer<typeof orderLineSchema>;
 
 const orderPageSchema = z.object({
@@ -131,7 +191,12 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
+  visible: (data: z.infer<S>, organizationId: string, roles: readonly string[]) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) {
+    return { kind: 'FORBIDDEN' };
+  }
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -140,14 +205,14 @@ async function read<S extends z.ZodTypeAny>(
     });
 
     const parsed = schema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    if (!parsed.success || !visible(parsed.data, authority.organizationId, authority.roles)) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
-      // marketplace-service answers 404, not 403, for an order the caller is
-      // not a party to — refusing by name would confirm the order exists. The
-      // screen must render it as absent for the same reason.
+      // Preserve marketplace's 404 for orders outside the caller's visibility.
       if (error.status === 404) return { kind: 'NOT_FOUND' };
       return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
     }
@@ -159,14 +224,39 @@ export function fetchOrders(
   session: WebSession,
   query: OrderListQuery,
 ): Promise<ReadResult<OrderPage>> {
-  const search = new URLSearchParams({ role: query.role, limit: String(ORDERS_PER_PAGE) });
+  const { role } = query;
+  const search = new URLSearchParams({ role, limit: String(ORDERS_PER_PAGE) });
   if (query.status) search.set('status', query.status);
   if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/orders?${search.toString()}`, orderPageSchema);
+  // A single out-of-scope row also invalidates the gateway's cursor.
+  return read(
+    session,
+    `/v1/orders?${search.toString()}`,
+    orderPageSchema,
+    ({ items }, organizationId) =>
+      items.every(
+        (order) =>
+          (role === 'BUYER' && order.buyerOrganizationId === organizationId) ||
+          (role === 'SUPPLIER' && order.supplierOrganizationId === organizationId),
+      ),
+  );
 }
 
-export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<Order>> {
-  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, orderSchema);
+// Mirrors marketplace's assertOrderVisible for detail only. The service
+// separately checks the buyer's subtree when a reviewer decides a dispute.
+const PLATFORM_ROLES = [SUPER_ROLE, 'UNION_ADMIN'] as const;
+const SUPPLIER_COMMAND_ROLES = [...PLATFORM_ROLES, 'ORGANIZATION_ADMIN', 'SUPPLIER'] as const;
+const BUYER_COMMAND_ROLES = [...PLATFORM_ROLES, 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER'] as const;
+
+export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<OrderDetail>> {
+  return read(
+    session,
+    `/v1/orders/${encodeURIComponent(orderId)}`,
+    orderDetailSchema,
+    (order, organizationId, roles) =>
+      order.id === orderId &&
+      (isOrderParty(order, organizationId) || PLATFORM_ROLES.some((role) => roles.includes(role))),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +283,8 @@ export function orderCommandFormValues(form: FormData): OrderCommandFormValues {
     acknowledge: text('acknowledge'),
   };
 }
+
+const DISPUTE_ID = /^DSP_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * What an operator reads when the decision form names no dispute the page
@@ -278,7 +370,7 @@ const COMMAND_SCHEMAS = {
       // time: a decision drawn for one dispute must not decide another raised
       // since. Missing — a page drawn from a service that did not send it — is
       // refused here rather than posted unnamed.
-      disputeId: z.string().regex(/^DSP_[0-9A-HJKMNP-TV-Z]{26}$/, DISPUTE_FORM_STALE),
+      disputeId: z.string().regex(DISPUTE_ID, DISPUTE_FORM_STALE),
       outcome: z.enum(DISPUTE_OUTCOMES, { error: formMessage('نتیجه را انتخاب کنید') }),
       resolution: z
         .string()
@@ -450,6 +542,148 @@ export const ORDER_COMMAND_FIELD_MAPPING: FieldMapping<OrderCommandField> = {
   },
 };
 
+function reviewConfirmation(
+  session: WebSession,
+  orderId: string,
+  submissionId: string,
+  body: OrderCommandRequest['body'],
+): z.ZodType<{ id: string }> {
+  const authority = sessionAuthority(session);
+  return orderReviewReceiptSchema
+    .refine((review) => {
+      if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) return false;
+      const buyer = authority.organizationId;
+      const message = orderReviewReceiptMessage(
+        session.subject,
+        buyer,
+        orderId,
+        submissionId,
+        body,
+        review,
+      );
+      if (!message) return false;
+      const expected = orderReviewReceiptProof(createHmac, session.accessToken, message);
+      const actual = Buffer.from(review.receiptProof);
+      return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
+    })
+    .transform(({ id }) => ({ id }));
+}
+
+// A replay returns the original snapshot. Read-side defaults (especially a
+// missing openDisputeId) cannot stand in for evidence of a successful write.
+const commandOrderSchema = orderSchema.safeExtend({
+  id: z.string().regex(/^\S+$/),
+  buyerOrganizationId: z.string().regex(/^\S+$/),
+  supplierOrganizationId: z.string().regex(/^\S+$/),
+  confirmedAt: utcInstant.nullable(),
+  fulfilledAt: utcInstant.nullable(),
+  receiptConfirmedAt: utcInstant.nullable(),
+  openDisputeId: z.string().regex(DISPUTE_ID).nullable(),
+  commandProof: z.string().optional(),
+  disputeProof: z.string().optional(),
+  cancellationReason: z.string().regex(/\S/).nullable(),
+  completedAt: z.null(),
+  cancelledAt: z.null(),
+  failureReason: z.null(),
+});
+
+/** SETTLE resumes the recorded stage, without creating a receipt (D-083). */
+function matchesOrderStage(order: Order): boolean {
+  const confirmed = order.confirmedAt !== null;
+  const fulfilled = order.fulfilledAt !== null;
+  const received = order.receiptConfirmedAt !== null;
+  switch (order.status) {
+    case 'FUNDS_HELD':
+      return !confirmed && !fulfilled && !received;
+    case 'CONFIRMED':
+      return confirmed && !fulfilled && !received;
+    case 'AWAITING_RECEIPT_CONFIRMATION':
+      return confirmed && fulfilled && !received;
+    case 'RECEIPT_CONFIRMED':
+      return confirmed && fulfilled && received;
+    default:
+      return false;
+  }
+}
+
+function commandResponse(
+  session: WebSession,
+  orderId: string,
+  { command, body }: OrderCommandRequest,
+  submissionId: string,
+): z.ZodType<{ id: string }> {
+  const authority = sessionAuthority(session);
+  if (command === 'REVIEW') return reviewConfirmation(session, orderId, submissionId, body);
+  return commandOrderSchema
+    .refine((order): boolean => {
+      if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) return false;
+      if (order.id !== orderId || order.buyerOrganizationId === order.supplierOrganizationId)
+        return false;
+      if ((order.openDisputeId !== null) !== (command === 'RAISE_DISPUTE')) return false;
+      if ((order.cancellationReason !== null) !== (order.status === 'CANCELLING')) return false;
+
+      // A stage alone cannot identify the actor or the submission that produced it.
+      const dispute = command === 'RAISE_DISPUTE' || command === 'RESOLVE_DISPUTE';
+      if (order.disputeProof !== undefined && order.commandProof !== undefined) return false;
+      const proof = dispute ? order.disputeProof : order.commandProof;
+      const actorId = tokenPerson(session.accessToken)?.actorId;
+      if (!actorId || !proof || !/^[0-9a-f]{64}$/.test(proof)) return false;
+      const terms = {
+        CONFIRM: [],
+        FULFILL: [body.trackingReference ?? null, body.note ?? null],
+        CONFIRM_RECEIPT: [body.note ?? null],
+        CANCEL: [body.reason],
+        RAISE_DISPUTE: [order.openDisputeId, body.reason],
+        RESOLVE_DISPUTE: [body.disputeId, body.outcome, body.resolution, body.responsibility],
+      }[command];
+      const expected = createHmac('sha256', submissionId)
+        .update(
+          JSON.stringify([
+            `POST /v1/orders/:id/${COMMAND_PATHS[command]}`,
+            authority.organizationId,
+            'USER',
+            actorId,
+            null,
+            orderId,
+            order.buyerOrganizationId,
+            order.supplierOrganizationId,
+            order.status,
+            ...terms,
+          ]),
+        )
+        .digest();
+      if (!timingSafeEqual(expected, Buffer.from(proof, 'hex'))) return false;
+
+      const buyer =
+        order.buyerOrganizationId === authority.organizationId &&
+        rolesGuardAdmits(authority.roles, BUYER_COMMAND_ROLES);
+      const supplier =
+        order.supplierOrganizationId === authority.organizationId &&
+        rolesGuardAdmits(authority.roles, SUPPLIER_COMMAND_ROLES);
+      switch (command) {
+        case 'CONFIRM':
+          return supplier && order.status === 'CONFIRMED' && matchesOrderStage(order);
+        case 'FULFILL':
+          return (
+            supplier && order.status === 'AWAITING_RECEIPT_CONFIRMATION' && matchesOrderStage(order)
+          );
+        case 'CONFIRM_RECEIPT':
+          return buyer && order.status === 'RECEIPT_CONFIRMED' && matchesOrderStage(order);
+        case 'RAISE_DISPUTE':
+          return buyer && order.status === 'DISPUTED';
+        case 'CANCEL':
+          return buyer && order.status === 'CANCELLING' && order.cancellationReason === body.reason;
+        case 'RESOLVE_DISPUTE':
+          if (!PLATFORM_ROLES.some((role) => authority.roles.includes(role))) return false;
+          if (body.outcome === 'REFUND') {
+            return order.status === 'CANCELLING' && order.cancellationReason === body.resolution;
+          }
+          return body.outcome === 'SETTLE' && matchesOrderStage(order);
+      }
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export function issueOrderCommand(
   session: WebSession,
   orderId: string,
@@ -461,9 +695,7 @@ export function issueOrderCommand(
     path: `/v1/orders/${encodeURIComponent(orderId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    // Every command answers with the order, except `reviews`, which answers
-    // with the review. Both carry an `id`, which is all a redirect needs.
-    schema: z.object({ id: z.string() }),
+    schema: commandResponse(session, orderId, request, submissionId),
     mapping: ORDER_COMMAND_FIELD_MAPPING,
     fetchImpl,
   });

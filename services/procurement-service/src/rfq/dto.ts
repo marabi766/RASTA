@@ -25,6 +25,8 @@ import { RFQ_STATES } from './rfq.state-machine';
 /** The scoring methods the code implements (ADR-067 § 1, Q-88). A new one is code and an ADR. */
 export const SCORING_METHODS = ['MANUAL_SCORE', 'PASS_FAIL'] as const;
 
+export const MAX_CRITERION_SCORE = 1_000_000;
+
 /** A criteria list weighs exactly this many basis points (ADR-067 § 1). */
 export const TOTAL_WEIGHT_BP = 10_000;
 
@@ -55,7 +57,7 @@ export const criterionSchema = z
       .number()
       .int()
       .min(1)
-      .max(1_000_000)
+      .max(MAX_CRITERION_SCORE)
       .describe(`${PROVISIONAL} the whole-number maximum; 1 for PASS_FAIL.`),
   })
   .strict()

@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
+import { prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
-import type { DemandAggregation } from '../generated/prisma';
+import type { DemandAggregation, DemandRequest } from '../generated/prisma';
 import { ProcurementAccess, assertOwnedBy, type Acting } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -11,11 +13,19 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { aggregationCancelledTotal, demandCommandsTotal } from '../observability/metrics';
 import { AggregationSettingService } from '../setting/setting.service';
-import { DemandRepository } from './demand.repository';
-import { closingInstant, type WindowOutcome } from './demand.state-machine';
+import { DemandRepository, type PageFilter } from './demand.repository';
+import {
+  closingInstant,
+  extendedClosingInstant,
+  INITIAL_AGGREGATION_STATE,
+  INITIAL_DEMAND_STATE,
+  type WindowOutcome,
+} from './demand.state-machine';
 import { countWindowEnded, WindowEnd } from './window-end';
 import {
   MAX_QUANTITY,
+  aggregationViewSchema,
+  demandViewSchema,
   type AggregationView,
   type CancelAggregationDto,
   type CursorPage,
@@ -29,6 +39,113 @@ import { toAggregationView, toDemandView } from './views';
 
 /** How many times a submission looks for or opens a window that another request keeps replacing. */
 const WINDOW_ATTEMPTS = 3;
+const INITIAL_WINDOW_VERSION = 1;
+const SUBMISSION_VERSION = 1;
+const submissionResponse = demandViewSchema.extend({
+  id: prefixedIdSchema(ID_PREFIX.demandRequest),
+});
+
+/** Opening or extending a window determines the entire row the submission can join. */
+function submissionWindow(
+  window: DemandAggregation,
+  acting: Acting,
+  productId: string,
+  expected?: DemandAggregation,
+): DemandAggregation {
+  if (
+    (expected !== undefined && !isDeepStrictEqual(window, expected)) ||
+    window.organizationId !== acting.organizationId ||
+    window.productId !== productId ||
+    window.status !== INITIAL_AGGREGATION_STATE ||
+    !(window.openedAt.getTime() < window.closesAt.getTime()) ||
+    !window.id
+  ) {
+    throw RastaError.internal('Inconsistent demand aggregation window');
+  }
+  return expected ?? window;
+}
+
+/** After handling a due window, a clock regression or stale reread must abort the transaction. */
+function assertWindowContains(window: DemandAggregation, now: Date): void {
+  const at = now.getTime();
+  if (window.openedAt.getTime() <= at && at < window.closesAt.getTime()) return;
+  throw RastaError.internal('Inconsistent demand aggregation window');
+}
+
+/** Cancellation preserves the entire window, including the settings it opened with. */
+function sameFrozenWindow(ready: DemandAggregation, after: DemandAggregation): boolean {
+  return (
+    after.windowHours === ready.windowHours &&
+    after.minQuantity === ready.minQuantity &&
+    after.shortfallPolicy === ready.shortfallPolicy &&
+    after.settingVersion === ready.settingVersion &&
+    after.openedAt.getTime() === ready.openedAt.getTime() &&
+    after.closesAt.getTime() === ready.closesAt.getTime() &&
+    after.closedAt?.getTime() === ready.closedAt?.getTime() &&
+    after.extensionCount === ready.extensionCount
+  );
+}
+
+/** Fresh and replayed cancellation receipts require the same recorded decision. */
+function matchesCancellation(
+  row: DemandAggregation,
+  dto: CancelAggregationDto,
+  userId: string,
+): boolean {
+  return (
+    row.status === 'CANCELLED' &&
+    row.openedAt instanceof Date &&
+    row.closesAt instanceof Date &&
+    row.closedAt instanceof Date &&
+    row.cancelledAt instanceof Date &&
+    row.openedAt < row.closesAt &&
+    row.closesAt <= row.closedAt &&
+    row.closedAt <= row.cancelledAt &&
+    row.rfqId === null &&
+    row.cancelledBy === userId &&
+    row.cancelReason === dto.reason &&
+    row.version === dto.expectedVersion + 1
+  );
+}
+
+function inconsistentReplay(): RastaError {
+  return RastaError.internal('Demand response is inconsistent');
+}
+
+/** Match the entire retained JSON, including nested fields, and return only the rebuilt view. */
+function verifiedReplay<T>(stored: unknown, expected: T): T {
+  if (!isDeepStrictEqual(stored, expected)) throw inconsistentReplay();
+  return expected;
+}
+
+/** The lookahead controls nextCursor, so validate the entire result before projecting any row. */
+function buyerPage<Row extends DemandRequest | DemandAggregation, View>(
+  rows: readonly Row[],
+  acting: Acting,
+  resource: 'DemandRequest' | 'DemandAggregation',
+  filter: PageFilter<string>,
+  view: (row: Row) => View,
+): CursorPage<View> {
+  if (rows.length > filter.limit + 1) throw RastaError.internal('Demand page is inconsistent');
+  let upperBound = filter.cursor;
+  for (const row of rows) {
+    assertOwnedBy(row, acting, resource);
+    if (
+      !row.id?.trim() ||
+      (upperBound !== undefined && row.id >= upperBound) ||
+      (filter.status !== undefined && row.status !== filter.status)
+    ) {
+      throw RastaError.internal('Demand page is inconsistent');
+    }
+    upperBound = row.id;
+  }
+
+  const shown = rows.slice(0, filter.limit);
+  return {
+    items: shown.map(view),
+    nextCursor: rows.length > filter.limit ? (shown.at(-1)?.id ?? null) : null,
+  };
+}
 
 /**
  * Demands and the windows they join (ADR-070 § 2, COM-007 PR 1).
@@ -74,15 +191,29 @@ export class DemandService {
 
       if (now.getTime() >= window.closesAt.getTime()) {
         // The window ended before this demand: end it here, then join what follows it.
-        const { outcome } = await this.windowEnd.end(tx, window, now);
+        // Keep the locked values independent of both the transition and its reread.
+        const ending = structuredClone(window);
+        const { outcome } = await this.windowEnd.end(tx, ending, new Date(now));
         done.ended = outcome;
         if (outcome.to === 'OPEN') {
-          window = await this.repository.aggregationAfter(tx, window);
+          // One write advances the version once, even when several intervals elapsed.
+          const expected = {
+            ...window,
+            closesAt: extendedClosingInstant(window.closesAt, window.windowHours, outcome.windows),
+            extensionCount: window.extensionCount + outcome.windows,
+            updatedAt: now,
+            version: window.version + 1,
+          };
+          const extended = await this.repository.aggregationAfter(tx, ending);
+          window = submissionWindow(extended, acting, dto.productId, expected);
         } else {
           window = await this.openWindowAt(tx, acting, dto.productId, now);
           opened = true;
         }
       }
+
+      // Check the final locked row before even the capacity refusal that can commit an extension.
+      assertWindowContains(window, now);
 
       // The window's total becomes the quantity of an RFQ and a purchase order: it stays within
       // what they can state (ADR-070 § 2). Refused here, under the lock, so nothing is written —
@@ -116,7 +247,7 @@ export class DemandService {
         return null;
       }
 
-      const demand = await this.repository.insertDemand(tx, {
+      const submission = {
         id: newId(ID_PREFIX.demandRequest),
         organizationId: acting.organizationId,
         aggregationId: window.id,
@@ -126,7 +257,26 @@ export class DemandService {
         submittedAt: now,
         submittedBy: actor.userId,
         submittedCorrelationId: correlationId,
+      };
+      // Bind the entire initial row to this command before joining or retaining a private receipt.
+      const demand: DemandRequest = {
+        ...submission,
+        status: INITIAL_DEMAND_STATE,
+        version: SUBMISSION_VERSION,
+        createdAt: now,
+        updatedAt: now,
+        closedAt: null,
+        withdrawnAt: null,
+        withdrawnBy: null,
+        withdrawReason: null,
+      };
+      const inserted = await this.repository.insertDemand(tx, {
+        ...submission,
+        submittedAt: new Date(now),
       });
+      if (!isDeepStrictEqual(inserted, demand)) {
+        throw RastaError.internal('Inconsistent demand submission');
+      }
       await this.repository.join(tx, window, dto.quantity, now);
 
       await this.publisher.enqueue(tx, {
@@ -148,7 +298,7 @@ export class DemandService {
       });
 
       done.opened = opened;
-      return fence.complete(tx, toDemandView(demand));
+      return fence.complete(tx, toDemandView(demand), demand.id);
     });
 
     // Counted once committed: a rolled-back command changed nothing.
@@ -175,7 +325,7 @@ export class DemandService {
       await fence.hold(tx);
 
       const found = await this.repository.findDemand(id, tx);
-      if (!found) throw RastaError.notFound('DemandRequest', id);
+      if (!found || found.id !== id) throw RastaError.notFound('DemandRequest', id);
       assertOwnedBy(found, acting, 'DemandRequest');
 
       // The window first, then the demand: the one lock order of this service.
@@ -184,8 +334,26 @@ export class DemandService {
         acting.organizationId,
         found.aggregationId,
       );
+      // Bind both locks to the original lookup, even if a different pair agrees internally.
+      // A mismatch must reveal neither the other row nor its lifecycle state.
+      if (
+        !window ||
+        window.organizationId !== acting.organizationId ||
+        window.id !== found.aggregationId ||
+        window.productId !== found.productId
+      ) {
+        throw RastaError.notFound('DemandRequest', id);
+      }
       const demand = await this.repository.lockDemand(tx, acting.organizationId, id);
-      if (!window || !demand) throw RastaError.notFound('DemandRequest', id);
+      if (
+        !demand ||
+        demand.organizationId !== acting.organizationId ||
+        demand.id !== id ||
+        demand.aggregationId !== found.aggregationId ||
+        demand.productId !== found.productId
+      ) {
+        throw RastaError.notFound('DemandRequest', id);
+      }
 
       if (demand.status !== 'SUBMITTED') {
         throw ruleRefusal('Only a submitted demand is withdrawn', 'withdrawal', [
@@ -206,11 +374,27 @@ export class DemandService {
         );
       }
 
+      assertWindowContains(window, now);
+
+      // Only the withdrawal fields may change. Bind the entire reread to the locked row
+      // before releasing quantity, publishing the event or retaining a private response.
+      const expected: DemandRequest = {
+        ...demand,
+        status: 'WITHDRAWN',
+        withdrawnBy: actor.userId,
+        withdrawnAt: now,
+        withdrawReason: dto.reason,
+        updatedAt: now,
+        version: demand.version + 1,
+      };
       const withdrawn = await this.repository.withdraw(tx, demand, {
         by: actor.userId,
         reason: dto.reason,
         at: now,
       });
+      if (!isDeepStrictEqual(withdrawn, expected)) {
+        throw RastaError.internal('Inconsistent demand withdrawal');
+      }
       await this.repository.leave(tx, window, demand.quantity, now);
 
       await this.publisher.enqueue(tx, {
@@ -229,7 +413,7 @@ export class DemandService {
         },
       });
 
-      return fence.complete(tx, toDemandView(withdrawn));
+      return fence.complete(tx, toDemandView(expected));
     });
     demandCommandsTotal.inc({ service: SERVICE_NAME, command: 'withdraw', outcome: 'withdrawn' });
     return view;
@@ -253,7 +437,7 @@ export class DemandService {
       await fence.hold(tx);
 
       const window = await this.repository.lockWindow(tx, acting.organizationId, id);
-      if (!window) throw RastaError.notFound('DemandAggregation', id);
+      if (!window || window.id !== id) throw RastaError.notFound('DemandAggregation', id);
       assertOwnedBy(window, acting, 'DemandAggregation');
 
       // The version the caller read first (plan PR 6): a READY aggregation an RFQ issue moved
@@ -285,6 +469,22 @@ export class DemandService {
         reason: dto.reason,
         at: now,
       });
+      // The event and the receipt must describe the same transition or the transaction aborts.
+      const after = await this.repository.aggregationAfter(tx, window);
+      if (
+        after.id !== id ||
+        after.organizationId !== acting.organizationId ||
+        after.productId !== window.productId ||
+        after.totalQuantity !== window.totalQuantity ||
+        after.demandCount !== window.demandCount ||
+        after.demandIdsSha256 !== digest ||
+        !matchesCancellation(after, dto, actor.userId) ||
+        !sameFrozenWindow(window, after) ||
+        after.cancelledAt?.getTime() !== now.getTime()
+      ) {
+        throw RastaError.internal('Inconsistent aggregation cancellation');
+      }
+      const result = toAggregationView(after, this.env.RASTA_PROVINCE_PROFILE);
       await this.publisher.enqueue(tx, {
         eventName: 'AGGREGATION_CANCELLED',
         aggregateId: window.id,
@@ -302,73 +502,123 @@ export class DemandService {
         },
       });
 
-      return fence.complete(
-        tx,
-        toAggregationView(await this.repository.aggregationAfter(tx, window)),
-      );
+      return fence.complete(tx, result);
     });
     aggregationCancelledTotal.inc({ service: SERVICE_NAME });
     return view;
   }
 
   /**
-   * Whether the caller may still cancel this aggregation's way: the rule a fresh cancellation
-   * applies (the issuer's roles, the caller's own organization), checked before a stored answer is
-   * replayed.
+   * Cancellation requires the issuer's role and ownership before key lookup.
+   * Leave status and version to fresh commands so a retry can see its own completed operation.
    */
-  async assertCancellationVisible(id: string): Promise<void> {
+  async assertIssuerAggregationVisible(id: string): Promise<void> {
+    await this.issuerAggregation(id);
+  }
+
+  private async issuerAggregation(id: string): Promise<DemandAggregation> {
     const acting = this.access.assertRfqIssuer();
     const aggregation = await this.repository.findAggregation(id);
-    if (!aggregation) throw RastaError.notFound('DemandAggregation', id);
+    if (!aggregation || aggregation.id !== id) throw RastaError.notFound('DemandAggregation', id);
     assertOwnedBy(aggregation, acting, 'DemandAggregation');
+    return aggregation;
+  }
+
+  private async buyerDemand(id: string): Promise<DemandRequest> {
+    const acting = this.access.assertBuyer();
+    const demand = await this.repository.findDemand(id);
+    if (!demand || demand.id !== id) throw RastaError.notFound('DemandRequest', id);
+    assertOwnedBy(demand, acting, 'DemandRequest');
+    return demand;
   }
 
   async getDemand(id: string): Promise<DemandView> {
-    const acting = this.access.assertBuyer();
-    const demand = await this.repository.findDemand(id);
-    if (!demand) throw RastaError.notFound('DemandRequest', id);
-    assertOwnedBy(demand, acting, 'DemandRequest');
-    return toDemandView(demand);
+    return toDemandView(await this.buyerDemand(id));
+  }
+
+  /** Identical submissions can join different windows. Only the claim identifies this one. */
+  async replaySubmission(
+    dto: SubmitDemandDto,
+    stored: unknown,
+    targetId: string | undefined,
+  ): Promise<DemandView> {
+    const parsed = submissionResponse.safeParse(stored);
+    if (!parsed.success || !targetId || parsed.data.id !== targetId) throw inconsistentReplay();
+    const row = await this.buyerDemand(targetId);
+    if (
+      row.submittedBy !== currentActor({ requirePlatformUserId: true }).userId ||
+      row.productId !== dto.productId ||
+      row.quantity !== dto.quantity ||
+      row.note !== (dto.note ?? null)
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, {
+      ...toDemandView(row),
+      status: INITIAL_DEMAND_STATE,
+      version: SUBMISSION_VERSION,
+      withdrawnAt: null,
+      withdrawReason: null,
+    });
+  }
+
+  async replayWithdrawal(id: string, dto: WithdrawDemandDto, stored: unknown): Promise<DemandView> {
+    const row = await this.buyerDemand(id);
+    if (
+      row.status !== 'WITHDRAWN' ||
+      !row.withdrawnAt ||
+      row.withdrawnBy !== currentActor({ requirePlatformUserId: true }).userId ||
+      row.withdrawReason !== dto.reason ||
+      row.version !== dto.expectedVersion + 1 ||
+      !demandViewSchema.safeParse(stored).success
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, toDemandView(row));
+  }
+
+  async replayCancellation(
+    id: string,
+    dto: CancelAggregationDto,
+    stored: unknown,
+  ): Promise<AggregationView> {
+    const row = await this.issuerAggregation(id);
+    if (
+      !matchesCancellation(row, dto, currentActor({ requirePlatformUserId: true }).userId) ||
+      !aggregationViewSchema.safeParse(stored).success
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE));
   }
 
   async listDemands(query: ListDemandsQuery): Promise<CursorPage<DemandView>> {
     const acting = this.access.assertBuyer();
-    const rows = await this.repository.listDemands({
+    const filter = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
-    });
-    const more = rows.length > query.limit;
-    const shown = more ? rows.slice(0, query.limit) : rows;
-    shown.forEach((row) => assertOwnedBy(row, acting, 'DemandRequest'));
-    return {
-      items: shown.map(toDemandView),
-      nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
     };
+    const rows = await this.repository.listDemands(filter);
+    return buyerPage(rows, acting, 'DemandRequest', filter, toDemandView);
   }
 
   async getAggregation(id: string): Promise<AggregationView> {
     const acting = this.access.assertBuyer();
     const aggregation = await this.repository.findAggregation(id);
-    if (!aggregation) throw RastaError.notFound('DemandAggregation', id);
+    if (!aggregation || aggregation.id !== id) throw RastaError.notFound('DemandAggregation', id);
     assertOwnedBy(aggregation, acting, 'DemandAggregation');
-    return toAggregationView(aggregation);
+    return toAggregationView(aggregation, this.env.RASTA_PROVINCE_PROFILE);
   }
 
   async listAggregations(query: ListAggregationsQuery): Promise<CursorPage<AggregationView>> {
     const acting = this.access.assertBuyer();
-    const rows = await this.repository.listAggregations({
+    const filter = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
-    });
-    const more = rows.length > query.limit;
-    const shown = more ? rows.slice(0, query.limit) : rows;
-    shown.forEach((row) => assertOwnedBy(row, acting, 'DemandAggregation'));
-    return {
-      items: shown.map(toAggregationView),
-      nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
     };
+    const rows = await this.repository.listAggregations(filter);
+    return buyerPage(rows, acting, 'DemandAggregation', filter, (row) =>
+      toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE),
+    );
   }
 
   /**
@@ -391,13 +641,10 @@ export class DemandService {
   ): Promise<{ window: DemandAggregation; opened: boolean }> {
     for (let attempt = 0; attempt < WINDOW_ATTEMPTS; attempt += 1) {
       const open = await this.repository.lockOpenWindow(tx, acting.organizationId, productId);
-      if (open) return { window: open, opened: false };
+      if (open) return { window: submissionWindow(open, acting, productId), opened: false };
       const openedAt = await this.clock.now(tx);
-      const id = newId(ID_PREFIX.aggregation);
-      if (await this.openWindowRow(tx, acting, productId, id, openedAt)) {
-        const window = await this.repository.lockWindow(tx, acting.organizationId, id);
-        if (window) return { window, opened: true };
-      }
+      const window = await this.tryOpenWindow(tx, acting, productId, openedAt);
+      if (window) return { window, opened: true };
     }
     throw new RastaError('CONFLICT', 'The window for this product changed meanwhile; retry', {
       retryAfterSeconds: 1,
@@ -411,10 +658,7 @@ export class DemandService {
     productId: string,
     at: Date,
   ): Promise<DemandAggregation> {
-    const id = newId(ID_PREFIX.aggregation);
-    const window = (await this.openWindowRow(tx, acting, productId, id, at))
-      ? await this.repository.lockWindow(tx, acting.organizationId, id)
-      : null;
+    const window = await this.tryOpenWindow(tx, acting, productId, at);
     if (!window) {
       throw new RastaError('CONFLICT', 'The window for this product changed meanwhile; retry', {
         retryAfterSeconds: 1,
@@ -423,23 +667,59 @@ export class DemandService {
     return window;
   }
 
-  private async openWindowRow(
+  private async tryOpenWindow(
     tx: ExtendedPrismaClient,
     acting: Acting,
     productId: string,
-    id: string,
     openedAt: Date,
-  ): Promise<boolean> {
+  ): Promise<DemandAggregation | null> {
+    const id = newId(ID_PREFIX.aggregation);
     // The organization's setting in force, read in this transaction, or the environment defaults
     // (plan PR 3): the window keeps it whatever is recorded later.
     const snapshot = await this.settings.snapshotFor(tx, acting.organizationId);
-    return this.repository.openWindow(tx, {
+    // Nothing else can have joined or swept our uncommitted insert. Keep the expected row
+    // independent of the mutable dates and snapshot passed to the repository.
+    const closesAt = closingInstant(openedAt, snapshot.windowHours);
+    const expected: DemandAggregation = {
       id,
       organizationId: acting.organizationId,
       productId,
+      status: INITIAL_AGGREGATION_STATE,
+      ...snapshot,
       openedAt,
-      closesAt: closingInstant(openedAt, snapshot.windowHours),
-      snapshot,
+      closesAt,
+      version: INITIAL_WINDOW_VERSION,
+      createdAt: openedAt,
+      updatedAt: openedAt,
+      totalQuantity: 0n,
+      demandCount: 0,
+      extensionCount: 0,
+      closedAt: null,
+      rfqId: null,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+      demandsToFollow: 0,
+      demandIdsSha256: null,
+      endDigestState: null,
+      endDigestCursor: null,
+      endDigestCounted: 0,
+      sweepLeaseUntil: null,
+      sweepFence: null,
+      sweepAttempts: 0,
+      sweepNextAttemptAt: null,
+    };
+    const inserted = await this.repository.openWindow(tx, {
+      id,
+      organizationId: acting.organizationId,
+      productId,
+      openedAt: new Date(openedAt),
+      closesAt: new Date(closesAt),
+      snapshot: { ...snapshot },
     });
+    if (!inserted) return null;
+    const window = await this.repository.lockWindow(tx, acting.organizationId, id);
+    if (!window) throw RastaError.internal('Missing demand aggregation window');
+    return submissionWindow(window, acting, productId, expected);
   }
 }

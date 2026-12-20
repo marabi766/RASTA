@@ -21,6 +21,7 @@ jest.mock('@/server/session-refresh', () => ({ renewSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     WEB_COOKIE_SECURE: true,
+    WEB_PUBLIC_ORIGIN: 'https://portal.example.test',
     WEB_SESSION_SECRET: 'a-session-secret-that-is-long-enough-to-be-one',
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
@@ -71,7 +72,7 @@ async function run(overrides: Partial<Record<(typeof ENV_KEYS)[number], string>>
   try {
     // Awaited inside the `try`: the middleware is async, and restoring the
     // environment before it has read it would test the wrong configuration.
-    return await middleware(new NextRequest('http://localhost:3200/drivers'));
+    return await middleware(new NextRequest('http://localhost:3200/assets'));
   } finally {
     for (const key of touched) setEnv(key, previous[key]);
   }
@@ -134,7 +135,7 @@ describe('the other headers', () => {
 
 describe('the session cookie, renewed before the route runs', () => {
   const withSession = (value: string) =>
-    new NextRequest('http://localhost:3200/drivers', {
+    new NextRequest('http://localhost:3200/assets', {
       headers: { cookie: `${SESSION_COOKIE}=${value}` },
     });
 
@@ -366,7 +367,7 @@ describe('an organization switch elsewhere does not move the session (task 118)'
     issuedAt: now - 60,
   };
   const request = (session: WebSession) =>
-    new NextRequest('http://localhost:3200/drivers', {
+    new NextRequest('http://localhost:3200/assets', {
       headers: { cookie: `${SESSION_COOKIE}=${sealSession(session, SECRET)}` },
     });
   /** The real renewal, with a provider whose next token acts for `answer`. */
@@ -477,36 +478,51 @@ describe('a session that acts for no organization never reaches a tenant-bound r
     renew.mockResolvedValue({ kind: 'VALID' });
   });
 
-  it.each(['/wallet', '/drivers', '/organizations', '/transactions/TXN_1', '/some-new-page'])(
-    'a page request for %s is sent to the page that says why — nothing is drawn',
-    async (path) => {
-      const response = await middleware(request(path));
-      expect(response.status).toBe(307);
-      expect(new URL(response.headers.get('location')!).pathname).toBe('/account/no-organization');
-    },
-  );
-
-  it('an action POST runs without the session, marked so it answers NO_ORGANIZATION', async () => {
-    const response = await middleware(request('/wallet', 'POST'));
-    expect(response.headers.get('location')).toBeNull();
-    const forwarded = response.headers.get('x-middleware-request-cookie') ?? '';
-    expect(forwarded).not.toContain(`${SESSION_COOKIE}=`);
-    expect(forwardedHeader(response, SESSION_STATE_HEADER)).toBe(NO_ORGANIZATION);
-    // The browser keeps its cookie: the person's own pages still work.
-    expect(response.cookies.get(SESSION_COOKIE)).toBeUndefined();
+  it.each([
+    '/wallet',
+    '/drivers',
+    '/transactions/TXN_1',
+    '/some-new-page',
+    '/platform/organizations/ORG-TEST-B/members/edit',
+    '/platform/organizations/ORG-TEST-B/finance',
+    '/platform/organizations/not-an-org/members',
+  ])('a page request for %s is sent to the page that says why — nothing is drawn', async (path) => {
+    const response = await middleware(request(path));
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toBe(
+      'https://portal.example.test/account/no-organization',
+    );
   });
 
-  it.each(['/', '/login', '/account/no-organization', '/account/recovery', '/auth/logout'])(
-    'the person’s own route %s still runs with the session',
+  it.each(['/wallet', '/organizations', '/platform/organizations/ORG-TEST-B/members'])(
+    'an action POST to %s answers NO_ORGANIZATION',
     async (path) => {
-      const response = await middleware(request(path));
+      const response = await middleware(request(path, 'POST'));
       expect(response.headers.get('location')).toBeNull();
-      expect(response.headers.get('x-middleware-request-cookie') ?? '').toContain(
-        `${SESSION_COOKIE}=`,
-      );
-      expect(forwardedHeader(response, SESSION_STATE_HEADER)).toBeNull();
+      const forwarded = response.headers.get('x-middleware-request-cookie') ?? '';
+      expect(forwarded).not.toContain(`${SESSION_COOKIE}=`);
+      expect(forwardedHeader(response, SESSION_STATE_HEADER)).toBe(NO_ORGANIZATION);
+      // The browser keeps its cookie: the person's own pages still work.
+      expect(response.cookies.get(SESSION_COOKIE)).toBeUndefined();
     },
   );
+
+  it.each([
+    '/',
+    '/login',
+    '/account/no-organization',
+    '/platform/organizations/ORG-TEST-B/members',
+    '/account/recovery',
+    '/auth/logout',
+    '/organizations',
+  ])('the person’s own route %s still runs with the session', async (path) => {
+    const response = await middleware(request(path));
+    expect(response.headers.get('location')).toBeNull();
+    expect(response.headers.get('x-middleware-request-cookie') ?? '').toContain(
+      `${SESSION_COOKIE}=`,
+    );
+    expect(forwardedHeader(response, SESSION_STATE_HEADER)).toBeNull();
+  });
 
   it('a session that acts for an organization passes everywhere', async () => {
     const pinned = { ...noOrganization, organizationId: 'ORG_B' };

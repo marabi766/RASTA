@@ -37,6 +37,29 @@ function renderForm(state: TopUpFormState = { kind: 'IDLE' }, isPending = false)
 }
 
 describe('TopUpForm', () => {
+  it('explains a terminal decline without offering the spent submission key again', () => {
+    const { container, getByText, queryByRole } = renderForm({
+      kind: 'DECLINED',
+      correlationId: 'COR_3',
+    });
+    expect(getByText(/افزایش موجودی نمایشی رد شد/)).toHaveTextContent('COR_3');
+    expect(queryByRole('button')).toBeNull();
+    expect(container.querySelector('form')).toBeNull();
+  });
+
+  it('keeps an unconfirmed top-up locked without claiming the balance is unchanged', () => {
+    const { container, getByRole } = renderForm({
+      kind: 'UNCONFIRMED',
+      correlationId: 'COR_4',
+      submissionId: SUBMISSION,
+      values: { amountMinor: '1000' },
+    });
+    expect(container).toHaveTextContent('ممکن است ذخیره شده باشد');
+    expect(container).toHaveTextContent('COR_4');
+    expect(container).not.toHaveTextContent(/مبلغی به کیف پول اضافه نشد|موجودی تغییر نکرد/);
+    expect(getByRole('button')).toBeDisabled();
+  });
+
   it('has no card field, bank name or trust-badge wording — a simulation says so, not a payment box', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="cardNumber"]')).toBeNull();
@@ -70,7 +93,7 @@ describe('TopUpForm', () => {
 
   it('says the provider could not be read and nothing was sent when the action withheld it (PR 361 r4)', () => {
     const { getByText, queryByText } = renderForm({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
-    expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(getByText('درخواست ارسال نشد')).toBeInTheDocument();
     expect(getByText(/فرستاده نشد و چیزی تغییر نکرد/)).toBeInTheDocument();
     expect(queryByText(/این درخواست معتبر شناخته نشد/)).not.toBeInTheDocument();
   });
@@ -91,6 +114,29 @@ describe('TopUpForm', () => {
 
     const failed = renderForm({ kind: 'FAILED', status: 503, correlationId: 'COR_2' });
     expect(failed.getByText(/COR_2/)).toBeInTheDocument();
+  });
+
+  it('offers a fresh key only after reloading the wallet following a verified decline', async () => {
+    const declined = renderForm({
+      kind: 'DECLINED',
+      correlationId: 'corr-declined',
+    });
+    const notice = declined.getByText(/افزایش موجودی نمایشی رد شد/);
+    expect(notice).toHaveTextContent('corr-declined');
+    expect(notice).toHaveTextContent('مبلغی به کیف پول اضافه نشد');
+    expect(notice).toHaveTextContent('صفحه را تازه کنید');
+    expect(declined.container.querySelector('[name="submission"]')).toBeNull();
+    expect(await axe(declined.container)).toHaveNoViolations();
+    declined.unmount();
+
+    currentState = undefined;
+    const { container, getByRole } = render(
+      <TopUpForm walletId="WLT_1" csrfToken={CSRF} submissionId="fresh-key" />,
+    );
+    expect(container.querySelector('[name="submission"]')).toHaveValue('fresh-key');
+    expect(container.querySelector('[name="amountMinor"]')).toHaveValue('');
+    expect(getByRole('button')).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   it('disables submission while pending', () => {

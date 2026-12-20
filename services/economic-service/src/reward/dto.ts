@@ -2,12 +2,15 @@ import { NUMERIC_FACT_TYPES, exactComparison } from './exact-comparison';
 import { z } from 'zod';
 import {
   amountMinorSchema,
+  ID_PREFIXES,
   isoDateTime,
   numberInput,
   organizationIdSchema,
+  prefixedIdSchema,
 } from '@rasta/contracts';
 import { RULE_STATUSES } from '../commission/dto';
 import { canonicalDecimal, canonicalWithin, withCanonicalForm } from '../shared/canonical';
+import { cursorQueryParameter } from '../shared/cursor';
 import {
   PARTICIPATION_FACTS,
   PARTICIPATION_MAX_PER_WINDOW,
@@ -225,11 +228,40 @@ export const listRewardRulesQuerySchema = z
 
 export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 
+const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
+
 export const myRewardsQuerySchema = z
   .object({
+    // Purchase grants are readable here but are not configurable reward rule triggers.
+    triggerEvent: z.literal('ORDER_COMPLETED').optional(),
+    grantedFrom: grantDay.optional(),
+    grantedThrough: grantDay.optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
+    cursor: prefixedIdSchema(ID_PREFIXES.reward)
+      .optional()
+      .describe(cursorQueryParameter.description ?? 'Last reward ID on the previous page.'),
   })
+  .strict()
+  .refine(
+    ({ triggerEvent, grantedFrom, grantedThrough }) =>
+      triggerEvent !== undefined || (!grantedFrom && !grantedThrough),
+    { message: 'Grant dates require purchase history' },
+  )
+  .refine(
+    ({ grantedFrom, grantedThrough }) =>
+      !grantedFrom || !grantedThrough || grantedFrom <= grantedThrough,
+    { path: ['grantedThrough'], message: 'End date precedes start date' },
+  );
+
+export const myPurchaseQuerySchema = z
+  .object({ grantId: prefixedIdSchema(ID_PREFIXES.reward) })
   .strict();
+export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
+
+export const purchaseLookupSchema = z
+  .object({ orderId: prefixedIdSchema(ID_PREFIXES.order) })
+  .strict();
+export type PurchaseLookupDto = z.infer<typeof purchaseLookupSchema>;
 
 export type MyRewardsQuery = z.infer<typeof myRewardsQuerySchema>;
 

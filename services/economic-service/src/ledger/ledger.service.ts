@@ -8,6 +8,9 @@ import { LedgerRepository } from './ledger.repository';
 import { accountCodeFor, isPlatformPurpose, naturalBalance, PURPOSE_TYPE } from './accounts';
 import { assertBalanced, reverseEntries, singleCurrency, type DraftEntry } from './journal';
 import { formatMinor } from '../shared/money';
+import { toEntryView, toJournalView } from '../shared/views';
+import type { JournalView, LedgerEntryView } from './dto';
+import { moduleSelected, visibleHistoryDimensions } from '../config/province-profile';
 import { ledgerEntriesTotal, journalsPostedTotal } from '../observability/metrics';
 import { ENV, LOGGER } from '../tokens';
 import { ECONOMIC_TOPIC, SERVICE_NAME, type EconomicEnv } from '../config/env';
@@ -322,6 +325,21 @@ export class LedgerService {
     return journal;
   }
 
+  // Reversal eligibility uses the original transaction link via getJournal.
+  // Apply deployment visibility only when preparing the public response.
+  async getJournalView(id: string): Promise<JournalView> {
+    const journal = await this.getJournal(id);
+    return toJournalView(journal, await this.disclosableJournalIds([journal.id]));
+  }
+
+  private disclosableJournalIds(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    return this.repository.disclosableJournalIds(ids, {
+      dimensions: visibleHistoryDimensions(profile),
+      rewardsEnabled: moduleSelected(profile, 'rewards'),
+    });
+  }
+
   async getAccount(id: string) {
     const account = await this.repository.findAccount(id);
     if (!account) throw RastaError.notFound('LedgerAccount', id);
@@ -334,9 +352,15 @@ export class LedgerService {
 
   /** One account's statement. The account is resolved first, so a foreign
    *  account id is refused before any entry is read. */
-  async listEntries(accountId: string, cursor: string | undefined, limit: number) {
+  async listEntries(
+    accountId: string,
+    cursor: string | undefined,
+    limit: number,
+  ): Promise<{ items: LedgerEntryView[]; nextCursor: string | null; hasMore: boolean }> {
     await this.getAccount(accountId);
-    return this.repository.listEntries({ accountId, cursor, limit });
+    const page = await this.repository.listEntries({ accountId, cursor, limit });
+    const visible = await this.disclosableJournalIds(page.items.map((row) => row.journalId));
+    return { ...page, items: page.items.map((row) => toEntryView(row, visible)) };
   }
 
   /**

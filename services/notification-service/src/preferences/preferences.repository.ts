@@ -1,17 +1,87 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { Prisma } from '../generated/prisma';
 import type { NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import { newId } from '../intake/intake';
-import type { PreferenceInput } from './preferences.dto';
+import { preferenceInputSchema, type PreferenceInput } from './preferences.dto';
 import type { PreferenceRow } from './precedence';
+
+// Use the same selection for GET, replay comparison and DELETE. Rows for
+// paused rules stay in place until their module is active again.
+function editablePreferences(
+  actor: NotificationActor,
+  activeRuleKeys: readonly string[],
+): Prisma.NotificationPreferenceWhereInput {
+  return {
+    organizationId: actor.organizationId,
+    userId: actor.userId,
+    OR: [
+      { scope: { in: ['GLOBAL', 'CATEGORY'] } },
+      { scope: 'RULE', scopeKey: { in: [...activeRuleKeys] } },
+    ],
+  };
+}
+
+const preferenceSelect = {
+  organizationId: true,
+  userId: true,
+  scope: true,
+  scopeKey: true,
+  channel: true,
+  enabled: true,
+} as const;
+
+// Reject the whole result before disclosure or replay comparison. Filtering out
+// unexpected rows would let a replacement proceed on an incomplete snapshot.
+function checkedPreferences(
+  rows: readonly (NotificationActor & PreferenceRow)[],
+  actor: NotificationActor,
+  activeRuleKeys: readonly string[],
+): PreferenceRow[] {
+  return rows.map(({ organizationId, userId, scope, scopeKey, channel, enabled }) => {
+    const preference = { scope, scopeKey, channel, enabled };
+    if (
+      organizationId !== actor.organizationId ||
+      userId !== actor.userId ||
+      scopeKey === undefined ||
+      !preferenceInputSchema.safeParse(preference).success ||
+      (scope === 'RULE' && (scopeKey === null || !activeRuleKeys.includes(scopeKey)))
+    ) {
+      throw RastaError.internal('Unexpected preference row');
+    }
+    return preference;
+  });
+}
 
 /** The stored shape of a quiet window: minutes from local midnight, and a zone. */
 export interface QuietHoursRow {
   readonly startMinute: number;
   readonly endMinute: number;
   readonly timezone: string;
+}
+
+async function readOwnQuietHours(
+  client: ExtendedPrismaClient,
+  { organizationId, userId }: NotificationActor,
+): Promise<QuietHoursRow | null> {
+  const row = await client.notificationQuietHours.findUnique({
+    where: { organizationId_userId: { organizationId, userId } },
+    select: {
+      organizationId: true,
+      userId: true,
+      startMinute: true,
+      endMinute: true,
+      timezone: true,
+    },
+  });
+  if (row === null) return null;
+  if (row.organizationId !== organizationId || row.userId !== userId) {
+    throw RastaError.internal('Unexpected quiet hours owner');
+  }
+  return { startMinute: row.startMinute, endMinute: row.endMinute, timezone: row.timezone };
 }
 
 /**
@@ -40,13 +110,16 @@ export class PreferencesRepository {
     private readonly events: EventPublisher,
   ) {}
 
-  async listOwn(actor: NotificationActor): Promise<PreferenceRow[]> {
+  async listOwn(
+    actor: NotificationActor,
+    activeRuleKeys: readonly string[],
+  ): Promise<PreferenceRow[]> {
     const rows = await this.prisma.client.notificationPreference.findMany({
-      where: { userId: actor.userId, organizationId: actor.organizationId },
+      where: editablePreferences(actor, activeRuleKeys),
       orderBy: [{ scope: 'asc' }, { scopeKey: 'asc' }, { channel: 'asc' }],
-      select: { scope: true, scopeKey: true, channel: true, enabled: true },
+      select: preferenceSelect,
     });
-    return rows;
+    return checkedPreferences(rows, actor, activeRuleKeys);
   }
 
   /**
@@ -57,13 +130,7 @@ export class PreferencesRepository {
    * of three rows a delivery obeys.
    */
   async quietHours(actor: NotificationActor): Promise<QuietHoursRow | null> {
-    const row = await this.prisma.client.notificationQuietHours.findUnique({
-      where: {
-        organizationId_userId: { organizationId: actor.organizationId, userId: actor.userId },
-      },
-      select: { startMinute: true, endMinute: true, timezone: true },
-    });
-    return row ?? null;
+    return readOwnQuietHours(this.prisma.client, actor);
   }
 
   /**
@@ -96,31 +163,34 @@ export class PreferencesRepository {
     await this.prisma.transaction(async (tx) => {
       await this.lockSettings(tx, actor);
 
-      const where = {
-        organizationId_userId: { organizationId: actor.organizationId, userId: actor.userId },
-      };
-      const before = await tx.notificationQuietHours.findUnique({
-        where,
-        select: { startMinute: true, endMinute: true, timezone: true },
-      });
-
+      const before = await readOwnQuietHours(tx, actor);
       if (sameWindow(before, window)) return;
 
+      const owner = { organizationId: actor.organizationId, userId: actor.userId };
       if (!window) {
-        await tx.notificationQuietHours.deleteMany({
-          where: { userId: actor.userId, organizationId: actor.organizationId },
-        });
+        const deleted = await tx.notificationQuietHours.deleteMany({ where: owner });
+        if (deleted.count !== 1) {
+          throw RastaError.internal('Unexpected quiet hours deletion count');
+        }
       } else {
-        await tx.notificationQuietHours.upsert({
-          where,
-          create: {
-            userId: actor.userId,
-            organizationId: actor.organizationId,
-            ...window,
-            updatedBy: actor.userId,
-          },
-          update: { ...window, updatedBy: actor.userId },
+        const data = {
+          startMinute: window.startMinute,
+          endMinute: window.endMinute,
+          timezone: window.timezone,
+          updatedBy: actor.userId,
+        };
+        const saved = await tx.notificationQuietHours.upsert({
+          where: { organizationId_userId: owner },
+          create: { ...owner, ...data },
+          update: data,
         });
+        if (
+          saved.organizationId !== actor.organizationId ||
+          saved.userId !== actor.userId ||
+          !sameWindow(saved, window)
+        ) {
+          throw RastaError.internal('Unexpected quiet hours upsert result');
+        }
       }
 
       await this.events.enqueue(tx, {
@@ -144,7 +214,7 @@ export class PreferencesRepository {
   }
 
   /**
-   * Replaces the caller's whole preference set for this tenant, atomically.
+   * Replaces the caller's editable preference set for this tenant, atomically.
    *
    * Delete-then-insert rather than an upsert loop, because `PUT` means "this is
    * what I have now" and a row the caller left out has to disappear. Inside one
@@ -156,8 +226,10 @@ export class PreferencesRepository {
   async replaceOwn(
     actor: NotificationActor,
     preferences: readonly PreferenceInput[],
+    activeRuleKeys: readonly string[],
     now: Date = new Date(),
   ): Promise<void> {
+    const where = editablePreferences(actor, activeRuleKeys);
     const next = normalise(
       preferences.map((preference) => ({
         scope: preference.scope,
@@ -170,21 +242,18 @@ export class PreferencesRepository {
     await this.prisma.transaction(async (tx) => {
       await this.lockSettings(tx, actor);
 
-      const before = normalise(
-        await tx.notificationPreference.findMany({
-          where: { userId: actor.userId, organizationId: actor.organizationId },
-          select: { scope: true, scopeKey: true, channel: true, enabled: true },
-        }),
-      );
+      const rows = await tx.notificationPreference.findMany({ where, select: preferenceSelect });
+      const before = normalise(checkedPreferences(rows, actor, activeRuleKeys));
 
       if (JSON.stringify(before) === JSON.stringify(next)) return;
 
-      await tx.notificationPreference.deleteMany({
-        where: { userId: actor.userId, organizationId: actor.organizationId },
-      });
+      const deleted = await tx.notificationPreference.deleteMany({ where });
+      if (deleted.count !== before.length) {
+        throw RastaError.internal('Unexpected preference deletion count');
+      }
 
       if (preferences.length > 0) {
-        await tx.notificationPreference.createMany({
+        const inserted = await tx.notificationPreference.createMany({
           data: preferences.map((preference) => ({
             id: newId('preference'),
             organizationId: actor.organizationId,
@@ -196,6 +265,9 @@ export class PreferencesRepository {
             updatedBy: actor.userId,
           })),
         });
+        if (inserted.count !== next.length) {
+          throw RastaError.internal('Unexpected preference insertion count');
+        }
       }
 
       await this.events.enqueue(tx, {

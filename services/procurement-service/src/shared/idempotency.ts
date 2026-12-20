@@ -198,9 +198,9 @@ export interface ClaimFence<T> {
   /**
    * Stores `result` as the response to replay, on the row `hold` locked, and starts the key's
    * lifetime from now. Returns the stored JSON, which is what this caller and every replay
-   * receive.
+   * receive. Supply the inserted ID when the command has no target in its request.
    */
-  complete(tx: ExtendedPrismaClient, result: T): Promise<T>;
+  complete(tx: ExtendedPrismaClient, result: T, targetId?: string): Promise<T>;
 }
 
 /**
@@ -210,6 +210,11 @@ export interface ClaimFence<T> {
  * never returned.
  */
 export type ReplayGuard<T> = (stored: T) => Promise<void>;
+
+/** For confidential responses, only the authorized projection may leave the store. */
+interface ReplayProjector<T> {
+  project(stored: unknown, targetId: string | undefined): Promise<T>;
+}
 
 /**
  * How a request is recognised: the digest stored with its claim, and whether a later request is
@@ -224,7 +229,36 @@ export interface RequestHasher {
 
 type Claim =
   | { kind: 'PROCEED'; token: string; claimedAt: Date }
-  | { kind: 'REPLAY'; status: number; body: unknown };
+  | { kind: 'REPLAY'; status: number | null; body: unknown; targetId: string | undefined };
+
+const TARGET_TOKEN_VERSION = 'v1';
+
+/**
+ * Only IN_PROGRESS uses the random lease token. At completion the same fenced write can
+ * bind a generated ID independently of the response JSON. The checksum detects copying
+ * a completed token and receipt together between keys. It is not a signature.
+ */
+export function completedTargetToken(
+  organizationId: string,
+  endpoint: string,
+  key: string,
+  targetId: string,
+): string {
+  return `${TARGET_TOKEN_VERSION}:${targetId}:${hashRequest({ organizationId, endpoint, key, targetId })}`;
+}
+
+function completedTarget(
+  organizationId: string,
+  endpoint: string,
+  key: string,
+  token: string,
+): string | undefined {
+  // A legacy lease UUID cannot establish a target. Never recover one from the receipt.
+  const targetId = token?.split(':', 2)[1];
+  if (!targetId || token !== completedTargetToken(organizationId, endpoint, key, targetId))
+    return undefined;
+  return targetId;
+}
 
 export type IdempotencyEnv = Pick<
   ProcurementEnv,
@@ -354,25 +388,32 @@ export class IdempotencyStore {
     body: unknown,
     successStatus: number,
     work: (fence: ClaimFence<T>) => Promise<T>,
-    stillVisible: ReplayGuard<T>,
+    stillVisible: ReplayGuard<T> | ReplayProjector<T>,
     hasher: RequestHasher = this.sha256,
   ): Promise<{ result: T; executed: boolean }> {
     const { key, replayDeadlineMs } = request;
     const claim = await this.claim(endpoint, key, body, hasher, replayDeadlineMs);
     if (claim.kind === 'REPLAY') {
-      const stored = claim.body as T;
-      await stillVisible(stored);
+      let result: T;
+      if (typeof stillVisible === 'function') {
+        result = claim.body as T;
+        await stillVisible(result);
+      } else {
+        if (claim.status !== successStatus)
+          throw RastaError.internal('Invalid stored response status');
+        result = await stillVisible.project(claim.body, claim.targetId);
+      }
       // The last word on the deadline, as for a new claim — after every wait this replay made (the
       // duplicate insert, the read of the stored row, the guard), on a fresh database clock
       // (FU-172, PR-844 r1 F1). Nothing was written, so refusing here changes nothing.
       await this.assertWindowOpen(this.prisma.client, endpoint, replayDeadlineMs);
-      return { result: stored, executed: false };
+      return { result, executed: false };
     }
 
     let stored: { value: T } | undefined;
     const fence: ClaimFence<T> = {
       hold: (tx) => this.hold(tx, endpoint, key, claim.token),
-      complete: async (tx, result) => {
+      complete: async (tx, result, targetId) => {
         const value = JSON.parse(JSON.stringify(result)) as T;
         await this.storeResponse(
           tx,
@@ -382,6 +423,7 @@ export class IdempotencyStore {
           successStatus,
           value,
           replayDeadlineMs,
+          targetId,
         );
         stored = { value };
         return value;
@@ -447,12 +489,16 @@ export class IdempotencyStore {
     status: number,
     body: unknown,
     replayDeadlineMs: number | undefined,
+    targetId?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
+        ...(targetId === undefined
+          ? {}
+          : { claimToken: completedTargetToken(organizationId, endpoint, key, targetId) }),
         responseStatus: status,
         responseBody: body as object,
         expiresAt: new Date(
@@ -628,8 +674,9 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
+      targetId: completedTarget(organizationId, endpoint, key, existing.claimToken),
     };
   }
 

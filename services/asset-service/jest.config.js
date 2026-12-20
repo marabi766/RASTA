@@ -9,6 +9,7 @@ module.exports = {
   projects: [
     {
       displayName: 'unit',
+      setupFiles: [require.resolve('./test/province.setup.cjs')],
       setupFilesAfterEnv: [disclosureGuard],
       rootDir: 'src',
       testEnvironment: 'node',
@@ -18,6 +19,7 @@ module.exports = {
     },
     {
       displayName: 'integration',
+      setupFiles: [require.resolve('./test/province.setup.cjs')],
       setupFilesAfterEnv: [disclosureGuard],
       rootDir: 'test',
       testEnvironment: 'node',

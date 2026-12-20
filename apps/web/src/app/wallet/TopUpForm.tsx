@@ -38,6 +38,15 @@ export function TopUpForm({
 }) {
   const [state, action, pending] = useActionState(submitTopUp.bind(null, walletId), initialState);
 
+  if (state.kind === 'DECLINED') {
+    return (
+      <Alert tone="danger">
+        درخواست افزایش موجودی نمایشی رد شد و مبلغی به کیف پول اضافه نشد. برای ثبت درخواست تازه، صفحه
+        را تازه کنید. کد پیگیری: {state.correlationId}
+      </Alert>
+    );
+  }
+
   const held = state.kind === 'HELD' || state.kind === 'UNCONFIRMED';
   const locked = held || state.kind === 'NOT_CHECKED';
   const values =

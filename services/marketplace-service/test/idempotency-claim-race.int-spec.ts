@@ -35,7 +35,7 @@ describe('an Idempotency-Key whose claim vanishes under a request (real database
   const ENDPOINT = 'POST /v1/orders';
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
     store = harness.app.get(IdempotencyStore);
   });

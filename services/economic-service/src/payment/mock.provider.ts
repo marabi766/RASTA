@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
+import { hasRefundReference, refundTermsSchema } from './provider';
 import type {
   AuthorizeRequest,
   AuthorizeResult,
@@ -11,6 +14,67 @@ import type {
   RefundStatusQuery,
   RefundStatusResult,
 } from './provider';
+
+export const MOCK_PROVIDER_NAME = 'mock';
+
+function refundAttempt({
+  paymentIntentId,
+  providerReference,
+  idempotencyKey,
+  amountMinor,
+  currency,
+}: RefundStatusQuery): RefundStatusQuery {
+  return { paymentIntentId, providerReference, idempotencyKey, amountMinor, currency };
+}
+
+type CaptureTerms = Pick<CaptureRequest, 'paymentIntentId' | 'amountMinor' | 'currency'>;
+type CapturedPayment = Readonly<CaptureTerms> & {
+  status: 'CAPTURED' | 'REFUNDED';
+  readonly refunds: Map<string, RefundResult>;
+};
+type MockPayment = { status: 'AUTHORIZED' | 'FAILED' } | CapturedPayment;
+
+type MockAttempt = {
+  readonly captureHash: string;
+  readonly authorization: {
+    readonly requestHash: string;
+    readonly result: Readonly<AuthorizeResult>;
+  };
+};
+
+// Keep opaque instruments and authorization keys out of attempt records and errors.
+function fingerprint(...fields: (string | undefined)[]): string {
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+function captureHash({
+  paymentIntentId,
+  providerReference,
+  amountMinor,
+  currency,
+  idempotencyKey,
+}: CaptureRequest): string {
+  return fingerprint(
+    paymentIntentId,
+    providerReference,
+    amountMinor.toString(),
+    currency,
+    idempotencyKey,
+  );
+}
+
+function matchesCapture(
+  payment: MockPayment | undefined,
+  terms: CaptureTerms,
+): payment is CapturedPayment {
+  return (
+    !!payment &&
+    'refunds' in payment &&
+    payment.paymentIntentId === terms.paymentIntentId &&
+    payment.amountMinor === terms.amountMinor &&
+    payment.currency === terms.currency
+  );
+}
 
 /**
  * The only payment provider this platform has (ADR-024).
@@ -59,7 +123,7 @@ import type {
  */
 @Injectable()
 export class MockPaymentProvider implements PaymentProvider {
-  readonly name = 'mock';
+  readonly name = MOCK_PROVIDER_NAME;
   readonly simulated = true;
 
   /**
@@ -72,10 +136,11 @@ export class MockPaymentProvider implements PaymentProvider {
    * reconciliation. The durable record of every payment is `payment_intent` in
    * this service's own database.
    */
-  private readonly states = new Map<string, ProviderPaymentStatus>();
-
-  /** Refund answers already given, by reference and idempotency key. */
-  private readonly refunds = new Map<string, RefundResult>();
+  private readonly states = new Map<string, MockPayment>();
+  // References can change with directives. Bind the intent independently of
+  // the reference, and reserve each authorization key within its organization.
+  private readonly attempts = new Map<string, MockAttempt>();
+  private readonly authorizationKeys = new Set<string>();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -89,53 +154,87 @@ export class MockPaymentProvider implements PaymentProvider {
   constructor(private readonly latencyMs = 0) {}
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
+    const { paymentIntentId, organizationId, instrument, idempotencyKey, amountMinor, currency } =
+      request;
+    if (
+      !refundTermsSchema.safeParse(request).success ||
+      !hasRefundReference(paymentIntentId) ||
+      !hasRefundReference(organizationId) ||
+      !hasRefundReference(idempotencyKey) ||
+      (instrument !== undefined && typeof instrument !== 'string')
+    )
+      throw RastaError.internal('Authorization attempt mismatch');
     await this.delay();
 
-    // A directive naming a code outside the closed set is refused whole: the
-    // instrument is caller-controlled, and a code copied from it would reach
-    // the stored reference, `failure_reason`, `PAYMENT_FAILED` and the log —
-    // `fail-capture:4111111111111111` would carry a card number into all four
-    // (S-09; Codex review of PR #121, finding 4). The reference issued for it
-    // carries nothing from the instrument.
-    const directives = ['fail', ...CARRIED_DIRECTIVES] as const;
-    if (directives.some((prefix) => directive(request.instrument, prefix) === UNSUPPORTED)) {
-      const plain = this.reference(request.paymentIntentId, undefined);
-      this.states.set(plain, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: plain,
-        failureCode: UNSUPPORTED,
-        simulated: true,
-      };
+    const { providerReference, failureCode } = mockAuthorizationTerms(paymentIntentId, instrument);
+    const terms = captureHash({
+      paymentIntentId,
+      providerReference,
+      amountMinor,
+      currency,
+      idempotencyKey,
+    });
+    const requestHash = fingerprint(organizationId, terms, instrument);
+    const original = this.attempts.get(paymentIntentId)?.authorization;
+    if (original?.requestHash === requestHash) {
+      // Replaying the original reply must preserve later capture and refund evidence.
+      return { ...original.result };
+    }
+    const key = fingerprint(organizationId, idempotencyKey);
+    if (
+      this.attempts.has(paymentIntentId) ||
+      this.authorizationKeys.has(key) ||
+      this.states.has(providerReference)
+    ) {
+      throw RastaError.internal('Authorization attempt mismatch');
     }
 
-    const reference = this.reference(request.paymentIntentId, request.instrument);
-    const failure = directive(request.instrument, 'fail');
-
-    if (failure) {
-      this.states.set(reference, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: reference,
-        failureCode: failure,
-        simulated: true,
-      };
-    }
-
-    this.states.set(reference, 'AUTHORIZED');
-    return { outcome: 'AUTHORIZED', providerReference: reference, simulated: true };
+    const result: AuthorizeResult = failureCode
+      ? { outcome: 'FAILED', providerReference, failureCode, simulated: true }
+      : { outcome: 'AUTHORIZED', providerReference, simulated: true };
+    this.authorizationKeys.add(key);
+    this.attempts.set(paymentIntentId, {
+      captureHash: terms,
+      authorization: { requestHash, result },
+    });
+    this.states.set(providerReference, { status: result.outcome });
+    return { ...result };
   }
 
-  async capture(request: CaptureRequest): Promise<CaptureResult> {
+  async capture(input: CaptureRequest): Promise<CaptureResult> {
+    if (!refundTermsSchema.safeParse(input).success || !hasRefundReference(input.idempotencyKey)) {
+      throw RastaError.internal('Capture terms mismatch');
+    }
+    const terms = captureHash(input);
     await this.delay();
+    const request = { ...input };
+    if (!isMockReference(request.paymentIntentId, request.providerReference)) {
+      throw RastaError.internal('Capture terms mismatch');
+    }
+    if (!refundTermsSchema.safeParse(request).success || captureHash(request) !== terms) {
+      throw RastaError.internal('Capture terms mismatch');
+    }
+
+    const attempt = this.attempts.get(request.paymentIntentId);
+    const current = this.states.get(request.providerReference);
+    // A plausible reference alone cannot establish authorization after a restart.
+    if (
+      !current ||
+      attempt?.authorization.result.outcome !== 'AUTHORIZED' ||
+      attempt.captureHash !== terms
+    ) {
+      throw RastaError.internal('Capture terms mismatch');
+    }
 
     // The directive travelled on the authorize call, so it is recovered from
     // the reference the mock issued. Keeping the two calls' behaviour
     // consistent is what lets a test drive a capture failure without having to
     // thread a flag through the domain.
-    const failure = directive(request.providerReference, 'fail-capture');
+    const failure = mockCaptureFailureCode(request.providerReference);
     if (failure) {
-      this.states.set(request.providerReference, 'FAILED');
+      if (current.status === 'AUTHORIZED') {
+        this.states.set(request.providerReference, { status: 'FAILED' });
+      }
       return {
         outcome: 'FAILED',
         providerReference: request.providerReference,
@@ -144,57 +243,67 @@ export class MockPaymentProvider implements PaymentProvider {
       };
     }
 
-    this.states.set(request.providerReference, 'CAPTURED');
+    if (current.status === 'AUTHORIZED') {
+      const { paymentIntentId, amountMinor, currency } = request;
+      this.states.set(request.providerReference, {
+        status: 'CAPTURED',
+        paymentIntentId,
+        amountMinor,
+        currency,
+        refunds: new Map(),
+      });
+    } else if (!matchesCapture(current, request)) {
+      throw RastaError.internal('Capture terms mismatch');
+    }
+
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
   /**
    * Refunds, deduplicated by idempotency key as a real provider would.
    *
-   * A repeated call with the same key and reference answers what the first
+   * A repeated call with the same key and full capture terms answers what the first
    * one answered and changes nothing, so a retry is safe and a second call is
    * still observable to a test. A refund under a *different* key of a
    * reference already refunded is refused as `ALREADY_REFUNDED`: money goes
    * back once (ADR-064).
    */
-  async refund(request: RefundRequest): Promise<RefundResult> {
+  async refund(input: RefundRequest): Promise<RefundResult> {
+    const attempt = refundAttempt(input);
     await this.delay();
+    if (!isMockReference(attempt.paymentIntentId, attempt.providerReference)) {
+      throw RastaError.internal('Refund attempt mismatch');
+    }
 
-    const dedupeKey = `${request.providerReference}\u0000${request.idempotencyKey}`;
-    const replayed = this.refunds.get(dedupeKey);
-    if (replayed) return replayed;
+    // Missing or conflicting evidence must leave the hold unresolved. A
+    // definitive decline would release it, even after a lost refund reply.
+    const payment = this.states.get(attempt.providerReference);
+    // A second key may only record a duplicate refusal after a proven refund.
+    // ALREADY_REFUNDED is never evidence for releasing the hold.
+    if (
+      !matchesCapture(payment, attempt) ||
+      !hasRefundReference(attempt.idempotencyKey) ||
+      (payment.status !== 'REFUNDED' && !this.matchesRefundKey(attempt))
+    ) {
+      throw RastaError.internal('Refund attempt mismatch');
+    }
+    const replayed = payment.refunds.get(attempt.idempotencyKey);
+    if (replayed) return { ...replayed };
 
-    if (directive(request.providerReference, 'hang-refund')) {
+    const terms = mockRefundTerms(attempt.providerReference);
+    if (terms.hangs) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
     }
 
-    const failure = directive(request.providerReference, 'fail-refund');
-    let result: RefundResult;
-    if (failure) {
-      result = {
-        outcome: 'FAILED',
-        providerReference: request.providerReference,
-        failureCode: failure,
-        simulated: true,
-      };
-    } else if (this.states.get(request.providerReference) === 'REFUNDED') {
-      result = {
-        outcome: 'FAILED',
-        providerReference: request.providerReference,
-        failureCode: ALREADY_REFUNDED,
-        simulated: true,
-      };
-    } else {
-      this.states.set(request.providerReference, 'REFUNDED');
-      result = {
-        outcome: 'REFUNDED',
-        providerReference: request.providerReference,
-        simulated: true,
-      };
-    }
-    this.refunds.set(dedupeKey, result);
-    if (directive(request.providerReference, 'lose-refund')) {
+    const failureCode =
+      terms.failureCode ?? (payment.status === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
+    const result: RefundResult = failureCode
+      ? { ...attempt, outcome: 'FAILED', failureCode, simulated: true }
+      : { ...attempt, outcome: 'REFUNDED', simulated: true };
+    if (result.outcome === 'REFUNDED') payment.status = 'REFUNDED';
+    payment.refunds.set(attempt.idempotencyKey, { ...result });
+    if (terms.losesReply) {
       throw new Error('simulated lost provider response');
     }
     return result;
@@ -207,47 +316,51 @@ export class MockPaymentProvider implements PaymentProvider {
    * it has no record of is `UNKNOWN`, never `NOT_FOUND`: see
    * {@link authoritativeAbsence}.
    */
-  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
+  async getRefundStatus(input: RefundStatusQuery): Promise<RefundStatusResult> {
+    const query = refundAttempt(input);
     await this.delay();
-    const known = this.refunds.get(`${query.providerReference}\u0000${query.idempotencyKey}`);
-    if (known?.outcome === 'REFUNDED') {
-      return { refund: 'REFUNDED', authoritative: true, simulated: true };
+    const payment = this.states.get(query.providerReference);
+    const result = matchesCapture(payment, query)
+      ? payment.refunds.get(query.idempotencyKey)
+      : undefined;
+    if (!result) {
+      const unknown = { refund: 'UNKNOWN', authoritative: false, simulated: true } as const;
+      // Only identify a query we can bind to our own capture and original key.
+      return matchesCapture(payment, query) && this.matchesRefundKey(query)
+        ? { ...query, ...unknown }
+        : unknown;
     }
-    if (known) {
-      return {
-        refund: 'DECLINED',
-        authoritative: true,
-        ...(known.failureCode ? { failureCode: known.failureCode } : {}),
-        simulated: true,
-      };
+    const attempt = refundAttempt(result);
+    if (result.outcome === 'REFUNDED') {
+      return { ...attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
     }
-    return { refund: 'UNKNOWN', authoritative: false, simulated: true };
+    return {
+      ...attempt,
+      refund: 'DECLINED',
+      authoritative: true,
+      ...(result.failureCode ? { failureCode: result.failureCode } : {}),
+      simulated: true,
+    };
+  }
+
+  private matchesRefundKey(query: RefundStatusQuery): boolean {
+    const { idempotencyKey } = query;
+    if (!hasRefundReference(idempotencyKey)) return false;
+    const suffix = [':refund', ':uncredited'].find((ending) => idempotencyKey.endsWith(ending));
+    if (!suffix) return false;
+    const original = this.attempts.get(query.paymentIntentId);
+    return (
+      original?.captureHash ===
+      captureHash({
+        ...query,
+        idempotencyKey: idempotencyKey.slice(0, -suffix.length),
+      })
+    );
   }
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {
     await this.delay();
-    return this.states.get(providerReference) ?? 'UNKNOWN';
-  }
-
-  /**
-   * A reference that carries the intent id and any capture/refund directive.
-   *
-   * Encoding the directive into the reference is what makes a capture or
-   * refund failure reachable: `capture` and `refund` are called with the
-   * reference, not with the original instrument, and a real provider's
-   * reference is opaque anyway. The refund one is only reachable this way — a
-   * refund runs later, from the reference stored on the intent. Until global
-   * audit L7-20 the directive was dropped here, so a `fail-refund:` top-up
-   * refunded normally and the refusal path was untestable from the API.
-   */
-  private reference(paymentIntentId: string, instrument: string | undefined): string {
-    const carried = CARRIED_DIRECTIVES.flatMap((prefix) => {
-      const code = directive(instrument, prefix);
-      return code === undefined ? [] : [`${prefix}:${code}`];
-    });
-    return carried.length === 0
-      ? `mock_${paymentIntentId}`
-      : mockReferenceWithDirective(paymentIntentId, carried.join(','));
+    return this.states.get(providerReference)?.status ?? 'UNKNOWN';
   }
 
   private async delay(): Promise<void> {
@@ -262,6 +375,65 @@ export class MockPaymentProvider implements PaymentProvider {
  * and a code may itself contain underscores.
  */
 const CARRIED_DIRECTIVES = ['fail-capture', 'fail-refund', 'lose-refund', 'hang-refund'] as const;
+
+/** Capture is determined by the canonical reference issued at authorization. */
+export function mockCaptureFailureCode(providerReference: string): string | undefined {
+  return directive(providerReference, 'fail-capture');
+}
+
+/** A hang precedes execution. A lost reply follows storage of the outcome. */
+export function mockRefundTerms(providerReference: string): {
+  hangs: boolean;
+  failureCode: string | undefined;
+  losesReply: boolean;
+} {
+  return {
+    hangs: directive(providerReference, 'hang-refund') !== undefined,
+    failureCode: directive(providerReference, 'fail-refund'),
+    losesReply: directive(providerReference, 'lose-refund') !== undefined,
+  };
+}
+
+/**
+ * Canonical mock reference for both issuance and independent reply checks.
+ * Only closed-set capture/refund directives travel to later calls. If even
+ * one directive is unsupported, decline with a plain reference so no caller
+ * text can enter the stored reference, failure reason, event or log (S-09).
+ */
+export function mockAuthorizationTerms(
+  paymentIntentId: string,
+  instrument?: string,
+): { providerReference: string; failureCode?: string } {
+  const plain = `mock_${paymentIntentId}`;
+  const failureCode = directive(instrument, 'fail');
+  const carried: string[] = [];
+  if (failureCode === UNSUPPORTED) return { providerReference: plain, failureCode };
+  for (const prefix of CARRIED_DIRECTIVES) {
+    const code = directive(instrument, prefix);
+    if (code === UNSUPPORTED) return { providerReference: plain, failureCode: code };
+    if (code !== undefined) carried.push(`${prefix}:${code}`);
+  }
+  const providerReference =
+    carried.length === 0 ? plain : mockReferenceWithDirective(paymentIntentId, carried.join(','));
+  return { providerReference, failureCode };
+}
+
+// Refunds have no original instrument. Round-trip only the suffix through
+// the issuer so arbitrary text, repeated directives and partial IDs fail closed.
+export function isMockReference(
+  paymentIntentId: string,
+  reference: string | null,
+): reference is string {
+  if (!paymentIntentId || typeof reference !== 'string') return false;
+  const plain = mockAuthorizationTerms(paymentIntentId).providerReference;
+  if (reference === plain) return true;
+  const prefix = plain + '_';
+  return (
+    reference.startsWith(prefix) &&
+    mockAuthorizationTerms(paymentIntentId, reference.slice(prefix.length)).providerReference ===
+      reference
+  );
+}
 
 /**
  * Reads `<prefix>:<CODE>` out of a directive string.

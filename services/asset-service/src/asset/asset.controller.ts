@@ -1,13 +1,62 @@
-import { Controller, Get, Headers, HttpCode, Param, Patch, Post } from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles } from '@rasta/nest-common';
+import {
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Optional,
+  Param,
+  Patch,
+  Post,
+  UseInterceptors,
+} from '@nestjs/common';
+import {
+  ApiCreatedResponse,
+  ApiHeader,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+import {
+  insurancePolicyReceiptSchema,
+  type InsurancePolicyReceipt,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import {
+  INSURANCE_QUOTE_ROLES,
+  insuranceQuoteQuerySchema,
+  insuranceQuoteResponseSchema,
+  type InsuranceQuoteQuery,
+  type InsuranceQuoteResponse,
+} from '../insurance/insurance-quotes';
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
+import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
-import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
-import { InsuranceService } from '../insurance/insurance.service';
-import { ClaimService } from '../insurance/claim.service';
+import { ProvinceAssetInterceptor } from './province-asset.interceptor';
+import {
+  ATTACH_DOCUMENT_ENDPOINT,
+  CREATE_ASSET_ENDPOINT,
+  CREATED_STATUS,
+  IdempotencyStore,
+  RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
+  SUBMIT_CLAIM_ENDPOINT,
+  requiredIdempotencyKey,
+} from './idempotency';
+import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
+import { insuranceSimulationQuerySchema } from '../insurance/new-sale-issuance';
+import {
+  InsuranceSimulations,
+  simulationRequestSchema,
+  simulationResponseSchema,
+  type SimulationRequest,
+  type SimulationResponse,
+} from '../insurance/renewal-issuance';
+import { ClaimService, type ClaimReceipt } from '../insurance/claim.service';
 import {
   activateAssetSchema,
+  assetIdSchema,
   attachClaimDocumentSchema,
   attachDocumentSchema,
   changeStatusSchema,
@@ -32,7 +81,7 @@ import {
   type AssetView,
   type AttachedDocumentView,
   type InspectionView,
-  type InsurancePolicyView,
+  type InsuranceClaimView,
   type CreateAssetDto,
   type CreateInspectionDto,
   type CreatePolicyDto,
@@ -49,13 +98,14 @@ import {
   type UpdateAssetDto,
 } from './dto';
 
-/** The route template an Idempotency-Key is stored under (#169). */
-export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
-/** Likewise for the two records an asset takes (EXP-002 slice 6); the asset id is part of what is hashed. */
-export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
-export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
-/** And the document reference an asset takes (EXP-002 slice 7). */
-export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
+/** Route templates for Idempotency-Key storage. Record requests also hash the asset id. */
+export {
+  ATTACH_DOCUMENT_ENDPOINT,
+  CREATE_ASSET_ENDPOINT,
+  RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
+  SUBMIT_CLAIM_ENDPOINT,
+};
 
 const IDEMPOTENCY_KEY_HEADER = {
   name: 'Idempotency-Key',
@@ -74,8 +124,8 @@ const IDEMPOTENT_RECORD_DESCRIPTION =
   'with a different body, for another asset or from another user answers 409 ' +
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
-  'Retry-After. Returns 404 for an asset in another organization — never 403 — and a ' +
-  'replay answers the same 404 once the asset has been transferred to another organization.';
+  'Retry-After. Missing or transferred assets return 404 before key lookup and on replay. ' +
+  'A missing or invalid response binding returns 503.';
 
 const IDEMPOTENT_ATTACH_DESCRIPTION =
   'Requires an `Idempotency-Key` (#169): without one, or with one outside 8 to 255 ' +
@@ -85,8 +135,9 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
   'key with a different body, for another asset or from another user answers 409 ' +
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
-  'Retry-After. Returns 404 for an asset in another organization — never 403 — and a ' +
-  'replay answers the same 404 once the asset has been transferred to another organization.';
+  'Retry-After. Asset and document access are checked before key lookup and again on ' +
+  'replay (404 if inaccessible). An unavailable document service or an unverifiable ' +
+  'completed reference (including a legacy key without a response binding) returns 503.';
 
 /**
  * HTTP surface for assets.
@@ -101,14 +152,20 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
  * machine is in the workshop.
  */
 @ApiTags('assets')
+@UseInterceptors(ProvinceAssetInterceptor)
 @Controller({ path: 'assets', version: '1' })
 export class AssetController {
+  private readonly simulations: InsuranceSimulations;
+
   constructor(
     private readonly assets: AssetService,
     private readonly insurance: InsuranceService,
     private readonly claims: ClaimService,
     private readonly idempotency: IdempotencyStore,
-  ) {}
+    @Optional() repository?: AssetRepository,
+  ) {
+    this.simulations = new InsuranceSimulations(insurance, repository);
+  }
 
   // ---- Reads --------------------------------------------------------------
 
@@ -144,9 +201,60 @@ export class AssetController {
     return this.assets.timeline(id, query);
   }
 
+  @Get(':id/insurance-quotes')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
+    description:
+      'For new sales, includeOverlap=true adds coverageOverlap=true when active coverage of the same type and ownership generation overlaps the sample. This warning leaves offers available. With renewalPolicyId instead, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. With bindOwnership=true a renewal quote includes an opaque ownershipBinding for fixture confirmation. Ineligible or overlapping renewals return 422. No issuance, renewal or payment.',
+  })
+  @ApiOkResponse({ schema: toJsonSchema(insuranceQuoteResponseSchema) as SchemaObject })
+  insuranceQuotes(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @ValidatedQuery(insuranceQuoteQuerySchema) query: InsuranceQuoteQuery,
+  ): Promise<InsuranceQuoteResponse> {
+    return this.insurance.compareQuotes(
+      id,
+      query.renewalPolicyId,
+      undefined,
+      query.includeOverlap === 'true',
+      query.bindOwnership === 'true',
+    );
+  }
+
+  @Post(':id/insurance-simulations')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiHeader(IDEMPOTENCY_KEY_HEADER)
+  @ApiOperation({
+    summary: 'Simulate a reviewed offer or check renewal status using fixtures only',
+    description:
+      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. For renewal include renewalPolicyId, operation RENEWAL_SIMULATION and the reviewed ownershipBinding with receipt BOUND_V1. Renewal proofs additionally bind the policy and ownershipBinding. Legacy generation-based commands omit receipt. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
+  })
+  @ApiOkResponse({
+    schema: simulationResponseSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
+  })
+  simulateInsurance(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @Headers('idempotency-key') key: string | undefined,
+    @ValidatedBody(simulationRequestSchema) body: SimulationRequest,
+    @ValidatedQuery(insuranceSimulationQuerySchema) _query: Record<string, never>,
+    @Headers('authorization') authorization?: string,
+  ): Promise<SimulationResponse> {
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    return this.simulations.run(id, requiredIdempotencyKey(key), body, token);
+  }
+
   @Get(':id/insurance-policies')
-  @ApiOperation({ summary: 'Insurance policies on this asset' })
-  policies(@Param('id') id: string) {
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Insurance policies on this asset',
+    description:
+      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only MISMATCH includes mismatchedFields, a nonempty list of distinct field names (policyNumber, insurerName, coverage). Reference values are never returned. Recorded status is independent. renewalEligible gates the preview. Within comparison scope, renewalOpensAt is the UTC start of the warning period clipped to the policy start for unexpired active third-party coverage. Blocked previews include renewalUnavailableReason (NOT_STARTED, TOO_EARLY, EXPIRED, INACTIVE, UNSUPPORTED_COVERAGE or OVERLAP). On OVERLAP, optional renewalBlockingPolicyIds references active overlapping policies in this list only when both records belong to the current ownership generation. Transferred coverage can still block renewal without a reference.',
+  })
+  policies(@Param('id') id: string): ReturnType<InsuranceService['listPolicies']> {
     return this.insurance.listPolicies(id);
   }
 
@@ -183,7 +291,7 @@ export class AssetController {
       'that arrives while the first is still being processed waits for its answer, and past ' +
       'a few seconds answers 409 CONFLICT with Retry-After. A replay of a registration whose ' +
       'asset has since been transferred to another organization answers 404, as for an asset ' +
-      'that does not exist.',
+      'that does not exist. An unverifiable registration snapshot answers 503 without registering again.',
   })
   @ApiHeader({
     name: 'Idempotency-Key',
@@ -201,10 +309,9 @@ export class AssetController {
       CREATE_ASSET_ENDPOINT,
       key,
       dto,
-      201,
+      CREATED_STATUS,
       (fence) => this.assets.create(dto, fence),
-      // The machine registered may have been transferred away since.
-      (stored) => this.assets.assertVisible(stored.id),
+      (stored, binding) => this.assets.replayRegistration(key, dto, stored, binding),
     );
     return result;
   }
@@ -312,6 +419,7 @@ export class AssetController {
     @ValidatedBody(attachDocumentSchema) dto: AttachDocumentDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<AttachedDocumentView> {
+    await this.assets.checkAttachmentAccess(id, dto);
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<AttachedDocumentView>(
       ATTACH_DOCUMENT_ENDPOINT,
@@ -319,10 +427,9 @@ export class AssetController {
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's reference.
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.assets.attachDocument(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      (stored, binding) => this.assets.replayAttachment(id, dto, key, stored, binding),
     );
     return result;
   }
@@ -331,27 +438,37 @@ export class AssetController {
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Record an insurance policy',
-    description: IDEMPOTENT_RECORD_DESCRIPTION,
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} Creation and replay return 403 unless insurance is enabled in the province profile. If supplied, documentId must reference a registered INSURANCE_POLICY document. A missing or different class returns NOT_FOUND. A policy that fails verification against its committed row returns 500.`,
+  })
+  @ApiCreatedResponse({
+    description:
+      'Creation and replay return receiptProof, a 43-character base64url HMAC-SHA256 of the policy terms, tenant, asset and Idempotency-Key using the current bearer credential.',
+    schema: toJsonSchema(insurancePolicyReceiptSchema) as SchemaObject,
   })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
   async recordPolicy(
     @Param('id') id: string,
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<InsurancePolicyView> {
+    @Headers('authorization') authorization?: string,
+  ): Promise<InsurancePolicyReceipt> {
+    // AuthGuard already verified the bearer. Keep it outside the claim and transaction.
+    this.insurance.assertInsuranceEnabled();
+    await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
-    const { result } = await this.idempotency.execute<InsurancePolicyView>(
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated('Missing bearer token');
+    const { result } = await this.idempotency.execute<RecordedPolicy>(
       RECORD_POLICY_ENDPOINT,
       key,
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's policy.
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.insurance.recordPolicy(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      (stored, binding) => this.insurance.replayPolicy(id, dto, stored, key, binding),
     );
-    return result;
+    return this.insurance.signPolicyReceipt(id, key, dto, result, token);
   }
 
   @Post(':id/inspections')
@@ -366,15 +483,15 @@ export class AssetController {
     @ValidatedBody(createInspectionSchema) dto: CreateInspectionDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<InspectionView> {
+    await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<InspectionView>(
       RECORD_INSPECTION_ENDPOINT,
       key,
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.insurance.recordInspection(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      (stored, binding) => this.insurance.replayInspection(id, dto, stored, key, binding),
     );
     return result;
   }
@@ -390,9 +507,27 @@ export class AssetController {
 
   @Post(':id/insurance-claims')
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
-  @ApiOperation({ summary: 'File a claim against one of this asset’s policies' })
-  submitClaim(@Param('id') id: string, @ValidatedBody(submitClaimSchema) dto: SubmitClaimDto) {
-    return this.claims.submitClaim(id, dto);
+  @ApiOperation({
+    summary: 'File a claim against one of this asset’s policies',
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} Creation and replay require insurance to be enabled (403). Replay returns the original SUBMITTED view.`,
+  })
+  @ApiHeader(IDEMPOTENCY_KEY_HEADER)
+  async submitClaim(
+    @Param('id') id: string,
+    @ValidatedBody(submitClaimSchema) dto: SubmitClaimDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ): Promise<InsuranceClaimView> {
+    await this.claims.checkSubmissionAccess(id);
+    const key = requiredIdempotencyKey(idempotencyKey);
+    const { result } = await this.idempotency.execute<ClaimReceipt>(
+      SUBMIT_CLAIM_ENDPOINT,
+      key,
+      { assetId: id, ...dto },
+      CREATED_STATUS,
+      (fence) => this.claims.submitClaim(id, dto, fence),
+      (stored, binding) => this.claims.replaySubmission(id, dto, stored, key, binding),
+    );
+    return this.claims.submissionView(id, dto, result);
   }
 
   @Post(':id/insurance-claims/:claimId/documents')

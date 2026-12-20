@@ -1,0 +1,183 @@
+import { fetchAssets, type ReadResult } from '@/server/assets';
+import { fetchWarehouses } from '@/server/inventory';
+import { searchProducts } from '@/server/marketplace';
+import { fetchOrders } from '@/server/orders';
+import { pageHref } from '@/server/page-context';
+import { canPlaceOrder } from '@/server/place-order';
+import { hasSellerRole } from '@/server/portal-nav';
+import { fetchProjects } from '@/server/projects';
+import { OVERSIGHT_ROLE } from '@/server/roles-guard';
+import type { WebSession } from '@/server/session';
+import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
+
+import type { RecordSearchGroup, SearchEntry } from './match';
+
+export const SEARCH_RECORDS_PER_SOURCE = 20;
+const SEARCH_SOURCE_DEADLINE_MS = 1200;
+const BUYER_QUERY = { role: 'BUYER' } as const;
+const SUPPLIER_QUERY = { role: 'SUPPLIER' } as const;
+
+export interface SearchRecordCoverage {
+  readonly group: RecordSearchGroup;
+  readonly label: string;
+  readonly href: string;
+  readonly state: 'READY' | 'UNAVAILABLE';
+  readonly count: number;
+  readonly limited: boolean;
+}
+
+interface SourcePage<T> {
+  readonly items: readonly T[];
+  readonly hasMore?: boolean;
+  readonly nextCursor?: string | null;
+}
+
+interface SourceResult {
+  readonly entries: SearchEntry[];
+  readonly coverage: SearchRecordCoverage | null;
+}
+
+/**
+ * Each source gets the same independent deadline. Search still responds with
+ * the pages and records that loaded when another upstream is slow or fails.
+ */
+export async function readWithinSearchDeadline<T>(request: Promise<T>): Promise<T | null> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<null>((resolve) => {
+      timeout = setTimeout(() => resolve(null), SEARCH_SOURCE_DEADLINE_MS);
+    });
+    return await Promise.race([request, deadline]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function readSource<T extends { readonly id: string }>(
+  group: RecordSearchGroup,
+  label: string,
+  href: string,
+  request: Promise<ReadResult<SourcePage<T>>>,
+  toEntry: (item: T) => { title: string; identifier: string; href: string },
+): Promise<SourceResult> {
+  const result = await readWithinSearchDeadline(request);
+  if (result?.kind === 'FORBIDDEN') return { entries: [], coverage: null };
+  if (result?.kind !== 'OK') {
+    return {
+      entries: [],
+      coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false },
+    };
+  }
+
+  const entries = result.data.items.slice(0, SEARCH_RECORDS_PER_SOURCE).map((item): SearchEntry => {
+    const entry = toEntry(item);
+    return { ...entry, id: group + ':' + item.id, group };
+  });
+  return {
+    entries,
+    coverage: {
+      group,
+      label,
+      href,
+      state: 'READY',
+      count: entries.length,
+      limited:
+        result.data.hasMore === true ||
+        Boolean(result.data.nextCursor) ||
+        result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
+    },
+  };
+}
+
+/** Every operational reader keeps the credential pinned to the active tenant. */
+export function readOperationalSearchSources(
+  session: WebSession,
+  visibleLinks: ReadonlySet<string>,
+): Promise<SourceResult>[] {
+  if (actingOrganizationId(session) === null) return [];
+  const reads: Promise<SourceResult>[] = [];
+  if (visibleLinks.has('/marketplace')) {
+    reads.push(
+      readSource(
+        'product',
+        'کالاها و خدمات',
+        '/marketplace',
+        searchProducts(session),
+        ({ id, name, sku }) => ({
+          title: name,
+          identifier: sku,
+          href: '/marketplace/' + encodeURIComponent(id),
+        }),
+      ),
+    );
+  }
+  if (visibleLinks.has('/orders')) {
+    const roles = sessionRoles(session) ?? [];
+    if (canPlaceOrder(roles)) {
+      reads.push(
+        readSource(
+          'order',
+          'سفارش‌های خرید',
+          '/orders',
+          fetchOrders(session, BUYER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش خرید',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
+          }),
+        ),
+      );
+    }
+    if (!roles.includes(OVERSIGHT_ROLE) && hasSellerRole(roles)) {
+      reads.push(
+        readSource(
+          'supplierOrder',
+          'سفارش‌های دریافتی',
+          pageHref(session, '/orders', SUPPLIER_QUERY),
+          fetchOrders(session, SUPPLIER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش دریافتی',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
+          }),
+        ),
+      );
+    }
+  }
+  if (visibleLinks.has('/assets')) {
+    reads.push(
+      readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
+        title: name,
+        identifier: id,
+        href: '/assets/' + encodeURIComponent(id),
+      })),
+    );
+  }
+  if (visibleLinks.has('/projects')) {
+    reads.push(
+      readSource('project', 'پروژه‌ها', '/projects', fetchProjects(session), ({ id, title }) => ({
+        title,
+        identifier: id,
+        href: '/projects/' + encodeURIComponent(id),
+      })),
+    );
+  }
+  if (visibleLinks.has('/inventory')) {
+    reads.push(
+      readSource(
+        'warehouse',
+        'انبارها',
+        '/inventory',
+        fetchWarehouses(session),
+        ({ id, name }) => ({
+          title: name,
+          identifier: id,
+          href: pageHref(session, '/inventory', { warehouse: id }),
+        }),
+      ),
+    );
+  }
+  return reads;
+}

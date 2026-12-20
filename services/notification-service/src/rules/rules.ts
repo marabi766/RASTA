@@ -1,3 +1,4 @@
+import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import type { ContextData } from './context-sanitiser';
@@ -33,12 +34,6 @@ export const SOURCE_TOPICS = {
   insurance: 'rasta.insurance.v1',
   maintenance: 'rasta.maintenance.v1',
 } as const;
-
-/** Every topic the dispatcher group subscribes to. */
-export const SUBSCRIBED_TOPICS: readonly string[] = [
-  SOURCE_TOPICS.insurance,
-  SOURCE_TOPICS.maintenance,
-];
 
 export type Severity = 'INFO' | 'WARNING' | 'CRITICAL';
 export type Classification = 'ROUTINE' | 'MANDATORY';
@@ -246,7 +241,7 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
   template: maintenanceDueTemplate,
 };
 
-/** Every rule NTF-001 consumes, keyed by event name. */
+/** Complete catalogue for historical lookups. Intake uses the deployment selection. */
 export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   string,
   NotificationRule
@@ -256,12 +251,32 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
 ]);
 
+export type ActiveRules = ReadonlyMap<string, NotificationRule>;
+
+export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
+  // Inspection notices share the insurance topic, independently of policy coverage.
+  return new Map(
+    [...RULES_BY_EVENT].filter(
+      ([event]) =>
+        event === INSPECTION_EXPIRING_RULE.eventName ||
+        (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
+    ),
+  );
+}
+
+export function subscribedTopics(rules: ActiveRules): string[] {
+  return [...new Set(Array.from(rules.values(), (rule) => rule.topic))];
+}
+
 export const RULES_BY_KEY: ReadonlyMap<string, NotificationRule> = new Map(
   [...RULES_BY_EVENT.values()].map((rule) => [rule.ruleKey, rule]),
 );
 
-export function ruleForEvent(eventName: string): NotificationRule | undefined {
-  return RULES_BY_EVENT.get(eventName);
+export function ruleForEvent(
+  eventName: string,
+  rules: ActiveRules = rulesForProfile(),
+): NotificationRule | undefined {
+  return rules.get(eventName);
 }
 
 export function ruleForKey(ruleKey: string): NotificationRule | undefined {

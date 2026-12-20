@@ -1,12 +1,14 @@
-import { portalNavFor } from '@/app/nav';
+import { portalNavFor, type PortalItem } from '@/app/nav';
 import { canReadSettlements } from '@/app/portal-nav';
-import type { SidebarItem } from '@/ui';
 
+import { contextTagFor } from './context-tag';
+import { discoveryCapabilities } from './discovery-capabilities';
 import { webServerEnv, type WebServerEnv } from './env';
-import { canUseDemands } from './demand-commands';
+import { inventoryReadAccess } from './inventory-access';
+import { provincePageEnabled } from './province';
 import { canReadReturns } from './returns';
 import type { WebSession } from './session';
-import { sessionRoles } from './session-organization';
+import { sessionAuthority } from './session-organization';
 
 /**
  * Which navigation a signed-in person is shown.
@@ -140,22 +142,13 @@ export function canReadContracts(
   return sides.employer || sides.contractor;
 }
 
-/**
- * Whether inventory-service would let these roles read, so the Inventory link
- * is worth drawing. Unlike projects, `SYSTEM_ADMIN` is not admitted: the
- * service refuses the platform administrator, and `AUDITOR`, whatever else the
- * person holds. Everyone else needs a configured operator or reader role.
- */
+/** Warehouse readers and independent consignee readers both have an Inventory destination. */
 export function canReadInventory(
   roles: readonly string[],
   settings: Pick<WebServerEnv, 'WEB_INVENTORY_ROLES' | 'WEB_INVENTORY_READER_ROLES'>,
 ): boolean {
-  if (roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) return false;
-  return roles.some(
-    (role) =>
-      settings.WEB_INVENTORY_ROLES.includes(role) ||
-      settings.WEB_INVENTORY_READER_ROLES.includes(role),
-  );
+  const access = inventoryReadAccess(roles, settings);
+  return access.origin || access.consignee;
 }
 
 /**
@@ -192,9 +185,16 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
   return roles.some((role) => SUPPLIER_DIRECTORY_ROLES.includes(role));
 }
 
+// Keep seller visibility aligned with sellerOrganization in seller-offers.ts.
+const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
+
+export function hasSellerRole(roles: readonly string[]): boolean {
+  return roles.some((role) => SELLER_ROLES.has(role));
+}
+
 /**
  * The navigation for a person, from the roles their access token carries for
- * the organization the session is pinned to (`sessionRoles`): the set the backend services
+ * the organization the session is pinned to (`sessionAuthority`): the set the backend services
  * act on (`rolesForRequest`). Not `/v1/users/me`, whose membership rows run
  * ahead of the token until it is refreshed — a role removed there still works
  * and a role added is still refused, and a link drawn from the rows would
@@ -205,18 +205,30 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
  */
 export function portalNavForSession(
   session: Pick<WebSession, 'accessToken' | 'organizationId'>,
-): readonly SidebarItem[] {
-  const read = sessionRoles(session);
+): readonly PortalItem[] {
+  const authority = sessionAuthority(session);
+  const read = authority?.roles ?? null;
   const roles = read ?? [];
   const env = webServerEnv();
+  const inventory = inventoryReadAccess(roles, env);
+  const discovery = discoveryCapabilities(authority);
+  const hasDiscovery =
+    discovery.canReadDemands || discovery.canReadBuyerRfqs || discovery.canReadSupplierInvitations;
+  const organization = authority?.organizationId;
   return portalNavFor({
     canReadProjects: canReadProjects(roles, env),
     canReadTenders: canReadTenders(roles, env),
     canReadContracts: canReadContracts(roles, env),
     canReadSettlements: canReadSettlements(read),
-    canReadInventory: canReadInventory(roles, env),
+    canReadInventory: inventory.origin,
+    canReadIncomingShipments: inventory.consignee,
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
-    canReadDemands: canUseDemands(read, env),
-  });
+    canManageSellerOffers:
+      Boolean(organization) && !roles.includes('AUDITOR') && hasSellerRole(roles),
+    ...discovery,
+    ...(process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && organization && hasDiscovery
+      ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) }
+      : {}),
+  }).filter((item) => provincePageEnabled(item.href));
 }

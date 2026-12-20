@@ -95,8 +95,11 @@ describe('documents on an insurance claim (Q-128)', () => {
     await prisma.onModuleInit();
     repository = new AssetRepository(prisma);
     assets = new AssetService(repository, undefined, clearingOwners(), documents);
-    insurance = new InsuranceService(repository, assets, 30);
-    claims = new ClaimService(repository, assets, {
+    insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'test',
+      modules: ['insurance'],
+    });
+    claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
@@ -194,7 +197,8 @@ describe('documents on an insurance claim (Q-128)', () => {
         deletedAt: new Date().toISOString(),
       },
     });
-    const removal = () => new DocumentRemovalConsumer(null, repository, assets, documents);
+    const removal = () =>
+      new DocumentRemovalConsumer(null, repository, assets, documents, insurance.insuranceEnabled);
     const consume = (organizationId: string, event: ReturnType<typeof deletion>) =>
       asActor({ organizationId }, () => removal().handle(event));
 

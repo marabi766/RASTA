@@ -1,5 +1,6 @@
 import { All, Controller, Inject, MethodNotAllowedException, Req, Res } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
+import { provinceApiModule, type ProvinceProfile } from '@rasta/config';
 import { Public, RastaError, getContext, type AuthenticatedRequest } from '@rasta/nest-common';
 import { authorizationDenialsTotal, normalizeRoute } from '@rasta/observability';
 import type { Request, Response } from 'express';
@@ -9,13 +10,14 @@ import {
   ProxyService,
   type ProxyResponse,
 } from './proxy.service';
+import { assetProjection } from './province-assets';
 import { RateLimiter } from './rate-limiter';
 import { isSafeMethod, rateLimitFor } from './rate-limit-rule';
 import { resolveRoute, type RouteRule } from '../config/routes';
 import { assertCanonicalPath, assertNoFragment } from '../http/canonical-path';
 import { SERVICE_NAME, type GatewayEnv } from '../config/env';
 import { RevocationGate } from '../revocation/revocation-gate';
-import { GATEWAY_ENV } from '../tokens';
+import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 
 /**
  * The single catch-all route.
@@ -31,7 +33,8 @@ import { GATEWAY_ENV } from '../tokens';
  *   4. rate limit        before doing real work, so a flood is cheap to refuse
  *   5. idempotency key   before forwarding, so a missing key never charges
  *   6. coarse role check a cheap filter, NOT the authorization decision
- *   7. forward           prepared first: a request that cannot be sent is the
+ *   7. province profile disabled modules also refuse retries before dispatch
+ *   8. forward           prepared first: a request that cannot be sent is the
  *                        caller's 4xx, never held against the service. Then
  *                        admitted by the service's circuit breaker; refused
  *                        here never takes its HALF_OPEN probe slot
@@ -48,6 +51,7 @@ export class GatewayController {
     private readonly rateLimiter: RateLimiter,
     @Inject(GATEWAY_ENV) private readonly env: GatewayEnv,
     private readonly revocation: RevocationGate,
+    @Inject(PROVINCE_PROFILE) private readonly profile: ProvinceProfile,
   ) {}
 
   @All('v1/*path')
@@ -78,6 +82,13 @@ export class GatewayController {
     await this.enforceRateLimit(request, route, path, response);
     this.enforceIdempotencyKey(request, route);
     this.enforceRouteRoles(request, route, context.roles);
+    const required = provinceApiModule(request.path);
+    if (required && !this.profile.modules.includes(required)) {
+      throw RastaError.forbidden('This operation is disabled for this deployment');
+    }
+
+    const query = this.queryString(request);
+    const project = assetProjection(request, this.profile, query);
 
     // The caller's disconnect travels with the request, so a probe whose
     // caller has gone gives its slot back instead of holding it to the deadline.
@@ -88,7 +99,7 @@ export class GatewayController {
         service: route.service,
         method: request.method,
         path: `/v1${path}`,
-        query: this.queryString(request),
+        query,
         headers: request.headers,
         body: request.body,
         signal: cancellation.signal,
@@ -104,6 +115,7 @@ export class GatewayController {
       cancellation.dispose();
     }
 
+    if (project) result = project(result);
     for (const [name, value] of Object.entries(result.headers)) {
       response.setHeader(name, value);
     }

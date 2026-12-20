@@ -39,6 +39,16 @@ export const marketplaceEnvSchema = baseEnvSchema
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
 
+    /** Authoritative supplier standing for direct orders. */
+    SUPPLIER_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3108'),
+    // Placement holds offer locks during this call. Reserve half the transaction for local work.
+    MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(100)
+      .max(Math.floor(PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS / 2))
+      .prefault(2_000),
+
     /** Where the order saga sends its financial commands (ADR-040). */
     ECONOMIC_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3112'),
 
@@ -137,6 +147,9 @@ export const marketplaceEnvSchema = baseEnvSchema
      * `completedAt`; a request is judged against it when it is made, not when it is decided.
      */
     MARKETPLACE_RETURN_WINDOW_DAYS: z.coerce.number().int().min(1).max(730).optional(),
+
+    /** Trusted deployment input. Orders require parts. The return mirror also requires return-shipments. */
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
 
     /**
      * The return mirror (RUN-005 PR 3): consumes inventory-service's `RETURN_SHIPMENT_*` events
@@ -253,6 +266,7 @@ export function brokerConnectionIsAuthenticated(
     !env.KAFKA_ALLOW_PLAINTEXT &&
     env.KAFKA_SSL &&
     kafkaSaslConfigured(env) &&
+    env.SERVICE_NAME === SERVICE_NAME &&
     env.KAFKA_SASL_USERNAME === env.SERVICE_NAME
   );
 }

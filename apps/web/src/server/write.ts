@@ -297,6 +297,8 @@ interface WriteCallBase<S extends z.ZodTypeAny, F extends string> {
   /** What the created resource must look like; everything else is dropped. */
   readonly schema: S;
   readonly mapping: FieldMapping<F>;
+  /** A capture may have happened before a top-up returned a business error. */
+  readonly unresolvedOn422?: boolean;
   /**
    * `POST` unless stated otherwise. An update is a `PATCH` and a status
    * change is often a `POST` sub-resource, so this is a per-call choice
@@ -390,7 +392,7 @@ async function dispatchWrite<S extends z.ZodTypeAny, F extends string>(
     // read after the commit, a 502/503 from a reset after it, a 504
     // (UPSTREAM_TIMEOUT: the gateway forwarded it and gave up waiting). Below
     // this line every answer is a `4xx` carrying a documented code.
-    if (!isProvenRefusal(status, problem?.code)) {
+    if ((status === 422 && call.unresolvedOn422) || !isProvenRefusal(status, problem?.code)) {
       return { kind: 'UNKNOWN_OUTCOME', correlationId };
     }
     if (status === 409 && problem?.code === 'CONFLICT' && error.retryAfterSeconds !== null) {

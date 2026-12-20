@@ -1944,7 +1944,7 @@ test('the Alpine releases the DB must cover are those of every scanned image (ad
     ];
     bases.add(froms.at(-1)[1]);
   }
-  const clamav = /clamav\/clamav:[\w.]+@sha256:[0-9a-f]{64}/.exec(
+  const clamav = /ghcr\.io\/marabi766\/rasta-clamav:[\w.-]+@sha256:[0-9a-f]{64}/.exec(
     workflow.jobs['clamav-signatures'].steps.map((s) => s.run ?? '').join('\n'),
   );
   assert.ok(clamav, 'the ClamAV pin');

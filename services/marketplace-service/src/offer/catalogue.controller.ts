@@ -5,27 +5,45 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Patch,
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiForbiddenResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
-import { IdempotencyStore, requireIdempotencyKey, targeted } from '../shared/idempotency';
+import type { MarketplaceEnv } from '../config/env';
+import { assertPartsEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
+import {
+  IdempotencyStore,
+  projectReplay,
+  requireIdempotencyKey,
+  targeted,
+} from '../shared/idempotency';
 import { CatalogueService } from './catalogue.service';
 import {
+  productReceiptSchema,
+  sellerOfferReceiptSchema,
   createOfferSchema,
   createProductSchema,
+  listOwnOffersQuerySchema,
   searchProductsQuerySchema,
   updateOfferSchema,
   type CreateOfferDto,
   type CreateProductDto,
-  type OfferView,
+  type ListOwnOffersQuery,
+  type SellerOfferView,
+  type OwnOffersPage,
   type ProductView,
   type SearchProductsQuery,
   type UpdateOfferPriceDto,
 } from './dto';
+
+const catalogueForbidden = {
+  description: 'Requires the parts module and an authorized role in the active organization.',
+};
 
 /**
  * Products and search (`docs/06` § Marketplace).
@@ -46,11 +64,13 @@ import {
  * offer it names before the stored body is returned (#253).
  */
 @ApiTags('products')
+@ApiForbiddenResponse(catalogueForbidden)
 @Controller({ path: 'products', version: '1' })
 export class ProductController {
   constructor(
     private readonly catalogue: CatalogueService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
@@ -58,11 +78,15 @@ export class ProductController {
   @ApiOperation({
     summary: 'Search the catalogue',
     description:
-      'Text matching runs on a trigram index. Sorting accepts price and lead time only — ' +
-      'supplier rating lives in supplier-service, which does not exist, and accepting ' +
-      '`RATING` while ordering by something else would be a lie about the result.',
+      'Rank products before limiting by lowest unit price (PRICE_ASC by default or PRICE_DESC) ' +
+      'or shortest lead time (LEAD_TIME_ASC) among published goods from other organizations ' +
+      'with verified current GOODS_SUPPLY eligibility whose minimum fits stock, ' +
+      'the direct order quantity limit and the maximum order amount. ' +
+      'Products and offers unavailable for direct ordering remain visible and come last. ' +
+      'Product ties use ascending ID. Offers follow the selected sort within each availability group.',
   })
   async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.searchProducts(query);
   }
 
@@ -74,6 +98,7 @@ export class ProductController {
       'Visible regardless of which organization catalogued it — the same open read as search.',
   })
   async get(@Param('id') id: string) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.getProduct(id);
   }
 
@@ -81,12 +106,15 @@ export class ProductController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER')
   @ApiOperation({
     summary: 'Offers for one product',
-    description: 'Published offers from every supplier, cheapest first by default.',
+    description:
+      'Published offers from every supplier, with directly orderable goods from other organizations first. ' +
+      'Only verified GOODS_SUPPLY sellers qualify. Each group defaults to cheapest first.',
   })
   async offers(
     @Param('id') productId: string,
     @Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return { items: await this.catalogue.offersFor(productId, query.sort) };
   }
 
@@ -104,6 +132,7 @@ export class ProductController {
     @Body(zodPipe(createProductSchema)) dto: CreateProductDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<ProductView>(
       'POST /v1/products',
@@ -111,7 +140,9 @@ export class ProductController {
       dto,
       201,
       (record) => this.catalogue.createProduct(dto, record),
-      (stored) => this.catalogue.assertProductReplayVisible(stored.id),
+      projectReplay(productReceiptSchema, (receipt, resultId) =>
+        this.catalogue.assertProductReplayVisible(dto, receipt, resultId),
+      ),
     );
   }
 }
@@ -124,21 +155,33 @@ export class ProductController {
  * than 403 so the attempt cannot confirm the offer exists.
  */
 @ApiTags('offers')
+@ApiForbiddenResponse(catalogueForbidden)
 @Controller({ path: 'offers', version: '1' })
 export class OfferController {
   constructor(
     private readonly catalogue: CatalogueService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'List the caller’s own offers',
-    description: 'Every state, including drafts. Scoped to the calling organization.',
+    description:
+      'Offers in the calling organization, descending by ID. Omit status for all states. ' +
+      'LOW_STOCK selects published offers with available quantity below their minimum, including zero, before pagination. ' +
+      'Optional products lists active catalogue entries referenced on this page, keyed by productId. ' +
+      'Optional q (1–200 trimmed characters) searches offers for active products by exact, case-sensitive offer ID ' +
+      'or a case-insensitive literal substring of the product name or SKU. ' +
+      'Pass nextCursor as cursor with the same status and q. Restart when either filter changes. ' +
+      'A null nextCursor ends the list.',
   })
-  async listOwn() {
-    return { items: await this.catalogue.listOwnOffers() };
+  async listOwn(
+    @Query(zodPipe(listOwnOffersQuerySchema)) query: ListOwnOffersQuery,
+  ): Promise<OwnOffersPage> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    return this.catalogue.listOwnOffers(query);
   }
 
   @Post()
@@ -155,41 +198,59 @@ export class OfferController {
   async create(
     @Body(zodPipe(createOfferSchema)) dto: CreateOfferDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<SellerOfferView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run<OfferView>(
+    return this.idempotency.run<SellerOfferView>(
       'POST /v1/offers',
       key,
       dto,
       201,
       (record) => this.catalogue.createOffer(dto, record),
-      (stored) => this.catalogue.assertOfferReplayVisible(stored.id),
+      projectReplay(sellerOfferReceiptSchema, (stored, resultId) =>
+        this.catalogue.assertOfferReplayVisible(stored.id, { dto, receipt: stored, resultId }),
+      ),
     );
   }
 
   @Patch(':id')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
-    summary: 'Reprice or restock an offer',
+    summary: 'Edit an offer or publish a reviewed draft',
     description:
-      'A price change increments the version and writes a history row. Orders already ' +
+      'When setting unitPriceMinor, leadTimeDays or availableQuantity, or requesting ' +
+      'PUBLISHED, send expectedRevision from ' +
+      'your latest seller read. Only a DRAFT can transition to PUBLISHED. Omit status to ' +
+      'edit a published offer. A stale revision or invalid publication transition returns ' +
+      '409 CONFLICT (OFFER_REVISION_STALE). ' +
+      'When setting unitPriceMinor or leadTimeDays, also send expectedVersion from the ' +
+      'seller read. A version mismatch returns 409 CONFLICT (OFFER_VERSION_STALE). ' +
+      'Changing price or delivery increments the version and writes a history row. Orders already ' +
       'placed keep the price they agreed to — a supplier cannot reprice work already sold. ' +
       'Requires an `Idempotency-Key`; the offer id is part of the request, so the same key ' +
-      'on another offer is refused with 409 IDEMPOTENCY_KEY_REUSED.',
+      'on another offer you may edit is refused with 409 IDEMPOTENCY_KEY_REUSED.',
   })
   async update(
     @Param('id') id: string,
     @Body(zodPipe(updateOfferSchema)) dto: UpdateOfferPriceDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<SellerOfferView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run<OfferView>(
+    const authorize = (): Promise<void> => this.catalogue.assertOfferReplayVisible(id);
+    await authorize();
+    return this.idempotency.run<SellerOfferView>(
       'PATCH /v1/offers/:id',
       key,
       targeted(id, dto),
       200,
       (record) => this.catalogue.updateOffer(id, dto, record),
-      () => this.catalogue.assertOfferReplayVisible(id),
+      projectReplay(
+        sellerOfferReceiptSchema,
+        (stored, resultId) =>
+          this.catalogue.assertOfferReplayVisible(id, { dto, receipt: stored, resultId }),
+        id,
+      ),
     );
   }
 }

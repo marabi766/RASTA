@@ -139,7 +139,7 @@ describe('a first-attempt refusal with the money possibly held (D-127)', () => {
       disputeObligation: () => 'ECON_1',
       resolveObligationDispute: () => undefined,
       compensate: () => undefined,
-      recordReminder: () => undefined,
+      recordReminder: () => true,
       markSettling: () =>
         ['DISPUTED', 'CANCELLING'].includes(state.status)
           ? state.status
@@ -293,6 +293,9 @@ describe('a first-attempt refusal with the money possibly held (D-127)', () => {
             describe: async () => ({
               id: INPUT.orderId,
               buyerOrganizationId: 'ORG',
+              supplierOrganizationId: 'SELLER',
+              currency: 'IRR',
+              totalAmountMinor: '1000',
               correlationId: 'COR',
             }),
             onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
@@ -305,7 +308,17 @@ describe('a first-attempt refusal with the money possibly held (D-127)', () => {
             refund: async () => {
               if (refusing) throw new RastaError(code as never, 'refused');
             },
-            readObligation: async () => ({ status: refusing ? 'HELD' : 'REFUNDED' }),
+            readObligation: async () => ({
+              id: TXN,
+              organizationId: 'ORG',
+              counterpartyOrganizationId: 'SELLER',
+              currency: 'IRR',
+              grossAmountMinor: '1000',
+              transactionType: 'MARKETPLACE_ORDER',
+              sourceType: 'ORDER',
+              sourceReference: INPUT.orderId,
+              status: refusing ? 'HELD' : 'REFUNDED',
+            }),
           } as unknown as EconomicClient,
           currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
           currentAttempt: () => 1,

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
@@ -15,14 +15,30 @@ import {
   type CommissionSubject,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
+import type { IdempotentAnswer } from '../shared/idempotency';
+import { toCommissionRuleView } from '../shared/views';
 import { formatMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
 import { databaseNow } from '../shared/database-clock';
 import { commissionApplicationsTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { visibleHistoryDimensions } from '../config/province-profile';
+import { historyLineScope, transactionHistoryScope } from '../shared/history';
+import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
-import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
+import type {
+  CommissionRuleView as RuleResponse,
+  CreateCommissionRuleDto,
+  UpdateCommissionRuleDto,
+} from './dto';
+
+// The actor is bound to the receipt digest, never exposed in the HTTP response.
+// updatedBy on the live rule can already belong to a later change.
+export interface CommissionRuleReceipt {
+  actor: string;
+  rule: RuleResponse;
+}
 
 /**
  * Commission: the rules, and what they produced (docs/10 § 10.7, ADR-023).
@@ -70,6 +86,7 @@ export class CommissionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
+    @Inject(ENV) private readonly env: EconomicEnv,
   ) {}
 
   // ==========================================================================
@@ -289,24 +306,46 @@ export class CommissionService {
   ): Promise<{ id: string }> {
     const id = `${ID_PREFIXES.commission}_${ulid()}`;
 
-    await runUnscoped('commission is charged to the payee organization, not to the caller', () =>
-      tx.commission.create({
-        data: {
-          id,
-          organizationId: input.organizationId,
-          transactionId: input.transactionId,
-          ruleId: input.decision.ruleId,
-          businessLine: input.businessLine,
-          outcome: input.decision.outcome,
-          rateBasisPoints: input.decision.rateBasisPoints,
-          grossAmountMinor: input.grossAmountMinor,
-          amountMinor: input.decision.amountMinor,
-          currency: input.currency,
-          journalId: input.journalId,
-          appliedAt: input.appliedAt,
-        },
-      }),
+    const row = await runUnscoped(
+      'commission is charged to the payee organization, not to the caller',
+      () =>
+        tx.commission.create({
+          data: {
+            id,
+            organizationId: input.organizationId,
+            transactionId: input.transactionId,
+            ruleId: input.decision.ruleId,
+            businessLine: input.businessLine,
+            outcome: input.decision.outcome,
+            rateBasisPoints: input.decision.rateBasisPoints,
+            grossAmountMinor: input.grossAmountMinor,
+            amountMinor: input.decision.amountMinor,
+            currency: input.currency,
+            journalId: input.journalId,
+            appliedAt: new Date(input.appliedAt),
+          },
+        }),
     );
+
+    // Fail the settlement before counting or announcing a charge the insert did not confirm.
+    if (
+      !row ||
+      row.id !== id ||
+      row.organizationId !== input.organizationId ||
+      row.transactionId !== input.transactionId ||
+      row.journalId !== input.journalId ||
+      row.ruleId !== input.decision.ruleId ||
+      row.businessLine !== input.businessLine ||
+      row.outcome !== input.decision.outcome ||
+      row.rateBasisPoints !== input.decision.rateBasisPoints ||
+      row.grossAmountMinor !== input.grossAmountMinor ||
+      row.amountMinor !== input.decision.amountMinor ||
+      row.currency !== input.currency ||
+      !(row.appliedAt instanceof Date) ||
+      row.appliedAt.getTime() !== input.appliedAt.getTime()
+    ) {
+      throw RastaError.internal('Inconsistent commission insert');
+    }
 
     commissionApplicationsTotal.inc({
       service: SERVICE_NAME,
@@ -364,17 +403,22 @@ export class CommissionService {
    * (`ex_commission_rule_*_no_overlap`), and two concurrent creates cannot
    * both pass; the loser is a 409.
    */
-  async createRule(dto: CreateCommissionRuleDto) {
+  async createRule(
+    dto: CreateCommissionRuleDto,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
+  ): Promise<CommissionRuleRow> {
+    const scope = {
+      organizationId: dto.organizationId ?? null,
+      businessLine: dto.businessLine,
+      transactionType: dto.transactionType ?? null,
+    };
+    this.assertRuleEnabled(scope);
     const actor = getContext().userId ?? SERVICE_NAME;
     const id = `CMR_${ulid()}`;
 
     return this.prisma
       .transaction(async (tx) => {
-        const now = await lockScopeForChange(tx, {
-          organizationId: dto.organizationId ?? null,
-          businessLine: dto.businessLine,
-          transactionType: dto.transactionType ?? null,
-        });
+        const now = await lockScopeForChange(tx, scope);
         const validFrom = dto.validFrom ? new Date(dto.validFrom) : now;
         const validTo = dto.validTo ? new Date(dto.validTo) : null;
 
@@ -389,9 +433,7 @@ export class CommissionService {
 
         const data: Prisma.CommissionRuleUncheckedCreateInput = {
           id,
-          organizationId: dto.organizationId ?? null,
-          businessLine: dto.businessLine,
-          transactionType: dto.transactionType ?? null,
+          ...scope,
           rateBasisPoints: dto.rateBasisPoints,
           minAmountMinor: dto.minAmountMinor
             ? parseMinor(dto.minAmountMinor, 'minAmountMinor')
@@ -412,6 +454,7 @@ export class CommissionService {
           () => tx.commissionRule.create({ data }),
         );
         await this.recordRuleChange(tx, { rule: created, before: null, actor });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(created) });
         return created;
       })
       .catch(overlapAsConflict);
@@ -447,7 +490,11 @@ export class CommissionService {
    * change was actually applied to; and under the scope lock, so no pricing
    * reads the scope between this change and its commit (R2).
    */
-  async updateRule(id: string, dto: UpdateCommissionRuleDto) {
+  async updateRule(
+    id: string,
+    dto: UpdateCommissionRuleDto,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
+  ): Promise<CommissionRuleRow> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma
@@ -464,6 +511,7 @@ export class CommissionService {
               FROM commission_rule WHERE id = ${id} FOR NO KEY UPDATE`,
         );
         if (!locked) throw RastaError.notFound('CommissionRule', id);
+        this.assertRuleEnabled(locked);
         // After every wait: the instant this change is decided at (R1).
         const now = await lockScopeForChange(tx, locked);
 
@@ -484,6 +532,7 @@ export class CommissionService {
         );
 
         await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(updated) });
         return updated;
       })
       .catch(overlapAsConflict);
@@ -517,6 +566,65 @@ export class CommissionService {
     });
   }
 
+  /** Recheck the immutable scope, never reapply effective-date logic to a retry. */
+  async authorizeRuleReplay(
+    target: CreateCommissionRuleDto | string,
+    receipt: CommissionRuleReceipt | undefined,
+  ): Promise<string> {
+    const rule = receipt?.rule;
+    if (
+      typeof receipt?.actor !== 'string' ||
+      !receipt.actor ||
+      typeof rule?.id !== 'string' ||
+      !rule.id ||
+      (rule.organizationId !== null && typeof rule.organizationId !== 'string')
+    ) {
+      throw RastaError.internal('Missing commission rule receipt');
+    }
+    const matchesTarget =
+      typeof target === 'string'
+        ? target === rule.id
+        : (target.organizationId ?? null) === rule.organizationId &&
+          target.businessLine === rule.businessLine &&
+          (target.transactionType ?? null) === rule.transactionType;
+    if (!matchesTarget) {
+      throw RastaError.internal('Inconsistent commission rule target');
+    }
+    const scope = await runUnscoped('SYSTEM_ADMIN manages platform and organization rules', () =>
+      this.prisma.client.commissionRule.findUnique({
+        where: { id: rule.id, organizationId: rule.organizationId },
+        select: { organizationId: true, businessLine: true, transactionType: true },
+      }),
+    );
+    if (
+      !scope ||
+      scope.organizationId !== rule.organizationId ||
+      scope.businessLine !== rule.businessLine ||
+      scope.transactionType !== rule.transactionType
+    ) {
+      throw RastaError.forbidden('Commission rule scope unavailable');
+    }
+    this.assertRuleEnabled(scope);
+    return receipt.actor;
+  }
+
+  private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
+    const { lines, types } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    return { lines, types: types.filter((type) => type !== 'WALLET_TOP_UP') };
+  }
+
+  /** ADR-045: every specified dimension must be enabled, including on legacy rules. */
+  private assertRuleEnabled({ businessLine, transactionType }: ScopeOfRule): void {
+    const { lines, types } = this.enabledRuleScopes();
+    if (
+      (businessLine === null && transactionType === null) ||
+      (businessLine !== null && !lines.includes(businessLine)) ||
+      (transactionType !== null && !types.includes(transactionType))
+    ) {
+      throw RastaError.forbidden('Commission rule scope is disabled');
+    }
+  }
+
   /**
    * Lists rules the caller may see.
    *
@@ -524,8 +632,20 @@ export class CommissionService {
    * organization's negotiated rate, which is why this is not a plain
    * `findMany`.
    */
-  listRules(filter: { businessLine?: BusinessLine; transactionType?: TransactionType } = {}) {
+  async listRules(
+    filter: { businessLine?: BusinessLine; transactionType?: TransactionType } = {},
+  ): Promise<CommissionRuleRow[]> {
     const organizationId = getOrganizationId();
+    const { lines, types } = this.enabledRuleScopes();
+
+    if (lines.length === 0 && types.length === 0) return [];
+    if (filter.businessLine && !lines.includes(filter.businessLine)) return [];
+    if (filter.transactionType && !types.includes(filter.transactionType)) return [];
+
+    // ADR-045 makes line and type independent. Check both when present, including
+    // legacy type-only rules and line-wide rules, without admitting a null/null rule.
+    const enabledLine = { in: lines };
+    const enabledType = { in: types };
     return runUnscoped(
       'a tenant sees platform-wide rules and its own; the OR below is the scope',
       () =>
@@ -534,6 +654,13 @@ export class CommissionService {
             ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
             ...(filter.transactionType ? { transactionType: filter.transactionType } : {}),
             OR: [{ organizationId: null }, { organizationId }],
+            AND: {
+              OR: [
+                { businessLine: enabledLine, transactionType: null },
+                { businessLine: enabledLine, transactionType: enabledType },
+                { businessLine: null, transactionType: enabledType },
+              ],
+            },
           },
           orderBy: [
             { businessLine: { sort: 'asc', nulls: 'last' } },
@@ -557,8 +684,8 @@ export class CommissionService {
    * the cursor, which is resolved in the same scope as the page
    * (shared/cursor.ts).
    *
-   * "The same scope" includes the filters: the tenant and the requested
-   * `businessLine` / `outcome` form one predicate, and both the cursor lookup
+   * The tenant, deployment profile and requested `businessLine` / `outcome`
+   * form one predicate, and both the cursor lookup
    * and the page read through it. A cursor naming the caller's own commission
    * from another filtered view is therefore refused like an unknown or foreign
    * one, instead of being accepted as a boundary that silently skips the rows
@@ -572,8 +699,12 @@ export class CommissionService {
     cursor?: string,
     filter: { businessLine?: BusinessLine; outcome?: CommissionOutcome } = {},
   ) {
-    const scope = {
+    const dimensions = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    const scope: Prisma.CommissionWhereInput = {
       organizationId: getOrganizationId(),
+      // Check the recorded line as well as the linked transaction, even with an explicit filter.
+      AND: historyLineScope(dimensions.lines),
+      transaction: transactionHistoryScope(dimensions),
       ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
       ...(filter.outcome ? { outcome: filter.outcome } : {}),
     };
@@ -593,11 +724,7 @@ export class CommissionService {
 type CommissionRuleRow = Prisma.CommissionRuleGetPayload<Record<string, never>>;
 
 /** What a rule's scope lock is named by: whose, which line — or, before lines, which type. */
-interface ScopeOfRule {
-  organizationId: string | null;
-  businessLine: string | null;
-  transactionType: string | null;
-}
+type ScopeOfRule = Pick<CommissionRuleRow, 'organizationId' | 'businessLine' | 'transactionType'>;
 
 /**
  * Takes the platform's and the tenant's pricing lock for one subject, shared,

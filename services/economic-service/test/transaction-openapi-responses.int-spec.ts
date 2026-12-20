@@ -1,12 +1,12 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
-import { runUnscoped, type JsonSchema } from '@rasta/nest-common';
+import type { JsonSchema } from '@rasta/nest-common';
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
 import { enrichOpenApiDocument } from '../src/openapi/document';
 import { schemaMismatches } from '../src/openapi/schema-mismatches';
 import { TRANSACTION_RESPONSES } from '../src/openapi/transaction-view';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { asActor, cleanup, id } from './helpers';
 
 /**
  * Every transaction route's documented success against what the route sends,
@@ -30,12 +30,14 @@ describe('the documented transaction responses, against the routes', () => {
   const platform = apiTenant('OAS-PLATFORM');
   const asPayer = () => `Bearer ${admin(payer)}`;
   const asPayee = () => `Bearer ${admin(payee)}`;
-  const asSystemAdmin = () => `Bearer ${admin(platform, ['SYSTEM_ADMIN'])}`;
 
   /** What each route answered, by `METHOD /path` as the document names it. */
   const answered = new Map<string, { status: number; body: unknown }>();
   /** Each command route's last request, sent again: a retry under the same key. */
-  const retries = new Map<string, () => request.Test>();
+  type Retry = { organizationId: string; key: string; send: () => request.Test };
+  const retries = new Map<string, Retry>();
+  const createRoute = 'POST /v1/transactions';
+  const commands = Object.keys(TRANSACTION_RESPONSES).filter((route) => route.startsWith('POST '));
 
   beforeAll(async () => {
     harness = await startApi();
@@ -57,9 +59,9 @@ describe('the documented transaction responses, against the routes', () => {
     await request(http).get('/v1/wallets/me').set('authorization', asPayee()).expect(200);
 
     // The last command sent, as a retry with the same key and body would send it.
-    let lastSent: (() => request.Test) | undefined;
-    const sent = (send: () => request.Test) => {
-      lastSent = send;
+    let lastSent: Retry | undefined;
+    const sent = (organizationId: string, key: string, send: () => request.Test) => {
+      lastSent = { organizationId, key, send };
       return send();
     };
     const record = (route: string, response: request.Response) => {
@@ -69,7 +71,7 @@ describe('the documented transaction responses, against the routes', () => {
     };
     const create = (holdFunds: boolean) => {
       const key = id('oas-create');
-      return sent(() =>
+      return sent(payer, key, () =>
         request(http)
           .post('/v1/transactions')
           .set('authorization', asPayer())
@@ -83,51 +85,61 @@ describe('the documented transaction responses, against the routes', () => {
           }),
       );
     };
-    const command = (transactionId: string, verb: string, auth: string, body?: object) => {
+    const command = (
+      transactionId: string,
+      verb: string,
+      organizationId: string,
+      body?: object,
+    ) => {
       const key = id(`oas-${verb}`);
-      return sent(() =>
+      const roles = organizationId === platform ? ['SYSTEM_ADMIN'] : undefined;
+      return sent(organizationId, key, () =>
         request(http)
           .post(`/v1/transactions/${transactionId}/${verb}`)
-          .set('authorization', auth)
+          .set('authorization', `Bearer ${admin(organizationId, roles)}`)
           .set('idempotency-key', key)
           .send(body ?? {}),
       );
     };
 
-    // Held, disputed, resolved back to the queue.
-    const disputed = record('POST /v1/transactions', await create(true));
+    // A pre-receipt dispute needs the open dispute as independent evidence.
+    const open = await create(true).expect(201);
     record(
       'POST /v1/transactions/{id}/dispute',
-      await command(disputed.id, 'dispute', asPayer(), { reason: 'Short by two pallets.' }),
+      await command(open.body.id, 'dispute', payer, { reason: 'Short by two pallets.' }),
     );
+    const disputed = await create(true).expect(201);
+    await command(disputed.body.id, 'dispute', payer, { reason: 'Missing pallet.' }).expect(200);
     record(
       'POST /v1/transactions/{id}/resolve-dispute',
-      await command(disputed.id, 'resolve-dispute', asSystemAdmin(), {
+      await command(disputed.body.id, 'resolve-dispute', platform, {
         resolution: 'The delivery note shows every pallet.',
       }),
     );
     // Held, authorised.
-    const authorised = record('POST /v1/transactions', await create(true));
+    const authorised = await create(true).expect(201);
     record(
       'POST /v1/transactions/{id}/authorise-settlement',
-      await command(authorised.id, 'authorise-settlement', asPayer()),
+      await command(authorised.body.id, 'authorise-settlement', payer),
     );
     // Held, returned by the payee.
-    const refunded = record('POST /v1/transactions', await create(true));
+    const refunded = await create(true).expect(201);
     record(
       'POST /v1/transactions/{id}/refund',
-      await command(refunded.id, 'refund', asPayee(), { reason: 'Not dispatched.' }),
+      await command(refunded.body.id, 'refund', payee, { reason: 'Not dispatched.' }),
     );
     // Nothing held, withdrawn.
-    const cancelled = record('POST /v1/transactions', await create(false));
+    const cancelled = record(createRoute, await create(false).expect(201));
     record(
       'POST /v1/transactions/{id}/cancel',
-      await command(cancelled.id, 'cancel', asPayer(), { reason: 'Withdrawn.' }),
+      await command(cancelled.id, 'cancel', payer, { reason: 'Withdrawn.' }),
     );
 
     record(
       'GET /v1/transactions/{id}',
-      await request(http).get(`/v1/transactions/${disputed.id}`).set('authorization', asPayer()),
+      await request(http)
+        .get(`/v1/transactions/${disputed.body.id}`)
+        .set('authorization', asPayer()),
     );
     record(
       'GET /v1/transactions',
@@ -136,6 +148,7 @@ describe('the documented transaction responses, against the routes', () => {
   });
 
   afterAll(async () => {
+    if (!harness) return;
     await cleanup(harness.prisma, [payer, payee, platform]);
     await harness.close();
   });
@@ -177,43 +190,82 @@ describe('the documented transaction responses, against the routes', () => {
     }
   });
 
-  it('replays an answer the previous release stored — without `resolvedDisputeId` — as the documented view (Codex on #352, finding 2)', async () => {
-    const commands = Object.keys(TRANSACTION_RESPONSES).filter((route) =>
-      route.startsWith('POST '),
-    );
-    expect([...retries.keys()].sort()).toEqual(commands.sort());
-    const components = (document.components?.schemas ?? {}) as Record<string, JsonSchema>;
+  it('captures a retry for every command', () => {
+    expect([...retries.keys()].sort()).toEqual([...commands].sort());
+  });
 
-    // Every stored answer of the suite, as that release stored it.
-    const stripped = await runUnscoped(
-      'the suite rewrites its answers as the previous release stored them',
-      () =>
-        harness.prisma.client.$executeRaw`UPDATE "idempotency_key"
-         SET response_body = response_body - 'resolvedDisputeId'
-       WHERE organization_id IN (${payer}, ${payee}, ${platform})
-         AND response_body ? 'resolvedDisputeId'`,
+  // Preserve the actual actor, request hashes and committed domain evidence.
+  // Change only this completed key and restore it even if the request fails.
+  async function replayWithoutField(
+    route: string,
+    mode: 'pre-receipt' | 'tampered',
+  ): Promise<request.Response> {
+    const { organizationId, key, send } = retries.get(route)!;
+    const endpoint = route.replace('{id}', ':id');
+    const where = { organizationId, endpoint, key, state: 'COMPLETED' as const };
+    const keys = harness.prisma.client.idempotencyKey;
+    const row = await asActor({ organizationId }, () =>
+      keys.findFirstOrThrow({
+        where,
+        select: { responseBody: true, responseStatus: true, claimToken: true, actorHash: true },
+      }),
     );
-    expect(stripped).toBeGreaterThanOrEqual(commands.length);
+    const fresh = answered.get(route)!;
+    expect(row.responseBody).toEqual(fresh.body);
+    expect(row.responseStatus).toBe(fresh.status);
+    expect(row.actorHash).toBeTruthy();
+    expect(row.responseBody).toHaveProperty('resolvedDisputeId');
+    expect(row.claimToken).toMatch(/^[^:]+:receipt-v1:[a-f0-9]{64}$/);
+    const { resolvedDisputeId: _dropped, ...legacy } = fresh.body as Record<string, unknown>;
+    const write = async (responseBody: object, claimToken: string | null): Promise<void> => {
+      const result = await asActor({ organizationId }, () =>
+        keys.updateMany({
+          where: { organizationId, endpoint, key, state: where.state },
+          data: { responseBody, ...(mode === 'pre-receipt' && { claimToken }) },
+        }),
+      );
+      expect(result.count).toBe(1);
+    };
+    // Old reservations kept just the nonce. A modified modern answer must
+    // retain its original digest so verification sees the mismatch.
+    await write(legacy, row.claimToken!.split(':')[0]!);
+    try {
+      return await send();
+    } finally {
+      await write(row.responseBody as object, row.claimToken);
+    }
+  }
 
-    for (const route of commands) {
+  it.each(commands)(
+    '%s replays a corroborated pre-receipt answer as the documented view',
+    async (route) => {
       const fresh = answered.get(route)!;
       const schema =
         responsesOf(route)[String(fresh.status)]!.content!['application/json']!.schema!;
+      const components = (document.components?.schemas ?? {}) as Record<string, JsonSchema>;
       const { resolvedDisputeId: _dropped, ...asStored } = fresh.body as Record<string, unknown>;
-      // Returned as stored, it would break the document.
-      expect([route, schemaMismatches(schema, asStored, route, components)]).not.toEqual([
-        route,
-        [],
-      ]);
+      expect(schemaMismatches(schema, asStored, route, components)).not.toEqual([]);
 
-      const replayed = await retries.get(route)!();
-      expect([route, replayed.status]).toEqual([route, fresh.status]);
-      expect([route, schemaMismatches(schema, replayed.body, route, components)]).toEqual([
-        route,
-        [],
-      ]);
-      // The stored answer, with the field it lacked as explicitly unknown.
-      expect([route, replayed.body]).toEqual([route, { ...asStored, resolvedDisputeId: null }]);
-    }
+      const replayed = await replayWithoutField(route, 'pre-receipt');
+      expect(replayed.status).toBe(fresh.status);
+      expect(schemaMismatches(schema, replayed.body, route, components)).toEqual([]);
+      expect(replayed.body).toEqual({ ...asStored, resolvedDisputeId: null });
+    },
+  );
+
+  it.each(commands)('%s rejects the same edit under an intact receipt', async (route) => {
+    const fresh = answered.get(route)!;
+    const intact = await retries.get(route)!.send();
+    expect(intact.status).toBe(fresh.status);
+    expect(intact.body).toEqual(fresh.body);
+
+    const rejected = await replayWithoutField(route, 'tampered');
+    expect(rejected.status).toBe(500);
+    expect(rejected.body).toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'An unexpected error occurred',
+    });
+    expect(rejected.text).not.toContain('grossAmountMinor');
+    expect(rejected.text).not.toContain('resolvedDisputeId');
   });
 });

@@ -1,4 +1,4 @@
-import { eligibilityClockSql } from '@rasta/testing';
+import { eligibilityClockSql, inSessionZone } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
 import {
@@ -15,6 +15,7 @@ import {
 import { PaymentService } from '../src/payment/payment.service';
 import { PaymentReconciler } from '../src/payment/payment-reconciler';
 import { PaymentReconciliationOperator } from '../src/payment/payment-reconciliation.operator';
+import { PaymentReconciliationRepository } from '../src/payment/payment-reconciliation.repository';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
 import { ECONOMIC_EVENTS } from '../src/events/events';
@@ -41,6 +42,7 @@ describe('the payment reconciliation operator path (real database)', () => {
   let provider: MockPaymentProvider;
   let env: EconomicEnv;
   const org = tenants();
+  const maxClaimBatch = 500;
 
   beforeAll(() => {
     prisma = newPrisma();
@@ -67,10 +69,10 @@ describe('the payment reconciliation operator path (real database)', () => {
     await prisma.stop();
   });
 
-  const operatorWith = (overrides: Partial<EconomicEnv> = {}) => {
+  const operatorWith = (overrides: Partial<EconomicEnv> = {}, db = prisma) => {
     const config = { ...env, ...overrides };
     const reconciler = new PaymentReconciler(
-      prisma,
+      db,
       payments,
       wiring.paymentReconciliation,
       provider,
@@ -79,7 +81,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       config,
     );
     return new PaymentReconciliationOperator(
-      prisma,
+      db,
       payments,
       reconciler,
       wiring.paymentReconciliation,
@@ -774,7 +776,11 @@ describe('the payment reconciliation operator path (real database)', () => {
       // The sweeper's own claim never takes an ESCALATED task, so it cannot
       // settle this one under the proposal. (A one-second lease on anything
       // else it claims here lapses at once.)
-      const claimed = await wiring.paymentReconciliation.claimDue(500, 1, `TEST-${ulid()}`);
+      const claimed = await wiring.paymentReconciliation.claimDue(
+        maxClaimBatch,
+        1,
+        `TEST-${ulid()}`,
+      );
       expect(claimed.map((task) => task.paymentIntentId)).not.toContain(made.intentId);
       expect(await taskOf(made.intentId)).toMatchObject({
         status: 'ESCALATED',
@@ -950,6 +956,58 @@ describe('the payment reconciliation operator path (real database)', () => {
       expect(view.requeues).toEqual([
         expect.objectContaining({ id: requeue!.id, reason: 'The provider has its records back' }),
       ]);
+    });
+
+    it('revokes an expired claim on requeue before another sweeper claims the task', async () => {
+      const organizationId = `${org.c}-REQUEUE-EXPIRED`;
+      const { intentId } = await escalatedUnknown(organizationId);
+
+      // claimDue spans tenants. Roll the entire batch back and use one database
+      // clock so neither expiry nor the live-lease check depends on timing.
+      await as(organizationId, 'USR-ALICE', () =>
+        inSessionZone(prisma, async ({ db }) => {
+          const operator = operatorWith({}, db);
+          const tasks = new PaymentReconciliationRepository(db, env);
+          const leaseSeconds = env.ECONOMIC_PAYMENT_RECONCILER_LEASE_SECONDS;
+          const claim = async (seconds: number, token: string) => {
+            const batch = await tasks.claimDue(maxClaimBatch, seconds, token);
+            const task = batch.find(
+              (row) => row.organizationId === organizationId && row.paymentIntentId === intentId,
+            );
+            expect(task).toBeDefined();
+            return task!;
+          };
+
+          await operator.requeue(intentId, 'Resume reconciliation');
+          const expired = await claim(-leaseSeconds, 'TEST-EXPIRED');
+          const previous = tasks.ownershipOf(expired);
+          expect(await previous.verify(db.client)).toBe(true);
+
+          await operator.requeue(intentId, 'Retry after the lease expired');
+          expect(await previous.verify(db.client)).toBe(false);
+          expect(
+            await tasks.retryLater(expired, 'PROVIDER_OUTCOME_UNKNOWN', leaseSeconds, true),
+          ).toBe(0);
+          const row = await db.client.paymentReconciliationTask.findFirstOrThrow({
+            where: { organizationId, id: expired.id },
+          });
+          expect(row).toMatchObject({
+            status: 'PENDING',
+            attempts: 0,
+            lastOutcome: 'REQUEUED',
+            leaseUntil: null,
+            leaseToken: null,
+          });
+
+          const fresh = await claim(leaseSeconds, 'TEST-FRESH');
+          expect(fresh).toMatchObject({ id: expired.id, leaseToken: 'TEST-FRESH' });
+          await expect(operator.requeue(intentId, 'Racing the new owner')).rejects.toMatchObject({
+            code: 'INVALID_STATE_TRANSITION',
+          });
+          expect(await tasks.requeue(db.client, fresh)).toBe(0);
+          expect(await tasks.ownershipOf(fresh).verify(db.client)).toBe(true);
+        }),
+      );
     });
 
     it('refuses a requeue while a resolution awaits approval', async () => {

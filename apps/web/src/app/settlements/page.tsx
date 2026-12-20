@@ -1,13 +1,14 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, PageHeader, TopBar } from '@/ui';
+import { AppShell, PageHeader, TopBar } from '@/ui';
 import { isSettlementView } from '@/lib/settlement-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchSettlements, type SettlementListQuery } from '@/server/settlements';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SettlementsScreen } from './SettlementsScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -46,14 +47,10 @@ export default async function SettlementsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/settlements" />}
     >

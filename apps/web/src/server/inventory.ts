@@ -4,7 +4,8 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { sessionAuthority, sessionRoles, tenantCredential } from './session-organization';
+import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -44,6 +45,13 @@ const warehouseSchema = z.object({
 
 export type WarehouseSummary = z.infer<typeof warehouseSchema>;
 
+// Check ownership before the display schema strips organizationId. A single
+// unverified row invalidates the page, including its cursor and search links.
+const warehouseIdentity = warehouseSchema.pick({ id: true }).extend({
+  organizationId: z.string().min(1),
+});
+const warehousePageIdentity = z.object({ items: z.array(warehouseIdentity) });
+
 const stockItemSchema = z.object({
   id: z.string().min(1),
   warehouseId: z.string().min(1),
@@ -55,6 +63,16 @@ const stockItemSchema = z.object({
 });
 
 export type StockItemSummary = z.infer<typeof stockItemSchema>;
+
+const stockIdentity = stockItemSchema.pick({ warehouseId: true }).extend({
+  organizationId: warehouseIdentity.shape.organizationId,
+});
+const stockPageIdentity = z.object({ items: z.array(stockIdentity) });
+// MovementView carries the warehouse but omits its owner. Reject a conflicting
+// owner if supplied, and never expose either field in the ledger projection.
+const movementPageIdentity = z.object({
+  items: z.array(stockIdentity.partial({ organizationId: true })),
+});
 
 const signedQuantity = z.number().int().min(-MAX_STOCK_QUANTITY).max(MAX_STOCK_QUANTITY);
 
@@ -114,6 +132,67 @@ const shipmentSchema = z.object({
 
 export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 
+type ShipmentSide = 'origin' | 'consignee';
+type ShipmentVisibility = Readonly<Record<ShipmentSide, boolean>>;
+
+function shipmentVisibility(
+  roles: readonly string[] | null,
+  side?: ShipmentSide,
+): ShipmentVisibility {
+  const access = inventoryReadAccess(roles ?? [], webServerEnv());
+  return {
+    origin: access.origin && (side === undefined || side === 'origin'),
+    consignee: access.consignee && (side === undefined || side === 'consignee'),
+  };
+}
+
+const shipmentIdentity = shipmentSchema.pick({
+  id: true,
+  organizationId: true,
+  consigneeOrganizationId: true,
+});
+const shipmentPageIdentity = z.object({ items: z.array(shipmentIdentity) });
+
+function matchesShipmentSide(
+  shipment: Pick<ShipmentSummary, 'organizationId' | 'consigneeOrganizationId'>,
+  tenant: string | null,
+  visibility: ShipmentVisibility,
+): boolean {
+  return (
+    (visibility.origin && shipment.organizationId === tenant) ||
+    (visibility.consignee && shipment.consigneeOrganizationId === tenant)
+  );
+}
+
+function matchesShipmentIdentity(
+  shipment: z.infer<typeof shipmentIdentity>,
+  shipmentId: string,
+  tenant: string | null,
+  visibility: ShipmentVisibility,
+): boolean {
+  return shipment.id === shipmentId && matchesShipmentSide(shipment, tenant, visibility);
+}
+
+/** Recheck the page's detail before using it for tracking or offering a move. */
+export function matchesShipmentRequest(
+  session: WebSession,
+  shipmentId: string,
+  shipment: unknown,
+): boolean {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId) return false;
+  const detail = shipmentSchema.safeParse(shipment);
+  return (
+    detail.success &&
+    matchesShipmentIdentity(
+      detail.data,
+      shipmentId,
+      authority.organizationId,
+      shipmentVisibility(authority.roles),
+    )
+  );
+}
+
 const trackingSchema = z.object({
   shipmentId: z.string().min(1),
   status: z.string().min(1),
@@ -128,6 +207,18 @@ const trackingSchema = z.object({
 });
 
 export type ShipmentTracking = z.infer<typeof trackingSchema>;
+
+// ADR-056 TrackingView names both endpoints but normally omits the owner.
+// Bind every tracking response to the shipment, including consignee reads.
+const trackingIdentity = shipmentSchema
+  .pick({
+    originWarehouseId: true,
+    consigneeOrganizationId: true,
+  })
+  .extend({
+    shipmentId: trackingSchema.shape.shipmentId,
+    organizationId: shipmentSchema.shape.organizationId.optional(),
+  });
 
 function pageSchema<S extends z.ZodTypeAny>(item: S) {
   return z.object({
@@ -153,17 +244,28 @@ export const MOVEMENTS_PER_PAGE = 20;
 export const SHIPMENTS_PER_PAGE = 20;
 
 async function read<S extends z.ZodTypeAny>(
+  scope: 'warehouse' | 'shipment',
   session: WebSession,
   path: string,
   schema: S,
+  matchesRequest: (body: unknown, organizationId: string | null) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
+  const credential = tenantCredential(session);
   try {
-    const response = await callGateway<unknown>({
-      baseUrl: webServerEnv().API_GATEWAY_URL,
-      path,
-      credential: tenantCredential(session),
-    });
+    const settings = webServerEnv();
+    const baseUrl = settings.API_GATEWAY_URL;
+    // A consignee may see an inbound shipment without access to the warehouse.
+    if (
+      scope === 'warehouse' &&
+      !inventoryReadAccess(sessionRoles(credential) ?? [], settings).origin
+    ) {
+      return { kind: 'FORBIDDEN' };
+    }
+    const response = await callGateway<unknown>({ baseUrl, path, credential });
 
+    if (!matchesRequest(response.data, credential.organizationId)) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     const parsed = schema.safeParse(response.data);
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
@@ -185,14 +287,32 @@ export function fetchWarehouses(
 ): Promise<ReadResult<WarehousePage>> {
   const search = new URLSearchParams({ limit: String(WAREHOUSES_PER_PAGE) });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/warehouses?${search.toString()}`, warehousePageSchema);
+  return read(
+    'warehouse',
+    session,
+    `/v1/warehouses?${search.toString()}`,
+    warehousePageSchema,
+    (body, tenant) => {
+      const page = warehousePageIdentity.safeParse(body);
+      return page.success && page.data.items.every((item) => item.organizationId === tenant);
+    },
+  );
 }
 
 export function fetchWarehouse(
   session: WebSession,
   warehouseId: string,
 ): Promise<ReadResult<WarehouseSummary>> {
-  return read(session, `/v1/warehouses/${encodeURIComponent(warehouseId)}`, warehouseSchema);
+  return read(
+    'warehouse',
+    session,
+    `/v1/warehouses/${encodeURIComponent(warehouseId)}`,
+    warehouseSchema,
+    (body, tenant) => {
+      const item = warehouseIdentity.safeParse(body);
+      return item.success && item.data.organizationId === tenant && item.data.id === warehouseId;
+    },
+  );
 }
 
 /** The stock items of one warehouse, newest first. */
@@ -203,7 +323,16 @@ export function fetchStock(
 ): Promise<ReadResult<StockPage>> {
   const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema);
+  const path = `/v1/stock?${search.toString()}`;
+  return read('warehouse', session, path, stockPageSchema, (body, tenant) => {
+    const page = stockPageIdentity.safeParse(body);
+    return (
+      page.success &&
+      page.data.items.every(
+        (item) => item.organizationId === tenant && item.warehouseId === warehouseId,
+      )
+    );
+  });
 }
 
 /** The ledger of one warehouse, newest first (`GET /v1/stock/movements`). */
@@ -214,7 +343,23 @@ export function fetchMovements(
 ): Promise<ReadResult<MovementPage>> {
   const search = new URLSearchParams({ limit: String(MOVEMENTS_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock/movements?${search.toString()}`, movementPageSchema);
+  return read(
+    'warehouse',
+    session,
+    `/v1/stock/movements?${search.toString()}`,
+    movementPageSchema,
+    (body, tenant) => {
+      const page = movementPageIdentity.safeParse(body);
+      return (
+        page.success &&
+        page.data.items.every(
+          (item) =>
+            item.warehouseId === warehouseId &&
+            (item.organizationId === undefined || item.organizationId === tenant),
+        )
+      );
+    },
+  );
 }
 
 /**
@@ -223,24 +368,72 @@ export function fetchMovements(
  */
 export function fetchShipments(
   session: WebSession,
-  query: { readonly side?: 'origin' | 'consignee'; readonly cursor?: string } = {},
+  { side, cursor }: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
 ): Promise<ReadResult<ShipmentPage>> {
+  const visibility = shipmentVisibility(sessionRoles(session), side);
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
-  if (query.side) search.set('side', query.side);
-  if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema);
+  if (side) search.set('side', side);
+  if (cursor) search.set('cursor', cursor);
+  const path = `/v1/shipments?${search.toString()}`;
+  return read('shipment', session, path, shipmentPageSchema, (body, tenant) => {
+    const page = shipmentPageIdentity.safeParse(body);
+    return (
+      (visibility.origin || visibility.consignee) &&
+      page.success &&
+      page.data.items.every((item) => matchesShipmentSide(item, tenant, visibility))
+    );
+  });
 }
 
 export function fetchShipment(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentSummary>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}`, shipmentSchema);
+  const visibility = shipmentVisibility(sessionRoles(session));
+  return read(
+    'shipment',
+    session,
+    `/v1/shipments/${encodeURIComponent(shipmentId)}`,
+    shipmentSchema,
+    (body, tenant) => {
+      const item = shipmentIdentity.safeParse(body);
+      return item.success && matchesShipmentIdentity(item.data, shipmentId, tenant, visibility);
+    },
+  );
 }
 
-export function fetchShipmentTracking(
+export async function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
+  shipment?: Readonly<z.input<typeof shipmentSchema>>,
 ): Promise<ReadResult<ShipmentTracking>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`, trackingSchema);
+  // Bind both reads to one credential and check detail before requesting tracking.
+  const pinned = { ...session };
+  const credential = tenantCredential(pinned);
+  let detail: ShipmentSummary;
+  if (shipment === undefined) {
+    const result = await fetchShipment(pinned, shipmentId);
+    if (result.kind !== 'OK') return result;
+    detail = result.data;
+  } else {
+    // Snapshot the supplied detail. Never replace a rejected result with another lookup.
+    const supplied = shipmentSchema.safeParse(shipment);
+    if (!supplied.success || !matchesShipmentRequest(pinned, shipmentId, supplied.data)) {
+      return { kind: 'NOT_FOUND' };
+    }
+    detail = supplied.data;
+  }
+
+  const path = `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`;
+  return read('shipment', pinned, path, trackingSchema, (body, tenant) => {
+    const item = trackingIdentity.safeParse(body);
+    if (!item.success || item.data.shipmentId !== shipmentId) return false;
+    const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
+    return (
+      tenant === credential.organizationId &&
+      (organizationId === undefined || organizationId === detail.organizationId) &&
+      detail.originWarehouseId === originWarehouseId &&
+      detail.consigneeOrganizationId === consigneeOrganizationId
+    );
+  });
 }

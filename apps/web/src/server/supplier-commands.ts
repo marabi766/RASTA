@@ -23,6 +23,7 @@ import {
 } from '@/lib/supplier-commands';
 import { SUPPLIER_CAPABILITIES, type SupplierCapability } from '@/lib/supplier-fields';
 
+import { utcInstant } from './instant';
 import { tokenMemberships } from './realm-roles';
 import type { WebSession } from './session';
 import { sessionAuthority, type SessionTokens } from './session-organization';
@@ -264,6 +265,19 @@ export const submitQualification = (
 const decisionPath = (supplierId: string, qualificationId: string, verb: string): string =>
   `${supplierPath(supplierId)}/qualifications/${encodeURIComponent(qualificationId)}/${verb}`;
 
+// Only the signed target in the requested terminal state can clear the write hold.
+function decisionAnswer(
+  qualificationId: string,
+  state: 'APPROVED' | 'REJECTED',
+): z.ZodType<WrittenSupplier> {
+  return z
+    .object({
+      id: z.literal(qualificationId).refine((id) => id.trim().length > 0),
+      state: z.literal(state),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export const approveQualification = (
   session: WebSession,
   supplierId: string,
@@ -275,7 +289,7 @@ export const approveQualification = (
     path: decisionPath(supplierId, qualificationId, 'approve'),
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: decisionAnswer(qualificationId, 'APPROVED'),
     mapping: APPROVE_FIELD_MAPPING,
     fetchImpl,
   });
@@ -291,10 +305,60 @@ export const rejectQualification = (
     path: decisionPath(supplierId, qualificationId, 'reject'),
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: decisionAnswer(qualificationId, 'REJECTED'),
     mapping: REJECT_FIELD_MAPPING,
     fetchImpl,
   });
+
+const receiptId = z
+  .string()
+  .min(1)
+  .refine((id) => id === id.trim());
+const receiptEpisode = z
+  .object({
+    id: receiptId,
+    suspendedAt: utcInstant,
+    reinstatedAt: utcInstant.nullable(),
+    open: z.boolean(),
+  })
+  .refine(({ open, suspendedAt, reinstatedAt }) =>
+    reinstatedAt === null ? open : !open && compareInstants(reinstatedAt, suspendedAt) >= 0,
+  );
+
+/**
+ * The service reads the full detail after commit. A later transition can already
+ * be visible, so only the immediate successor of the signed history is proof.
+ * Keep private reasons and the history itself out of the action result.
+ */
+function suspensionAnswer(
+  supplierId: string,
+  expected:
+    | { status: 'SUSPENDED'; latestSuspensionId: string | null }
+    | { status: 'ACTIVE'; suspensionId: string },
+): z.ZodType<WrittenSupplier> {
+  return z
+    .object({
+      id: receiptId.refine((id) => id === supplierId),
+      status: z.literal(expected.status),
+      suspensions: z.array(receiptEpisode).min(1),
+    })
+    .refine(({ suspensions }) => {
+      if (new Set(suspensions.map(({ id }) => id)).size !== suspensions.length) return false;
+      const history = suspensions.toSorted(compareSuspensions);
+      // Only the final episode can be open. A new one may start at the instant of reinstatement.
+      for (let index = 1; index < history.length; index++) {
+        const end = history[index - 1]!.reinstatedAt;
+        if (end === null || compareInstants(end, history[index]!.suspendedAt) > 0) return false;
+      }
+      const latest = history.at(-1);
+      if (!latest) return false;
+      if (expected.status === 'ACTIVE') {
+        return !latest.open && latest.id === expected.suspensionId;
+      }
+      return latest.open && (history.at(-2)?.id ?? null) === expected.latestSuspensionId;
+    })
+    .transform(({ id }) => ({ id }));
+}
 
 export const suspendSupplier = (
   session: WebSession,
@@ -306,7 +370,10 @@ export const suspendSupplier = (
     path: `${supplierPath(supplierId)}/suspend`,
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: suspensionAnswer(supplierId, {
+      status: 'SUSPENDED',
+      latestSuspensionId: body.latestSuspensionId,
+    }),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
@@ -321,7 +388,7 @@ export const reinstateSupplier = (
     path: `${supplierPath(supplierId)}/reinstate`,
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: suspensionAnswer(supplierId, { status: 'ACTIVE', suspensionId: body.suspensionId }),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
@@ -404,6 +471,25 @@ interface EpisodeOnRecord {
   readonly open: boolean;
 }
 
+function compareInstants(a: string, b: string): number {
+  const delta = Date.parse(a) - Date.parse(b);
+  if (delta !== 0 || a === b) return delta;
+  // Date.parse normalizes offsets but truncates fractional seconds to milliseconds.
+  const left = /\.(\d+)/.exec(a)?.[1] ?? '';
+  const right = /\.(\d+)/.exec(b)?.[1] ?? '';
+  const precision = Math.max(left.length, right.length);
+  const x = left.padEnd(precision, '0');
+  const y = right.padEnd(precision, '0');
+  if (x === y) return 0;
+  return x > y ? 1 : -1;
+}
+
+function compareSuspensions(a: EpisodeOnRecord, b: EpisodeOnRecord): number {
+  const delta = compareInstants(a.suspendedAt, b.suspendedAt);
+  if (delta !== 0 || a.id === b.id) return delta;
+  return a.id > b.id ? 1 : -1;
+}
+
 /**
  * The newest episode on the record — what supplier-service compares a
  * suspension's `latestSuspensionId` with (newest `suspendedAt`, then the larger
@@ -412,9 +498,7 @@ interface EpisodeOnRecord {
 export function latestSuspensionIdOf(suspensions: readonly EpisodeOnRecord[]): string | null {
   let latest: EpisodeOnRecord | null = null;
   for (const episode of suspensions) {
-    const later =
-      latest === null ? 1 : Date.parse(episode.suspendedAt) - Date.parse(latest.suspendedAt);
-    if (later > 0 || (later === 0 && latest !== null && episode.id > latest.id)) latest = episode;
+    if (latest === null || compareSuspensions(episode, latest) > 0) latest = episode;
   }
   return latest?.id ?? null;
 }

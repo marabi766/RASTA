@@ -80,8 +80,7 @@ describe('the minutes either side of midnight', () => {
 describe('the window is read where the recipient is', () => {
   it('reads the same instant differently in two zones', () => {
     const instant = new Date('2026-10-04T20:00:00.000Z');
-    // 20:00 UTC is 23:30 in Tehran — inside a 22:00–07:00 night — and 20:00 in
-    // London, which is not.
+    // At 20:00 UTC, Tehran is inside the window at 23:30 and London is outside at 21:00.
     expect(localMinuteOfDay(instant, 'Asia/Tehran')).toBe(23 * 60 + 30);
     expect(localMinuteOfDay(instant, 'Europe/London')).toBe(21 * 60);
     expect(isInsideWindow(localMinuteOfDay(instant, 'Asia/Tehran'), night)).toBe(true);
@@ -91,6 +90,35 @@ describe('the window is read where the recipient is', () => {
         timezone: 'Europe/London',
       }),
     ).toBe(false);
+  });
+});
+
+describe('overnight quiet hours across London clock changes', () => {
+  const london = { ...night, timezone: 'Europe/London' };
+  const halfPastOne = 60 + 30;
+
+  it.each([
+    ['spring forward', '2026-03-28T22:30:40.123Z', night.endMinute, '2026-03-29T06:00:00Z'],
+    ['fall back', '2026-10-24T21:30:40.123Z', night.endMinute, '2026-10-25T07:00:00Z'],
+    ['skipped 01:30', '2026-03-29T00:59:59.999Z', halfPastOne, '2026-03-29T01:00:00Z'],
+    ['first 01:30', '2026-10-24T22:00:00Z', halfPastOne, '2026-10-25T00:30:00Z'],
+    ['second 01:30', '2026-10-25T01:10:00Z', halfPastOne, '2026-10-25T01:30:00Z'],
+    ['02:00 after the repeated hour', '2026-10-25T00:59:59Z', 2 * 60, '2026-10-25T02:00:00Z'],
+  ] as const)('schedules the first eligible minute for %s', (_, from, endMinute, until) => {
+    const window = { ...london, endMinute };
+    const now = new Date(from);
+    const end = new Date(until);
+
+    expect(applyQuietHours(now, 'INFO', window)).toEqual({ deferred: true, scheduledFor: end });
+    expect(applyQuietHours(new Date(end.getTime() - 1), 'INFO', window).deferred).toBe(true);
+    expect(applyQuietHours(end, 'INFO', window).deferred).toBe(false);
+    expect(applyQuietHours(now, 'CRITICAL', window).deferred).toBe(false);
+  });
+
+  it('waits until tomorrow if the jump skips the entire eligible interval', () => {
+    const window = { ...london, startMinute: halfPastOne, endMinute: 60 };
+    const now = new Date('2026-03-29T00:45:00Z');
+    expect(nextWindowEnd(now, window)).toEqual(new Date('2026-03-30T00:00:00Z'));
   });
 });
 

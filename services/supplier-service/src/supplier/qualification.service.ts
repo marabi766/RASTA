@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import type { CursorPage } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
@@ -31,7 +31,9 @@ import {
   qualificationDecisionsTotal,
   qualificationsSubmittedTotal,
 } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type SupplierEnv } from '../config/env';
+import { assertSuppliersEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 
 /**
  * SubmitQualification, ApproveQualification, RejectQualification, and the
@@ -69,6 +71,7 @@ export class QualificationService {
     private readonly prisma: PrismaService,
     private readonly repository: SupplierRepository,
     private readonly events: EventPublisher,
+    @Inject(ENV) private readonly env: Pick<SupplierEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   /**
@@ -82,6 +85,7 @@ export class QualificationService {
    * decides.
    */
   async submit(supplierId: string, dto: SubmitQualificationDto): Promise<QualificationView> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const supplier = await this.repository.findSupplier(supplierId);
     if (!supplier) throw RastaError.notFound('Supplier', supplierId);
 
@@ -166,6 +170,7 @@ export class QualificationService {
     state: Exclude<QualificationStateName, 'SUBMITTED'>,
     decision: { note: string | null; reason: string | null },
   ): Promise<QualificationView> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const supplier = await this.repository.findSupplier(supplierId);
     if (!supplier) throw RastaError.notFound('Supplier', supplierId);
 
@@ -284,6 +289,7 @@ export class QualificationService {
     >
   > {
     assertCanReviewQualifications();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
 
     const rows = await this.repository.listForReview({
       state: query.state,

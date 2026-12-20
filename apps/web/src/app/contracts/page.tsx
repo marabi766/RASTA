@@ -1,14 +1,15 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, PageHeader, TopBar } from '@/ui';
+import { AppShell, PageHeader, TopBar } from '@/ui';
 import { isContractStatus } from '@/lib/contract-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { fetchContracts, type ContractListQuery } from '@/server/contracts';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { ContractsScreen } from './ContractsScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -53,14 +54,10 @@ export default async function ContractsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/contracts" />}
     >
