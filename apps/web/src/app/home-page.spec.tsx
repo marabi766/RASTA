@@ -1,7 +1,11 @@
 import { render } from '@testing-library/react';
 
 import { ROLE_LABELS, USER_STATUS_LABELS } from '@/lib/organization-fields';
+import { credentialFetch } from '@/server/credential-fetch';
+import { currentSession } from '@/server/current-session';
 import type { CurrentUser } from '@/server/identity';
+import { pageHref, pageParamsWithContext } from '@/server/page-context';
+import { AGGREGATIONS, BUYER_RFQS, type PortalItem } from './nav';
 
 /**
  * The home page (`/`): who you are, which organisation, what it granted you.
@@ -17,10 +21,11 @@ let user: CurrentUser;
 
 const tokens = jest.requireActual<typeof import('@/test/session-token')>('@/test/session-token');
 /** The roles drawn are the token's for the pinned organization (task 118): set per test. */
-const mockToken = { current: '' };
+const mockToken = { current: '', organizationId: 'ORG-DEH-0001' as string | null };
 const tokenFor = (roles: readonly string[], extra: Record<string, unknown> = {}) =>
   tokens.actingAccessToken('ORG-DEH-0001', roles, extra);
 beforeEach(() => {
+  mockToken.organizationId = 'ORG-DEH-0001';
   mockToken.current = tokenFor(Object.keys(ROLE_LABELS));
 });
 
@@ -38,7 +43,7 @@ jest.mock('@/server/current-session', () => ({
   currentSession: async () => ({
     subject: 'USR_1',
     username: 'u',
-    organizationId: 'ORG-DEH-0001',
+    organizationId: mockToken.organizationId,
     accessToken: mockToken.current,
     accessTokenExpiresAt: 2_000_000_000,
     refreshToken: 'r',
@@ -53,11 +58,20 @@ jest.mock('@/server/identity', () => ({
 jest.mock('@/server/organizations', () => ({
   fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
 }));
-const mockNavigation: { href: string; label: string }[] = [];
+const mockNavigation: PortalItem[] = [];
 beforeEach(() => { mockNavigation.length = 0; });
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
   visiblePortalNavigation: () => mockNavigation,
+}));
+let mockRewardsEnabled = false;
+jest.mock('@/server/province', () => ({
+  ...jest.requireActual('@/server/province'),
+  moduleEnabled: (name: string) => name === 'rewards' && mockRewardsEnabled,
+}));
+jest.mock('@/server/credential-fetch', () => ({
+  ...jest.requireActual('@/server/credential-fetch'),
+  credentialFetch: jest.fn(),
 }));
 
 const RAW_CODE = /[A-Z_]{3,}/;
@@ -244,5 +258,106 @@ describe('organization purchasing shortcuts', () => {
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]')).toBeNull();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/orders?"]')).toBeNull();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]')).toBeNull();
+  });
+});
+
+describe('completed-purchase rewards shortcut', () => {
+  const actor = { rasta_uid: 'USR-sample-reader' };
+  const selector = '[aria-labelledby="home-shortcuts"] a[href^="/rewards"]';
+  beforeEach(() => {
+    mockRewardsEnabled = true;
+    user = makeUser();
+    jest.mocked(credentialFetch).mockClear();
+  });
+  afterEach(() => {
+    mockRewardsEnabled = false;
+    expect(credentialFetch).not.toHaveBeenCalled();
+  });
+
+  it('links straight to personal purchase history without displacing buying or RFQ links', async () => {
+    mockToken.current = tokenFor(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'], actor);
+    const session = (await currentSession())!;
+    const rfqs = pageHref(session, AGGREGATIONS, { view: 'buyer' });
+    mockNavigation.push(
+      { href: '/marketplace', label: 'بازار' },
+      { href: '/orders', label: 'سفارش‌ها' },
+      { href: '/procurement/demands', label: 'نیازهای تدارکات' },
+      { href: AGGREGATIONS, label: 'تجمیع نیازهای خرید' },
+      { destination: BUYER_RFQS, href: rfqs, label: 'استعلام‌های خرید' },
+      { href: '/suppliers', label: 'تأمین‌کنندگان' },
+    );
+    const { container } = await renderHome();
+    const links = container.querySelectorAll('[aria-labelledby="home-shortcuts"] a');
+    const history = pageHref(session, '/rewards#recent-grants', { history: 'purchases' });
+    expect(Array.from(links, link => link.getAttribute('href'))).toEqual([
+      '/marketplace',
+      '/orders',
+      expect.stringMatching(/^\/orders\?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=/),
+      '/procurement/demands',
+      AGGREGATIONS,
+      rfqs,
+      history,
+      '/suppliers',
+    ]);
+    const shortcut = container.querySelector(selector)!;
+    expect(shortcut.getAttribute('aria-label')).toBe('پاداش خریدهای تکمیل‌شده');
+    expect(shortcut.outerHTML).not.toMatch(/ORG-DEH|USR-sample-reader|USR_1/);
+  });
+
+  it.each(['OPERATOR', 'FLEET_MANAGER', 'UNION_ADMIN'])(
+    'offers personal history to %s without requiring ordering rights',
+    async (role) => {
+      mockToken.current = tokenFor([role], actor);
+      expect((await renderHome()).container.querySelector(selector)).not.toBeNull();
+    },
+  );
+
+  it('recognizes a realm administrator acting in an organization', async () => {
+    mockToken.current = tokenFor(['SUPPLIER'], { ...actor, realm_access: { roles: ['SYSTEM_ADMIN'] } });
+    expect((await renderHome()).container.querySelector(selector)).not.toBeNull();
+  });
+
+  it('requires an active organization', async () => {
+    mockToken.organizationId = null;
+    mockToken.current = tokens.actingAccessToken(null, [], actor);
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+  });
+
+  it('hides the shortcut when rewards are disabled', async () => {
+    mockToken.current = tokenFor(['OPERATOR'], actor);
+    mockRewardsEnabled = false;
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+  });
+
+  it.each([
+    ['PROCUREMENT_USER'], ['SUPPLIER'], ['WORKSHOP'], ['CONTRACTOR'], ['AUDITOR', 'DRIVER'],
+  ])('does not grant history to %s even with stale identity roles', async (...roles) => {
+    mockToken.current = tokenFor(roles, actor);
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+  });
+
+  it('requires an identified reader', async () => {
+    mockToken.current = tokenFor(['OPERATOR']);
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+  });
+
+  it('uses the pinned role after a remote switch and rejects the old link after a local switch', async () => {
+    mockToken.current = tokens.actingAccessToken('ORG-DEH-0002', [], {
+      ...actor,
+      org_ids: ['ORG-DEH-0001', 'ORG-DEH-0002'],
+      org_roles: ['ORG-DEH-0001:DRIVER', 'ORG-DEH-0002:SUPPLIER'],
+    });
+    const first = await renderHome();
+    const link = first.container.querySelector<HTMLAnchorElement>(selector)!;
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
+      kind: 'valid', params: { history: 'purchases' },
+    });
+    first.unmount();
+    mockToken.organizationId = 'ORG-DEH-0002';
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
+      kind: 'rejected', params: {},
+    });
   });
 });
