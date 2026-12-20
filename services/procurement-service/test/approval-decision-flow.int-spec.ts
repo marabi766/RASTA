@@ -616,7 +616,7 @@ it('binds signed reviewer claims to the issuing authority and rejects tenant sub
   }
 });
 
-it('advances two signed GRANTs once and recovers a lost final response without issuing a PO', async () => {
+it('recovers both signed GRANTs after final approval and refuses changed or revoked retries without issuing a PO', async () => {
   const h = await startApprovalApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
@@ -648,7 +648,9 @@ it('advances two signed GRANTs once and recovers a lost final response without i
     );
     await production.get(path).expect(404);
     await production.post(path + '/observation', {}).expect(404);
-    const grant = { decision: 'GRANT' };
+    const grant = { decision: 'GRANT' } as const;
+    const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
+    type Decision = typeof grant | typeof reject;
     const reviewer = (
       authority: string,
       userId: string,
@@ -681,8 +683,9 @@ it('advances two signed GRANTs once and recovers a lost final response without i
             .expect(204);
           return detail.terms;
         },
-        decide: () => caller.post(path + '/decision', grant, decisionKey),
-        recover: () => caller.post(path + '/decision/receipt', grant, decisionKey),
+        decide: (body: Decision = grant) => caller.post(path + '/decision', body, decisionKey),
+        recover: (body: Decision = grant) =>
+          caller.post(path + '/decision/receipt', body, decisionKey),
       };
     };
     const first = reviewer(authorities[0], 'USR_FIRST', 1, key());
@@ -716,7 +719,7 @@ it('advances two signed GRANTs once and recovers a lost final response without i
 
     expect(await final.observe()).toStrictEqual(terms);
     await expect(final.decide()).rejects.toMatchObject({ code: 'ECONNRESET' });
-    // The final decision must exist before either recovery request reaches the server.
+    // The final decision must exist before any recovery request reaches the server.
     await checkState('APPROVED');
     const committed = await approvalEvents(db, organizationId);
     expect(committed).toHaveLength(3);
@@ -749,12 +752,79 @@ it('advances two signed GRANTs once and recovers a lost final response without i
     ]);
     await final.decide().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
     await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
-    await checkState('APPROVED');
-    expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
-    expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
-      status: 'EVALUATED',
-      version: selection.expectedVersion,
+    const checkUnchanged = async (): Promise<void> => {
+      await checkState('APPROVED');
+      expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
+      expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+        status: 'EVALUATED',
+        version: selection.expectedVersion,
+      });
+    };
+    await first.recover().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
+    await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
+    await checkUnchanged();
+
+    // Reusing the key conflicts on write, but lookup must conceal even a completed receipt.
+    const conflict = await first.decide(reject).expect(409);
+    const mismatch = await first.recover(reject).expect(404);
+    await first.recover().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
+    await checkUnchanged();
+
+    // Keep the original signed token and key. Only the first reviewer's live standing changes.
+    const memberships = api.get(OpeningMemberships);
+    const read = memberships.read.bind(memberships);
+    const firstActor = first.evidence.actor.userId;
+    const revoked = jest.spyOn(memberships, 'read').mockImplementation(async (userId) => {
+      const current = await read(userId);
+      return userId === firstActor ? { ...current, memberships: [] } : current;
     });
+    const hidden = await first.recover().expect(404);
+    expect(revoked).toHaveBeenCalledWith(firstActor);
+    revoked.mockClear();
+    const denied = await first.decide().expect(404);
+    expect(revoked).toHaveBeenCalledWith(firstActor);
+    await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+    await checkUnchanged();
+
+    const failures = [conflict, mismatch, hidden, denied].map((response) => response.body);
+    const codes = ['IDEMPOTENCY_KEY_REUSED', 'NOT_FOUND', 'NOT_FOUND', 'NOT_FOUND'];
+    expect(failures.map((failure) => failure.code)).toStrictEqual(codes);
+    const audits = await approvalEvents(db, authorities[0]);
+    expect(audits).toHaveLength(failures.length);
+    for (const [index, audit] of audits.entries()) {
+      expect(audit).toMatchObject({
+        eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
+        partitionKey: authorities[0],
+      });
+      expect(eventEnvelopeSchema.parse(audit.payload).payload).toStrictEqual({
+        action: 'DECISION',
+        organizationId: authorities[0],
+        actorId: firstActor,
+        refusalCode: codes[index],
+        requestId: expect.any(String),
+        correlationId: expect.any(String),
+      });
+    }
+    expectNotDisclosed(audits, [approvalId]);
+    expectNotDisclosed(
+      [failures, audits],
+      [
+        organizationId,
+        id,
+        selection.quotationId,
+        ...suppliers,
+        authorities[1],
+        first.decisionKey,
+        lostKey,
+        reject.reason,
+        answer,
+        label,
+        unitPriceMinor,
+        amountMinor,
+        'APPROVED',
+        'REJECTED',
+      ],
+    );
   } finally {
     jest.restoreAllMocks();
     try {
