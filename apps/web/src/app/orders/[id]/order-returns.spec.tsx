@@ -4,7 +4,7 @@ import { isValidElement, type ReactNode } from 'react';
 import SettlementPage from '@/app/settlements/[id]/page';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
-import { pageContext } from '@/server/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { ReturnRequest } from '@/server/returns';
 import { credentialHeaders } from '@/server/session-organization';
@@ -19,7 +19,7 @@ import {
   STRANGER,
   SUPPLIER,
 } from '@/test/return-fixtures';
-import { OrderReturns } from './OrderReturns';
+import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
 
 jest.mock('next/navigation', () => ({
   redirect: jest.fn(() => {
@@ -95,6 +95,9 @@ const orderPath = `/v1/orders/${order.id}`;
 const settlementPath = `/v1/settlements/${order.economicSettlementId}`;
 const transactionPath = `/v1/transactions/${order.economicTransactionId}`;
 const creditLink = 'مشاهدهٔ اعتبار در تسویه';
+const retryCredit = 'بررسی دوبارهٔ اعتبار بازگشت‌ها';
+const retryList = 'بررسی دوبارهٔ درخواست‌های بازگشت';
+const queue = { role: 'BUYER', status: 'COMPLETED', cursor: 'ORD_PREV' };
 const summaryLabel = 'خلاصهٔ اعتبار بازگشت‌های سفارش';
 const shipmentPath = (id: string): string => `/v1/return-shipments?returnRequestId=${id}&limit=50`;
 const reversalPath = (id: string): string => `${settlementPath}/returns/${id}`;
@@ -132,16 +135,18 @@ beforeEach(() => {
 async function visit({
   items = [first, second],
   complete = true,
+  requests = { kind: 'OK', data: { items, complete } },
   organizationId = BUYER,
   roles = ['ORGANIZATION_ADMIN'],
 }: {
   items?: ReturnRequest[];
   complete?: boolean;
+  requests?: OrderReturnsProps['requests'];
   organizationId?: string;
   roles?: string[];
 } = {}): Promise<void> {
   const token = accessToken(organizationId, roles);
-  jest.mocked(currentSession).mockResolvedValue({
+  const session = {
     subject: 'user-1',
     username: 'test',
     organizationId,
@@ -150,20 +155,23 @@ async function visit({
     refreshToken: 'test',
     csrfToken: 'csrf',
     issuedAt: 1_900_000_000,
-  });
+  };
+  jest.mocked(currentSession).mockResolvedValue(session);
+  const path = `/orders/${order.id}`;
   const panel = await OrderReturns({
     orderId: order.id,
-    requests: { kind: 'OK', data: { items, complete } },
+    requests,
     offered: [],
     lines: [],
     notCompleted: false,
     csrfToken: 'csrf',
     binding: { person: 'test', owner: 'test', session: 'test', legacy: [] },
     sessionMaxAgeSeconds: 3600,
-    pageHref: orderPath,
+    pageHref: path,
+    readHref: pageHref(session, path, queue),
   });
   const { children } = panel.props as { children: ReactNode };
-  const serialized = JSON.stringify(children, (_key, value: unknown): unknown =>
+  const serialized = JSON.stringify({ children }, (_key, value: unknown): unknown =>
     isValidElement(value) ? value.props : value,
   );
   const { container } = render(panel);
@@ -272,6 +280,55 @@ function destination(request: ReturnRequest): Record<string, string> {
   });
   return query;
 }
+
+async function expectRetry(name: string): Promise<void> {
+  const session = await currentSession();
+  if (!session) throw new Error('Missing test session');
+  const retry = screen.getByRole('link', { name });
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(retry).toHaveAttribute(
+    'href',
+    `/orders/${order.id}?${new URLSearchParams({
+      ...queue,
+      ctx: pageContext(session),
+    })}`,
+  );
+  expect(retry.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  expect(retry.closest('form')).toBeNull();
+}
+
+it('recovers the scoped list and links only matching credits after a failed evidence read', async () => {
+  await visit({ requests: { kind: 'UNAVAILABLE', status: 503, correlationId: 'test-read' } });
+  await expectRetry(retryList);
+  expect(gateway).not.toHaveBeenCalled();
+  cleanup();
+
+  const path = reversalPath(second.id);
+  for (const unavailable of [
+    new GatewayRequestError(503, 'private-reason'),
+    reversal(first, '150'),
+  ]) {
+    evidence.set(path, unavailable);
+    await visit();
+    expectHidden();
+    await expectRetry(retryCredit);
+    expect(screen.queryByRole('link', { name: retryList })).toBeNull();
+    cleanup();
+  }
+  evidence.set(path, reversal(second, '50'));
+  await visit();
+  expect(screen.queryByRole('link', { name: retryCredit })).toBeNull();
+  expectSummary('۱۴۶٬۰۰۰٬۰۰۰ ریال', '۲۰۰ ریال', '۱۴۵٬۹۹۹٬۸۰۰ ریال');
+  destination(first);
+  destination(second);
+});
+
+it('keeps an incomplete empty list distinct from a confirmed empty list', async () => {
+  await visit({ items: [], complete: false });
+  await expectRetry(retryList);
+  expect(screen.queryByText(/درخواست بازگشتی ثبت نشده/)).toBeNull();
+  expect(gateway).not.toHaveBeenCalled();
+});
 
 function follow(
   query: Record<string, string | string[] | undefined>,
@@ -418,6 +475,7 @@ it.each([
 ] as const)('makes no financial reads for a %s', async (_label, organizationId, roles) => {
   await visit({ organizationId, roles: [...roles] });
   expectHidden();
+  expect(screen.queryByRole('link', { name: retryCredit })).toBeNull();
   expect(screen.queryByText(/بازپرداخت/)).not.toBeInTheDocument();
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -438,6 +496,7 @@ it('respects disabled settlement reads', async () => {
   jest.mocked(provincePageEnabled).mockReturnValue(false);
   await visit();
   expectHidden();
+  expect(screen.queryByRole('link', { name: retryCredit })).toBeNull();
   expect(gateway).not.toHaveBeenCalled();
 });
 
