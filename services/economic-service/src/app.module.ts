@@ -82,6 +82,7 @@ import { ENV, LOGGER, PAYMENT_PROVIDER, SOURCE_FACTS } from './tokens';
 import { SourceFactsClient, type SourceFacts } from './provenance/source-facts.client';
 import { OrganizationHierarchy } from './organization/organization-hierarchy';
 import { ECONOMIC_DLQ_TOPIC, moduleSelected, SERVICE_NAME, type EconomicEnv } from './config/env';
+import { LocalIntegrationModule, type LocalRewardAdapters } from './local-integration.module';
 
 // Distinct groups isolate approval and reward offsets (docs/07 § 7.10).
 // Nest starts each non-null provider on init. Never construct a consumer
@@ -492,6 +493,15 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
   /** Keep guards and workers on the deployment snapshot checked before Nest starts. */
   static forRoot(env: EconomicEnv): DynamicModule {
     return { module: AppModule, providers: [{ provide: ENV, useValue: env }] };
+  }
+
+  /** Explicit test composition only. Normal startup never selects fixture adapters. */
+  static forLocalIntegration(env: EconomicEnv, adapters: LocalRewardAdapters): DynamicModule {
+    const root = AppModule.forRoot(env);
+    return {
+      ...root,
+      imports: [...(root.imports ?? []), LocalIntegrationModule.register(env, adapters)],
+    };
   }
 
   configure(consumer: MiddlewareConsumer): void {

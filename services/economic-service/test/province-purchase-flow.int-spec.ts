@@ -12,14 +12,13 @@ import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { loadEconomicEnv, SERVICE_NAME } from '../src/config/env';
 import { LedgerService } from '../src/ledger/ledger.service';
+import { LocalIntegrationModule, type LocalRewardAdapters } from '../src/local-integration.module';
 import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { type ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
-import {
-  purchasePostingFixtureProvider,
-  PurchasePostingSimulation,
-} from '../src/reward/purchase-posting-simulation';
+import { IssuancePostingSimulation } from '../src/reward/issuance-posting-simulation';
+import { PurchasePostingSimulation } from '../src/reward/purchase-posting-simulation';
 import { RewardService } from '../src/reward/reward.service';
 import { LOGGER } from '../src/tokens';
 import { LedgerBalanceAudit } from '../src/wallet/balance-audit';
@@ -144,7 +143,52 @@ interface FrozenPurchase {
   details: { ruleId: string; points: number; periodKey: string }[];
 }
 
-function purchaseFixture() {
+const issuanceId = 'test-issuance';
+const issuanceKey = { organizationId, issuanceId };
+const issuanceRuleId = 'test-issuance-rule';
+const issued = {
+  ...issuanceKey,
+  beneficiaryUserId: userId,
+  kind: 'NEW_SALE',
+  issuedAt: completedAt,
+  verified: true,
+  simulated: false,
+  status: 'ISSUED',
+  revokedAt: null,
+};
+const asOf = new Date('2026-03-03T00:00:00Z');
+
+const resolveFixture: LocalRewardAdapters['resolveFixture'] = (record) => {
+  if (
+    record.organizationId !== organizationId ||
+    record.issuanceId !== issuanceId ||
+    record.beneficiaryUserId !== userId
+  )
+    return null;
+  return {
+    rule: {
+      organizationId,
+      ruleId: issuanceRuleId,
+      source: 'FIXTURE',
+      status: 'ACTIVE',
+      kind: issued.kind,
+      validFrom: completedAt,
+      validTo: null,
+      points: 50,
+      periodType: 'MONTH',
+      periodCap: 80,
+    },
+    usage: {
+      organizationId,
+      beneficiaryUserId: userId,
+      ruleId: issuanceRuleId,
+      periodKey: '2026-03',
+      usedPoints: 0,
+    },
+  };
+};
+
+function rewardFixture() {
   const claim = { ...payload };
   const settlement = {
     id: settlementId,
@@ -183,7 +227,7 @@ function purchaseFixture() {
   );
   const commits: FrozenPurchase[] = [];
   const faults = { evaluation: {}, detail: {} };
-  const provider = purchasePostingFixtureProvider(() => {
+  const createPurchase: LocalRewardAdapters['createPurchase'] = () => {
     let frozen: FrozenPurchase | null = null;
     const db = {
       async transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
@@ -244,7 +288,6 @@ function purchaseFixture() {
       reservation: {
         db,
         marketplace: { order },
-        profile: { provinceId: 'test', modules: ['parts', 'rewards'] },
       },
       resolveSettlement,
       readDelivery: async () => ({ event: { ...event, payload: claim }, asOf: at }),
@@ -272,24 +315,38 @@ function purchaseFixture() {
       }),
       reversalDb: { $queryRaw: query },
     };
-  });
-  return { provider, query, claim, settlement, order, faults, commits, resolveSettlement };
+  };
+  const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
+  const adapters: LocalRewardAdapters = { createPurchase, readIssuance, resolveFixture };
+  return {
+    adapters,
+    readIssuance,
+    query,
+    claim,
+    settlement,
+    order,
+    faults,
+    commits,
+    resolveSettlement,
+  };
 }
 
-// Append the optional provider to this application only. Keep the actual controllers,
-// context middleware, global guards and exception filter from AppModule.forRoot.
-async function start(provider?: ReturnType<typeof purchasePostingFixtureProvider>) {
-  const env = loadEconomicEnv({
+function testEnvironment(profile = provinceJson('parts', 'insurance', 'rewards')) {
+  return loadEconomicEnv({
     ...ECONOMIC_TEST_SOURCE,
     NODE_ENV: 'test',
     KAFKA_ALLOW_PLAINTEXT: 'true',
-    RASTA_PROVINCE_PROFILE: provinceJson('parts', 'rewards'),
+    RASTA_PROVINCE_PROFILE: profile,
     MAINTENANCE_SERVICE_URL: undefined,
     CONTRACT_SERVICE_URL: undefined,
     FLEET_SERVICE_URL: undefined,
   });
-  const root = AppModule.forRoot(env);
-  if (provider) root.providers = [...(root.providers ?? []), provider];
+}
+
+// Keep the real controllers, context middleware, guards and exception filter.
+async function start(adapters?: LocalRewardAdapters) {
+  const env = testEnvironment();
+  const root = adapters ? AppModule.forLocalIntegration(env, adapters) : AppModule.forRoot(env);
 
   const databaseAccess = jest.fn((): never => {
     throw new Error('Statement fixture must not access the financial database');
@@ -320,43 +377,72 @@ async function start(provider?: ReturnType<typeof purchasePostingFixtureProvider
   }
   const moduleRef = await builder.compile();
   // No platform account bootstrap or external identity provider in this isolated app.
-  jest.spyOn(moduleRef.get(LedgerService), 'ensurePlatformAccounts').mockResolvedValue(undefined);
+  const ledger = moduleRef.get(LedgerService);
+  jest.spyOn(ledger, 'ensurePlatformAccounts').mockResolvedValue(undefined);
+  const postJournal = jest.spyOn(ledger, 'post');
+  const enqueue = jest.spyOn(ledger, 'enqueue');
   jest
     .spyOn(moduleRef.get<AuthGuardOptions>(AUTH_OPTIONS).tokenVerifier, 'verifyUserToken')
     .mockImplementation(apiTokenVerifier(env).verifyUserToken);
   const app = moduleRef.createNestApplication();
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
-  return { app, databaseAccess };
+  return { app, databaseAccess, postJournal, enqueue };
 }
 
 function post(app: INestApplication, token = reader()): request.Test {
   return request(app.getHttpServer()).post(path).auth(token, { type: 'bearer' });
 }
 
-describe('provincial purchase statement through AppModule', () => {
+function issuanceStatement(app: INestApplication, token = reader()): request.Test {
+  return request(app.getHttpServer())
+    .post('/v1/rewards/me/issuance/statement')
+    .auth(token, { type: 'bearer' })
+    .send({ issuanceId });
+}
+
+describe('provincial reward statements through AppModule', () => {
   let harness: Awaited<ReturnType<typeof start>> | undefined;
 
   afterEach(async () => {
     if (!harness) return;
-    const { app, databaseAccess } = harness;
+    const { app, databaseAccess, postJournal, enqueue } = harness;
     harness = undefined;
     await app.close();
     expect(databaseAccess).not.toHaveBeenCalled();
+    expect(postJournal).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
   });
 
-  it('keeps the default application closed even with parts and rewards selected', async () => {
+  it('rejects local integration outside test or without both sources and rewards', () => {
+    const { adapters } = rewardFixture();
+    for (const env of [
+      { ...testEnvironment(), NODE_ENV: 'production' as const },
+      { ...testEnvironment(), NODE_ENV: 'development' as const },
+      testEnvironment(provinceJson('parts', 'insurance')),
+      testEnvironment(provinceJson('insurance', 'rewards')),
+      testEnvironment(provinceJson('parts', 'rewards')),
+    ]) {
+      expect(() => AppModule.forLocalIntegration(env, adapters)).toThrow(
+        'Local reward integration',
+      );
+    }
+  });
+
+  it('keeps both simulations closed by default even with all three modules selected', async () => {
     harness = await start();
     const { app } = harness;
     expect(app.get(RewardService).moduleEnabled).toBe(true);
     expect(app.get(RewardService).grantsAvailable).toBe(false);
     expect(() => app.get(PurchasePostingSimulation)).toThrow();
+    expect(() => app.get(IssuancePostingSimulation)).toThrow();
     await post(app).send({ orderId }).expect(403);
+    await issuanceStatement(app).expect(403);
   });
 
   it('rejects unauthorized requests and caller-supplied scope before looking up points', async () => {
-    const { provider } = purchaseFixture();
-    harness = await start(provider);
+    const { adapters } = rewardFixture();
+    harness = await start(adapters);
     const { app } = harness;
     const read = jest.spyOn(app.get(PurchasePostingSimulation), 'myStatement');
     await request(app.getHttpServer()).post(path).send({ orderId }).expect(401);
@@ -375,8 +461,8 @@ describe('provincial purchase statement through AppModule', () => {
   });
 
   it('requires matching settlement and committed reservation evidence even on retry', async () => {
-    const { provider, claim, settlement, order, commits, faults } = purchaseFixture();
-    harness = await start(provider);
+    const { adapters, claim, settlement, order, commits, faults } = rewardFixture();
+    harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
     const deliver = () => runWithContext(system, () => simulation.simulate(scope));
@@ -427,8 +513,8 @@ describe('provincial purchase statement through AppModule', () => {
   });
 
   it('rejects forged deliveries and rechecks owner evidence before accepting a replay', async () => {
-    const { provider, resolveSettlement, settlement, order, commits, query } = purchaseFixture();
-    harness = await start(provider);
+    const { adapters, resolveSettlement, settlement, order, commits, query } = rewardFixture();
+    harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
     expect(await simulation.deliver(settled)).toBeNull();
@@ -481,8 +567,8 @@ describe('provincial purchase statement through AppModule', () => {
   });
 
   it('retains a verified reversal before settlement and exposes no award on either replay', async () => {
-    const { provider, query, commits } = purchaseFixture();
-    harness = await start(provider);
+    const { adapters, query, commits } = rewardFixture();
+    harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
     await runWithContext(system, async () => {
@@ -503,9 +589,9 @@ describe('provincial purchase statement through AppModule', () => {
       .expect(200, { source: 'FIXTURE', statement: null });
   });
 
-  it('offsets only verified grants once and keeps the statement private across replay', async () => {
-    const { provider, query, order, commits } = purchaseFixture();
-    harness = await start(provider);
+  it('posts and reverses both verified sources independently once in one app', async () => {
+    const { adapters, readIssuance, query, order, commits } = rewardFixture();
+    harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
     const purchase = { ...scope, settlementId };
@@ -564,10 +650,47 @@ describe('provincial purchase statement through AppModule', () => {
     };
     await checkStatement('0', '5');
 
-    // Reusing a provider definition must not let one app read another's postings.
-    const isolated = await Test.createTestingModule({ providers: [provider] }).compile();
+    const issuance = app.get(IssuancePostingSimulation);
+    const deliver = () => issuance.deliverIssuance(issuanceKey, asOf);
+    const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+    await expect(runWithContext(otherTenant, deliver)).resolves.toEqual(refused);
+    expect(readIssuance).not.toHaveBeenCalled();
+    readIssuance.mockResolvedValueOnce({ ...issued, verified: false }).mockResolvedValue(issued);
+    await runWithContext(system, async () => {
+      expect(await deliver()).toEqual(refused);
+      expect(await deliver()).toEqual({ status: 'SIMULATED', addedPoints: 50, frozenPoints: 50 });
+      expect(await deliver()).toEqual({ status: 'REPLAY', addedPoints: 0, frozenPoints: 50 });
+    });
+    const checkIssuance = async (
+      compensationPoints: string,
+      remainingPoints: string,
+    ): Promise<void> => {
+      await issuanceStatement(app)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          statement: { originalPoints: '50', compensationPoints, remainingPoints },
+        });
+      for (const token of [reader(foreign), reader(organizationId, 'USR-PEER')]) {
+        await issuanceStatement(app, token)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, { source: 'FIXTURE', statement: null });
+      }
+    };
+    await checkIssuance('0', '50');
+
+    // Reusing the adapters must not let one app read another's postings.
+    const isolated = await Test.createTestingModule({
+      imports: [LocalIntegrationModule.register(testEnvironment(), adapters)],
+    }).compile();
     try {
       const second = isolated.get(PurchasePostingSimulation);
+      const otherIssuance = isolated.get(IssuancePostingSimulation);
+      expect(
+        runWithContext(system, () =>
+          otherIssuance.history({ organizationId, beneficiaryUserId: userId }),
+        ),
+      ).toEqual([]);
       expect(runWithContext(system, () => second.postedPoints(scope, ruleId))).toBeUndefined();
     } finally {
       await isolated.close();
@@ -616,6 +739,20 @@ describe('provincial purchase statement through AppModule', () => {
       if (added === null) await checkStatement('0', '5');
       else await checkStatement('-5', '0');
     }
+
+    await checkIssuance('0', '50');
+    readIssuance.mockResolvedValue({
+      ...issued,
+      status: 'REVOKED',
+      revokedAt: '2026-03-02T00:00:00Z',
+    });
+    await runWithContext(system, async () => {
+      const revoke = () => issuance.deliverRevocation(issuanceKey, asOf);
+      expect(await revoke()).toEqual({ status: 'SIMULATED', addedPoints: -50 });
+      expect(await revoke()).toEqual({ status: 'REPLAY', addedPoints: 0 });
+    });
+    await checkIssuance('-50', '0');
+    expect(readIssuance.mock.calls).toEqual(Array(5).fill([organizationId, issuanceId]));
 
     // Even a late duplicate with stale SETTLED evidence cannot reopen the award.
     await runWithContext(system, async () => {
