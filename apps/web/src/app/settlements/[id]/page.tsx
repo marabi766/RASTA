@@ -1,33 +1,117 @@
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
-import { fetchSettlement } from '@/server/settlements';
+import { webServerEnv } from '@/server/env';
+import { fetchReturnOrder } from '@/server/orders';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { readReturnRefund, type ReturnRefund } from '@/server/return-refund';
+import {
+  RETURN_ORDER_ID_PATTERN,
+  assessShipments,
+  canReadReturns,
+  fetchReturn,
+  fetchReturnShipments,
+  returnCallerOf,
+} from '@/server/returns';
+import type { WebSession } from '@/server/session';
+import { actingScope } from '@/server/session-organization';
+import { fetchSettlement, type Settlement } from '@/server/settlements';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
-import { SettlementDetailScreen } from '../SettlementDetailScreen';
-import { actingScope } from '@/server/session-organization';
+import { RETURN_ID_PATTERN, SettlementDetailScreen } from '../SettlementDetailScreen';
 
-/**
- * The `/settlements/[id]` route. No role check here: economic-service answers
- * 404 for a settlement the caller was not party to, exactly as for a missing
- * one, and the screen renders both the same way.
- */
 export const dynamic = 'force-dynamic';
 
-export default async function SettlementPage({ params }: { params: Promise<{ id: string }> }) {
+const returnIdSchema = z.string().regex(RETURN_ID_PATTERN);
+const unavailable = { status: 'UNVERIFIED' } as const;
+
+async function lookupRefund(
+  session: WebSession,
+  settlement: Settlement,
+  returnId: string,
+): Promise<ReturnRefund> {
+  const request = await fetchReturn(session, returnId);
+  if (
+    request.kind !== 'OK' ||
+    request.data.status !== 'RESOLVED' ||
+    request.data.buyerOrganizationId !== settlement.payerOrganizationId ||
+    request.data.supplierOrganizationId !== settlement.payeeOrganizationId ||
+    !RETURN_ORDER_ID_PATTERN.test(request.data.orderId)
+  )
+    return unavailable;
+
+  // The return reader follows the order's settlement. Pin it to this page first.
+  const order = await fetchReturnOrder(session, request.data.orderId);
+  if (
+    order.kind !== 'OK' ||
+    order.data.economicSettlementId !== settlement.id ||
+    order.data.economicTransactionId !== settlement.transactionId ||
+    order.data.buyerOrganizationId !== settlement.payerOrganizationId ||
+    order.data.supplierOrganizationId !== settlement.payeeOrganizationId ||
+    order.data.currency !== settlement.currency ||
+    order.data.totalAmountMinor !== settlement.grossAmountMinor
+  )
+    return unavailable;
+
+  const shipments = assessShipments(request.data, await fetchReturnShipments(session, returnId));
+  return (
+    (await readReturnRefund(session, returnId, request.data, order.data, shipments)) ?? unavailable
+  );
+}
+
+export default async function SettlementPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/settlements/${id}`)}`);
 
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  // The context tag is shared across logins in one organization.
+  const purpose = `settlement-return/${id}`;
+  const submitted = query.lookup !== undefined || query.returnId !== undefined;
+  if (
+    kind === 'rejected' ||
+    (submitted && !verifyPayload(session, purpose, query.lookup, z.object({})))
+  ) {
+    redirect('/settlements');
+  }
+
   const result = await fetchSettlement(session, id);
+  const caller = returnCallerOf(session);
+  const payer = result.kind === 'OK' && caller.organizationId === result.data.payerOrganizationId;
+  const parsed = returnIdSchema.safeParse(query.returnId);
+  const lookup =
+    payer && canReadReturns(caller.roles)
+      ? {
+          context: pageContext(session),
+          stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
+          invalid: submitted && !parsed.success,
+          evidence: parsed.success
+            ? {
+                returnId: parsed.data,
+                refund: await lookupRefund(session, result.data, parsed.data),
+              }
+            : undefined,
+        }
+      : undefined;
 
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/settlements" />}
     >
@@ -38,7 +122,7 @@ export default async function SettlementPage({ params }: { params: Promise<{ id:
         </ButtonLink>
       </div>
       <div className="mt-4">
-        <SettlementDetailScreen result={result} />
+        <SettlementDetailScreen result={result} lookup={lookup} />
       </div>
     </AppShell>
   );

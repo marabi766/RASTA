@@ -1,9 +1,96 @@
+import { ContextField } from '@/app/ContextField';
 import { OrganizationReference } from '@/app/OrganizationReference';
-import { Alert, EmptyState, ErrorState, Identifier, NoAccessState, Section } from '@/ui';
-import { formatJalaliDateLong } from '@/lib/format';
+import {
+  Alert,
+  Button,
+  controlClassName,
+  EmptyState,
+  ErrorState,
+  Identifier,
+  NoAccessState,
+  Section,
+} from '@/ui';
+import { formatJalaliDateLong, formatMoney, IRR } from '@/lib/format';
 import { SETTLEMENT_SIMULATION_NOTICE } from '@/lib/settlement-fields';
 import { formatOrderAmount } from '@/app/orders/OrdersScreen';
 import type { ReadResult, Settlement } from '@/server/settlements';
+import type { ReturnRefund } from '@/server/return-refund';
+
+export const RETURN_ID_PATTERN = /^RET_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+interface RefundLookup {
+  readonly context: string;
+  readonly stamp: string;
+  readonly invalid: boolean;
+  readonly evidence: { returnId: string; refund: ReturnRefund } | undefined;
+}
+
+const refundMessages = {
+  UNLINKED: 'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است.',
+  PENDING: 'پروندهٔ بازپرداخت در انتظار تصمیم است. هنوز اعتباری برای این پرونده ثبت نشده است.',
+  REJECTED: 'بازپرداخت این پرونده رد شده و اعتباری برای آن ثبت نشده است.',
+  UNVERIFIED: 'وضعیت بازپرداخت برای این تسویه قابل تأیید نیست.',
+};
+
+function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): React.JSX.Element {
+  const { evidence } = lookup;
+  return (
+    <Section headingId="return-refund" title="پیگیری بازپرداخت کالا">
+      <form
+        method="get"
+        action={`/settlements/${id}`}
+        aria-label="پیگیری بازپرداخت کالا"
+        className="flex flex-wrap items-end gap-2"
+      >
+        <ContextField context={lookup.context} />
+        <input type="hidden" name="lookup" value={lookup.stamp} />
+        <label htmlFor="settlement-return" className="flex w-full max-w-sm flex-col gap-1 text-sm">
+          <span id="settlement-return-label" className="font-medium">
+            شناسهٔ درخواست بازگشت
+          </span>
+          <span id="settlement-return-hint" className="text-content-muted">
+            شناسهٔ کامل درخواست را با پیشوند <bdi dir="ltr">RET_</bdi> وارد کنید.
+          </span>
+          <input
+            key={evidence?.returnId}
+            id="settlement-return"
+            aria-labelledby="settlement-return-label"
+            aria-describedby="settlement-return-hint"
+            className={controlClassName}
+            name="returnId"
+            dir="ltr"
+            autoComplete="off"
+            spellCheck={false}
+            defaultValue={evidence?.returnId}
+            pattern={RETURN_ID_PATTERN.source}
+            required
+          />
+        </label>
+        <Button type="submit">بررسی بازپرداخت</Button>
+      </form>
+      {lookup.invalid && (
+        <Alert tone="warning" className="mt-3">
+          شناسهٔ درخواست بازگشت معتبر نیست.
+        </Alert>
+      )}
+      {evidence && (
+        <Alert tone={evidence.refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-3">
+          <p>
+            درخواست بازگشت <Identifier>{evidence.returnId}</Identifier>
+          </p>
+          {evidence.refund.status === 'APPLIED' ? (
+            <p>
+              در این تسویهٔ نمایشی، مبلغ <bdi>{formatMoney(evidence.refund.grossMinor, IRR)}</bdi>{' '}
+              به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+            </p>
+          ) : (
+            refundMessages[evidence.refund.status]
+          )}
+        </Alert>
+      )}
+    </Section>
+  );
+}
 
 /**
  * One settlement (`/settlements/[id]`).
@@ -16,6 +103,7 @@ import type { ReadResult, Settlement } from '@/server/settlements';
 
 export interface SettlementDetailScreenProps {
   readonly result: ReadResult<Settlement>;
+  readonly lookup?: RefundLookup | undefined;
 }
 
 function Row({ term, children }: { term: string; children: React.ReactNode }) {
@@ -27,7 +115,10 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
   );
 }
 
-export function SettlementDetailScreen({ result }: SettlementDetailScreenProps) {
+export function SettlementDetailScreen({
+  result,
+  lookup,
+}: SettlementDetailScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="این تسویه در اختیار شما نیست." />;
   }
@@ -77,6 +168,7 @@ export function SettlementDetailScreen({ result }: SettlementDetailScreenProps) 
           <Row term="زمان تسویه">{formatJalaliDateLong(s.settledAt)}</Row>
         </dl>
       </Section>
+      {lookup && <RefundSection id={s.id} lookup={lookup} />}
     </div>
   );
 }
