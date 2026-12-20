@@ -744,7 +744,26 @@ describe('semantic deduplication against PostgreSQL', () => {
         claimToken: organizationId === expired ? 'expired' : null,
         attemptCount: 0,
       });
-      expect(rows.attempts).toHaveLength(0);
+      // Both in-app notifications have already been delivered. Neither the
+      // older maintenance email nor the just-claimed inspection email ran.
+      expect(rows.deliveries).toHaveLength(2);
+      expect(rows.attempts).toHaveLength(2);
+      for (const notice of rows.inApp) {
+        expect(rows.deliveries).toContainEqual(
+          expect.objectContaining({ id: notice.deliveryId, status: 'SENT', attemptCount: 1 }),
+        );
+        expect(rows.attempts).toContainEqual(
+          expect.objectContaining({
+            deliveryId: notice.deliveryId,
+            attemptNo: 1,
+            outcome: 'SUCCESS',
+          }),
+        );
+      }
+      for (const email of rows.emailDeliveries) {
+        expect(email.attemptCount).toBe(0);
+        expect(rows.attempts.some((attempt) => attempt.deliveryId === email.id)).toBe(false);
+      }
       expect(mail.filter((row) => row.organizationId === organizationId)).toEqual([
         expect.objectContaining({
           ruleKey: 'inspection.expiring',

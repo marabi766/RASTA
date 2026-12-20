@@ -1,6 +1,7 @@
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { runUnscoped } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import {
@@ -183,27 +184,29 @@ describe('preferences decide who is told', () => {
         actionPath: (isReturn ? '/returns/' : '/orders/') + event.aggregateId,
       });
       if (event.eventName === 'ORDER_FUNDS_HELD') {
-        const stored = JSON.stringify(notice);
-        for (const key of [
-          'transactionId',
-          'totalAmountMinor',
-          'currency',
-          'supplierOrganizationId',
-        ]) {
-          expect(stored).not.toContain(String(event.payload[key]));
-        }
+        expectNotDisclosed(
+          notice,
+          ['transactionId', 'totalAmountMinor', 'currency', 'supplierOrganizationId'].map((key) =>
+            String(event.payload[key]),
+          ),
+          { input: event.payload },
+        );
       }
       if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
-        const stored = JSON.stringify(notice);
-        for (const key of ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution']) {
-          expect(stored).not.toContain(String(event.payload[key]));
-        }
+        expectNotDisclosed(
+          notice,
+          ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution'].map((key) =>
+            String(event.payload[key]),
+          ),
+          { input: event.payload },
+        );
       }
       if (event.eventName === 'ORDER_DISPUTED') {
-        const stored = JSON.stringify(notice);
-        expect(stored).not.toContain(String(event.payload.reason));
-        expect(stored).not.toContain(String(event.payload.raisedBy));
-        expect(stored).not.toContain(String(event.payload.disputeId));
+        expectNotDisclosed(
+          notice,
+          ['reason', 'raisedBy', 'disputeId'].map((key) => String(event.payload[key])),
+          { input: event.payload },
+        );
       }
     }
     expect(rows.deliveries.find(({ userId }) => userId === muted)).toMatchObject({
@@ -302,18 +305,19 @@ describe('preferences decide who is told', () => {
         actionPath: '/wallet',
       },
     ]);
-    const stored = JSON.stringify(rows.inApp);
-    for (const value of [
-      payload.paymentIntentId,
-      payload.transactionId,
-      payload.journalId,
-      payload.walletId,
-      payload.amountMinor,
-      payload.currency,
-      payload.provider,
-    ]) {
-      expect(stored).not.toContain(value);
-    }
+    expectNotDisclosed(
+      rows.inApp,
+      [
+        payload.paymentIntentId,
+        payload.transactionId,
+        payload.journalId,
+        payload.walletId,
+        payload.amountMinor,
+        payload.currency,
+        payload.provider,
+      ],
+      { input: payload },
+    );
     expect(rows.deliveries.find(({ userId }) => userId === muted)).toMatchObject({
       status: 'SUPPRESSED',
       suppressionReason: 'PREFERENCE_OPT_OUT',

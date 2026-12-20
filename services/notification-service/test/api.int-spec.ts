@@ -569,25 +569,49 @@ describe('notification read API (real application)', () => {
     expect(homeless.body.code).toBe('FORBIDDEN');
   });
 
-  it('lets every role — AUDITOR included — read its own inbox and nobody else’s', async () => {
+  it('isolates the inbox for every active tenant role, even alongside a global role', async () => {
     const org = organization();
-    for (const role of [
-      'AUDITOR',
-      'DRIVER',
-      'SUPPLIER',
-      'SYSTEM_ADMIN',
-      'UNION_ADMIN',
-      'ORGANIZATION_ADMIN',
+    for (const roles of [
+      ['AUDITOR'],
+      ['DRIVER'],
+      ['SUPPLIER'],
+      ['UNION_ADMIN'],
+      ['ORGANIZATION_ADMIN'],
+      ['FLEET_MANAGER'],
+      ['PROCUREMENT_USER'],
+      ['OPERATOR'],
+      ['WORKSHOP'],
+      ['CONTRACTOR'],
+      ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN'],
     ]) {
       const me = newUserId();
       const other = newUserId();
       const mine = await seedNotification(api.prisma, { organizationId: org, userId: me });
       await seedNotification(api.prisma, { organizationId: org, userId: other });
 
-      const response = await get('/v1/notifications', userToken(me, org, [role]));
+      const response = await get('/v1/notifications', userToken(me, org, roles));
       expect(response.status).toBe(200);
       expect(response.body.items.map((i: { id: string }) => i.id)).toEqual([mine.id]);
     }
+  });
+
+  it('does not turn a global role alone into organization inbox access', async () => {
+    const org = organization();
+    const me = newUserId();
+    const { id } = await seedNotification(api.prisma, { organizationId: org, userId: me });
+    const token = userToken(me, org, ['SYSTEM_ADMIN']);
+    for (const path of [
+      '/v1/notifications',
+      '/v1/notifications/' + id,
+      '/v1/notifications?userId=' + newUserId(),
+    ]) {
+      const response = await get(path, token);
+      expect(response.status).toBe(403);
+      expect(response.body.code).toBe('TENANT_MISMATCH');
+      expect(response.body).not.toHaveProperty('items');
+    }
+    expect((await post('/v1/notifications/' + id + '/read', token)).status).toBe(403);
+    expect((await rowById(api.prisma, id))?.readAt).toBeNull();
   });
 
   it('has no DELETE and no administrative route', async () => {
@@ -602,8 +626,12 @@ describe('notification read API (real application)', () => {
       ).status,
     ).toBe(404);
     expect(
-      (await get(`/v1/notifications?userId=${newUserId()}`, userToken(me, org, ['SYSTEM_ADMIN'])))
-        .status,
+      (
+        await get(
+          `/v1/notifications?userId=${newUserId()}`,
+          userToken(me, org, ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN']),
+        )
+      ).status,
     ).toBe(400);
     expect(await rowById(api.prisma, id)).not.toBeNull();
   });

@@ -199,7 +199,6 @@ export async function startApi(): Promise<ApiHarness> {
           },
           // JUSTIFIED-ANY: the guard depends on the concrete TokenVerifier
           // class and this stub implements only the method it calls.
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } as any,
       }),
     })
@@ -344,8 +343,8 @@ export function rowById(prisma: PrismaService, id: string) {
  * What the realm issues for a test actor since ADR-060: the active
  * organization among the memberships (the projector never writes one outside
  * them), and every role the actor holds, in each membership, as
- * `organization_roles` — the claim the guard reads roles from. As for the
- * seeded `system.admin`, `SYSTEM_ADMIN` is both a pair and a realm role.
+ * `organization_roles`. A global role stays in realm roles only. Even a
+ * system administrator needs a tenant role to open a tenant's inbox.
  */
 function projectedClaims(claims: {
   organizationId?: string;
@@ -360,7 +359,9 @@ function projectedClaims(claims: {
     ),
   ];
   const organizationRoles = organizationIds.flatMap((organizationId) =>
-    claims.roles.map((role) => `${organizationId}:${role}`),
+    claims.roles
+      .filter((role) => role !== 'SYSTEM_ADMIN')
+      .map((role) => `${organizationId}:${role}`),
   );
   return { organizationIds, organizationRoles };
 }
