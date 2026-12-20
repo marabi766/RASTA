@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh CMS organization names
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=15s
+[Install]
+WantedBy=timers.target

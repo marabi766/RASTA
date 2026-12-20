@@ -132,6 +132,13 @@ def logout(h):
 
 
 def organizations(token):
+    from pathlib import Path
+    directory=Path('/run/rasta-cms-directory/names.json')
+    try:
+        if time.time()-directory.stat().st_mtime < 900:
+            return json.loads(directory.read_bytes())
+    except (OSError,ValueError):
+        pass
     cursor=''
     out={}
     for _ in range(60):

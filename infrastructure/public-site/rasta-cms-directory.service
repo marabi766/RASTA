@@ -1,0 +1,11 @@
+[Unit]
+Description=Read-only Rasta CMS organization picker
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/rasta-public/cms-directory.py
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
