@@ -231,6 +231,12 @@ test('purchase reservation objects are checked in both directions, with data onl
     ['constraint', 'ck_purchase_detail_period'],
     ['trigger', 'tg_purchase_reward_detail_immutable'],
     ['function', 'preserve_purchase_reward_detail'],
+    ['table', 'reward_purchase_reservation_compensation_detail'],
+    ['index', 'ux_purchase_reservation_award'],
+    ['constraint', 'pk_purchase_compensation'],
+    ['constraint', 'fk_purchase_compensation_reservation'],
+    ['constraint', 'ck_purchase_compensation_points'],
+    ['trigger', 'tg_purchase_compensation_immutable'],
   ]) {
     assert.ok(up.includes(`${kind} % is missing', '${name}'`), name);
     assert.ok(down.includes(`${kind} % is still present', '${name}'`), name);
@@ -250,8 +256,22 @@ test('purchase reservation objects are checked in both directions, with data onl
   assert.match(up, /5, ' {3}', 'ck_purchase_detail_period'/);
   assert.match(up, /UPDATE reward_purchase_reservation_detail/);
   assert.match(up, /DELETE FROM reward_purchase_reservation_detail/);
-  assert.match(up, /TRUNCATE reward_purchase_reservation_detail/);
-  assert.equal(up.match(/EXCEPTION WHEN restrict_violation THEN NULL;/g)?.length, 3);
+  assert.match(
+    up,
+    /TRUNCATE reward_purchase_reservation_detail, reward_purchase_reservation_compensation_detail/,
+  );
+  assert.match(
+    up,
+    /other_tenant, event_kind, 'ORDER-2', monthly, 5, -1, 'fk_purchase_compensation_reservation'/,
+  );
+  assert.match(up, /monthly, 15, -15, 'fk_purchase_compensation_reservation'/);
+  assert.match(up, /monthly, 5, -6, 'ck_purchase_compensation_points'/);
+  assert.match(up, /failed_constraint IS DISTINCT FROM 'pk_purchase_compensation'/);
+  assert.match(up, /IS DISTINCT FROM ARRAY\[-1, -5\]/);
+  assert.match(up, /UPDATE reward_purchase_reservation_compensation_detail/);
+  assert.match(up, /DELETE FROM reward_purchase_reservation_compensation_detail/);
+  assert.match(up, /TRUNCATE reward_purchase_reservation_compensation_detail/);
+  assert.equal(up.match(/EXCEPTION WHEN restrict_violation THEN NULL;/g)?.length, 6);
 });
 
 const APPROVAL_POLICY = '20261217090000_approval_policy';
@@ -509,12 +529,66 @@ for (const [label, from, to, problem] of [
 }
 
 const PURCHASE_DETAIL = '20261217170000_purchase_reward_reservation_detail';
+const PURCHASE_COMPENSATION = '20261220170000_purchase_reward_reservation_compensation_detail';
 const PURCHASE_DOWN = join(
   ROOT,
   'services/economic-service/prisma/migrations',
   PURCHASE_DETAIL,
   'down.sql',
 );
+
+test('purchase reservation offsets bind the signed amount to one immutable award', () => {
+  const { read } = serviceMigrations('economic');
+  const sql = withoutComments(read(PURCHASE_COMPENSATION)).replace(/\s+/g, ' ');
+  const key = 'organization_id, trigger_event, source_reference, rule_id';
+  assert.ok(
+    sql.includes(
+      `CREATE UNIQUE INDEX ux_purchase_reservation_award ON reward_purchase_reservation_detail (${key}, points)`,
+    ),
+  );
+  assert.ok(sql.includes(`PRIMARY KEY (${key})`));
+  assert.ok(
+    sql.includes(
+      `FOREIGN KEY (${key}, reserved_points) REFERENCES reward_purchase_reservation_detail (${key}, points) ON UPDATE RESTRICT ON DELETE RESTRICT`,
+    ),
+  );
+  assert.match(sql, /CHECK \(compensation_points BETWEEN -reserved_points::bigint AND -1\)/);
+  assert.match(
+    sql,
+    /BEFORE UPDATE OR DELETE OR TRUNCATE ON reward_purchase_reservation_compensation_detail FOR EACH STATEMENT EXECUTE FUNCTION preserve_purchase_reward_detail\(\)/,
+  );
+  assert.doesNotMatch(sql, /INSERT INTO|UPDATE reward_|DELETE FROM|DISABLE TRIGGER/i);
+});
+
+test('purchase reservation compensation rollback guards recorded offsets and keeps the original award', () => {
+  const down = readFileSync(
+    join(ROOT, 'services/economic-service/prisma/migrations', PURCHASE_COMPENSATION, 'down.sql'),
+    'utf8',
+  );
+  assert.deepEqual(downFileMode(down), { mode: 'single-transaction', problems: [] });
+  assert.deepEqual(ledgerDeletes(down), [PURCHASE_COMPENSATION]);
+  const sql = withoutComments(down).trim().replace(/\s+/g, ' ');
+  assert.match(
+    sql,
+    /^LOCK TABLE reward_purchase_reservation_compensation_detail IN ACCESS EXCLUSIVE MODE; DO \$\$ BEGIN IF EXISTS \(SELECT 1 FROM reward_purchase_reservation_compensation_detail\) THEN RAISE EXCEPTION/,
+  );
+  assert.match(
+    sql,
+    /END IF; END \$\$; DROP TABLE reward_purchase_reservation_compensation_detail; DROP INDEX ux_purchase_reservation_award; DELETE FROM "_prisma_migrations"/,
+  );
+  assert.doesNotMatch(sql, /CASCADE|DROP FUNCTION|DELETE FROM reward_/i);
+  const step = EXPECTED.economic.dataRollback.steps.find(
+    (s) => s.runDownScript?.[0] === PURCHASE_COMPENSATION,
+  );
+  assert.deepEqual(step.runDownScript, [PURCHASE_COMPENSATION]);
+  assert.equal(step.mustFail, 'refusing rollback: purchase reward reservation compensations exist');
+  assert.ok(sql.includes(`RAISE EXCEPTION '${step.mustFail}'`));
+  assert.match(
+    step.refusalFixture,
+    /INSERT INTO reward_purchase_reservation_detail[\s\S]+INSERT INTO reward_purchase_reservation_compensation_detail/,
+  );
+  assert.doesNotMatch(step.refusalFixture, /COMMIT|DISABLE|TRUNCATE|DELETE|UPDATE/i);
+});
 
 test('purchase reservation rollback locks before checking for allocations and dropping objects', () => {
   const { read } = serviceMigrations('economic');
