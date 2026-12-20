@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
+import type * as AssetRecordsModule from '@/server/asset-records';
 import {
   confirmInsuranceSimulation,
   reviewInsuranceQuote,
@@ -11,12 +12,13 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { AssetRecords } from './AssetRecords';
 import { InsuranceReview } from './InsuranceReview';
+import type * as InsuranceActions from './insurance-actions';
 import { submitInsuranceReview } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
 jest.mock('@/server/asset-records', () => ({
-  ...jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records'),
+  ...jest.requireActual<typeof AssetRecordsModule>('@/server/asset-records'),
   confirmInsuranceSimulation: jest.fn(),
   reviewInsuranceQuote: jest.fn(),
 }));
@@ -28,6 +30,12 @@ jest.mock('@/server/csrf', () => ({ verifyCsrf: jest.fn() }));
 jest.mock('@/server/page-context', () => ({ pageContext: jest.fn() }));
 
 const action = jest.mocked(submitInsuranceReview);
+function reviewCall(index: number): Parameters<typeof submitInsuranceReview> {
+  const call = action.mock.calls[index];
+  if (!call) throw new Error(`Missing insurance review call at index ${index}`);
+  return call;
+}
+
 const samples = { sampleA: 'بیمه‌گر نمونهٔ الف', sampleB: 'بیمه‌گر نمونهٔ ب' };
 const coverageWindow = {
   coverage: 'THIRD_PARTY',
@@ -102,7 +110,7 @@ it.each([null, policyId])(
   'holds the original request across refused retries without dispatch (policy %s)',
   async (renewalPolicyId) => {
     const { submitInsuranceReview: submit } =
-      jest.requireActual<typeof import('./insurance-actions')>('./insurance-actions');
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
     const submissionId = 'sub_AAAAAAAAAAAAAAAAAAAA';
     const form = new FormData();
     form.set(SUBMISSION_FIELD, submissionId);
@@ -238,7 +246,7 @@ describe('new-sale choices', () => {
     fireEvent.click(screen.getByRole('button', reviewB));
     expect(await screen.findByRole('button', confirm)).toBeVisible();
     expect(screen.queryByRole('textbox', { name: deductibleLabel })).toBeNull();
-    const [assetId, policy, , form] = action.mock.calls[0]!;
+    const [assetId, policy, , form] = reviewCall(0);
     expect([assetId, policy]).toEqual([review.assetId, null]);
     expect(Array.from(form.entries())).toEqual([
       [CSRF_FIELD, review.csrfToken],
@@ -353,7 +361,7 @@ describe('new-sale choices', () => {
     expect(screen.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeVisible();
     expect(screen.getByText('فرانشیز نمونه ۰ ریال')).toBeVisible();
     expect(action).toHaveBeenCalledTimes(1);
-    const [assetId, policy, , baseline] = action.mock.calls[0]!;
+    const [assetId, policy, , baseline] = reviewCall(0);
     expect([assetId, policy]).toEqual([review.assetId, null]);
     expect(Array.from(baseline.entries())).toEqual([
       [CSRF_FIELD, review.csrfToken],
@@ -368,7 +376,7 @@ describe('new-sale choices', () => {
     const deductible = within(change).getByRole('row', { name: /فرانشیز/ });
     expect(within(deductible).getByRole('cell', { name: '۰ ریال' })).toBeVisible();
     expect(within(deductible).getByRole('cell', { name: '۱ ریال' })).toBeVisible();
-    expect(Array.from(action.mock.calls[1]![3].entries())).toEqual([
+    expect(Array.from(reviewCall(1)[3].entries())).toEqual([
       [CSRF_FIELD, review.csrfToken],
       [SUBMISSION_FIELD, 'signed-b'],
     ]);
@@ -991,7 +999,7 @@ describe('saved renewal simulation against its source policy', () => {
       expect(screen.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(action).toHaveBeenCalledTimes(1);
-      const [asset, policy, previous, form] = action.mock.calls[0]!;
+      const [asset, policy, previous, form] = reviewCall(0);
       expect([asset, policy, previous, ...form.entries()]).toEqual([
         review.assetId,
         source.id,
