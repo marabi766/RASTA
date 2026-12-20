@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
-import { fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
+import * as approvalStatus from '@/server/rfq-approval-status';
 import * as capabilities from '@/server/rfq-capability';
 import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
@@ -25,6 +25,10 @@ jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: jest.fn() }),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/rfq-approval-status', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof approvalStatus>('@/server/rfq-approval-status'),
+}));
 jest.mock('@/server/rfq-capability', () => ({
   __esModule: true,
   ...jest.requireActual<typeof capabilities>('@/server/rfq-capability'),
@@ -118,6 +122,8 @@ const terms = {
   amountMinor: '27021597764222979',
 };
 const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later], terms: null };
+const rejected = { ...pending, status: 'REJECTED' as const, currentStepOrder: null, terms };
+const comparison = 'مقایسه با درخواست ردشدهٔ';
 const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
 const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
 
@@ -150,7 +156,7 @@ it('keeps the unregistered GET out of buyer links, deep links and direct reads',
     expect(screen.queryByText('دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.')).toBeNull();
     view.unmount();
   }
-  expect(await fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await approvalStatus.fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root]);
 });
 
@@ -341,12 +347,12 @@ it('distinguishes completed, current and remaining steps in a single request', a
 });
 
 it('reloads a rejected round alongside a changed quotation without repricing it', async () => {
-  const rejected = { ...pending, status: 'REJECTED', currentStepOrder: null, terms };
   reply(rfq);
   reply({ items: [rejected] });
   const view = render(await page());
   const original = () => screen.getByRole('heading', { name: 'درخواست ۱' }).parentElement;
   expect(original()).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+  expect(screen.queryByText(new RegExp(comparison))).toBeNull();
 
   const revised = { ...terms, revision: 3, unitPriceMinor: '1200', amountMinor: '3600' };
   reply(rfq);
@@ -356,6 +362,11 @@ it('reloads a rejected round alongside a changed quotation without repricing it'
   expect(latest).toHaveTextContent('۱٬۲۰۰ ریال');
   expect(latest).toHaveTextContent('۳٬۶۰۰ ریال');
   expect(latest).toHaveTextContent('در انتظار بررسی');
+  expect(latest).toHaveTextContent(comparison + ' ۱');
+  expect(latest).toHaveTextContent('نسخه پیشنهاد تغییر کرده است.');
+  expect(latest).toHaveTextContent('قیمت واحد تغییر کرده است.');
+  expect(latest).toHaveTextContent('مبلغ کل تغییر کرده است.');
+  expect(latest).not.toHaveTextContent(/نسخه استعلام تغییر|مقدار تغییر/);
   expect(latest).not.toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
   expect(original()).toHaveTextContent('درخواست رد شد.');
   expect(original()).toHaveTextContent(terms.quotationId);
@@ -368,6 +379,90 @@ it('reloads a rejected round alongside a changed quotation without repricing it'
     root,
     endpoint,
   ]);
+});
+
+it('distinguishes one rial beyond safe integer precision in both frozen prices', async () => {
+  const current = { ...terms, quantity: 1, amountMinor: terms.unitPriceMinor };
+  const previous = {
+    ...current,
+    unitPriceMinor: '9007199254740992',
+    amountMinor: '9007199254740992',
+  };
+  reply({ ...rfq, totalQuantity: 1 });
+  reply({
+    items: [
+      { ...pending, terms: current },
+      { ...rejected, terms: previous },
+    ],
+  });
+  render(await page());
+  expect(screen.getByText('قیمت واحد تغییر کرده است.')).toBeInTheDocument();
+  expect(screen.getByText('مبلغ کل تغییر کرده است.')).toBeInTheDocument();
+  expect(screen.getAllByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۲ ریال')).toHaveLength(2);
+  expect(screen.getAllByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال')).toHaveLength(2);
+});
+
+it('compares each resubmission only with its immediate rejection, including unchanged terms', async () => {
+  const first = { ...rejected, terms: { ...terms, rfqVersion: 3 } };
+  reply(rfq);
+  reply({ items: [{ ...pending, terms }, rejected, first] });
+  render(await page());
+  const latest = screen.getByRole('heading', { name: 'درخواست ۳' }).parentElement;
+  expect(latest).toHaveTextContent(comparison + ' ۲');
+  expect(latest).toHaveTextContent('شرایط ثبت‌شده تغییری نکرده است.');
+  expect(latest).not.toHaveTextContent('تغییر کرده است.');
+  const second = screen.getByRole('heading', { name: 'درخواست ۲' }).parentElement;
+  expect(second).toHaveTextContent(comparison + ' ۱');
+  expect(second).toHaveTextContent('نسخه استعلام تغییر کرده است.');
+});
+
+it('compares quantities if both snapshots are disclosed, without inferring a unit price change', async () => {
+  // The current gateway adapter rejects quantities different from the RFQ total.
+  // Exercise rendering only. The wrong-quantity contract test below still uses the real adapter.
+  reply(rfq);
+  const earlier = { ...terms, quantity: 1, amountMinor: terms.unitPriceMinor };
+  jest.spyOn(approvalStatus, 'fetchRfqApprovalStatus').mockResolvedValueOnce({
+    kind: 'OK',
+    data: {
+      items: [
+        { ...pending, status: 'PENDING', terms },
+        { ...rejected, terms: earlier },
+      ],
+    },
+  });
+  render(await page());
+  expect(screen.getByText('مقدار تغییر کرده است.')).toBeInTheDocument();
+  expect(screen.getByText('مبلغ کل تغییر کرده است.')).toBeInTheDocument();
+  expect(screen.queryByText('قیمت واحد تغییر کرده است.')).toBeNull();
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
+});
+
+it.each([
+  ['hidden terms', { ...rejected, terms: null }],
+  [
+    'another quotation',
+    { ...rejected, terms: { ...terms, quotationId: 'QOT_01J00000000000000000000002' } },
+  ],
+  ['another supplier', { ...rejected, terms: { ...terms, supplierOrganizationId: 'ORG-C' } }],
+  ['pending', { ...pending, terms }],
+  ['approved', { ...rejected, status: 'APPROVED' }],
+])('does not skip an ambiguous predecessor (%s) to find an older match', async (_, previous) => {
+  reply(rfq);
+  reply({ items: [{ ...pending, terms }, previous, rejected] });
+  render(await page());
+  const latest = screen.getByRole('heading', { name: 'درخواست ۳' }).parentElement;
+  expect(latest).toHaveTextContent(terms.quotationId);
+  expect(latest).not.toHaveTextContent(comparison);
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint]);
+});
+
+it('does not carry comparison details into a redacted round', async () => {
+  reply(rfq);
+  reply({ items: [pending, rejected] });
+  render(await page());
+  const hidden = screen.getByRole('heading', { name: 'درخواست ۲' }).parentElement;
+  expect(hidden).toHaveTextContent('شرایط مالی این درخواست برای شما قابل نمایش نیست.');
+  expect(hidden).not.toHaveTextContent(/ریال|ORG-B|QOT_|مقایسه|تغییر/);
 });
 
 it('shows each pending request independently', async () => {
@@ -507,19 +602,25 @@ it.each(['SUPPLIER', 'UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
         },
       ),
     };
-    expect(await fetchRfqApprovalStatus(session, rfq)).toEqual({ kind: 'FORBIDDEN' });
+    expect(await approvalStatus.fetchRfqApprovalStatus(session, rfq)).toEqual({
+      kind: 'FORBIDDEN',
+    });
     expect(read).not.toHaveBeenCalled();
   },
 );
 
 it('refuses foreign, premature and unlinked reads before the gateway', async () => {
-  expect(await fetchRfqApprovalStatus(buyer, { ...rfq, organizationId: 'ORG-B' })).toEqual({
+  expect(
+    await approvalStatus.fetchRfqApprovalStatus(buyer, { ...rfq, organizationId: 'ORG-B' }),
+  ).toEqual({
     kind: 'FORBIDDEN',
   });
-  expect(await fetchRfqApprovalStatus(buyer, { ...rfq, status: 'EVALUATING' })).toEqual({
+  expect(
+    await approvalStatus.fetchRfqApprovalStatus(buyer, { ...rfq, status: 'EVALUATING' }),
+  ).toEqual({
     kind: 'FORBIDDEN',
   });
   const unlinked = { ...buyer, accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER']) };
-  expect(await fetchRfqApprovalStatus(unlinked, rfq)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await approvalStatus.fetchRfqApprovalStatus(unlinked, rfq)).toEqual({ kind: 'FORBIDDEN' });
   expect(read).not.toHaveBeenCalled();
 });
