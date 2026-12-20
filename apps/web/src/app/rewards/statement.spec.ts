@@ -165,6 +165,8 @@ it('retries the same private read with only the order in the body and the sessio
   const session = member();
   jest.mocked(currentSession).mockResolvedValue(session);
   const form = submission(session);
+  const submissionProof = form.get(SUBMISSION_FIELD);
+  expect(submissionProof).toEqual(expect.any(String));
   gateway
     .mockResolvedValueOnce(Response.json({ orderId }, { status: 503 }))
     .mockResolvedValueOnce(Response.json(fixture));
@@ -172,9 +174,13 @@ it('retries the same private read with only the order in the body and the sessio
   expect(await findPurchasePoints(form, 'statement')).toEqual({ kind: 'found', totals });
   expect(gateway).toHaveBeenCalledTimes(2);
   for (const [url, init] of gateway.mock.calls) {
+    expect(String(url)).not.toContain(orderId);
     expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/statement');
     expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({ orderId });
+    const body = String(init?.body);
+    expect(body).not.toContain(session.csrfToken);
+    expect(body).not.toContain(submissionProof);
+    expect(JSON.parse(body)).toEqual({ orderId });
     const headers = new Headers(init?.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
     expect(headers.get('x-organization-id')).toBe(session.organizationId);
