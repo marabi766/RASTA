@@ -188,6 +188,28 @@ describe('the supplier directory', () => {
 });
 
 describe('the supplier detail', () => {
+  it.each<[string, SupplierDetail, string]>([
+    ['qualified', { ...DETAIL, suspensions: [] }, 'تأییدشده'],
+    ['suspended', { ...DETAIL, ...SUSPENDED_SUPPLIER }, 'معلق'],
+    [
+      'qualification incomplete',
+      { ...DETAIL, qualifiedFor: [], qualifications: [], suspensions: [] },
+      'در حال حاضر هیچ دسته‌ای',
+    ],
+  ])(
+    'shows unavailable measured performance for a %s supplier without a request',
+    (_, data, text) => {
+      render(<SupplierDetailScreen result={{ kind: 'OK', data }} />);
+
+      expect(screen.getByText('عملکرد تأمین‌کننده')).toBeInTheDocument();
+      expect(
+        screen.getByText('نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.'),
+      ).toBeInTheDocument();
+      expect(screen.getByText(text)).toBeInTheDocument();
+      expect(mockCallGateway).not.toHaveBeenCalled();
+    },
+  );
+
   it('shows the record, its qualifications and its suspension history', () => {
     render(<SupplierDetailScreen result={{ kind: 'OK', data: DETAIL }} />);
 
@@ -447,6 +469,7 @@ describe('a missing required field, from the response to the page', () => {
       expect(screen.getByText(/پرونده‌ی تأمین‌کننده خوانده نشد/)).toBeInTheDocument();
       expect(screen.getByText(/corr-omit/)).toBeInTheDocument();
       expect(container.textContent).not.toContain(fact);
+      expect(screen.queryByText('عملکرد تأمین‌کننده')).not.toBeInTheDocument();
     },
   );
 

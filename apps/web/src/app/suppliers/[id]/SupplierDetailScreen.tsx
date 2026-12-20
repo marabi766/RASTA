@@ -115,6 +115,10 @@ export function SupplierDetailScreen({
             </dd>
           </div>
           <div>
+            <dt className="text-sm text-content-muted">عملکرد تأمین‌کننده</dt>
+            <dd>نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.</dd>
+          </div>
+          <div>
             <dt className="text-sm text-content-muted">ثبت در</dt>
             <dd>{formatJalaliDateLong(supplier.registeredAt)}</dd>
           </div>
