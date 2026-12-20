@@ -14,6 +14,8 @@ import {
   formatGregorianUtc,
   formatJalaliDateLong,
   formatJalaliDateTime,
+  formatMoney,
+  IRR,
   toPersianDigits,
 } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
@@ -53,7 +55,7 @@ export async function ReturnCreditCoverage({
   requests: OrderReturnRequests;
 }): Promise<React.JSX.Element | null> {
   const coverage = await finance.readCoverage(requests);
-  if (coverage === 'INCONSISTENT') {
+  if (coverage.kind === 'INCONSISTENT') {
     return (
       <Alert tone="warning" className="mt-2">
         <p dir="rtl">
@@ -63,15 +65,40 @@ export async function ReturnCreditCoverage({
       </Alert>
     );
   }
-  if (coverage === 'UNVERIFIED' && finance.status === 'SETTLED') return null;
+  if (coverage.kind === 'UNVERIFIED') {
+    if (finance.status === 'SETTLED') return null;
+    return (
+      <p dir="rtl" className="mt-2 text-sm text-content-muted">
+        اطلاعات کافی برای تطبیق وضعیت تراکنش با اعتبارهای بازگشت کالا در دسترس نیست.
+      </p>
+    );
+  }
   return (
-    <p dir="rtl" className="mt-2 text-sm text-content-muted">
-      {coverage === 'UNVERIFIED'
-        ? 'اطلاعات کافی برای تطبیق وضعیت تراکنش با اعتبارهای بازگشت کالا در دسترس نیست.'
-        : coverage === 'FULL'
+    <div dir="rtl" className="mt-2 flex flex-col gap-3 text-sm">
+      <p>
+        {coverage.kind === 'FULL'
           ? 'اعتبارهای ثبت‌شدهٔ بازگشت کالا کل مبلغ اولیهٔ سفارش را پوشش می‌دهند.'
           : 'اعتبارهای ثبت‌شدهٔ بازگشت کالا بخشی از مبلغ اولیهٔ سفارش را پوشش می‌دهند.'}
-    </p>
+      </p>
+      <dl aria-label="پوشش مبلغ تراکنش با اعتبار بازگشت کالا" className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <dt className="text-content-muted">مجموع اعتبار بازگشت ثبت‌شده در کیف پول خریدار</dt>
+          <dd className="font-semibold">
+            <bdi>{formatMoney(coverage.appliedMinor, IRR)}</bdi>
+          </dd>
+        </div>
+        <div>
+          <dt className="text-content-muted">مبلغ ناخالص برگشت‌نخوردهٔ تراکنش</dt>
+          <dd className="font-semibold">
+            <bdi>{formatMoney(coverage.unreversedGrossMinor, IRR)}</bdi>
+          </dd>
+        </div>
+      </dl>
+      <p className="text-content-muted">
+        تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است. ماندهٔ مبلغ به معنی تعهد به
+        بازپرداخت نیست.
+      </p>
+    </div>
   );
 }
 
@@ -639,7 +666,7 @@ export function OrderDetailScreen({
                   {finance.status === 'REVERSED'
                     ? 'تراکنش به‌طور کامل برگشت خورده است.'
                     : 'بخشی از تراکنش برگشت خورده است.'}{' '}
-                  مبلغ برگشت وجه در این صفحه مشخص نیست.
+                  وضعیت تراکنش به‌تنهایی مبلغ اعتبار بازگشت کالا را مشخص نمی‌کند.
                 </p>
               )}
               {returns?.requests?.kind === 'OK' &&
