@@ -69,6 +69,8 @@ describe('internal insurance issuance preview', () => {
       eligible: true,
       replayIdentity: { organizationId, issuanceId },
       beneficiaryUserId,
+      kind: issued.kind,
+      issuedAt,
       ruleId: rule.ruleId,
       periodKey: usage.periodKey,
       points: 20,
@@ -102,6 +104,8 @@ describe('internal insurance issuance preview', () => {
     expect(result).toMatchObject({
       eligible: true,
       replayIdentity: { organizationId, issuanceId: renewal.issuanceId },
+      kind: 'RENEWAL',
+      issuedAt,
       points: 50,
     });
   });
@@ -145,6 +149,7 @@ describe('internal insurance issuance preview', () => {
     { organizationId: other },
     { issuanceId: 'test-other' },
     { beneficiaryUserId: 'USR-TEST-OTHER' },
+    { issuedAt: '2026-03-31T23:59:59.0001Z' },
     { issuedAt: '2026-04-02T00:00:00.000Z' },
   ])('requires independent, current, matching owner evidence %#', async (change) => {
     const { readIssuance, preview } = fixture();

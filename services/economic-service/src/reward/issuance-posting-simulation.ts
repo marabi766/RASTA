@@ -27,6 +27,8 @@ interface Period {
 
 interface Award {
   readonly bucket: string;
+  readonly kind: Extract<Preview, { eligible: true }>['kind'];
+  readonly issuedAt: string;
   readonly points: number;
 }
 
@@ -61,11 +63,16 @@ export class IssuancePostingSimulation {
 
     // No await or external calls from the first state read through the award.
     const { organizationId, issuanceId } = preview.replayIdentity;
-    const { ruleId, beneficiaryUserId, periodKey } = preview;
+    const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
     const issuanceKey = JSON.stringify([organizationId, issuanceId]);
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
-    const { kind, validFrom, points, periodType, periodCap } = terms.rule;
+    // Keep the lookup key stable. A changed owner record must never create a second award.
+    const prior = this.awards.get(issuanceKey);
+    if (prior && (prior.bucket !== bucket || prior.kind !== kind || prior.issuedAt !== issuedAt))
+      return conflict;
+
+    const { validFrom, points, periodType, periodCap } = terms.rule;
     const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
     const pinned = this.ruleTerms.get(ruleKey);
     if (pinned !== undefined && pinned !== signature) return conflict;
@@ -73,17 +80,13 @@ export class IssuancePostingSimulation {
     const opening = terms.usage.usedPoints;
     const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
     if (period.opening !== opening) return conflict;
-    const prior = this.awards.get(issuanceKey);
-    if (prior) {
-      if (prior.bucket !== bucket) return conflict;
-      return { status: 'REPLAY', addedPoints: 0, frozenPoints: prior.points };
-    }
+    if (prior) return { status: 'REPLAY', addedPoints: 0, frozenPoints: prior.points };
 
     const frozenPoints = Math.min(preview.points, period.remaining);
     if (frozenPoints <= 0) return exhausted;
     this.ruleTerms.set(ruleKey, signature);
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
-    this.awards.set(issuanceKey, { bucket, points: frozenPoints });
+    this.awards.set(issuanceKey, { bucket, kind, issuedAt, points: frozenPoints });
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
   }
 }
