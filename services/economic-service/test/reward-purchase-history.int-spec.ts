@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { ulid } from 'ulid';
-import { PrismaService } from '../src/prisma/prisma.service';
+import { Prisma } from '../src/generated/prisma';
+import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import {
   asActor,
   cleanup,
@@ -121,9 +123,23 @@ function transactionHistory(
   return wire(scoped).rewards;
 }
 
-// Exercise the real reversal read against session-local evidence inside the rollback.
+// Neither role may commit immutable fixture rows, even on an early return.
+async function withDetailFixture(
+  fixture: PrismaService,
+  run: (tx: ExtendedPrismaClient) => Promise<void>,
+): Promise<void> {
+  const rollback = new Error('rollback purchase detail fixture');
+  await expect(
+    fixture.transaction(async (tx) => {
+      await run(tx);
+      throw rollback;
+    }),
+  ).rejects.toBe(rollback);
+}
+
 async function seedAppliedReversal(
-  tx: ReturnType<typeof newPrisma>['client'],
+  tx: ExtendedPrismaClient,
+  schemaName: string,
   buyer: string,
   supplier: string,
   orderId: string,
@@ -134,32 +150,36 @@ async function seedAppliedReversal(
   const gross = 10n;
   const fee = 1n;
   const net = gross - fee;
-  await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+  // The SQL identifier consists solely of a fixed prefix and locally generated hex.
+  const schema = Prisma.raw(schemaName);
+  await tx.$executeRaw`CREATE SCHEMA ${schema}`;
+  await tx.$executeRaw`CREATE TABLE ${schema}."transaction" AS TABLE public."transaction" WITH NO DATA`;
+  await tx.$executeRaw`CREATE TABLE ${schema}.settlement AS TABLE public.settlement WITH NO DATA`;
+  await tx.$executeRaw`CREATE TABLE ${schema}.settlement_reversal AS TABLE public.settlement_reversal WITH NO DATA`;
+  await tx.$executeRaw`CREATE TABLE ${schema}.journal AS TABLE public.journal WITH NO DATA`;
   await tx.$executeRaw`
-    INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
+    INSERT INTO ${schema}."transaction" (id, organization_id, counterparty_organization_id, source_type,
       source_reference, transaction_type, business_line, status, gross_amount_minor,
       commission_amount_minor, net_amount_minor, currency)
     VALUES (${transaction}, ${buyer}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
             'REVERSED', ${gross}, ${fee}, ${net}, 'IRR')
   `;
   await tx.$executeRaw`
-    INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
+    INSERT INTO ${schema}.settlement (id, organization_id, transaction_id, payer_organization_id,
       payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
     VALUES (${settlement}, ${buyer}, ${transaction}, ${buyer}, ${supplier}, ${gross}, ${fee}, ${net}, 'IRR')
   `;
   await tx.$executeRaw`
-    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+    INSERT INTO ${schema}.journal (id, organization_id, transaction_id, journal_type)
     VALUES (${journal}, ${buyer}, ${transaction}, 'SETTLEMENT_REVERSAL')
   `;
   await tx.$executeRaw`
-    INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+    INSERT INTO ${schema}.settlement_reversal (id, organization_id, transaction_id, settlement_id,
       status, gross_minor, commission_minor, net_minor, journal_id)
     VALUES (${fixtureId('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'APPLIED',
             ${gross}, ${fee}, ${net}, ${journal})
   `;
+  await tx.$queryRaw`SELECT set_config('search_path', ${schemaName + ', public'}, true)`;
 }
 
 it('keeps six frozen purchases across both cursors and subtracts each posted rule once', async () => {
@@ -619,6 +639,7 @@ it('counts every purchase grant but each member order once across cursor pages',
       }),
     );
     try {
+      expect(await lookup(sharedOrder)).toEqual({ ...member, grantId: sibling });
       const mixed = await asActor(member, () => rewards.myPurchase(grantId));
       expect((await read()).outstandingPurchases).toMatchObject([
         { matchedGrantId: sibling, outstandingRuleCount: 1 },
@@ -699,16 +720,16 @@ it('counts every purchase grant but each member order once across cursor pages',
 
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
       const outsideRule = await createRule(member, 3);
-      const rollback = new Error('rollback purchase detail fixture');
+      const schemaName = 'history_' + randomUUID().replaceAll('-', '');
+      const pendingOrder = order();
       // Preserve the full runtime-role pass. Only the independent rollback
       // fixture that shadows settlement tables needs the database owner.
       const exercise = (fixture: typeof prisma, withReversal: boolean) =>
         asActor(member, () =>
-          fixture.transaction(async (tx) => {
+          withDetailFixture(fixture, async (tx) => {
             const matchingOrder = order();
             const shortOrder = order();
             const incompleteOrder = order();
-            const pendingOrder = order();
             const pendingAt = new Date('2026-01-16T00:00:00Z');
             const malformedOrder = order();
             const matchingGrant = await tx.reward.create({
@@ -943,7 +964,9 @@ it('counts every purchase grant but each member order once across cursor pages',
             }
 
             // A newer legacy grant must not mask the reversal of the newest frozen grant.
-            if (withReversal) await seedAppliedReversal(tx, org.a, org.c, pendingOrder);
+            if (withReversal) {
+              await seedAppliedReversal(tx, schemaName, org.a, org.c, pendingOrder);
+            }
             await tx.reward.create({
               data: { ...extraGrant(pendingOrder), grantedAt: new Date(end.getTime() + 4000) },
             });
@@ -962,16 +985,21 @@ it('counts every purchase grant but each member order once across cursor pages',
                 });
               }
             }
-            throw rollback;
           }),
         );
-      await expect(exercise(prisma, false)).rejects.toBe(rollback);
+      await exercise(prisma, false);
+      expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
       const fixture = new PrismaService(ownerDatabaseUrl());
       try {
-        await expect(exercise(fixture, true)).rejects.toBe(rollback);
+        await exercise(fixture, true);
       } finally {
         await fixture.stop();
       }
+      expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
+      expect(
+        await prisma.client
+          .$queryRaw`SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = ${schemaName}`,
+      ).toEqual([]);
 
       // Six grantless orders and one partially rewarded order tie with the
       // completed order above. Mirror their keys under the same user in B.
