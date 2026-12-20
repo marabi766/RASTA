@@ -1,15 +1,15 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 
 import { RfqEvaluationForm } from './RfqEvaluationForm';
-import { checkScoreRevision, submitEvaluation } from './evaluation-actions';
+import { checkEvaluation, submitEvaluation } from './evaluation-actions';
 
 jest.mock('./evaluation-actions', () => ({
   submitEvaluation: jest.fn(),
-  checkScoreRevision: jest.fn(),
+  checkEvaluation: jest.fn(),
 }));
 
 const submit = jest.mocked(submitEvaluation);
-const check = jest.mocked(checkScoreRevision);
+const check = jest.mocked(checkEvaluation);
 beforeEach(() => {
   submit.mockReset();
   check.mockReset();
@@ -81,12 +81,50 @@ it('checks score bounds and restores each criterion revision when switching crit
   expect(submit).not.toHaveBeenCalled();
 });
 
+it('checks a lost recusal without resubmitting and shows only confirmed personal status', async () => {
+  submit.mockResolvedValueOnce({
+    kind: 'UNCONFIRMED',
+    correlationId: 'COR-1',
+    evaluationCheck: 'signed-recusal',
+  });
+  check
+    .mockResolvedValueOnce({ status: 'NOT_SEEN' })
+    .mockRejectedValueOnce(new Error('private detail'))
+    .mockResolvedValueOnce({ status: 'RECUSED' });
+  const { rerender } = render(<RfqEvaluationForm {...fields} />);
+  change(/تصمیم ارزیاب/, 'RECUSED');
+  change(/دلیل تصمیم/, 'CONFLICT_OF_INTEREST');
+  fireEvent.click(screen.getByRole('button'));
+  const read = await screen.findByRole('button', { name: /بررسی وضعیت کناره‌گیری/ });
+  expect(screen.getAllByRole('button')).toHaveLength(1);
+  expect(screen.getByText(/COR-1/)).toBeInTheDocument();
+  rerender(<RfqEvaluationForm {...fields} csrfToken="new-login" baseline="new" />);
+  fireEvent.click(read);
+  expect(read).toBeDisabled();
+  expect(await screen.findByText(/دیده نشد/)).toHaveTextContent('هنوز مشخص نیست');
+  fireEvent.click(read);
+  expect(await screen.findByText(/بررسی وضعیت کناره‌گیری ممکن نشد/)).toBeInTheDocument();
+  expect(screen.queryByText(/دیده نشد|private detail|ثبت شده است/)).toBeNull();
+  fireEvent.click(read);
+  expect(await screen.findByText(/کناره‌گیری شما .* ثبت شده است/)).toBeInTheDocument();
+  expect(screen.queryByText(/COR-1|تأیید شد/)).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(check).toHaveBeenCalledTimes(3);
+  for (const [data] of check.mock.calls) {
+    expect(Object.fromEntries(data)).toEqual({
+      csrf: fields.csrfToken,
+      baseline: 'signed-recusal',
+    });
+  }
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
 it('locks an unconfirmed score to the original request and shows the confirmed revision once', async () => {
   submit
     .mockResolvedValueOnce({
       kind: 'UNCONFIRMED',
       correlationId: 'COR-1',
-      scoreCheck: 'signed-cell',
+      evaluationCheck: 'signed-cell',
     })
     .mockResolvedValueOnce({ kind: 'RECORDED', decision: 'SCORED', scoreRevision: 3 });
   check

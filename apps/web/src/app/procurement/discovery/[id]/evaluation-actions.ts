@@ -14,9 +14,9 @@ import { pageHref } from '@/server/page-context';
 import {
   finalizeEvaluation,
   evaluateQuotation,
-  readScoreRevision,
+  readEvaluationStatus,
   type EvaluationResult,
-  type ScoreCheck,
+  type EvaluationCheck,
 } from '@/server/rfq-evaluation';
 import { rfqIdSchema } from '@/server/rfq-links';
 import { canRequestReview, fetchBuyerEvaluation, fetchRfq } from '@/server/rfqs';
@@ -28,7 +28,7 @@ import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 type State =
   | { kind: 'IDLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal }
-  | (UnconfirmedWriteState & { baseline?: string; scoreCheck?: string })
+  | (UnconfirmedWriteState & { baseline?: string; evaluationCheck?: string })
   | Exclude<EvaluationResult, { kind: 'UNCONFIRMED' }>;
 
 // Match mintFinalization's signed envelope. No RFQ or organization from the URL.
@@ -92,10 +92,10 @@ async function readFinalization(form: FormData): Promise<'PENDING' | 'UNAVAILABL
   redirect(href);
 }
 
-export async function checkScoreRevision(form: FormData): Promise<ScoreCheck> {
+export async function checkEvaluation(form: FormData): Promise<EvaluationCheck> {
   try {
     const session = await currentSession();
-    if (session) return await readScoreRevision(session, form);
+    if (session) return await readEvaluationStatus(session, form);
   } catch {
     // Keep an uncertain submission unresolved even when the audited read fails.
   }
@@ -132,9 +132,9 @@ async function submit(previous: State | null, form: FormData, finalize: boolean)
     },
     (correlationId, result, held) => {
       if (result.kind === 'RECORDED') return result;
-      const scoreCheck = held.kind === 'UNCONFIRMED' && held.scoreCheck;
-      return typeof scoreCheck === 'string'
-        ? { kind: 'UNCONFIRMED', correlationId, scoreCheck }
+      const evaluationCheck = held.kind === 'UNCONFIRMED' && held.evaluationCheck;
+      return typeof evaluationCheck === 'string'
+        ? { kind: 'UNCONFIRMED', correlationId, evaluationCheck }
         : { kind: 'UNCONFIRMED', correlationId };
     },
   );
