@@ -10,7 +10,16 @@ import type {
   WarehouseSummary,
 } from '@/server/inventory';
 
-import { InventoryScreen, inventoryHref, type InventorySelection } from './InventoryScreen';
+import {
+  InventoryScreen,
+  inventoryHref,
+  inventoryView,
+  type InventorySelection,
+} from './InventoryScreen';
+import { pageContext } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
 
@@ -21,12 +30,28 @@ import { withContext } from '@/lib/page-context';
  * numbers, Jalali dates, and no raw service text.
  */
 
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({ WEB_SESSION_SECRET: 's'.repeat(32) }),
+}));
+jest.mock('@/server/province', () => ({
+  ...jest.requireActual('@/server/province'),
+  provincePageEnabled: jest.fn(() => true),
+}));
 // A plain anchor: `next/link` prefetches through an intersection observer whose
 // state updates land outside `act` and drown the output in warnings.
 jest.mock('next/link', () => ({
   __esModule: true,
-  default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
-    <a href={href} {...rest}>
+  default: ({
+    href,
+    children,
+    prefetch,
+    ...rest
+  }: {
+    href: string;
+    children: React.ReactNode;
+    prefetch?: boolean;
+  }) => (
+    <a href={href} data-prefetch={prefetch} {...rest}>
       {children}
     </a>
   ),
@@ -213,6 +238,64 @@ describe('the warehouse list', () => {
     expect(link.getAttribute('href')).toBe(
       `/inventory?warehouse=${WAREHOUSE.id}&ctx=${TEST_CONTEXT}`,
     );
+  });
+});
+
+describe('seller offers from warehouse stock', () => {
+  const seller: WebSession = {
+    subject: 'USR_1',
+    username: 'seller',
+    organizationId: 'ORG_A',
+    accessToken: actingAccessToken('ORG_A', ['SUPPLIER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const context = pageContext(seller);
+  const props = {
+    warehouses: warehouses([WAREHOUSE]),
+    selection: selection(
+      OK_WAREHOUSE,
+      stock([
+        ITEM,
+        { ...ITEM, id: 'SKI_2', productId: 'PRD_2' },
+        { ...ITEM, id: 'SKI_3', productId: 'legacy&status=DRAFT' },
+      ]),
+    ),
+    query: { context, warehouse: WAREHOUSE_ID, cursor: 'SKI_PREVIOUS' },
+  };
+
+  it('links each valid product without carrying warehouse or stock parameters', () => {
+    render(inventoryView(props, seller));
+    const table = screen.getByRole('table', { name: 'موجودی کالاها در انبار' });
+    expect(within(table).getAllByRole('link')).toHaveLength(2);
+    for (const id of ['PRD_1', 'PRD_2']) {
+      const row = within(table).getByRole('row', { name: new RegExp(id) });
+      const link = within(row).getByRole('link', { name: 'مدیریت پیشنهادهای فروش برای ' + id });
+      expect(link).toHaveAttribute('href', `/marketplace/offers?productId=${id}&ctx=${context}`);
+      expect(link).toHaveAttribute('data-prefetch', 'false');
+    }
+    expect(screen.getByText('legacy&status=DRAFT')).toBeInTheDocument();
+  });
+
+  it.each([
+    actingAccessToken('ORG_A', ['OPERATOR']),
+    actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']),
+    actingAccessToken('ORG_B', [], {
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: ['ORG_A:OPERATOR', 'ORG_B:SUPPLIER'],
+    }),
+  ])('denies stock shortcuts without seller access here (case %#)', (accessToken) => {
+    render(inventoryView(props, { ...seller, accessToken }));
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+  });
+
+  it('withholds shortcuts when the provincial catalogue is disabled', () => {
+    jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
+    render(inventoryView(props, seller));
+    expect(provincePageEnabled).toHaveBeenCalledWith('/marketplace/offers');
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
   });
 });
 

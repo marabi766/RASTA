@@ -1,5 +1,7 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import { SELLER_OFFERS } from '@/app/nav';
 import Link from 'next/link';
+import type { ReactElement } from 'react';
 
 import {
   Alert,
@@ -24,7 +26,16 @@ import {
   type InventoryScope,
 } from '@/lib/inventory-commands';
 import { formatQuantity } from '@/lib/inventory-fields';
+import { contextHref, withContext, type InContext } from '@/lib/page-context';
 import type { Binding } from '@/lib/unresolved-order';
+import { currentSession } from '@/server/current-session';
+import { pageContext } from '@/server/page-context';
+import { hasSellerRole } from '@/server/portal-nav';
+import { provincePageEnabled } from '@/server/province';
+import { OVERSIGHT_ROLE } from '@/server/roles-guard';
+import { sellerProductFilter } from '@/server/seller-offers';
+import type { WebSession } from '@/server/session';
+import { sessionWriteRoles } from '@/server/session-organization';
 import type {
   MovementPage,
   ReadResult,
@@ -36,15 +47,13 @@ import type {
 
 import type { AdjustableItem } from './InventoryCommandForm';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
-import { withContext, type InContext } from '@/lib/page-context';
 
 /**
  * Warehouses, their stock levels, the ledger and the shipments (docs/16
  * § ۱۶٫۶, `/inventory`), and — when `write` is given — the operator commands
  * of inventory-service (`InventoryCommands`).
  *
- * A pure function of what the server read, like `ProjectsScreen`: every state
- * is renderable in a test. The chosen warehouse and both cursors live in the
+ * The chosen warehouse and both cursors live in the
  * URL, so no JavaScript is involved and a view is a link somebody can send.
  *
  * Quantities are the service's own whole numbers, shown as given; "available"
@@ -122,18 +131,46 @@ export function inventoryHref(
   return withContext(query.context, text ? `/inventory?${text}` : '/inventory');
 }
 
-export function InventoryScreen({
-  warehouses,
-  selection,
-  query,
-  shipments = null,
-  write,
-}: InventoryScreenProps) {
+// Stock read access and inventory commands grant no catalogue privileges.
+// Resolve seller access once on the server for the whole stock page.
+export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
+  const { selection } = props;
+  if (
+    typeof window === 'undefined' &&
+    selection?.warehouse.kind === 'OK' &&
+    selection.stock?.kind === 'OK' &&
+    selection.stock.data.items.length > 0
+  ) {
+    return currentSession().then((session) => inventoryView(props, session));
+  }
+  return inventoryView(props, null);
+}
+
+export function inventoryView(
+  { warehouses, selection, query, shipments = null, write }: InventoryScreenProps,
+  session: WebSession | null,
+): ReactElement {
+  const roles = session && sessionWriteRoles(session);
+  const canManageOffers = Boolean(
+    session &&
+    roles &&
+    !roles.includes(OVERSIGHT_ROLE) &&
+    hasSellerRole(roles) &&
+    provincePageEnabled(SELLER_OFFERS) &&
+    pageContext(session) === query.context,
+  );
   return (
     <div className="flex flex-col gap-6">
       {write?.notice ? <Alert tone="success">{INVENTORY_DONE_MESSAGES[write.notice]}</Alert> : null}
       <WarehousesSection result={warehouses} query={query} write={write} />
-      {selection ? <StockSection selection={selection} query={query} write={write} /> : null}
+      {selection ? (
+        <StockSection
+          selection={selection}
+          query={query}
+          write={write}
+          canManageOffers={canManageOffers}
+        />
+      ) : null}
       {selection?.movements ? (
         <MovementsSection result={selection.movements} query={query} />
       ) : null}
@@ -233,10 +270,12 @@ function StockSection({
   selection,
   query,
   write,
+  canManageOffers,
 }: {
   selection: InventorySelection;
   query: InContext<InventoryQuery>;
   write?: InventoryWriteView;
+  canManageOffers: boolean;
 }) {
   const { warehouse, stock } = selection;
 
@@ -277,7 +316,7 @@ function StockSection({
           />
         </div>
       ) : null}
-      <StockBody stock={stock} query={query} />
+      <StockBody stock={stock} query={query} canManageOffers={canManageOffers} />
     </Section>
   );
 }
@@ -499,9 +538,11 @@ function ShipmentsSection({
 function StockBody({
   stock,
   query,
+  canManageOffers,
 }: {
   stock: ReadResult<StockPage> | null;
   query: InContext<InventoryQuery>;
+  canManageOffers: boolean;
 }) {
   if (stock === null) return null;
 
@@ -559,6 +600,18 @@ function StockBody({
               <tr key={item.id} className="border-b border-border">
                 <td className="p-3">
                   <Identifier>{item.productId}</Identifier>
+                  {canManageOffers && sellerProductFilter.safeParse(item.productId).success ? (
+                    <Link
+                      className="mt-1 block w-fit font-medium underline"
+                      href={contextHref(query.context, SELLER_OFFERS, {
+                        productId: item.productId,
+                      })}
+                      aria-label={`مدیریت پیشنهادهای فروش برای ${item.productId}`}
+                      prefetch={false}
+                    >
+                      مدیریت پیشنهادهای فروش
+                    </Link>
+                  ) : null}
                 </td>
                 <td className="p-3">{formatQuantity(item.onHandQuantity)}</td>
                 <td className="p-3">{formatQuantity(item.reservedQuantity)}</td>
