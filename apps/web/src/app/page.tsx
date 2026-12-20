@@ -16,6 +16,7 @@ import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
+import { fetchReturns } from '@/server/returns';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
 import { Presentation } from '@/app/Presentation';
@@ -47,11 +48,13 @@ const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
+const SUPPLIER_RETURNS = 'supplier-returns';
+const RETURN_FILTER = { role: 'SUPPLIER', status: 'REQUESTED' } as const;
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
-  SELLER_OFFERS, SELLER_LOW_STOCK,
+  SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   PURCHASE_REWARDS, '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
@@ -72,6 +75,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
+  [SUPPLIER_RETURNS]: 'بررسی درخواست‌های خریداران برای بازگشت قطعات',
   [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
   [SELLER_LOW_STOCK]: 'پیشنهادهای منتشرشده با موجودی کمتر از حداقل سفارش',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
@@ -111,12 +115,13 @@ export default async function HomePage() {
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const navigation = visiblePortalNavigation(session);
   const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
+  const seller = visibleDestinations.has(SELLER_OFFERS);
   const overviewRequests = actingOrganization ? [
     {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [result, province, overview] = await Promise.all([
+  const [result, province, overview, returns] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
@@ -124,6 +129,9 @@ export default async function HomePage() {
       if (response.kind !== 'OK') return null;
       return { href, label, count: response.data.items.length, more: response.data.hasMore };
     })),
+    actingOrganization && seller && visibleDestinations.has('/returns')
+      ? fetchReturns(session, { side: RETURN_FILTER.role, status: RETURN_FILTER.status })
+      : null,
   ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
@@ -135,7 +143,6 @@ export default async function HomePage() {
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
-  const seller = visibleDestinations.has(SELLER_OFFERS);
   const queues = new Map<string, { href: string; label: string }>();
   if (actingOrganization && visibleDestinations.has('/orders')) {
     if (canPlaceOrder(roles)) {
@@ -156,6 +163,15 @@ export default async function HomePage() {
     }
   }
   if (actingOrganization && seller) {
+    if (returns?.kind === 'OK') {
+      // One page bounds dashboard work. A cursor means the count is a lower bound.
+      const { items, nextCursor } = returns.data;
+      const count = items.length.toLocaleString('fa-IR');
+      queues.set(SUPPLIER_RETURNS, {
+        href: pageHref(session, '/returns', RETURN_FILTER),
+        label: `بازگشت‌های در انتظار بررسی فروشنده (${nextCursor ? 'دست‌کم ' : ''}${count})`,
+      });
+    }
     queues.set(SELLER_LOW_STOCK, {
       href: pageHref(session, SELLER_OFFERS, { status: 'LOW_STOCK' }),
       label: 'کمبود موجودی قطعات',

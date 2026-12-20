@@ -3,11 +3,15 @@ import { render } from '@testing-library/react';
 import { ROLE_LABELS, USER_STATUS_LABELS } from '@/lib/organization-fields';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
 import type { CurrentUser } from '@/server/identity';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { portalNavForSession } from '@/server/portal-nav';
+import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
-import { AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, type PortalItem } from './nav';
+import { BUYER, REQUESTED, STRANGER, SUPPLIER } from '@/test/return-fixtures';
+import { AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, SELLER_OFFERS, type PortalItem } from './nav';
+import ReturnsPage from './returns/page';
 
 /**
  * The home page (`/`): who you are, which organisation, what it granted you.
@@ -73,15 +77,21 @@ jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
   visiblePortalNavigation: (session: WebSession) => [
     ...mockNavigation,
-    ...portalNavForSession(session).filter(item => item.destination === PURCHASE_REWARDS),
+    ...portalNavForSession(session).filter(item =>
+      item.destination === PURCHASE_REWARDS || item.href === SELLER_OFFERS || item.href === '/returns'),
   ],
 }));
 let mockRewardsEnabled = false;
+let mockPartsEnabled = false;
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
-  provincePageEnabled: () => true,
+  provincePageEnabled: (href: string) => mockPartsEnabled || (href !== SELLER_OFFERS && href !== '/returns'),
   moduleEnabled: (name: string) => name === 'rewards' && mockRewardsEnabled,
 }));
+jest.mock('@/server/gateway', () => {
+  const gateway = jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway');
+  return { ...gateway, callGateway: jest.fn(gateway.callGateway) };
+});
 jest.mock('@/server/credential-fetch', () => ({
   ...jest.requireActual('@/server/credential-fetch'),
   credentialFetch: jest.fn(),
@@ -271,6 +281,103 @@ describe('organization purchasing shortcuts', () => {
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]')).toBeNull();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/orders?"]')).toBeNull();
     expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]')).toBeNull();
+  });
+});
+
+describe('supplier return queue', () => {
+  const gateway = jest.mocked(callGateway);
+  const selector = '[aria-labelledby="home-shortcuts"] a[href^="/returns?"]';
+  const path = `/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`;
+  const second = { ...REQUESTED, id: 'RET_01J0000000000000000000000C' };
+  beforeEach(() => {
+    mockPartsEnabled = true;
+    mockToken.organizationId = SUPPLIER;
+    mockToken.current = tokens.actingAccessToken(SUPPLIER, ['SUPPLIER']);
+    user = makeUser();
+    gateway.mockClear();
+  });
+  afterEach(() => { mockPartsEnabled = false; });
+
+  it('opens the same signed, filtered list without exposing return details on the dashboard', async () => {
+    const response = { data: { items: [REQUESTED, second], nextCursor: null }, correlationId: 'queue' };
+    gateway.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
+    const home = await renderHome();
+    const link = home.container.querySelector<HTMLAnchorElement>(selector)!;
+    expect(link.getAttribute('aria-label')).toBe('بازگشت‌های در انتظار بررسی فروشنده (۲)');
+    expect(link.getAttribute('href')).toBe(pageHref((await currentSession())!, '/returns', {
+      role: 'SUPPLIER', status: 'REQUESTED',
+    }));
+    for (const value of [REQUESTED.id, REQUESTED.orderId, REQUESTED.reason]) {
+      expect(home.container.innerHTML).not.toContain(value);
+    }
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    home.unmount();
+    const page = await ReturnsPage({ searchParams: Promise.resolve(params) });
+    const { children } = page.props as { children: React.ReactNode };
+    const list = render(<>{children}</>);
+    expect(list.container.textContent).toContain(REQUESTED.id);
+    expect(list.container.textContent).toContain(second.id);
+    expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId]))
+      .toEqual([[path, SUPPLIER], [path, SUPPLIER]]);
+  });
+
+  it('labels a partial page as a lower bound for a seller administrator', async () => {
+    mockToken.current = tokens.actingAccessToken(SUPPLIER, ['ORGANIZATION_ADMIN']);
+    gateway.mockResolvedValueOnce({
+      data: { items: [REQUESTED], nextCursor: REQUESTED.id }, correlationId: 'more',
+    });
+    const { container } = await renderHome();
+    expect(container.querySelector(selector)?.textContent).toContain('دست‌کم ۱');
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['PROCUREMENT_USER'], ['DRIVER'], ['AUDITOR', 'SUPPLIER']])(
+    'does not read or show the queue for %s despite stale membership roles', async (...roles) => {
+      mockToken.current = tokens.actingAccessToken(SUPPLIER, roles);
+      expect((await renderHome()).container.querySelector(selector)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it('omits the read and link when parts are disabled', async () => {
+    mockPartsEnabled = false;
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([{ supplierOrganizationId: STRANGER }, { status: 'AUTHORIZED' }])(
+    'hides a page containing a mismatched row %j', async mismatch => {
+      gateway.mockResolvedValueOnce({
+        data: { items: [REQUESTED, { ...second, ...mismatch }], nextCursor: null }, correlationId: 'invalid',
+      });
+      expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    },
+  );
+
+  it.each([403, 503])('does not present a failed read (%i) as an empty queue', async status => {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'failed'));
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+  });
+
+  it('pins the count to the acting seller and rejects its old link after switching to a buyer', async () => {
+    mockToken.current = tokens.actingAccessToken(BUYER, [], {
+      org_ids: [BUYER, SUPPLIER],
+      org_roles: [`${SUPPLIER}:SUPPLIER`, `${BUYER}:PROCUREMENT_USER`],
+    });
+    gateway.mockResolvedValueOnce({ data: { items: [REQUESTED], nextCursor: null }, correlationId: 'switch' });
+    const home = await renderHome();
+    const link = home.container.querySelector<HTMLAnchorElement>(selector)!;
+    expect(link.textContent).toContain('(۱)');
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    home.unmount();
+    mockToken.organizationId = BUYER;
+    expect((await renderHome()).container.querySelector(selector)).toBeNull();
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
+      kind: 'rejected', params: {},
+    });
+    await ReturnsPage({ searchParams: Promise.resolve(params) });
+    expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId]))
+      .toEqual([[path, SUPPLIER]]);
   });
 });
 

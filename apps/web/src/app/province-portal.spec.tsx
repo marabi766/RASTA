@@ -104,19 +104,31 @@ async function portal(
   expect(portalNavForSession(actor).map(({ href }) => href).filter(sellerLinks)).toEqual(
     expected.filter(sellerLinks),
   );
+  const { callGateway } = await import('@/server/gateway');
+  const { RETURNS_PER_PAGE } = await import('@/server/returns');
+  const gateway = jest.mocked(callGateway);
+  if (searchScope) expect(gateway).not.toHaveBeenCalled();
+  const beforeHome = gateway.mock.calls.length;
+  const seller = expected.includes(offers);
+  if (seller) gateway.mockResolvedValueOnce({
+    data: { items: [], nextCursor: null }, correlationId: 'home-returns',
+  });
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
-  expect(home.querySelectorAll(lowStockQueue)).toHaveLength(expected.includes(offers) ? 1 : 0);
+  expect(gateway.mock.calls.slice(beforeHome).map(([{ path, credential }]) => [path, credential.organizationId]))
+    .toEqual(seller ? [[`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`, actor.organizationId]] : []);
+  expect(home.querySelectorAll(lowStockQueue)).toHaveLength(seller ? 1 : 0);
+  const returns = home.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/returns?"]');
+  if (seller) expect(returns?.textContent).toContain('(۰)');
+  else expect(returns).toBeNull();
   const links = (selector: string): string[] =>
     Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
       journey,
     );
   // Verify catalog reads separately from requests made when following a shortcut.
-  const { callGateway } = await import('@/server/gateway');
-  const gateway = jest.mocked(callGateway);
   const searchPaths: string[] = [];
   if (searchScope) {
-    expect(gateway).not.toHaveBeenCalled();
+    gateway.mockClear();
     if (searchScope === 'RFQ') {
       if (expected.includes(buyer)) searchPaths.push('/v1/rfqs?side=BUYER&limit=20');
     } else {
