@@ -233,6 +233,10 @@ function ScopedReview(props: ReviewProps): ReactElement {
   return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
 }
 
+function recoverySlot(key: string): string {
+  return `rasta:insurance:${key}`;
+}
+
 function receiptSlot(slot: string): string {
   return `${slot}:receipt`;
 }
@@ -246,6 +250,38 @@ function restore(slot: string | undefined): LocalState {
   } catch {
     return { kind: 'STORAGE_FAILED' };
   }
+}
+
+function subscribeToPageShow(refresh: () => void): () => void {
+  window.addEventListener('pageshow', refresh);
+  return () => window.removeEventListener('pageshow', refresh);
+}
+
+export function RenewalLink({
+  href,
+  policyNumber,
+  recoveryKey,
+}: {
+  href: string;
+  policyNumber: string;
+  recoveryKey: string | undefined;
+}): ReactElement {
+  // Storage can change the label only. The pinned review restores and verifies the reference.
+  const pending = useSyncExternalStore(
+    recoveryKey ? subscribeToPageShow : subscribe,
+    () => !!recoveryKey && restore(recoverySlot(recoveryKey)).kind === 'RETRY',
+    () => false,
+  );
+  const label = pending ? 'پیگیری وضعیت شبیه‌سازی تمدید' : 'بررسی پیشنهادهای تمدید آزمایشی';
+  return (
+    <a
+      className="self-start text-sm font-medium underline underline-offset-4"
+      aria-label={`${label} برای بیمه‌نامهٔ ${policyNumber}`}
+      href={href}
+    >
+      {label}
+    </a>
+  );
 }
 
 async function reopenReceipt(
@@ -357,7 +393,7 @@ function OfferReview({
   Selection & {
     select: (id: Selection['picked']) => void;
   }): ReactElement | null {
-  const slot = review.recoveryKey && `rasta:insurance:${review.recoveryKey}`;
+  const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
   const [initial] = useState(() => restore(slot));
   const [state, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot),
