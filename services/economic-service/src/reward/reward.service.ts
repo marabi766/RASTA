@@ -118,6 +118,7 @@ export interface PurchaseDetail extends RewardOwner {
     triggerEvent: typeof PURCHASE_TRIGGER;
     matchesEvaluation?: boolean;
     matchesReservationPoints?: boolean;
+    reservedPoints?: number;
     points: number;
     grantedAt: string;
   })[];
@@ -191,7 +192,11 @@ async function purchaseReservationPoints(
   assertOwnRewardRows(rows);
   const reserved = new Map<string, number>();
   for (const { ruleId, points } of rows) {
-    if (!frozen.has(ruleId) || reserved.has(ruleId) || !Number.isSafeInteger(points) || points <= 0)
+    if (
+      !frozen.has(ruleId) ||
+      reserved.has(ruleId) ||
+      !createRewardRuleSchema.shape.points.safeParse(points).success
+    )
       throw RastaError.forbidden();
     reserved.set(ruleId, points);
   }
@@ -1434,7 +1439,7 @@ export class RewardService {
   }
 
   // Resolve the private order from an owned grant, never from a caller-supplied source.
-  async myPurchase(grantId: string): Promise<PurchaseDetail> {
+  async myPurchase(grantId: string, includeReservedPoints = false): Promise<PurchaseDetail> {
     const scope = this.standingReader();
     const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
     return this.prisma.client.$transaction(
@@ -1527,6 +1532,7 @@ export class RewardService {
               matchesEvaluation: ruleId !== undefined,
               ...(expected !== undefined && {
                 matchesReservationPoints: grant.points === expected,
+                ...(includeReservedPoints && { reservedPoints: expected }),
               }),
             };
           }),

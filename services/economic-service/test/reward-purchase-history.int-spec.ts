@@ -363,6 +363,7 @@ it('counts every purchase grant but each member order once across cursor pages',
         ],
       });
       expect(mixed.grants[1]).not.toHaveProperty('matchesReservationPoints');
+      expect(await asActor(member, () => rewards.myPurchase(grantId, true))).toEqual(mixed);
       for (const privateId of [peerId, peerRule, localRule, hiddenRule, sharedOrder])
         expect(JSON.stringify(mixed)).not.toContain(privateId);
     } finally {
@@ -499,6 +500,13 @@ it('counts every purchase grant but each member order once across cursor pages',
               grants: complete.grants.map((grant) => ({
                 ...grant,
                 matchesReservationPoints: grant.id === next,
+              })),
+            });
+            expect(await history.myPurchase(next, true)).toEqual({
+              ...posted,
+              grants: posted.grants.map((grant) => ({
+                ...grant,
+                reservedPoints: grant.id === next ? 5 : 7,
               })),
             });
             const extraGrant = (sourceReference: string) => ({
