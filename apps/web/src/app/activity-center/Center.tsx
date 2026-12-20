@@ -9,14 +9,20 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
 import { currentJalaliDate } from '@/lib/format/jalali-input';
-import { contextHref } from '@/lib/page-context';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
+import { canRecordAssetCompliance } from '@/server/asset-records';
 import { personalInbox } from '@/server/notifications';
 import { pageContext } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
+import { moduleEnabled } from '@/server/province';
 import { registrationAgenda } from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
-import { actingOrganizationId, actingScope } from '@/server/session-organization';
+import {
+  actingOrganizationId,
+  actingScope,
+  sessionWriteRoles,
+} from '@/server/session-organization';
 import { verifyPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
@@ -56,11 +62,18 @@ export async function Center({
   // An unread-only view cannot supply positive evidence of a read.
   const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
-  const navigation = inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
-    ? visiblePortalNavigation(session)
-    : [];
+  const hasClaims = inbox?.items.some(({ claimAssetId }) => claimAssetId);
+  const navigation =
+    hasClaims || inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
+      ? visiblePortalNavigation(session)
+      : [];
   const canOpenOrders = navigation.some(({ href }) => href === '/orders');
   const canOpenReturns = navigation.some(({ href }) => href === '/returns');
+  const canOpenClaims =
+    hasClaims &&
+    navigation.some(({ href }) => href === '/assets') &&
+    canRecordAssetCompliance(sessionWriteRoles(session) ?? []) &&
+    moduleEnabled('insurance');
   const target = check
     ? inbox?.items.find(
         ({ id }) => requestDigest(session, READ_CHECK_PURPOSE, [organizationId, id]) === check.tag,
@@ -84,6 +97,18 @@ export async function Center({
               detail: {
                 href: returnDetailHref(message.returnId, context),
                 label: 'مشاهدهٔ درخواست بازگشت',
+              },
+            }
+          : {}),
+        ...(canOpenClaims && message.claimAssetId
+          ? {
+              detail: {
+                href: `/assets/${encodeURIComponent(message.claimAssetId)}?${CONTEXT_PARAM}=${encodeURIComponent(context)}#insurance-claims`,
+                label: (
+                  <>
+                    مشاهدهٔ خسارت‌های ماشین <bdi dir="ltr">{message.claimAssetId}</bdi>
+                  </>
+                ),
               },
             }
           : {}),

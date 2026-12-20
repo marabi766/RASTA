@@ -21,7 +21,7 @@ export interface AgendaItem {
   unread?: boolean;
   priority?: boolean;
   count?: number;
-  detail?: { href: string; label: string };
+  detail?: { href: string; label: React.ReactNode };
   action?: React.ReactNode;
 }
 
