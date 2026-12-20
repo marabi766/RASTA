@@ -1,0 +1,123 @@
+import { HttpStatus } from '@nestjs/common';
+import { currentActor, getContext, RastaError } from '@rasta/nest-common';
+import { z } from 'zod';
+import { rfqEnabled } from '../config/env';
+import { assertFreshMemberships } from '../rfq/opening-memberships.client';
+import { openingId } from '../rfq/opening.dto';
+import { approvalPreviewSchema } from './approval-preview';
+import type { requestBuyerApproval } from './selection-command';
+
+const statusSchema = z.strictObject({
+  status: z.literal('PENDING'),
+  currentStepOrder: z.int().positive(),
+  steps: approvalPreviewSchema.shape.steps,
+});
+
+export const approvalStatusesSchema = z.strictObject({ items: z.array(statusSchema) });
+export type ApprovalStatuses = z.infer<typeof approvalStatusesSchema>;
+
+export type ApprovalStatusDependencies = Pick<
+  Parameters<typeof requestBuyerApproval>[0],
+  'env' | 'access' | 'memberships' | 'clock' | 'prisma'
+> & {
+  /** Persist independently under the caller's tenant, even for an unknown RFQ. */
+  auditStatusRefusal(event: {
+    readonly organizationId?: string;
+    readonly userId: string;
+    readonly requestId: string;
+    readonly correlationId: string;
+    readonly rfqId: string;
+    readonly code: RastaError['code'];
+  }): Promise<void>;
+};
+
+function hidden(): RastaError {
+  return RastaError.notFound('PurchaseOrderApproval');
+}
+
+async function readStatuses(
+  { env, access, memberships, clock, prisma }: ApprovalStatusDependencies,
+  rfqId: string,
+  userId: string,
+): Promise<ApprovalStatuses> {
+  const { organizationId } = access.assertRfqBuyerReader();
+  if (getContext().roles.includes('UNION_ADMIN')) throw hidden();
+  const live = await memberships.read(userId).catch(() => {
+    throw RastaError.upstreamUnavailable('identity-service');
+  });
+  const checkFresh = async (): Promise<void> =>
+    assertFreshMemberships(live.asOf, await clock.now(prisma.client), env);
+  await checkFresh();
+  const roles = live.memberships.find((m) => m.organizationId === organizationId)?.roles ?? [];
+  access.assertRfqBuyerRole({ organizationId, roles }, 'read');
+  if (roles.includes('UNION_ADMIN')) throw hidden();
+  const organizations = [
+    ...new Set([...getContext().organizationIds, ...live.memberships.map((m) => m.organizationId)]),
+  ];
+
+  // The RFQ anchors an empty list. Missing, foreign and conflicted RFQs yield no row.
+  // Read the conflict and request in one snapshot, including withdrawn quotations.
+  const rows = await prisma.client.$queryRaw<unknown[]>`
+    SELECT a.status, a.current_step_order AS "currentStepOrder",
+      (SELECT jsonb_agg(jsonb_build_object(
+        'stepOrder', step->'stepOrder', 'authorityOrganizationId', step->'authorityOrganizationId',
+        'role', step->'role', 'label', step->'label') ORDER BY s.ordinal)
+       FROM jsonb_array_elements(a.steps) WITH ORDINALITY AS s(step, ordinal)) AS steps
+    FROM rfq r
+    LEFT JOIN purchase_order_approval_request a ON a.organization_id = r.organization_id AND a.rfq_id = r.id
+    WHERE r.organization_id = ${organizationId} AND r.id = ${rfqId}
+      AND NOT EXISTS (
+        SELECT 1 FROM quotation q WHERE q.organization_id = r.organization_id AND q.rfq_id = r.id
+          AND q.supplier_organization_id = ANY(${organizations}::text[])
+      )
+    ORDER BY a.requested_at DESC, a.id DESC`;
+  await checkFresh();
+  if (!rows.length) throw hidden();
+  if (rows.length === 1 && emptyJoin.safeParse(rows[0]).success) return { items: [] };
+
+  // The current writer stores only pending requests at the first applicable step.
+  const result = approvalStatusesSchema.safeParse({ items: rows });
+  if (
+    !result.success ||
+    result.data.items.some(
+      ({ currentStepOrder, steps }) =>
+        currentStepOrder !== steps[0]?.stepOrder ||
+        steps.some((step, index) => step.stepOrder <= (steps[index - 1]?.stepOrder ?? 0)),
+    )
+  )
+    throw RastaError.internal('Invalid purchase order approval status');
+  return result.data;
+}
+
+const emptyJoin = z.strictObject({ status: z.null(), currentStepOrder: z.null(), steps: z.null() });
+
+export async function listBuyerApprovals(
+  deps: ApprovalStatusDependencies,
+  rfqId: string,
+): Promise<ApprovalStatuses> {
+  if (!rfqEnabled(deps.env.RASTA_PROVINCE_PROFILE)) throw RastaError.forbidden('RFQ is disabled');
+  if (!openingId.safeParse(rfqId).success) throw RastaError.validation([]);
+  const { userId } = currentActor({ requirePlatformUserId: true });
+  const { organizationId, requestId, correlationId } = getContext();
+  try {
+    return await readStatuses(deps, rfqId, userId);
+  } catch (error) {
+    const failure =
+      error instanceof RastaError
+        ? error
+        : RastaError.internal('Could not read purchase order approvals');
+    try {
+      await deps.auditStatusRefusal({
+        organizationId,
+        userId,
+        requestId,
+        correlationId,
+        rfqId,
+        code: failure.code,
+      });
+    } catch {
+      throw RastaError.internal('Could not audit purchase order approval read');
+    }
+    throw failure.status === HttpStatus.FORBIDDEN ? hidden() : failure;
+  }
+}

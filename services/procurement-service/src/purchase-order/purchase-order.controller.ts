@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Get,
   Header,
   Headers,
   HttpCode,
@@ -28,6 +29,12 @@ import {
   type IdempotencyStore,
 } from '../shared/idempotency';
 import { recoverApprovalReceipt, type ApprovalReceipt } from './approval-request';
+import {
+  approvalStatusesSchema,
+  listBuyerApprovals,
+  type ApprovalStatusDependencies,
+  type ApprovalStatuses,
+} from './approval-status';
 import { selectionSchema } from './selection';
 import { requestBuyerApproval } from './selection-command';
 
@@ -47,10 +54,23 @@ const receiptSchema = {
 export class PurchaseOrderController {
   constructor(
     @Inject(BUYER_APPROVAL_DEPENDENCIES)
-    private readonly dependencies: Parameters<typeof requestBuyerApproval>[0] & {
-      readonly store: Pick<IdempotencyStore, 'hash'>;
-    },
+    private readonly dependencies: ApprovalStatusDependencies &
+      Parameters<typeof requestBuyerApproval>[0] & {
+        readonly store: Pick<IdempotencyStore, 'hash'>;
+      },
   ) {}
+
+  @RequirePlatformUserId()
+  @Get(':id/purchase-order-approvals')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    operationId: 'listBuyerPurchaseOrderApprovals',
+    summary: 'List approval status and required steps for a buyer’s RFQ',
+  })
+  @ApiOkResponse({ schema: toJsonSchema(approvalStatusesSchema) })
+  listApprovals(@Param('id', zodPipe(openingId)) id: string): Promise<ApprovalStatuses> {
+    return listBuyerApprovals(this.dependencies, id);
+  }
 
   @RequirePlatformUserId()
   @Post(':id/purchase-order')
