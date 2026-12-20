@@ -2606,8 +2606,41 @@ describe('saved new-sale simulation in policy history', () => {
         screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
       ).toBeVisible();
       expect(screen.queryByRole('button', confirm)).toBeNull();
+
+      const sharedNumber = 'number-shared';
+      const reordered = rows
+        .map((row) =>
+          row.id === 'inside' || row.id === 'partial'
+            ? { ...row, policyNumber: sharedNumber }
+            : row,
+        )
+        .reverse();
+      const sharedLink = { name: new RegExp(`شمارهٔ ${sharedNumber}$`) };
+      const insideHref =
+        '/assets/AST-TEST?policyFocus=policy-opaque-inside&ctx=org-a#policy-opaque-inside';
+      const partialHref =
+        '/assets/AST-TEST?policyFocus=policy-opaque-partial&ctx=org-a#policy-opaque-partial';
+
+      view.rerender(withPolicies(reordered));
+      const refreshedList = within(screen.getByRole('list', overlaps));
+      expect(refreshedList.getAllByRole('link')).toHaveLength(2);
+      expect(
+        refreshedList
+          .getAllByRole('link', sharedLink)
+          .map((link) => link.getAttribute('href'))
+          .sort(),
+      ).toEqual([insideHref, partialHref]);
+
+      view.rerender(withPolicies(reordered.filter((row) => row.id !== 'inside')));
+      const remainingList = within(screen.getByRole('list', overlaps));
+      expect(remainingList.getAllByRole('link')).toHaveLength(1);
+      expect(remainingList.getByRole('link', sharedLink)).toHaveAttribute('href', partialHref);
+
       view.rerender(withPolicies(rows.slice(2)));
       expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.getByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
       expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual([
         [
           [CSRF_FIELD, scope.csrfToken],
