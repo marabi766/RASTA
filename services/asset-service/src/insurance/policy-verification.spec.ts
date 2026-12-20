@@ -34,6 +34,26 @@ describe('fixture coverage periods', () => {
     expect(lookup.mock.calls).toStrictEqual([[scope]]);
   });
 
+  it('discards valid evidence arriving after the deadline and can match on retry', async () => {
+    let deliver!: (reply: typeof evidence) => void;
+    const reply = new Promise<typeof evidence>((resolve) => {
+      deliver = resolve;
+    });
+    const pending = verifyPolicy({ lookup: () => reply }, sale);
+
+    // Let the one-second deadline elapse while its timer callback is still queued.
+    const afterDeadlineMs = 1_050;
+    const waiter = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    Atomics.wait(waiter, 0, 0, afterDeadlineMs);
+    deliver(evidence);
+
+    await expect(pending).resolves.toStrictEqual({ ...fixture, result: 'UNAVAILABLE' });
+    await expect(verifyPolicy({ lookup: () => evidence }, sale)).resolves.toStrictEqual({
+      ...fixture,
+      result: 'MATCH',
+    });
+  });
+
   it('preserves comparisons for seed references without a period', async () => {
     await expect(verifyPolicy({ lookup: () => terms }, sale)).resolves.toStrictEqual({
       ...fixture,
