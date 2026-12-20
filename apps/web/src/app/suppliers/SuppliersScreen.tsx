@@ -228,6 +228,15 @@ function SuppliersBody({
           <p className="mb-3 text-sm text-content-muted">
             {toPersianDigits(String(page.items.length))} تأمین‌کننده در این صفحه
           </p>
+          <p className="mb-3 text-sm text-content-muted">
+            وضعیت تأمین‌کنندگان در این صفحه:{' '}
+            {SUPPLIER_STATUSES.map(
+              (status) =>
+                `${supplierStatusLabel(status)}: ${toPersianDigits(
+                  String(page.items.filter((supplier) => supplier.status === status).length),
+                )}`,
+            ).join('، ')}
+          </p>
           <ul className="flex flex-col gap-3">
             {page.items.map((supplier) => (
               <SupplierRow

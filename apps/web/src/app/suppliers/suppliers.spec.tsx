@@ -101,6 +101,67 @@ const page = (
 });
 
 describe('the supplier directory', () => {
+  it('counts translated statuses on the displayed page without requesting more data', () => {
+    const requestCount = mockCallGateway.mock.calls.length;
+    render(
+      <SuppliersScreen
+        result={page([SUPPLIER, SUSPENDED_SUPPLIER, { ...SUPPLIER, id: 'SUP_3' }], 'c2')}
+        query={{ context: TEST_CONTEXT }}
+      />,
+    );
+
+    expect(
+      screen.getByText('وضعیت تأمین‌کنندگان در این صفحه: فعال: ۲، معلق: ۱'),
+    ).toBeInTheDocument();
+    expect(mockCallGateway).toHaveBeenCalledTimes(requestCount);
+  });
+
+  it('recounts the returned page when paging with status and capability filters', () => {
+    const query = {
+      context: TEST_CONTEXT,
+      status: 'ACTIVE',
+      capability: 'WORKSHOP_SERVICE',
+    } as const;
+    const { rerender } = render(
+      <SuppliersScreen
+        result={page([SUPPLIER, { ...SUPPLIER, id: 'SUP_3' }], 'c2')}
+        query={query}
+      />,
+    );
+
+    expect(
+      screen.getByText('وضعیت تأمین‌کنندگان در این صفحه: فعال: ۲، معلق: ۰'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'صفحه‌ی بعد' })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, '/suppliers?status=ACTIVE&capability=WORKSHOP_SERVICE&cursor=c2'),
+    );
+
+    rerender(
+      <SuppliersScreen
+        result={page([{ ...SUPPLIER, id: 'SUP_4' }])}
+        query={{ ...query, cursor: 'c2' }}
+      />,
+    );
+
+    expect(
+      screen.getByText('وضعیت تأمین‌کنندگان در این صفحه: فعال: ۱، معلق: ۰'),
+    ).toBeInTheDocument();
+  });
+
+  it.each<ReadResult<SupplierPage>>([page([]), { kind: 'FORBIDDEN' }])(
+    'omits status counts when there are no readable rows ($kind)',
+    (result) => {
+      render(
+        <SuppliersScreen
+          result={result}
+          query={{ context: TEST_CONTEXT, status: 'ACTIVE', capability: 'WORKSHOP_SERVICE' }}
+        />,
+      );
+      expect(screen.queryByText(/وضعیت تأمین‌کنندگان در این صفحه/)).not.toBeInTheDocument();
+    },
+  );
+
   it('shows status and categories for all suppliers and links only the readable record', () => {
     const other = { ...SUSPENDED_SUPPLIER, organizationId: 'ORG_OTHER' };
     const scope = supplierRecordScope({
