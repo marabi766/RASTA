@@ -1,6 +1,7 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
 import {
+  readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
   readPurchaseReversal,
   readPurchaseReversalWorklist,
@@ -256,11 +257,13 @@ async function applied(
     transactionId = transaction,
     settlementId = settlement,
     journalOwner = organizationId,
+    reversalId = id('SRV'),
   }: {
     organizationId?: string;
     transactionId?: string;
     settlementId?: string;
     journalOwner?: string;
+    reversalId?: string;
   } = {},
 ): Promise<void> {
   const journal = id('JRN');
@@ -269,9 +272,9 @@ async function applied(
     VALUES (${journal}, ${journalOwner}, ${transactionId}, 'SETTLEMENT_REVERSAL')
   `;
   await tx.$executeRaw`
-    INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status,
+    INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id, status,
       gross_minor, commission_minor, net_minor, journal_id)
-    VALUES (${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED', ${amount}, ${fee}, ${amount - fee}, ${journal})
+    VALUES (${reversalId}, ${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED', ${amount}, ${fee}, ${amount - fee}, ${journal})
   `;
 }
 
@@ -920,6 +923,85 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('reconciles partial cases in ID order across replayed pages without identities or writes', async () => {
+    const purchaseGross = gross + 30n;
+    await check(
+      'PARTIALLY_REVERSED',
+      async (tx) => {
+        const [a, b] = [id('SRV'), id('SRV')].sort();
+        await applied(tx, 9n, 0n, { reversalId: b! });
+        await applied(tx, gross, 1n, { reversalId: a! });
+        await applied(tx, 7n, 0n, { organizationId: foreign });
+        await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+          status, gross_minor, commission_minor, net_minor)
+        VALUES (${id('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 21, 0, 21)
+      `;
+        const before = await writes(tx);
+        const read = (cursor?: string, tenant = buyer) =>
+          runWithContext(reviewer(tenant), () =>
+            readAppliedPurchaseReversalCases(tx, tenant, order, settlement, { limit: 1, cursor }),
+          );
+        const first = await read();
+        expect(first).toStrictEqual({
+          items: [{ reversalId: a, grossMinor: gross, commissionMinor: 1n, netMinor: gross - 1n }],
+          nextCursor: a,
+        });
+        const last = await read(first?.nextCursor);
+        expect(last).toStrictEqual({
+          items: [{ reversalId: b, grossMinor: 9n, commissionMinor: 0n, netMinor: 9n }],
+        });
+        await expect(read()).resolves.toStrictEqual(first);
+        await expect(read(first?.nextCursor)).resolves.toStrictEqual(last);
+        await expect(read(b)).resolves.toStrictEqual({ items: [] });
+        const cases = [...first!.items, ...last!.items];
+        const appliedGross = cases.reduce((sum, item) => sum + item.grossMinor, 0n);
+        expect(cases.reduce((sum, item) => sum + item.netMinor + item.commissionMinor, 0n)).toBe(
+          appliedGross,
+        );
+        await expect(applications(tx)).resolves.toMatchObject({
+          items: [
+            { appliedGrossMinor: appliedGross, remainingGrossMinor: purchaseGross - appliedGross },
+          ],
+        });
+        await expect(read(undefined, foreign)).resolves.toBeNull();
+        await runWithContext(reviewer(buyer), async () => {
+          await expect(
+            readAppliedPurchaseReversalCases(tx, buyer, order, id('STL')),
+          ).resolves.toBeNull();
+          await expect(
+            readAppliedPurchaseReversalCases(tx, buyer, id('ORD'), settlement),
+          ).resolves.toBeNull();
+        });
+        expect(await writes(tx)).toBe(before);
+      },
+      purchaseGross,
+    );
+  });
+
+  it('rejects a journal reused by a different case even across the cursor', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      const [a, b] = [id('SRV'), id('SRV')].sort();
+      await applied(tx, 2n, 0n, { reversalId: a! });
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+          status, gross_minor, commission_minor, net_minor, journal_id)
+        SELECT ${b}, organization_id, transaction_id, settlement_id, status,
+               gross_minor, commission_minor, net_minor, journal_id
+        FROM pg_temp.settlement_reversal WHERE organization_id = ${buyer} AND id = ${a}
+      `;
+      const before = await writes(tx);
+      await runWithContext(reviewer(buyer), async () => {
+        for (const cursor of [undefined, a]) {
+          await expect(
+            readAppliedPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1, cursor }),
+          ).resolves.toBeNull();
+        }
+      });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('counts only verified applied gross IRR on replay and completion without changing points', async () => {
     await check(
       'PARTIALLY_REVERSED',
@@ -1087,6 +1169,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     await check('REVERSED', async (tx) => {
       await applied(tx, gross - 1n, 1n);
       await applied(tx, 1n, 0n, { journalOwner: foreign });
+      await expect(
+        runWithContext(reviewer(buyer), () =>
+          readAppliedPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1 }),
+        ),
+      ).resolves.toBeNull();
       await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
       await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toBeNull();

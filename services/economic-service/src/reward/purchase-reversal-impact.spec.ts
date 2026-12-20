@@ -1,5 +1,9 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { readAppliedPurchaseReversals, readPurchaseReversalWorklist } from './purchase-reversal';
+import {
+  readAppliedPurchaseReversalCases,
+  readAppliedPurchaseReversals,
+  readPurchaseReversalWorklist,
+} from './purchase-reversal';
 import {
   readPurchaseReversalImpact,
   readPurchaseReversalRuleBreakdown,
@@ -7,6 +11,8 @@ import {
 } from './purchase-reversal-impact';
 
 const buyer = 'test-buyer';
+const order = `ORD_${'1'.repeat(26)}`;
+const settlement = `STL_${'2'.repeat(26)}`;
 const principal = createSystemContext({
   organizationId: buyer,
   callerService: 'economic-service',
@@ -45,11 +51,15 @@ describe('internal purchase reversal impact', () => {
   it.each([
     undefined,
     { ...principal, authType: 'USER' as const },
+    { ...principal, roles: ['SERVICE'] },
     { ...principal, roles: [] },
     { ...principal, callerService: 'marketplace-service' },
     { ...principal, organizationId: 'test-foreign' },
   ])('refuses unauthorized member disclosure before reading (case %#)', async (caller) => {
     const db = { $queryRaw: jest.fn() };
+    const cases = (): Promise<unknown> =>
+      readAppliedPurchaseReversalCases(db, buyer, order, settlement);
+    await expect(caller ? runWithContext(caller, cases) : cases()).resolves.toBeNull();
     for (const list of lists) {
       const read = (): Promise<unknown> => list(db, buyer);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
@@ -571,10 +581,61 @@ describe('internal purchase reversal worklist', () => {
     { limit: 1, organizationId: 'test-foreign' },
   ])('rejects invalid page inputs before reading (case %#)', async (query) => {
     const db = { $queryRaw: jest.fn() };
+    await expect(
+      runWithContext(principal, () =>
+        readAppliedPurchaseReversalCases(db, buyer, order, settlement, query),
+      ),
+    ).resolves.toBeNull();
     for (const list of lists) {
       await expect(runWithContext(principal, () => list(db, buyer, query))).resolves.toBeNull();
     }
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('requires both identifiers and rejects settlement cursors before reading cases', async () => {
+    const db = { $queryRaw: jest.fn() };
+    await runWithContext(principal, async () => {
+      await expect(readAppliedPurchaseReversalCases(db, buyer, '', settlement)).resolves.toBeNull();
+      await expect(readAppliedPurchaseReversalCases(db, buyer, order, '')).resolves.toBeNull();
+      await expect(
+        readAppliedPurchaseReversalCases(db, buyer, order, settlement, { cursor: settlement }),
+      ).resolves.toBeNull();
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('projects only exact case amounts and distinguishes exhaustion from missing evidence', async () => {
+    const a = {
+      reversalId: `SRV_${'1'.repeat(26)}`,
+      grossMinor: 9007199254740993n,
+      commissionMinor: 1n,
+      netMinor: 9007199254740992n,
+    };
+    const b = {
+      reversalId: `SRV_${'2'.repeat(26)}`,
+      grossMinor: 2n,
+      commissionMinor: 0n,
+      netMinor: 2n,
+    };
+    const db = {
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValueOnce([{ ...a, userId: 'private', journalId: 'private' }, b])
+        .mockResolvedValueOnce([b])
+        .mockResolvedValueOnce([{ reversalId: null }])
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(new Error('unavailable')),
+    };
+    await runWithContext(principal, async () => {
+      const read = (cursor?: string) =>
+        readAppliedPurchaseReversalCases(db, buyer, order, settlement, { limit: 1, cursor });
+      await expect(read()).resolves.toStrictEqual({ items: [a], nextCursor: a.reversalId });
+      await expect(read(a.reversalId)).resolves.toStrictEqual({ items: [b] });
+      await expect(read(b.reversalId)).resolves.toStrictEqual({ items: [] });
+      await expect(read()).resolves.toBeNull();
+      await expect(read()).rejects.toThrow('unavailable');
+    });
+    expect(db.$queryRaw).toHaveBeenCalledTimes(5);
   });
 
   it('pages applied settlements with and without pending cases', async () => {
