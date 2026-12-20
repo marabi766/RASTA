@@ -67,6 +67,7 @@ import {
 
 export interface AssetRecordsProps {
   readonly claims?: ReadResult<ClaimFollowUp[]> | undefined;
+  readonly policyRetryHref?: string | undefined;
   readonly claimRetryHref?: string | undefined;
   readonly quotes?: InsuranceQuoteRead | undefined;
   readonly quoteLinks?:
@@ -1043,6 +1044,7 @@ function ClaimList({ claims }: { claims: ReadResult<ClaimFollowUp[]> }): ReactNo
 export function AssetRecords({
   policies,
   claims,
+  policyRetryHref,
   claimRetryHref,
   quotes,
   renewal,
@@ -1167,6 +1169,11 @@ export function AssetRecords({
             />
           ) : (
             <Failure result={policies} what="بیمه‌نامه‌های" />
+          )}
+          {policies.kind === 'UNAVAILABLE' && policyRetryHref && (
+            <a className="font-medium underline underline-offset-4" href={policyRetryHref}>
+              تلاش دوباره برای دریافت سوابق بیمه‌نامه‌ها
+            </a>
           )}
           {policies.kind === 'UNAVAILABLE' && claimRetryHref && (
             <Alert tone="warning">

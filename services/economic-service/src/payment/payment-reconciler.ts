@@ -19,6 +19,7 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
+import { bindLocalCallback } from './local-payment-callback';
 import { isMockReference } from './mock.provider';
 import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
@@ -145,15 +146,31 @@ export class PaymentReconciler {
   ) {}
 
   /** Runs in the task's tenant context (the sweeper sets it). */
-  async reconcile(task: ClaimedTask): Promise<ReconcileResult> {
-    const result = await workerOperation(() => this.attempt(task));
+  reconcile(task: ClaimedTask): Promise<ReconcileResult> {
+    return this.run(task);
+  }
+
+  /** A local fixture can wake a claimed task, never supply its refund evidence. */
+  async reconcileLocalCallback(claim: ClaimedTask, input: unknown): Promise<ReconcileResult> {
+    const task = { ...claim };
+    const reference = bindLocalCallback(input, task, this.provider, this.env);
+    return this.run(task, reference);
+  }
+
+  private async run(task: ClaimedTask, callbackReference?: string): Promise<ReconcileResult> {
+    const result = await workerOperation(() => this.attempt(task, callbackReference));
     assertWorkerActive();
     paymentReconciliationTotal.inc({ service: SERVICE_NAME, result });
     return result;
   }
 
-  private async attempt(task: ClaimedTask): Promise<ReconcileResult> {
+  private async attempt(task: ClaimedTask, callbackReference?: string): Promise<ReconcileResult> {
     if (task.organizationId !== getOrganizationId()) return 'lost_lease';
+    // Invalid notifications must not escalate a task or consume its retry budget.
+    const mismatch = (outcome: string, row: PaymentIntent | null): Promise<ReconcileResult> => {
+      if (callbackReference !== undefined) throw RastaError.forbidden();
+      return this.giveUp(task, outcome, row?.failureReason ?? null, row);
+    };
     const found = await this.prisma.client.paymentIntent.findUnique({
       where: { id: task.paymentIntentId, organizationId: task.organizationId },
     });
@@ -164,17 +181,20 @@ export class PaymentReconciler {
       found.organizationId !== task.organizationId
     ) {
       // Never use another tenant's row as the source of an escalation event.
-      return this.giveUp(task, 'INTENT_NOT_FOUND', null, null);
+      return mismatch('INTENT_NOT_FOUND', null);
     }
     const intent = { ...found };
+    if (callbackReference !== undefined && callbackReference !== intent.providerReference) {
+      throw RastaError.forbidden();
+    }
     if (!matchesSimulatedProvider(intent, this.provider)) {
-      return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
+      return mismatch('PROVIDER_MISMATCH', intent);
     }
     if (
       !refundTermsSchema.safeParse(intent).success ||
       !isMockReference(intent.id, intent.providerReference)
     ) {
-      return this.giveUp(task, 'INTENT_MISMATCH', intent.failureReason, intent);
+      return mismatch('INTENT_MISMATCH', intent);
     }
 
     let answer: ProviderRefundAnswer = null;
@@ -185,13 +205,19 @@ export class PaymentReconciler {
       });
       assertWorkerActive();
       if (!wallet || !matchesPaymentWallet(intent, wallet)) {
-        return this.giveUp(task, 'WALLET_MISMATCH', intent.failureReason, intent);
+        return mismatch('WALLET_MISMATCH', intent);
       }
       const reply = await this.ask(task, intent, intent.providerReference);
       if (reply === 'PROVIDER_MISMATCH') {
-        return this.giveUp(task, reply, intent.failureReason, intent);
+        return mismatch(reply, intent);
+      }
+      if (callbackReference !== undefined) {
+        const outcome = established(reply, refundAttempt(intent, callbackReference, task.kind));
+        if (outcome !== 'REFUNDED' && outcome !== 'DECLINED') return 'noop';
       }
       answer = reply;
+    } else if (callbackReference !== undefined) {
+      return 'noop';
     }
 
     const ownership = this.tasks.ownershipOf(task);
@@ -265,7 +291,10 @@ export class PaymentReconciler {
     try {
       const said = await workerOperation(() => this.provider.getRefundStatus({ ...query }));
       assertWorkerActive();
-      if (this.provider.simulated !== simulated || !matchesSimulatedProvider(intent, this.provider)) {
+      if (
+        this.provider.simulated !== simulated ||
+        !matchesSimulatedProvider(intent, this.provider)
+      ) {
         return 'PROVIDER_MISMATCH';
       }
       const reply = refundStatusSchema.safeParse(said);

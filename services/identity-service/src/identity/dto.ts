@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   cursorPaginationSchema,
+  PERSON_NAME_PATTERN,
   ID_PREFIXES,
   isoDateTime,
   plainText,
@@ -40,10 +41,7 @@ const personName = z
   .trim()
   .min(1)
   .max(100)
-  .regex(
-    /^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Mark}\s‌'’\-.]+$/u,
-    'Name contains unsupported characters',
-  );
+  .regex(PERSON_NAME_PATTERN, 'Name contains unsupported characters');
 
 export const USER_STATUSES = ['PENDING', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED'] as const;
 export const MEMBERSHIP_STATUSES = ['ACTIVE', 'SUSPENDED', 'REVOKED'] as const;

@@ -14,7 +14,12 @@ import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import DemandPage from './page';
-import { submitDemandWithdrawal } from './withdraw-actions';
+import {
+  submitDemandWithdrawal,
+  submitWithdrawalStatus,
+  type WithdrawalCheck,
+} from './withdraw-actions';
+import { WithdrawalForm } from './WithdrawalForm';
 
 jest.mock('@/server/credential-fetch', () => {
   const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
@@ -261,6 +266,7 @@ it('refuses a stamp outside the idempotency window before posting', async () => 
   expect(await submitDemandWithdrawal(null, form(stamp.baseline))).toMatchObject({
     kind: 'RELOAD',
   });
+  expect(await submitWithdrawalStatus(form(stamp.baseline))).toEqual({ kind: 'UNAVAILABLE' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -270,6 +276,7 @@ it('refuses a first submission without a session', async () => {
     kind: 'REFUSED',
     reason: 'NO_SESSION',
   });
+  expect(await submitWithdrawalStatus(form())).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -337,6 +344,105 @@ it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS', 'UNCONFIRMED'] as const)(
     expect(gateway).not.toHaveBeenCalled();
   },
 );
+
+it('reconciles a lost reply using only authenticated reads, keeping the write locked throughout', async () => {
+  const data = form();
+  gateway.mockRejectedValueOnce(new Error(reason));
+  const held = await submitDemandWithdrawal(null, data);
+  expect(held.kind).toBe('UNCONFIRMED');
+  data.delete('reason');
+  data.set('id', 'DMD-OTHER');
+  data.set('status', 'WITHDRAWN');
+
+  gateway.mockResolvedValueOnce(Response.json(demand));
+  expect(await submitWithdrawalStatus(data)).toEqual({ kind: 'SUBMITTED' });
+  expect(await submitDemandWithdrawal(held, form())).toEqual(held);
+  gateway.mockRejectedValueOnce(new Error(reason));
+  expect(await submitWithdrawalStatus(data)).toEqual({ kind: 'UNAVAILABLE' });
+  expect(await submitDemandWithdrawal(held, form())).toEqual(held);
+  gateway.mockResolvedValueOnce(Response.json(withdrawn));
+  expect(await submitWithdrawalStatus(data)).toEqual({
+    kind: 'WITHDRAWN',
+    detailHref: expect.stringMatching(/^\/procurement\/demands\/DMD-TEST(\?|$)/),
+  });
+  expect(await submitDemandWithdrawal(held, form())).toEqual(held);
+  expect(redirect).not.toHaveBeenCalled();
+  expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET', 'GET', 'GET']);
+  for (const [url, init] of gateway.mock.calls.slice(1)) {
+    expect(new URL(String(url)).pathname).toBe('/v1/demand-requests/DMD-TEST');
+    expect(init?.cache).toBe('no-store');
+    expect(init?.body).toBeUndefined();
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe(`Bearer ${buyer.accessToken}`);
+    expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  }
+});
+
+it('cannot check a lost withdrawal after switching organizations', async () => {
+  const data = form();
+  gateway.mockRejectedValueOnce(new Error(reason));
+  const held = await submitDemandWithdrawal(null, data);
+  expect(held.kind).toBe('UNCONFIRMED');
+  jest.mocked(currentSession).mockResolvedValue({
+    ...buyer,
+    organizationId: 'ORG-OTHER',
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
+      sub: buyer.subject,
+      rasta_uid: 'USR_1',
+    }),
+  });
+  expect(await submitWithdrawalStatus(data)).toEqual({ kind: 'UNAVAILABLE' });
+  expect(await submitDemandWithdrawal(held, data)).toEqual(held);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { organizationId: 'ORG-OTHER' },
+  { id: 'DMD-OTHER' },
+  { aggregationId: 'AGG_2' },
+  { quantity: demand.quantity + 1 },
+  { version: demand.version + 2 },
+  { withdrawnAt: new Date(now - 1).toISOString() },
+  { withdrawReason: null },
+  { status: 'SUBMITTED', version: demand.version },
+])('does not disclose or confirm an inconsistent status read (%#)', async (change) => {
+  gateway.mockResolvedValueOnce(Response.json({ ...withdrawn, note: reason, ...change }));
+  expect(await submitWithdrawalStatus(form())).toEqual({ kind: 'UNAVAILABLE' });
+});
+
+it('replaces the write form with a read-only check until withdrawal is confirmed', () => {
+  const fields = mintWithdrawal(buyer, demand, windowRecord);
+  if (!fields) throw new Error('Expected withdrawal fields');
+  const react = jest.requireActual<typeof import('react')>('react');
+  const states = jest.spyOn(react, 'useActionState');
+  const render = (check: WithdrawalCheck | null): string => {
+    states.mockReturnValueOnce([
+      { kind: 'UNCONFIRMED', correlationId: 'COR-LOST' },
+      jest.fn(),
+      false,
+    ]);
+    states.mockReturnValueOnce([check, jest.fn(), false]);
+    return renderToStaticMarkup(<WithdrawalForm {...fields} />);
+  };
+  try {
+    for (const check of [null, { kind: 'SUBMITTED' }, { kind: 'UNAVAILABLE' }] as const) {
+      const html = render(check);
+      expect(html).toContain('COR-LOST');
+      expect(html).toContain('بررسی وضعیت پس گرفتن نیاز');
+      expect(html).toContain(fields.baseline);
+      expect(html).not.toContain('name="reason"');
+      expect(html).not.toContain('این نیاز پس گرفته شده است');
+    }
+    const detailHref = '/procurement/demands/DMD-TEST';
+    const html = render({ kind: 'WITHDRAWN', detailHref });
+    expect(html).toContain(detailHref);
+    expect(html).toContain('این نیاز پس گرفته شده است');
+    expect(html).not.toContain('<form');
+  } finally {
+    states.mockRestore();
+  }
+});
 
 it('leaves a gateway timeout unconfirmed without disclosing the upstream body', async () => {
   gateway.mockResolvedValue(Response.json({ message: reason }, { status: 504 }));
@@ -417,6 +523,7 @@ it.each([
 ])('rejects a changed principal, tenant or permission before any mutation (%#)', async (change) => {
   jest.mocked(currentSession).mockResolvedValue({ ...buyer, ...change });
   expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'RELOAD' });
+  expect(await submitWithdrawalStatus(form())).toEqual({ kind: 'UNAVAILABLE' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -424,6 +531,10 @@ it.each([CSRF_FIELD, BASELINE_FIELD])('refuses tampered %s before the gateway', 
   const data = form();
   data.set(field, String(data.get(field)) + 'x');
   expect(await submitDemandWithdrawal(null, data)).toMatchObject({ kind: 'RELOAD' });
+  expect(await submitWithdrawalStatus(data)).toEqual({ kind: 'UNAVAILABLE' });
+  const duplicate = form();
+  duplicate.append(field, String(duplicate.get(field)));
+  expect(await submitWithdrawalStatus(duplicate)).toEqual({ kind: 'UNAVAILABLE' });
   expect(gateway).not.toHaveBeenCalled();
 });
 

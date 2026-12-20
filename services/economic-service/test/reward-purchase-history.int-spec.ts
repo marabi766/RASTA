@@ -123,18 +123,18 @@ function transactionHistory(
   return wire(scoped).rewards;
 }
 
-// Only the test owner can create the isolated financial tables. Never commit the
-// schema or the immutable reservation rows, even if the callback returns early.
-async function withDetailFixture(run: (tx: ExtendedPrismaClient) => Promise<void>): Promise<never> {
-  const fixture = new PrismaService(ownerDatabaseUrl());
-  try {
-    return await fixture.transaction(async (tx) => {
+// Neither role may commit immutable fixture rows, even on an early return.
+async function withDetailFixture(
+  fixture: PrismaService,
+  run: (tx: ExtendedPrismaClient) => Promise<void>,
+): Promise<void> {
+  const rollback = new Error('rollback purchase detail fixture');
+  await expect(
+    fixture.transaction(async (tx) => {
       await run(tx);
-      throw new Error('Expected purchase detail fixture rollback');
-    });
-  } finally {
-    await fixture.stop();
-  }
+      throw rollback;
+    }),
+  ).rejects.toBe(rollback);
 }
 
 async function seedAppliedReversal(
@@ -722,10 +722,11 @@ it('counts every purchase grant but each member order once across cursor pages',
       const outsideRule = await createRule(member, 3);
       const schemaName = 'history_' + randomUUID().replaceAll('-', '');
       const pendingOrder = order();
-      const rollback = new Error('rollback purchase detail fixture');
-      await expect(
+      // Preserve the full runtime-role pass. Only the independent rollback
+      // fixture that shadows settlement tables needs the database owner.
+      const exercise = (fixture: typeof prisma, withReversal: boolean) =>
         asActor(member, () =>
-          withDetailFixture(async (tx) => {
+          withDetailFixture(fixture, async (tx) => {
             const matchingOrder = order();
             const shortOrder = order();
             const incompleteOrder = order();
@@ -789,7 +790,7 @@ it('counts every purchase grant but each member order once across cursor pages',
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${nextRule}, 5, '2026-01')
             `;
-            const history = transactionHistory(prisma, tx);
+            const history = transactionHistory(fixture, tx);
             const before = await history.myRewards(1, undefined, triggerEvent);
             expect(before.balance?.totalPoints).toBe(77);
             const pending = before.outstandingPurchases?.find(
@@ -963,7 +964,9 @@ it('counts every purchase grant but each member order once across cursor pages',
             }
 
             // A newer legacy grant must not mask the reversal of the newest frozen grant.
-            await seedAppliedReversal(tx, schemaName, org.a, org.c, pendingOrder);
+            if (withReversal) {
+              await seedAppliedReversal(tx, schemaName, org.a, org.c, pendingOrder);
+            }
             await tx.reward.create({
               data: { ...extraGrant(pendingOrder), grantedAt: new Date(end.getTime() + 4000) },
             });
@@ -971,7 +974,7 @@ it('counts every purchase grant but each member order once across cursor pages',
               const expected = {
                 ...member,
                 grantId: above.id,
-                reversal: { status: 'APPLIED', hasPendingCase: false },
+                ...(withReversal ? { reversal: { status: 'APPLIED', hasPendingCase: false } } : {}),
               };
               expect(await history.lookupPurchase(input)).toEqual(expected);
               expect(await history.lookupPurchase(input)).toEqual(expected);
@@ -982,10 +985,16 @@ it('counts every purchase grant but each member order once across cursor pages',
                 });
               }
             }
-            throw rollback;
           }),
-        ),
-      ).rejects.toBe(rollback);
+        );
+      await exercise(prisma, false);
+      expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
+      const fixture = new PrismaService(ownerDatabaseUrl());
+      try {
+        await exercise(fixture, true);
+      } finally {
+        await fixture.stop();
+      }
       expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
       expect(
         await prisma.client

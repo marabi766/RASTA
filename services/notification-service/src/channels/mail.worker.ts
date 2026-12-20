@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
-import { ZodError } from 'zod';
 import {
   RastaError,
   WorkerBoundary,
@@ -223,7 +222,7 @@ export class MailWorker implements OnApplicationShutdown {
       this.boundary.assertActive();
       // Only a confirmed miss or invalid stored variables condemn the pinned
       // version. A failed read spends no send attempt, even on the last rung.
-      if (!(error instanceof EmailRenderError || error instanceof ZodError)) {
+      if (!(error instanceof EmailRenderError)) {
         return this.deferUnavailableLookup(delivery, 'template');
       }
 
