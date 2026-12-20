@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { fetchPaymentIntents } from '@/server/payment-intents';
+import { fetchPaymentIntent, fetchPaymentIntents } from '@/server/payment-intents';
 import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -59,6 +59,7 @@ function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebS
 }
 
 let items: unknown[];
+let detailResponse: () => Response;
 let historyResponse: ((url: URL) => Response) | undefined;
 let requests: Array<{ url: URL; init: RequestInit }>;
 const original = globalThis.fetch;
@@ -67,6 +68,7 @@ beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
   historyResponse = undefined;
+  detailResponse = () => Response.json(payment);
   items = [payment];
   jest.mocked(currentSession).mockResolvedValue(session());
   globalThis.fetch = async (input, init = {}) => {
@@ -90,6 +92,8 @@ beforeEach(() => {
         return Response.json({ provider: 'mock', simulated: true });
       case '/v1/payment-intents':
         return historyResponse?.(url) ?? Response.json({ items });
+      case '/v1/payment-intents/PAY-A':
+        return detailResponse();
       default:
         return Response.json({ items: [], nextCursor: null, hasMore: false });
     }
@@ -148,6 +152,10 @@ it('refreshes the same simulated payment without claiming completion before the 
     expect(html).not.toMatch(/private-reference|REFUND_|REFUNDED|method="post"/i);
   }
   expect(requests.filter(({ url }) => url.pathname === '/v1/payment-intents')).toHaveLength(3);
+  expectReadOnlyRequests();
+});
+
+function expectReadOnlyRequests(): void {
   for (const { init } of requests) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
     expect(init.body).toBeUndefined();
@@ -156,7 +164,7 @@ it('refreshes the same simulated payment without claiming completion before the 
     expect(headers.get('authorization')).toBe(`Bearer ${session().accessToken}`);
     expect(headers.has('idempotency-key')).toBe(false);
   }
-});
+}
 
 it('pages from the last visible row and drops the stale cursor and rows on organization switch', async () => {
   items = Array.from({ length: 11 }, (_, i) => ({ ...payment, id: `PAY-A-${i}` }));
@@ -202,6 +210,11 @@ it.each(['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN'])(
         transactionId: null,
       },
     ];
+    detailResponse = () => Response.json(items[0]);
+    expect(await fetchPaymentIntent(session('ORG-A', [role]), wallet, payment.id)).toEqual({
+      kind: 'OK',
+      data: { id: payment.id, amountMinor: payment.amountMinor, createdAt, progress: 'FAILED' },
+    });
     expect(await fetchPaymentIntents(session('ORG-A', [role]), wallet)).toEqual({
       kind: 'OK',
       data: {
@@ -220,9 +233,13 @@ it('rejects unauthorized roles, pin mismatches, foreign wallets and malformed cu
     { ...session(), organizationId: 'ORG-B' },
     session('ORG-B'),
   ]) {
+    expect(await fetchPaymentIntent(actor, wallet, payment.id)).toEqual({ kind: 'FORBIDDEN' });
     expect(await fetchPaymentIntents(actor, wallet)).toEqual({ kind: 'FORBIDDEN' });
     expect(await fetchUnresolvedPaymentIntents(actor, wallet)).toEqual({ kind: 'FORBIDDEN' });
   }
+  expect(await fetchPaymentIntent(session(), wallet, 'PAY-A/refund')).toEqual({
+    kind: 'FORBIDDEN',
+  });
   expect(await fetchPaymentIntents(session(), wallet, 'PAY-A&limit=1')).toEqual({
     kind: 'FORBIDDEN',
   });
@@ -259,6 +276,114 @@ it.each([
 const pending = { ...payment, status: 'CREATED', capturedAt: null, transactionId: null };
 const refund = { ...payment, failureReason: 'REFUND_UNKNOWN' };
 const filteredSearch = '?limit=11&unresolved=true';
+
+function detailReads(): string[] {
+  return requests
+    .filter(({ url }) => url.pathname.startsWith('/v1/payment-intents/'))
+    .map(({ url }) => url.pathname + url.search);
+}
+
+it('reopens a pending payment and refreshes its outcome after it leaves the filtered page', async () => {
+  const ctx = pageContext(session());
+  const query = {
+    ctx,
+    status: 'SETTLED',
+    cursor: 'TXN-OTHER',
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+  };
+  const list =
+    '/wallet?status=SETTLED&amp;cursor=TXN-OTHER&amp;unresolved=true&amp;paymentCursor=PAY-OLD';
+  items = [pending];
+  expect(await render(query)).toContain(
+    `href="${list}&amp;paymentId=PAY-A&amp;ctx=${ctx}#payment-history"`,
+  );
+  expect(detailReads()).toEqual([]);
+  detailResponse = () =>
+    Response.json({ ...pending, status: 'AUTHORIZED', failureReason: 'CAPTURED_NOT_CREDITED' });
+  const selected = { ...query, paymentId: payment.id };
+  const opened = await render(selected);
+  expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(opened).not.toMatch(/موجودی افزایش یافت|CAPTURED_|private-reference|method="post"/i);
+  expect(opened).toContain(`href="${list}&amp;ctx=${ctx}#payment-history"`);
+  const refresh = Object.fromEntries(
+    [...opened.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map(([, name, value]) => [name, value]),
+  );
+  expect(refresh).toEqual(selected);
+  items = [];
+  detailResponse = () => Response.json(payment);
+  const outcome = await render(refresh);
+  expect(outcome).toContain('موجودی افزایش یافت');
+  expect(outcome).toContain(formatMoney(payment.amountMinor));
+  expect(outcome).not.toMatch(/private-reference|TXN-A|method="post"/i);
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expectReadOnlyRequests();
+});
+
+it('retains the selection through unavailable history and detail reads without replaying a payment', async () => {
+  const query = { ctx: pageContext(session()), paymentId: payment.id, paymentCursor: 'PAY-OLD' };
+  const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
+  historyResponse = unavailable;
+  detailResponse = unavailable;
+  items = [];
+  const failedList = await render(query);
+  expect(detailReads()).toEqual([]);
+  historyResponse = undefined;
+  const failedDetail = await render(query);
+  expect(failedDetail).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
+  for (const html of [failedList, failedDetail]) {
+    expect(html).toContain('name="paymentId" value="PAY-A"');
+    expect(html).toContain('name="paymentCursor" value="PAY-OLD"');
+    expect(html).not.toMatch(/PRIVATE_CODE|موجودی افزایش یافت|method="post"/i);
+  }
+  detailResponse = () => Response.json(refund);
+  const retry = await render(query);
+  expect(retry).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+  expect(retry).not.toMatch(/موجودی افزایش یافت|بازپرداخت تکمیل شد|REFUND_UNKNOWN/);
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expectReadOnlyRequests();
+});
+
+it.each([
+  { id: 'PAY-B' },
+  { organizationId: 'ORG-B' },
+  { walletId: 'WLT-B' },
+  { currency: 'USD' },
+  { provider: 'other' },
+  { simulated: false },
+  { transactionId: null },
+  { amountMinor: '12345' },
+  { createdAt: '2026-10-10T09:00:01.000Z' },
+])('withholds inconsistent payment detail %j', async (patch) => {
+  items = [pending];
+  detailResponse = () => Response.json({ ...payment, ...patch });
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+  expect(html).not.toContain(formatMoney('12345'));
+  expect(html).not.toMatch(
+    /PAY-B|ORG-B|WLT-B|موجودی افزایش یافت|private-reference|name="paymentId"/,
+  );
+});
+
+it.each([401, 403, 404])('withholds denied or missing payment detail (%i)', async (status) => {
+  items = [];
+  detailResponse = () => Response.json(payment, { status });
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  expect(html).toContain('اطلاعات این پرداخت در دسترس نیست');
+  expect(html).not.toMatch(/PAY-A|private-reference|موجودی افزایش یافت/);
+  expect(html).not.toContain(formatMoney(payment.amountMinor));
+});
+
+it('drops untagged, invalid and previous-organization selections before the detail read', async () => {
+  items = [];
+  const ctx = pageContext(session());
+  await render({ paymentId: payment.id });
+  await render({ ctx, paymentId: 'PAY-A/refund' });
+  jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+  const html = await render({ ctx, paymentId: payment.id });
+  expect(html).not.toContain(payment.id);
+  expect(detailReads()).toEqual([]);
+});
 
 function historySearches(): string[] {
   return requests

@@ -14,7 +14,7 @@ import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { fetchPaymentIntents } from '@/server/payment-intents';
+import { fetchPaymentIntent, fetchPaymentIntents, paymentId } from '@/server/payment-intents';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
@@ -126,11 +126,31 @@ export default async function WalletPage({
   const cursor = one(params.paymentCursor);
   const fetchHistory = unresolved ? fetchUnresolvedPaymentIntents : fetchPaymentIntents;
   const payments = await fetchHistory(session, wallet.data, cursor);
+  // A resolved payment can disappear from the filtered page between visits.
+  // Its own authorized read still determines the outcome.
+  const id = paymentId.safeParse(params.paymentId).data;
+  const selection =
+    payments.kind === 'OK' && id
+      ? {
+          id,
+          result: await fetchPaymentIntent(
+            session,
+            wallet.data,
+            id,
+            payments.data.items.find((row) => row.id === id),
+          ),
+        }
+      : undefined;
   return shell(
     <>
       {screen}
       <PaymentHistory
         result={payments}
+        selection={selection}
+        retryHistory={
+          payments.kind === 'UNAVAILABLE' ? { paymentCursor: cursor, paymentId: id } : undefined
+        }
+        transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         unresolved={unresolved}
         restarted={unresolved && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
