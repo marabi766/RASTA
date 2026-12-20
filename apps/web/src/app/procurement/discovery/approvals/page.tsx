@@ -31,8 +31,13 @@ export default async function ApprovalsPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=' + encodeURIComponent(INBOX_PATH));
   if (!sessionAuthority(session)?.organizationId) notFound();
-  const context = await pageParamsWithContext(session, searchParams);
-  const result = await readApproverInbox(session, context);
+  const params = await searchParams;
+  const context = await pageParamsWithContext(session, params);
+  // A stripped context must not turn a detail refresh into a full inbox read.
+  const result = await readApproverInbox(
+    session,
+    context.kind === 'bare' && 'refresh' in params ? { kind: 'rejected', params: {} } : context,
+  );
   return (
     <AppShell
       key={actingScope(session)}
@@ -58,10 +63,14 @@ export default async function ApprovalsPage({
             correlationId={result.correlationId}
           />
         )}
-        {result.kind === 'EXPIRED' && (
+        {(result.kind === 'EXPIRED' || result.kind === 'STALE') && (
           <EmptyState
-            title="پیوند صفحه معتبر نیست"
-            action={<ButtonLink href={INBOX_PATH}>بازگشت به صفحه اول</ButtonLink>}
+            title={
+              result.kind === 'STALE'
+                ? 'گام انتخاب‌شده دیگر در دسترس نیست'
+                : 'پیوند صفحه معتبر نیست'
+            }
+            action={<ButtonLink href={INBOX_PATH}>بازگشت به کارتابل</ButtonLink>}
           />
         )}
         {result.kind === 'OK' && (
@@ -75,7 +84,7 @@ export default async function ApprovalsPage({
                 }
               />
             )}
-            {result.items.map(({ approvalId, currentStepOrder, terms }, index) => (
+            {result.items.map(({ approvalId, currentStepOrder, terms, refreshHref }, index) => (
               <Section
                 key={terms.organizationId + ':' + approvalId}
                 headingId={'approval-' + index}
@@ -120,6 +129,14 @@ export default async function ApprovalsPage({
                     </dd>
                   </div>
                 </dl>
+                <ButtonLink
+                  href={refreshHref}
+                  tone="secondary"
+                  className="mt-4"
+                  aria-describedby={'approval-' + index}
+                >
+                  به‌روزرسانی این گام
+                </ButtonLink>
               </Section>
             ))}
             <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
