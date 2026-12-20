@@ -31,6 +31,7 @@ import {
   comparisonMessage,
   renewalBlockers,
   validityWindowOf,
+  type ClaimFollowUp,
   type InspectionSummary,
   type InsurancePolicySummary,
   type InsuranceQuoteRead,
@@ -60,6 +61,7 @@ import {
  */
 
 export interface AssetRecordsProps {
+  readonly claims?: ReadResult<ClaimFollowUp[]> | undefined;
   readonly quotes?: InsuranceQuoteRead | undefined;
   readonly quoteLinks?:
     | {
@@ -820,8 +822,109 @@ function InsuranceQuotes({
   );
 }
 
+const CLAIM_STAGES: Record<ClaimFollowUp['status'], [string, string]> = {
+  SUBMITTED: ['ثبت شده', 'در انتظار آغاز بررسی توسط مسئول مجاز.'],
+  UNDER_REVIEW: ['در حال بررسی', 'نتیجهٔ تصمیم مسئول مجاز را پیگیری کنید.'],
+  APPROVED: ['تأیید ثبت شده', 'ثبت تسویه را از مسئول مجاز پیگیری کنید.'],
+  REJECTED: ['رد ثبت شده', 'پرونده بسته شده است.'],
+  SETTLED: ['تسویه ثبت شده', 'پرونده بسته شده است.'],
+};
+
+function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
+  const { evidence, evidenceHref } = claim;
+  if (!evidence) {
+    return (
+      evidenceHref && (
+        <a
+          className="self-start text-sm font-medium underline underline-offset-4"
+          href={evidenceHref}
+        >
+          بررسی مدارک پرونده
+        </a>
+      )
+    );
+  }
+  if (evidence.kind === 'FORBIDDEN') {
+    return <Alert tone="info">اجازهٔ مشاهدهٔ مدارک پرونده را ندارید.</Alert>;
+  }
+  if (evidence.kind !== 'OK') {
+    return <Alert tone="warning">وضعیت مدارک نامشخص است. صفحه را دوباره بارگذاری کنید.</Alert>;
+  }
+  const { attached, removed } = evidence.data;
+  return (
+    <>
+      {attached + removed === 0 ? (
+        <Alert tone="warning">
+          در سازمان فعلی مدرکی برای این پرونده دیده نمی‌شود. مدارک لازم را از مسئول پرونده بپرسید.
+        </Alert>
+      ) : (
+        <p>پیوست‌های ثبت‌شده: {fa(attached)}. کامل بودن مدارک مشخص نیست.</p>
+      )}
+      {removed > 0 && (
+        <Alert tone="warning">
+          {fa(removed)} مدرک حذف شده است. امکان ارائهٔ جایگزین را با مسئول پرونده بررسی کنید.
+        </Alert>
+      )}
+      <p>
+        {claim.canStartReview
+          ? 'با نقش فعلی می‌توانید بررسی پرونده را آغاز کنید.'
+          : CLAIM_STAGES[claim.status][1]}
+      </p>
+    </>
+  );
+}
+
+function ClaimList({ claims }: { claims: ReadResult<ClaimFollowUp[]> }): ReactNode {
+  if (claims.kind === 'NOT_FOUND') return <Alert tone="info">سوابق خسارت در دسترس نیست.</Alert>;
+  if (claims.kind !== 'OK') return <Failure result={claims} what="پرونده‌های خسارت" />;
+  if (claims.data.length === 0) {
+    return (
+      <EmptyState
+        title="پروندهٔ خسارتی ثبت نشده"
+        description="هنوز سابقهٔ خسارتی برای این دارایی وجود ندارد."
+      />
+    );
+  }
+  return (
+    <ul dir="rtl" className="flex flex-col gap-3">
+      {claims.data.map((claim, index) => (
+        <li
+          key={claim.anchor}
+          id={claim.anchor}
+          aria-labelledby={`${claim.anchor}-title`}
+          className="flex scroll-mt-24 flex-col gap-3 rounded-lg border border-border p-4"
+        >
+          <h3 id={`${claim.anchor}-title`} className="font-medium">
+            خسارت {fa(index + 1)} · {CLAIM_STAGES[claim.status][0]}
+          </h3>
+          <p>
+            زمان حادثه: <Identifier>{formatJalaliDateTime(claim.incidentAt)}</Identifier> به وقت
+            تهران
+          </p>
+          {claim.policy ? (
+            <>
+              <a
+                className="self-start text-sm font-medium underline underline-offset-4"
+                href={claim.policy.href}
+              >
+                بیمه‌نامهٔ زمان حادثه <Identifier>{claim.policy.number}</Identifier>
+              </a>
+              <ClaimEvidence claim={claim} />
+            </>
+          ) : (
+            <Alert tone="warning">
+              تطبیق بیمه‌نامهٔ ثبت‌شده با زمان حادثه ممکن نیست. سوابق را با مسئول پرونده بررسی کنید.
+            </Alert>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function AssetRecords({
   policies,
+  claims,
   quotes,
   renewal,
   quoteLinks,
@@ -945,6 +1048,16 @@ export function AssetRecords({
           {policyForm}
         </Section>
       ) : null}
+
+      {policies?.kind === 'OK' && claims && (
+        <Section
+          headingId="insurance-claims"
+          title="پیگیری پرونده‌های خسارت"
+          description="زمان حادثه با دورهٔ بیمه‌نامهٔ ثبت‌شده سنجیده می‌شود. وضعیت پرونده در رستا به معنی پذیرش بیمه‌گر یا پرداخت واقعی نیست."
+        >
+          <ClaimList claims={claims} />
+        </Section>
+      )}
 
       {policies && showComparison ? (
         <Section

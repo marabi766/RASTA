@@ -7,6 +7,7 @@ import { fetchDemoMode } from '@/server/demo-mode';
 import {
   canRecordAssetCompliance,
   fetchInspections,
+  fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   insuranceComparisonTarget,
@@ -196,8 +197,12 @@ export default async function AssetDossierPage({
       }
     : undefined;
   const renewal = target?.renewal;
-  const quotes =
-    quoteLinks && renewal !== null ? await fetchInsuranceQuotes(session, id, renewal) : undefined;
+  const [quotes, claims] = await Promise.all([
+    quoteLinks && renewal !== null ? fetchInsuranceQuotes(session, id, renewal) : undefined,
+    result.kind === 'OK' && policies?.kind === 'OK'
+      ? fetchInsuranceClaims(session, id, policies.data, query.claimFocus)
+      : undefined,
+  ]);
 
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
@@ -255,6 +260,7 @@ export default async function AssetDossierPage({
         records={
           <AssetRecords
             policies={policies}
+            claims={claims}
             quotes={quotes}
             quoteLinks={quoteLinks}
             renewal={renewal}
