@@ -875,7 +875,8 @@ describe('coverage before confirmation', () => {
     expect(screen.queryByRole('list', overlaps)).toBeNull();
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', reviewSecond));
-    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
     expect(action).toHaveBeenCalledTimes(1);
     expect(reviewCall(0)[3].get(BASELINE_FIELD)).toBe(review.tokens.sampleB);
     expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
@@ -928,8 +929,12 @@ describe('coverage before confirmation', () => {
       expect(list.getAllByRole('listitem')).toHaveLength(1);
       expect(list.getByText(other.insurerName)).toBeVisible();
       expect(list.getByText(other.policyNumber)).toBeVisible();
-      expect(list.getByText(formatJalaliDateTime(period.validFrom))).toBeVisible();
-      expect(list.getByText(formatJalaliDateTime(other.validTo))).toBeVisible();
+      expect(list.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
+        `از ${formatJalaliDateTime(other.validFrom)} تا ${formatJalaliDateTime(other.validTo)} به وقت تهران`,
+      );
+      expect(list.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
+        'از ۱۴۰۵/۱۰/۲۰ ۰۳:۳۰ تا ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
+      );
       expect(list.queryByRole('link')).toBeNull();
       expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
       expect(screen.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeVisible();
@@ -988,11 +993,16 @@ describe('coverage before confirmation', () => {
   });
 
   it('clips visible conflicts to the reviewed window and clears them on offer or scope changes', async () => {
-    const validFrom = '2027-02-11T00:00:00Z';
+    const validFrom = '2027-02-10T22:00:00Z';
     const validTo = '2027-03-11T00:00:00Z';
     const policies = [
       { ...policy, end: Date.parse(validTo) },
-      { ...policy, href: undefined, policyNumber: 'test-unlinked', start: Date.parse(validTo) },
+      {
+        ...policy,
+        href: undefined,
+        policyNumber: 'test-enclosing',
+        end: Date.parse('2028-01-12T00:00:00Z'),
+      },
       { ...policy, coverage: 'BODY', policyNumber: 'test-body' },
       { ...policy, end: Date.parse(validFrom), policyNumber: 'test-before' },
     ];
@@ -1001,10 +1011,20 @@ describe('coverage before confirmation', () => {
     const list = within(screen.getByRole('list', overlaps));
     expect(list.getAllByRole('listitem')).toHaveLength(2);
     expect(list.queryByRole('link')).toBeNull();
-    expect(list.getByText(policy.policyNumber)).toBeVisible();
-    expect(list.getByText('test-unlinked')).toBeVisible();
-    expect(list.getByText(formatJalaliDateTime(validFrom))).toBeVisible();
-    expect(list.getAllByText(formatJalaliDateTime(validTo))).toHaveLength(2);
+    const partial = within(list.getByText(policy.policyNumber).closest('li')!);
+    expect(partial.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
+      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
+    );
+    expect(partial.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
+      'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
+    );
+    const enclosing = within(list.getByText('test-enclosing').closest('li')!);
+    expect(enclosing.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
+      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۲ ۰۳:۳۰ به وقت تهران',
+    );
+    expect(enclosing.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
+      'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۶/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
+    );
     expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
     expect(screen.queryByText(incomplete)).toBeNull();
 
