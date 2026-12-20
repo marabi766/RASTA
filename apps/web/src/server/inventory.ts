@@ -14,6 +14,10 @@ import {
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
+import type { OrderDetail } from './orders';
+import { pageHref } from './page-context';
+import { moduleEnabled, provincePageEnabled } from './province';
+import { RETURN_ORDER_ID_PATTERN } from './returns';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
 
@@ -254,10 +258,7 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  matchesRequest: (
-    body: unknown,
-    organizationId: string | null,
-  ) => boolean,
+  matchesRequest: (body: unknown, organizationId: string | null) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
   try {
     const settings = webServerEnv();
@@ -380,14 +381,23 @@ export function fetchMovements(
  */
 export function fetchShipments(
   session: WebSession,
-  { side, cursor }: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
+  options: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
+): Promise<ReadResult<ShipmentPage>> {
+  return readShipmentPage(session, options.side, options.cursor, shipmentPageSchema);
+}
+
+function readShipmentPage(
+  session: WebSession,
+  side: ShipmentSide | undefined,
+  cursor: string | undefined,
+  schema: z.ZodType<ShipmentPage>,
 ): Promise<ReadResult<ShipmentPage>> {
   const visibility = shipmentVisibility(sessionRoles(session), side);
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (side) search.set('side', side);
   if (cursor) search.set('cursor', cursor);
   const path = `/v1/shipments?${search.toString()}`;
-  return read('shipment', session, path, shipmentPageSchema, (body, tenant) => {
+  return read('shipment', session, path, schema, (body, tenant) => {
     const page = shipmentPageIdentity.safeParse(body);
     return (
       (visibility.origin || visibility.consignee) &&
@@ -395,6 +405,84 @@ export function fetchShipments(
       page.data.items.every((item) => matchesShipmentSide(item, tenant, visibility))
     );
   });
+}
+
+// Inventory has no order filter. Bound the work on a buyer's order page and
+// require explicit pagination evidence before describing the list as complete.
+const ORDER_SHIPMENT_PAGE_LIMIT = 5;
+const orderShipmentPage = shipmentPageSchema.extend({
+  items: z.array(shipmentSchema).max(SHIPMENTS_PER_PAGE),
+  hasMore: z.boolean(),
+  nextCursor: z.string().min(1).nullable(),
+});
+const SHIPMENT_ID_PATTERN = /^SHP_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+export interface OrderShipments {
+  readonly complete: boolean;
+  readonly items: readonly {
+    readonly id: string;
+    readonly status: string;
+    readonly href: string;
+  }[];
+}
+
+/** Supplier-entered references are hints only (ADR-056 §2). Never derive order actions here. */
+export async function readOrderShipments(
+  session: WebSession,
+  order: Pick<OrderDetail, 'id' | 'buyerOrganizationId' | 'supplierOrganizationId'>,
+): Promise<OrderShipments | null> {
+  const pinned = { ...session };
+  const authority = sessionAuthority(pinned);
+  const { id, buyerOrganizationId, supplierOrganizationId } = order;
+  if (
+    !authority?.organizationId ||
+    authority.organizationId !== buyerOrganizationId ||
+    supplierOrganizationId === buyerOrganizationId ||
+    !RETURN_ORDER_ID_PATTERN.test(id) ||
+    !moduleEnabled('parts') ||
+    !provincePageEnabled('/inventory/shipments') ||
+    !shipmentVisibility(authority.roles, 'consignee').consignee
+  )
+    return null;
+
+  const items: OrderShipments['items'][number][] = [];
+  const seen = new Set<string>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < ORDER_SHIPMENT_PAGE_LIMIT; page++) {
+    const result = await readShipmentPage(pinned, 'consignee', cursor, orderShipmentPage);
+    if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') return null;
+    if (result.kind !== 'OK') return { complete: false, items: [] };
+    for (const shipment of result.data.items) {
+      if (seen.has(shipment.id)) return { complete: false, items: [] };
+      seen.add(shipment.id);
+      if (
+        shipment.orderReference !== id ||
+        shipment.organizationId !== supplierOrganizationId ||
+        shipment.consigneeOrganizationId !== buyerOrganizationId
+      )
+        continue;
+      const { id: key, status, dispatchedAt, deliveredAt } = shipment;
+      if (
+        !SHIPMENT_ID_PATTERN.test(key) ||
+        !['CREATED', 'DISPATCHED', 'DELIVERED'].includes(status) ||
+        (status === 'DELIVERED') !== (deliveredAt !== null) ||
+        (status !== 'CREATED') !== (dispatchedAt !== null)
+      )
+        return { complete: false, items: [] };
+      items.push({
+        id: key,
+        status,
+        href: pageHref(pinned, `/inventory/shipments/${encodeURIComponent(key)}`),
+      });
+    }
+    const { hasMore, nextCursor } = result.data;
+    if (!hasMore) return { complete: nextCursor === null, items };
+    if (!nextCursor || cursors.has(nextCursor)) break;
+    cursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return { complete: false, items };
 }
 
 export function fetchShipment(

@@ -20,6 +20,8 @@ import { contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { utcInstant } from '@/server/instant';
+import { shipmentStatusLabel } from '@/lib/inventory-commands';
+import type { OrderShipments } from '@/server/inventory';
 import type { OrderFinance } from '@/server/order-finance';
 import {
   BRANCH_EXPLANATIONS,
@@ -61,6 +63,7 @@ export interface OrderDetailScreenProps {
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
   readonly finance?: OrderFinance | null;
+  readonly shipments?: OrderShipments | null;
   readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
   readonly queueToken?: string;
@@ -359,6 +362,7 @@ export function OrderDetailScreen({
   result,
   isBuyer = false,
   finance,
+  shipments,
   offerLinks,
   csrfToken,
   queueToken,
@@ -444,6 +448,9 @@ export function OrderDetailScreen({
             {branch}
           </Alert>
         ) : null}
+        {isBuyer && progress.fulfilledAt && (
+          <h3 className="mt-3 font-semibold">اعلام تأمین‌کننده</h3>
+        )}
         {order.trackingReference ? (
           <p className="mt-2 wrap-anywhere text-sm">
             کد رهگیری ارسال: <IsolatedText>{order.trackingReference}</IsolatedText>
@@ -471,6 +478,45 @@ export function OrderDetailScreen({
           <Stepper order={progress} />
         </div>
       </Section>
+
+      {isBuyer && shipments && (
+        <Section headingId="order-shipments" title="رهگیری محموله فیزیکی">
+          <p className="text-sm">
+            این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. وضعیت هر محموله مستقل از تأیید
+            دریافت سفارش است.
+          </p>
+          {!shipments.complete ? (
+            <Alert tone="warning" className="mt-2">
+              فهرست محموله‌ها کامل نیست. از این فهرست نمی‌توان تحویل کل سفارش را نتیجه گرفت.
+            </Alert>
+          ) : shipments.items.length === 0 ? (
+            <p className="mt-2 text-sm">
+              در فهرست قابل مشاهده، محموله‌ای با این شمارهٔ سفارش پیدا نشد.
+            </p>
+          ) : null}
+          {shipments.items.length > 0 && (
+            <ul className="mt-3 divide-y divide-border">
+              {shipments.items.map(({ id, status, href }) => (
+                <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <ButtonLink href={href} tone="quiet" referrerPolicy="no-referrer">
+                    رهگیری محموله <Identifier>{id}</Identifier>
+                  </ButtonLink>
+                  <StatusBadge status={status} label={shipmentStatusLabel(status)} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {shipments.items.some(({ status }) =>
+            progress.receiptConfirmedAt
+              ? status !== 'DELIVERED'
+              : progress.fulfilledAt && status === 'CREATED',
+          ) && (
+            <p className="mt-2 text-sm text-content-muted">
+              وضعیت ثبت‌شده برای سفارش و دست‌کم یک محموله هم‌خوان نیست. جزئیات رهگیری را بررسی کنید.
+            </p>
+          )}
+        </Section>
+      )}
 
       {isBuyer && finance && (
         <Section headingId="order-finance" title="وضعیت تراکنش">
