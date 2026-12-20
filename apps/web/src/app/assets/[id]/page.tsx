@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import { assetIdSchema } from '@rasta/contracts';
 import { AppShell, TopBar } from '@/ui';
 import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
@@ -53,8 +54,22 @@ import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
-import { actingScope, sessionWriteRoles } from '@/server/session-organization';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import {
+  actingOrganizationId,
+  actingScope,
+  sessionWriteRoles,
+} from '@/server/session-organization';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
+
+// Only carry a canonical SHA-256 anchor. It is a selection hint, never a gateway ID.
+const CLAIM_ANCHOR = /^claim-[A-Za-z0-9_-]{43}$/;
+const RETRYABLE_POLICY_ERRORS = new Set([408, 429]);
+
+function isClaimAnchor(value: unknown): value is string {
+  if (typeof value !== 'string' || !CLAIM_ANCHOR.test(value)) return false;
+  const digest = value.slice('claim-'.length);
+  return Buffer.from(digest, 'base64url').toString('base64url') === digest;
+}
 
 /**
  * The `/assets/[id]` route.
@@ -197,10 +212,24 @@ export default async function AssetDossierPage({
       }
     : undefined;
   const renewal = target?.renewal;
+  const claimFocus = isClaimAnchor(query.claimFocus) ? query.claimFocus : undefined;
+  const claimRetryHref =
+    result.kind === 'OK' &&
+    policies?.kind === 'UNAVAILABLE' &&
+    (policies.status >= 500 || RETRYABLE_POLICY_ERRORS.has(policies.status)) &&
+    claimFocus &&
+    actingOrganizationId(session) &&
+    assetIdSchema.safeParse(id).success
+      ? pageHref(session, `/assets/${encodeURIComponent(id)}#${claimFocus}`, {
+          claimFocus,
+          // A same-URL fragment link only scrolls. Force a fresh GET on every retry.
+          claimRetry: query.claimRetry === '1' ? undefined : '1',
+        })
+      : undefined;
   const [quotes, claims] = await Promise.all([
     quoteLinks && renewal !== null ? fetchInsuranceQuotes(session, id, renewal) : undefined,
-    result.kind === 'OK' && policies?.kind === 'OK'
-      ? fetchInsuranceClaims(session, id, policies.data, query.claimFocus)
+    result.kind === 'OK' && policies?.kind === 'OK' && policies.data.length > 0
+      ? fetchInsuranceClaims(session, id, policies.data, claimFocus)
       : undefined,
   ]);
 
@@ -261,6 +290,7 @@ export default async function AssetDossierPage({
           <AssetRecords
             policies={policies}
             claims={claims}
+            claimRetryHref={claimRetryHref}
             quotes={quotes}
             quoteLinks={quoteLinks}
             renewal={renewal}
