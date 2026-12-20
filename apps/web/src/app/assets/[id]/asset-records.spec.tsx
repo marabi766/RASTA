@@ -84,29 +84,112 @@ const ok = <T,>(data: T) => ({ kind: 'OK' as const, data });
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
 
 describe('claim follow-up', () => {
-  const props = { policies: ok([policy()]), inspections: ok([]), now: NOW };
+  const recorded = policy({ historyAnchor: 'policy-selected' });
+  const props = { policies: ok([recorded]), inspections: ok([]), now: NOW };
   const claim: ClaimFollowUp = {
     anchor: 'claim-selected',
     incidentAt: '2026-09-30T20:30:00.000Z',
     status: 'SUBMITTED',
-    policy: { number: 'POL-1405-77', href: '#policy-selected' },
+    policy: {
+      number: recorded.policyNumber,
+      href: '/assets/AST-TEST?policyFocus=policy-selected&ctx=pinned#policy-selected',
+    },
     canStartReview: false,
-    evidenceHref: '?claimFocus=claim-selected',
+    evidenceHref: '/assets/AST-TEST?claimFocus=claim-selected&ctx=pinned#claim-selected',
   };
 
   it('links the policy and requests evidence separately without assuming a decision or missing file', () => {
     render(<AssetRecords {...props} claims={ok([claim])} />);
     expect(screen.getByRole('link', { name: /بیمه‌نامهٔ زمان حادثه/ })).toHaveAttribute(
       'href',
-      '#policy-selected',
+      claim.policy?.href,
     );
     expect(screen.getByRole('link', { name: 'بررسی مدارک پرونده' })).toHaveAttribute(
       'href',
       claim.evidenceHref,
     );
-    expect(screen.getByText(formatJalaliDateTime(claim.incidentAt))).toBeInTheDocument();
+    expect(screen.getByRole('listitem', { name: /خسارت ۱/ })).toHaveTextContent(
+      formatJalaliDateTime(claim.incidentAt),
+    );
     expect(screen.getByText(/به معنی پذیرش بیمه‌گر یا پرداخت واقعی نیست/)).toBeInTheDocument();
     expect(screen.queryByText(/در سازمان فعلی مدرکی/)).toBeNull();
+  });
+
+  it('links each incident by scoped policy anchor even when numbers repeat, without opening evidence', () => {
+    const other = policy({ id: 'INS_2', historyAnchor: 'policy-other' });
+    const later = '2027-01-03T08:00:00.000Z';
+    const claims = ok([
+      claim,
+      {
+        ...claim,
+        anchor: 'claim-other',
+        policy: {
+          number: other.policyNumber,
+          href: '/assets/AST-TEST?policyFocus=policy-other&ctx=pinned#policy-other',
+        },
+        evidenceHref: null,
+        evidence: { kind: 'FORBIDDEN' } as const,
+      },
+      { ...claim, anchor: 'claim-unmatched', policy: null, evidenceHref: null },
+      { ...claim, anchor: 'claim-later', incidentAt: later, evidenceHref: null },
+    ]);
+    render(<AssetRecords {...props} policies={ok([other, recorded])} claims={claims} />);
+
+    const links = (anchor: string): HTMLElement[] =>
+      within(document.getElementById(anchor)!).getAllByRole('link', { name: /پیگیری خسارت/ });
+    const selected = links('policy-selected');
+    expect(selected).toHaveLength(2);
+    expect(selected[0]).toHaveAttribute('href', '#claim-selected');
+    expect(selected[0]).toHaveTextContent('پیگیری خسارت ۱');
+    expect(selected[1]).toHaveAttribute('href', '#claim-later');
+    expect(selected[1]).toHaveTextContent('پیگیری خسارت ۴');
+    expect(selected[1]).toHaveTextContent(formatJalaliDateTime(later));
+    expect(links('policy-other')).toHaveLength(1);
+    expect(links('policy-other')[0]).toHaveAttribute('href', '#claim-other');
+    expect(screen.getByRole('listitem', { name: /خسارت ۴/ })).toHaveAttribute('id', 'claim-later');
+    expect(screen.getByRole('link', { name: 'بررسی مدارک پرونده' })).toHaveAttribute(
+      'href',
+      claim.evidenceHref,
+    );
+    expect(screen.getByText(/اجازهٔ مشاهدهٔ مدارک/)).toBeInTheDocument();
+  });
+
+  it.each([
+    { policies: [policy()] },
+    { policies: [recorded, { ...recorded, id: 'INS_2' }] },
+    { policies: [{ ...recorded, policyNumber: 'POL-OTHER' }] },
+    { policies: [policy({ historyAnchor: recorded.historyAnchor, status: 'CANCELLED' })] },
+  ])('omits ambiguous or inconsistent history matches %#', ({ policies }) => {
+    render(<AssetRecords {...props} policies={ok(policies)} claims={ok([claim])} />);
+    expect(screen.queryByRole('link', { name: /پیگیری خسارت/ })).toBeNull();
+  });
+
+  it('drops follow-ups when the scoped history changes or either read is lost', () => {
+    const visible = { ...props, claims: ok([claim]) };
+    const { rerender } = render(<AssetRecords {...visible} />);
+    const followUp = (): HTMLElement | null => screen.queryByRole('link', { name: /پیگیری خسارت/ });
+    expect(followUp()).toHaveAttribute('href', '#claim-selected');
+    rerender(
+      <AssetRecords {...visible} policies={ok([policy({ historyAnchor: 'policy-new' })])} />,
+    );
+    expect(followUp()).toBeNull();
+    rerender(<AssetRecords {...visible} claims={{ kind: 'NOT_FOUND' }} />);
+    expect(screen.getByText('سوابق خسارت در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByText('پروندهٔ خسارتی ثبت نشده')).toBeNull();
+    expect(followUp()).toBeNull();
+    for (const unavailable of [
+      { claims: { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } },
+      { claims: { kind: 'FORBIDDEN' } },
+      { policies: { kind: 'FORBIDDEN' } },
+    ] as const) {
+      rerender(<AssetRecords {...visible} />);
+      expect(followUp()).toBeVisible();
+      rerender(<AssetRecords {...visible} {...unavailable} />);
+      expect(followUp()).toBeNull();
+      expect(screen.queryByText('پروندهٔ خسارتی ثبت نشده')).toBeNull();
+      expect(document.getElementById(claim.anchor)).toBeNull();
+      expect(screen.queryByRole('link', { name: 'بررسی مدارک پرونده' })).toBeNull();
+    }
   });
 
   it('shows removed references and a recovery step without promising a replacement or review authority', () => {

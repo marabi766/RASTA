@@ -351,9 +351,46 @@ function hasUniquePolicyReferences(rows: readonly InsurancePolicySummary[]): boo
   );
 }
 
+function claimLinksByPolicy(
+  policies: readonly InsurancePolicySummary[],
+  claims: AssetRecordsProps['claims'],
+): Map<string, ReactNode[]> {
+  const links = new Map<string, ReactNode[]>();
+  if (claims?.kind !== 'OK') return links;
+
+  // The server verifies the incident against the policy. Only its scoped history
+  // fragment identifies the record, including for readers without quote access.
+  const history = new Map<string, InsurancePolicySummary | null>();
+  for (const policy of policies) {
+    const anchor = policy.historyAnchor;
+    if (anchor) history.set(anchor, history.has(anchor) ? null : policy);
+  }
+  claims.data.forEach((claim, index) => {
+    if (!claim.policy || !claim.anchor) return;
+    const [, anchor, extra] = claim.policy.href.split('#');
+    if (!anchor || extra !== undefined) return;
+    const policy = history.get(anchor);
+    if (!policy || policy.policyNumber !== claim.policy.number || policy.status === 'CANCELLED')
+      return;
+
+    const items = links.get(anchor) ?? [];
+    items.push(
+      <li key={claim.anchor}>
+        <a className="font-medium underline underline-offset-4" href={`#${claim.anchor}`}>
+          پیگیری خسارت {fa(index + 1)} ·{' '}
+          <Identifier>{formatJalaliDateTime(claim.incidentAt)}</Identifier>
+        </a>
+      </li>,
+    );
+    links.set(anchor, items);
+  });
+  return links;
+}
+
 function PolicyList({
   context,
   policies,
+  claims,
   now,
   quoteLinks,
   verificationAssetId,
@@ -362,6 +399,7 @@ function PolicyList({
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
+  claims: AssetRecordsProps['claims'];
   now: Date;
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
@@ -383,6 +421,7 @@ function PolicyList({
       <Alert tone="warning">سوابق بیمه‌نامه‌ها ناقص یا تکراری است. مقایسه در دسترس نیست.</Alert>
     );
   }
+  const followUps = claimLinksByPolicy(policies, claims);
   const continuity = continuityByExpiry(policies, now);
   // Count exactly the links this snapshot can offer, including a late rejection.
   const rows = policies.map((policy) => ({
@@ -431,6 +470,7 @@ function PolicyList({
           </a>
         ) : null);
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
+      const incidents = historyAnchor && followUps.get(historyAnchor);
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
       const refresh =
         unavailable &&
@@ -481,6 +521,13 @@ function PolicyList({
               ? continuity.get(Date.parse(policy.validTo))
               : null}
             <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
+            {incidents && (
+              <Pair term="پرونده‌های خسارت">
+                <ul dir="rtl" className="flex flex-col gap-2">
+                  {incidents}
+                </ul>
+              </Pair>
+            )}
             {verification ? (
               <Pair term="مقایسهٔ شبیه‌سازی‌شده">
                 {refresh ? (
@@ -902,8 +949,9 @@ function ClaimList({ claims }: { claims: ReadResult<ClaimFollowUp[]> }): ReactNo
         <li
           key={claim.anchor}
           id={claim.anchor}
+          tabIndex={-1}
           aria-labelledby={`${claim.anchor}-title`}
-          className="flex scroll-mt-24 flex-col gap-3 rounded-lg border border-border p-4"
+          className="flex scroll-mt-24 flex-col gap-3 rounded-lg border border-border p-4 target:ring-2 target:ring-accent focus:ring-2 focus:ring-accent"
         >
           <h3 id={`${claim.anchor}-title`} className="font-medium">
             خسارت {fa(index + 1)} · {CLAIM_STAGES[claim.status][0]}
@@ -1036,6 +1084,7 @@ export function AssetRecords({
                   : (policies.data[0]?.historyAnchor ?? policies.data[0]?.id)
               }
               policies={policies.data}
+              claims={claims}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               verificationAssetId={
