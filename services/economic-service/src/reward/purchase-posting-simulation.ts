@@ -55,6 +55,9 @@ export type PersonalPurchaseHistory = {
   nextCursor?: string;
 };
 const reconciliationPage = buyerSchema.extend(purchaseHistoryRequest.shape);
+const tenantPage = reconciliationPage.omit({ userId: true });
+type PostingPage = z.infer<typeof reconciliationPage> | z.infer<typeof tenantPage>;
+type PostingPosition = { buyer: number; tenant: number };
 type ReconciliationResult = {
   items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
@@ -222,6 +225,7 @@ export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
   private readonly reversedSettlements = new Set<string>();
   private readonly postedIdsByBuyer = new Map<string, string[]>();
+  private readonly postedIdsByTenant = new Map<string, string[]>();
 
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
@@ -232,7 +236,7 @@ export class PurchasePostingFixtureStore {
       settlementId: string;
       rules: Rules;
       posted: boolean;
-      position: number | undefined;
+      position: PostingPosition | undefined;
       posting: ReturnType<typeof trackPosting> | null;
     }
   >();
@@ -290,21 +294,19 @@ export class PurchasePostingFixtureStore {
   }
 
   /** Seed order is append-only. Replay and compensation never move an anchor. */
-  private postingPage(
-    page: z.infer<typeof reconciliationPage>,
-  ): { batch: string[]; nextCursor?: string } | null {
-    const { organizationId, userId, cursor, limit } = page;
-    const ids = this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? [];
+  private postingPage(page: PostingPage): { batch: string[]; nextCursor?: string } | null {
+    const { organizationId, cursor, limit } = page;
+    const ids =
+      ('userId' in page
+        ? this.postedIdsByBuyer.get(buyerKey(organizationId, page.userId))
+        : this.postedIdsByTenant.get(organizationId)) ?? [];
     let start = 0;
     if (cursor !== undefined) {
       const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
-      if (
-        previous?.userId !== userId ||
-        previous.position === undefined ||
-        ids[previous.position] !== cursor
-      )
-        return null;
-      start = previous.position + 1;
+      if (!previous?.position || ('userId' in page && previous.userId !== page.userId)) return null;
+      const position = 'userId' in page ? previous.position.buyer : previous.position.tenant;
+      if (ids[position] !== cursor) return null;
+      start = position + 1;
     }
 
     // Freeze the page before any reads. Concurrent postings cannot extend it.
@@ -317,19 +319,28 @@ export class PurchasePostingFixtureStore {
    * A failed evidence read does not block later purchases on the same page. */
   async reconcile(input: unknown): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
-    if (!page || !this.reversalDb || !canAccessPurchaseReservation(page.organizationId))
-      return null;
-    const { organizationId, userId } = page;
+    return page ? this.reconcilePage(page) : null;
+  }
+
+  /** SYSTEM only. A tenant scan accepts no buyer or settlement claims. */
+  async reconcileTenant(input: unknown): Promise<ReconciliationResult | null> {
+    const page = tenantPage.safeParse(input).data;
+    return page ? this.reconcilePage(page) : null;
+  }
+
+  private async reconcilePage(page: PostingPage): Promise<ReconciliationResult | null> {
+    const { organizationId } = page;
+    if (!this.reversalDb || !canAccessPurchaseReservation(organizationId)) return null;
     const selection = this.postingPage(page);
     if (!selection) return null;
     const { batch, ...continuation } = selection;
     const items: ReconciliationResult['items'] = [];
     for (const orderId of batch) {
       const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-      if (order?.userId !== userId || !order.posting) return null;
+      if (!order?.posting || ('userId' in page && order.userId !== page.userId)) return null;
       const result = await order.posting.reversal.reconcile({
         organizationId,
-        userId,
+        userId: order.userId,
         orderId,
         settlementId: order.settlementId,
       });
@@ -456,13 +467,16 @@ export class PurchasePostingFixtureStore {
       if (!reversal) return null;
     }
     // Remember reversal-first delivery so stale clearance cannot reopen it.
-    let position: number | undefined;
+    let position: PostingPosition | undefined;
     if (reversal) {
       const buyer = buyerKey(organizationId, userId);
       const ids = this.postedIdsByBuyer.get(buyer) ?? [];
-      position = ids.length;
+      const tenantIds = this.postedIdsByTenant.get(organizationId) ?? [];
+      position = { buyer: ids.length, tenant: tenantIds.length };
       ids.push(orderId);
+      tenantIds.push(orderId);
       this.postedIdsByBuyer.set(buyer, ids);
+      this.postedIdsByTenant.set(organizationId, tenantIds);
     }
     const posting = reversal && trackPosting(reversal, { ...authorized, settlementId });
     this.orders.set(key, { userId, settlementId, rules, posted, posting, position });
@@ -510,6 +524,10 @@ export class PurchasePostingSimulation {
 
   reconcile(input: unknown): Promise<ReconciliationResult | null> {
     return this.store.reconcile(input);
+  }
+
+  reconcileTenant(input: unknown): Promise<ReconciliationResult | null> {
+    return this.store.reconcileTenant(input);
   }
 
   /** Only a seeded posting has grant identities to reconcile. */
