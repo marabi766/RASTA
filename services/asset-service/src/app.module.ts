@@ -58,6 +58,7 @@ import {
 import { AssetController } from './asset/asset.controller';
 import { AssetInternalController, TransferRecordService } from './asset/transfer-record';
 import { AssetSnapshotService } from './asset/asset-snapshot';
+import { SOURCE_TOPICS } from './asset/timeline-sources';
 import { InsurancePolicyStandingService } from './insurance/policy-standing';
 import { createInsuranceService, InsuranceService } from './insurance/insurance.service';
 import { InsuranceExpirySweepScheduler } from './insurance/expiry-sweep.scheduler';
@@ -251,12 +252,15 @@ const internalTokens = (env: AssetEnv): InternalTokenService =>
         assets: AssetService,
       ) =>
         new TimelineConsumer(
-          (handler, topics) =>
+          (handler, selectedTopics) =>
             new EventConsumer(
               {
                 ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-timeline`),
                 groupId: 'asset-service.timeline',
-                topics,
+                // Preserve the source map's literal topic union and the consumer's profile selection.
+                topics: Object.values(SOURCE_TOPICS).filter((topic) =>
+                  selectedTopics.includes(topic),
+                ),
                 deadLetterTopic: 'rasta.asset.v1.dlq',
                 // Projectors read from the start: a dossier that begins at the
                 // moment this service was first deployed is not a dossier.
