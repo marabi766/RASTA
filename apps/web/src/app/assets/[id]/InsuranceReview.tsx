@@ -166,6 +166,7 @@ function RenewalComparison({
 
 type LocalState =
   | (InsuranceReviewState & { recoveryReference?: string; reopened?: true })
+  | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
@@ -437,7 +438,23 @@ async function submitWithRecovery(
   const submit = () =>
     submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
   const sending = form.has(SUBMISSION_FIELD);
-  if (form.has(BASELINE_FIELD) || (!slot && sending)) return submit();
+  if (form.has(BASELINE_FIELD)) {
+    // A baseline only reads terms. Never carry a previous confirmation into a retry.
+    const baseline = form.get(BASELINE_FIELD);
+    const sample = SAMPLES.find((id) => review.tokens[id] === baseline);
+    if (!sample || sending || form.has(NEW_SALE_STATUS_FIELD) || form.has(RENEWAL_STATUS_FIELD))
+      return { kind: 'UNAVAILABLE' };
+    try {
+      const result = await submit();
+      if (result.kind === 'REVIEWED' && result.sample === sample) return result;
+      if (result.kind === 'REFUSED' || result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE')
+        return result;
+      return { kind: 'UNAVAILABLE' };
+    } catch {
+      return { kind: 'REVIEW_RETRY', sample };
+    }
+  }
+  if (!slot && sending) return submit();
   if (slot && (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY'))
     return reopenReceipt(review, slot, previous.reference);
   const reference = sending
@@ -636,7 +653,10 @@ function OfferReview({
                 disabled={pending}
                 aria-describedby={termsId(id)}
               >
-                بررسی پیشنهاد {samples[id]}
+                {state.kind === 'REVIEW_RETRY' && state.sample === id
+                  ? 'بررسی دوبارهٔ پیشنهاد'
+                  : 'بررسی پیشنهاد'}{' '}
+                {samples[id]}
               </Button>
             </form>
           ) : null,
@@ -651,6 +671,11 @@ function OfferReview({
                 ? 'در حال بررسی…'
                 : 'در حال بررسی دوبارهٔ پیشنهاد…'}
           </p>
+        ) : state.kind === 'REVIEW_RETRY' ? (
+          <Alert tone="info">
+            پاسخ بررسی پیشنهاد {samples[state.sample]} دریافت نشد. برای دیدن شرایط، پیشنهاد را
+            دوباره بررسی کنید.
+          </Alert>
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
