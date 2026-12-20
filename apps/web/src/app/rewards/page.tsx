@@ -345,13 +345,24 @@ function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | n
   );
 }
 
+type ReviewItem = NonNullable<ReversalReview['evidence']>[number];
+
+function reversalChange(current?: ReviewItem, prior?: ReviewItem): 'changed' | 'same' | 'unknown' {
+  if (typeof current !== 'object' || typeof prior !== 'object') return 'unknown';
+  return prior.status !== current.status || prior.hasPendingCase !== current.hasPendingCase
+    ? 'changed'
+    : 'same';
+}
+
 function PurchaseList({
   review,
+  refreshFields,
   groups,
   children,
   href,
 }: {
   review: ReversalReview | undefined;
+  refreshFields: React.ReactNode;
   groups: PurchaseGroup[];
   children: React.ReactElement[];
   href: (token?: string) => string;
@@ -376,14 +387,16 @@ function PurchaseList({
       </>
     );
 
-  const { start, size, token, previous, next, evidence } = review;
+  const { start, size, token, previous, next, evidence, priorEvidence } = review;
   // Detail reads can include grants outside this page. Only sum the displayed purchase rows.
   const summary = (rows: PurchaseGroup[]): string => {
     const gross = rows.reduce((sum, row) => sum + row.subtotal, 0);
     return `${points(rows.length)} خرید متمایز در فهرست فعلی، ${points(gross)} امتیاز ناخالص`;
   };
-  const option = (label: string, matches: (item: (typeof evidence)[number]) => boolean) => {
-    const indices = evidence.flatMap((item, offset) => (matches(item) ? [start + offset] : []));
+  const option = (label: string, matches: (item: ReviewItem, offset: number) => boolean) => {
+    const indices = evidence.flatMap((item, offset) =>
+      matches(item, offset) ? [start + offset] : [],
+    );
     return {
       label: `${label} (${points(indices.length)})`,
       indices,
@@ -392,9 +405,22 @@ function PurchaseList({
   };
   return (
     <ReviewedPurchases
-      key={token}
+      key={review.refreshRef ?? token}
+      refreshFields={refreshFields}
       pageSummary={summary(groups)}
       options={[
+        ...(priorEvidence
+          ? [
+              option(
+                'وضعیت تغییر کرده',
+                (item, offset) => reversalChange(item, priorEvidence[offset]) === 'changed',
+              ),
+              option(
+                'مقایسه ممکن نیست',
+                (item, offset) => reversalChange(item, priorEvidence[offset]) === 'unknown',
+              ),
+            ]
+          : []),
         option('در دست بررسی', (item) => typeof item !== 'string' && item.hasPendingCase),
         option(
           'برگشت ثبت‌شده',
@@ -427,11 +453,6 @@ function PurchaseList({
               بررسی خریدهای بعدی
             </ButtonLink>
           )}
-          {evidence.includes('UNAVAILABLE') && (
-            <ButtonLink href={href(token)} tone="secondary">
-              بررسی دوبارهٔ همین خریدها
-            </ButtonLink>
-          )}
           <ButtonLink href={href()} tone="quiet">
             بستن بررسی
           </ButtonLink>
@@ -447,29 +468,29 @@ function ReversalStatus({
   evidence,
   previous,
 }: {
-  evidence: NonNullable<ReversalReview['evidence']>[number] | undefined;
-  previous?: PurchaseGroup['reversal'];
+  evidence: ReviewItem | undefined;
+  previous?: ReviewItem | undefined;
 }): React.JSX.Element {
   if (!evidence && !previous)
     return <p className="mt-2 text-sm text-content-muted">در این نوبت بررسی نشده است.</p>;
   const current = typeof evidence === 'object' ? evidence : undefined;
-  const changed =
-    previous &&
-    current &&
-    (previous.status !== current.status || previous.hasPendingCase !== current.hasPendingCase);
+  const change = reversalChange(current, previous);
+  const changed = change === 'changed';
   return (
     <div className="mt-3 space-y-1 rounded-md bg-surface-sunken p-3 text-sm">
       <h4 className="font-medium">وضعیت برگشت تسویه</h4>
       {previous && (
         <p role="status" className="font-medium">
-          {!current
-            ? 'مقایسه با بررسی قبلی ممکن نیست.'
-            : changed
-              ? 'وضعیت برگشت نسبت به بررسی قبلی تغییر کرده است.'
-              : 'وضعیت برگشت نسبت به بررسی قبلی تغییری نکرده است.'}
+          {previous === 'UNAVAILABLE' && current
+            ? 'جزئیات خرید دوباره در دسترس است. مقایسه با بررسی قبلی ممکن نیست.'
+            : change === 'unknown'
+              ? 'مقایسه با بررسی قبلی ممکن نیست.'
+              : changed
+                ? 'وضعیت برگشت نسبت به بررسی قبلی تغییر کرده است.'
+                : 'وضعیت برگشت نسبت به بررسی قبلی تغییری نکرده است.'}
         </p>
       )}
-      {changed && (
+      {changed && typeof previous === 'object' && (
         <p className="text-content-muted">
           <strong>بررسی قبلی</strong> — {reversalLabels[previous.status]}
           {previous.hasPendingCase &&
@@ -636,6 +657,7 @@ function ComparePurchases({
 function PurchaseHistory({
   groups,
   review,
+  refreshFields,
   reviewHref,
   detail,
   grantView,
@@ -645,6 +667,7 @@ function PurchaseHistory({
 }: {
   groups: PurchaseGroup[];
   review: ReversalReview | undefined;
+  refreshFields: React.ReactNode;
   reviewHref: (token?: string) => string;
   detail: boolean;
   grantView?: GrantView;
@@ -661,7 +684,7 @@ function PurchaseHistory({
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
-      <PurchaseList review={review} groups={groups} href={reviewHref}>
+      <PurchaseList review={review} groups={groups} href={reviewHref} refreshFields={refreshFields}>
         {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
@@ -692,7 +715,10 @@ function PurchaseHistory({
               <ReversalStatus evidence={reversal} previous={pending.previousReversal} />
             )}
             {review?.evidence && (
-              <ReversalStatus evidence={review.evidence[index - review.start]} />
+              <ReversalStatus
+                evidence={review.evidence[index - review.start]}
+                previous={review.priorEvidence?.[index - review.start]}
+              />
             )}
             {detail && pending.outstandingRuleCount !== undefined && (
               <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
@@ -1145,6 +1171,7 @@ export default async function RewardsPage({
       params.review,
       params.reversalRef,
       params.pair,
+      params.reviewRef,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -1792,6 +1819,22 @@ export default async function RewardsPage({
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
                   review={result.data.review}
+                  refreshFields={
+                    result.data.review?.refreshRef && (
+                      <>
+                        <ContextField context={pageContext(session)} />
+                        {Object.entries({
+                          ...historyParams(expanded, returnCursor),
+                          review: result.data.review.token,
+                          reviewRef: result.data.review.refreshRef,
+                        }).map(([name, value]) =>
+                          value === undefined ? null : (
+                            <input key={name} type="hidden" name={name} value={value} />
+                          ),
+                        )}
+                      </>
+                    )
+                  }
                   reviewHref={(review) =>
                     pageHref(session, '/rewards#recent-grants', {
                       ...historyParams(expanded, returnCursor),

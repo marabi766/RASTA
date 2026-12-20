@@ -5,12 +5,14 @@ import { Button } from '@/ui';
 
 export function ReviewedPurchases({
   heading,
+  refreshFields,
   pageSummary,
   options,
   navigation,
   children,
 }: {
   heading: React.ReactNode;
+  refreshFields: React.ReactNode;
   pageSummary: string;
   options: { label: string; indices: number[]; summary: string }[];
   navigation: React.ReactNode;
@@ -24,6 +26,21 @@ export function ReviewedPurchases({
     <>
       <section className="mb-3 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
         {heading}
+        {refreshFields && (
+          <form
+            method="get"
+            action="/rewards#recent-grants"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {refreshFields}
+            <Button type="submit" tone="secondary" className="min-h-11">
+              بررسی دوبارهٔ همین خریدها
+            </Button>
+            <span className="text-content-muted">
+              وضعیت برگشت همهٔ خریدهای این نوبت با بررسی قبلی مقایسه می‌شود.
+            </span>
+          </form>
+        )}
         <div
           role="group"
           aria-label="نمایش خریدها بر اساس وضعیت برگشت"

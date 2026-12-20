@@ -80,6 +80,25 @@ function signReversal(
 const maxOutstandingPurchases = 5;
 const reviewBatchSize = 5;
 const reviewLink = z.object({ start: z.int().nonnegative() });
+const reviewEvidence = z.union([purchaseReversal, z.enum(['MISSING', 'UNAVAILABLE'])]);
+const reviewSnapshot = z.strictObject({
+  evidence: z.array(reviewEvidence).min(1).max(reviewBatchSize),
+  padding: z.string(),
+});
+
+function signReview(
+  session: WebSession,
+  scope: string,
+  evidence: z.infer<typeof reviewEvidence>[],
+): string {
+  // Keep the length constant for a given batch, including gaps in reporting.
+  const padding = evidence
+    .map((item) => ' '.repeat(snapshotWidth - JSON.stringify(item).length))
+    .join('');
+  const sealed = seal({ evidence, padding }, webServerEnv().WEB_SESSION_SECRET);
+  return signPayload(session, scope, { sealed }, reversalComparisonSeconds);
+}
+
 const comparisonChoice = z.object({ index: z.int().nonnegative() });
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
@@ -169,7 +188,9 @@ export interface ReversalReview {
   readonly size: number;
   readonly previous?: string;
   readonly next?: string;
-  readonly evidence?: (z.infer<typeof purchaseReversal> | 'MISSING' | 'UNAVAILABLE')[];
+  readonly evidence?: z.infer<typeof reviewEvidence>[];
+  readonly priorEvidence?: z.infer<typeof reviewEvidence>[];
+  readonly refreshRef?: string;
 }
 
 export interface PurchaseComparison {
@@ -501,10 +522,16 @@ export async function fetchMyRewards(
   review?: string | string[],
   reversalRef?: string | string[],
   pair?: string | string[],
+  reviewRef?: string | string[],
 ): Promise<HistoryRead> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
   if (reversalRef !== undefined && typeof detail !== 'string') return { kind: 'INVALID_HISTORY' };
+  if (
+    reviewRef !== undefined &&
+    (review === undefined || detail !== undefined || typeof reviewRef !== 'string')
+  )
+    return { kind: 'INVALID_HISTORY' };
   const dates = grantRange.safeParse(range);
   if (!dates.success) return { kind: detail === undefined ? 'INVALID_RANGE' : 'INVALID_HISTORY' };
   const { grantedFrom, grantedThrough } = dates.data;
@@ -1063,6 +1090,15 @@ export async function fetchMyRewards(
     const batch = purchaseGroups.slice(start, start + reviewBatchSize);
     reversalReview = { start, size: batch.length, token: sign(start) };
     if (review !== undefined) {
+      // The scope commits to the owner, filters and ordered grant membership.
+      // Bind the offset too, so another batch cannot supply the prior statuses.
+      const refreshScope = reviewScope + ':refresh:' + start;
+      if (reviewRef !== undefined) {
+        const ref = verifyPayload(session, refreshScope, reviewRef, comparisonReference);
+        const prior = ref && open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reviewSnapshot);
+        if (!prior || prior.evidence.length !== batch.length) return { kind: 'INVALID_HISTORY' };
+        reversalReview = { ...reversalReview, priorEvidence: prior.evidence };
+      }
       const ids = new Set<string>();
       const reads = await Promise.all(
         batch.map(({ detailToken }) =>
@@ -1072,15 +1108,17 @@ export async function fetchMyRewards(
       if (reads.some((read) => read?.kind === 'FORBIDDEN')) return { kind: 'FORBIDDEN' };
       if (reads.some((read) => read?.kind === 'INVALID_HISTORY'))
         return { kind: 'INVALID_HISTORY' };
+      const evidence = reads.map((read) =>
+        read?.kind === 'OK'
+          ? (read.data.purchaseGroups?.[0]?.reversal ?? 'MISSING')
+          : 'UNAVAILABLE',
+      );
       reversalReview = {
         ...reversalReview,
         ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
         ...(start + batch.length < purchaseGroups.length && { next: sign(start + batch.length) }),
-        evidence: reads.map((read) =>
-          read?.kind === 'OK'
-            ? (read.data.purchaseGroups?.[0]?.reversal ?? 'MISSING')
-            : 'UNAVAILABLE',
-        ),
+        evidence,
+        refreshRef: signReview(session, refreshScope, evidence),
       };
     }
   }
