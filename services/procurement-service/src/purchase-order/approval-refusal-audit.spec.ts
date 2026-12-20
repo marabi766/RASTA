@@ -10,13 +10,20 @@ import { ProcurementAccess } from '../access/access';
 import { PROCUREMENT_TOPIC, type ProcurementEnv } from '../config/env';
 import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { frozenEvaluation } from '../rfq/evaluation-record';
 import type { RfqKeyProvider } from '../rfq/key-provider';
+import { confirmsEvaluation } from '../rfq/opening-proof';
+import { inspectEvaluation } from '../rfq/scoring-record';
 import { idempotentRequest } from '../shared/idempotency';
 import { ApprovalCommand, type ApprovalDependencies } from './approval-command';
 import { createEnqueueDecisionAudit } from './approval-decision-audit';
 import { createApprovalRefusalAudit } from './approval-refusal-audit';
 import { bindApprovalTerms, type VerifiedOpenedBid } from './approval-terms';
 import { getApproverInboxDetail } from './approver-inbox';
+
+jest.mock('../rfq/evaluation-record', () => ({ frozenEvaluation: jest.fn() }));
+jest.mock('../rfq/opening-proof', () => ({ confirmsEvaluation: jest.fn() }));
+jest.mock('../rfq/scoring-record', () => ({ inspectEvaluation: jest.fn() }));
 
 const env = {
   SERVICE_VERSION: '1.0.0',
@@ -117,7 +124,22 @@ function harness(failure?: Failure) {
       const draft = { ...committed, rows: [...committed.rows] };
       const tx = {
         draft,
-        $queryRaw: async () => [round],
+        $queryRaw: async () => [{ ...round, ...identity }],
+        rfq: {
+          findFirst: async () => ({
+            organizationId: buyer,
+            id: identity.rfqId,
+            version: selection.rfqVersion,
+            status: 'EVALUATED',
+            closedAt: now,
+            totalQuantity: selection.quantity,
+          }),
+        },
+        quotation: {
+          findMany: async () => [
+            { ...identity, id: identity.quotationId, status: 'SUBMITTED', withdrawnAt: null },
+          ],
+        },
         $queryRawUnsafe: allocate,
         outboxMessage: {
           create: async ({ data }: { data: Audit }) => {
@@ -183,10 +205,27 @@ function harness(failure?: Failure) {
     allocate,
     history,
     state: () => committed,
-    detail: () =>
-      runWithContext({ ...context, organizationIds: [authority, supplier] }, () =>
+    detail: () => {
+      const { quotationId, rfqId, rank, tied, matrixDigest } = selection;
+      const rows = [{ quotationId, rank, tied, totalScaled: '100' }];
+      const evidenceDigest = 'e'.repeat(64);
+      jest.mocked(frozenEvaluation).mockResolvedValueOnce({
+        actorId: 'USR_EVALUATOR',
+        openedAt: now.toISOString(),
+        matrixDigest,
+        rows,
+        evidenceDigest,
+      });
+      jest.mocked(confirmsEvaluation).mockResolvedValueOnce(true);
+      jest.mocked(inspectEvaluation).mockResolvedValueOnce({
+        matrix: { rfqId, ready: true, readinessBlockedBy: null, ownScoring: [], rows },
+        selectorConflict: false,
+        evidenceDigest,
+      });
+      return runWithContext({ ...context, organizationIds: [authority, supplier] }, () =>
         getApproverInboxDetail({ ...deps, ...callbacks, keys: {} as RfqKeyProvider }, id),
-      ),
+      );
+    },
     decide: () =>
       runWithContext(context, () =>
         command.execute(

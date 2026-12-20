@@ -470,12 +470,75 @@ describe('isolated purchase order approver inbox', () => {
     expect(original).toBeUndefined();
   });
 
+  const view = ({ approvalId, currentStepOrder, terms }: ReturnType<typeof round>) => ({
+    approvalId,
+    currentStepOrder,
+    terms,
+  });
+
+  const conflicted = (row: ReturnType<typeof round>) => ({
+    ...row,
+    requester: { ...row.requester, subject: 'approver' },
+  });
+
+  it('keeps a trailing conflict out of the cursor and rechecks it on continuation', async () => {
+    const visible = first.slice(0, -1);
+    const hidden = conflicted(first[pageSize - 1]!);
+    const after = { approvalId: visible.at(-1)!.approvalId, organizationId: buyer };
+    query.mockResolvedValueOnce([...visible, hidden]).mockResolvedValueOnce([hidden, last]);
+    await get().expect(200, { items: visible.map(view), nextCursor: after });
+    await get()
+      .query(after)
+      .expect(200, { items: [view(last)], nextCursor: null });
+    expect(query.mock.calls[1]![3].values).toEqual([after.approvalId, buyer, pageSize]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(audit).toHaveBeenCalledTimes(2);
+    expectNotDisclosed(audit.mock.calls, [buyer, hidden.approvalId, justification, unitPriceMinor]);
+  });
+
+  it('crosses a full conflict page privately and returns the eligible buyer with the same ID', async () => {
+    query.mockResolvedValueOnce(first.map(conflicted));
+    await get()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        items: [view(last)],
+        nextCursor: null,
+      });
+    expect(
+      query.mock.calls.map(([, org, roles, position]) => [org, roles, ...position.values]),
+    ).toEqual([
+      [authority, [role], '', '', pageSize],
+      [authority, [role], cursor.approvalId, buyer, pageSize],
+    ]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(audit.mock.calls, [buyer, cursor.approvalId, justification, unitPriceMinor]);
+  });
+
+  it('bounds consecutive conflict pages and denies without a private cursor', async () => {
+    for (let page = 0; page < 3; page++)
+      query.mockResolvedValueOnce(first.map((_, i) => conflicted(round(page * pageSize + i + 1))));
+    await denied(get(), 403);
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a non-advancing conflict scan and withholds all terms', async () => {
+    const hidden = first.map(conflicted);
+    query.mockResolvedValueOnce(hidden).mockResolvedValueOnce(hidden);
+    await denied(get(), 500);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed if a mixed read cannot record its refusal', async () => {
+    query.mockResolvedValueOnce([conflicted(target), last]);
+    audit.mockRejectedValueOnce(new Error(unitPriceMinor));
+    await denied(get(), 500);
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
   it('returns each authorized pair exactly once with exact monetary strings and no internal fields', async () => {
-    const view = ({ approvalId, currentStepOrder, terms }: ReturnType<typeof round>) => ({
-      approvalId,
-      currentStepOrder,
-      terms,
-    });
     const page = await get()
       .expect('Cache-Control', 'private, no-store')
       .expect(200, {
