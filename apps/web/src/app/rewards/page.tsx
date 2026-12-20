@@ -733,6 +733,13 @@ export default async function RewardsPage({
   const grantedFrom = typeof range.grantedFrom === 'string' ? range.grantedFrom : undefined;
   const grantedThrough =
     typeof range.grantedThrough === 'string' ? range.grantedThrough : undefined;
+  const comparisonInput = purchases
+    ? comparisonRange(params.compareFrom, params.compareThrough)
+    : undefined;
+  // Keep the editable second period, but only carry an active comparison into a link.
+  const inputDates = comparisonInput === 'INVALID' ? undefined : comparisonInput;
+  const requestedComparison =
+    comparisonInput && (!grantedFrom || !grantedThrough) ? 'INVALID' : comparisonInput;
   const [result, participation, recognition] = await Promise.all([
     fetchMyRewards(
       session,
@@ -745,6 +752,7 @@ export default async function RewardsPage({
       params.outstandingCursor,
       params.discrepancy,
       params.outstandingStatus,
+      requestedComparison,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -756,10 +764,7 @@ export default async function RewardsPage({
       : undefined;
   // Invalid history can mean the rule belongs to a previous tenant. Never
   // replay that comparison without its rule via the recovery link.
-  const comparison =
-    purchases && result.kind !== 'INVALID_HISTORY'
-      ? comparisonRange(params.compareFrom, params.compareThrough)
-      : undefined;
+  const comparison = result.kind === 'INVALID_HISTORY' ? undefined : requestedComparison;
   const dates = comparison === 'INVALID' ? undefined : comparison;
   // Reuse the validated history read, including the signed rule and discrepancy.
   // Only the all-page summary matters here. Never forward primary cursors or detail.
@@ -969,8 +974,12 @@ export default async function RewardsPage({
                         [
                           ['grantedFrom', 'آغاز بازهٔ اول', grantedFrom],
                           ['grantedThrough', 'پایان بازهٔ اول', grantedThrough],
-                          ['compareFrom', 'آغاز بازهٔ دوم (اختیاری)', dates?.compareFrom],
-                          ['compareThrough', 'پایان بازهٔ دوم (اختیاری)', dates?.compareThrough],
+                          ['compareFrom', 'آغاز بازهٔ دوم (اختیاری)', inputDates?.compareFrom],
+                          [
+                            'compareThrough',
+                            'پایان بازهٔ دوم (اختیاری)',
+                            inputDates?.compareThrough,
+                          ],
                         ] as const
                       ).map(([name, label, value]) => (
                         <div key={name} className="min-w-0 space-y-1">
@@ -1372,7 +1381,12 @@ export default async function RewardsPage({
             ) : (
               <p role="alert">{invalidHistoryLink}</p>
             )}
-            <ButtonLink href={historyHref(false)} tone="quiet">
+            <ButtonLink
+              href={
+                detail || params.rule !== undefined ? '/rewards#recent-grants' : historyHref(false)
+              }
+              tone="quiet"
+            >
               بازگشت به امتیازهای اخیر
             </ButtonLink>
           </div>

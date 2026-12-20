@@ -203,6 +203,7 @@ function answer(
       String(url).startsWith(purchasesUrl + '&ruleGrantId=') ||
       String(url).startsWith(purchasesUrl + '&granted') ||
       String(url).startsWith(expandedPurchasesUrl + '&granted') ||
+      String(url).startsWith(expandedPurchasesUrl + '&discrepancy=') ||
       String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
       String(url) === expandedPurchasesUrl ||
       String(url).startsWith(expandedPurchasesUrl + '&cursor=') ||
@@ -716,6 +717,18 @@ describe('Tehran purchase period comparison', () => {
     expect(gateway.mock.calls.some(([url]) => String(url).startsWith(secondUrl))).toBe(false);
   });
 
+  it('keeps an incomplete comparison editable but out of the signed purchase link', async () => {
+    answer(first);
+    const html = await render({ ...query, grantedFrom: '', grantedThrough: '' });
+    expect(html).toContain(query.compareFrom);
+    expect(html).toContain(query.compareThrough);
+    expect(purchaseFilterQuery(html, 'همهٔ پاداش‌های این خرید')).toEqual({
+      ctx: query.ctx,
+      history: query.history,
+      detail: detailToken(html),
+    });
+  });
+
   it('drops stale comparison state and refuses a replayed rule after an organization switch', async () => {
     const rule = await selectedRule();
     const switched = {
@@ -853,14 +866,6 @@ describe('exact purchase lookup', () => {
     return form;
   }
 
-  function historyReturn(detail: string): Record<string, string> {
-    const back = detail.match(/href="([^"]+)"[^>]*>بازگشت به سابقهٔ خریدها<\/a>/)?.[1];
-    if (!back) throw new Error('Missing history return link');
-    return Object.fromEntries(
-      new URL(back.replaceAll('&amp;', '&'), 'http://portal.test').searchParams,
-    );
-  }
-
   it('reads a second posting on replayable partial rechecks and keeps the outstanding page', async () => {
     const older = await olderHistory();
     const form = await partialForm(older);
@@ -882,7 +887,7 @@ describe('exact purchase lookup', () => {
       expect(detail).toMatch(
         /جمع ناخالص امتیازهای این خرید.*۱٬۲۱۵ امتیاز.*تعداد قواعدی.*>۰<\/strong>.*۱۵ امتیاز.*۱٬۲۰۰ امتیاز/,
       );
-      expect(historyReturn(detail)).toEqual(older);
+      expect(purchaseFilterQuery(detail, 'بازگشت به سابقهٔ خریدها')).toEqual(older);
       expectNotDisclosed([url.href, detail], [rawCursor, orderId, id, rewardId(1), 'private-']);
     }
     const reads = [
@@ -986,7 +991,7 @@ describe('exact purchase lookup', () => {
     });
     const detail = await render(Object.fromEntries(posted.searchParams));
     expect(detail).toContain('۱٬۲۰۰ امتیاز');
-    const returned = historyReturn(detail);
+    const returned = purchaseFilterQuery(detail, 'بازگشت به سابقهٔ خریدها');
     expect(returned).toEqual(older);
     gateway.mockClear();
     answer({
@@ -1032,7 +1037,7 @@ describe('exact purchase lookup', () => {
       grants: [{ ...owner, id, triggerEvent, points, grantedAt }],
     });
     const detail = await render(Object.fromEntries(posted.searchParams));
-    const returned = historyReturn(detail);
+    const returned = purchaseFilterQuery(detail, 'بازگشت به سابقهٔ خریدها');
     expect(returned).toEqual(older);
     gateway.mockClear();
     answer({
@@ -2548,6 +2553,124 @@ function purchaseFilterQuery(
   return Object.fromEntries(url.searchParams);
 }
 
+const filteredPage = {
+  balance,
+  rewards: [{ ...purchaseGrant, grantedAt: '2026-03-01T00:00:00.000Z' }],
+  purchaseSummary: {
+    ...singlePurchase,
+    orderCount: 2,
+    grossPoints: 1210,
+    byRule: [{ ruleGrantId: purchaseGrant.id, grossPoints: 1210, grantCount: 2 }],
+  },
+};
+
+async function openFilteredPurchase(
+  filters: Record<string, string>,
+): Promise<Record<string, string> & { detail: string }> {
+  answer(filteredPage);
+  const history = await render(filters);
+  const selection = purchaseFilterQuery(history, 'همهٔ پاداش‌های این خرید');
+  const detail = detailToken(history);
+  expect(selection).toEqual({ ...filters, detail });
+  return { ...selection, detail };
+}
+
+it('rejects substituted purchase history before reading detail or echoing the return scope', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render(query);
+  const rule = ruleToken(history);
+  const otherGrant = { ...purchaseGrant, id: rewardId(2) };
+  answer({
+    balance,
+    rewards: [otherGrant],
+    purchaseSummary: {
+      ...singlePurchase,
+      byRule: [{ ruleGrantId: otherGrant.id, grossPoints: 1200, grantCount: 1 }],
+    },
+  });
+  const otherRule = ruleToken(await render(query));
+  const filters = {
+    ...query,
+    rule,
+    discrepancy: 'points',
+    limit: '100',
+    cursor: rewardId(501),
+    ...grantDates,
+    compareFrom: '2026-03-02',
+    compareThrough: '2026-03-02',
+  };
+  const selection = await openFilteredPurchase(filters);
+  gateway.mockClear();
+  for (const change of [
+    { rule: otherRule },
+    { rule: undefined },
+    { rule: rule + 'x' },
+    { discrepancy: 'shortfall' },
+    { discrepancy: undefined },
+    { grantedFrom: '2026-02-28' },
+    { grantedThrough: undefined },
+    { compareThrough: '2026-03-03' },
+    { compareFrom: [filters.compareFrom, filters.compareFrom] },
+    { cursor: rewardId(502) },
+    { limit: '1' },
+    { detail: detailToken(history) },
+  ]) {
+    const rejected = await render({ ...selection, ...change });
+    expect(rejected).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expect(rejected).toContain('href="/rewards#recent-grants"');
+    expectNotDisclosed(rejected, [
+      rule,
+      otherRule,
+      selection.detail,
+      'grantedFrom',
+      'discrepancy=',
+      'compareFrom',
+      '۱٬۲۰۰',
+    ]);
+  }
+  const other = { ...member(['DRIVER'], { sub: 'other', rasta_uid: 'USR-B' }), subject: 'other' };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const replay = await render({ ...selection, ctx: pageContext(other) });
+  expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
+  expectNotDisclosed(replay, [selection.detail, rule, '۱٬۲۰۰']);
+  expect(gateway.mock.calls.some(([url]) => /me(?:\?|\/purchase\?)/.test(String(url)))).toBe(false);
+});
+
+it('expires the original history rule independently of the newer purchase link', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render(query);
+  const minute = 60_000;
+  const lifetime = 60 * minute;
+  jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + minute);
+  const filters = {
+    ...query,
+    rule: ruleToken(history),
+    discrepancy: 'points',
+    limit: '100',
+    cursor: rewardId(501),
+    ...grantDates,
+  };
+  const selection = await openFilteredPurchase(filters);
+  gateway.mockClear();
+  jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + lifetime + 1000);
+  for (const link of [filters, selection, { ...query, detail: detailToken(history) }]) {
+    const rejected = await render(link);
+    expect(rejected).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expectNotDisclosed(rejected, [
+      filters.rule,
+      selection.detail,
+      detailToken(history),
+      '۱٬۲۰۰',
+      'discrepancy=',
+      'grantedFrom',
+    ]);
+  }
+  expect(gateway.mock.calls.some(([url]) => /me(?:\?|\/purchase\?)/.test(String(url)))).toBe(false);
+});
+
 it('filters signed purchase grants outside the initial evaluation without changing gross points or balance', async () => {
   const session = member(['DRIVER'], {
     org_ids: ['ORG-A', 'ORG-B'],
@@ -2572,15 +2695,14 @@ it('filters signed purchase grants outside the initial evaluation without changi
     },
   });
   const history = await render(query);
-  const detail = detailToken(history);
-  const selection = {
+  const selection = await openFilteredPurchase({
     ...query,
-    detail,
     rule: ruleToken(history),
     limit: '100',
     cursor: rewardId(501),
     ...grantDates,
-  };
+  });
+  const { detail } = selection;
   const posted = {
     ...owner,
     totalPoints: balance.totalPoints,
@@ -2740,15 +2862,15 @@ it('rechecks missing reservation amounts without inferring differences or losing
   const label = 'فقط پاداش‌های با مقدار رزرو نامشخص';
   const refresh = 'بررسی دوبارهٔ این خرید';
   expectNotDisclosed(history, [label, refresh]);
-  const selection = {
+  const filters = {
     ...query,
-    detail: detailToken(history),
     rule: ruleToken(history),
     discrepancy: 'points',
     limit: '100',
     cursor: rewardId(501),
     ...grantDates,
   };
+  const selection = await openFilteredPurchase(filters);
   const { id, triggerEvent, grantedAt, points } = purchaseGrant;
   const row = { ...owner, triggerEvent, grantedAt, matchesEvaluation: true };
   const posted = {
@@ -2794,7 +2916,8 @@ it('rechecks missing reservation amounts without inferring differences or losing
     (form ?? '').matchAll(/name="([^"]+)" value="([^"]+)"/g),
     ([, name, value]) => [name, value],
   );
-  expect(Object.fromEntries(fields)).toEqual(filter);
+  const refreshed = Object.fromEntries(fields);
+  expect(refreshed).toEqual(filter);
   answer({
     ...posted,
     grants: posted.grants.map((grant) =>
@@ -2803,9 +2926,24 @@ it('rechecks missing reservation amounts without inferring differences or losing
         : grant,
     ),
   });
-  const updated = await render(filter);
+  const updated = await render(refreshed);
   expect(grantRuleLinks(updated)).toHaveLength(5);
   expectNotDisclosed(updated, [label, restoreGrants, 'مغایرت تأیید شده', 'name="grants"']);
+  const back = purchaseFilterQuery(updated, 'بازگشت به سابقهٔ خریدها');
+  expect(back).toEqual(filters);
+  gateway.mockClear();
+  await openFilteredPurchase(back);
+  expect(
+    gateway.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.startsWith(rewardsUrl + '?')),
+  ).toEqual([
+    expandedPurchasesUrl +
+      '&discrepancy=points&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
+      purchaseGrant.id +
+      '&cursor=' +
+      filters.cursor,
+  ]);
 
   const switched = { ...session, organizationId: 'ORG-B' };
   jest.mocked(currentSession).mockResolvedValue(switched);
@@ -3048,15 +3186,15 @@ it('opens each side of offsetting differences and restores the complete signed p
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
   const history = await render({ ...query, grants: 'excess' });
   expect(history).not.toMatch(/grants=|جمع امتیاز مازاد|جمع کسری امتیاز/);
-  const selection = {
+  const filters = {
     ...query,
-    detail: detailToken(history),
     rule: ruleToken(history),
     discrepancy: 'points',
     limit: '100',
     cursor: rewardId(501),
     ...grantDates,
   };
+  const selection = await openFilteredPurchase(filters);
   const { id, triggerEvent, grantedAt, points } = purchaseGrant;
   const row = { ...owner, triggerEvent, grantedAt };
   const matched = { ...row, matchesEvaluation: true, matchesReservationPoints: false };
