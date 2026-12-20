@@ -1,4 +1,10 @@
-import { isoDateTime, organizationIdSchema, userIdSchema } from '@rasta/contracts';
+import {
+  insuranceIssuedEvidenceSchema as issuance,
+  insuranceIssuanceScopeSchema as scope,
+  isoDateTime,
+  organizationIdSchema,
+  userIdSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { moduleSelected, type ProvinceProfileInput } from '../config/province-profile';
 import { createRewardRuleSchema } from './dto';
@@ -7,24 +13,7 @@ import { periodKeyFor } from './rule-engine';
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
 const instant = z.string().check(isoDateTime());
-const kind = z.enum(['NEW_SALE', 'RENEWAL']);
-const scope = z.strictObject({
-  organizationId: organizationIdSchema,
-  issuanceId: identifier,
-  beneficiaryUserId: userIdSchema,
-});
-
-// A minimal owner projection. Neither a recorded policy nor an acknowledgement
-// from a simulation provides evidence of issuance (ADR-061).
-const issuance = scope.extend({
-  kind,
-  status: z.literal('ISSUED'),
-  verified: z.literal(true),
-  simulated: z.literal(false),
-  revokedAt: z.null(),
-  // Match reversal evidence. Date.parse would silently discard finer precision.
-  issuedAt: instant.regex(/^[^.]+(?:\.\d{1,3})?Z$/),
-});
+const kind = issuance.shape.kind;
 
 const fields = createRewardRuleSchema.shape;
 const fixtureRule = z.strictObject({

@@ -1,4 +1,8 @@
-import { isoDateTime, organizationIdSchema, userIdSchema } from '@rasta/contracts';
+import {
+  insuranceIssuanceScopeSchema,
+  insuranceIssuanceEvidenceSchema as evidence,
+  insuranceIssuedEvidenceSchema,
+} from '@rasta/contracts';
 import { assertRolesAdmitted, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
@@ -8,21 +12,16 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 
 type Owner = Pick<Parameters<typeof previewIssuancePoints>[1], 'profile' | 'readIssuance'>;
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
-// Refuse sub-millisecond evidence that Date.parse would silently truncate.
-const instant = z
-  .string()
-  .check(isoDateTime())
-  .regex(/^[^.]+(?:\.\d{1,3})?Z$/);
-export const issuanceReversalScope = z.strictObject({
-  organizationId: organizationIdSchema,
-  issuanceId: identifier,
-  beneficiaryUserId: userIdSchema,
-});
+const instant = insuranceIssuedEvidenceSchema.shape.issuedAt;
+export const issuanceReversalScope = insuranceIssuanceScopeSchema;
 const command = issuanceReversalScope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
 const delivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
-const identity = issuanceReversalScope.extend({
-  kind: z.enum(['NEW_SALE', 'RENEWAL']),
-  issuedAt: instant,
+const identity = insuranceIssuedEvidenceSchema.pick({
+  organizationId: true,
+  issuanceId: true,
+  beneficiaryUserId: true,
+  kind: true,
+  issuedAt: true,
 });
 const award = identity.extend({
   source: z.literal('FIXTURE'),
@@ -41,12 +40,6 @@ const checkpoint = z.strictObject({
     )
     .max(1),
 });
-const confirmed = identity.extend({ verified: z.literal(true), simulated: z.literal(false) });
-const evidence = z.discriminatedUnion('status', [
-  confirmed.extend({ status: z.literal('REVOKED'), revokedAt: instant }),
-  confirmed.extend({ status: z.literal('ISSUED'), revokedAt: z.null() }),
-]);
-
 type Scope = z.infer<typeof issuanceReversalScope>;
 export type ConfirmedRevocation = Readonly<
   Extract<z.infer<typeof evidence>, { status: 'REVOKED' }>
