@@ -15,6 +15,7 @@ import {
   orderSettlementFailed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
+import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
@@ -123,6 +124,7 @@ const orderNotifications = [
   },
   ...orderDisputes,
   ...disputeResolutions,
+  { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
 ];
 
 describe('notification dedupe window', () => {
@@ -756,7 +758,9 @@ describe('notification dispatch transaction', () => {
             organizationId: 'ORG-BUYER',
             userId,
             ruleKey,
-            actionPath: '/orders/' + event.aggregateId,
+            actionPath:
+              (event.aggregateType === 'ReturnRequest' ? '/returns/' : '/orders/') +
+              event.aggregateId,
           }),
         ),
       });
@@ -1251,6 +1255,7 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'return.authorized',
         'return.rejected',
+        'return.received',
         'return.resolved',
       ],
     },
@@ -1275,6 +1280,7 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'return.authorized',
         'return.rejected',
+        'return.received',
         'return.resolved',
       ],
     },

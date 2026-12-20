@@ -16,6 +16,7 @@ import {
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
 import { returnDecisions } from '../../test/return-decisions';
+import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
@@ -316,6 +317,96 @@ describe('DispatcherConsumer.handle', () => {
         );
       },
     );
+
+    it('keeps a partial receipt distinct from authorization and resolution for the same return', async () => {
+      const { consumer, ingest, logger } = setup();
+      const received = returnReceived(buyer, supplier);
+      const { payload } = received;
+      const { returnRequestId, orderId, lines, returnShipmentId } = payload;
+      const authorized = returnDecisions[0].makeEvent(buyer, supplier, orderId);
+      const resolved = returnResolved(buyer, supplier, orderId);
+      const subject = { aggregateId: returnRequestId, streamKey: returnRequestId };
+      await consumer.handle(
+        {
+          ...authorized,
+          ...subject,
+          payload: { ...authorized.payload, returnRequestId, lines },
+        },
+        marketplace,
+      );
+      await consumer.handle(received, marketplace);
+      await consumer.handle({ ...received, eventId: ulid() }, retry);
+      await consumer.handle(
+        {
+          ...resolved,
+          ...subject,
+          payload: { ...resolved.payload, returnRequestId, returnShipmentId, outcomes: [] },
+        },
+        marketplace,
+      );
+      const intents = ingest.mock.calls.map(([intent]) => intent);
+      expect(intents.map(({ ruleKey }) => ruleKey)).toEqual([
+        'return.authorized',
+        'return.received',
+        'return.received',
+        'return.resolved',
+      ]);
+      const intent = intents[1]!;
+      expect(intents[2]!.dedupeKey).toBe(intent.dedupeKey);
+      expect(new Set(intents.map(({ dedupeKey }) => dedupeKey)).size).toBe(3);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        subjectType: 'ReturnRequest',
+        subjectId: returnRequestId,
+        templateKey: 'return.received.in-app',
+        sourceStreamSeq: 4n,
+      });
+      expect(intent.contextData).toEqual({ returnRequestId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
+      expect(notice).toEqual({
+        title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
+        body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
+        actionPath: '/returns/' + returnRequestId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+        [supplier, orderId, returnShipmentId, 'PRIVATE-RETURN-LINE', 'PRIVATE-PRODUCT'],
+        { input: payload },
+      );
+    });
+
+    it('rejects mismatched parties and invalid return receipts before ingest', async () => {
+      const { consumer, ingest, logger } = setup();
+      const received = returnReceived(buyer, supplier);
+      const { payload } = received;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { producer: 'inventory-service' },
+        { aggregateId: 'RET_' + ulid() },
+        { streamKey: payload.orderId },
+        { payload: { ...payload, returnVersion: 6 } },
+        { payload: { ...payload, receivedLines: [] } },
+        {
+          payload: {
+            ...payload,
+            receivedLines: [...payload.receivedLines, ...payload.receivedLines],
+          },
+        },
+        { payload: { ...payload, refund: 'PRIVATE-REFUND' } },
+      ]) {
+        await expect(consumer.handle({ ...received, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [supplier, payload.orderId, 'PRIVATE-REFUND'], {
+        input: { ...payload, refund: 'PRIVATE-REFUND' },
+      });
+    });
 
     it('keys version-six replays by return and reveals only the buyer’s return link', async () => {
       const { consumer, ingest, logger } = setup();

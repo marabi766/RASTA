@@ -9,9 +9,11 @@ import {
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
   returnAuthorizedPayloadSchema,
+  returnReceivedPayloadSchema,
   returnRejectedPayloadSchema,
   returnResolvedPayloadSchema,
   type ReturnAuthorizedPayload,
+  type ReturnReceivedPayload,
   type ReturnRejectedPayload,
   type ReturnResolvedPayload,
   TRANSACTION_TEXT_BOUNDS,
@@ -489,7 +491,7 @@ const orderTemplate = {
   actionPath: '/orders/{{orderId}}',
 } as const;
 
-// ADR-048: a supplier decision and a physical resolution are separate facts per return.
+// ADR-048: the supplier decision, receipt and resolution are separate facts per return.
 const buyerReturnRule = {
   ...buyerOrderRule,
   eventVersion: 1,
@@ -536,6 +538,22 @@ export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
     ...returnTemplate,
     key: 'return.rejected.in-app',
     title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+  },
+};
+
+export const RETURN_RECEIVED_RULE: NotificationRule<ReturnReceivedPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.received',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_RECEIVED,
+  payloadSchema: returnReceivedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'received',
+  template: {
+    ...returnTemplate,
+    key: 'return.received.in-app',
+    title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
+    body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
   },
 };
 
@@ -1085,6 +1103,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
   [RETURN_AUTHORIZED_RULE.eventName, RETURN_AUTHORIZED_RULE as NotificationRule],
   [RETURN_REJECTED_RULE.eventName, RETURN_REJECTED_RULE as NotificationRule],
+  [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
 ]);
 
