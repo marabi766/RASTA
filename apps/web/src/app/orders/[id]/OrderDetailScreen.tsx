@@ -20,10 +20,10 @@ import { contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { utcInstant } from '@/server/instant';
-import { shipmentStatusLabel } from '@/lib/inventory-commands';
+import { CONSIGNEE_PATTERN, shipmentStatusLabel } from '@/lib/inventory-commands';
 import type { OrderShipments } from '@/server/inventory';
 import type { OrderFinance } from '@/server/order-finance';
-import type { OrderReturnRequests } from '@/server/returns';
+import { RETURN_ORDER_ID_PATTERN, type OrderReturnRequests } from '@/server/returns';
 import {
   BRANCH_EXPLANATIONS,
   COMMAND_LABELS,
@@ -35,7 +35,10 @@ import {
 } from '@/lib/order-fields';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
-import type { Order, OrderDetail, ReadResult } from '@/server/orders';
+import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
+import { moduleEnabled, provincePageEnabled } from '@/server/province';
+import type { WebSession } from '@/server/session';
+import { fetchOrder, type Order, type OrderDetail, type ReadResult } from '@/server/orders';
 
 import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
@@ -377,6 +380,60 @@ function WhatNext({
   );
 }
 
+/** The supplier action comes from marketplace. Inventory checks its own operator role. */
+function shipmentOrderEligible(order: Order): boolean {
+  return (
+    RETURN_ORDER_ID_PATTERN.test(order.id) &&
+    CONSIGNEE_PATTERN.test(order.buyerOrganizationId) &&
+    order.buyerOrganizationId !== order.supplierOrganizationId &&
+    order.status === 'CONFIRMED' &&
+    order.availableActions.includes('FULFILL') &&
+    recordedTime(order.confirmedAt) !== null &&
+    order.fulfilledAt === null &&
+    order.receiptConfirmedAt === null &&
+    order.completedAt === null &&
+    order.cancelledAt === null &&
+    order.openDisputeId === null
+  );
+}
+
+/** Bind navigation to the original confirmation without putting buyer data in a URL. */
+export function shipmentOrderTag(order: Order): string {
+  return contextTagFor(
+    webServerEnv().WEB_SESSION_SECRET,
+    JSON.stringify([
+      'shipment-order',
+      order.id,
+      order.supplierOrganizationId,
+      order.buyerOrganizationId,
+      order.confirmedAt,
+    ]),
+  );
+}
+
+/** Resolve both parties afresh at selection, submission and retry. Never trust URL parties. */
+export async function readShipmentOrder(
+  session: WebSession,
+  id: unknown,
+): Promise<OrderDetail | null> {
+  const caller = inventoryCallerOf(session);
+  if (
+    typeof id !== 'string' ||
+    !RETURN_ORDER_ID_PATTERN.test(id) ||
+    !moduleEnabled('parts') ||
+    !provincePageEnabled('/inventory/shipments') ||
+    !mayOperateInventory(caller)
+  )
+    return null;
+
+  const result = await fetchOrder(session, id);
+  return result.kind === 'OK' &&
+    result.data.supplierOrganizationId === caller.organizationId &&
+    shipmentOrderEligible(result.data)
+    ? result.data
+    : null;
+}
+
 // A signed flash proves a past command. The order can already be at a later
 // stage when the buyer visits that URL again.
 const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
@@ -516,6 +573,20 @@ export function OrderDetailScreen({
             این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. تغییر وضعیت محموله، وضعیت سفارش را
             تغییر نمی‌دهد.
           </p>
+          {!isBuyer && shipmentOrderEligible(order) && (
+            <div className="mt-3">
+              <ButtonLink
+                href={contextHref(
+                  contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.supplierOrganizationId),
+                  '/inventory',
+                  { shipmentOrder: order.id, shipmentContext: shipmentOrderTag(order) },
+                )}
+                referrerPolicy="no-referrer"
+              >
+                انتخاب انبار برای ایجاد محموله
+              </ButtonLink>
+            </div>
+          )}
           {!isBuyer && shipments.items.length > 0 && (
             <p className="mt-2 text-sm">
               برای ثبت ارسال یا تحویل، صفحهٔ محموله را باز کنید. گزینه‌های هر محموله به وضعیت آن و

@@ -2,8 +2,12 @@
 
 import { redirect } from 'next/navigation';
 
+import { readShipmentOrder } from '@/app/orders/[id]/OrderDetailScreen';
 import { FLASH_PARAM, REPLAY_FIELD } from '@/lib/form-fields';
 import {
+  CONSIGNEE_FIELD,
+  CONSIGNEE_PATTERN,
+  ORDER_FIELD,
   hasFields,
   inventoryFormValues,
   parseInventoryForm,
@@ -13,6 +17,7 @@ import {
   type InventoryFormValues,
   type InventoryScope,
 } from '@/lib/inventory-commands';
+import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import { mintFlash } from '@/server/flash';
@@ -70,9 +75,36 @@ async function gated(
 
   // On every send under this key — the first and each retry — against the
   // deadline and the binding signed when the form was drawn.
-  const stamp = verifyInventoryStamp(session, form.get(REPLAY_FIELD), scope, submissionId);
-  if (!stamp) return { kind: 'REFUSED', reason: 'REPLAY' };
-  return attempt(session, stamp, submissionId, form);
+  const token = form.get(REPLAY_FIELD);
+  const stamp = verifyInventoryStamp(session, token, scope, submissionId);
+  if (stamp) return attempt(session, stamp, submissionId, form);
+
+  // A prepared shipment can never fall back to a free-form reference, even if
+  // the browser removes the locked fields. Reject duplicate values before parsing.
+  const refused = { kind: 'REFUSED', reason: 'REPLAY' } as const;
+  if (scope.kind !== 'WAREHOUSE') return refused;
+  const [reference, ...otherReferences] = form.getAll(ORDER_FIELD);
+  const [buyer, ...otherBuyers] = form.getAll(CONSIGNEE_FIELD);
+  if (
+    otherReferences.length ||
+    otherBuyers.length ||
+    typeof reference !== 'string' ||
+    !RETURN_ORDER_ID_PATTERN.test(reference) ||
+    typeof buyer !== 'string' ||
+    !CONSIGNEE_PATTERN.test(buyer)
+  )
+    return refused;
+  const prepared = verifyInventoryStamp(
+    session,
+    token,
+    scope,
+    JSON.stringify([submissionId, reference, buyer]),
+  );
+  if (prepared?.command !== 'CREATE_SHIPMENT') return refused;
+  const order = await readShipmentOrder(session, reference);
+  if (!order || order.buyerOrganizationId !== buyer) return { kind: 'REFUSED', reason: 'COMMAND' };
+  if (Date.now() >= prepared.until) return refused;
+  return attempt(session, prepared, submissionId, form);
 }
 
 function targetOf(scope: InventoryScope): string | null {
