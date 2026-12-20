@@ -4,18 +4,30 @@ import { axe } from 'jest-axe';
 import postcss from 'postcss';
 
 import {
+  fetchInsurancePolicies,
+  fetchInsuranceQuotes,
   insuranceComparisonTarget,
   type InspectionSummary,
   type InsurancePolicySummary,
 } from '@/server/asset-records';
+import { readFromGateway } from '@/server/assets';
+import { actingAccessToken } from '@/test/session-token';
 
-import { AssetRecords } from './AssetRecords';
+import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
+jest.mock('@/server/assets', () => ({ readFromGateway: jest.fn() }));
+jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    WEB_SESSION_SECRET: 'test-only'.repeat(5),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
+}));
 
 /**
  * The lists: what a person reads about each policy and inspection, and — the
@@ -2212,6 +2224,116 @@ describe('fixture comparison', () => {
       expect(action).toHaveBeenCalledTimes(1);
     } finally {
       jest.useRealTimers();
+    }
+  });
+
+  it('resumes a lost renewal acknowledgement from its default dossier by status only', async () => {
+    const asset = 'AST_01J00000000000000000000000';
+    const otherAsset = 'AST_01J00000000000000000000001';
+    const resume = /پیگیری وضعیت شبیه‌سازی تمدید/;
+    const reference = 'opaque-status-reference';
+    const terms = {
+      sample: 'sampleA',
+      window: comparison.window,
+      offer: comparison.offers.sampleA,
+    } as const;
+    const action = jest
+      .mocked(submitInsuranceReview)
+      .mockClear()
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        ...terms,
+        confirmation: 'signed-renewal',
+        recoveryReference: reference,
+      })
+      .mockRejectedValueOnce(new Error('lost acknowledgement'))
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+
+    // Keep the same policy, operator and login across dossiers. Only the acting scope changes.
+    async function dossier(
+      organizationId: string,
+      assetId: string,
+      renewalPolicyId?: string,
+    ): Promise<AssetRecordsProps> {
+      const session = {
+        subject: 'USR_1',
+        username: 'manager',
+        organizationId,
+        accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
+        accessTokenExpiresAt: 2_000_000_000,
+        refreshToken: 'test',
+        csrfToken: 'csrf',
+        issuedAt: 1_900_000_000,
+      };
+      jest.mocked(readFromGateway).mockResolvedValueOnce(ok([renewal]));
+      const policies = await fetchInsurancePolicies(session, assetId);
+      if (policies?.kind !== 'OK') throw new Error('Missing fixture policy');
+      const params = renewalPolicyId ? { renewalPolicyId } : {};
+      const selected = insuranceComparisonTarget({ kind: 'valid', params }, policies)?.renewal;
+      if (selected === null) throw new Error('Invalid fixture target');
+      jest
+        .mocked(readFromGateway)
+        .mockResolvedValueOnce(
+          ok(selected ? { ...comparison, ownershipBinding: 'x'.repeat(43) } : comparison),
+        );
+      return {
+        policies,
+        inspections: ok([]),
+        now: NOW,
+        quoteLinks: { ...quoteLinks, assetId },
+        renewal: selected,
+        quotes: await fetchInsuranceQuotes(session, assetId, selected),
+      };
+    }
+
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const original = render(<AssetRecords {...await dossier('ORG_1', asset, renewal.id)} />);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' }));
+      expect(await screen.findByText(/نتیجهٔ شبیه‌سازی مشخص نیست/)).toBeInTheDocument();
+      original.unmount();
+
+      const home = await dossier('ORG_1', asset);
+      const history = render(<AssetRecords {...home} />);
+      const link = screen.getByRole('link', { name: resume });
+      expect(link).toHaveAccessibleName(
+        `پیگیری وضعیت شبیه‌سازی تمدید برای بیمه‌نامهٔ ${renewal.policyNumber}`,
+      );
+      expect(link).toHaveAttribute(
+        'href',
+        `/assets/${asset}?renewalPolicyId=${renewal.id}&ctx=pinned#insurance-quotes`,
+      );
+      const target = new URL((link as HTMLAnchorElement).href).searchParams.get('renewalPolicyId');
+      for (const foreign of [await dossier('ORG_2', asset), await dossier('ORG_1', otherAsset)]) {
+        history.rerender(<AssetRecords {...foreign} />);
+        expect(screen.queryByRole('link', { name: resume })).toBeNull();
+        expect(screen.getByRole('link', { name: /بررسی پیشنهادهای تمدید آزمایشی/ })).toBeVisible();
+      }
+      history.unmount();
+
+      const pinned = render(
+        <AssetRecords {...await dossier('ORG_1', asset, target ?? undefined)} />,
+      );
+      const status = await screen.findByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' });
+      expect(screen.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      expect(action).toHaveBeenCalledTimes(2);
+      fireEvent.click(status);
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
+      ).toBeInTheDocument();
+      expect(action).toHaveBeenCalledTimes(3);
+      expect(action.mock.calls[2]?.slice(0, 2)).toEqual([asset, renewal.id]);
+      expect(Array.from(action.mock.calls[2]![3].entries())).toEqual([
+        [CSRF_FIELD, 'csrf'],
+        [RENEWAL_STATUS_FIELD, reference],
+      ]);
+      pinned.unmount();
+      render(<AssetRecords {...home} />);
+      expect(screen.queryByRole('link', { name: resume })).toBeNull();
+    } finally {
+      jest.useRealTimers();
+      sessionStorage.clear();
     }
   });
 

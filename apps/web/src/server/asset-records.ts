@@ -237,6 +237,7 @@ const policySchema = z
 
 export type InsurancePolicySummary = z.infer<typeof policySchema> & {
   readonly historyAnchor?: string;
+  readonly renewalRecoveryKey?: string;
 };
 
 const policyListSchema = z.array(policySchema).refine((rows) => {
@@ -401,6 +402,21 @@ function insuranceDigest(
 // Navigation only. A fragment cannot confirm a write or authorize a policy read.
 export function policyHistoryAnchor(session: WebSession, assetId: string, id: string): string {
   return `policy-${insuranceDigest('history', session, assetId, id).toString('base64url')}`;
+}
+
+function canReviewInsurance(session: WebSession, assetId: string): boolean {
+  return (
+    assetIdSchema.safeParse(assetId).success &&
+    canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+  );
+}
+
+function insuranceRecoveryKey(
+  session: WebSession,
+  assetId: string,
+  policyId: string | null,
+): string {
+  return insuranceDigest('slot', session, assetId, policyId).toString('base64url');
 }
 
 const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
@@ -587,19 +603,15 @@ export async function fetchInsuranceQuotes(
 
   // A pending status check needs the same tab slot even when no fresh offer can be signed.
   const renewalPolicyId = renewal?.id ?? null;
-  const review: InsuranceReviewForm | undefined =
-    assetIdSchema.safeParse(assetId).success &&
-    canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
-      ? {
-          recoveryKey: insuranceDigest('slot', session, assetId, renewalPolicyId).toString(
-            'base64url',
-          ),
-          assetId,
-          renewalPolicyId,
-          csrfToken: session.csrfToken,
-          tokens: {},
-        }
-      : undefined;
+  const review: InsuranceReviewForm | undefined = canReviewInsurance(session, assetId)
+    ? {
+        recoveryKey: insuranceRecoveryKey(session, assetId, renewalPolicyId),
+        assetId,
+        renewalPolicyId,
+        csrfToken: session.csrfToken,
+        tokens: {},
+      }
+    : undefined;
   if (result.kind !== 'OK') return review ? { ...result, review } : result;
 
   // The binding stays on the server. Only its digest belongs in a signed form.
@@ -871,11 +883,16 @@ export async function fetchInsurancePolicies(
     policyListSchema,
   );
   if (result.kind !== 'OK') return result;
+  const canReview = canReviewInsurance(session, assetId);
+  const now = new Date();
   return {
     ...result,
     data: result.data.map((row) => ({
       ...row,
       historyAnchor: policyHistoryAnchor(session, assetId, row.id),
+      ...(canReview && canPreviewRenewal(row, now)
+        ? { renewalRecoveryKey: insuranceRecoveryKey(session, assetId, row.id) }
+        : {}),
     })),
   };
 }

@@ -37,7 +37,7 @@ import {
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
 import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
-import { InsuranceReview } from './InsuranceReview';
+import { InsuranceReview, RenewalLink } from './InsuranceReview';
 
 /**
  * The machine's insurance policies and technical inspections on `/assets/[id]`
@@ -208,18 +208,17 @@ function renewalLink(
   policy: InsurancePolicySummary,
   quoteLinks: AssetRecordsProps['quoteLinks'],
   now: Date,
+  resumePending = false,
 ): ReactNode {
   if (!quoteLinks || !canPreviewRenewal(policy, now)) return null;
   return (
-    <a
-      className="self-start text-sm font-medium underline underline-offset-4"
-      aria-label={`بررسی پیشنهادهای تمدید آزمایشی برای بیمه‌نامهٔ ${policy.policyNumber}`}
+    <RenewalLink
+      policyNumber={policy.policyNumber}
+      recoveryKey={resumePending ? policy.renewalRecoveryKey : undefined}
       href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
         renewalPolicyId: policy.id,
       })}
-    >
-      بررسی پیشنهادهای تمدید آزمایشی
-    </a>
+    />
   );
 }
 
@@ -340,6 +339,7 @@ function PolicyList({
   now,
   quoteLinks,
   showRenewalDetails,
+  resumePending,
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
@@ -347,6 +347,7 @@ function PolicyList({
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
   showRenewalDetails: boolean;
+  resumePending: boolean;
   rejectedRenewalId: string | undefined;
 }): ReactNode {
   if (policies.length === 0) {
@@ -363,7 +364,8 @@ function PolicyList({
     policy,
     mismatch: policy.verification?.result === 'MISMATCH',
     unavailable: policy.verification?.result === 'UNAVAILABLE',
-    link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now),
+    link:
+      policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now, resumePending),
   }));
   // Keep history intact. DOM order in the ready view also sets keyboard and reading order.
   const ready = rows
@@ -842,6 +844,11 @@ export function AssetRecords({
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
+              resumePending={
+                renewal === undefined &&
+                !!review?.recoveryKey &&
+                (validComparison || !!recoveryOnly)
+              }
               rejectedRenewalId={rejectedRenewalId}
             />
           ) : (
