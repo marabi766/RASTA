@@ -39,7 +39,8 @@ interface Period {
 interface Award {
   readonly bucket: string;
   readonly beneficiaryUserId: string;
-  readonly position: number;
+  readonly beneficiaryPosition: number;
+  readonly tenantPosition: number;
   readonly frozenPoints: number;
   readonly kind: Extract<Preview, { eligible: true }>['kind'];
   readonly issuedAtMs: number;
@@ -51,6 +52,7 @@ const reconciliationPage = historyScope.extend({
   limit: z.number().int().min(1).max(100).prefault(25),
   cursor: issuanceReversalScope.shape.issuanceId.optional(),
 });
+const tenantReconciliationPage = reconciliationPage.omit({ beneficiaryUserId: true });
 
 type ReconciliationItem = { issuanceId: string } & Awaited<
   ReturnType<IssuanceReversalSimulation['reconcile']>
@@ -89,6 +91,7 @@ const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
  * so a replacement handler cannot switch their evidence source (ADR-061). */
 export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
+  private readonly issuanceIdsByOrganization = new Map<string, string[]>();
   private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
   private readonly revokedBeforeAward = new Map<string, string>();
   private readonly ruleTerms = new Map<string, string>();
@@ -141,18 +144,39 @@ export class IssuancePostingFixtureStore {
    * Retry the same page after an outage, including any successes. */
   async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
-    if (!page || !this.canAccess(page.organizationId) || !(asOf instanceof Date)) return null;
+    return page ? this.#reconcilePage(page, asOf) : null;
+  }
+
+  /** Explicit SYSTEM sweep. Missing beneficiary data on reconcile() must never
+   * widen its scope. Only stored awards identify the owners for this page. */
+  async reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
+    const page = tenantReconciliationPage.safeParse(input).data;
+    return page ? this.#reconcilePage(page, asOf) : null;
+  }
+
+  async #reconcilePage(
+    page: z.infer<typeof reconciliationPage> | z.infer<typeof tenantReconciliationPage>,
+    asOf: Date,
+  ): Promise<ReconciliationResult | null> {
+    if (!this.canAccess(page.organizationId) || !(asOf instanceof Date)) return null;
     const cutoff = new Date(asOf.getTime());
     if (!Number.isFinite(cutoff.getTime())) return null;
 
-    const { organizationId, beneficiaryUserId, cursor, limit } = page;
+    const { organizationId, cursor, limit } = page;
     const awards = this.awardsByOrganization.get(organizationId);
-    const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(page)) ?? [];
+    const beneficiary = 'beneficiaryUserId' in page ? page : undefined;
+    const ids = beneficiary
+      ? (this.issuanceIdsByBeneficiary.get(beneficiaryKey(beneficiary)) ?? [])
+      : (this.issuanceIdsByOrganization.get(organizationId) ?? []);
     let start = 0;
     if (cursor !== undefined) {
       const previous = awards?.get(cursor);
-      if (previous?.beneficiaryUserId !== beneficiaryUserId) return null;
-      start = previous.position + 1;
+      if (
+        !previous ||
+        (beneficiary && previous.beneficiaryUserId !== beneficiary.beneficiaryUserId)
+      )
+        return null;
+      start = (beneficiary ? previous.beneficiaryPosition : previous.tenantPosition) + 1;
     }
 
     // Snapshot the bounded range before the first await. Concurrent postings
@@ -161,10 +185,11 @@ export class IssuancePostingFixtureStore {
     const hasMore = start + batch.length < ids.length;
     const items: ReconciliationItem[] = [];
     for (const issuanceId of batch) {
-      const scope = { organizationId, beneficiaryUserId, issuanceId };
-      const reversal = this.reversal(scope);
-      if (!reversal) return null;
-      const result = await reversal.reconcile(scope, cutoff);
+      const award = awards?.get(issuanceId);
+      if (!award || (beneficiary && award.beneficiaryUserId !== beneficiary.beneficiaryUserId))
+        return null;
+      const scope = { organizationId, beneficiaryUserId: award.beneficiaryUserId, issuanceId };
+      const result = await award.reversal.reconcile(scope, cutoff);
       if (!this.canAccess(organizationId)) return null;
       items.push({ issuanceId, ...result });
     }
@@ -296,16 +321,20 @@ export class IssuancePostingFixtureStore {
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
     const key = beneficiaryKey(scope);
     const ids = this.issuanceIdsByBeneficiary.get(key) ?? [];
+    const tenantIds = this.issuanceIdsByOrganization.get(organizationId) ?? [];
     awards.set(issuanceId, {
       bucket,
       beneficiaryUserId,
-      position: ids.length,
+      beneficiaryPosition: ids.length,
+      tenantPosition: tenantIds.length,
       frozenPoints,
       kind,
       issuedAtMs,
       reversal,
     });
     ids.push(issuanceId);
+    tenantIds.push(issuanceId);
+    this.issuanceIdsByOrganization.set(organizationId, tenantIds);
     this.issuanceIdsByBeneficiary.set(key, ids);
     this.awardsByOrganization.set(organizationId, awards);
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
@@ -334,6 +363,10 @@ export class IssuancePostingSimulation {
 
   reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     return this.store.reconcile(input, asOf);
+  }
+
+  reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
+    return this.store.reconcileTenant(input, asOf);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
