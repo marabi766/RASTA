@@ -1,15 +1,29 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
+import { formatMoney } from '@/lib/format';
 import { RETURN_LIST_SIDE_LABELS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
-import { BUYER, ORDER_ID, REQUESTED, RETURN_ID, STRANGER, SUPPLIER } from '@/test/return-fixtures';
+import {
+  AUTHORIZED,
+  BUYER,
+  COMPLETED_ORDER,
+  INSPECTED_SHIPMENT,
+  LINE_A,
+  ORDER_ID,
+  REQUESTED,
+  RETURN_ID,
+  STRANGER,
+  SUPPLIER,
+} from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 
+import SettlementPage from '../settlements/[id]/page';
+import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -18,6 +32,7 @@ jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
 }));
 
@@ -47,7 +62,10 @@ async function visit(
   params: Record<string, string | string[] | undefined>,
 ): Promise<void> {
   jest.mocked(currentSession).mockResolvedValue(session);
-  const page = await ReturnsPage({ searchParams: Promise.resolve(params) });
+  show(await ReturnsPage({ searchParams: Promise.resolve(params) }));
+}
+
+function show(page: React.JSX.Element): void {
   const { children } = page.props as { children: ReactNode };
   cleanup();
   render(<>{children}</>);
@@ -156,4 +174,204 @@ it.each([
   expect(gateway).toHaveBeenCalledTimes(1);
   expect(screen.getByText(/فهرست درخواست‌های بازگشت خوانده نشد/)).toBeInTheDocument();
   expect(document.body.innerHTML).not.toContain('RET_');
+});
+
+describe('resolved return to payer settlement', () => {
+  const payer = {
+    ...buyer,
+    accessToken: actingAccessToken(BUYER, [], {
+      org_ids: [BUYER, SUPPLIER],
+      org_roles: [`${BUYER}:ORGANIZATION_ADMIN`, `${SUPPLIER}:ORGANIZATION_ADMIN`],
+    }),
+  };
+  const payee = { ...payer, organizationId: SUPPLIER };
+  const settlement = {
+    id: 'STL_' + 'B'.repeat(26),
+    transactionId: 'TXN-1',
+    journalId: 'JRN-1',
+    payerOrganizationId: BUYER,
+    payeeOrganizationId: SUPPLIER,
+    currency: 'IRR',
+    grossAmountMinor: COMPLETED_ORDER.totalAmountMinor,
+    commissionAmountMinor: '0',
+    netAmountMinor: COMPLETED_ORDER.totalAmountMinor,
+    settledAt: COMPLETED_ORDER.completedAt,
+  };
+  const order = {
+    ...COMPLETED_ORDER,
+    economicTransactionId: settlement.transactionId,
+    economicSettlementId: settlement.id,
+  };
+  const resolvedAt = '2026-10-12T08:00:00.000Z';
+  const request = {
+    ...AUTHORIZED,
+    status: 'RESOLVED',
+    resolvedAt,
+    returnShipmentId: INSPECTED_SHIPMENT.id,
+  };
+  const shipments = {
+    items: [
+      {
+        ...INSPECTED_SHIPMENT,
+        status: 'RESOLVED',
+        resolvedAt,
+        lines: INSPECTED_SHIPMENT.lines.map((line) => ({ ...line, receivedQuantity: 1 })),
+        dispositions: [{ orderLineId: LINE_A, disposition: 'RESTOCK', quantity: 1 }],
+      },
+    ],
+  };
+  const reversal = {
+    orderId: ORDER_ID,
+    transactionId: settlement.transactionId,
+    settlementId: settlement.id,
+    returnRequestId: RETURN_ID,
+    payerOrganizationId: BUYER,
+    payeeOrganizationId: SUPPLIER,
+    currency: 'IRR',
+    grossAmountMinor: order.totalAmountMinor,
+    simulated: true,
+    outcome: { status: 'APPLIED', grossMinor: '4450000' },
+  };
+  const credit = formatMoney(reversal.outcome.grossMinor);
+  const name = 'مشاهدهٔ تسویهٔ این سفارش';
+
+  function respond(...rows: unknown[]): void {
+    for (const data of rows) gateway.mockResolvedValueOnce({ data, correlationId: 'fixture' });
+  }
+
+  async function detail(session: WebSession): Promise<void> {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    show(
+      await ReturnPage({
+        params: Promise.resolve({ id: RETURN_ID }),
+        searchParams: Promise.resolve({}),
+      }),
+    );
+  }
+
+  async function openLink(): Promise<URL> {
+    respond(request, order, shipments, reversal);
+    await detail(payer);
+    expect(screen.getByText(credit)).toBeInTheDocument();
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name });
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.pathname).toBe(`/settlements/${settlement.id}`);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      returnId: RETURN_ID,
+      ctx: pageContext(payer),
+      lookup: expect.any(String),
+    });
+    // The signed body is readable. Only its expiry belongs in it.
+    const body = url.searchParams.get('lookup')?.split('.')[0] ?? '';
+    expect(JSON.parse(Buffer.from(body, 'base64url').toString())).toEqual({
+      exp: expect.any(Number),
+    });
+    cleanup();
+    return url;
+  }
+
+  function follow(url: URL): Promise<React.JSX.Element> {
+    return SettlementPage({
+      params: Promise.resolve({ id: url.pathname.slice('/settlements/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+  }
+
+  it('rechecks the same simulated partial credit on navigation and refresh', async () => {
+    const url = await openLink();
+    for (let visit = 0; visit < 2; visit += 1) {
+      respond(settlement, request, order, shipments, reversal);
+      show(await follow(url));
+      expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+      expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+      expect(screen.getByText(credit)).toBeInTheDocument();
+      expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
+    }
+    const path = `/v1/settlements/${settlement.id}`;
+    const evidence = [
+      `/v1/returns/${RETURN_ID}`,
+      `/v1/orders/${ORDER_ID}`,
+      `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+      `${path}/returns/${RETURN_ID}`,
+    ];
+    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
+      ...evidence,
+      path,
+      ...evidence,
+      path,
+      ...evidence,
+    ]);
+    for (const [{ credential }] of gateway.mock.calls) {
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${payer.accessToken}`,
+        'x-organization-id': BUYER,
+      });
+    }
+  });
+
+  it('lets the payer inspect a verified pending case without implying a credit', async () => {
+    respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+    await detail(payer);
+    expect(screen.getByRole('link', { name })).toBeInTheDocument();
+    expect(screen.getByText(/در انتظار تصمیم/)).toBeInTheDocument();
+    expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
+    expect(screen.queryByText(credit)).toBeNull();
+  });
+
+  it.each([
+    ['supplier administrator', payee, [request, order, shipments]],
+    ['buyer without settlement access', buyer, [request, order, shipments]],
+    ['unresolved', payer, [AUTHORIZED, order, shipments]],
+    ['missing shipment', payer, [request, order, { items: [] }]],
+    [
+      'credit above the disposed value',
+      payer,
+      [
+        request,
+        order,
+        shipments,
+        { ...reversal, outcome: { status: 'APPLIED', grossMinor: '8900001' } },
+      ],
+    ],
+    [
+      'unconfirmed simulation',
+      payer,
+      [request, order, shipments, { ...reversal, simulated: false }],
+    ],
+    [
+      'wrong settlement',
+      payer,
+      [request, order, shipments, { ...reversal, settlementId: 'STL_' + 'C'.repeat(26) }],
+    ],
+    [
+      'wrong payer',
+      payer,
+      [request, order, shipments, { ...reversal, payerOrganizationId: STRANGER }],
+    ],
+    [
+      'wrong transaction',
+      payer,
+      [request, order, shipments, { ...reversal, transactionId: 'TXN-2' }],
+    ],
+  ] as const)('withholds the link and credit for %s', async (_, session, rows) => {
+    respond(...rows);
+    await detail(session);
+    expect(gateway).toHaveBeenCalledTimes(rows.length);
+    expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(document.body.innerHTML).not.toContain(settlement.id);
+    expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
+    expect(screen.queryByText(credit)).toBeNull();
+  });
+
+  it('rejects replay after switching organizations even with a replacement context', async () => {
+    const url = await openLink();
+    gateway.mockClear();
+    jest.mocked(currentSession).mockResolvedValue(payee);
+    await expect(follow(url)).rejects.toThrow('NEXT_REDIRECT');
+    url.searchParams.set('ctx', pageContext(payee));
+    await expect(follow(url)).rejects.toThrow('NEXT_REDIRECT');
+    expect(gateway).not.toHaveBeenCalled();
+  });
 });

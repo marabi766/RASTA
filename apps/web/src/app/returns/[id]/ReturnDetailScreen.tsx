@@ -2,6 +2,7 @@ import Link from 'next/link';
 
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -46,6 +47,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
+  readonly settlementHref?: string | null;
   readonly result: ReadResult<ReturnRequest>;
   /** Each order line's product name, from the order, when it could be read. */
   readonly productNames: ReadonlyMap<string, string> | null;
@@ -285,15 +287,13 @@ function Goods({
   );
 }
 
-function RefundNotice({ refund }: { refund: ReturnRefund }) {
-  if (refund.status === 'APPLIED') {
-    return (
-      <Alert tone="info" className="mt-3">
-        در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای این
-        بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
-      </Alert>
-    );
-  }
+function RefundNotice({
+  refund,
+  settlementHref,
+}: {
+  refund: ReturnRefund;
+  settlementHref: string | null;
+}): React.JSX.Element {
   const messages = {
     UNLINKED:
       'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است. بازپرداخت به تصمیم جداگانه نیاز دارد.',
@@ -302,14 +302,32 @@ function RefundNotice({ refund }: { refund: ReturnRefund }) {
     UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست. بسته شدن بازگشت کالا به معنی بازگشت وجه نیست.',
   };
   return (
-    <Alert tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-3">
-      {messages[refund.status]}
+    <Alert
+      tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
+      className="mt-3"
+      actions={
+        refund.status !== 'UNVERIFIED' && settlementHref ? (
+          <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
+            مشاهدهٔ تسویهٔ این سفارش
+          </ButtonLink>
+        ) : null
+      }
+    >
+      {refund.status === 'APPLIED' ? (
+        <>
+          در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای این
+          بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+        </>
+      ) : (
+        messages[refund.status]
+      )}
     </Alert>
   );
 }
 
 export function ReturnDetailScreen({
   refund,
+  settlementHref = null,
   result,
   productNames,
   shipments,
@@ -320,7 +338,7 @@ export function ReturnDetailScreen({
   sessionMaxAgeSeconds,
   notice,
   pageHref,
-}: ReturnDetailScreenProps) {
+}: ReturnDetailScreenProps): React.JSX.Element {
   if (result.kind === 'NOT_FOUND') {
     // One sentence for "does not exist" and "not yours": marketplace-service
     // answers 404 for both, and this screen must not tell them apart.
@@ -366,7 +384,9 @@ export function ReturnDetailScreen({
           درخواست بازگشت بازپرداخت نیست: هیچ وضعیتی از آن وجهی جابه‌جا نمی‌کند و بازپرداخت از این
           صفحه ممکن نیست.
         </p>
-        {request.status === 'RESOLVED' && refund ? <RefundNotice refund={refund} /> : null}
+        {request.status === 'RESOLVED' && refund ? (
+          <RefundNotice refund={refund} settlementHref={settlementHref} />
+        ) : null}
         <div className="mt-4">
           <History request={request} />
         </div>
