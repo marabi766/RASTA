@@ -101,6 +101,76 @@ describe('SYSTEM issuance delivery', () => {
   const disabled = { status: 'REFUSED', reason: 'DISABLED' };
   const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
 
+  it('replays the capped award without terms but still requires terms for unseen issuances', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest
+        .fn()
+        .mockReturnValueOnce(fixture)
+        .mockImplementation(() => {
+          throw new Error('private fixture detail');
+        });
+      const { simulate, recreate, readIssuance, simulation } = setup(undefined, resolve);
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+      const deliver = () => recreate().deliverIssuance(key, asOf);
+      await expect(deliver()).resolves.toStrictEqual(partial);
+      readIssuance.mockClear();
+      await expect(deliver()).resolves.toStrictEqual({
+        status: 'REPLAY',
+        frozenPoints: 30,
+        addedPoints: 0,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
+      expect(resolve).toHaveBeenCalledTimes(1);
+
+      const unseen = { ...key, issuanceId: 'test-unseen' };
+      await expect(recreate().deliverIssuance(unseen, asOf)).resolves.toStrictEqual(exhausted);
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(simulation.summary(historyScope)).toStrictEqual({
+        originalPoints: 80n,
+        compensationPoints: 0n,
+        remainingPoints: 80n,
+      });
+    }));
+
+  it('refuses changed evidence, foreign access and revoked awards even without terms', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest.fn().mockReturnValueOnce(fixture).mockReturnValue(null);
+      const { recreate, readIssuance, simulation } = setup(undefined, resolve);
+      const deliver = () => recreate().deliverIssuance(key, asOf);
+      await expect(deliver()).resolves.toStrictEqual(first);
+      await expect(runWithContext(principal(otherTenant), deliver)).resolves.toStrictEqual(refused);
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+      for (const change of [
+        { kind: 'RENEWAL' },
+        { issuedAt: '2026-03-31T23:59:59.001Z' },
+        { beneficiaryUserId: otherUser },
+        { organizationId: otherTenant },
+        { issuanceId: nextIssuance.issuanceId },
+        { verified: false },
+        { simulated: true },
+      ]) {
+        readIssuance.mockResolvedValueOnce({ ...issued, ...change });
+        await expect(deliver()).resolves.toStrictEqual(refused);
+      }
+      expect(resolve).toHaveBeenCalledTimes(1);
+      const foreign = { ...key, organizationId: otherTenant };
+      readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+      await expect(
+        runWithContext(principal(otherTenant), () => recreate().deliverIssuance(foreign, asOf)),
+      ).resolves.toStrictEqual(exhausted);
+      await expect(deliver()).resolves.toStrictEqual(replay);
+
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      // A stale ISSUED response cannot resurrect the compensated award.
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 0,
+        offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -50 }],
+      });
+    }));
+
   it.each(['NEW_SALE', 'RENEWAL'])('recovers %s once across handlers and shares the cap', (kind) =>
     runWithContext(principal(), async () => {
       const terms = { rule: { ...rule, kind }, usage };
