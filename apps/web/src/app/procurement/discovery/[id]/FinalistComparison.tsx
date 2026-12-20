@@ -1,7 +1,7 @@
 'use client';
 
 import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
 import {
   Button,
@@ -75,12 +75,18 @@ export function FinalistComparison({
 }): React.JSX.Element {
   const [firstId, setFirstId] = useState('');
   const [secondId, setSecondId] = useState('');
+  const [differencesOnly, setDifferencesOnly] = useState(false);
+  const filterId = useId();
   const [ceilingInput, setCeilingInput] = useState('');
   const ceiling = parseCeiling(ceilingInput);
   const first = finalists.find((bid) => bid.quotationId === firstId);
   const second = finalists.find((bid) => bid.quotationId === secondId);
   const pair = first && second && first !== second ? [first, second] : undefined;
   const columns = pair ?? finalists;
+  const filterAnswers = columns.length === 2 && differencesOnly;
+  const visibleCriteria = filterAnswers
+    ? criteria.filter(({ code }) => columns[0].answers[code] !== columns[1].answers[code])
+    : criteria;
   const title = pair ? 'مقایسه دو پیشنهاد' : 'مقایسه پیشنهادهای رتبه‌دار';
   const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
 
@@ -98,7 +104,11 @@ export function FinalistComparison({
             className={controlClassName}
             autoComplete="off"
             value={value}
-            onChange={(event) => change(event.currentTarget.value)}
+            onChange={(event) => {
+              const id = event.currentTarget.value;
+              change(id);
+              if (!id) setDifferencesOnly(false);
+            }}
           >
             <option value="">انتخاب پیشنهاد</option>
             {finalists.map(({ quotationId, rank }) => (
@@ -126,6 +136,7 @@ export function FinalistComparison({
             onClick={() => {
               setFirstId('');
               setSecondId('');
+              setDifferencesOnly(false);
             }}
           >
             نمایش همه پیشنهادهای رتبه‌دار
@@ -153,8 +164,24 @@ export function FinalistComparison({
           />
         )}
       </Field>
+      {columns.length === 2 && (
+        <label htmlFor={filterId} className="flex items-center gap-2 self-start">
+          <input
+            id={filterId}
+            aria-labelledby={`${filterId}-text`}
+            type="checkbox"
+            autoComplete="off"
+            checked={differencesOnly}
+            onChange={(event) => setDifferencesOnly(event.currentTarget.checked)}
+          />
+          <span id={`${filterId}-text`}>فقط معیارهایی را نشان بده که پاسخ‌های متفاوت دارند</span>
+        </label>
+      )}
       <div role="status">
         {columns.length === 2 && <TotalDifference first={columns[0]} second={columns[1]} />}
+        {filterAnswers && visibleCriteria.length === 0 && (
+          <p>پاسخ‌های دو پیشنهاد به همه معیارها یکسان است.</p>
+        )}
       </div>
       <TableScroll label={title}>
         <table className="w-full text-start text-sm">
@@ -216,7 +243,7 @@ export function FinalistComparison({
                 ))}
               </tr>
             )}
-            {criteria.map(({ code, label }) => (
+            {visibleCriteria.map(({ code, label }) => (
               <tr key={code} className="border-t border-border align-top">
                 <th scope="row" className={rowHeader}>
                   <IsolatedText>{label}</IsolatedText>
