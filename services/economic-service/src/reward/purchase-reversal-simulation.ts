@@ -10,7 +10,11 @@ import type { Prisma } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
+import {
+  readAppliedPurchaseReversalCases,
+  readPurchaseReversalCase,
+  readPurchaseReversalGrants,
+} from './purchase-reversal';
 
 const scopeSchema = z.strictObject({
   organizationId: organizationIdSchema,
@@ -172,11 +176,31 @@ export class PurchaseReversalSimulation {
     });
   }
 
+  /** One applied sibling is enough to locate a missed delivery. Its ID is only
+   * a hint: the event path still verifies the exact case and aggregate coverage. */
+  async reconcile(scope: Scope): Promise<number | null> {
+    if (!this.permits(scope)) return null;
+    const { organizationId, orderId, settlementId } = this.purchase;
+    try {
+      const cases = await readAppliedPurchaseReversalCases(
+        this.db,
+        organizationId,
+        orderId,
+        settlementId,
+        { limit: 1 },
+      );
+      const reversalId = cases?.items[0]?.reversalId;
+      return reversalId ? this.simulate(this.purchase, reversalId) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Newly compensated grant count, zero for verified replay, null if unresolved. */
   async simulate(scope: Scope, reversalId: string): Promise<number | null> {
     if (!this.permits(scope)) return null;
     try {
-      if (!(await this.confirmed(reversalId))) return null;
+      if (!(await this.confirmed(reversalId)) || !this.permits(this.purchase)) return null;
     } catch {
       return null;
     }

@@ -191,6 +191,138 @@ describe('isolated purchase posting simulation', () => {
     evaluation: null,
   };
 
+  it('bounds recovery to one buyer’s postings and rejects foreign or unposted cursors before reads', () =>
+    runWithContext(principal, async () => {
+      const other = { ...second, userId: 'USR-TEST-OTHER' };
+      const suppressed = { ...first, orderId: 'ORD_00000000000000000000000004' };
+      const query = jest.fn().mockResolvedValue([]);
+      const store = new PurchasePostingFixtureStore({ $queryRaw: query });
+      const handler = () =>
+        new PurchasePostingSimulation(
+          (scope) => reserve(scope, 15n),
+          (purchase) =>
+            purchase.orderId === suppressed.orderId ? reversed(purchase) : clear(purchase),
+          store,
+        );
+      const page = { organizationId, userId, limit: 1 };
+      expect(await handler().reconcile(page)).toEqual({ items: [] });
+      expect(await handler().simulate(third)).toBe(5);
+      expect(await handler().simulate(third)).toBe(0);
+      expect(await handler().simulate(other)).toBe(5);
+      expect(await handler().simulate(suppressed)).toBe(0);
+      expect(await handler().simulate(first)).toBe(5);
+      for (const change of [
+        { organizationId: supplier },
+        { limit: 0 },
+        { limit: 101 },
+        { limit: 1.5 },
+        { cursor: other.orderId },
+        { cursor: suppressed.orderId },
+        { cursor: 'invalid' },
+        { settlementId: applied.settlementId },
+      ]) {
+        expect(await handler().reconcile({ ...page, ...change })).toBeNull();
+      }
+      for (const caller of [
+        { ...principal, roles: [] },
+        { ...principal, callerService: 'marketplace-service' },
+        { ...principal, organizationId: supplier },
+      ]) {
+        await runWithContext(caller, async () => {
+          expect(await handler().reconcile(page)).toBeNull();
+        });
+      }
+      expect(query).not.toHaveBeenCalled();
+      expect(await handler().reconcile(page)).toEqual({
+        items: [{ orderId: third.orderId, compensatedGrants: null }],
+        nextCursor: third.orderId,
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(await handler().reconcile({ ...page, cursor: third.orderId })).toEqual({
+        items: [{ orderId: first.orderId, compensatedGrants: null }],
+      });
+      expect(query).toHaveBeenCalledTimes(2);
+      for (const [index, order] of [third, first].entries()) {
+        expect(query.mock.calls[index][1].values).toEqual(
+          expect.arrayContaining([
+            organizationId,
+            order.orderId,
+            order.orderId.replace('ORD', 'STL'),
+          ]),
+        );
+      }
+      expect(await handler().reconcile({ ...page, cursor: first.orderId })).toEqual({ items: [] });
+    }));
+
+  it('recovers missed deliveries across an outage and races event replay without financial writes', () =>
+    runWithContext(principal, async () => {
+      const bonus = { id: `RWR_${'2'.repeat(26)}`, used: 9n };
+      const frozen = await reserve(first, 15n, true, [bonus]);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const db = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
+      const store = new PurchasePostingFixtureStore(db);
+      const read = jest
+        .fn()
+        .mockResolvedValueOnce(frozen)
+        .mockResolvedValueOnce(await reserve(second, 15n));
+      const handler = () => new PurchasePostingSimulation(read, clear, store);
+      expect(await handler().simulate(first)).toBe(16);
+      expect(await handler().simulate(second)).toBe(5);
+      const grants = handler().reversal(purchase)?.postedGrants(purchase);
+      if (!grants) throw new Error('Expected posted grants');
+      const full = {
+        ...beforePosting,
+        grants: grants.map((grant) => ({ ...grant, userId })),
+        evaluation: {
+          userId,
+          rules: frozen.details.map(({ ruleId, points }) => ({ ruleId, reservedPoints: points })),
+        },
+      };
+      const discover = [
+        { reversalId: caseId, grossMinor: 100n, commissionMinor: 1n, netMinor: 99n },
+      ];
+      const recover = () => handler().reconcile({ organizationId, userId });
+      db.$queryRaw.mockRejectedValueOnce(new Error('reader unavailable')).mockResolvedValueOnce([]);
+      const unresolved = {
+        items: [first, second].map(({ orderId }) => ({ orderId, compensatedGrants: null })),
+      };
+      expect(await recover()).toEqual(unresolved);
+      expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(handler().statement(purchase)?.netPoints).toBe(16n);
+
+      db.$queryRaw.mockImplementation(
+        async (sql: TemplateStringsArray, query: { values: unknown[] }) => {
+          if (!query.values.includes(organizationId) || query.values.includes(second.orderId))
+            return [];
+          if (query.values.includes(caseId)) return [applied];
+          return sql.join('').includes('jsonb_agg') ? [full] : discover;
+        },
+      );
+      const [recovery, event, retry] = await Promise.all([
+        recover(),
+        handler().compensate(organizationId, caseId),
+        recover(),
+      ]);
+      expect(
+        [recovery?.items[0]?.compensatedGrants, event, retry?.items[0]?.compensatedGrants].sort(),
+      ).toEqual([0, 0, 2]);
+      const replay = {
+        items: [{ orderId: first.orderId, compensatedGrants: 0 }, unresolved.items[1]],
+      };
+      expect(await recover()).toEqual(replay);
+      expect(handler().statement(purchase)?.lines).toEqual(
+        grants.map(({ id, ruleId, points }) => ({
+          grantId: id,
+          ruleId,
+          awardedPoints: BigInt(points),
+          compensationPoints: -BigInt(points),
+          netPoints: 0n,
+        })),
+      );
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
   it('retains a verified case across duplicate delivery and stale clearance in this tenant only', () =>
     runWithContext(principal, async () => {
       const frozen = await reserve(first, 15n);
