@@ -67,6 +67,7 @@ import { ContextField } from '@/app/ContextField';
  */
 
 export interface WalletScreenProps {
+  readonly showReconciliation?: boolean;
   readonly wallet: ReadResult<Wallet>;
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
@@ -304,6 +305,7 @@ function TransactionRows({
 }
 
 export function WalletScreen({
+  showReconciliation,
   wallet,
   holds,
   transactions,
@@ -320,7 +322,17 @@ export function WalletScreen({
 
   return (
     <>
-      <PageHeader title="کیف پول و تراکنش" description="موجودی سازمان فعال شما و تاریخچهٔ آن." />
+      <PageHeader
+        title="کیف پول و تراکنش"
+        description="موجودی سازمان فعال شما و تاریخچهٔ آن."
+        actions={
+          showReconciliation ? (
+            <ButtonLink tone="secondary" href="/wallet/reconciliation">
+              صف رسیدگی به بازپرداخت‌ها
+            </ButtonLink>
+          ) : undefined
+        }
+      />
       {/* Over the balances and the history too, whichever of them read (Q-14): «حالت نمایشی», or
           that the provider is unknown — never an unlabelled balance. */}
       <DemoModeNotice mode={demoModeOf(provider)} />
