@@ -1,7 +1,7 @@
 'use client';
 
 import { unstable_rethrow } from 'next/navigation';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
@@ -23,6 +23,66 @@ function points(value: string): string {
 }
 
 type HistoryItem = Extract<PurchaseHistoryResult, { kind: 'page' }>['items'][number];
+type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
+
+const fields = [
+  ['originalPoints', 'امتیاز اولیه'],
+  ['compensationPoints', 'اصلاح امتیاز'],
+  ['netPoints', 'امتیاز خالص'],
+] as const;
+
+function StatementPoints({
+  totals,
+  previous,
+}: {
+  totals: Totals;
+  previous: Totals | null;
+}): React.JSX.Element {
+  const heading = useId();
+  const changes =
+    previous &&
+    fields.map(([field, label]) => ({
+      label,
+      change: BigInt(totals[field]) - BigInt(previous[field]),
+    }));
+  return (
+    <>
+      <dl aria-label="امتیازهای فعلی سفارش" className="grid gap-2 tabular-nums sm:grid-cols-3">
+        {fields.map(([field, label]) => (
+          <div key={field}>
+            <dt>{label}</dt>
+            <dd className={field === 'netPoints' ? 'font-bold' : undefined}>
+              <bdi dir="ltr">{points(totals[field])}</bdi>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {changes && (
+        <div className="mt-2 space-y-1">
+          <p id={heading} className="font-bold">
+            تغییر امتیازها از آخرین دریافت موفق
+          </p>
+          {changes.every(({ change }) => change === 0n) && (
+            <p>امتیازهای این سفارش تغییری نکرده‌اند.</p>
+          )}
+          <dl aria-labelledby={heading} className="grid gap-2 tabular-nums sm:grid-cols-3">
+            {changes.map(({ label, change }) => (
+              <div key={label}>
+                <dt className="text-content-muted">{label}</dt>
+                <dd>
+                  <bdi dir="ltr">
+                    {change > 0n ? '+' : ''}
+                    {points(String(change))}
+                  </bdi>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+    </>
+  );
+}
 
 function HistoryRow({
   item,
@@ -39,8 +99,11 @@ function HistoryRow({
     kind: 'found',
     totals: item,
   });
+  const [previous, setPrevious] = useState<Totals | null>(null);
 
   async function update(): Promise<void> {
+    // The initial row is the first successful read. Retries keep the last successful totals.
+    if (statement !== 'loading' && statement.kind === 'found') setPrevious(statement.totals);
     setStatement('loading');
     setStatement(await refresh(item.refreshRef));
   }
@@ -58,22 +121,7 @@ function HistoryRow({
         {statement === 'loading' ? (
           'در حال دریافت صورت‌حساب…'
         ) : statement.kind === 'found' ? (
-          <dl className="grid gap-2 tabular-nums sm:grid-cols-3">
-            <div>
-              <dt>امتیاز اولیه</dt>
-              <dd>{points(statement.totals.originalPoints)}</dd>
-            </div>
-            <div>
-              <dt>اصلاح امتیاز</dt>
-              <dd>
-                <bdi dir="ltr">{points(statement.totals.compensationPoints)}</bdi>
-              </dd>
-            </div>
-            <div>
-              <dt>امتیاز خالص</dt>
-              <dd className="font-bold">{points(statement.totals.netPoints)}</dd>
-            </div>
-          </dl>
+          <StatementPoints totals={statement.totals} previous={previous} />
         ) : statement.kind === 'missing' ? (
           'صورت‌حساب آزمایشی این سفارش پیدا نشد.'
         ) : (

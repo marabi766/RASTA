@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { currentSession, missingSessionReason } from '@/server/current-session';
@@ -231,6 +231,7 @@ it.each([
 });
 
 const refresh = 'به‌روزرسانی صورت‌حساب';
+const comparison = 'تغییر امتیازها از آخرین دریافت موفق';
 const otherId = 'ORD_' + '2'.repeat(20) + orderId.slice(-6);
 const sameSuffix = {
   ...first,
@@ -241,12 +242,24 @@ const sameSuffix = {
   nextCursor: otherId,
 };
 
+function expectChanges(row: HTMLElement, expected: [string, string, string]): void {
+  const changes = within(within(row).getByLabelText(comparison));
+  expect(changes.getAllByRole('term').map((term) => term.textContent)).toEqual([
+    'امتیاز اولیه',
+    'اصلاح امتیاز',
+    'امتیاز خالص',
+  ]);
+  expect(changes.getAllByRole('definition').map((value) => value.textContent)).toEqual(expected);
+}
+
 it('reads just the selected order across later reversals even with identical masked suffixes', async () => {
   await showFirst(sameSuffix);
   expect(screen.getAllByText('111111')).toHaveLength(2);
-  for (const [compensationPoints, netPoints, expected] of [
-    ['-10', '40', '−۱۰'],
-    ['-50', '0', '−۵۰'],
+  const rows = screen.getAllByRole('listitem');
+  expect(screen.queryByLabelText(comparison)).toBeNull();
+  for (const [compensationPoints, netPoints, expected, difference] of [
+    ['-10', '40', '−۱۰', '−۹'],
+    ['-50', '0', '−۵۰', '−۴۰'],
   ] as const) {
     reply({
       source: 'FIXTURE',
@@ -258,9 +271,12 @@ it('reads just the selected order across later reversals even with identical mas
     expect(screen.getByText(more)).toBeDisabled();
     expect(screen.queryByText('۵۰')).toBeNull();
     expect(await screen.findByText(expected)).toBeInTheDocument();
+    expectChanges(rows[1]!, ['۰', difference, difference]);
+    expect(within(rows[0]!).queryByLabelText(comparison)).toBeNull();
     expect(screen.getByText('−۴')).toBeInTheDocument();
   }
-  expect(screen.getByText('۰')).toBeInTheDocument();
+  const totals = within(rows[1]!).getByLabelText('امتیازهای فعلی سفارش');
+  expect(within(totals).getByText('۰')).toBeInTheDocument();
   expect(screen.queryByText('۴۰')).toBeNull();
   expect(gateway).toHaveBeenCalledTimes(3);
   for (const [call] of gateway.mock.calls.slice(1)) {
@@ -276,25 +292,57 @@ it('reads just the selected order across later reversals even with identical mas
   for (const id of [orderId, otherId]) expect(document.body.innerHTML).not.toContain(id);
 });
 
+it('keeps exact signed changes through a failed read and resets them on unchanged replay', async () => {
+  await showFirst();
+  const row = screen.getByRole('listitem');
+  const statement = {
+    originalPoints: '9007199254740998',
+    compensationPoints: '-9007199254740997',
+    netPoints: '1',
+  };
+  reply({ source: 'FIXTURE', statement });
+  fireEvent.click(screen.getByText(refresh));
+  await screen.findByText('−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷');
+  expectChanges(row, ['+۱', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۲']);
+
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getByText(refresh));
+  const retry = await screen.findByText('تلاش دوباره');
+  expect(screen.queryByRole('definition')).toBeNull();
+  reply({ source: 'FIXTURE', statement });
+  fireEvent.click(retry);
+  await screen.findByText('امتیازهای این سفارش تغییری نکرده‌اند.');
+  expectChanges(row, ['۰', '۰', '۰']);
+});
+
 it.each([
   [401, 'UNAUTHENTICATED'],
   [403, 'FORBIDDEN'],
 ] as const)('clears every row on a denied retry (%i)', async (status, code) => {
   await showFirst(sameSuffix);
+  reply({
+    source: 'FIXTURE',
+    statement: { originalPoints: '50', compensationPoints: '-10', netPoints: '40' },
+  });
+  fireEvent.click(screen.getAllByText(refresh)[1]!);
+  await screen.findByText('۴۰');
+  expectChanges(screen.getAllByRole('listitem')[1]!, ['۰', '−۹', '−۹']);
   gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
   fireEvent.click(screen.getAllByText(refresh)[0]!);
   const retry = await screen.findByText('تلاش دوباره');
   expect(screen.queryByText('−۴')).toBeNull();
-  expect(screen.getByText('۴۹')).toBeInTheDocument();
+  expect(screen.getByText('۴۰')).toBeInTheDocument();
   gateway.mockRejectedValueOnce(
     new GatewayRequestError(status, 'test', { code, message: orderId }),
   );
   fireEvent.click(retry);
   expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
   expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.queryByLabelText(comparison)).toBeNull();
+  expect(screen.queryByText('۴۰')).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
   expect(document.body.innerHTML).not.toContain(orderId);
-  expect(gateway.mock.calls.slice(1).map(([call]) => [call.path, call.body])).toEqual(
+  expect(gateway.mock.calls.slice(2).map(([call]) => [call.path, call.body])).toEqual(
     Array(2).fill(['/v1/rewards/me/purchase/statement', { orderId }]),
   );
 });
