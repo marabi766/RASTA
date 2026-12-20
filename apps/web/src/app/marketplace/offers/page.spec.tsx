@@ -95,6 +95,64 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+it('summarizes the displayed offers by translated status with Persian counts', async () => {
+  const secondDraft = { ...draft, id: 'OFR_SECOND_DRAFT' };
+  const withdrawn = { ...draft, id: 'OFR_WITHDRAWN', status: 'WITHDRAWN' };
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(
+      response({ items: [draft, published, suspended, withdrawn, secondDraft], nextCursor: null }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const { html } = await renderPage();
+  expect(html).toContain('aria-labelledby="offer-status-summary" dir="rtl"');
+  expect(html).toContain('وضعیت پیشنهادهای همین صفحه');
+  for (const [label, status] of [
+    ['پیش‌نویس، ۲ پیشنهاد', 'DRAFT'],
+    ['منتشرشده، ۱ پیشنهاد', 'PUBLISHED'],
+    ['تعلیق‌شده، ۱ پیشنهاد', 'SUSPENDED'],
+    ['پس‌گرفته‌شده، ۱ پیشنهاد', 'WITHDRAWN'],
+  ] as const) {
+    expect(linkParams(html, label)).toEqual(boundQuery(session, { status }));
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('summarizes only the current filtered page and keeps search and product when filtering', async () => {
+  const query = { status: 'SUSPENDED', offerQ: 'PAD', productId: suspended.productId };
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [suspended], nextCursor: suspended.id }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const { html } = await renderPage(session, boundQuery(session, { ...query, cursor: draft.id }));
+  expect(linkParams(html, 'تعلیق‌شده، ۱ پیشنهاد')).toEqual(boundQuery(session, query));
+  expect(html).not.toMatch(/(?:پیش‌نویس|منتشرشده|پس‌گرفته‌شده)، [۰-۹]+ پیشنهاد/);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ['empty', { items: [], nextCursor: null }, 200, 2],
+  ['failed', {}, 503, 1],
+  ['duplicate', { items: [draft, draft], nextCursor: null }, 200, 1],
+  [
+    'cross-tenant',
+    { items: [{ ...draft, supplierOrganizationId: 'ORG_B' }], nextCursor: null },
+    200,
+    1,
+  ],
+])('omits the status summary for a %s list', async (_label, body, status, calls) => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response(body, status))
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const { html } = await renderPage();
+  expect(html).not.toContain('offer-status-summary');
+  expect(fetch).toHaveBeenCalledTimes(calls);
+});
+
 it('reads offers and disclosure afresh for each pin, including when the token is active elsewhere', async () => {
   const requests = jest
     .mocked(fetch)
