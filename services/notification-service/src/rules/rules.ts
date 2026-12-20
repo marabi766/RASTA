@@ -7,6 +7,7 @@ import {
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
+  referenceId,
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
   returnAuthorizedPayloadSchema,
@@ -172,11 +173,19 @@ const insuranceExpiredPayload = z.object({
   validTo: recordedDateSchema,
 });
 
-const insuranceClaim = z.object({
+const claimIdentity = z.object({
   assetId: assetIdSchema,
   organizationId: organizationIdSchema,
   claimId: prefixedIdSchema(ID_PREFIXES.insuranceClaim),
+});
+
+const insuranceClaim = claimIdentity.extend({
   policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
+});
+
+const insuranceClaimDocumentAttachedPayload = claimIdentity.extend({
+  documentId: referenceId().min(1).max(64),
+  attachedBy: referenceId().min(1),
 });
 
 const claimAmountMinor = z
@@ -349,10 +358,10 @@ const claimRule = {
   eventVersion: 1,
   subjectProducer: 'asset-service',
   topic: SOURCE_TOPICS.insurance,
-  organizationId: (payload: z.infer<typeof insuranceClaim>) => payload.organizationId,
+  organizationId: (payload: z.infer<typeof claimIdentity>) => payload.organizationId,
   subjectType: 'InsuranceClaim',
-  subjectId: (payload: z.infer<typeof insuranceClaim>) => payload.claimId,
-  sourceIdentity: ({ claimId }: z.infer<typeof insuranceClaim>) => ({
+  subjectId: (payload: z.infer<typeof claimIdentity>) => payload.claimId,
+  sourceIdentity: ({ claimId }: z.infer<typeof claimIdentity>) => ({
     aggregateId: claimId,
     streamKey: claimId,
     requireSequence: true,
@@ -380,6 +389,26 @@ export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
     version: TEMPLATE_CATALOGUE_VERSION,
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+    requiredVariables: ['assetId'],
+    actionPath: CLAIM_ACTION_PATH,
+  },
+};
+
+export const INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimDocumentAttachedPayload>
+> = {
+  ...claimRule,
+  ruleKey: 'insurance.claim-document-attached',
+  eventName: 'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
+  payloadSchema: insuranceClaimDocumentAttachedPayload,
+  // A claim can receive many documents. Keep the opaque reference out of the bucket.
+  dedupeBucket: ({ documentId }) => createHash('sha256').update(documentId).digest('hex'),
+  contextAllowlist: ['assetId'],
+  template: {
+    key: 'insurance.claim-document-attached.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'مدرک تازه‌ای به پروندهٔ خسارت افزوده شد.',
     requiredVariables: ['assetId'],
     actionPath: CLAIM_ACTION_PATH,
   },
@@ -1408,6 +1437,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
+  [
+    INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE.eventName,
+    INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE as NotificationRule,
+  ],
   [
     INSURANCE_CLAIM_REVIEW_STARTED_RULE.eventName,
     INSURANCE_CLAIM_REVIEW_STARTED_RULE as NotificationRule,

@@ -9,6 +9,7 @@ import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
   INSURANCE_CLAIM_OPENED_RULE,
+  INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE,
   INSURANCE_CLAIM_REVIEW_STARTED_RULE,
   INSURANCE_CLAIM_DECIDED_RULE,
   INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE,
@@ -79,6 +80,7 @@ const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
   INSURANCE_CLAIM_OPENED_RULE,
+  INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE,
   INSURANCE_CLAIM_REVIEW_STARTED_RULE,
   INSURANCE_CLAIM_DECIDED_RULE,
   INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE,
@@ -206,6 +208,7 @@ describe('rule catalogue', () => {
     expect([...RULES_BY_EVENT.keys()].sort()).toEqual([
       'INSPECTION_EXPIRING',
       'INSURANCE_CLAIM_DECIDED',
+      'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
       'INSURANCE_CLAIM_OPENED',
       'INSURANCE_CLAIM_REVIEW_STARTED',
       'INSURANCE_CLAIM_SETTLEMENT_RECORDED',
@@ -278,6 +281,7 @@ describe('rule catalogue', () => {
         'INSURANCE_EXPIRING',
         'INSURANCE_EXPIRED',
         'INSURANCE_CLAIM_OPENED',
+        'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
         'INSURANCE_CLAIM_REVIEW_STARTED',
         'INSURANCE_CLAIM_DECIDED',
         'INSURANCE_CLAIM_SETTLEMENT_RECORDED',
@@ -749,6 +753,11 @@ describe('the producers still declare the fields the catalogue reads', () => {
   it('INSURANCE_CLAIM_OPENED', () => {
     const upstream = fieldsOf(assetEvents, 'insuranceClaimOpenedPayload');
     for (const key of declaredKeys(INSURANCE_CLAIM_OPENED_RULE)) expect(upstream).toContain(key);
+  });
+
+  it('INSURANCE_CLAIM_DOCUMENT_ATTACHED', () => {
+    const upstream = fieldsOf(assetEvents, 'insuranceClaimDocumentAttachedPayload');
+    expect(declaredKeys(INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE).sort()).toEqual(upstream.sort());
   });
 
   it('INSURANCE_CLAIM_REVIEW_STARTED', () => {

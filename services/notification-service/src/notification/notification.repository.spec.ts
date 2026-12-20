@@ -697,9 +697,10 @@ describe('notification dispatch transaction', () => {
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const inbox = jest.fn(table('inAppNotification').createMany);
     const deliveries = jest.fn(table('notificationDelivery').createMany);
+    const findPreferences = jest.fn(async () => preferences);
     const tx = {
       notificationIntent: { updateMany },
-      notificationPreference: { findMany: async () => preferences },
+      notificationPreference: { findMany: findPreferences },
       notificationQuietHours: { findMany: async () => [] },
       recipientResolution: table('recipientResolution'),
       notificationDelivery: { createMany: deliveries },
@@ -756,6 +757,7 @@ describe('notification dispatch transaction', () => {
       resolve,
       recipients,
       preferences,
+      findPreferences,
       intent,
       updateMany,
       transaction,
@@ -785,6 +787,14 @@ describe('notification dispatch transaction', () => {
         },
       );
       await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({ organizationId: event.tenantId, fresh: true }),
+      );
+      expect(h.findPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { organizationId: event.tenantId, userId: { in: ['one', 'two', 'three'] } },
+        }),
+      );
       expect(h.inbox).toHaveBeenCalledTimes(1);
       expect(h.inbox).toHaveBeenCalledWith({
         data: ['one', 'two'].map((userId) =>
@@ -1364,6 +1374,7 @@ describe('provincial notification claims', () => {
         'insurance.expiring',
         'insurance.expired',
         'insurance.claim-opened',
+        'insurance.claim-document-attached',
         'insurance.claim-review-started',
         'insurance.claim-decided',
         'insurance.claim-settlement-recorded',
