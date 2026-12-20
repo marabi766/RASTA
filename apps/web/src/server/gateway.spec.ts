@@ -908,6 +908,26 @@ describe('a success with no body', () => {
   const noBody = (status: number, headers: Record<string, string> = {}) =>
     (async () => new Response(null, { status, headers })) as unknown as typeof fetch;
 
+  it.each([200, 201, 202, 204])(
+    'checks the RFQ receipt status %i at the gateway',
+    async (status) => {
+      const response = callGatewayWrite({
+        baseUrl: GATEWAY,
+        path: '/v1/rfqs/RFQ-1/purchase-order/receipt',
+        method: 'POST',
+        credential: CREDENTIAL,
+        body: {},
+        fetchImpl: async () =>
+          status === 204
+            ? new Response(null, { status })
+            : Response.json({ approvalId: 'approval' }, { status }),
+      });
+      if (status === 200)
+        await expect(response).resolves.toMatchObject({ data: { approvalId: 'approval' } });
+      else await expect(response).rejects.toMatchObject({ reason: 'RECEIPT_MISMATCH' });
+    },
+  );
+
   it('reads a 204 as a success carrying nothing', async () => {
     const response = await callGatewayWrite({
       baseUrl: GATEWAY,

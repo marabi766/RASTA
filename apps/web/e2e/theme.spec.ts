@@ -330,8 +330,13 @@ test.describe('the theme across an account change in a retained document', () =>
 
   /** Follow a Link that stays on a page with the shell: a soft navigation. */
   async function followLink(page: Page) {
-    await page.getByRole('navigation', { name: 'سمت سفارش' }).getByRole('link').last().click();
-    await expect(page).toHaveURL(/\/orders\?/);
+    const link = page.getByRole('navigation', { name: 'سمت سفارش' }).getByRole('link').last();
+    const href = await link.getAttribute('href');
+    expect(href).toMatch(/^\/orders\?/);
+    // Wait for this exact client navigation, including the order role and context.
+    const destination = new URL(href!, page.url()).href;
+    await Promise.all([page.waitForURL(destination, { timeout: 15000 }), link.click()]);
+    await expect(page).toHaveURL(destination);
     // Still the document that was there before: nothing was reloaded.
     expect(await page.evaluate(() => (window as unknown as { __doc?: string }).__doc)).toBe(
       'same-document',

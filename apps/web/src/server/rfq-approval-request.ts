@@ -4,7 +4,6 @@ import { plainText, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
-import { credentialFetch } from './credential-fetch';
 import { verifyCsrf } from './csrf';
 import { pageContext } from './page-context';
 import { tokenPerson } from './realm-roles';
@@ -32,7 +31,6 @@ export type ApprovalReceiptState =
 
 const CONFIRMATION_SECONDS = 5 * 60;
 const ACCEPTED = 202;
-const RECEIPT_OK = 200;
 const binding = z.strictObject({
   submissionId: z.string(),
   terms: z.string(),
@@ -147,22 +145,16 @@ export async function lookupRfqApprovalReceipt(
   const selection = frozenSelection(session, form);
   if (!selection) return unavailable;
   const { rfqId, proof, body } = selection;
-  let found = false;
   const result = await writeThroughGateway(session, {
     path: `/v1/rfqs/${encodeURIComponent(rfqId)}/purchase-order/receipt`,
     submissionId: proof.submissionId,
     body,
     mapping: { paths: {} },
     schema: receipt,
-    fetchImpl: async (url, init) => {
-      const response = await credentialFetch(url, init ?? {});
-      found = response.status === RECEIPT_OK;
-      return response;
-    },
   });
   // Absence never proves that the original command failed. A receipt says
   // nothing about the current approval status or purchase order issuance.
-  return found && result.kind === 'CREATED'
+  return result.kind === 'CREATED'
     ? { kind: 'SUBMITTED', approvalId: result.data.approvalId }
     : { kind: 'UNKNOWN_OUTCOME' };
 }

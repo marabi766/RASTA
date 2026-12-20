@@ -51,9 +51,17 @@ describe('the theme switch is on every page', () => {
         expect(read(page)).toContain('<PageThemeOwner');
         return;
       }
-      expect(read(page)).toContain('<TopBar');
+      const source = read(page);
+      const sharedCenter = page === 'activity-center/page.tsx' || page === 'calendar/page.tsx';
+      if (sharedCenter) {
+        const path = page === 'calendar/page.tsx' ? '../activity-center/Center' : './Center';
+        expect(source).toContain(`import { Center } from '${path}'`);
+        expect(source).toMatch(/<Center\s+session=\{session\}/);
+      }
+      const shell = sharedCenter ? read('activity-center/Center.tsx') : source;
+      expect(shell).toContain('<TopBar');
       // The shell page names its owner through the sidebar it draws.
-      expect(read(page)).toContain('<PortalSidebar');
+      expect(shell).toContain('<PortalSidebar');
     },
   );
 

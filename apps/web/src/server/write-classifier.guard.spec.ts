@@ -134,7 +134,29 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
     'src/server/session-refresh.ts': 'Redis (session refresh lock), not the gateway',
     'src/server/unresolved-request.ts': 'Redis (unresolved-request store), not the gateway',
   },
-  'pkg:jose': { 'src/server/oidc.ts': 'the identity provider’s signing keys (a read)' },
+  'node:util': {
+    'src/server/order-finance.ts': 'compares order data via isDeepStrictEqual',
+    'src/server/return-refund.ts': 'compares return data via isDeepStrictEqual',
+    'src/app/assets/[id]/record-actions.ts': 'compares record inputs via isDeepStrictEqual',
+    'src/app/assets/[id]/record-runner.ts': 'compares record results via isDeepStrictEqual',
+  },
+  'pkg:@rasta/contracts/dist/common/money': {
+    'src/app/assets/[id]/InsuranceReview.tsx': 'local amount schema and upper bound',
+  },
+  'pkg:@rasta/contracts/dist/common/insurance-policy-receipt': {
+    'src/server/asset-records.ts': 'validates scoped receipt data locally',
+  },
+  'pkg:@rasta/contracts/dist/common/insurance-quotes': {
+    'src/server/asset-records.ts': 'local quote schemas',
+  },
+  'pkg:@rasta/contracts/dist/common/procurement-profile': {
+    'src/server/rfq-discovery-policy.ts': 'local province profile parser',
+  },
+  'pkg:jose': {
+    'src/server/asset-records.ts': 'local EncryptJWT and jwtDecrypt for insurance forms',
+    'src/server/rfq-approver-inbox.ts': 'local EncryptJWT and jwtDecrypt for inbox actions',
+    'src/server/oidc.ts': 'the identity provider’s signing keys (a read)',
+  },
   'node:module': { 'next.config.mjs': 'loads upload-limit.cjs, itself a checked root' },
 };
 
@@ -144,6 +166,8 @@ const RAW_FETCH: Readonly<Record<string, string>> = {
   'src/server/credential-fetch.ts': 'the raw credential boundary itself (Q-155)',
   'src/server/oidc.ts': 'the identity provider’s token endpoint, not the gateway',
   'src/server/signed-url-upload.ts': 'the bytes to object storage (ADR-014)',
+  'src/app/my-forms/form-transport.ts':
+    'only same-origin personal form GET and POST to /site/mine, no gateway credentials',
   'src/lib/session-refusal.ts': 'the browser’s GET of this portal’s own /auth/session',
 };
 const RAW = new Set([

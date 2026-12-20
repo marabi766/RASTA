@@ -444,8 +444,8 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
 
   if (
     method === 'POST' &&
-    /^\/v1\/orders\/[^/]+\/reviews$/i.test(route) &&
-    response.status !== 201
+    ((/^\/v1\/orders\/[^/]+\/reviews$/i.test(route) && response.status !== 201) ||
+      (/^\/v1\/rfqs\/[^/]+\/purchase-order\/receipt$/i.test(route) && response.status !== 200))
   ) {
     await response.body?.cancel().catch(() => undefined);
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
