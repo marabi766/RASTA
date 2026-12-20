@@ -65,8 +65,8 @@ export function IssuanceLookup({
         شناسهٔ صدور بیمه‌نامه
       </Label>
       <p className="text-sm text-content-muted" id="issuance-hint">
-        شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف وارد کنید. جست‌وجو در همهٔ سوابق صدور شما انجام
-        می‌شود.
+        برای دیدن امتیاز همین صدور و اصلاح بابت ابطال، شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف
+        وارد کنید.
       </p>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input

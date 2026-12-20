@@ -10,10 +10,13 @@ import { fetchMyIssuance } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
+import { actingAccessToken } from '@/test/session-token';
 import { submitIssuanceLookup } from './actions';
 import {
   issuanceUrl,
   issued,
+  issuedStatement,
+  reversedStatement,
   revoked,
   summary,
   fixture,
@@ -265,7 +268,6 @@ it.each([
   },
 ])('withholds inconsistent or unexpected data (case %#)', async (change) => {
   const html = await render(member(), { ...fixture, ...change });
-  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'unavailable' });
   expect(html).toContain('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد');
   expect(html).not.toContain('جمع امتیازهای صدور');
 });
@@ -273,45 +275,108 @@ it.each([
 it.each([
   member('ORG-A', ['SUPPLIER']),
   member('ORG-A', ['DRIVER', 'AUDITOR']),
-  { ...member(), organizationId: 'ORG-B' },
-])('never sends credentials for denied roles or a lost tenant grant (case %#)', async (session) => {
-  expect(await fetchMyIssuance(session)).toBeNull();
+  { ...member(), accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject' }) },
+])(
+  'never sends credentials without an authorized platform user and tenant (case %#)',
+  async (session) => {
+    expect(await fetchMyIssuance(session)).toBeNull();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    expect(await submitIssuanceLookup(lookupForm(issued.issuanceId, session))).toStrictEqual({
+      kind: 'forbidden',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects a previously valid form after the session loses its tenant grant', async () => {
+  const form = lookupForm();
+  const session = { ...member(), organizationId: 'ORG-B' };
   jest.mocked(currentSession).mockResolvedValue(session);
-  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
+  expect(await fetchMyIssuance(session)).toBeNull();
+  expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'forbidden' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it.each([issued, revoked])(
-  'returns only the three points for an exact personal match (case %#)',
-  async ({ issuanceId, ...points }) => {
-    jest.mocked(currentSession).mockResolvedValue(member());
-    stubReads(gateway, member(), fixture, 200);
+function expectStatements(session: WebSession, references: string[]): void {
+  expect(gateway.mock.calls).toHaveLength(references.length);
+  gateway.mock.calls.forEach(([url, init], index) => {
+    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: references[index] }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+}
+
+it.each([
+  { issuanceId: issued.issuanceId, points: issuedStatement },
+  { issuanceId: revoked.issuanceId, points: reversedStatement },
+])(
+  'returns only exact signed statement points for a personal match (case %#)',
+  async ({ issuanceId, points }) => {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: points }));
     expect(await submitIssuanceLookup(lookupForm(issuanceId))).toStrictEqual({
       kind: 'found',
       points,
     });
-    for (const reference of [issuanceId.slice(0, -1), issuanceId.toUpperCase()]) {
-      expect(await submitIssuanceLookup(lookupForm(reference))).toStrictEqual({ kind: 'missing' });
-    }
+    expectStatements(session, [issuanceId]);
   },
 );
 
-it('rejects stale forms and looks for foreign references only in the current personal history', async () => {
+it('rejects stale forms and treats foreign and absent references identically in the current tenant', async () => {
   const other = member('ORG-B');
   jest.mocked(currentSession).mockResolvedValue(other);
-  stubReads(gateway, other, empty, 200);
   expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
-  const form = lookupForm(issued.issuanceId, other);
-  form.set('organizationId', 'ORG-A');
-  expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'missing' });
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const [url, init] = gateway.mock.calls[0]!;
-  expect(String(url)).toBe(issuanceUrl);
-  expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
-  const headers = new Headers(init.headers);
-  expect(headers.get('authorization')).toBe('Bearer ' + other.accessToken);
-  expect(headers.get('x-organization-id')).toBe(other.organizationId);
+  expect(gateway).not.toHaveBeenCalled();
+  const references = [
+    issued.issuanceId,
+    'absent',
+    issued.issuanceId.toUpperCase(),
+    issued.issuanceId.slice(0, -1),
+  ];
+  for (const reference of references) {
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: null }));
+    const form = lookupForm(reference, other);
+    form.set('organizationId', 'ORG-A');
+    form.set('beneficiaryUserId', 'other');
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'missing' });
+  }
+  expectStatements(other, references);
 });
+
+it.each([
+  { source: 'LIVE', statement: issuedStatement },
+  { userId: 'other', statement: null },
+  fixture,
+  {},
+  ...[
+    { creditMinor: '990001' },
+    { originalPoints: 12345 },
+    { originalPoints: 'invalid', remainingPoints: 'invalid' },
+    { originalPoints: '012345', remainingPoints: '012345' },
+    { originalPoints: '1000001', remainingPoints: '1000001' },
+    { compensationPoints: '-1', remainingPoints: '12344' },
+    { compensationPoints: '12345', remainingPoints: '0' },
+    { compensationPoints: '-0' },
+    { remainingPoints: '0' },
+  ].map((change) => ({ statement: { ...issuedStatement, ...change } })),
+])(
+  'withholds invalid or disclosing statements without fetching history (case %#)',
+  async (change) => {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...change }));
+    expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'unavailable' });
+    expectStatements(session, [issued.issuanceId]);
+  },
+);
 
 it('refuses malformed references and ambiguous or invalid form proofs before reading', async () => {
   jest.mocked(currentSession).mockResolvedValue(member());
@@ -338,8 +403,12 @@ it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)('fails closed on %s', as
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it.each([401, 403, 404])('withholds the result on gateway refusal (%i)', async (status) => {
+it.each([
+  [401, 'UNAUTHENTICATED'],
+  [403, 'FORBIDDEN'],
+  [404, 'NOT_FOUND'],
+] as const)('withholds the result on gateway refusal (%i)', async (status, code) => {
   jest.mocked(currentSession).mockResolvedValue(member());
-  stubReads(gateway, member(), fixture, status);
+  gateway.mockResolvedValueOnce(Response.json({ code, message: 'denied' }, { status }));
   expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
 });
