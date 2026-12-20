@@ -351,9 +351,10 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
           .mockImplementationOnce((dto, answer) =>
             create({ ...dto, condition: oldCondition } as CreateRewardRuleDto, answer),
           );
-        const first = await createRule(body(marker), key)
-          .expect(201)
-          .finally(() => legacy.mockRestore());
+        // A Supertest request is thenable but has no native finally method.
+        const first = await Promise.resolve(createRule(body(marker), key).expect(201)).finally(() =>
+          legacy.mockRestore(),
+        );
         const stored = first.body;
         expect(stored.condition).toEqual(oldCondition);
         await runUnscoped('seed only this tenant retained deployment record', () =>
