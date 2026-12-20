@@ -3,6 +3,7 @@ import type { Server } from 'node:http';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { WalletService } from '../src/wallet/wallet.service';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
+import type { ResolutionView } from '../src/payment/payment-reconciliation.operator';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
 import { asActor, cleanup, id } from './helpers';
@@ -21,6 +22,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const org = apiTenant('RECON-OP');
   const other = apiTenant('RECON-OP-OTHER');
   const queueOrg = apiTenant('RECON-QUEUE');
+  const reviewOrg = apiTenant('RECON-REVIEW');
   const resolver = admin(queueOrg, ['SYSTEM_ADMIN'], 'resolver');
   const queue = '/v1/payment-intents/reconciliation/escalated';
   const refunder = admin(org, ['UNION_ADMIN']);
@@ -52,7 +54,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [org, other, queueOrg]);
+    await cleanup(harness.prisma, [org, other, queueOrg, reviewOrg]);
     await harness.close();
   });
 
@@ -139,7 +141,14 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     ]) {
       await request(http).get(queue).set('authorization', as(token)).expect(403);
     }
-    for (const query of [{ organizationId: other }, { limit: 0 }, { limit: 101 }, { cursor: '' }]) {
+    for (const query of [
+      { organizationId: other },
+      { limit: 0 },
+      { limit: 101 },
+      { cursor: '' },
+      { awaitingReview: '1' },
+      { awaitingReview: ['true', 'false'] },
+    ]) {
       await request(http).get(queue).set('authorization', as(alice)).query(query).expect(400);
     }
   });
@@ -231,6 +240,71 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     evidenceReference: 'TICKET-2026-0042',
     reason: 'The provider statement shows the refund declined',
   };
+
+  it('pages only pending reviews and invalidates a rejected cursor without touching holds', async () => {
+    const proposer = admin(reviewOrg, ['SYSTEM_ADMIN'], 'proposer');
+    const reviewer = admin(reviewOrg, ['SYSTEM_ADMIN'], 'reviewer');
+    const scope = { organizationId: reviewOrg };
+    const holds = () =>
+      asActor(scope, () =>
+        harness.prisma.client.walletHold.findMany({ where: scope, orderBy: { id: 'asc' } }),
+      );
+    const list = (token = reviewer) => request(http).get(queue).set('authorization', as(token));
+    const pending = (token = reviewer) => list(token).query({ awaitingReview: 'true', limit: 1 });
+    async function propose(at: Date): Promise<ResolutionView> {
+      const intentId = await escalated(reviewOrg, at);
+      const response = await request(http)
+        .post(`${base(intentId)}/resolutions`)
+        .set('authorization', as(proposer))
+        .set('idempotency-key', id('review-propose'))
+        .send(proposal)
+        .expect(200);
+      expect(response.body.status).toBe('PENDING_APPROVAL');
+      return response.body as ResolutionView;
+    }
+
+    // The newest escalation has no proposal and must not consume a page slot.
+    const newest = await escalated(reviewOrg, new Date('2026-10-10T12:00:00Z'));
+    const first = await propose(new Date('2026-10-10T11:00:00Z'));
+    const second = await propose(new Date('2026-10-10T10:00:00Z'));
+    const before = await holds();
+    expect(before).toHaveLength(3);
+    for (const hold of before) expect(hold).toMatchObject({ status: 'ACTIVE', amountMinor: 700n });
+
+    const all = await list().query({ awaitingReview: 'false' }).expect(200);
+    expect(all.body.items).toMatchObject([
+      { paymentIntentId: newest },
+      { id: first.taskId },
+      { id: second.taskId },
+    ]);
+    const [, firstItem, secondItem] = all.body.items;
+    const lastPage = { items: [secondItem], hasMore: false, nextCursor: null };
+    const firstPage = { items: [firstItem], hasMore: true, nextCursor: first.taskId };
+    await pending().expect('Cache-Control', 'no-store').expect(200, firstPage);
+    await pending().expect(200, firstPage);
+    await pending().query({ cursor: first.taskId }).expect(200, lastPage);
+    await pending(auditor(reviewOrg)).expect(403);
+    await pending(admin(reviewOrg, ['SYSTEM_ADMIN', 'AUDITOR', 'DRIVER'])).expect(403);
+    await pending(mallory).expect(200, { items: [], hasMore: false, nextCursor: null });
+    const foreign = await pending(mallory).query({ cursor: first.taskId }).expect(400);
+    expect(foreign.body.code).toBe('VALIDATION_FAILED');
+    expect(JSON.stringify(foreign.body)).not.toContain(first.taskId);
+    expect(await holds()).toEqual(before);
+
+    await request(http)
+      .post(`${base(first.paymentIntentId)}/resolutions/${first.id}/reject`)
+      .set('authorization', as(reviewer))
+      .set('idempotency-key', id('review-reject'))
+      .send({ reason: 'The statement is for another payment' })
+      .expect(200);
+    const stale = await pending().query({ cursor: first.taskId }).expect(400);
+    expect(stale.body.code).toBe('VALIDATION_FAILED');
+    expect(stale.body.details).toEqual(foreign.body.details);
+    expect(stale.body.message).toBe(foreign.body.message);
+    await pending().expect(200, lastPage);
+    await list().query({ cursor: first.taskId }).expect(200, lastPage);
+    expect(await holds()).toEqual(before);
+  });
 
   it('proposes and approves through the routes, idempotently, naming both actors', async () => {
     const intentId = await escalated();

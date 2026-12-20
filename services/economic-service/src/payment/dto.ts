@@ -86,16 +86,19 @@ const paymentPageSchema = z
   })
   .strict();
 
+const optionalQueryFlag = z
+  .enum(['true', 'false'])
+  .transform((value) => value === 'true')
+  .optional();
+
 export const listPaymentsQuerySchema = paymentPageSchema.extend({
-  unresolved: z
-    .enum(['true', 'false'])
-    .transform((value) => value === 'true')
-    .optional(),
+  unresolved: optionalQueryFlag,
 });
 
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 
 export const listEscalatedReconciliationsQuerySchema = paymentPageSchema.extend({
+  awaitingReview: optionalQueryFlag,
   cursor: cursorQueryParameter
     .unwrap()
     .regex(/^[A-Za-z0-9_-]{1,128}$/)

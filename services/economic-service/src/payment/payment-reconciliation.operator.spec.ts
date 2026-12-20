@@ -2,6 +2,7 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { Prisma } from '../generated/prisma';
 import { IdempotentAnswer } from '../shared/idempotency';
+import { listEscalatedReconciliationsQuerySchema } from './dto';
 import { MockPaymentProvider } from './mock.provider';
 import {
   PaymentReconciliationOperator,
@@ -73,9 +74,13 @@ function fixture(taskBinding: typeof binding | null = binding) {
   const enqueue = jest.fn();
   const respond = jest.fn();
   const answer = new IdempotentAnswer<ResolutionView>(respond, jest.fn());
+  const tasks = { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) };
   const operator = new PaymentReconciliationOperator(
     ...([
-      { transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx) },
+      {
+        client: { paymentReconciliationTask: tasks },
+        transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
+      },
       { lockIntent: jest.fn().mockResolvedValue(intent.status) },
       { apply },
       { operatorOwnershipOf: jest.fn().mockReturnValue({}) },
@@ -87,8 +92,71 @@ function fixture(taskBinding: typeof binding | null = binding) {
   );
   const decide = (action: 'approve' | 'reject') =>
     runWithContext(resolver, () => operator[action](intent.id, proposed.id, 'Reviewed', answer));
-  return { decide, tx, task, findTask, updateMany, apply, enqueue, respond };
+  const list = (query: unknown, actor = resolver) =>
+    runWithContext(actor, () =>
+      operator.listEscalated(listEscalatedReconciliationsQuerySchema.parse(query)),
+    );
+  return { list, tasks, decide, tx, task, findTask, updateMany, apply, enqueue, respond };
 }
+
+describe('escalations awaiting review', () => {
+  it('checks tenant and pending status before resolving the cursor or taking a page', async () => {
+    const { list, tasks } = fixture();
+    const cursor = proposed.taskId;
+    tasks.findFirst.mockResolvedValue({ id: cursor, escalatedAt: new Date() });
+    await list({ awaitingReview: 'true', cursor, limit: '1' });
+    const scope = {
+      organizationId,
+      status: 'ESCALATED',
+      resolutions: { some: { organizationId, status: 'PENDING_APPROVAL' } },
+    };
+    expect(tasks.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ ...scope, id: cursor }) }),
+    );
+    expect(tasks.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining(scope), take: 2 }),
+    );
+  });
+
+  it('stops before paging when a cursor no longer matches', async () => {
+    const { list, tasks } = fixture();
+    tasks.findFirst.mockResolvedValue(null);
+    await expect(list({ awaitingReview: 'true', cursor: proposed.taskId })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    });
+    expect(tasks.findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { awaitingReview: 'false' }])('keeps the full queue for %j', async (query) => {
+    const { list, tasks } = fixture();
+    await list(query);
+    expect(tasks.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.not.objectContaining({ resolutions: expect.anything() }),
+      }),
+    );
+  });
+
+  it('rejects ambiguous flags instead of returning the full queue', () => {
+    for (const awaitingReview of ['', '1', 'TRUE', ['true', 'false']]) {
+      expect(listEscalatedReconciliationsQuerySchema.safeParse({ awaitingReview }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  it('denies a resolver with the auditor role even before looking up a cursor', async () => {
+    const { list, tasks } = fixture();
+    const actor = { ...resolver, roles: [...resolver.roles, 'AUDITOR'] };
+    await expect(
+      list({ awaitingReview: 'true', cursor: proposed.taskId }, actor),
+    ).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(tasks.findFirst).not.toHaveBeenCalled();
+    expect(tasks.findMany).not.toHaveBeenCalled();
+  });
+});
 
 describe.each(['approve', 'reject'] as const)('reconciliation operator %s', (action) => {
   it.each([
