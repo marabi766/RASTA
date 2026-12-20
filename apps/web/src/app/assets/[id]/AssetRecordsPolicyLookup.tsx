@@ -1,7 +1,8 @@
 'use client';
 
-import { Fragment, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { normalizePersianLetters, toLatinDigits, toPersianDigits } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { Button, EmptyState, Field, controlClassName } from '@/ui';
 
 const subscribeNever = () => () => undefined;
@@ -22,6 +23,7 @@ export interface PolicyCard {
 }
 
 interface PolicyItem extends PolicyCard {
+  readonly historyAnchor: string | undefined;
   readonly mismatch: boolean;
   readonly unavailable: boolean;
 }
@@ -60,16 +62,45 @@ function PolicyView({
 
 // The server supplies only authorized cards, with actions and renewal order already decided.
 export function AssetRecordsPolicyLookup({
+  context,
   history,
   renewals,
   hasVerification,
 }: {
+  context: string | undefined;
   history: readonly PolicyItem[];
   renewals: { ready: readonly PolicyCard[]; upcoming: readonly PolicyCard[] } | null;
   hasVerification: boolean;
 }): ReactNode {
   const [query, setQuery] = useState('');
   const input = useRef<HTMLInputElement>(null);
+  const pendingAnchor = useRef<string | undefined>(undefined);
+  // Same-page redirects can preserve both the typed number and the selected view.
+  // Only reset them for a destination present in the new authorized history.
+  useEffect(() => {
+    pendingAnchor.current = undefined;
+    const params = new URLSearchParams(window.location.search);
+    const contexts = params.getAll(CONTEXT_PARAM);
+    const destinations = params.getAll('policyFocus');
+    if (!context || contexts.length !== 1 || contexts[0] !== context || destinations.length !== 1)
+      return;
+    const anchor = destinations[0];
+    if (!anchor || !history.some((row) => row.historyAnchor === anchor)) return;
+    pendingAnchor.current = anchor;
+    const all = document.getElementById('policies-all');
+    if (all instanceof HTMLInputElement) all.checked = true;
+    setQuery('');
+  }, [history, context]);
+
+  // Wait for filtered-out cards to mount. Subsequent searches remain local.
+  useEffect(() => {
+    if (query || !pendingAnchor.current) return;
+    const row = document.getElementById(pendingAnchor.current);
+    pendingAnchor.current = undefined;
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: 'center' });
+  }, [history, context, query]);
+
   const hydrated = useSyncExternalStore(
     subscribeNever,
     () => true,

@@ -335,6 +335,7 @@ function upcomingRenewals(
 }
 
 function PolicyList({
+  context,
   policies,
   now,
   quoteLinks,
@@ -343,6 +344,7 @@ function PolicyList({
 }: {
   policies: readonly InsurancePolicySummary[];
   now: Date;
+  context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
   showRenewalDetails: boolean;
   rejectedRenewalId: string | undefined;
@@ -391,14 +393,17 @@ function PolicyList({
               expiredPolicyId: policy.id,
             })
           : undefined;
+      const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
       const item = (
         <li
+          id={historyAnchor}
+          tabIndex={historyAnchor ? -1 : undefined}
           data-policy-number={policy.policyNumber}
           data-mismatch={hasVerification ? mismatch : undefined}
           data-unavailable={hasVerification ? unavailable : undefined}
           data-renewal-ready={quoteLinks ? link !== null : undefined}
           data-window={window}
-          className="flex flex-col gap-3 rounded-lg border border-border p-4"
+          className="flex scroll-mt-24 flex-col gap-3 rounded-lg border border-border p-4 target:ring-2 target:ring-accent focus:ring-2 focus:ring-accent"
         >
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm text-content-muted">وضعیت بر اساس سوابق</span>
@@ -475,10 +480,18 @@ function PolicyList({
           ) : null}
         </li>
       );
-      return { id: policy.id, number: policy.policyNumber, mismatch, unavailable, item };
+      return {
+        id: policy.id,
+        number: policy.policyNumber,
+        historyAnchor,
+        mismatch,
+        unavailable,
+        item,
+      };
     });
   return (
     <AssetRecordsPolicyLookup
+      context={context}
       history={policyItems(rows, 'history')}
       renewals={
         quoteLinks
@@ -800,6 +813,7 @@ export function AssetRecords({
         >
           {policies.kind === 'OK' ? (
             <PolicyList
+              context={quoteLinks?.context}
               key={
                 quoteLinks
                   ? JSON.stringify([quoteLinks.context, quoteLinks.assetId])

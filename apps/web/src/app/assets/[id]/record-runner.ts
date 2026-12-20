@@ -1,24 +1,23 @@
 import { isDeepStrictEqual } from 'node:util';
 import { redirect } from 'next/navigation';
 
-import { BASELINE_FIELD, FLASH_PARAM } from '@/lib/form-fields';
+import { BASELINE_FIELD } from '@/lib/form-fields';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import {
   openAssetRecordBaseline,
+  policyHistoryAnchor,
   type AssetRecordKind,
   type ParsedRecordForm,
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { mintFlash } from '@/server/flash';
+import { flashHref } from '@/server/flash';
 import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { keepUnconfirmed } from '@/server/unconfirmed-retry';
 import type { WriteResult } from '@/server/write';
 
 import type { RecordFormState } from './record-form-state';
-import { pageContext } from '@/server/page-context';
-import { withContext } from '@/lib/page-context';
 
 /**
  * The one path both record commands on `/assets/[id]` take.
@@ -64,12 +63,6 @@ export interface RecordCommand<V, B, F extends string> {
     submissionId: string,
   ) => Promise<WriteResult<{ id: string }, F>>;
 }
-
-const assetPath = (session: WebSession, assetId: string, flash: string): string =>
-  withContext(
-    pageContext(session),
-    `/assets/${encodeURIComponent(assetId)}?${FLASH_PARAM}=${flash}`,
-  );
 
 export async function runRecord<V, B, F extends string>(
   command: RecordCommand<V, B, F>,
@@ -150,9 +143,14 @@ async function attemptRecord<V, B, F extends string>(
   if (result.kind === 'CREATED') {
     // Redirect, not state: a refreshed page must not resubmit, and the page the
     // person lands on reads the lists again, so it shows what was recorded.
-    redirect(
-      assetPath(session, baseline.assetId, mintFlash(session, baseline.assetId, command.notice)),
-    );
+    const { assetId } = baseline;
+    // Native redirects can target the fragment. App Router can discard it.
+    const anchor =
+      command.record === 'policy'
+        ? policyHistoryAnchor(session, assetId, result.data.id)
+        : undefined;
+    const path = `/assets/${encodeURIComponent(assetId)}${anchor ? `#${anchor}` : ''}`;
+    redirect(flashHref(session, path, assetId, command.notice, { policyFocus: anchor }));
   }
 
   switch (result.kind) {

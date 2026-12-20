@@ -235,10 +235,11 @@ const policySchema = z
     );
   });
 
-export type InsurancePolicySummary = z.infer<typeof policySchema>;
+export type InsurancePolicySummary = z.infer<typeof policySchema> & {
+  readonly historyAnchor?: string;
+};
 
 const policyListSchema = z.array(policySchema).refine((rows) => {
-  if (!rows.some((row) => row.renewalBlockingPolicyIds)) return true;
   const ids = new Set(rows.map((row) => row.id));
   return (
     ids.size === rows.length &&
@@ -374,12 +375,12 @@ const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const RECOVERY_MAX_LENGTH = 2048;
 const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
-// Separate the public storage slot from the server-only status encryption key.
-function recoveryDigest(
-  purpose: 'slot' | 'status',
+// Separate both public identifiers from the server-only status encryption key.
+function insuranceDigest(
+  purpose: 'slot' | 'status' | 'history',
   session: WebSession,
   assetId: string,
-  renewalPolicyId: string | null,
+  recordId: string | null,
 ): Buffer {
   return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
     .update(
@@ -390,11 +391,17 @@ function recoveryDigest(
         session.csrfToken,
         actingOrganizationId(session),
         assetId,
-        renewalPolicyId,
+        recordId,
       ]),
     )
     .digest();
 }
+
+// Navigation only. A fragment cannot confirm a write or authorize a policy read.
+export function policyHistoryAnchor(session: WebSession, assetId: string, id: string): string {
+  return `policy-${insuranceDigest('history', session, assetId, id).toString('base64url')}`;
+}
+
 const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
 type SampleAmounts = z.infer<typeof sampleAmounts>;
 
@@ -605,7 +612,7 @@ export async function fetchInsuranceQuotes(
   return {
     ...comparison,
     review: {
-      recoveryKey: recoveryDigest('slot', session, assetId, renewalPolicyId).toString('base64url'),
+      recoveryKey: insuranceDigest('slot', session, assetId, renewalPolicyId).toString('base64url'),
       assetId,
       renewalPolicyId,
       csrfToken: session.csrfToken,
@@ -713,7 +720,7 @@ export async function reviewInsuranceQuote(
     recoveryReference: await new EncryptJWT(command)
       .setProtectedHeader(RECOVERY_HEADER)
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
-      .encrypt(recoveryDigest('status', session, assetId, renewalPolicyId)),
+      .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId)),
   };
 }
 
@@ -734,7 +741,7 @@ export async function confirmInsuranceSimulation(
     try {
       const { payload } = await jwtDecrypt(
         token,
-        recoveryDigest('status', session, assetId, renewalPolicyId),
+        insuranceDigest('status', session, assetId, renewalPolicyId),
         {
           keyManagementAlgorithms: [RECOVERY_HEADER.alg],
           contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
@@ -846,11 +853,19 @@ export async function fetchInsurancePolicies(
 ): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
   if (!insuranceEnabled()) return undefined;
   // The id goes in a path segment, so it is encoded rather than interpolated.
-  return readFromGateway(
+  const result = await readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
     policyListSchema,
   );
+  if (result.kind !== 'OK') return result;
+  return {
+    ...result,
+    data: result.data.map((row) => ({
+      ...row,
+      historyAnchor: policyHistoryAnchor(session, assetId, row.id),
+    })),
+  };
 }
 
 export function fetchInspections(
