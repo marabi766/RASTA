@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { URLSearchParams as ServerSearchParams } from 'node:url';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { searchEntries, type SearchEntry } from './search/match';
@@ -33,7 +34,10 @@ jest.mock('@/server/organizations', () => ({
   fetchOrganization: mockReadOrganization,
   fetchOrganizationDirectory: async () => ({ kind: 'FORBIDDEN' }),
 }));
-jest.mock('@/server/assets', () => ({ fetchAssets: async () => ({ kind: 'FORBIDDEN' }) }));
+jest.mock('@/server/assets', () => ({
+  ...jest.requireActual('@/server/assets'),
+  fetchAssets: async () => ({ kind: 'FORBIDDEN' }),
+}));
 jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
 jest.mock('@/server/inventory', () => ({ fetchWarehouses: mockReadWarehouses }));
 jest.mock('@/server/marketplace', () => ({
@@ -89,7 +93,7 @@ const journey = (href: string): boolean =>
 async function portal(
   actor: WebSession,
   expected: readonly string[],
-  orderSearchRole?: 'BUYER' | 'SUPPLIER',
+  searchScope?: 'BUYER' | 'SUPPLIER' | 'RFQ',
 ): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -107,21 +111,28 @@ async function portal(
     Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
       journey,
     );
-  // Home shortcuts require no reads. Search loads the active role's first order page.
+  // Verify catalog reads separately from requests made when following a shortcut.
   const { callGateway } = await import('@/server/gateway');
   const gateway = jest.mocked(callGateway);
-  if (orderSearchRole) {
+  const searchPaths: string[] = [];
+  if (searchScope) {
     expect(gateway).not.toHaveBeenCalled();
-    gateway.mockResolvedValueOnce({
+    if (searchScope === 'RFQ') {
+      if (expected.includes(buyer)) searchPaths.push('/v1/rfqs?side=BUYER&limit=20');
+    } else {
+      const { ORDERS_PER_PAGE } = await import('@/server/orders');
+      searchPaths.push(`/v1/orders?role=${searchScope}&limit=${ORDERS_PER_PAGE}`);
+      if (expected.includes(offers)) searchPaths.push('/v1/offers');
+    }
+    searchPaths.forEach(() => gateway.mockResolvedValueOnce({
       data: { items: [], nextCursor: null },
-      correlationId: 'search-orders',
-    });
+      correlationId: 'search-catalog',
+    }));
   }
   const { entries } = await loadSearchCatalog(actor);
-  if (orderSearchRole) {
-    const { ORDERS_PER_PAGE } = await import('@/server/orders');
+  if (searchScope) {
     expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
-      .toEqual([[`/v1/orders?role=${orderSearchRole}&limit=${ORDERS_PER_PAGE}`, actor.organizationId]]);
+      .toEqual(searchPaths.map(path => [path, actor.organizationId]));
     gateway.mockClear();
   }
   const hrefs = entries.map(({ href }) => href).filter(journey);
@@ -196,7 +207,7 @@ it.each([
     modules: ['procurement', 'rfq'],
   });
   const actor = session(roles);
-  const { entries, home } = await portal(actor, [...grouped, link]);
+  const { entries, home } = await portal(actor, [...grouped, link], 'RFQ');
   const [entry] = searchEntries(entries, 'RFQ');
   const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
   if (!href) throw new Error('Missing RFQ navigation');
@@ -664,6 +675,111 @@ describe('incoming shipment navigation', () => {
   it('vetoes auditors and platform administrators even with the recipient role', async () => {
     await expectIncoming(session(['PROCUREMENT_USER', 'AUDITOR']), false);
     await expectIncoming(session(['PROCUREMENT_USER'], ['SYSTEM_ADMIN']), false);
+  });
+});
+
+describe('personal purchase reward history', () => {
+  const person = { rasta_uid: 'USR-sample-reader' };
+  const query = 'پاداش خرید';
+  const rewardLink = 'a[href^="/rewards"]';
+
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['rewards'],
+    });
+  });
+
+  async function expectHidden(actor: WebSession): Promise<void> {
+    const { entries, home } = await portal(actor, []);
+    expect(searchEntries(entries, query)).toEqual([]);
+    expect(entries.some(({ href }) => href.startsWith('/rewards'))).toBe(false);
+    expect(home.querySelector(rewardLink)).toBeNull();
+  }
+
+  it('links Persian search, sidebar and home to recent purchases only in the authorized organization', async () => {
+    const actor = {
+      ...session(['DRIVER']),
+      accessToken: actingAccessToken('ORG-B', [], {
+        ...person,
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: ['ORG-A:DRIVER', 'ORG-B:SUPPLIER'],
+      }),
+    };
+    const { entries, home } = await portal(actor, []);
+    const hits = searchEntries(entries, query);
+    expect(hits).toHaveLength(1);
+    expect(searchEntries(entries, 'امتیاز خرید')).toEqual(hits);
+    const { href } = hits[0]!;
+    expect(href).toMatch(/^\/rewards\?history=purchases&ctx=[A-Za-z0-9_-]+#recent-grants$/);
+    for (const selector of ['nav', '[aria-labelledby="home-shortcuts"]']) {
+      const links = home.querySelectorAll(`${selector} ${rewardLink}`);
+      expect(Array.from(links, link => link.getAttribute('href'))).toEqual([href]);
+    }
+
+    const { pageParamsWithContext } = await import('@/server/page-context');
+    const params = Object.fromEntries(new URL(href, 'https://portal.test').searchParams);
+    expect(await pageParamsWithContext(actor, params)).toEqual({
+      kind: 'valid', params: { history: 'purchases' },
+    });
+    const { callGateway } = await import('@/server/gateway');
+    const gateway = jest.mocked(callGateway);
+    expect(gateway).not.toHaveBeenCalled();
+    const owner = { organizationId: actor.organizationId, userId: person.rasta_uid };
+    const noRule = { ...owner, status: 'NO_RULE', asOf: '2026-01-01T00:00:00Z', rule: null };
+    const triggerEvent = 'ORDER_COMPLETED';
+    const historyPath = `/v1/rewards/me?triggerEvent=${triggerEvent}`;
+    const responses = [
+      {
+        balance: null,
+        rewards: [],
+        purchaseSummary: { ...owner, triggerEvent, grossPoints: 0, orderCount: 0, byRule: [] },
+      },
+      { ...noRule, spendable: false, score: null, window: null, breakdown: [], recentFacts: [] },
+      { ...noRule, basis: null, level: null, badges: [] },
+    ];
+    for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'history' });
+    const { default: RewardsPage } = await import('./rewards/page');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const target = document.createElement('div');
+    // The server uses URLSearchParams.size, which this Jest DOM does not implement.
+    const domSearchParams = globalThis.URLSearchParams;
+    try {
+      Object.assign(globalThis, { URLSearchParams: ServerSearchParams });
+      target.innerHTML = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    } finally {
+      globalThis.URLSearchParams = domSearchParams;
+    }
+    expect(target.querySelector('#recent-grants')?.textContent).toContain('امتیاز خریدهای تکمیل‌شده');
+    expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
+      .toEqual([
+        [historyPath, actor.organizationId],
+        ['/v1/rewards/me/participation', actor.organizationId],
+        ['/v1/rewards/me/recognition', actor.organizationId],
+      ]);
+    gateway.mockClear();
+
+    const switched = { ...actor, organizationId: 'ORG-B' };
+    await expectHidden(switched);
+    expect(await pageParamsWithContext(switched, params)).toEqual({ kind: 'rejected', params: {} });
+    expect(callGateway).not.toHaveBeenCalled();
+  });
+
+  it('hides the destination when rewards are disabled', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['insurance'],
+    });
+    await expectHidden({ ...session(['DRIVER']), accessToken: actingAccessToken('ORG-A', ['DRIVER'], person) });
+  });
+
+  it('vetoes auditors even with a reader role', async () => {
+    const roles = ['AUDITOR', 'DRIVER'];
+    await expectHidden({ ...session(roles), accessToken: actingAccessToken('ORG-A', roles, person) });
+  });
+
+  it('requires an identified reader', async () => {
+    await expectHidden(session(['DRIVER']));
   });
 });
 

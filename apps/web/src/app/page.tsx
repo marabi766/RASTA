@@ -12,8 +12,6 @@ import {
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
-import { tokenPerson } from '@/server/realm-roles';
-import { PURCHASE_HISTORY, rewardsEnabled } from '@/server/rewards';
 import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
@@ -37,6 +35,7 @@ import {
   AGGREGATIONS,
   BUYER_RFQS,
   INCOMING_SHIPMENTS,
+  PURCHASE_REWARDS,
   SELLER_OFFERS,
   SUPPLIER_INVITATIONS,
   portalNavAppearance,
@@ -50,11 +49,6 @@ const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const PUBLISHED_INVITATIONS = 'published-invitations';
-const PURCHASE_REWARDS = 'purchase-rewards';
-// Mirror the private rewardOwner check in server/rewards for link visibility only.
-const REWARD_READERS = new Set([
-  'SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER',
-]);
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SELLER_OFFERS, SELLER_LOW_STOCK,
@@ -173,20 +167,9 @@ export default async function HomePage() {
       label: 'دعوت‌نامه‌های استعلام منتشرشده',
     });
   }
-  if (
-    actingOrganization &&
-    rewardsEnabled() &&
-    !roles.includes('AUDITOR') &&
-    roles.some(role => REWARD_READERS.has(role)) &&
-    tokenPerson(session.accessToken)?.actorId
-  ) {
-    queues.set(PURCHASE_REWARDS, {
-      href: pageHref(session, '/rewards#recent-grants', { history: PURCHASE_HISTORY }),
-      label: 'پاداش خریدهای تکمیل‌شده',
-    });
-  }
   // Filtered queues must not displace the full RFQ lists or other shortcuts.
-  const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size;
+  const shortcutLimit =
+    HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size + (visibleDestinations.has(PURCHASE_REWARDS) ? 1 : 0);
   const shortcuts = workOrder.flatMap(href => {
     const item = queues.get(href) ?? navigation.find(entry => (entry.destination ?? entry.href) === href);
     if (!item) return [];

@@ -1,12 +1,15 @@
-import { portalNavFor, type PortalItem } from '@/app/nav';
+import { portalNavFor, PURCHASE_REWARDS, type PortalItem } from '@/app/nav';
 import { canReadSettlements } from '@/app/portal-nav';
+import { contextHref } from '@/lib/page-context';
 
 import { contextTagFor } from './context-tag';
 import { discoveryCapabilities } from './discovery-capabilities';
 import { webServerEnv, type WebServerEnv } from './env';
 import { inventoryReadAccess } from './inventory-access';
 import { provincePageEnabled } from './province';
+import { tokenPerson } from './realm-roles';
 import { canReadReturns } from './returns';
+import { PURCHASE_HISTORY, rewardsEnabled } from './rewards';
 import type { WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
@@ -185,6 +188,11 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
   return roles.some((role) => SUPPLIER_DIRECTORY_ROLES.includes(role));
 }
 
+// Mirror the private rewardOwner check in server/rewards for link visibility only.
+const REWARD_READERS = new Set([
+  'SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER',
+]);
+
 // Keep seller visibility aligned with sellerOrganization in seller-offers.ts.
 const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
 
@@ -215,6 +223,11 @@ export function portalNavForSession(
   const hasDiscovery =
     discovery.canReadDemands || discovery.canReadBuyerRfqs || discovery.canReadSupplierInvitations;
   const organization = authority?.organizationId;
+  const canReadPurchaseRewards =
+    !roles.includes('AUDITOR') &&
+    roles.some((role) => REWARD_READERS.has(role)) &&
+    tokenPerson(session.accessToken)?.actorId &&
+    rewardsEnabled();
   return portalNavFor({
     canReadProjects: canReadProjects(roles, env),
     canReadTenders: canReadTenders(roles, env),
@@ -226,6 +239,15 @@ export function portalNavForSession(
     canReadReturns: canReadReturns(read),
     canManageSellerOffers:
       Boolean(organization) && !roles.includes('AUDITOR') && hasSellerRole(roles),
+    ...(organization && canReadPurchaseRewards
+      ? {
+          purchaseRewardsHref: contextHref(
+            contextTagFor(env.WEB_SESSION_SECRET, organization),
+            `${PURCHASE_REWARDS}#recent-grants`,
+            { history: PURCHASE_HISTORY },
+          ),
+        }
+      : {}),
     ...discovery,
     ...(process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && organization && hasDiscovery
       ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) }
