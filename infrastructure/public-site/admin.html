@@ -6,20 +6,37 @@
     <title>مدیریت وب‌سایت رستا</title>
     <link rel="stylesheet" href="/site/admin.css" />
     <script defer src="/site/admin.js"></script>
+    <link rel="stylesheet" href="/site/builder.css" />
+    <script defer src="/site/builder.js"></script>
+    <script defer src="/site/desk.js"></script>
+    <link rel="stylesheet" href="/site/desk.css" />
   </head>
   <body>
     <header>
       <nav>
-        <img src="/brand/rasta.svg" width="44" height="44" alt="رستا" /><a href="/platform"
-          >مدیریت سامانه</a
-        ><a href="/site/">نمایش سایت ↖</a>
+        <img src="/brand/rasta.svg" width="44" height="44" alt="رستا" /><strong
+          >رستا <span> | مدیریت محتوا</span></strong
+        ><a href="/site/">مشاهدهٔ وب‌سایت ↖</a
+        ><button id="cmsLogout" type="button" aria-label="خروج از حساب">خروج</button>
       </nav>
     </header>
     <main>
-      <h1>مدیریت وب‌سایت</h1>
+      <h1 id="pageTitle">پیشخوان وب‌سایت</h1>
+      <section id="dashboard">
+        <div id="metrics"></div>
+        <div class="desk-art">
+          <div>
+            <h2>انتشار محتوا</h2>
+            <p>برای هر گروه از مخاطبان، فرم اختصاصی طراحی کنید یا راهنمای تازه‌ای منتشر کنید.</p>
+            <button id="goForms">ساخت فرم</button> <button id="goNews">ثبت مطلب</button>
+          </div>
+          <img src="/site/quote.svg" alt="" />
+        </div>
+      </section>
       <div class="tabs">
-        <button id="inbox" aria-pressed="true">درخواست‌های تماس</button
-        ><button id="edit" aria-pressed="false">محتوای صفحهٔ اصلی</button>
+        <a class="deskHome" href="/site/manage">پیشخوان</a
+        ><button id="inbox" aria-pressed="true">درخواست‌های تماس</button
+        ><button id="edit" aria-pressed="false">صفحهٔ اصلی</button>
       </div>
       <p role="status" id="notice"></p>
       <section id="contacts">

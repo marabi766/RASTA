@@ -48,6 +48,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
   readonly settlementHref?: string | null;
+  readonly orderLinks: { readonly order: string; readonly returns: string } | null;
   readonly result: ReadResult<ReturnRequest>;
   /** Each order line's product name, from the order, when it could be read. */
   readonly productNames: ReadonlyMap<string, string> | null;
@@ -335,6 +336,7 @@ function RefundNotice({
 export function ReturnDetailScreen({
   refund,
   settlementHref = null,
+  orderLinks,
   result,
   productNames,
   shipments,
@@ -381,12 +383,23 @@ export function ReturnDetailScreen({
           </p>
           <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
         </div>
-        <p className="mt-2 text-sm">
-          سفارش:{' '}
-          <Link href={`/orders/${encodeURIComponent(request.orderId)}`} className="underline">
-            <Identifier>{request.orderId}</Identifier>
-          </Link>
-        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-sm">
+          <p>
+            سفارش:{' '}
+            {orderLinks ? (
+              <Link href={orderLinks.order} className="underline" referrerPolicy="no-referrer">
+                <Identifier>{request.orderId}</Identifier>
+              </Link>
+            ) : (
+              <Identifier>{request.orderId}</Identifier>
+            )}
+          </p>
+          {orderLinks ? (
+            <ButtonLink href={orderLinks.returns} tone="quiet" referrerPolicy="no-referrer">
+              همهٔ درخواست‌های بازگشت این سفارش
+            </ButtonLink>
+          ) : null}
+        </div>
         <p className="mt-2 text-sm text-content-muted">
           درخواست بازگشت بازپرداخت نیست: هیچ وضعیتی از آن وجهی جابه‌جا نمی‌کند و بازپرداخت از این
           صفحه ممکن نیست.

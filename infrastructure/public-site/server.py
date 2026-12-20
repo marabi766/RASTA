@@ -1,5 +1,6 @@
 """Public Rasta site. Access through the local TLS reverse proxy only."""
 from contextlib import closing
+from datetime import date
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,6 +8,11 @@ from pathlib import Path
 import re
 import os
 import sqlite3
+import base64
+import hashlib
+import subprocess
+import tempfile
+import threading
 import time
 from urllib.parse import urlsplit, parse_qs
 
@@ -16,7 +22,7 @@ HOSTS = {'iranrasta.com': 3200}
 if os.getenv('RASTA_IP_HOST'):
     HOSTS[os.environ['RASTA_IP_HOST']] = 3201
 FILES = {'/': 'index.html', '/site/': 'index.html', '/site/manage': 'admin.html',
-         **{'/site/'+f: f for f in ('style.css','app.js','font.woff2','scene.svg','admin.css','admin.js')}}
+         **{'/site/'+f: f for f in ('style.css','app.js','font.woff2','scene.svg','admin.css','admin.js','desk.css','desk.js','builder.js','builder.css','stories.js','stories.css','parts.svg','group.svg','quote.svg','fleet.svg')}}
 MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}
@@ -53,6 +59,14 @@ def init():
         CREATE INDEX IF NOT EXISTS inquiries_by_host ON inquiry_hosts(host, inquiry_id DESC);
         CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS limits(address TEXT,stamp INTEGER);
+        CREATE TABLE IF NOT EXISTS documents(
+          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, published INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS submissions(
+          id INTEGER PRIMARY KEY, form_id INTEGER NOT NULL REFERENCES documents(id),
+          created INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'new', form TEXT NOT NULL, answers TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS by_form ON submissions(form_id,id);
+        CREATE TRIGGER IF NOT EXISTS fixed_submission BEFORE UPDATE OF id, form_id, created, form, answers
+          ON submissions BEGIN SELECT RAISE(ABORT,'submission is immutable'); END;
         CREATE INDEX IF NOT EXISTS latest ON limits(stamp);
         """)
 
@@ -68,18 +82,183 @@ def clean(data,key,size):
     return value
 
 
+
+CMS_PATHS = {
+    '/site/forms': 'forms', '/site/manage-forms': 'forms',
+    '/site/articles': 'articles', '/site/manage-articles': 'articles',
+}
+ADMIN_PATHS = {
+    '/site/upload',
+    '/site/summary','/site/manage', '/site/requests', '/site/status', '/site/manage-forms',
+    '/site/manage-articles', '/site/answer-status',
+}
+CHOICES = ('select', 'radio', 'checkbox')
+TYPES = ('text', 'textarea', 'tel', 'email', 'number', 'date') + CHOICES
+IMAGES = ('road', 'parts', 'group', 'quote', 'fleet')
+
+
+MEDIA_NAME = re.compile(r'/site/media/([a-f0-9]{64}\.webp)')
+UPLOAD_LOCK = threading.Lock()
+MAX_IMAGE = 3 * 1024**2
+
+
+def media_directory(host):
+    return Path(DB).parent / 'media' / hashlib.sha256(host.encode()).hexdigest()
+
+
+def stored_media(host, path):
+    match = MEDIA_NAME.fullmatch(path) if isinstance(path, str) else None
+    if match:
+        file = media_directory(host) / match[1]
+        if file.is_file():
+            return file
+    return None
+
+
+def save_media(host, data):
+    value = data.get('data')
+    prefix = re.match(r'data:image/(png|jpeg|webp);base64,',value) if isinstance(value,str) else None
+    if not prefix:
+        raise ValueError
+    raw = base64.b64decode(value[prefix.end():],validate=True)
+    if not 0 < len(raw) <= MAX_IMAGE:
+        raise ValueError
+    try:
+        result = subprocess.run(['/usr/bin/python3','-IB',str(ROOT/'convert_media.py'),prefix[1]],
+                                input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                cwd='/',env={},timeout=9)
+    except subprocess.TimeoutExpired as err:
+        raise ValueError from err
+    image = result.stdout
+    if result.returncode or not image.startswith(b'RIFF') or image[8:12]!=b'WEBP' or len(image)>MAX_IMAGE:
+        raise ValueError
+    directory = media_directory(host)
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    name = hashlib.sha256(image).hexdigest()+'.webp'
+    if not (directory/name).exists():
+        with tempfile.NamedTemporaryFile(dir=directory,delete=False) as tmp:
+            try:
+                tmp.write(image)
+                tmp.flush()
+                os.replace(tmp.name,directory/name)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    return '/site/media/'+name
+
+
+def identifier(value):
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError
+    return value
+
+
+def required(obj, key, size):
+    result = clean(obj, key, size)
+    if not result:
+        raise ValueError
+    return result
+
+
+def document_key(host, kind):
+    # Only use a validated host and a server-defined kind. Unbound legacy
+    # documents must never make their responses visible on either portal.
+    return f'{host}/{kind}'
+
+
+def cms_document(host, kind, data):
+    obj = {'title': required(data, 'title', 160), 'published': data.get('published')}
+    if type(obj['published']) is not bool:
+        raise ValueError
+    if kind == 'articles':
+        image = data.get('image', 'road')
+        if image not in IMAGES and not stored_media(host, image):
+            raise ValueError
+        return dict(obj, image=image, body=required(data, 'body', 20000))
+
+    fields = data.get('fields')
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 40:
+        raise ValueError
+    seen = {'__proto__', 'constructor', 'prototype'}
+    schema = []
+    for field in fields:
+        if not isinstance(field, dict):
+            raise ValueError
+        key = required(field, 'key', 64)
+        typ = field.get('type')
+        needed = field.get('required')
+        if not re.fullmatch('[A-Za-z0-9_-]+', key) or key in seen or typ not in TYPES or type(needed) is not bool:
+            raise ValueError
+        seen.add(key)
+        choices = []
+        if typ in CHOICES:
+            options = field.get('options')
+            if not isinstance(options, list) or not 1 <= len(options) <= 60:
+                raise ValueError
+            choices = [required({'value': option}, 'value', 140) for option in options]
+            if len(set(choices)) != len(choices):
+                raise ValueError
+        schema.append({'key': key, 'label': required(field, 'label', 160), 'type': typ,
+                       'required': needed, 'options': choices})
+    return dict(obj, group=clean(data,'group',100), description=clean(data,'description',1500), fields=schema)
+
+
+def validate_answers(form, values):
+    if not isinstance(values,dict) or set(values).difference(f['key'] for f in form['fields']):
+        raise ValueError
+    answers = {}
+    for field in form['fields']:
+        key, typ = field['key'], field['type']
+        if typ == 'checkbox':
+            value = values.get(key, [])
+            if not isinstance(value,list) or len(value)>len(field['options']):
+                raise ValueError
+            if any(v not in field['options'] for v in value) or len(set(value))!=len(value):
+                raise ValueError
+        else:
+            value = clean(values,key,4000 if typ=='textarea' else 512)
+            if value and typ in CHOICES and value not in field['options']:
+                raise ValueError
+            if value and typ == 'email' and not re.fullmatch(r'[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+',value):
+                raise ValueError
+            if value and typ in ('tel','number','date'):
+                value = value.translate(DIGITS)
+                if typ == 'number' and not re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)', value):
+                    raise ValueError
+                if typ == 'tel':
+                    value = re.sub(r'[\s()\-]','',value)
+                    if not re.fullmatch(r'\+?[0-9]{7,15}',value):
+                        raise ValueError
+                if typ == 'date' and date.fromisoformat(value).isoformat()!=value:
+                    raise ValueError
+        if field['required'] and not value:
+            raise ValueError
+        answers[key] = value
+    if not any(answers.values()):
+        raise ValueError
+    return answers
+
+
+def allow_submission(db, address, now):
+    db.execute('DELETE FROM limits WHERE stamp<?',(now-900,))
+    if db.execute('SELECT count(*) FROM limits WHERE address=?',(address,)).fetchone()[0] >= 5:
+        return False
+    db.execute('INSERT INTO limits VALUES (?,?)',(address,now))
+    return True
+
+
 class Site(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
     def is_admin(self, host):
-        match = re.search(r'(?:^|; *)rasta_session=([^;\s]+)', self.headers.get('Cookie', ''))
-        if not match:
+        sessions = [item.strip() for header in self.headers.get_all('Cookie', [])
+                    for item in header.split(';') if item.strip().startswith('rasta_session=')]
+        if len(sessions) != 1 or not re.fullmatch(r'rasta_session=[A-Za-z0-9_-]+', sessions[0]):
             return False
         with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
             client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
                 'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
-                'Cookie':'rasta_session='+match[1]})
+                'Cookie':sessions[0]})
             response = client.getresponse()
             # Middleware may have spent the refresh token before the page
             # redirects, denies access, or fails while streaming its body.
@@ -89,8 +268,11 @@ class Site(BaseHTTPRequestHandler):
             ]
             if response.status != 200 or response.headers.get_content_type() != 'text/html':
                 return False
-            page = response.read(4_000_001).decode()
-            return (len(page) < 4_000_000 and 'NEXT_HTTP_ERROR_FALLBACK;404' not in page
+            body = response.read(4_000_000)
+            if len(body) >= 4_000_000 or response.length:
+                return False
+            page = body.decode()
+            return ('NEXT_HTTP_ERROR_FALLBACK;' not in page
                     and 'NEXT_REDIRECT' not in page and 'data-workspace-page-header' in page
                     and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
 
@@ -117,7 +299,7 @@ class Site(BaseHTTPRequestHandler):
         self.session_updates = []
         try:
             self.dispatch()
-        except (ValueError,TypeError):
+        except (ValueError,TypeError,RecursionError):
             self.error(400,'اطلاعات واردشده را بررسی کنید.')
         except (sqlite3.Error,OSError,HTTPException):
             self.error(503,'سرویس در دسترس نیست. کمی بعد دوباره تلاش کنید.')
@@ -131,28 +313,133 @@ class Site(BaseHTTPRequestHandler):
         if (host not in HOSTS or self.headers.get_all('Host') != [host]
                 or (write and self.headers.get_all('Origin') != ['https://' + host])):
             return self.error(403,'مبدأ نامعتبر است.')
-        if path in ('/site/manage','/site/requests','/site/status') or (write and path=='/site/content'):
+        if path in ADMIN_PATHS or (write and path=='/site/content') or (not write and path=='/site/answers'):
             if not self.is_admin(host):
                 if path=='/site/manage':
-                    return self.send(('<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/site/admin.css"><title>ورود مدیر</title><main><h1>مدیریت وب‌سایت رستا</h1><p>برای دسترسی به این صفحه با حساب مدیر سامانه وارد شوید.</p><a href="/login">ورود به پنل</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>').encode(),403,MIME['.html'])
+                    return self.send(('<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/site/admin.css"><title>ورود مدیر</title><main><h1>مدیریت وب‌سایت رستا</h1><p>برای مدیریت مطالب و فرم‌ها، با حساب مدیر سامانه وارد شوید.</p><a href="/auth/login?returnTo=%2Fsite%2Fmanage">ورود به مدیریت محتوا</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>').encode(),403,MIME['.html'])
                 return self.error(403,'دسترسی مدیر سامانه لازم است.')
+        if not write and path.startswith('/site/media/'):
+            media = stored_media(host, path)
+            if not media:
+                return self.error(404,'تصویر پیدا نشد.')
+            return self.send(media.read_bytes(),200,'image/webp')
+        if write and path=='/site/upload':
+            if not UPLOAD_LOCK.acquire(blocking=False):
+                return self.error(429,'بارگذاری دیگری در جریان است. کمی بعد دوباره تلاش کنید.')
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if not 0 < length <= 4*1024**2+128 or self.headers.get_content_type()!='application/json':
+                    return self.error(400,'تصویر باید حداکثر ۳ مگابایت باشد.')
+                data=json.loads(self.rfile.read(length))
+                if not isinstance(data,dict):
+                    raise ValueError
+                return self.send({'ok':True,'image':save_media(host, data)})
+            except ValueError:
+                return self.error(400,'تصویر ثابت JPG، PNG یا WebP تا ۳ مگابایت و ۸ مگاپیکسل انتخاب کنید.')
+            finally:
+                UPLOAD_LOCK.release()
         if not write and path in FILES:
             file=ROOT/FILES[path]
             return self.send(file.read_bytes(),200,MIME[file.suffix])
         if write:
             length=int(self.headers.get('Content-Length','0'))
-            if not 0<length<=24576 or self.headers.get_content_type()!='application/json':
+            if not 0<length<=(131072 if path in CMS_PATHS or path=='/site/answers' else 24576) or self.headers.get_content_type()!='application/json':
                 return self.error(400,'قالب درخواست نامعتبر است.')
             data=json.loads(self.rfile.read(length))
             if not isinstance(data,dict):
                 raise ValueError
         with closing(connect()) as db:
+            forms = document_key(host, 'forms')
+            if path=='/site/summary' and not write:
+                counts = db.execute("""
+                    SELECT
+                      (SELECT COUNT(*) FROM documents WHERE kind=? AND published=1) AS forms,
+                      (SELECT COUNT(*) FROM documents WHERE kind=? AND published=1) AS articles,
+                      (SELECT COUNT(*) FROM inquiries i JOIN inquiry_hosts h ON h.inquiry_id=i.id
+                       WHERE h.host=? AND i.status='new') AS contacts,
+                      (SELECT COUNT(*) FROM submissions s JOIN documents d ON d.id=s.form_id
+                       WHERE d.kind=? AND s.status='new') AS answers
+                    """, (forms, document_key(host, 'articles'), host, forms)).fetchone()
+                return self.send(dict(counts))
+            if path in CMS_PATHS:
+                kind = CMS_PATHS[path]
+                scoped_kind = document_key(host, kind)
+                management = path in ADMIN_PATHS
+                if not write:
+                    rows = db.execute('SELECT id,data FROM documents WHERE kind=? AND (? OR published=1) ORDER BY id DESC',
+                                      (scoped_kind,management))
+                    return self.send({kind:[dict(json.loads(r['data']),id=r['id']) for r in rows]})
+                if not management:
+                    return self.error(405,'روش درخواست مجاز نیست.')
+                doc = cms_document(host,kind,data)
+                saved = json.dumps(doc, ensure_ascii=False)
+                key = data.get('id')
+                if key is None:
+                    key = db.execute('INSERT INTO documents(kind,published,data) VALUES (?,?,?)',
+                                     (scoped_kind,doc['published'],saved)).lastrowid
+                elif not db.execute('UPDATE documents SET published=?,data=? WHERE id=? AND kind=?',
+                                    (doc['published'],saved,identifier(key),scoped_kind)).rowcount:
+                    return self.error(404,'این مورد پیدا نشد.')
+                db.commit()
+                return self.send({'ok':True,'id':key})
+            if path=='/site/answers' and write:
+                if data.get('website'):
+                    raise ValueError
+                form_id = identifier(data.get('formId'))
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute("SELECT data FROM documents WHERE kind=? AND id=? AND published=1",
+                                 (forms,form_id)).fetchone()
+                if not row:
+                    return self.error(404,'فرم مورد نظر در دسترس نیست.')
+                form = dict(json.loads(row['data']),id=form_id)
+                answers = validate_answers(form,data.get('answers'))
+                now = int(time.time())
+                if not allow_submission(db,self.headers.get('X-Real-IP',self.client_address[0]),now):
+                    return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
+                db.execute('INSERT INTO submissions(form_id,created,form,answers) VALUES (?,?,?,?)',
+                           (form_id,now,json.dumps(form,ensure_ascii=False),json.dumps(answers,ensure_ascii=False)))
+                db.commit()
+                return self.send({'ok':True},201)
+            if path=='/site/answers' and not write:
+                query = parse_qs(urlsplit(self.path).query)
+                page = max(1,min(1000000,int(query.get('page',['1'])[0])))
+                form_id = identifier(int(query['formId'][0])) if 'formId' in query else None
+                rows = db.execute("""
+                    SELECT s.id,s.created,s.status,s.form,s.answers
+                    FROM submissions s JOIN documents d ON d.id=s.form_id
+                    WHERE d.kind=? AND (? IS NULL OR s.form_id=?)
+                    ORDER BY s.id DESC LIMIT ? OFFSET ?
+                    """, (forms, form_id, form_id, PAGE_SIZE + 1, (page-1)*PAGE_SIZE)).fetchall()
+                return self.send({'rows':[dict(r,form=json.loads(r['form']),answers=json.loads(r['answers']))
+                                          for r in rows[:PAGE_SIZE]],'more':len(rows)>PAGE_SIZE})
+            if path=='/site/answer-status' and write:
+                key = identifier(data.get('id'))
+                if data.get('status') not in STATES:
+                    raise ValueError
+                updated = db.execute("""
+                    UPDATE submissions SET status=? WHERE id=? AND EXISTS (
+                        SELECT 1 FROM documents WHERE id=submissions.form_id AND kind=?
+                    )
+                    """, (data['status'], key, forms))
+                if updated.rowcount != 1:
+                    return self.error(404,'پاسخ پیدا نشد.')
+                db.commit()
+                return self.send({'ok':True})
             if path=='/site/content':
+                homepage = document_key(host, 'homepage')
                 if write:
                     value={k:clean(data,k,n) for k,n in zip(DEFAULT,(100,320,1600))}
-                    db.execute('INSERT OR REPLACE INTO content VALUES (1,?)',(json.dumps(value),))
+                    saved = json.dumps(value)
+                    db.execute('BEGIN IMMEDIATE')
+                    if not db.execute('UPDATE documents SET data=? WHERE kind=?', (saved, homepage)).rowcount:
+                        db.execute('INSERT INTO documents(kind,published,data) VALUES (?,1,?)',
+                                   (homepage, saved))
                     db.commit()
-                row=db.execute('SELECT data FROM content WHERE id=1').fetchone()
+                    return self.send(value)
+                row = db.execute('SELECT data FROM documents WHERE kind=?', (homepage,)).fetchone()
+                if row is None:
+                    # The original shared public landing copy is a read-only default.
+                    row = db.execute('SELECT data FROM content WHERE id=1').fetchone()
                 return self.send(json.loads(row[0]) if row else DEFAULT)
             if path=='/site/contact' and write:
                 if data.get('website'):
@@ -166,10 +453,8 @@ class Site(BaseHTTPRequestHandler):
                     return self.error(400,'نام و شماره تماس ۱۱ رقمی را بررسی کنید.')
                 now=int(time.time())
                 addr=self.headers.get('X-Real-IP',self.client_address[0])
-                db.execute('DELETE FROM limits WHERE stamp<?',(now-900,))
-                if db.execute('SELECT count(*) FROM limits WHERE address=?',(addr,)).fetchone()[0]>=5:
+                if not allow_submission(db,addr,now):
                     return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
-                db.execute('INSERT INTO limits VALUES (?,?)',(addr,now))
                 inquiry = db.execute(
                     'INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',
                     (now, name, phone, org, msg))

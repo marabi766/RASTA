@@ -11,6 +11,8 @@
     <link rel="icon" href="/brand/rasta.svg" />
     <link rel="stylesheet" href="/site/style.css" />
     <script defer src="/site/app.js"></script>
+    <link rel="stylesheet" href="/site/stories.css" />
+    <script defer src="/site/stories.js"></script>
   </head>
   <body>
     <a class="skip" href="#main">رفتن به محتوا</a>
@@ -21,11 +23,13 @@
           ><img src="/brand/rasta.svg" width="48" height="48" alt="" />رستا</a
         >
         <nav id="menu">
-          <a href="#home">خانه</a><a href="#services">خدمات رستا</a><a href="#story">درباره ما</a
+          <a href="#home">خانه</a><a href="#services">خدمات رستا</a><a href="#guides">راهنماها</a
+          ><a href="#forms">فرم‌ها</a><a href="#story">دربارهٔ ما</a
           ><a href="#contact">تماس با ما</a>
         </nav>
         <a class="button login" href="/login"
-          >ورود به پنل <svg viewBox="0 0 24 24"><path d="M10 4H4v16h6M21 12H8m5-5-5 5 5 5" /></svg
+          >ورود به سامانه
+          <svg viewBox="0 0 24 24"><path d="M10 4H4v16h6M21 12H8m5-5-5 5 5 5" /></svg
         ></a>
         <button id="toggle" aria-expanded="false" aria-label="فهرست" aria-controls="menu">
           <svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18" /></svg>
@@ -33,17 +37,16 @@
       </header>
       <main id="main">
         <div class="key">سامانه تأمین و خرید سازمانی</div>
-        <h1>رستا<span id="headline">از استعلام تا تحویل قطعه</span></h1>
+        <h1>رستا<span id="headline">تأمین قطعات ناوگان سازمانی</span></h1>
         <p id="description">
-          برای ناوگان سازمانتان قطعه پیدا کنید، قیمت تأمین‌کنندگان را مقایسه کنید و سفارش را تا
-          تحویل پی بگیرید.
+          رستا به دهیاری‌ها و سازمان‌ها امکان می‌دهد قیمت قطعات را استعلام کنند، پیشنهادهای
+          تأمین‌کنندگان را بسنجند و سفارش را تا زمان تحویل پیگیری کنند.
         </p>
         <div class="actions">
           <a class="button" href="#contact"
-            >درخواست معرفی سامانه
-            <svg viewBox="0 0 24 24"><path d="M21 12H3m7-7-7 7 7 7" /></svg></a
+            >درخواست جلسهٔ معرفی <svg viewBox="0 0 24 24"><path d="M21 12H3m7-7-7 7 7 7" /></svg></a
           ><a class="text" href="#services"
-            >آشنایی با خدمات <svg viewBox="0 0 24 24"><path d="M5 8l7 7 7-7" /></svg
+            >معرفی خدمات <svg viewBox="0 0 24 24"><path d="M5 8l7 7 7-7" /></svg
           ></a>
         </div>
       </main>
@@ -53,35 +56,36 @@
     </section>
     <section class="wrap features" id="services">
       <div class="key">خدمات رستا</div>
-      <h2>برای خرید بعدی، از کجا شروع کنیم؟</h2>
+      <h2>مراحل تأمین قطعات در رستا</h2>
       <div class="two">
         <div class="choices">
           <details open>
             <summary>بازارگاه قطعات</summary>
             <p>
-              قطعه را در فهرست کالاها پیدا کنید و پیشنهادهای فروشندگان را از نظر قیمت و تعداد قابل
-              تأمین کنار هم ببینید.
+              کارشناس خرید، قطعهٔ مورد نیاز را در فهرست کالاها جست‌وجو می‌کند و قیمت و موجودی
+              اعلام‌شدهٔ هر تأمین‌کننده را بررسی می‌کند.
             </p>
           </details>
           <details>
             <summary>استعلام قیمت</summary>
             <p>
-              مشخصات فنی و تعداد مورد نیاز را بنویسید، از فروشندگان دعوت کنید و پیشنهادهای دریافتی
-              را برای تصمیم‌گیری مقایسه کنید.
+              واحد تدارکات مشخصات فنی قطعه و تعداد مورد نیاز را ثبت می‌کند. تأمین‌کنندگان دعوت‌شده
+              پیشنهادهای خود را ارائه می‌کنند تا کارشناس خرید بتواند آن‌ها را بر اساس شرایط یکسان
+              مقایسه کند.
             </p>
           </details>
           <details>
             <summary>خرید تجمیعی</summary>
             <p>
-              نیاز مشترک چند واحد را در یک درخواست خرید جمع کنید تا فروشنده برای کل تعداد قیمت بدهد
-              و سهم هر واحد روشن بماند.
+              واحدهای سازمان می‌توانند درخواست‌های خرید یک قطعه را تجمیع کنند. در این صورت،
+              تأمین‌کننده قیمت را برای کل سفارش اعلام می‌کند و سهم هر واحد از سفارش مشخص می‌ماند.
             </p>
           </details>
           <details>
             <summary>سفارش و تحویل</summary>
             <p>
-              وضعیت سفارش را از ثبت تا ارسال ببینید، شماره پیگیری را بررسی کنید و پس از دریافت کالا،
-              تحویل را تأیید کنید.
+              مسئول خرید می‌تواند وضعیت ارسال و شمارهٔ پیگیری سفارش را بررسی کند. مسئول تحویل نیز پس
+              از تطبیق اقلام دریافتی با سفارش، تحویل کالا را تأیید می‌کند.
             </p>
           </details>
         </div>
@@ -120,24 +124,53 @@
         </div>
       </div>
     </section>
+    <section id="forms">
+      <div class="wrap">
+        <div class="formhead">
+          <div>
+            <div class="key">درخواست‌های تخصصی</div>
+            <h2>فرم‌های مخاطبان</h2>
+          </div>
+          <select id="groups" aria-label="گروه مخاطبان">
+            <option value="">همهٔ گروه‌ها</option>
+          </select>
+        </div>
+        <div id="formlist" aria-live="polite"></div>
+      </div>
+    </section>
+    <section class="wrap" id="guides" hidden>
+      <div class="key">دانش و تجربه</div>
+      <h2>راهنمای خرید و تأمین قطعات</h2>
+      <div id="library"></div>
+    </section>
+    <dialog id="reader" aria-labelledby="topic">
+      <div class="head">
+        <h2 id="topic"></h2>
+        <button id="dismiss" aria-label="بستن">×</button>
+      </div>
+      <div id="reading"></div>
+    </dialog>
     <section id="story">
       <div class="wrap two">
         <div>
-          <div class="key">درباره ما</div>
+          <div class="key">دربارهٔ ما</div>
           <h2>رستا نوآور انفورماتیک</h2>
         </div>
         <p id="about">
-          ما رستا را برای تیم‌های تدارکات و مسئولان ناوگان در دهیاری‌ها و سازمان‌ها ساخته‌ایم.
-          هدفمان این است که خریدار و فروشنده، از اولین درخواست قیمت تا رسید تحویل، به یک سابقه مشترک
-          از خرید دسترسی داشته باشند.
+          شرکت رستا نوآور انفورماتیک سامانهٔ رستا را برای مدیریت خرید قطعات ناوگان دهیاری‌ها و
+          سازمان‌ها طراحی کرده است. در این سامانه، واحدهای متقاضی، کارشناسان تدارکات و تأمین‌کنندگان
+          به تناسب مسئولیت خود به سوابق درخواست، استعلام، سفارش و تحویل دسترسی دارند.
         </p>
       </div>
     </section>
     <section id="contact" class="wrap two">
       <div>
         <div class="key">تماس با ما</div>
-        <h2>رستا را از نزدیک ببینید</h2>
-        <p>از نیاز سازمانتان بگویید تا برای هماهنگی جلسه معرفی با شما تماس بگیریم.</p>
+        <h2>درخواست جلسهٔ معرفی سامانه</h2>
+        <p>
+          برای هماهنگی جلسه، نام و شمارهٔ تماس خود را ثبت کنید. شرح نیازهای سازمان به کارشناسان رستا
+          کمک می‌کند تا محتوای جلسه را متناسب با فعالیت شما تنظیم کنند.
+        </p>
       </div>
       <form action="/site/contact" method="post">
         <label

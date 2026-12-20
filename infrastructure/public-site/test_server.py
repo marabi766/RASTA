@@ -102,6 +102,95 @@ class InquiryIsolationTest(SiteTestCase):
         return self.request('/site/status', method='POST', host=site,
                             origin='https://' + site, cookie=SESSIONS[site], body=body)
 
+    def api(self, host, route, data=None):
+        return self.request('/site/' + route, host=host, origin='https://' + host,
+                            cookie=SESSIONS[host], method='GET' if data is None else 'POST',
+                            body=b'' if data is None else json.dumps(data).encode())
+
+    def publish_form(self):
+        form = {'title': 'Feedback', 'published': True, 'host': IP_HOST,
+                'fields': [{'key': 'note', 'type': 'text', 'label': 'Note', 'required': True}]}
+        reply = self.api(HOST, 'manage-forms', form)
+        self.assertEqual(reply.status, 200)
+        return dict(form, id=json.load(reply)['id'])
+
+    def test_form_visibility_submission_review_and_withdrawal_are_host_bound(self):
+        form = self.publish_form()
+        answer = {'formId': form['id'], 'answers': {'note': 'Private'}}
+        self.assertEqual(self.submit(HOST, 'Contact').status, 201)
+        self.assertEqual(self.api(IP_HOST, 'answers', answer).status, 404)
+        self.assertEqual(self.api(IP_HOST, 'manage-forms', dict(form, published=False)).status, 404)
+        self.assertEqual(self.api(HOST, 'answers', answer).status, 201)
+        self.assertEqual(json.load(self.api(HOST, 'summary')),
+                         dict(forms=1, articles=0, contacts=1, answers=1))
+        self.assertEqual(json.load(self.api(IP_HOST, 'summary')),
+                         dict(forms=0, articles=0, contacts=0, answers=0))
+        for route in ('forms', 'manage-forms'):
+            self.assertEqual(json.load(self.api(IP_HOST, route)), {'forms': []})
+        for route in ('answers', 'answers?formId=' + str(form['id'])):
+            self.assertEqual(json.load(self.api(IP_HOST, route)), {'rows': [], 'more': False})
+        row, = json.load(self.api(HOST, 'answers'))['rows']
+        change = {'id': row['id'], 'status': 'closed', 'host': HOST}
+        self.assertEqual(self.api(IP_HOST, 'answer-status', change).status, 404)
+        self.assertEqual(self.api(HOST, 'manage-forms', dict(form, published=False)).status, 200)
+        self.assertEqual(self.api(HOST, 'answers', answer).status, 404)
+        self.assertEqual(json.load(self.api(HOST, 'forms')), {'forms': []})
+        self.assertEqual(json.load(self.api(HOST, 'answers'))['rows'][0]['status'], 'new')
+        self.assertEqual(self.api(HOST, 'answer-status', change).status, 200)
+        self.assertEqual(json.load(self.api(HOST, 'summary'))['answers'], 0)
+
+    def test_unbound_form_and_responses_stay_private_on_both_hosts(self):
+        with closing(server.connect()) as db:
+            form = db.execute("INSERT INTO documents(kind,published,data) VALUES ('forms',1,'{}')")
+            answer = db.execute(
+                "INSERT INTO submissions(form_id,created,form,answers) VALUES (?,1,'{}','{}')",
+                (form.lastrowid,))
+            db.commit()
+        for host in PORTALS:
+            self.assertEqual(json.load(self.api(host, 'manage-forms')), {'forms': []})
+            self.assertEqual(json.load(self.api(host, 'answers'))['rows'], [])
+            change = dict(id=answer.lastrowid, status='closed')
+            self.assertEqual(self.api(host, 'answer-status', change).status, 404)
+            self.assertEqual(json.load(self.api(host, 'summary'))['answers'], 0)
+        with closing(server.connect()) as db:
+            row = db.execute('SELECT status FROM submissions WHERE id=?', (answer.lastrowid,)).fetchone()
+            self.assertEqual(row['status'], 'new')
+
+    def test_contacts_and_answers_each_consume_one_shared_slot(self):
+        answer = {'formId': self.publish_form()['id'], 'answers': {'note': 'Example'}}
+        for _ in range(2):
+            self.assertEqual(self.submit(HOST, 'Contact').status, 201)
+            self.assertEqual(self.api(HOST, 'answers', answer).status, 201)
+        self.assertEqual(self.api(HOST, 'answers', answer).status, 201)
+        self.assertEqual(self.submit(HOST, 'Contact').status, 429)
+        self.assertEqual(self.api(HOST, 'answers', answer).status, 429)
+        self.assertEqual(json.load(self.api(HOST, 'summary')),
+                         dict(forms=1, articles=0, contacts=2, answers=3))
+
+    def test_homepage_articles_and_media_belong_to_one_host(self):
+        for headline in ('First', 'Second'):
+            self.assertEqual(self.api(HOST, 'content', {'headline': headline}).status, 200)
+        self.assertEqual(json.load(self.api(HOST, 'content'))['headline'], 'Second')
+        self.assertEqual(json.load(self.api(IP_HOST, 'content')), server.DEFAULT)
+        directory = server.media_directory(HOST)
+        directory.mkdir(parents=True)
+        filename = 'a' * 64 + '.webp'
+        (directory / filename).write_bytes(b'synthetic')
+        image = 'media/' + filename
+        self.assertEqual(self.api(HOST, image).read(), b'synthetic')
+        self.assertEqual(self.api(IP_HOST, image).status, 404)
+        draft = dict(title='Story', body='Text', published=False, image='/site/' + image)
+        self.assertEqual(self.api(IP_HOST, 'manage-articles', draft).status, 400)
+        key = json.load(self.api(HOST, 'manage-articles', draft))['id']
+        self.assertEqual(json.load(self.api(HOST, 'articles')), {'articles': []})
+        self.assertEqual(json.load(self.api(IP_HOST, 'manage-articles')), {'articles': []})
+        story = dict(draft, id=key, published=True, image='road')
+        self.assertEqual(self.api(IP_HOST, 'manage-articles', story).status, 404)
+        self.assertEqual(self.api(HOST, 'manage-articles', story).status, 200)
+        self.assertEqual(json.load(self.api(HOST, 'articles')), {'articles': [story]})
+        self.assertEqual(json.load(self.api(IP_HOST, 'articles')), {'articles': []})
+        self.assertEqual(json.load(self.api(IP_HOST, 'summary'))['articles'], 0)
+
     def test_only_validated_host_owns_contact_after_restart(self):
         for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
             reply = self.submit(owner, 'Contact ' + owner, host=other, site_host=other, organization=other)
@@ -221,6 +310,8 @@ class SessionRelayTest(SiteTestCase):
 
     def test_renewal_never_grants_access(self):
         for upstream in (portal(ROTATED, body=b'NEXT_REDIRECT' + ADMIN),
+                         portal(ROTATED, body=b'NEXT_HTTP_ERROR_FALLBACK;403' + ADMIN),
+                         portal(ROTATED, body=ADMIN.replace(b'data-workspace-page-header', b'')),
                          portal(ROTATED, mime='text/plain'), portal(ROTATED, status=403)):
             self.client.getresponse.return_value = upstream
             reply = self.request()
@@ -239,6 +330,8 @@ class SessionRelayTest(SiteTestCase):
     def test_renewal_survives_head_writes_and_local_errors(self):
         for method, path, body, status in (
             ('HEAD', '/site/manage', b'', 200),
+            ('GET', '/site/summary', b'', 200),
+            ('POST', '/site/manage-forms', b'{}', 400),
             ('POST', '/site/content', b'{"headline":"Example"}', 200),
             ('POST', '/site/status', b'{}', 400),
             ('GET', '/site/requests?page=bad', b'', 400),
@@ -267,6 +360,19 @@ class SessionRelayTest(SiteTestCase):
         reply = self.request()
         self.assertEqual(reply.status, 200)
         self.assertNotIn('Set-Cookie', reply.headers)
+
+    def test_incomplete_portal_body_denies_access(self):
+        upstream = portal(ROTATED)
+        upstream.length = len(ADMIN) + 1
+        self.client.getresponse.return_value = upstream
+        self.assertEqual(self.request('/site/answers').status, 403)
+
+    def test_management_requires_single_session_and_same_origin_writes(self):
+        for path in server.ADMIN_PATHS | {'/site/answers'}:
+            self.assertEqual(self.request(path, cookie='').status, 403)
+            self.assertEqual(self.request(path, cookie='rasta_session=a; rasta_session=b').status, 403)
+            self.assertEqual(self.request(path, method='POST', origin='https://' + IP_HOST).status, 403)
+        self.connection.assert_not_called()
 
     def test_pre_auth_denials_and_public_reads_cannot_relay(self):
         for reply, status in (
