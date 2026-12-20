@@ -243,10 +243,12 @@ describe('isolated purchase posting simulation', () => {
       expect(await handler().reconcile(page)).toEqual({
         items: [{ orderId: third.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
         nextCursor: third.orderId,
+        retryPage: { limit: 1 },
       });
       expect(query).toHaveBeenCalledTimes(2);
       expect(await handler().reconcile({ ...page, cursor: third.orderId })).toEqual({
         items: [{ orderId: first.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
+        retryPage: { cursor: third.orderId, limit: 1 },
       });
       expect(query).toHaveBeenCalledTimes(4);
       for (const [index, order] of [third, first].entries()) {
@@ -355,6 +357,7 @@ describe('isolated purchase posting simulation', () => {
       expect(initial).toStrictEqual({
         items: [{ orderId: peer.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
         nextCursor: peer.orderId,
+        retryPage: { limit: 1 },
       });
       expect(query).toHaveBeenCalledTimes(1);
       const personal = (owner: typeof first, orderId = owner.orderId) =>
@@ -370,7 +373,13 @@ describe('isolated purchase posting simulation', () => {
         items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
       });
       const deliver = () => handler().compensate(organizationId, peerCase);
-      const [retry, delivery, duplicate] = await Promise.all([recover(), deliver(), deliver()]);
+      const [retry, delivery, duplicate] = await Promise.all([
+        handler().reconcileTenant({ organizationId, ...initial?.retryPage }),
+        deliver(),
+        deliver(),
+      ]);
+      expect(retry?.nextCursor).toBe(peer.orderId);
+      expect(retry?.retryPage).toBeUndefined();
       expect([retry?.items[0]?.compensatedGrants, delivery, duplicate].sort()).toEqual([0, 0, 1]);
       expect(await handler().reconcileTenant({ organizationId })).toStrictEqual({
         items: [peer, first].map(({ orderId }) => ({
@@ -392,7 +401,7 @@ describe('isolated purchase posting simulation', () => {
       }
     }));
 
-  it('reports a mixed page without exposing evidence or skipping purchases after a failed read', () =>
+  it('retries a mixed page after a failed read without duplicate offsets or newly posted orders', () =>
     runWithContext(principal, async () => {
       const fourth = { ...first, orderId: 'ORD_00000000000000000000000004' };
       const orders = [first, second, third, fourth];
@@ -420,17 +429,9 @@ describe('isolated purchase posting simulation', () => {
             },
           ]);
       }
-      const page = { organizationId, userId, limit: orders.length };
-      queueApplied(first, caseId);
-      expect(await handler.reconcile({ ...page, limit: 1 })).toEqual({
-        items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
-        nextCursor: first.orderId,
-      });
-      queueApplied(first, caseId);
-      query
-        .mockRejectedValueOnce(new Error('reader unavailable'))
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([
+      const fourthCase = `SRV_${'4'.repeat(26)}`;
+      function queueRemainingEvidence(): void {
+        query.mockResolvedValueOnce([]).mockResolvedValueOnce([
           {
             id: purchase(third).settlementId,
             organizationId,
@@ -443,8 +444,20 @@ describe('isolated purchase posting simulation', () => {
             status: 'SETTLED',
           },
         ]);
-      queueApplied(fourth, `SRV_${'4'.repeat(26)}`);
-      expect(await handler.reconcile(page)).toEqual({
+        queueApplied(fourth, fourthCase);
+      }
+      const page = { organizationId, userId };
+      queueApplied(first, caseId);
+      expect(await handler.reconcile({ ...page, limit: 1 })).toEqual({
+        items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
+        nextCursor: first.orderId,
+      });
+      queueApplied(first, caseId);
+      query.mockRejectedValueOnce(new Error('reader unavailable'));
+      queueRemainingEvidence();
+      const partial = await handler.reconcile(page);
+      expect(partial).toStrictEqual({
+        retryPage: { limit: orders.length },
         items: [
           { orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
           { orderId: second.orderId, status: 'UNRESOLVED', compensatedGrants: null },
@@ -458,6 +471,25 @@ describe('isolated purchase posting simulation', () => {
         5n,
         0n,
       ]);
+
+      const fifth = { ...first, orderId: 'ORD_00000000000000000000000005' };
+      expect(await handler.simulate(fifth)).toBe(5);
+      queueApplied(first, caseId);
+      queueApplied(second, `SRV_${'2'.repeat(26)}`);
+      queueRemainingEvidence();
+      expect(await handler.reconcile({ ...page, ...partial?.retryPage })).toStrictEqual({
+        items: [
+          { orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+          { orderId: second.orderId, status: 'COMPENSATED', compensatedGrants: 1 },
+          { orderId: third.orderId, status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 },
+          { orderId: fourth.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+        ],
+        nextCursor: fourth.orderId,
+      });
+      const offsets = [...orders, fifth].map(
+        (order) => handler.statement(purchase(order))?.compensationPoints,
+      );
+      expect(offsets).toEqual([-5n, -5n, 0n, -5n, 0n]);
     }));
 
   it('recovers missed deliveries across an outage and races event replay without financial writes', () =>
@@ -493,6 +525,7 @@ describe('isolated purchase posting simulation', () => {
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([]);
       const unresolved = {
+        retryPage: { limit: 2 },
         items: [first, second].map(({ orderId }) => ({
           orderId,
           status: 'UNRESOLVED',
@@ -520,6 +553,7 @@ describe('isolated purchase posting simulation', () => {
         [recovery?.items[0]?.compensatedGrants, event, retry?.items[0]?.compensatedGrants].sort(),
       ).toEqual([0, 0, 2]);
       const replay = {
+        retryPage: unresolved.retryPage,
         items: [
           { orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
           unresolved.items[1],
