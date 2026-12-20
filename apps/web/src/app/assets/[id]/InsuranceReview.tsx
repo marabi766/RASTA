@@ -1023,7 +1023,7 @@ function PolicyOverlaps({
 }): ReactElement | null {
   const start = Date.parse(period.validFrom);
   const end = Date.parse(period.validTo);
-  const matches: ActivePolicy[] = [];
+  const matches: { policy: ActivePolicy; from: number; to: number }[] = [];
   let incomplete = !policies || !(start < end);
   for (const policy of policies ?? []) {
     if (policy.coverage !== period.coverage) continue;
@@ -1037,7 +1037,7 @@ function PolicyOverlaps({
     }
     const from = Math.max(start, policy.start);
     const to = Math.min(end, policy.end);
-    if (from < to) matches.push({ ...policy, start: from, end: to });
+    if (from < to) matches.push({ policy, from, to });
   }
   const unavailable =
     !simulated && incomplete ? (
@@ -1062,31 +1062,40 @@ function PolicyOverlaps({
       </p>
       {unavailable}
       <ul aria-label={label} className="flex flex-col gap-2">
-        {matches.map(({ href, insurerName, policyNumber, start: from, end: to }, index) => {
-          const title = (
-            <>
-              <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
-              <Identifier>{policyNumber}</Identifier>
-            </>
-          );
-          return (
-            <li key={href ?? index} className="break-words">
-              {simulated && href ? (
-                <a href={href} className="underline underline-offset-4">
-                  {title}
-                </a>
-              ) : (
-                title
-              )}
-              {!simulated && (
-                <p>
-                  بازهٔ هم‌پوشانی از <Identifier>{formatJalaliDateTime(from)}</Identifier> تا{' '}
-                  <Identifier>{formatJalaliDateTime(to)}</Identifier> به وقت تهران
-                </p>
-              )}
-            </li>
-          );
-        })}
+        {matches.map(
+          ({ policy: { href, insurerName, policyNumber, start, end }, from, to }, index) => {
+            const title = (
+              <>
+                <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
+                <Identifier>{policyNumber}</Identifier>
+              </>
+            );
+            return (
+              <li key={href ?? index} className="break-words">
+                {simulated && href ? (
+                  <a href={href} className="underline underline-offset-4">
+                    {title}
+                  </a>
+                ) : (
+                  title
+                )}
+                {!simulated && (
+                  <>
+                    <p>
+                      دورهٔ ثبت‌شدهٔ بیمه‌نامه از{' '}
+                      <Identifier>{formatJalaliDateTime(start)}</Identifier> تا{' '}
+                      <Identifier>{formatJalaliDateTime(end)}</Identifier> به وقت تهران
+                    </p>
+                    <p>
+                      بازهٔ هم‌پوشانی از <Identifier>{formatJalaliDateTime(from)}</Identifier> تا{' '}
+                      <Identifier>{formatJalaliDateTime(to)}</Identifier> به وقت تهران
+                    </p>
+                  </>
+                )}
+              </li>
+            );
+          },
+        )}
       </ul>
     </div>
   );

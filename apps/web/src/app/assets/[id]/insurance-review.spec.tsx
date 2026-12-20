@@ -875,10 +875,27 @@ describe('coverage before confirmation', () => {
     expect(screen.queryByRole('list', overlaps)).toBeNull();
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', reviewSecond));
-    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(confirmation).toBeVisible();
+    expect(confirmation).toBeEnabled();
+    expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
     expect(action).toHaveBeenCalledTimes(1);
     expect(reviewCall(0)[3].get(BASELINE_FIELD)).toBe(review.tokens.sampleB);
     expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+  }
+
+  function expectPeriods(policyNumber: string, recorded: string, clipped: string): void {
+    const list = within(screen.getByRole('list', overlaps));
+    const number = list.getByText(policyNumber);
+    expect(number).toBeVisible();
+    const row = within(number.closest('li')!);
+    const fullPeriod = row.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/);
+    const overlap = row.getByText(/^بازهٔ هم‌پوشانی از/);
+    expect(fullPeriod).toBeVisible();
+    expect(fullPeriod).toHaveTextContent(recorded);
+    expect(overlap).toBeVisible();
+    expect(overlap).toHaveTextContent(clipped);
   }
 
   describe('renewal', () => {
@@ -927,9 +944,11 @@ describe('coverage before confirmation', () => {
       const list = within(screen.getByRole('list', overlaps));
       expect(list.getAllByRole('listitem')).toHaveLength(1);
       expect(list.getByText(other.insurerName)).toBeVisible();
-      expect(list.getByText(other.policyNumber)).toBeVisible();
-      expect(list.getByText(formatJalaliDateTime(period.validFrom))).toBeVisible();
-      expect(list.getByText(formatJalaliDateTime(other.validTo))).toBeVisible();
+      expectPeriods(
+        other.policyNumber,
+        `از ${formatJalaliDateTime(other.validFrom)} تا ${formatJalaliDateTime(other.validTo)} به وقت تهران`,
+        'از ۱۴۰۵/۱۰/۲۰ ۰۳:۳۰ تا ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
+      );
       expect(list.queryByRole('link')).toBeNull();
       expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
       expect(screen.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeVisible();
@@ -988,23 +1007,46 @@ describe('coverage before confirmation', () => {
   });
 
   it('clips visible conflicts to the reviewed window and clears them on offer or scope changes', async () => {
-    const validFrom = '2027-02-11T00:00:00Z';
+    const validFrom = '2027-02-10T22:00:00Z';
     const validTo = '2027-03-11T00:00:00Z';
     const policies = [
       { ...policy, end: Date.parse(validTo) },
-      { ...policy, href: undefined, policyNumber: 'test-unlinked', start: Date.parse(validTo) },
+      {
+        ...policy,
+        href: undefined,
+        policyNumber: 'test-later',
+        start: Date.parse(validTo),
+        end: Date.parse('2028-01-13T00:00:00Z'),
+      },
+      {
+        ...policy,
+        href: undefined,
+        policyNumber: 'test-enclosing',
+        end: Date.parse('2028-01-12T00:00:00Z'),
+      },
       { ...policy, coverage: 'BODY', policyNumber: 'test-body' },
       { ...policy, end: Date.parse(validFrom), policyNumber: 'test-before' },
     ];
     const view = render(page(policies));
     await reviewSecondOffer({ ...coverageWindow, validFrom });
     const list = within(screen.getByRole('list', overlaps));
-    expect(list.getAllByRole('listitem')).toHaveLength(2);
+    expect(list.getAllByRole('listitem')).toHaveLength(3);
     expect(list.queryByRole('link')).toBeNull();
-    expect(list.getByText(policy.policyNumber)).toBeVisible();
-    expect(list.getByText('test-unlinked')).toBeVisible();
-    expect(list.getByText(formatJalaliDateTime(validFrom))).toBeVisible();
-    expect(list.getAllByText(formatJalaliDateTime(validTo))).toHaveLength(2);
+    expectPeriods(
+      policy.policyNumber,
+      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
+      'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
+    );
+    expectPeriods(
+      'test-later',
+      'از ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۳ ۰۳:۳۰ به وقت تهران',
+      'از ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
+    );
+    expectPeriods(
+      'test-enclosing',
+      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۲ ۰۳:۳۰ به وقت تهران',
+      'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۶/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
+    );
     expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
     expect(screen.queryByText(incomplete)).toBeNull();
 
@@ -1770,8 +1812,13 @@ describe('saved renewal simulation against its source policy', () => {
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775806' },
   } as const;
-  const page = (validTo: string, premiumMinor: string | null, history: boolean) => {
-    const policy = { ...source, validTo, premiumMinor };
+  const page = (
+    validTo: string,
+    premiumMinor: string | null,
+    history: boolean,
+    renewalRecoveryKey = source.renewalRecoveryKey,
+  ) => {
+    const policy = { ...source, validTo, premiumMinor, renewalRecoveryKey };
     const other = {
       ...source,
       id: 'INS_01J00000000000000000000002',
@@ -1803,6 +1850,20 @@ describe('saved renewal simulation against its source policy', () => {
 
   const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
 
+  it('clears the open history receipt when the same policy changes recovery scope', async () => {
+    sessionStorage.setItem(slot, reference);
+    action.mockResolvedValueOnce(receipt);
+    const { rerender } = render(page(source.validTo, null, true));
+    fireEvent.click(screen.getByRole('button', { name: /نمایش رسید شبیه‌سازی تمدید/ }));
+    expect(await screen.findByRole('group', receiptLimits)).toBeVisible();
+    expect(document.body).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+
+    rerender(page(source.validTo, null, true, 'another-scope'));
+    expect(screen.queryByRole('group', receiptLimits)).toBeNull();
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     'checks exact receipt excesses without fresh offers (history %s)',
     async (history) => {
@@ -1822,6 +1883,7 @@ describe('saved renewal simulation against its source policy', () => {
       setCeiling(deductibleLabel, '٣٤٩٩٧');
       expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
       rerender(page(source.validTo, '420000', history));
+      expect(screen.getByRole('group', receiptLimits)).toBe(limits);
       expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید بدون سقف');
       expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
       setCeiling(premiumLabel, '۰');
