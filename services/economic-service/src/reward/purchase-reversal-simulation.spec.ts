@@ -140,6 +140,27 @@ describe('purchase reversal simulation', () => {
       db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
       await expect(simulation.simulate(scope, first)).resolves.toBe(2);
       simulation.balance(scope)?.compensations.pop();
+      const statement = simulation.statement(scope);
+      if (!statement) throw new Error('Expected closing statement');
+      statement.lines[0]!.awardedPoints = 99n;
+      statement.lines[0]!.compensationPoints = -99n;
+      statement.lines.pop();
+      expect(simulation.statement(scope)?.lines).toEqual([
+        {
+          grantId: a.id,
+          ruleId: a.ruleId,
+          awardedPoints: 7n,
+          compensationPoints: -7n,
+          netPoints: 0n,
+        },
+        {
+          grantId: b.id,
+          ruleId: b.ruleId,
+          awardedPoints: 11n,
+          compensationPoints: -11n,
+          netPoints: 0n,
+        },
+      ]);
       expect(simulation.balance(scope)).toEqual(closing);
     }));
 
@@ -167,6 +188,7 @@ describe('purchase reversal simulation', () => {
     const check = async (): Promise<void> => {
       expect(PurchaseReversalSimulation.seed(db, scope, [a])).toBeNull();
       expect(simulation.balance(scope)).toBeNull();
+      expect(simulation.statement(scope)).toBeNull();
       await expect(simulation.simulate(scope, first)).resolves.toBeNull();
     };
     await (caller ? runWithContext(caller, check) : check());
@@ -183,6 +205,7 @@ describe('purchase reversal simulation', () => {
       ]) {
         const other = { ...scope, ...change };
         expect(simulation.balance(other)).toBeNull();
+        expect(simulation.statement(other)).toBeNull();
         await expect(simulation.simulate(other, first)).resolves.toBeNull();
       }
       expect(db.$queryRaw).not.toHaveBeenCalled();

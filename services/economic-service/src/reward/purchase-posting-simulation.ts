@@ -11,7 +11,11 @@ import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import { PurchaseReversalSimulation, type ReversalReader } from './purchase-reversal-simulation';
+import {
+  type PurchasePointsStatement,
+  PurchaseReversalSimulation,
+  type ReversalReader,
+} from './purchase-reversal-simulation';
 
 const scopeSchema = z.strictObject({
   organizationId: organizationIdSchema,
@@ -238,6 +242,11 @@ export class PurchasePostingSimulation {
 
   reversal(scope: Purchase): PurchaseReversalSimulation | null {
     return this.store.reversal(scope);
+  }
+
+  /** Only a seeded posting has grant identities to reconcile. */
+  statement(scope: Purchase): PurchasePointsStatement | null {
+    return this.reversal(scope)?.statement(scope) ?? null;
   }
 
   /** Added fixture points, zero on replay or full reversal, null if unresolved. */
