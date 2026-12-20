@@ -675,6 +675,23 @@ describe('isolated new-sale simulation', () => {
     const uncertain = { status: 'UNVERIFIED' };
     await expect(issue()).resolves.toEqual(uncertain);
     const original = write.mock.calls[0]![0];
+    const authorized = await runWithContext(actor, () =>
+      insurance.compareQuotes(command.assetId, undefined, undefined, false, true),
+    );
+    expect(authorized.offers.sampleA).toEqual(selection.offer);
+    const scope = hashRequest({
+      organizationId: actor.organizationId,
+      key: command.idempotencyKey,
+    });
+    const requestBinding = hashRequest({
+      scope,
+      userId: actor.userId,
+      assetId: command.assetId,
+      selection,
+      ownershipBinding: authorized.ownershipBinding,
+    });
+    expect(original.binding).toBe(requestBinding);
+    expect(simulate).toHaveBeenCalledWith(requestBinding);
     const first = restart();
     await expect(runWithContext(actor, () => first.adapter.status(command))).resolves.toEqual(
       uncertain,
@@ -688,6 +705,15 @@ describe('isolated new-sale simulation', () => {
     const second = restart();
     const receipt = { status: 'SIMULATED', reference: `SIM-${original.reference}` };
     await expect(runWithContext(actor, () => second.adapter.status(command))).resolves.toEqual(
+      receipt,
+    );
+    expect(read).toHaveBeenNthCalledWith(2, requestBinding);
+    expect(finish).toHaveBeenLastCalledWith(
+      expect.objectContaining({ key: scope, requestHash: requestBinding }),
+      expect.any(String),
+      receipt,
+    );
+    await expect(runWithContext(actor, () => second.adapter.issue(command))).resolves.toEqual(
       receipt,
     );
     await expect(issue()).resolves.toEqual(receipt);
