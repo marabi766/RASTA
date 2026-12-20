@@ -1,9 +1,140 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen } from '@testing-library/react';
-import { submitRewardRule } from './actions';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { submitRewardRule, submitRewardRuleReview } from './actions';
 import { RewardRuleForm } from './RewardRuleForm';
 
-jest.mock('./actions', () => ({ submitRewardRule: jest.fn() }));
+jest.mock('./actions', () => ({ submitRewardRule: jest.fn(), submitRewardRuleReview: jest.fn() }));
+
+const review = {
+  kind: 'READY',
+  token: 'sealed',
+  remainingMs: 60_000,
+  fields: {
+    submission: 'original',
+    replay: 'original-stamp',
+    points: '۳۷',
+    periodCap: '۵۰۰',
+    periodType: 'WEEK',
+    validFrom: '2026-04-04T13:30',
+    validTo: '2026-04-05T13:30',
+  },
+} as const;
+
+beforeEach(() => {
+  sessionStorage.clear();
+  jest.mocked(submitRewardRuleReview).mockReset().mockResolvedValue(review);
+  jest.mocked(submitRewardRule).mockReset();
+});
+
+it('persists before dispatch, restores a completely lost action after reload and waits for explicit retry', async () => {
+  let savedAtDispatch: string | null = null;
+  const submit = jest
+    .mocked(submitRewardRule)
+    .mockImplementationOnce(() => {
+      savedAtDispatch = sessionStorage.getItem('rewards.inactive-order-rule.v1');
+      return new Promise(() => {});
+    })
+    .mockResolvedValueOnce({ kind: 'CREATED' });
+  const first = render(
+    <RewardRuleForm csrf="csrf" submission={{ id: 'original', replay: 'original-stamp' }} />,
+  );
+  fireEvent.change(screen.getByLabelText('امتیاز هر سفارش'), { target: { value: '۳۷' } });
+  fireEvent.change(screen.getByLabelText(/سقف امتیاز هر فرد/), { target: { value: '۵۰۰' } });
+  fireEvent.change(screen.getByLabelText('دورهٔ سقف امتیاز'), { target: { value: 'WEEK' } });
+  fireEvent.change(screen.getByLabelText(/آغاز اعتبار/), { target: { value: '۱۴۰۵/۰۱/۱۵ ۱۳:۳۰' } });
+  fireEvent.change(screen.getByLabelText(/پایان اعتبار/), {
+    target: { value: '۱۴۰۵/۰۱/۱۶ ۱۳:۳۰' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' }));
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+  expect(savedAtDispatch).toBe(review.token);
+  expect(sessionStorage.length).toBe(1);
+  first.unmount();
+
+  render(<RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'fresh-stamp' }} />);
+  const retry = await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
+  expect(submitRewardRuleReview).toHaveBeenLastCalledWith(expect.any(FormData), review.token);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('status')).toBeNull();
+  for (const value of ['۳۷', '۵۰۰', 'هفتگی'])
+    expect(screen.getByDisplayValue(value).matches(':disabled')).toBe(true);
+  for (const name of ['validFrom', 'validTo'] as const) {
+    expect(document.querySelector<HTMLInputElement>('input[name="' + name + '"]')?.value).toBe(
+      review.fields[name],
+    );
+  }
+  fireEvent.click(retry);
+  await screen.findByRole('status');
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]?.[0]).toEqual({
+    kind: 'UNCONFIRMED',
+    submissionId: 'original',
+    correlationId: '-',
+  });
+  for (const [, form] of submit.mock.calls)
+    expect(Object.fromEntries(form)).toEqual({ csrf: 'csrf', ...review.fields });
+  expect(sessionStorage.length).toBe(0);
+});
+
+it.each(['INVALID', 'EXPIRED', 'REFUSED'] as const)(
+  'discards %s recovery without exposing terms or writing',
+  async (kind) => {
+    sessionStorage.setItem('rewards.inactive-order-rule.v1', review.token);
+    jest.mocked(submitRewardRuleReview).mockResolvedValueOnce({ kind });
+    render(<RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'new' }} />);
+    await screen.findByRole('alert');
+    expect(sessionStorage.length).toBe(0);
+    expect(screen.queryByDisplayValue('۳۷')).toBeNull();
+    expect(screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' }).matches(':disabled')).toBe(
+      true,
+    );
+    expect(submitRewardRule).not.toHaveBeenCalled();
+  },
+);
+
+it('expires during a lost retry and ignores a late unconfirmed response', async () => {
+  jest.useFakeTimers();
+  try {
+    sessionStorage.setItem('rewards.inactive-order-rule.v1', review.token);
+    let rejectRetry!: (error: Error) => void;
+    jest.mocked(submitRewardRule).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectRetry = reject;
+        }),
+    );
+    render(<RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'new' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' }));
+    expect(submitRewardRule).toHaveBeenCalledTimes(1);
+    act(() => {
+      jest.advanceTimersByTime(review.remainingMs);
+    });
+    expect(screen.getByRole('alert').textContent).toContain('مهلت ارسال');
+    expect(sessionStorage.length).toBe(0);
+    expect(screen.queryByDisplayValue('۳۷')).toBeNull();
+    await act(async () => rejectRetry(new Error('late response loss')));
+    expect(screen.getByRole('alert').textContent).toContain('مهلت ارسال');
+    expect(screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' }).matches(':disabled')).toBe(
+      true,
+    );
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('never dispatches if the tab cannot retain the recovery token', async () => {
+  const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+    throw new Error('quota');
+  });
+  try {
+    render(<RewardRuleForm csrf="csrf" submission={{ id: 'original', replay: 'stamp' }} />);
+    fireEvent.submit(screen.getByLabelText('امتیاز هر سفارش').closest('form')!);
+    expect((await screen.findByRole('alert')).textContent).toContain('نگهداری');
+    expect(submitRewardRule).not.toHaveBeenCalled();
+  } finally {
+    storage.mockRestore();
+  }
+});
 
 it.each(['RESTRICTED', 'UNAVAILABLE'] as const)('locks a stale form after %s', async (kind) => {
   const submit = jest.mocked(submitRewardRule).mockReset().mockResolvedValueOnce({ kind });

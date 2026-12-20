@@ -3,7 +3,12 @@
 import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { createInactiveOrderRule, type RuleOutcome } from '@/server/rewards-rules';
+import {
+  createInactiveOrderRule,
+  reviewInactiveOrderRule,
+  type RuleReview,
+  type RuleOutcome,
+} from '@/server/rewards-rules';
 import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
 export type RuleState =
@@ -12,6 +17,15 @@ export type RuleState =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | { kind: 'IN_PROGRESS'; submissionId: string; correlationId: string }
   | (UnconfirmedWriteState & { expired?: boolean });
+
+export async function submitRewardRuleReview(
+  form: FormData,
+  token: string | null,
+): Promise<RuleReview | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return reviewInactiveOrderRule(session, form, token);
+}
 
 export async function submitRewardRule(previous: RuleState, form: FormData): Promise<RuleState> {
   const result = await keepUnconfirmedWith<RuleState>(

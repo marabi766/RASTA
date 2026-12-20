@@ -22,6 +22,7 @@ import {
   newRewardRuleSubmission,
 } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
+import { submissionBinding } from '@/server/submission';
 import { RewardRuleForm } from './RewardRuleForm';
 import {
   AppShell,
@@ -425,7 +426,11 @@ export default async function RewardRulesPage({
             title="ثبت قاعدهٔ غیرفعال برای تکمیل سفارش"
             description="این قاعده فقط برای سازمان فعال ثبت می‌شود. ثبت آن امتیاز یا اعتبار مالی ایجاد نمی‌کند."
           >
-            <RewardRuleForm csrf={session.csrfToken} submission={creation.submission} />
+            <RewardRuleForm
+              key={submissionBinding(session).session}
+              csrf={session.csrfToken}
+              submission={creation.submission}
+            />
           </Section>
         ) : (
           creation && (
