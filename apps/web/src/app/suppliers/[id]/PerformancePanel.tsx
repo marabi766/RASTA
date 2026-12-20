@@ -1,7 +1,8 @@
-import { Section } from '@/ui';
+import { ButtonLink, Section } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import type { ReadResult, SupplierDetail, SupplierPerformance } from '@/server/suppliers';
 
+const HTTP_SERVER_ERROR_MIN = 500;
 const labels = {
   QUALITY: 'کیفیت',
   ON_TIME: 'تحویل به‌موقع',
@@ -27,10 +28,12 @@ function percent(value: number) {
 export function PerformancePanel({
   supplier,
   result,
+  retryHref,
 }: {
   supplier: SupplierDetail;
   result: ReadResult<SupplierPerformance> | undefined;
-}) {
+  retryHref?: string | undefined;
+}): React.ReactElement {
   const record =
     result?.kind === 'OK' &&
     result.data.supplierId === supplier.id &&
@@ -39,13 +42,25 @@ export function PerformancePanel({
       : undefined;
   const title = 'عملکرد تأمین‌کننده';
   if (record?.status !== 'MEASURED') {
+    const retry =
+      result?.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN && retryHref;
     const message = record
       ? missing[record.reason]
-      : result?.kind === 'MALFORMED' || result?.kind === 'UNAVAILABLE'
+      : retry
         ? 'دریافت امتیاز ممکن نشد. کمی بعد دوباره تلاش کنید.'
         : 'نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.';
     return (
-      <Section headingId="supplier-performance" title={title}>
+      <Section
+        headingId="supplier-performance"
+        title={title}
+        actions={
+          retry ? (
+            <ButtonLink href={retry} tone="secondary" referrerPolicy="no-referrer">
+              تلاش دوباره برای دریافت عملکرد
+            </ButtonLink>
+          ) : null
+        }
+      >
         <p className="text-sm text-content-muted">{message}</p>
       </Section>
     );

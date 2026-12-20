@@ -42,12 +42,12 @@ import { ownValue } from '@/lib/own-key';
 
 export interface SupplierDetailScreenProps {
   readonly result: ReadResult<SupplierDetail>;
+  readonly performance?: ReadResult<SupplierPerformance> | undefined;
   /**
    * What the write that sent the person here did — decided by the page, which
    * accepts it only from a flash the server signed for this session and this
    * supplier (`server/flash.ts`), never from a bare query value.
    */
-  readonly performance?: ReadResult<SupplierPerformance> | undefined;
   readonly notice?: SupplierNotice;
   readonly commands?: SupplierCommandsView;
 }
@@ -57,7 +57,7 @@ export function SupplierDetailScreen({
   notice,
   performance,
   commands = NO_COMMANDS,
-}: SupplierDetailScreenProps) {
+}: SupplierDetailScreenProps): React.ReactElement {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="این تأمین‌کننده در اختیار شما نیست." />;
   }
@@ -81,6 +81,14 @@ export function SupplierDetailScreen({
   }
 
   const supplier = result.data;
+  // A bare detail GET rechecks the current session and supplier before reading
+  // private performance. Never carry a write notice or tenant data in the URL.
+  const performanceRetryHref =
+    performance?.kind === 'UNAVAILABLE' &&
+    supplier.organizationId &&
+    /^[A-Za-z0-9_-]+$/.test(supplier.id)
+      ? `/suppliers/${encodeURIComponent(supplier.id)}`
+      : undefined;
 
   return (
     <div className="flex flex-col gap-6">
@@ -125,7 +133,7 @@ export function SupplierDetailScreen({
         </dl>
       </Section>
 
-      <PerformancePanel supplier={supplier} result={performance} />
+      <PerformancePanel supplier={supplier} result={performance} retryHref={performanceRetryHref} />
       <QualificationsSection
         qualifications={supplier.qualifications}
         decisions={commands.decisions}

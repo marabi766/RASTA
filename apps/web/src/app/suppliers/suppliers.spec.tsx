@@ -1,12 +1,15 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within, type BoundFunctions, type queries } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import { GatewayRequestError } from '@/server/gateway';
 import {
+  fetchOwnPerformance,
   fetchSupplier,
   fetchSuppliers,
   type ReadResult,
   type SupplierDetail,
   type SupplierPage,
+  type SupplierPerformance,
   type SupplierSummary,
 } from '@/server/suppliers';
 
@@ -490,7 +493,7 @@ describe('a malformed timestamp, from the response to the page', () => {
  * have invented ("never suspended", "closed", "no active qualification", "not
  * currently valid", "no documents", no next page).
  */
-describe('a missing required field, from the response to the page', () => {
+describe('supplier reads from the response to the page', () => {
   beforeEach(() => {
     Object.assign(process.env, {
       API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -538,6 +541,126 @@ describe('a missing required field, from the response to the page', () => {
     qualifications: [QUALIFICATION_WIRE],
     suspensions: [SUSPENSION_WIRE],
   };
+
+  describe('private performance retry', () => {
+    const owner = {
+      ...session,
+      accessToken: actingAccessToken(session.organizationId, ['SUPPLIER']),
+    };
+    const measured = {
+      supplierId: SUPPLIER.id,
+      organizationId: owner.organizationId,
+      status: 'MEASURED',
+      score: '92.40',
+      formulaVersion: 2,
+      windowStart: '2026-08-01T00:00:00.000Z',
+      windowEnd: '2026-09-01T00:00:00.000Z',
+      calculatedAt: '2026-09-01T00:00:00.000Z',
+      eligibleSampleCount: 17,
+      coverageBp: 10000,
+      components: [
+        {
+          component: 'ON_TIME',
+          configuredWeightBp: 10000,
+          effectiveWeightBp: 10000,
+          componentScoreCentis: 9240,
+          sampleCount: 12,
+        },
+      ],
+    } satisfies SupplierPerformance;
+
+    function panel(): BoundFunctions<typeof queries> {
+      return within(screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' }));
+    }
+
+    async function readPage(id: string, viewer = owner): Promise<React.ReactElement> {
+      const result = await fetchSupplier(viewer, id);
+      const performance = await fetchOwnPerformance(viewer, id, result);
+      return <SupplierDetailScreen result={result} performance={performance} />;
+    }
+
+    async function failedRead(): Promise<string> {
+      mockCallGateway
+        .mockResolvedValueOnce({ data: DETAIL_WIRE })
+        .mockRejectedValueOnce(new GatewayRequestError(503, 'corr-test-outage'));
+      const view = render(await readPage(SUPPLIER.id));
+      expect(panel().getByText(/دریافت امتیاز ممکن نشد/)).toBeInTheDocument();
+      expect(panel().queryByRole('progressbar')).toBeNull();
+      const retry = panel().getByRole<HTMLAnchorElement>('link', {
+        name: 'تلاش دوباره برای دریافت عملکرد',
+      });
+      expect(retry).toHaveAttribute('href', '/suppliers/SUP_1');
+      expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const id = retry.pathname.slice('/suppliers/'.length);
+      view.unmount();
+      return id;
+    }
+
+    it('recovers from 503 with a fresh owner read and distinct order and component counts', async () => {
+      const id = await failedRead();
+      mockCallGateway
+        .mockResolvedValueOnce({ data: DETAIL_WIRE })
+        .mockResolvedValueOnce({ data: measured });
+      render(await readPage(id));
+
+      expect(mockCallGateway).toHaveBeenCalledTimes(4);
+      for (const call of [2, 4]) {
+        expect(mockCallGateway).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({
+            path: '/v1/suppliers/SUP_1/performance',
+            credential: expect.objectContaining({ organizationId: owner.organizationId }),
+          }),
+        );
+      }
+      expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
+      expect(panel().getByRole('progressbar', { name: 'تحویل به‌موقع' })).toHaveAttribute(
+        'value',
+        '92.4',
+      );
+      expect(panel().getByText('۱۷ سفارش واجد شرایط')).toBeInTheDocument();
+      expect(panel().getByText(/۱۲ نمونه/)).toBeInTheDocument();
+      expect(panel().queryByRole('link')).toBeNull();
+    });
+
+    it.each([
+      ['unauthenticated', new GatewayRequestError(401, 'corr-test-unauthenticated')],
+      ['denied', new GatewayRequestError(403, 'corr-test-denied')],
+      ['absent', new GatewayRequestError(404, 'corr-test-absent')],
+      ['wrong supplier', { ...measured, supplierId: 'SUP_OTHER' }],
+      ['wrong organization', { ...measured, organizationId: 'ORG_OTHER' }],
+    ] as const)('withholds metrics after a %s response', async (_, response) => {
+      const id = await failedRead();
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      if (response instanceof GatewayRequestError) mockCallGateway.mockRejectedValueOnce(response);
+      else mockCallGateway.mockResolvedValueOnce({ data: response });
+      render(await readPage(id));
+
+      expect(mockCallGateway).toHaveBeenCalledTimes(4);
+      expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
+      expect(panel().queryByRole('link')).toBeNull();
+      expect(panel().queryByRole('progressbar')).toBeNull();
+      expect(
+        panel().queryByText(/۹۲٫۴۰|سفارش واجد شرایط|نمونه|پوشش شاخص‌ها|نسخهٔ فرمول/),
+      ).toBeNull();
+    });
+
+    it('skips the performance request if the active organization changed before retry', async () => {
+      const id = await failedRead();
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(
+        await readPage(id, {
+          ...owner,
+          organizationId: 'ORG_OTHER',
+          accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
+        }),
+      );
+      expect(mockCallGateway).toHaveBeenCalledTimes(3);
+      expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
+      expect(panel().queryByRole('link')).toBeNull();
+      expect(panel().queryByRole('progressbar')).toBeNull();
+    });
+  });
 
   function without<T extends object>(value: T, field: keyof T): unknown {
     const copy: Partial<T> = { ...value };
