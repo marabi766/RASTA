@@ -15,7 +15,7 @@ import { LedgerService } from '../src/ledger/ledger.service';
 import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
-import { PrismaService } from '../src/prisma/prisma.service';
+import { type ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
 import {
   purchasePostingFixtureProvider,
   PurchasePostingSimulation,
@@ -48,36 +48,187 @@ function reader(tenant = organizationId, user = userId, role = 'DRIVER'): string
   });
 }
 
+const supplier = 'ORG-TEST-SUPPLIER';
+const transactionId = 'TXN_00000000000000000000000001';
+const completedAt = '2026-03-01T00:00:00.000Z';
+const at = new Date(completedAt);
+const system = createSystemContext({
+  organizationId,
+  callerService: SERVICE_NAME,
+  correlationId: 'test-purchase-flow',
+});
+const payload = {
+  orderId,
+  settlementId,
+  buyerOrganizationId: organizationId,
+  supplierOrganizationId: supplier,
+  totalAmountMinor: '100',
+  commissionAmountMinor: '1',
+  netAmountMinor: '99',
+  currency: 'IRR',
+  completedAt,
+};
+const event = {
+  eventId: 'test-purchase-completed',
+  eventName: 'ORDER_COMPLETED',
+  eventVersion: 1,
+  producer: 'marketplace-service',
+  aggregateType: 'Order',
+  aggregateId: orderId,
+  tenantId: organizationId,
+  correlationId: system.correlationId,
+  occurredAt: completedAt,
+  actor: { type: 'USER', id: 'USR-OTHER' },
+  payload,
+};
+const rule = {
+  id: ruleId,
+  organizationId,
+  triggerEvent: event.eventName,
+  rewardType: 'POINTS',
+  points: 15,
+  creditPerPointMinor: null,
+  periodType: 'MONTH',
+  periodCap: 20,
+  condition: null,
+  validFrom: at,
+  validTo: null,
+  historyId: 1n,
+  effectiveAt: at,
+  cutoverAt: at,
+  evaluated: false,
+  used: 15n,
+  reservations: 0n,
+};
+
+interface FrozenPurchase {
+  evaluation: { subjectUserId: string } & Record<string, unknown>;
+  details: { ruleId: string; points: number; periodKey: string }[];
+}
+
 function purchaseFixture() {
-  const source = {
+  const claim = { ...payload };
+  const settlement = {
+    id: settlementId,
+    transactionId,
     organizationId,
-    triggerEvent: 'ORDER_COMPLETED' as const,
+    payerOrganizationId: organizationId,
+    payeeOrganizationId: supplier,
+    grossAmountMinor: 100n,
+    commissionAmountMinor: 1n,
+    netAmountMinor: 99n,
+    currency: 'IRR',
+    sourceType: 'ORDER',
     sourceReference: orderId,
+    transactionType: 'MARKETPLACE_ORDER',
+    businessLine: 'PARTS',
+    status: 'SETTLED',
   };
-  const details = [{ ruleId, points, periodKey: '2026-03' }];
+  const order = jest.fn(async () => ({
+    ...claim,
+    id: orderId,
+    placedBy: userId,
+    economicSettlementId: claim.settlementId,
+    economicTransactionId: transactionId,
+    status: 'COMPLETED',
+    confirmedAt: completedAt,
+    receiptConfirmedAt: completedAt,
+    cancelledAt: null,
+    openDisputeId: null,
+    returnClear: true,
+  }));
   const query = jest.fn();
-  const provider = purchasePostingFixtureProvider({
-    readFixture: async () => ({
-      settlementId,
-      decision: { eligible: true, source, userId, candidates: details },
-      evaluation: {
-        ...source,
-        origin: 'EVENT',
-        outcome: 'EVALUATED',
-        subjectUserId: userId,
-        ruleIds: [ruleId],
+  const commits: FrozenPurchase[] = [];
+  const faults = { evaluation: {}, detail: {} };
+  const provider = purchasePostingFixtureProvider(() => {
+    let frozen: FrozenPurchase | null = null;
+    const db = {
+      async transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+        // Only publish the actual INSERT parameters after the reservation succeeds.
+        const writes = jest.fn().mockResolvedValue(1);
+        const tx = {
+          $executeRaw: writes,
+          $queryRaw: jest
+            .fn()
+            .mockResolvedValueOnce([]) // configuration lock
+            .mockResolvedValueOnce([{ id: transactionId }])
+            .mockResolvedValueOnce([{ ...settlement }])
+            .mockResolvedValueOnce([{ user_id: userId }])
+            .mockResolvedValueOnce([frozen ? { ...rule, id: null, evaluated: true } : rule]),
+        };
+        const result = await work(tx as unknown as ExtendedPrismaClient);
+        const [balance, evaluation, details] = writes.mock.calls;
+        expect(balance[0].join('')).toContain('INSERT INTO reward_balance');
+        expect(evaluation[0].join('')).toContain('INSERT INTO reward_source_evaluation');
+        expect(details[0].join('')).toContain('INSERT INTO reward_purchase_reservation_detail');
+        const [
+          ,
+          tenant,
+          triggerEvent,
+          sourceReference,
+          eventId,
+          outcome,
+          ruleIds,
+          subjectUserId,
+          occurredAt,
+        ] = evaluation;
+        const [, detailTenant, trigger, reference, ids, amounts, periods] = details;
+        expect([detailTenant, trigger, reference]).toEqual([tenant, triggerEvent, sourceReference]);
+        frozen = {
+          evaluation: {
+            organizationId: tenant,
+            triggerEvent,
+            sourceReference,
+            eventId,
+            origin: 'EVENT',
+            outcome,
+            ruleIds,
+            subjectUserId,
+            occurredAt,
+          },
+          details: ids.map((id: string, index: number) => ({
+            ruleId: id,
+            points: amounts[index],
+            periodKey: periods[index],
+          })),
+        };
+        commits.push(frozen);
+        return result;
       },
-      details,
-    }),
-    readReversal: (purchase) => ({
-      ...purchase,
-      status: 'SETTLED',
-      cases: [],
-      fullyReversed: false,
-    }),
-    reversalDb: { $queryRaw: query },
+    };
+    return {
+      reservation: {
+        db,
+        marketplace: { order },
+        profile: { provinceId: 'test', modules: ['parts', 'rewards'] },
+      },
+      readDelivery: async () => ({ event: { ...event, payload: claim }, asOf: at }),
+      async readFrozen(key) {
+        if (
+          !frozen ||
+          key.organizationId !== organizationId ||
+          key.triggerEvent !== event.eventName ||
+          key.sourceReference !== orderId
+        )
+          return null;
+        return {
+          evaluation: { ...frozen.evaluation, ...faults.evaluation },
+          details: frozen.details.map((row) => ({ ...row, ...faults.detail })),
+        };
+      },
+      readReversal: (purchase) => ({
+        ...purchase,
+        organizationId: settlement.organizationId,
+        orderId: settlement.sourceReference,
+        settlementId: settlement.id,
+        status: 'SETTLED',
+        cases: [],
+        fullyReversed: false,
+      }),
+      reversalDb: { $queryRaw: query },
+    };
   });
-  return { provider, query };
+  return { provider, query, claim, settlement, order, faults, commits };
 }
 
 // Append the optional provider to this application only. Keep the actual controllers,
@@ -177,16 +328,63 @@ describe('provincial purchase statement through AppModule', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it('offsets only verified grants once and keeps the statement private across replay', async () => {
-    const { provider, query } = purchaseFixture();
+  it('requires matching settlement and committed reservation evidence even on retry', async () => {
+    const { provider, claim, settlement, order, commits, faults } = purchaseFixture();
     harness = await start(provider);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
-    const system = createSystemContext({
-      organizationId,
-      callerService: SERVICE_NAME,
-      correlationId: 'test-purchase-flow',
+    const deliver = () => runWithContext(system, () => simulation.simulate(scope));
+    const absent = async (): Promise<void> => {
+      expect(await deliver()).toBeNull();
+      await post(app).send({ orderId }).expect(200, { source: 'FIXTURE', statement: null });
+    };
+
+    await runWithContext(system, async () => {
+      expect(
+        await simulation.simulate({ ...scope, orderId: 'ORD_00000000000000000000000002' }),
+      ).toBeNull();
+      expect(order).not.toHaveBeenCalled();
+      expect(await simulation.simulate({ ...scope, userId: 'USR-PEER' })).toBeNull();
     });
+    settlement.netAmountMinor = 98n;
+    await absent();
+    expect(commits).toHaveLength(0);
+
+    settlement.netAmountMinor = 99n;
+    for (const mismatch of [
+      { organizationId: foreign },
+      { eventId: 'test-unrelated' },
+      { occurredAt: new Date(0) },
+    ]) {
+      faults.evaluation = mismatch;
+      await absent();
+      expect(commits).toHaveLength(1);
+    }
+    faults.evaluation = {};
+    faults.detail = { points: points + 1 };
+    await absent();
+    faults.detail = { periodKey: '2026-04' };
+    await absent();
+    faults.detail = {};
+    // Even if both owners agree, a replacement settlement cannot claim the frozen award.
+    settlement.id = 'STL_00000000000000000000000002';
+    claim.settlementId = settlement.id;
+    await absent();
+    claim.settlementId = settlementId;
+    settlement.id = settlementId;
+    expect(await deliver()).toBe(points);
+    settlement.id = 'STL_00000000000000000000000002';
+    expect(await deliver()).toBeNull();
+    settlement.id = settlementId;
+    expect(await deliver()).toBe(0);
+    expect(commits).toHaveLength(1);
+  });
+
+  it('offsets only verified grants once and keeps the statement private across replay', async () => {
+    const { provider, query, order, commits } = purchaseFixture();
+    harness = await start(provider);
+    const { app } = harness;
+    const simulation = app.get(PurchasePostingSimulation);
     const purchase = { ...scope, settlementId };
     const otherTenant = { ...system, organizationId: foreign };
     await runWithContext(otherTenant, async () => {
@@ -194,12 +392,31 @@ describe('provincial purchase statement through AppModule', () => {
       expect(await simulation.compensate(organizationId, reversalId)).toBeNull();
     });
     expect(query).not.toHaveBeenCalled();
+    expect(order).not.toHaveBeenCalled();
     const grants = await runWithContext(system, async () => {
       expect(await simulation.simulate(scope)).toBe(points);
       expect(await simulation.simulate(scope)).toBe(0);
       return simulation.reversal(purchase)?.postedGrants(purchase);
     });
-    if (!grants || grants.length !== 1) throw new Error('Expected one seeded purchase grant');
+    expect(order).toHaveBeenCalledWith(organizationId, orderId);
+    expect(order).toHaveBeenCalledTimes(2);
+    expect(commits).toHaveLength(1);
+    const [reservation] = commits;
+    expect(reservation).toEqual({
+      evaluation: {
+        organizationId,
+        triggerEvent: event.eventName,
+        sourceReference: orderId,
+        eventId: event.eventId,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        ruleIds: [ruleId],
+        subjectUserId: userId,
+        occurredAt: at,
+      },
+      details: [{ ruleId, points, periodKey: '2026-03' }],
+    });
+    if (!reservation || grants?.length !== 1) throw new Error('Expected one reserved grant');
 
     const checkStatement = async (compensationPoints: string, netPoints: string): Promise<void> => {
       const reads = query.mock.calls.length;
@@ -242,10 +459,10 @@ describe('provincial purchase statement through AppModule', () => {
     });
     // A case alone cannot authorize an offset. Exercise the real reconciliation
     // with synthetic case, grant and frozen reservation rows, including a mismatch.
-    for (const [reservedPoints, added] of [
-      [points + 1, null],
-      [points, 1],
-      [points, 0],
+    for (const [delta, added] of [
+      [1, null],
+      [0, 1],
+      [0, 0],
     ] as const) {
       query
         .mockClear()
@@ -257,7 +474,13 @@ describe('provincial purchase statement through AppModule', () => {
             cases: ['APPLIED'],
             fullyReversed: true,
             grants: grants.map((grant) => ({ ...grant, userId })),
-            evaluation: { userId, rules: [{ ruleId, reservedPoints }] },
+            evaluation: {
+              userId: reservation.evaluation.subjectUserId,
+              rules: reservation.details.map((row) => ({
+                ruleId: row.ruleId,
+                reservedPoints: row.points + delta,
+              })),
+            },
           },
         ]);
       const result = await runWithContext(system, () =>
@@ -279,6 +502,7 @@ describe('provincial purchase statement through AppModule', () => {
       expect(await simulation.simulate(scope)).toBe(0);
       expect(simulation.reversal(purchase)?.postedGrants(purchase)).toEqual(grants);
     });
+    expect(commits).toHaveLength(1);
     await checkStatement('-5', '0');
   });
 });
