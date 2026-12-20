@@ -1,12 +1,10 @@
-import { format as formatUrl } from 'node:url';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
-import { INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
+import { pageParamsWithContext } from '@/server/page-context';
+import { approverInboxHref, INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
 import { rfqEnabled } from '@/server/rfq-capability';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import {
@@ -21,6 +19,7 @@ import {
 } from '@/ui';
 import { Fact, formatCount } from '../../ProcurementFacts';
 import { ProcurementReadError } from '../../ProcurementReadError';
+import { ReviewForm } from './ReviewForm';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,10 +35,7 @@ export default async function ApprovalsPage({
   const context = await pageParamsWithContext(session, searchParams);
   // Bare visits and stripped refresh links are indistinguishable. Require the
   // same context-only link as the home shortcut to start a new list read.
-  const inboxHref = formatUrl({
-    pathname: INBOX_PATH,
-    query: { [CONTEXT_PARAM]: pageContext(session) },
-  });
+  const inboxHref = approverInboxHref(session);
   const result = await readApproverInbox(
     session,
     context.kind === 'bare' ? { kind: 'rejected', params: {} } : context,
@@ -57,7 +53,7 @@ export default async function ApprovalsPage({
     >
       <PageHeader
         title="کارتابل تأیید سفارش خرید"
-        description="شرایط ثبت‌شده هنگام درخواست را برای گام جاری ببینید. این صفحه فقط برای مشاهده است."
+        description="شرایط ثبت‌شده هنگام درخواست را برای گام جاری ببینید."
       />
       <div dir="rtl" className="flex flex-col gap-6">
         {result.kind === 'FORBIDDEN' && (
@@ -96,61 +92,66 @@ export default async function ApprovalsPage({
                 }
               />
             )}
-            {result.items.map(({ approvalId, currentStepOrder, terms, refreshHref }, index) => (
-              <Section
-                key={terms.organizationId + ':' + approvalId}
-                headingId={'approval-' + index}
-                title={
-                  <>
-                    گام {formatCount(currentStepOrder)} · درخواست{' '}
-                    <Identifier>{approvalId}</Identifier>
-                  </>
-                }
-              >
-                <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  <Fact label="سازمان خریدار">
-                    <Identifier>{terms.organizationId}</Identifier>
-                  </Fact>
-                  <Fact label="استعلام">
-                    <Identifier>{terms.rfqId}</Identifier> · نسخه {formatCount(terms.rfqVersion)}
-                  </Fact>
-                  <Fact label="سازمان تأمین‌کننده">
-                    <Identifier>{terms.supplierOrganizationId}</Identifier>
-                  </Fact>
-                  <Fact label="پیشنهاد قیمت">
-                    <Identifier>{terms.quotationId}</Identifier> · ویرایش{' '}
-                    {formatCount(terms.revision)}
-                  </Fact>
-                  <Fact label="رتبه پیشنهاد">
-                    {formatCount(terms.rank)} {terms.tied ? ' (مشترک)' : ' (منفرد)'}
-                  </Fact>
-                  <Fact label="مقدار">{formatCount(terms.quantity)}</Fact>
-                  <Fact label="قیمت واحد">
-                    <bdi>{formatMoney(terms.unitPriceMinor)}</bdi>
-                  </Fact>
-                  <Fact label="مبلغ کل">
-                    <bdi>{formatMoney(terms.amountMinor)}</bdi>
-                  </Fact>
-                  <Fact label="اثر انگشت ماتریس ارزیابی">
-                    <Identifier>{terms.matrixDigest}</Identifier>
-                  </Fact>
-                  <div className="col-span-full">
-                    <dt className="text-sm text-content-muted">دلیل انتخاب</dt>
-                    <dd className="whitespace-pre-wrap wrap-anywhere">
-                      <bdi>{terms.justification ?? 'ثبت نشده است'}</bdi>
-                    </dd>
-                  </div>
-                </dl>
-                <ButtonLink
-                  href={refreshHref}
-                  tone="secondary"
-                  className="mt-4"
-                  aria-describedby={'approval-' + index}
+            {result.items.map(
+              ({ approvalId, currentStepOrder, terms, refreshHref, review }, index) => (
+                <Section
+                  key={terms.organizationId + ':' + approvalId}
+                  headingId={'approval-' + index}
+                  title={
+                    <>
+                      گام {formatCount(currentStepOrder)} · درخواست{' '}
+                      <Identifier>{approvalId}</Identifier>
+                    </>
+                  }
                 >
-                  به‌روزرسانی این گام
-                </ButtonLink>
-              </Section>
-            ))}
+                  <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    <Fact label="سازمان خریدار">
+                      <Identifier>{terms.organizationId}</Identifier>
+                    </Fact>
+                    <Fact label="استعلام">
+                      <Identifier>{terms.rfqId}</Identifier> · نسخه {formatCount(terms.rfqVersion)}
+                    </Fact>
+                    <Fact label="سازمان تأمین‌کننده">
+                      <Identifier>{terms.supplierOrganizationId}</Identifier>
+                    </Fact>
+                    <Fact label="پیشنهاد قیمت">
+                      <Identifier>{terms.quotationId}</Identifier> · ویرایش{' '}
+                      {formatCount(terms.revision)}
+                    </Fact>
+                    <Fact label="رتبه پیشنهاد">
+                      {formatCount(terms.rank)} {terms.tied ? ' (مشترک)' : ' (منفرد)'}
+                    </Fact>
+                    <Fact label="مقدار">{formatCount(terms.quantity)}</Fact>
+                    <Fact label="قیمت واحد">
+                      <bdi>{formatMoney(terms.unitPriceMinor)}</bdi>
+                    </Fact>
+                    <Fact label="مبلغ کل">
+                      <bdi>{formatMoney(terms.amountMinor)}</bdi>
+                    </Fact>
+                    <Fact label="اثر انگشت ماتریس ارزیابی">
+                      <Identifier>{terms.matrixDigest}</Identifier>
+                    </Fact>
+                    <div className="col-span-full">
+                      <dt className="text-sm text-content-muted">دلیل انتخاب</dt>
+                      <dd className="whitespace-pre-wrap wrap-anywhere">
+                        <bdi>{terms.justification ?? 'ثبت نشده است'}</bdi>
+                      </dd>
+                    </div>
+                  </dl>
+                  {review && (
+                    <ReviewForm key={refreshHref} csrf={session.csrfToken} review={review} />
+                  )}
+                  <ButtonLink
+                    href={refreshHref}
+                    tone="secondary"
+                    className="mt-4"
+                    aria-describedby={'approval-' + index}
+                  >
+                    به‌روزرسانی این گام
+                  </ButtonLink>
+                </Section>
+              ),
+            )}
             <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
               {!result.first && (
                 <ButtonLink href={inboxHref} tone="secondary">
