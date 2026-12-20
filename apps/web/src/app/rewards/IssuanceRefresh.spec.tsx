@@ -10,6 +10,7 @@ import {
   empty,
   fixture,
   issuanceUrl,
+  issuancePageUrl,
   issued,
   issuedStatement,
   member,
@@ -112,7 +113,7 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   refresh();
   view.rerender(await page(compensated));
   expectChanges('۰', '۰', '۰');
-  const reads = gateway.mock.calls.filter(([url]) => String(url) === issuanceUrl);
+  const reads = gateway.mock.calls.filter(([url]) => String(url) === issuancePageUrl);
   expect(reads).toHaveLength(4);
   for (const [, init] of reads) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });

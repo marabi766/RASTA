@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { ContextField } from '@/app/ContextField';
@@ -55,7 +56,7 @@ import {
   TopBar,
 } from '@/ui';
 import { IssuanceLookup } from './IssuanceLookup';
-import { IssuancePoints } from './IssuancePoints';
+import { IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
@@ -896,13 +897,15 @@ function IssuanceDetails({
   session,
   result,
   filter,
-  href,
+  page,
 }: {
   session: WebSession;
   result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
   filter: IssuanceFilter | undefined;
-  href: (filter?: IssuanceFilter) => string;
+  page: string | undefined;
 }): React.JSX.Element {
+  const href = (issuance?: IssuanceFilter, issuancePage?: string): string =>
+    pageHref(session, '/rewards#issuance', { issuance, issuancePage });
   if (result.kind === 'ORIGINAL_ONLY')
     return (
       <>
@@ -921,27 +924,45 @@ function IssuanceDetails({
     return <p>سابقهٔ شبیه‌سازی در دسترس نیست.</p>;
   if (result.kind !== 'OK')
     return (
-      <ErrorState
-        title="دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد"
-        correlationId={result.correlationId}
-      />
+      <>
+        {result.kind === 'STALE' ? (
+          <p>پیوند این صفحه معتبر نیست. سابقه را از صفحهٔ اول ببینید.</p>
+        ) : (
+          <ErrorState
+            title="دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد"
+            correlationId={result.correlationId}
+          />
+        )}
+        {result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status) && (
+          // A link to the same URL with #issuance would only scroll, without a new read.
+          <ButtonLink
+            href={pageHref(session, '/rewards#issuance', {
+              issuance: filter,
+              issuancePage: page,
+              issuanceRetry: randomUUID(),
+            })}
+          >
+            تلاش دوباره برای همین صفحه
+          </ButtonLink>
+        )}
+        {(page || result.kind === 'STALE') && (
+          <ButtonLink href={href(filter)} tone="secondary">
+            صفحهٔ اول سابقهٔ صدور
+          </ButtonLink>
+        )}
+      </>
     );
-  const { history, summary } = result.data;
+  const { history, summary, offset = 0, nextPage } = result.data;
   if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
   const matches: { number: number; row: IssuanceHistory['history'][number] }[] = [];
   const counts = { retained: 0, compensated: 0 };
-  let original = 0n;
-  let compensation = 0n;
+  const paged = offset > 0 || !!nextPage;
   // The reader accepts only intact awards or a single full offset.
   for (const [index, row] of history.entries()) {
     const status = row.compensationPoints === 0 ? 'retained' : 'compensated';
     counts[status]++;
     if (filter && filter !== status) continue;
-    matches.push({ number: index + 1, row });
-    if (filter) {
-      original += BigInt(row.originalPoints);
-      compensation += BigInt(row.compensationPoints);
-    }
+    matches.push({ number: offset + index + 1, row });
   }
   const options = [
     { value: undefined, label: 'همه', count: history.length },
@@ -952,11 +973,12 @@ function IssuanceDetails({
     <>
       <h3 className="font-semibold">جمع امتیازهای صدور در کل سابقه</h3>
       <IssuancePoints values={summary} />
+      {paged && <p>فیلترها و تعداد موارد هر فیلتر فقط برای همین صفحه‌اند.</p>}
       <nav aria-label="فیلتر سابقهٔ صدور" className="flex flex-wrap gap-2">
         {options.map(({ value, label, count }) => (
           <ButtonLink
             key={value ?? 'all'}
-            href={href(value)}
+            href={href(value, page)}
             tone={filter === value ? 'primary' : 'secondary'}
             aria-current={filter === value ? 'true' : undefined}
           >
@@ -964,22 +986,17 @@ function IssuanceDetails({
           </ButtonLink>
         ))}
       </nav>
-      {filter && (
-        <>
-          <h3 className="font-semibold">جمع امتیازهای {points(matches.length)} مورد انتخاب‌شده</h3>
-          <IssuancePoints
-            values={{
-              originalPoints: original.toString(),
-              compensationPoints: compensation.toString(),
-              remainingPoints: (original + compensation).toString(),
-            }}
-          />
-        </>
+      {(filter || paged) && (
+        <IssuanceSubtotal rows={matches.map(({ row }) => row)} filtered={!!filter} paged={paged} />
       )}
       {matches.length === 0 ? (
-        <p>موردی با این فیلتر پیدا نشد. برای دیدن کل سابقه «همه» را انتخاب کنید.</p>
+        <p>
+          {paged
+            ? 'در این صفحه موردی با این فیلتر پیدا نشد.'
+            : 'موردی با این فیلتر پیدا نشد. برای دیدن کل سابقه «همه» را انتخاب کنید.'}
+        </p>
       ) : (
-        <details open={!!filter}>
+        <details open={!!filter || paged}>
           <summary className="cursor-pointer">جزئیات {points(matches.length)} مورد صدور</summary>
           <ol className="divide-y divide-border">
             {matches.map(({ row, number }) => (
@@ -1003,6 +1020,18 @@ function IssuanceDetails({
             ))}
           </ol>
         </details>
+      )}
+      {paged && (
+        <nav aria-label="صفحه‌های سابقهٔ صدور" className="flex flex-wrap gap-2">
+          {offset > 0 && (
+            <ButtonLink href={href(filter)} tone="secondary">
+              صفحهٔ اول سابقهٔ صدور
+            </ButtonLink>
+          )}
+          {nextPage && (
+            <ButtonLink href={href(filter, nextPage)}>صفحهٔ بعدی سابقهٔ صدور</ButtonLink>
+          )}
+        </nav>
       )}
     </>
   );
@@ -1310,7 +1339,7 @@ export default async function RewardsPage({
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
-    fetchMyIssuance(session),
+    fetchMyIssuance(session, params.issuancePage),
   ]);
   const refresh = issuance && issuanceRefresh(session, issuance);
   // The statement authenticates separately. A failed history read is never proof of access.
@@ -1554,7 +1583,7 @@ export default async function RewardsPage({
                       ? params.issuance
                       : undefined
                   }
-                  href={(filter) => pageHref(session, '/rewards#issuance', { issuance: filter })}
+                  page={typeof params.issuancePage === 'string' ? params.issuancePage : undefined}
                 />
               </Section>
             )}

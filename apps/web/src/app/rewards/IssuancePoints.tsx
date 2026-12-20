@@ -40,3 +40,36 @@ export function IssuancePoints(
     </dl>
   );
 }
+
+export function IssuanceSubtotal({
+  rows,
+  filtered,
+  paged,
+}: {
+  rows: IssuanceHistory['history'];
+  filtered: boolean;
+  paged: boolean;
+}): React.JSX.Element {
+  let original = 0n;
+  let compensation = 0n;
+  for (const row of rows) {
+    original += BigInt(row.originalPoints);
+    compensation += BigInt(row.compensationPoints);
+  }
+  const count = toPersianDigits(groupDigits(String(rows.length)));
+  return (
+    <>
+      <h3 className="font-semibold">
+        جمع امتیازهای {count} مورد{filtered && ' انتخاب‌شده'}
+        {paged && ' در این صفحه'}
+      </h3>
+      <IssuancePoints
+        values={{
+          originalPoints: original.toString(),
+          compensationPoints: compensation.toString(),
+          remainingPoints: (original + compensation).toString(),
+        }}
+      />
+    </>
+  );
+}
