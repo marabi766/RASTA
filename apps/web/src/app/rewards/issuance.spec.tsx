@@ -13,6 +13,7 @@ import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
 import { submitIssuanceLookup } from './actions';
 import {
+  rewardsUrl,
   issuanceUrl,
   issued,
   issuedStatement,
@@ -60,6 +61,34 @@ afterAll(() => {
 beforeEach(() => {
   gateway.mockReset();
   jest.mocked(currentSession).mockReset();
+});
+
+describe('tenant scope of the rewards fixtures', () => {
+  it('serves issuance, balance and purchases for the validated organization', async () => {
+    const organizationId = 'ORG-B';
+    stubReads(gateway, member(organizationId), fixture, 200);
+    const issuance = await gateway(issuanceUrl, {});
+    const rewards = await gateway(rewardsUrl, {});
+    expect(issuance.status).toBe(200);
+    expect(await issuance.json()).toEqual(fixture);
+    expect(rewards.status).toBe(200);
+    expect(await rewards.json()).toMatchObject({
+      balance: { organizationId, totalPoints: 57 },
+      rewards: [{ organizationId, triggerEvent: 'ORDER_COMPLETED', points: 43 }],
+    });
+  });
+
+  it.each<[string, WebSession]>([
+    ['no pinned organization', { ...member(), organizationId: null }],
+    ['a lost tenant grant', { ...member(), organizationId: 'ORG-B' }],
+  ])('withholds all rewards for %s', async (_reason, session) => {
+    stubReads(gateway, session, fixture, 200);
+    for (const url of [issuanceUrl, rewardsUrl]) {
+      const response = await gateway(url, {});
+      expect(response.status).toBe(403);
+      expect(await response.text()).toBe('{}');
+    }
+  });
 });
 
 function lookupForm(reference = issued.issuanceId, session = member()): FormData {
