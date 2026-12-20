@@ -1731,6 +1731,41 @@ describe('reward module selection', () => {
       expect(enqueue).not.toHaveBeenCalled();
     });
 
+    it('prefers an owned frozen grant over a newer legacy grant and falls back without reversal', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      const legacy = { ...pointsGrant, id: rewardId(3), ruleId: 'legacy' };
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        sourceReference: orderId,
+        ruleIds: [purchase.ruleId, 'second', purchase.ruleId],
+      });
+      tx.reward.findFirst.mockResolvedValueOnce(legacy).mockResolvedValueOnce(null);
+      expect((await lookup()).body).toStrictEqual({ ...owner, grantId: legacy.id });
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.reward.findFirst).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          where: {
+            ...owner,
+            triggerEvent: purchase.triggerEvent,
+            sourceReference: orderId,
+            ruleId: { in: [purchase.ruleId, 'second'] },
+          },
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        }),
+      );
+      tx.reward.findFirst.mockResolvedValueOnce(legacy).mockResolvedValueOnce(pointsGrant);
+      tx.$queryRaw.mockResolvedValueOnce([full]);
+      expect((await lookup()).body).toStrictEqual({
+        ...owner,
+        grantId,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+      });
+      expect(tx.$queryRaw.mock.calls[0]?.[0].values).toContain(grantId);
+    });
+
     it('replays only verified settlement status and pending indication without changing points', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;
@@ -2594,7 +2629,14 @@ describe('reward module selection', () => {
       tx.reward.findFirst.mockResolvedValueOnce({ ...purchase, sourceReference: orderId });
       expect((await read()).body).toEqual({ ...owner, grantId });
       expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
-        expect.objectContaining({ where: { ...owner, triggerEvent, sourceReference: orderId } }),
+        expect.objectContaining({
+          where: {
+            ...owner,
+            triggerEvent,
+            sourceReference: orderId,
+            ruleId: { in: ['private', 'second'] },
+          },
+        }),
       );
       tx.reward.findFirst.mockResolvedValue({ ...pointsGrant, ruleId: 'private' });
       tx.$queryRaw.mockResolvedValueOnce([partial]).mockResolvedValueOnce([full]);

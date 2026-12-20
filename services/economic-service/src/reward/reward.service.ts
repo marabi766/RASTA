@@ -1567,20 +1567,12 @@ export class RewardService {
         const orderId = typeof input === 'string' ? input : decision?.sourceReference;
         if (!orderId) return missing;
         const source = { ...purchaseScope, sourceReference: orderId };
-        const anchor = await tx.reward.findFirst({
+        const grantQuery = {
           where: { ...source, userId: scope.userId },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
           select: { ...purchaseIdentity, ruleId: true },
-        });
-        if (anchor) {
-          const matches =
-            anchor.organizationId === scope.organizationId &&
-            anchor.userId === scope.userId &&
-            anchor.triggerEvent === PURCHASE_TRIGGER &&
-            anchor.sourceReference === orderId;
-          if (!matches) return missing;
-        }
-
+        } satisfies Prisma.RewardFindFirstArgs;
+        const newest = await tx.reward.findFirst(grantQuery);
         const candidate =
           decision ??
           (await tx.rewardSourceEvaluation.findFirst({
@@ -1589,19 +1581,34 @@ export class RewardService {
           }));
         const evaluation =
           candidate && matchesPurchaseEvaluation(candidate, scope, orderId) ? candidate : undefined;
+        const rules =
+          evaluation?.outcome === 'EVALUATED' ? frozenPurchaseRules(evaluation.ruleIds) : undefined;
+        // Only a newer legacy grant can mask the newest frozen grant.
+        const frozen =
+          newest && rules && !rules.has(newest.ruleId)
+            ? await tx.reward.findFirst({
+                ...grantQuery,
+                where: { ...grantQuery.where, ruleId: { in: [...rules] } },
+              })
+            : null;
+        const anchor = frozen ?? newest;
         if (anchor) {
+          const matches =
+            anchor.organizationId === scope.organizationId &&
+            anchor.userId === scope.userId &&
+            anchor.triggerEvent === PURCHASE_TRIGGER &&
+            anchor.sourceReference === orderId;
+          if (!matches) return missing;
           // A legacy grant still opens detail, but cannot inherit a sibling's reversal.
-          const matched =
-            evaluation?.outcome === 'EVALUATED' &&
-            frozenPurchaseRules(evaluation.ruleIds)?.has(anchor.ruleId);
-          const reversal = matched ? await readOwnedPurchaseReversal(tx, anchor.id, orderId) : null;
+          const reversal = rules?.has(anchor.ruleId)
+            ? await readOwnedPurchaseReversal(tx, anchor.id, orderId)
+            : null;
           return { ...scope, grantId: anchor.id, ...(reversal && { reversal }) };
         }
         if (!evaluation || (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED'))
           return missing;
         if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
         // No grant in this snapshot, so every distinct frozen rule is outstanding.
-        const rules = frozenPurchaseRules(evaluation.ruleIds);
         const outstandingPoints =
           rules && includeReservedPoints
             ? outstandingReservationPoints(
