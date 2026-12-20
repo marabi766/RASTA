@@ -165,17 +165,35 @@ const insuranceExpiredPayload = z.object({
   validTo: recordedDateSchema,
 });
 
-const insuranceClaimOpenedPayload = z.object({
+const insuranceClaim = z.object({
   assetId: assetIdSchema,
   organizationId: organizationIdSchema,
   claimId: prefixedIdSchema(ID_PREFIXES.insuranceClaim),
   policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
-  incidentAt: z.iso.datetime(),
-  claimedAmountMinor: z
-    .string()
-    .regex(/^\d{1,30}$/)
-    .nullable(),
 });
+
+const claimAmountMinor = z
+  .string()
+  .regex(/^\d{1,30}$/)
+  .nullable();
+
+const insuranceClaimOpenedPayload = insuranceClaim.extend({
+  incidentAt: z.iso.datetime(),
+  claimedAmountMinor: claimAmountMinor,
+});
+
+const insuranceClaimDecidedPayload = insuranceClaim
+  .extend({
+    decision: z.enum(['APPROVED', 'REJECTED']),
+    approvedAmountMinor: claimAmountMinor,
+    decidedBy: z.string().trim().min(1),
+    decidedAt: z.iso.datetime(),
+    notes: plainText().min(3).max(1000).nullable(),
+  })
+  .refine(
+    ({ decision, approvedAmountMinor, notes }) =>
+      decision === 'APPROVED' || (approvedAmountMinor === null && notes !== null),
+  );
 
 const inspectionExpiringPayload = z
   .object({
@@ -307,25 +325,20 @@ export const INSURANCE_EXPIRED_RULE: NotificationRule<z.infer<typeof insuranceEx
   template: insuranceExpiredTemplate,
 };
 
-export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
-  z.infer<typeof insuranceClaimOpenedPayload>
-> = {
-  ruleKey: 'insurance.claim-opened',
-  eventName: 'INSURANCE_CLAIM_OPENED',
+const CLAIM_ACTION_PATH = '/assets/{{assetId}}#insurance-claims';
+
+const claimRule = {
   eventVersion: 1,
   subjectProducer: 'asset-service',
   topic: SOURCE_TOPICS.insurance,
-  payloadSchema: insuranceClaimOpenedPayload,
-  organizationId: (payload) => payload.organizationId,
+  organizationId: (payload: z.infer<typeof insuranceClaim>) => payload.organizationId,
   subjectType: 'InsuranceClaim',
-  subjectId: (payload) => payload.claimId,
-  sourceIdentity: ({ claimId }) => ({
+  subjectId: (payload: z.infer<typeof insuranceClaim>) => payload.claimId,
+  sourceIdentity: ({ claimId }: z.infer<typeof insuranceClaim>) => ({
     aggregateId: claimId,
     streamKey: claimId,
     requireSequence: true,
   }),
-  dedupeBucket: () => 'opened',
-  contextAllowlist: ['assetId'],
   severity: 'INFO',
   classification: 'ROUTINE',
   category: 'CLAIMS',
@@ -333,13 +346,50 @@ export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
   requiresScopedOptIn: true,
   // Match the asset service's start-review guard, not the policy expiry audience.
   recipientRoles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+} as const;
+
+export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimOpenedPayload>
+> = {
+  ...claimRule,
+  ruleKey: 'insurance.claim-opened',
+  eventName: 'INSURANCE_CLAIM_OPENED',
+  payloadSchema: insuranceClaimOpenedPayload,
+  dedupeBucket: () => 'opened',
+  contextAllowlist: ['assetId'],
   template: {
     key: 'insurance.claim-opened.in-app',
     version: TEMPLATE_CATALOGUE_VERSION,
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
     requiredVariables: ['assetId'],
-    actionPath: '/assets/{{assetId}}#insurance-claims',
+    actionPath: CLAIM_ACTION_PATH,
+  },
+};
+
+export const INSURANCE_CLAIM_DECIDED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimDecidedPayload>
+> = {
+  ...claimRule,
+  ruleKey: 'insurance.claim-decided',
+  eventName: 'INSURANCE_CLAIM_DECIDED',
+  payloadSchema: insuranceClaimDecidedPayload,
+  dedupeBucket: () => 'decided',
+  contextAllowlist: ['assetId', 'decision'],
+  template: {
+    key: 'insurance.claim-decided.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'نتیجهٔ بررسی پروندهٔ خسارت',
+    body: '{{decision}} برای مشاهدهٔ جزئیات، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+    requiredVariables: ['assetId', 'decision'],
+    choice: {
+      variable: 'decision',
+      labels: new Map([
+        ['APPROVED', 'درخواست خسارت تأیید شد.'],
+        ['REJECTED', 'درخواست خسارت رد شد.'],
+      ]),
+    },
+    actionPath: CLAIM_ACTION_PATH,
   },
 };
 
@@ -1196,6 +1246,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
+  [INSURANCE_CLAIM_DECIDED_RULE.eventName, INSURANCE_CLAIM_DECIDED_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
@@ -1250,7 +1301,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         (financeEnabled && rule.category === 'FINANCE') ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
           event === INSURANCE_EXPIRED_RULE.eventName ||
-          event === INSURANCE_CLAIM_OPENED_RULE.eventName) &&
+          rule.category === 'CLAIMS') &&
           profile.modules.includes('insurance')),
     ),
   );

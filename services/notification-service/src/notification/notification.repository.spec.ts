@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { insuranceClaimDecided } from '../../test/insurance-claim-opened';
 import {
   disputeResolutions,
   orderCancelled,
@@ -219,6 +220,25 @@ describe('notification dedupe window', () => {
     } as unknown as PrismaService;
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
+
+  it.each(['APPROVED', 'REJECTED'] as const)('deduplicates %s claim replays', async (outcome) => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const event = insuranceClaimDecided('ORG_' + ulid(), outcome);
+      const ingest = async (envelope: EventEnvelope): Promise<string> => {
+        const decision = decideIntake(envelope, inspectionDelivery);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a claim decision intent');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      expect(await ingest(event)).toBe('CREATED');
+      expect(await ingest(event)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
 
   it.each(orderNotifications)('deduplicates $scenario replays', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
@@ -614,7 +634,9 @@ describe('notification dispatch transaction', () => {
   ] as const;
   type Batch = (typeof batches)[number];
 
-  function fixture(options: { shortWrite?: Batch; suppressAll?: boolean } = {}) {
+  function fixture(
+    options: { shortWrite?: Batch; suppressAll?: boolean; module?: 'insurance' | 'parts' } = {},
+  ) {
     const now = new Date('2026-01-01T00:00:00Z');
     const intent: NotificationIntent = {
       id: 'intent-a',
@@ -691,7 +713,10 @@ describe('notification dispatch transaction', () => {
       return summary;
     });
     const prisma = { client: tx, transaction } as unknown as PrismaService;
-    const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+    const profile = parseProvinceProfile({
+      provinceId: 'example',
+      modules: [options.module ?? 'parts'],
+    });
     const repository = new NotificationRepository(prisma, rulesForProfile(profile));
     const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
     const resolve = jest.fn(async () => ({ recipients, truncated: false }));
@@ -739,6 +764,42 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  it.each(['APPROVED', 'REJECTED'] as const)(
+    'writes one %s notice per opted-in reviewer',
+    async (outcome) => {
+      const h = fixture({ module: 'insurance' });
+      const event = insuranceClaimDecided('ORG_' + ulid(), outcome);
+      const decision = decideIntake(event, inspectionDelivery);
+      if (decision.kind !== 'INTENT') throw new Error('Expected a claim decision intent');
+      Object.assign(h.intent, decision.intent);
+      h.preferences.length = 0;
+      h.preferences.push(
+        { userId: 'one', scope: 'CATEGORY', scopeKey: 'CLAIMS', channel: 'IN_APP', enabled: true },
+        {
+          userId: 'two',
+          scope: 'RULE',
+          scopeKey: decision.rule.ruleKey,
+          channel: 'IN_APP',
+          enabled: true,
+        },
+      );
+      await h.run();
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: ['one', 'two'].map((userId) =>
+          expect.objectContaining({
+            organizationId: event.tenantId,
+            userId,
+            ruleKey: 'insurance.claim-decided',
+            actionPath: `/assets/${event.payload.assetId}#insurance-claims`,
+            body: expect.stringContaining(outcome === 'APPROVED' ? 'تأیید شد' : 'رد شد'),
+          }),
+        ),
+      });
+      expect(h.writes.deliveryAttempt).toBe(2);
+    },
+  );
 
   it.each(orderNotifications)(
     'limits $scenario to eligible buyer inboxes',
@@ -1303,6 +1364,7 @@ describe('provincial notification claims', () => {
         'insurance.expiring',
         'insurance.expired',
         'insurance.claim-opened',
+        'insurance.claim-decided',
         'inspection.expiring',
         ...paymentKeys,
         'order.created',

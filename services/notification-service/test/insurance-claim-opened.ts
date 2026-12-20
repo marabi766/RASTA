@@ -28,3 +28,27 @@ export function insuranceClaimOpened(
     },
   };
 }
+
+export function insuranceClaimDecided(
+  organizationId: string,
+  decision: 'APPROVED' | 'REJECTED',
+): EventEnvelope<Record<string, unknown>> {
+  const opened = insuranceClaimOpened(organizationId);
+  const { claimId, assetId, policyId, claimedAmountMinor } = opened.payload;
+  return {
+    ...opened,
+    eventName: 'INSURANCE_CLAIM_DECIDED',
+    streamSeq: 3,
+    payload: {
+      organizationId,
+      claimId,
+      assetId,
+      policyId,
+      decision,
+      approvedAmountMinor: decision === 'APPROVED' ? claimedAmountMinor : null,
+      decidedBy: 'USR_' + ulid(),
+      decidedAt: opened.occurredAt,
+      notes: 'private decision reason',
+    },
+  };
+}
