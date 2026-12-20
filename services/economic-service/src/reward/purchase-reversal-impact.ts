@@ -10,6 +10,8 @@ type PurchaseReversalImpact = {
 type Attribution = {
   frozenMatchedGrossPoints: bigint;
   unattributedGrossPoints: bigint;
+  reservationPointMismatchCount: number;
+  missingReservationDetailCount: number;
 };
 type GrossPoints = Attribution & { matchedGrossPoints: bigint };
 type PurchaseReversalSummary = GrossPoints & {
@@ -36,6 +38,8 @@ type Review = {
  * grant values, with no allocation, debit or valuation of outstanding rules.
  * Only grants for both the frozen subject and one of their frozen rules are
  * attributed. Legacy grants without that evidence still count toward gross.
+ * Compare each attributed grant to its original clipped points. A missing
+ * detail is unknown, never a zero reservation or a discrepancy.
  * A pending case can coexist with an applied reversal without changing its status.
  */
 export async function readPurchaseReversalSummary(
@@ -49,17 +53,18 @@ export async function readPurchaseReversalSummary(
 }
 
 function emptyAttribution(): Attribution {
-  return { frozenMatchedGrossPoints: 0n, unattributedGrossPoints: 0n };
+  return {
+    frozenMatchedGrossPoints: 0n,
+    unattributedGrossPoints: 0n,
+    reservationPointMismatchCount: 0,
+    missingReservationDetailCount: 0,
+  };
 }
 
-function grossPoints({
-  frozenMatchedGrossPoints,
-  unattributedGrossPoints,
-}: Attribution): GrossPoints {
+function grossPoints(points: Attribution): GrossPoints {
   return {
-    matchedGrossPoints: frozenMatchedGrossPoints + unattributedGrossPoints,
-    frozenMatchedGrossPoints,
-    unattributedGrossPoints,
+    matchedGrossPoints: points.frozenMatchedGrossPoints + points.unattributedGrossPoints,
+    ...points,
   };
 }
 
@@ -68,6 +73,8 @@ function summarize({ impact, hasPendingCase, pointsByRule }: Review): PurchaseRe
   for (const points of pointsByRule.values()) {
     total.frozenMatchedGrossPoints += points.frozenMatchedGrossPoints;
     total.unattributedGrossPoints += points.unattributedGrossPoints;
+    total.reservationPointMismatchCount += points.reservationPointMismatchCount;
+    total.missingReservationDetailCount += points.missingReservationDetailCount;
   }
   return {
     status: impact.status,
@@ -126,10 +133,18 @@ async function readReview(
   // There is one evaluation per tenant, trigger and order. Only its subject's
   // own grant can discharge each rule, even when other members have points.
   const { evaluation } = snapshot;
-  if (evaluation && (!evaluation.userId.trim() || evaluation.ruleIds.some((id) => !id.trim())))
-    return null;
-  const frozenRules = new Set(evaluation?.ruleIds);
-  const outstanding = new Set(frozenRules);
+  if (evaluation && (!evaluation.userId?.trim() || !Array.isArray(evaluation.rules))) return null;
+  const frozenRules = new Map<string, number | null>();
+  for (const { ruleId, reservedPoints } of evaluation?.rules ?? []) {
+    if (
+      !ruleId?.trim() ||
+      (reservedPoints !== null && (!Number.isSafeInteger(reservedPoints) || reservedPoints <= 0)) ||
+      (frozenRules.has(ruleId) && frozenRules.get(ruleId) !== reservedPoints)
+    )
+      return null;
+    frozenRules.set(ruleId, reservedPoints);
+  }
+  const outstanding = new Set(frozenRules.keys());
   const totals = new Map<string, bigint>();
   const pointsByRule = new Map<string, Attribution>();
   for (const { userId, ruleId, points } of snapshot.grants) {
@@ -146,8 +161,11 @@ async function readReview(
     const attribution = pointsByRule.get(ruleId) ?? emptyAttribution();
     // Classification depends on the frozen pair, never on posting order or
     // whether an earlier grant has already cleared the outstanding rule.
-    if (userId === evaluation?.userId && frozenRules.has(ruleId)) {
+    const reservedPoints = frozenRules.get(ruleId);
+    if (userId === evaluation?.userId && reservedPoints !== undefined) {
       attribution.frozenMatchedGrossPoints += gross;
+      if (reservedPoints === null) attribution.missingReservationDetailCount++;
+      else if (points !== reservedPoints) attribution.reservationPointMismatchCount++;
       outstanding.delete(ruleId);
     } else {
       attribution.unattributedGrossPoints += gross;
