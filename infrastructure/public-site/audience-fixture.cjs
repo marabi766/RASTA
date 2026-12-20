@@ -45,6 +45,7 @@ function session(id, org, roles, { admin = false, expired = false } = {}) {
 const cookies = {
   admin: session('admin', null, [], { admin: true }),
   driver: session('driver', first, ['DRIVER', 'SUPPLIER']),
+  switched: session('driver', second, ['DRIVER']),
   other: session('other', second, ['DRIVER']),
   operator: session('operator', first, ['OPERATOR']),
   revoked: session('revoked', first, ['DRIVER']),

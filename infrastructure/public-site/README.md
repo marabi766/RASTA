@@ -21,6 +21,8 @@ Verify fresh login at /admin, guest denial of /site/summary and /site/answers, a
 
 ## Audience service
 
+Signed-in listings at `/site/mine` and `/site/forms` issue an opaque nonce per form. Return it unchanged with the answers to `/site/mine` or `/site/answers`. An identical retry with the same nonce returns the original receipt. The signature covers the host, person, active organization and published form including its access rules. Authorization is checked again on submission. A missing or mismatched nonce returns HTTP 409 with `STALE_FORM`. Discard the draft and reload before entering new answers. The threaded server keeps the signing key in memory, so a process restart also requires reloading open forms. Anonymous public submissions omit the nonce and create no personal receipt.
+
 The adapter loads `session.ts`, `session-organization.ts`, `realm-roles.ts`, `organization-directory-query.ts` and `pending-registration-query.ts` from the same portal revision under `apps/web/src/server`. Its working directory must resolve TypeScript, Zod and the built `@rasta/contracts` package.
 
 From `apps/web`, run `python3 -B -m unittest discover -s ../../infrastructure/public-site -p test_audience.py` to verify startup, directory permissions and restricted listing and submission. The test uses a private Unix socket, synthetic sealed sessions, simulated upstream responses and a temporary site database.

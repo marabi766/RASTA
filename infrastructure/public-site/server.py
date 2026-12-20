@@ -12,6 +12,7 @@ import secrets,sys
 import sqlite3
 import base64
 import hashlib
+import hmac
 import subprocess
 import tempfile
 import threading
@@ -19,6 +20,10 @@ import time
 from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path(__file__).parent
+# One threaded server. A restart invalidates open forms and requires a fresh listing.
+FORM_SIGNING_KEY = secrets.token_bytes(32)
+FORM_NONCE_BYTES = 15  # 20 URL-safe characters plus 43 for the SHA-256 tag.
+FORM_NONCE_PATTERN = re.compile(r'([A-Za-z0-9_-]{20})[A-Za-z0-9_-]{43}')
 DB = '/var/lib/rasta-public/site.sqlite3'
 HOSTS = {'iranrasta.com': 3200}
 if os.getenv('RASTA_IP_HOST'):
@@ -228,14 +233,14 @@ def policy(data,db,host):
     return dict(mode=acl['mode'],groups=sorted(set(groups)),roles=sorted(set(roles)))
 
 
-def member_code(db,who):
+def member_code(db,who,*,create):
     record=db.execute('SELECT code FROM personal_codes WHERE person=?',(who['id'],)).fetchone()
-    if not record:
+    if not record and create:
         code='R-'+''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(12))
         db.execute('INSERT OR IGNORE INTO personal_codes VALUES (?,?)',(who['id'],code))
         db.commit()
         record=db.execute('SELECT code FROM personal_codes WHERE person=?',(who['id'],)).fetchone()
-    return record['code']
+    return record['code'] if record else None
 
 
 def direct_members(db,data):
@@ -257,6 +262,29 @@ def matches_group(db,who,rows):
         if who.get('org') and who['org'] in json.loads(group['orgs']):return True
         if who.get('code') and any(who['code']==m['code'] for m in json.loads(group['members'])):return True
     return False
+
+
+def signed_nonce(host, who, form, random_part):
+    # Include the complete published definition before removing its private ACL.
+    context = json.dumps([host, who['id'], who.get('org') or '', form, random_part],
+                         sort_keys=True, separators=(',', ':')).encode()
+    tag = hmac.digest(FORM_SIGNING_KEY, context, 'sha256')
+    return random_part + base64.urlsafe_b64encode(tag).decode('ascii').rstrip('=')
+
+
+def listed_form(host, who, form):
+    if who.get('id'):
+        form['nonce'] = signed_nonce(host, who, form, secrets.token_urlsafe(FORM_NONCE_BYTES))
+    form['restricted'] = form.pop('access', {}).get('mode') == 'restricted'
+    return form
+
+
+def valid_nonce(host, who, form, nonce):
+    match = FORM_NONCE_PATTERN.fullmatch(nonce) if isinstance(nonce, str) else None
+    if not who.get('id') or not match:
+        return False
+    expected = signed_nonce(host, who, form, match.group(1))
+    return hmac.compare_digest(nonce, expected)
 
 
 def own_history(db,who,scope):
@@ -480,7 +508,8 @@ class Site(BaseHTTPRequestHandler):
         who=membership(cookie) if (path in ('/site/forms','/site/mine') or (write and path=='/site/answers')) else {}
         with closing(connect()) as db:
             scope=host
-            if who.get('id'):who['code']=member_code(db,who)
+            if who.get('id'):
+                who['code'] = member_code(db, who, create=not write)
             if path=='/site/mine':
                 if not who.get('id'):return self.error(401,'لطفاً دوباره وارد سامانه شوید.')
                 if not write:
@@ -488,8 +517,7 @@ class Site(BaseHTTPRequestHandler):
                     for row in db.execute("SELECT id,data FROM documents WHERE kind=? AND published=1 ORDER BY id DESC",(document_key(host,'forms'),)):
                         f=dict(json.loads(row['data']),id=row['id'])
                         if permits(f,who,db,host):
-                            f['restricted']=f.pop('access',{}).get('mode')=='restricted'
-                            docs.append(f)
+                            docs.append(listed_form(host, who, f))
                     return self.send(dict(memberCode=who['code'],forms=docs,requests=own_history(db,who,scope)))
             if path=='/site/audiences':
                 orgs=self.cms.organizations(manager)
@@ -534,9 +562,7 @@ class Site(BaseHTTPRequestHandler):
                                       (scoped_kind,management))
                     docs=[dict(json.loads(r['data']),id=r['id']) for r in rows]
                     if not management and kind=='forms':
-                        docs=[f for f in docs if permits(f,who,db,host)]
-                        for f in docs:
-                            f['restricted']=f.pop('access',{}).get('mode')=='restricted'
+                        docs=[listed_form(host, who, f) for f in docs if permits(f,who,db,host)]
                         return self.send({kind:docs,**({'signedIn':True} if who.get('id') else {})})
                     return self.send({kind:docs})
                 if not management:
@@ -566,11 +592,11 @@ class Site(BaseHTTPRequestHandler):
                 form = dict(json.loads(row['data']),id=form_id)
                 if not permits(form,who,db,host):
                     return self.error(404,'فرم مورد نظر در دسترس نیست.')
+                nonce = data.get('nonce')
+                if (who.get('id') or 'nonce' in data) and not valid_nonce(host, who, form, nonce):
+                    return self.send(dict(code='STALE_FORM', error='فرم معتبر نیست. صفحه را دوباره بارگذاری کنید.'), 409)
                 answers = validate_answers(form,data.get('answers'))
-                nonce=secrets.token_urlsafe(24)
-                if path=='/site/mine':
-                    nonce=required(data,'nonce',64)
-                    if not re.fullmatch('[a-zA-Z0-9_-]{16,64}',nonce):raise ValueError
+                if who.get('id'):
                     receipt=db.execute('SELECT o.reference,s.form_id,s.answers FROM personal_receipts o JOIN submissions s ON s.id=o.submission WHERE o.person=? AND o.org=? AND o.scope=? AND o.nonce=?',(who['id'],who.get('org') or '',scope,nonce)).fetchone()
                     if receipt:
                         if receipt['form_id']!=form_id or json.loads(receipt['answers'])!=answers:
