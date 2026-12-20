@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import {
   fetchInspections,
@@ -235,6 +235,7 @@ describe('dossier and policy history retry', () => {
   const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
   const eligible = { ...policy, coverage: 'THIRD_PARTY', renewalEligible: true };
   const historyRetry = 'تلاش دوباره برای دریافت سوابق بیمه‌نامه‌ها';
+  const recordPolicy = 'ثبت بیمه‌نامه…';
   const dossierRetry = 'تلاش دوباره برای دریافت پروندهٔ دارایی';
   const renewal = /بررسی پیشنهادهای تمدید آزمایشی/;
   const path = `/assets/${assetId}`;
@@ -404,6 +405,46 @@ describe('dossier and policy history retry', () => {
     expect(screen.queryByRole('link', { name: historyRetry })).toBeNull();
   });
 
+  it('withholds manual recording until a scoped retry restores the overlap warning', async () => {
+    answer(503);
+    const { rerender } = render(await records());
+    expect(screen.queryByText(recordPolicy)).toBeNull();
+
+    answer(200, [], [eligible]);
+    const url = await clickRetry(rerender);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(manager),
+      policyRetry: '1',
+    });
+    fireEvent.click(screen.getByText(recordPolicy));
+    const form = screen.getByRole('form', { name: 'ثبت بیمه‌نامه' });
+    await act(async () => {
+      fireEvent.change(form.querySelector('select[name="coverage"]')!, {
+        target: { value: eligible.coverage },
+      });
+      fireEvent.change(form.querySelector('[data-jalali-for="validFrom"]')!, {
+        target: { value: '۱۴۰۵/۰۶/۲۸' },
+      });
+      fireEvent.change(form.querySelector('[data-jalali-for="validTo"]')!, {
+        target: { value: '۱۴۰۵/۰۶/۲۹' },
+      });
+    });
+    const warning = within(form).getByRole('alert');
+    expect(warning).toHaveTextContent('هم‌پوشانی');
+    expect(warning).toHaveTextContent(eligible.policyNumber);
+    expect(writeThroughGateway).not.toHaveBeenCalled();
+  });
+
+  it('allows manual recording for a successfully loaded empty history', async () => {
+    answer(200, [], []);
+    render(await records());
+    expect(screen.getByText('بیمه‌نامه‌ای ثبت نشده')).toBeInTheDocument();
+    fireEvent.click(screen.getByText(recordPolicy));
+    expect(screen.getByRole('form', { name: 'ثبت بیمه‌نامه' })).toBeVisible();
+    expect(claimReads()).toEqual([]);
+    expect(writeThroughGateway).not.toHaveBeenCalled();
+  });
+
   it('restores a read-only history without granting the operator a renewal action', async () => {
     jest.mocked(currentSession).mockResolvedValue(session);
     answer(503);
@@ -415,6 +456,7 @@ describe('dossier and policy history retry', () => {
       policyRetry: '1',
     });
     expect(screen.getByTestId('policy-list')).toHaveTextContent(policy.policyNumber);
+    expect(screen.queryByText(recordPolicy)).toBeNull();
     expect(screen.queryByRole('link', { name: renewal })).toBeNull();
   });
 
@@ -425,7 +467,7 @@ describe('dossier and policy history retry', () => {
     { status: 200, policies: [{ ...eligible, organizationId: 'ORG_2' }] },
     { status: 200, policies: [{ ...eligible, assetId: 'AST-OTHER' }] },
   ])(
-    'exposes no records or renewal after retry returns $status ($#)',
+    'exposes no records, manual recording or renewal after retry returns $status ($#)',
     async ({ status, policies }) => {
       answer(200, [], [eligible]);
       const { rerender, container } = render(await records());
@@ -437,6 +479,7 @@ describe('dossier and policy history retry', () => {
       expect(claimReads()).toEqual([]);
       expect(screen.queryByTestId('policy-list')).toBeNull();
       expect(container.innerHTML).not.toContain(policy.policyNumber);
+      expect(screen.queryByText(recordPolicy)).toBeNull();
       expect(screen.queryByRole('link', { name: renewal })).toBeNull();
       expect(screen.queryByRole('link', { name: historyRetry })).toBeNull();
     },
