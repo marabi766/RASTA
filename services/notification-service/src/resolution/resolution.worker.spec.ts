@@ -204,6 +204,7 @@ describe('ResolutionWorker', () => {
   it.each([
     ['INSURANCE_CLAIM_OPENED', 'insurance.claim-opened'],
     ['INSURANCE_CLAIM_DECIDED', 'insurance.claim-decided'],
+    ['INSURANCE_CLAIM_SETTLEMENT_RECORDED', 'insurance.claim-settlement-recorded'],
   ])(
     'dispatches %s only for current tenant reviewers without retaining addresses',
     async (sourceEventName, ruleKey) => {

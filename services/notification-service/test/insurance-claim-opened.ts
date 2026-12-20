@@ -52,3 +52,56 @@ export function insuranceClaimDecided(
     },
   };
 }
+
+export function insuranceClaimSettlementRecorded(
+  organizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const opened = insuranceClaimOpened(organizationId);
+  const { claimId, assetId, policyId, claimedAmountMinor } = opened.payload;
+  return {
+    ...opened,
+    eventName: 'INSURANCE_CLAIM_SETTLEMENT_RECORDED',
+    streamSeq: 4,
+    payload: {
+      organizationId,
+      claimId,
+      assetId,
+      policyId,
+      approvedAmountMinor: claimedAmountMinor,
+      settledAt: opened.occurredAt,
+      settlementReference: 'REF_' + ulid(),
+      recordedBy: 'USR_' + ulid(),
+    },
+  };
+}
+
+export const claimNotices = [
+  {
+    outcome: 'OPENED',
+    makeEvent: insuranceClaimOpened,
+    ruleKey: 'insurance.claim-opened',
+    title: 'پروندهٔ خسارت جدید',
+    body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+  },
+  {
+    outcome: 'APPROVED',
+    makeEvent: (org: string) => insuranceClaimDecided(org, 'APPROVED'),
+    ruleKey: 'insurance.claim-decided',
+    title: 'نتیجهٔ بررسی پروندهٔ خسارت',
+    body: 'درخواست خسارت تأیید شد. برای مشاهدهٔ جزئیات، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+  },
+  {
+    outcome: 'REJECTED',
+    makeEvent: (org: string) => insuranceClaimDecided(org, 'REJECTED'),
+    ruleKey: 'insurance.claim-decided',
+    title: 'نتیجهٔ بررسی پروندهٔ خسارت',
+    body: 'درخواست خسارت رد شد. برای مشاهدهٔ جزئیات، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+  },
+  {
+    outcome: 'SETTLEMENT_RECORDED',
+    makeEvent: insuranceClaimSettlementRecorded,
+    ruleKey: 'insurance.claim-settlement-recorded',
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'وضعیت تسویه در پروندهٔ خسارت ثبت شد.',
+  },
+] as const;
