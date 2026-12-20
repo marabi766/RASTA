@@ -24,9 +24,10 @@ import {
 } from '@/lib/order-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
-import { PRODUCT_ID_PATTERN } from '@/lib/inventory-commands';
+import { PRODUCT_ID_PATTERN, shipmentStatusLabel } from '@/lib/inventory-commands';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
+import type { OrderShipments } from '@/server/inventory';
 import { inventoryReadAccess } from '@/server/inventory-access';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
 import { pageContext, type PageParams } from '@/server/page-context';
@@ -58,6 +59,7 @@ export interface OrdersScreenProps {
   readonly query: InContext<OrderListQuery>;
   /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
   readonly demoMode: DemoMode;
+  readonly shipments?: ReadonlyMap<string, OrderShipments> | null;
 }
 
 function hrefWith(query: InContext<OrderListQuery>, changes: Partial<OrderListQuery>): string {
@@ -319,14 +321,51 @@ function queueActions(
   return { offered, shortcuts };
 }
 
+export function receiptQueueOrders(page: OrderPage, mode: DemoMode): Order[] {
+  return page.items.filter((order) =>
+    queueActions(order, 'BUYER', mode).shortcuts.includes('CONFIRM_RECEIPT'),
+  );
+}
+
+function ReceiptShipments({ complete, items }: OrderShipments): React.JSX.Element {
+  return (
+    <div className="mt-2 text-sm">
+      {!complete ? (
+        <Alert tone="warning">فهرست محموله‌ها کامل نیست.</Alert>
+      ) : items.length === 0 ? (
+        <p>در فهرست قابل مشاهده، محموله‌ای با این شمارهٔ سفارش پیدا نشد.</p>
+      ) : null}
+      {items.length > 0 && (
+        <>
+          <ul className="divide-y divide-border">
+            {items.map(({ id, status, href }) => (
+              <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <ButtonLink href={href} tone="quiet" referrerPolicy="no-referrer">
+                  رهگیری محموله <Identifier>{id}</Identifier>
+                </ButtonLink>
+                <StatusBadge status={status} label={shipmentStatusLabel(status)} />
+              </li>
+            ))}
+          </ul>
+          <p className="text-content-muted">
+            وضعیت محموله در انبار ثبت شده و به معنی تأیید دریافت کل سفارش نیست.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function OrderRow({
   order,
   query,
   actions,
+  shipments,
 }: {
   order: Order;
   query: InContext<OrderListQuery>;
   actions: ReturnType<typeof queueActions>;
+  shipments: OrderShipments | undefined;
 }): React.JSX.Element {
   const { context, ...queue } = query;
   const { role } = queue;
@@ -362,6 +401,7 @@ function OrderRow({
         {formatJalaliDateLong(order.createdAt)}
       </p>
       {review ? <OrderItems lines={order.lines} titleId={titleId} review={review} /> : null}
+      {forReceipt && shipments ? <ReceiptShipments {...shipments} /> : null}
       {forReceipt ? (
         <p className="mt-2 text-sm text-content-muted">
           پیش از تأیید دریافت، کالاها و تعداد آن‌ها را با سفارش مقایسه کنید.
@@ -407,7 +447,7 @@ export function OrdersScreen(
 }
 
 export function ordersView(
-  { result, query, demoMode }: OrdersScreenProps,
+  { result, query, demoMode, shipments }: OrdersScreenProps,
   session: WebSession | null,
 ): React.JSX.Element {
   // Fulfilment and consignee shipment access grant no warehouse read permission.
@@ -428,6 +468,7 @@ export function ordersView(
         result={result}
         query={query}
         demoMode={demoMode}
+        shipments={shipments}
         stockContext={canCheckStock ? query.context : null}
       />
     </div>
@@ -477,6 +518,7 @@ function OrdersBody({
   result,
   query,
   demoMode,
+  shipments,
   stockContext,
 }: OrdersScreenProps & { stockContext: string | null }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
@@ -520,7 +562,13 @@ function OrdersBody({
       ) : (
         <ul className="flex flex-col gap-3">
           {rows.map(({ order, actions }) => (
-            <OrderRow key={order.id} order={order} query={detailQuery} actions={actions} />
+            <OrderRow
+              key={order.id}
+              order={order}
+              query={detailQuery}
+              actions={actions}
+              shipments={shipments?.get(order.id)}
+            />
           ))}
         </ul>
       )}
