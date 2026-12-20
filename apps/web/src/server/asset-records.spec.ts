@@ -37,6 +37,7 @@ import {
 } from '@/app/assets/[id]/insurance-form-fields';
 import {
   submitInsuranceReview,
+  submitPolicyVerification,
   type InsuranceReviewState,
 } from '@/app/assets/[id]/insurance-actions';
 import { pageContext, pageParamsWithContext } from './page-context';
@@ -2598,6 +2599,142 @@ describe('reading', () => {
     daysUntilExpiry: 362,
     documentId: 'DOC_SECRET',
   };
+
+  describe('fixture status refresh', () => {
+    const manager = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']) };
+    const outage = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
+    const row = { ...POLICY, id: 'INS-ONE', verification: outage };
+    const match = { ...row, verification: { ...outage, result: 'MATCH' } };
+
+    async function selection(): Promise<string> {
+      jest.mocked(currentSession).mockResolvedValue(manager);
+      const initial = await withFetch(answering([row, { ...match, id: 'INS-TWO' }]).impl, () =>
+        fetchInsurancePolicies(manager, ASSET),
+      );
+      if (initial?.kind !== 'OK') throw new Error('expected policy list');
+      expect(initial.data[1]?.verificationRefresh).toBeUndefined();
+      const token = initial.data[0]?.verificationRefresh?.token;
+      if (!token) throw new Error('expected fixture refresh');
+      return token;
+    }
+
+    function csrf(): FormData {
+      const form = new FormData();
+      form.set(CSRF_FIELD, SESSION.csrfToken);
+      return form;
+    }
+
+    it.each([{ organizationId: 'ORG_2' }, { assetId: 'AST-OTHER' }])(
+      'rejects conflicting scope before exposing the list or issuing a selection %#',
+      async (scope) => {
+        const { impl } = answering([{ ...row, ...scope }]);
+        expect(await withFetch(impl, () => fetchInsurancePolicies(manager, ASSET))).toMatchObject({
+          kind: 'MALFORMED',
+        });
+      },
+    );
+
+    it.each([
+      [match.verification, 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.'],
+      [
+        { ...outage, result: 'MISMATCH', mismatchedFields: ['coverage'] },
+        'مغایرت با نمونه در نوع پوشش',
+      ],
+      [outage, 'اطلاعات نمونه در دسترس نیست.'],
+    ] as const)(
+      'reads only the selected fixture status after outage (%j)',
+      async (verification, message) => {
+        const token = await selection();
+        const { impl, urls } = answering([
+          { ...row, id: 'INS-TWO' },
+          { ...row, verification },
+        ]);
+        const get = jest.fn(impl);
+        await withFetch(get, async () => {
+          for (const attempt of [1, 2]) {
+            expect(await submitPolicyVerification(ASSET, row.id, token, csrf())).toEqual({
+              kind: 'CHECKED',
+              result: verification.result,
+              message,
+            });
+            expect(get).toHaveBeenCalledTimes(attempt);
+          }
+        });
+        for (const [url, init] of get.mock.calls) {
+          expect(String(url)).toBe(
+            `http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`,
+          );
+          expect(init?.method ?? 'GET').toBe('GET');
+          expect(init?.body).toBeUndefined();
+          const headers = new Headers(init?.headers);
+          expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+          expect(headers.has('Idempotency-Key')).toBe(false);
+        }
+        expect(urls).toHaveLength(2);
+      },
+    );
+
+    it('rejects stale targets, write fields, invalid CSRF and lost role or tenant before reading', async () => {
+      const token = await selection();
+      const { impl, urls } = answering([match]);
+      await withFetch(impl, async () => {
+        const check = (form = csrf()) => submitPolicyVerification(ASSET, row.id, token, form);
+        const unavailable = { kind: 'UNAVAILABLE' };
+        expect(
+          await submitPolicyVerification('AST_01J00000000000000000000001', row.id, token, csrf()),
+        ).toEqual(unavailable);
+        expect(await submitPolicyVerification(ASSET, 'INS-TWO', token, csrf())).toEqual(
+          unavailable,
+        );
+        expect(await submitPolicyVerification(ASSET, row.id, token + 'x', csrf())).toEqual(
+          unavailable,
+        );
+        const mixed = csrf();
+        mixed.set(SUBMISSION_FIELD, 'confirmation');
+        expect(await check(mixed)).toEqual(unavailable);
+        const duplicate = csrf();
+        duplicate.append(CSRF_FIELD, SESSION.csrfToken);
+        const wrong = csrf();
+        wrong.set(CSRF_FIELD, 'wrong');
+        for (const form of [new FormData(), duplicate, wrong])
+          expect(await check(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+        for (const session of [
+          SESSION,
+          { ...manager, subject: 'USR_2' },
+          {
+            ...manager,
+            organizationId: 'ORG_2',
+            accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+          },
+        ]) {
+          jest.mocked(currentSession).mockResolvedValue(session);
+          expect(await check()).toEqual(unavailable);
+        }
+      });
+      expect(urls).toEqual([]);
+    });
+
+    it.each([
+      [403, [match]],
+      [200, []],
+      [200, [match, match]],
+      [200, [{ ...POLICY, id: row.id }]],
+      [200, [{ ...match, organizationId: 'ORG_2' }]],
+      [200, [{ ...match, assetId: 'AST_OTHER' }]],
+      [200, [{ ...match, policyNumber: 'different' }]],
+      [200, [{ ...match, validTo: '2027-10-30T20:30:00.000Z' }]],
+      [200, [{ ...match, premiumMinor: '12.3' }]],
+      [200, [{ ...match, verification: { ...match.verification, live: 'CONFIRMED' } }]],
+      [200, [{ ...match, verification: { ...match.verification, reference: 'private' } }]],
+    ] as const)('withholds status on denial or inconsistent history %#', async (status, body) => {
+      const token = await selection();
+      expect(
+        await withFetch(answering(body, status).impl, () =>
+          submitPolicyVerification(ASSET, row.id, token, csrf()),
+        ),
+      ).toEqual({ kind: 'UNAVAILABLE' });
+    });
+  });
 
   const INSPECTION = {
     id: 'INSP_1',

@@ -6,6 +6,8 @@ import type { InProgressWriteState } from '@/lib/in-progress-write';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
+  comparisonMessage,
+  refreshPolicyVerification,
   confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
   reviewInsuranceQuote,
@@ -16,6 +18,32 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { isUnresolvedState, keepUnconfirmed } from '@/server/unconfirmed-retry';
+
+export type VerificationState =
+  | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
+  | { kind: 'UNAVAILABLE' }
+  | { kind: 'CHECKED'; result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE'; message: string };
+
+export async function submitPolicyVerification(
+  assetId: string,
+  policyId: string,
+  token: string,
+  form: FormData,
+): Promise<VerificationState> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !(form instanceof FormData) ||
+    form.getAll(CSRF_FIELD).length !== 1 ||
+    !verifyCsrf(session, form).ok
+  )
+    return { kind: 'REFUSED', reason: 'CSRF' };
+  if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
+  const verification = await refreshPolicyVerification(session, assetId, policyId, token);
+  return verification
+    ? { kind: 'CHECKED', result: verification.result, message: comparisonMessage(verification) }
+    : { kind: 'UNAVAILABLE' };
+}
 
 export type InsuranceReviewState =
   | { kind: 'IDLE' }

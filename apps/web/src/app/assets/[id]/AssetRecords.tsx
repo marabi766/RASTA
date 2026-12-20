@@ -28,19 +28,16 @@ import {
   expiredPolicyBaseline,
   freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
-  POLICY_COMPARISON_FIELDS,
+  comparisonMessage,
   renewalBlockers,
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
+import { VerificationList, VerificationRow, FixtureStatus } from './InsuranceVerification';
 import { ownValue } from '@/lib/own-key';
-import {
-  AssetRecordsPolicyLookup,
-  CompareBlocker,
-  type PolicyCard,
-} from './AssetRecordsPolicyLookup';
+import { CompareBlocker, type PolicyCard } from './AssetRecordsPolicyLookup';
 import {
   HistoryReceipt,
   InsuranceReview,
@@ -185,29 +182,6 @@ function Failure({
 
 function comparisonPath(assetId: string): string {
   return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
-}
-
-const fieldList = new Intl.ListFormat('fa-IR');
-const FIELD_LABELS: Record<(typeof POLICY_COMPARISON_FIELDS)[number], string> = {
-  policyNumber: 'شمارهٔ بیمه‌نامه',
-  insurerName: 'بیمه‌گر',
-  coverage: 'نوع پوشش',
-  validFrom: 'تاریخ شروع اعتبار',
-  validTo: 'تاریخ پایان اعتبار',
-};
-
-function comparisonMessage(
-  verification: NonNullable<InsurancePolicySummary['verification']>,
-): string {
-  if (verification.result === 'UNAVAILABLE') return 'اطلاعات نمونه در دسترس نیست.';
-  if (verification.result === 'MATCH')
-    return 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
-  const labels = POLICY_COMPARISON_FIELDS.filter((field) =>
-    verification.mismatchedFields?.includes(field),
-  ).map((field) => FIELD_LABELS[field]);
-  return labels.length
-    ? `مغایرت با نمونه در ${fieldList.format(labels)}`
-    : 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
 }
 
 const RENEWAL_REASON: Record<
@@ -370,6 +344,7 @@ function PolicyList({
   policies,
   now,
   quoteLinks,
+  verificationAssetId,
   showRenewalDetails,
   recovery,
   rejectedRenewalId,
@@ -378,6 +353,7 @@ function PolicyList({
   now: Date;
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
+  verificationAssetId: string | undefined;
   showRenewalDetails: boolean;
   recovery: { assetId: string; csrfToken: string } | undefined;
   rejectedRenewalId: string | undefined;
@@ -444,8 +420,15 @@ function PolicyList({
         ) : null);
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
+      const refresh =
+        unavailable &&
+        policy.verificationRefresh?.assetId === verificationAssetId &&
+        policy.verificationRefresh?.policyId === policy.id
+          ? policy.verificationRefresh
+          : undefined;
       const item = (
-        <li
+        <VerificationRow
+          token={refresh?.token}
           id={historyAnchor}
           tabIndex={historyAnchor ? -1 : undefined}
           data-policy-number={policy.policyNumber}
@@ -486,7 +469,15 @@ function PolicyList({
               ? continuity.get(Date.parse(policy.validTo))
               : null}
             <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
-            {verification ? <Pair term="مقایسهٔ شبیه‌سازی‌شده">{verification}</Pair> : null}
+            {verification ? (
+              <Pair term="مقایسهٔ شبیه‌سازی‌شده">
+                {refresh ? (
+                  <FixtureStatus refresh={refresh} initial={verification} />
+                ) : (
+                  verification
+                )}
+              </Pair>
+            ) : null}
             {showRenewalDetails && reason ? (
               <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">{RENEWAL_REASON[reason]}</Pair>
             ) : null}
@@ -528,9 +519,10 @@ function PolicyList({
               samples={samples}
             />
           )}
-        </li>
+        </VerificationRow>
       );
       return {
+        token: refresh?.token,
         id: policy.id,
         number: policy.policyNumber,
         historyAnchor,
@@ -553,7 +545,7 @@ function PolicyList({
       };
     });
   return (
-    <AssetRecordsPolicyLookup
+    <VerificationList
       context={context}
       history={policyItems(rows, 'history')}
       renewals={
@@ -938,6 +930,11 @@ export function AssetRecords({
               policies={policies.data}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
+              verificationAssetId={
+                canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
+                  ? quoteLinks?.assetId
+                  : undefined
+              }
               showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
               recovery={historyRecovery}
               rejectedRenewalId={rejectedRenewalId}

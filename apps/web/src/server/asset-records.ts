@@ -242,9 +242,38 @@ const policySchema = z
   });
 
 export type InsurancePolicySummary = z.infer<typeof policySchema> & {
+  readonly verificationRefresh?: {
+    assetId: string;
+    policyId: string;
+    csrfToken: string;
+    token: string;
+  };
   readonly historyAnchor?: string;
   readonly renewalRecoveryKey?: string;
 };
+
+const fieldList = new Intl.ListFormat('fa-IR');
+const FIELD_LABELS: Record<(typeof POLICY_COMPARISON_FIELDS)[number], string> = {
+  policyNumber: 'شمارهٔ بیمه‌نامه',
+  insurerName: 'بیمه‌گر',
+  coverage: 'نوع پوشش',
+  validFrom: 'تاریخ شروع اعتبار',
+  validTo: 'تاریخ پایان اعتبار',
+};
+
+export function comparisonMessage(
+  verification: NonNullable<InsurancePolicySummary['verification']>,
+): string {
+  if (verification.result === 'UNAVAILABLE') return 'اطلاعات نمونه در دسترس نیست.';
+  if (verification.result === 'MATCH')
+    return 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+  const labels = POLICY_COMPARISON_FIELDS.filter((field) =>
+    verification.mismatchedFields?.includes(field),
+  ).map((field) => FIELD_LABELS[field]);
+  return labels.length
+    ? `مغایرت با نمونه در ${fieldList.format(labels)}`
+    : 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
+}
 
 const policyListSchema = z.array(policySchema).refine((rows) => {
   const ids = new Set(rows.map((row) => row.id));
@@ -391,7 +420,7 @@ const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
 // Separate both public identifiers from the server-only status encryption key.
 function insuranceDigest(
-  purpose: 'slot' | 'status' | 'history',
+  purpose: 'slot' | 'status' | 'history' | 'verification',
   session: WebSession,
   assetId: string,
   recordId: string | null,
@@ -961,12 +990,62 @@ function readPolicyList(
   );
 }
 
+const VERIFICATION_PURPOSE = 'insurance-fixture-status';
+const verificationSelection = z.object({
+  assetId: assetIdSchema,
+  policyId,
+  snapshot: z.string(),
+  view: z.string().uuid(),
+});
+
+function verificationSnapshot(
+  session: WebSession,
+  assetId: string,
+  row: InsurancePolicySummary,
+): string {
+  const fields = POLICY_COMPARISON_FIELDS.map((field) => row[field]);
+  return insuranceDigest(
+    'verification',
+    session,
+    assetId,
+    JSON.stringify([row.id, row.status, ...fields]),
+  ).toString('base64url');
+}
+
+// A fresh list read rechecks ownership and comparison permission in asset-service.
+// Only the fixture verdict for the unchanged selection can leave this read path.
+export async function refreshPolicyVerification(
+  session: WebSession,
+  assetId: string,
+  id: string,
+  token: unknown,
+): Promise<InsurancePolicySummary['verification']> {
+  const organizationId = actingOrganizationId(session);
+  if (!insuranceEnabled() || !organizationId || !canReviewInsurance(session, assetId)) return;
+  const selection = verifyPayload(session, VERIFICATION_PURPOSE, token, verificationSelection);
+  if (!selection || selection.assetId !== assetId || selection.policyId !== id) return;
+  const list = await readPolicyList(session, assetId, policyCheckSchema(organizationId, assetId));
+  if (list.kind !== 'OK') return;
+  const row = list.data.find((entry) => entry.id === id);
+  if (!row || verificationSnapshot(session, assetId, row) !== selection.snapshot) return;
+  return row.verification;
+}
+
 export async function fetchInsurancePolicies(
   session: WebSession,
   assetId: string,
 ): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
   if (!insuranceEnabled()) return undefined;
-  const result = await readPolicyList(session, assetId, policyListSchema);
+  const organizationId = actingOrganizationId(session);
+  const scope = z.object({
+    assetId: z.literal(assetId).optional(),
+    organizationId: z.literal(organizationId ?? '').optional(),
+  });
+  const result = await readPolicyList(
+    session,
+    assetId,
+    policyListSchema.and(z.array(scope.transform(() => ({})))),
+  );
   if (result.kind !== 'OK') return result;
   const canReview = canReviewInsurance(session, assetId);
   const now = new Date();
@@ -975,6 +1054,29 @@ export async function fetchInsurancePolicies(
     data: result.data.map((row) => ({
       ...row,
       historyAnchor: policyHistoryAnchor(session, assetId, row.id),
+      ...(canReview &&
+      organizationId &&
+      row.verification?.result === 'UNAVAILABLE' &&
+      policyId.safeParse(row.id).success
+        ? {
+            verificationRefresh: {
+              assetId,
+              policyId: row.id,
+              csrfToken: session.csrfToken,
+              token: signPayload(
+                session,
+                VERIFICATION_PURPOSE,
+                {
+                  assetId,
+                  policyId: row.id,
+                  snapshot: verificationSnapshot(session, assetId, row),
+                  view: randomUUID(),
+                },
+                webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+              ),
+            },
+          }
+        : {}),
       ...(canReview && canPreviewRenewal(row, now)
         ? { renewalRecoveryKey: insuranceRecoveryKey(session, assetId, row.id) }
         : {}),
