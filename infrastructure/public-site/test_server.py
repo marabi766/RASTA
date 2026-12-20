@@ -1,8 +1,11 @@
 """Exercise the public-site handler and browser cookie jar without network access."""
+from contextlib import closing
 from http.client import HTTPResponse
 from http.cookiejar import CookieJar
 from io import BytesIO
+import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,6 +15,9 @@ import server
 
 
 HOST = 'portal.test'
+IP_HOST = '192.0.2.10'
+PORTALS = {HOST: 3200, IP_HOST: 3201}
+SESSIONS = {HOST: 'rasta_session=domain_admin', IP_HOST: 'rasta_session=ip_admin'}
 ORIGIN = 'https://' + HOST
 ADMIN = '<main data-workspace-page-header><h1>مدیریت سامانه</h1></main>'.encode()
 ROTATED = ('rasta_session=rotated; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT; '
@@ -43,22 +49,22 @@ def portal(*cookies, status=200, body=ADMIN, mime='text/html'):
                      f'X-Private: discard\r\n{headers}\r\n').encode() + body)
 
 
-class SessionRelayTest(unittest.TestCase):
+class SiteTestCase(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory(dir=server.ROOT)
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.object(server, 'DB', str(Path(directory.name) / 'test.db')))
-        self.enterContext(patch.dict(server.HOSTS, {HOST: 3200}, clear=True))
+        self.enterContext(patch.dict(server.HOSTS, PORTALS, clear=True))
         self.connection = self.enterContext(patch.object(server, 'HTTPConnection'))
         self.client = self.connection.return_value
         server.init()
 
     def request(self, path='/site/requests', cookie='rasta_session=spent', method='GET',
-                origin=ORIGIN, host=HOST, body=b''):
+                origin=ORIGIN, host=HOST, body=b'', address='127.0.0.1'):
         wire = Wire((f'{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n'
                      f'Cookie: {cookie}\r\nContent-Type: application/json\r\n'
                      f'Content-Length: {len(body)}\r\n\r\n').encode() + body)
-        server.Site(wire, ('127.0.0.1', 12345), None)
+        server.Site(wire, (address, 12345), None)
         raw = wire.output.getvalue()
         if method == 'HEAD':
             self.assertEqual(raw.partition(b'\r\n\r\n')[2], b'')
@@ -67,6 +73,112 @@ class SessionRelayTest(unittest.TestCase):
         self.assertNotIn('X-Private', reply.headers)
         return reply
 
+
+class InquiryIsolationTest(SiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.getresponse.side_effect = self.authenticate
+
+    def authenticate(self):
+        headers = self.client.request.call_args.kwargs['headers']
+        host = headers['Host']
+        self.assertEqual(headers['X-Forwarded-Host'], host)
+        self.assertEqual(self.connection.call_args.args, ('127.0.0.1', PORTALS[host]))
+        return portal() if headers['Cookie'] == SESSIONS[host] else portal(status=403)
+
+    def submit(self, site, name, address='127.0.0.1', **extra):
+        body = json.dumps(dict(name=name, phone='02100000000', **extra)).encode()
+        return self.request('/site/contact', method='POST', host=site, cookie='',
+                            origin='https://' + site, body=body, address=address)
+
+    def listing(self, host, page=1):
+        reply = self.request(f'/site/requests?page={page}', host=host,
+                             origin='https://' + host, cookie=SESSIONS[host])
+        self.assertEqual(reply.status, 200)
+        return json.load(reply)
+
+    def update(self, site, inquiry_id, **extra):
+        body = json.dumps(dict(id=inquiry_id, status='closed', **extra)).encode()
+        return self.request('/site/status', method='POST', host=site,
+                            origin='https://' + site, cookie=SESSIONS[site], body=body)
+
+    def test_only_validated_host_owns_contact_after_restart(self):
+        for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
+            reply = self.submit(owner, 'Contact ' + owner, host=other, site_host=other, organization=other)
+            self.assertEqual(reply.status, 201)
+        server.init()
+        for owner in PORTALS:
+            result = self.listing(owner)
+            self.assertFalse(result['more'])
+            self.assertEqual([row['name'] for row in result['rows']], ['Contact ' + owner])
+            self.assertEqual(set(result['rows'][0]),
+                             {'id', 'created', 'name', 'phone', 'organization', 'message', 'status'})
+
+    def test_guessed_foreign_ids_match_missing_and_cannot_change_status(self):
+        for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
+            self.assertEqual(self.submit(owner, 'Private').status, 201)
+            inquiry_id = self.listing(owner)['rows'][0]['id']
+            missing = self.update(other, 99999)
+            denied = self.update(other, inquiry_id, host=owner, site_host=owner)
+            self.assertEqual((missing.status, denied.status), (400, 400))
+            self.assertEqual(denied.read(), missing.read())
+            self.assertEqual(self.listing(owner)['rows'][0]['status'], 'new')
+            self.assertEqual(self.update(owner, inquiry_id).status, 200)
+            self.assertEqual(self.listing(owner)['rows'][0]['status'], 'closed')
+
+    def test_unscoped_legacy_row_remains_private_and_intact(self):
+        with closing(server.connect()) as db:
+            legacy = db.execute("INSERT INTO inquiries(created,name,phone) VALUES (1,'Legacy','02100000000')")
+            inquiry_id = legacy.lastrowid
+            db.commit()
+        server.init()
+        for host in PORTALS:
+            self.assertEqual(self.listing(host), {'rows': [], 'more': False})
+            self.assertEqual(self.update(host, inquiry_id).status, 400)
+        with closing(server.connect()) as db:
+            row = db.execute('SELECT name,status FROM inquiries WHERE id=?', (inquiry_id,)).fetchone()
+            self.assertEqual(tuple(row), ('Legacy', 'new'))
+
+    def test_interleaved_pages_and_more_are_local(self):
+        for n in range(21):
+            address = f'192.0.2.{n + 1}'
+            self.assertEqual(self.submit(HOST, f'Domain {n}', address).status, 201)
+            if n < 20:
+                self.assertEqual(self.submit(IP_HOST, f'IP {n}', address).status, 201)
+        for host, prefix, count in ((HOST, 'Domain', 21), (IP_HOST, 'IP', 20)):
+            expected = [f'{prefix} {i}' for i in reversed(range(count))]
+            for page in (1, 2):
+                result = self.listing(host, page)
+                self.assertEqual(result['more'], page * 20 < count)
+                self.assertEqual([row['name'] for row in result['rows']],
+                                 expected[(page - 1) * 20:page * 20])
+
+    def test_wrong_session_origin_and_ambiguous_headers_rejected(self):
+        self.assertEqual(self.submit(HOST, 'Private').status, 201)
+        inquiry_id = self.listing(HOST)['rows'][0]['id']
+        body = json.dumps({'id': inquiry_id, 'status': 'closed'}).encode()
+        for headers in ({'cookie': SESSIONS[IP_HOST]}, {'origin': 'https://' + IP_HOST},
+                        {'host': HOST + '\r\nHost: ' + IP_HOST},
+                        {'origin': ORIGIN + '\r\nOrigin: https://' + IP_HOST}):
+            options = {'cookie': SESSIONS[HOST], **headers}
+            reply = self.request('/site/status', method='POST', body=body, **options)
+            self.assertEqual(reply.status, 403)
+        self.assertEqual(self.request(cookie=SESSIONS[IP_HOST]).status, 403)
+        self.assertEqual(self.listing(HOST)['rows'][0]['status'], 'new')
+
+    def test_host_binding_failure_rolls_back_contact_and_rate_limit(self):
+        db = server.connect()
+        db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                          if action == sqlite3.SQLITE_INSERT and table == 'inquiry_hosts'
+                          else sqlite3.SQLITE_OK)
+        with patch.object(server, 'connect', return_value=db):
+            self.assertEqual(self.submit(HOST, 'Private').status, 503)
+        with closing(server.connect()) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM inquiries').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM limits').fetchone()[0], 0)
+
+
+class SessionRelayTest(SiteTestCase):
     def test_browser_keeps_access_after_shared_refresh_expires(self):
         elapsed = 0
 

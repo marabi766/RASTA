@@ -21,6 +21,7 @@ MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}
 STATES = ('new','following','closed')
+PAGE_SIZE = 20
 DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك','01234567890123456789یک')
 # Match one host-only portal cookie per field. Expires contains a comma, so
 # splitting on commas would corrupt deletions. Reject folded or combined fields.
@@ -35,6 +36,7 @@ SESSION_UPDATE = re.compile(
 def connect():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys = ON')
     return db
 
 
@@ -44,6 +46,11 @@ def init():
         CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, created INTEGER NOT NULL,
           name TEXT NOT NULL, phone TEXT NOT NULL, organization TEXT, message TEXT,
           status TEXT NOT NULL DEFAULT 'new');
+        -- No binding for legacy inquiries. Never infer ownership from contact data.
+        CREATE TABLE IF NOT EXISTS inquiry_hosts(
+          inquiry_id INTEGER PRIMARY KEY REFERENCES inquiries(id) ON DELETE CASCADE,
+          host TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS inquiries_by_host ON inquiry_hosts(host, inquiry_id DESC);
         CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS limits(address TEXT,stamp INTEGER);
         CREATE INDEX IF NOT EXISTS latest ON limits(stamp);
@@ -121,7 +128,8 @@ class Site(BaseHTTPRequestHandler):
         host=self.headers.get('Host')
         path=urlsplit(self.path).path
         write=self.command=='POST'
-        if host not in HOSTS or (write and self.headers.get('Origin')!='https://'+host):
+        if (host not in HOSTS or self.headers.get_all('Host') != [host]
+                or (write and self.headers.get_all('Origin') != ['https://' + host])):
             return self.error(403,'مبدأ نامعتبر است.')
         if path in ('/site/manage','/site/requests','/site/status') or (write and path=='/site/content'):
             if not self.is_admin(host):
@@ -162,17 +170,30 @@ class Site(BaseHTTPRequestHandler):
                 if db.execute('SELECT count(*) FROM limits WHERE address=?',(addr,)).fetchone()[0]>=5:
                     return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
                 db.execute('INSERT INTO limits VALUES (?,?)',(addr,now))
-                db.execute('INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',(now,name,phone,org,msg))
+                inquiry = db.execute(
+                    'INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',
+                    (now, name, phone, org, msg))
+                db.execute('INSERT INTO inquiry_hosts(inquiry_id,host) VALUES (?,?)',
+                           (inquiry.lastrowid, host))
                 db.commit()
                 return self.send({'ok':True},201)
             if path=='/site/requests' and not write:
                 page=max(1,min(1000000,int(parse_qs(urlsplit(self.path).query).get('page',['1'])[0])))
-                rows=db.execute('SELECT * FROM inquiries ORDER BY id DESC LIMIT 21 OFFSET ?',((page-1)*20,)).fetchall()
-                return self.send({'rows':[dict(r) for r in rows[:20]],'more':len(rows)>20})
+                rows = db.execute("""
+                    SELECT i.id, i.created, i.name, i.phone, i.organization, i.message, i.status
+                    FROM inquiry_hosts h JOIN inquiries i ON i.id = h.inquiry_id
+                    WHERE h.host = ? ORDER BY h.inquiry_id DESC LIMIT ? OFFSET ?
+                    """, (host, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)).fetchall()
+                return self.send({'rows': [dict(r) for r in rows[:PAGE_SIZE]], 'more': len(rows) > PAGE_SIZE})
             if path=='/site/status' and write:
                 if type(data.get('id'))!=int or not 0<data['id']<2**63 or data.get('status') not in STATES:
                     raise ValueError
-                if not db.execute('UPDATE inquiries SET status=? WHERE id=?',(data['status'],data['id'])).rowcount:
+                updated = db.execute("""
+                    UPDATE inquiries SET status = ? WHERE id = ? AND EXISTS (
+                        SELECT 1 FROM inquiry_hosts WHERE inquiry_id = inquiries.id AND host = ?
+                    )
+                    """, (data['status'], data['id'], host))
+                if updated.rowcount != 1:
                     raise ValueError
                 db.commit()
                 return self.send({'ok':True})
