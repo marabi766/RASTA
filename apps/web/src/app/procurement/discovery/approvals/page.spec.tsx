@@ -2,7 +2,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatMoney } from '@/lib/format';
 import type * as transport from '@/server/credential-fetch';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type * as decisions from '@/server/rfq-approver-decision';
 import type * as observations from '@/server/rfq-approver-transport';
@@ -12,7 +12,7 @@ import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId } from '@/server/submission';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
-import { recoverDecision, submitDecision, submitReview } from './actions';
+import { submitDecision, submitDecisionReceipt, submitReview } from './actions';
 import ApprovalsPage from './page';
 
 jest.mock('@/server/credential-fetch', () => {
@@ -652,13 +652,27 @@ describe('explicit review after detail refresh', () => {
       expect(adapter).not.toHaveBeenCalled();
     });
 
+    it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)(
+      'refuses decisions and receipt lookups before dispatch on %s',
+      async (reason) => {
+        const { form } = await recordedForm();
+        jest.mocked(decisionTransport).mockClear();
+        for (const action of [submitDecision, submitDecisionReceipt]) {
+          session.mockResolvedValueOnce(null);
+          jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
+          await expect(action(form)).resolves.toEqual({ kind: 'REFUSED', reason });
+        }
+        expect(decisionTransport).not.toHaveBeenCalled();
+        expect(gateway).not.toHaveBeenCalled();
+        expect(adapter).not.toHaveBeenCalled();
+      },
+    );
+
     it('keeps the route closed and refuses unrecorded proofs, invalid CSRF or a changed authority before any request', async () => {
       const { form, review } = await recordedForm();
       const runtime = jest.requireActual<typeof decisions>('@/server/rfq-approver-decision');
       expect(runtime.decisionTransport()).toBeNull();
-      for (const action of [submitDecision, recoverDecision]) {
-        session.mockResolvedValueOnce(null);
-        await expect(action(form)).resolves.toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+      for (const action of [submitDecision, submitDecisionReceipt]) {
         jest.mocked(decisionTransport).mockReturnValueOnce(null);
         await expect(action(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
         process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
@@ -759,7 +773,7 @@ describe('explicit review after detail refresh', () => {
         Response.json({ ...receipt, amountMinor: terms.amountMinor }),
       ]) {
         adapter.mockResolvedValueOnce(response);
-        await expect(recoverDecision(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+        await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
       }
       expect(gateway).not.toHaveBeenCalled();
     });
@@ -774,8 +788,8 @@ describe('explicit review after detail refresh', () => {
         .mockResolvedValueOnce(new Response(null, { status: 404 }))
         .mockResolvedValueOnce(Response.json({ ...receipt, decision: 'REJECTED' }));
       await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
-      await expect(recoverDecision(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
-      await expect(recoverDecision(form)).resolves.toEqual({
+      await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+      await expect(submitDecisionReceipt(form)).resolves.toEqual({
         kind: 'CONFIRMED',
         decision: 'REJECTED',
       });

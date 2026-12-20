@@ -1,12 +1,12 @@
 /** @jest-environment jsdom */
 import { fireEvent, render, screen } from '@testing-library/react';
-import { recoverDecision, submitDecision, submitReview } from './actions';
+import { submitDecision, submitDecisionReceipt, submitReview } from './actions';
 import { ReviewForm } from './ReviewForm';
 
 jest.mock('./actions', () => ({
   submitReview: jest.fn(),
   submitDecision: jest.fn(),
-  recoverDecision: jest.fn(),
+  submitDecisionReceipt: jest.fn(),
 }));
 
 it('requires confirmation and keeps the same review after losing the server action reply', async () => {
@@ -40,7 +40,7 @@ it('requires a decision after review and only recovers the original rejection af
   jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
   jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
   jest
-    .mocked(recoverDecision)
+    .mocked(submitDecisionReceipt)
     .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
     .mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
   render(<ReviewForm csrf="fixture" review="sealed" />);
@@ -75,6 +75,6 @@ it('requires a decision after review and only recovers the original rejection af
     decision: 'REJECT',
     reason: 'نیاز به بازبینی',
   });
-  expect(recoverDecision).toHaveBeenCalledTimes(2);
-  for (const [form] of jest.mocked(recoverDecision).mock.calls) expect(form).toBe(original);
+  expect(submitDecisionReceipt).toHaveBeenCalledTimes(2);
+  for (const [form] of jest.mocked(submitDecisionReceipt).mock.calls) expect(form).toBe(original);
 });

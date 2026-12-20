@@ -5,7 +5,7 @@ import { CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { DecisionResult, ReviewResult } from '@/server/rfq-approver-decision';
 import { Alert, Button, Field, controlClassName } from '@/ui';
-import { submitReview, submitDecision, recoverDecision } from './actions';
+import { submitReview, submitDecision, submitDecisionReceipt } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
 
@@ -82,7 +82,9 @@ async function confirmDecision(
   if (previous && previous.kind !== 'INVALID' && previous.kind !== 'RECOVER') return previous;
   const recovery = previous?.kind === 'RECOVER' ? previous : null;
   try {
-    const result = recovery ? await recoverDecision(recovery.original) : await submitDecision(form);
+    const result = recovery
+      ? await submitDecisionReceipt(recovery.original)
+      : await submitDecision(form);
     if (result.kind === 'CONFIRMED') return result;
     if (recovery) return recovery;
     if (result.kind !== 'UNKNOWN_OUTCOME') return result;
