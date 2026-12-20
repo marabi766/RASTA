@@ -496,6 +496,7 @@ describe('fixture renewal issuance', () => {
       reference: `SIM-${original.reference}`,
       receiptProof: expect.stringMatching(/^[\w-]{43}$/),
     });
+    await expect(run(second, 'RENEWAL_STATUS')).resolves.toStrictEqual(recovered);
     await expect(run(initial, 'RENEWAL_STATUS')).resolves.toEqual(recovered);
     expect(read.mock.calls).toEqual([[original.binding], [original.binding]]);
     expect(finish).toHaveBeenCalledTimes(2);
