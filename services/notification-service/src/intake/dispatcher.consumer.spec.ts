@@ -27,7 +27,7 @@ function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
     correlationId: 'COR_1',
     payload: {
       scheduleId: 'SCH_1',
-      assetId: 'AST_1',
+      assetId: 'AST-SEED-1',
       organizationId: 'ORG_A',
       title: 'تعویض روغن',
       basis: 'HOURS',
@@ -50,7 +50,7 @@ function expiry(organizationId: string, inspection = false): EventEnvelope {
     aggregateId: id,
     tenantId: organizationId,
     payload: {
-      assetId: 'AST_1',
+      assetId: 'AST-SEED-1',
       organizationId,
       validTo: '2026-09-22T06:00:00.000Z',
       daysRemaining: 5,
@@ -259,6 +259,23 @@ describe('DispatcherConsumer.handle', () => {
     ).toBe(before + 1);
     expect(logger.lines.join('\n')).toContain('Refusing INSPECTION_EXPIRING');
   });
+
+  it.each(['.', '..', 'AST-SEED-1\u0000', 'AST-SEED-1/../private', 'AST-SEED-1?private'])(
+    'rejects unsafe asset destinations before ingestion (case %#)',
+    async (assetId) => {
+      const { repository } = fakeRepository({ kind: 'CREATED' });
+      const logger = silent();
+      const consumer = new DispatcherConsumer(noConsumer, repository, 45, logger);
+      const event = inspection();
+      const payload = { ...(event.payload as object), assetId };
+      await expect(consumer.handle({ ...event, payload }, expiryDelivery)).rejects.toMatchObject({
+        reason: 'PAYLOAD_INVALID',
+        message: expect.stringContaining('assetId'),
+      });
+      expect(repository.ingest).not.toHaveBeenCalled();
+      expect(logger.lines.join('\n')).not.toContain('AST-SEED-1');
+    },
+  );
 
   it('counts refused context keys without logging them', async () => {
     const { repository } = fakeRepository({ kind: 'CREATED' });
