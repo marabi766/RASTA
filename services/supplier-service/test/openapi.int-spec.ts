@@ -76,7 +76,7 @@ describe('the OpenAPI document describes the application that is running', () =>
     await api.close();
   });
 
-  it('documents exactly the thirteen supplier routes the controller serves', () => {
+  it('documents exactly the supplier routes the controller serves', () => {
     const documented = documentedRoutes().filter((route) => route.includes('/suppliers'));
     expect(documented).toEqual([
       'GET /v1/suppliers',
@@ -86,6 +86,7 @@ describe('the OpenAPI document describes the application that is running', () =>
       'GET /v1/suppliers/standing-snapshot',
       'GET /v1/suppliers/standing-snapshot/{organizationId}',
       'GET /v1/suppliers/{id}',
+      'GET /v1/suppliers/{id}/performance',
       'POST /v1/suppliers',
       'POST /v1/suppliers/{id}/qualifications',
       'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve',
@@ -116,20 +117,15 @@ describe('the OpenAPI document describes the application that is running', () =>
     expect(undocumented).toEqual([]);
   });
 
-  it('exposes no Phase 2 surface', () => {
-    // Q-12 is open: no score, no rating, no weight, no performance event, and
-    // no endpoint or field that would imply one exists.
-    //
-    // Checked against **names** — routes, operation ids and schema properties —
-    // rather than against the raw document. The prose deliberately says these
-    // things are absent ("no free-text or rating sort", "no performance score
-    // exists"), and a substring search over descriptions would fail on the
-    // sentences that exist precisely to prevent the misunderstanding.
+  it('confines performance to the private bearer GET', () => {
+    const { ['/v1/suppliers/{id}/performance']: performance, ...others } = document.paths;
+    expect(Object.keys(performance ?? {})).toEqual(['get']);
+    expect(performance?.get?.security).toEqual([{ bearer: [] }]);
     const forbidden = /(performance|rating|score|weight|licen[cs]e)/i;
 
     const offenders: string[] = [];
 
-    for (const [path, item] of Object.entries(document.paths ?? {})) {
+    for (const [path, item] of Object.entries(others)) {
       if (forbidden.test(path)) offenders.push(`path ${path}`);
       for (const [method, operation] of Object.entries(item ?? {})) {
         const id = (operation as { operationId?: string }).operationId;
@@ -155,7 +151,7 @@ describe('the OpenAPI document describes the application that is running', () =>
         walkNames(value, `${trail}.${key}`);
       }
     };
-    walkNames(document.paths ?? {}, 'paths');
+    walkNames(others, 'paths');
     walkNames(document.components ?? {}, 'components');
 
     expect(offenders).toEqual([]);

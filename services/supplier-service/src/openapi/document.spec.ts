@@ -167,7 +167,7 @@ describe('response bodies', () => {
     expect(op(document, '/v1/suppliers/{id}/reinstate', 'post').responses['200']).toBeDefined();
   });
 
-  it('publishes no score or rating anywhere', () => {
+  it('keeps profile and directory projections free of scores and ratings', () => {
     const document = enrichOpenApiDocument(
       withPaths({
         '/v1/suppliers': { get: {}, post: {} },
@@ -324,16 +324,59 @@ describe('route ordering in the controller', () => {
     expect(byId).toBeGreaterThan(snapshot);
   });
 
-  it('exposes no performance endpoint', () => {
-    // docs/04 § 4.10 names GET /suppliers/{id}/performance. It is absent
-    // because Q-12 has not defined a score, and an endpoint returning an
-    // invented number is worse than one that does not exist (ADR-041).
-    const controller = readFileSync(
-      join(__dirname, '..', 'supplier', 'supplier.controller.ts'),
-      'utf8',
-    );
-
-    expect(controller).not.toMatch(/@Get\([^)]*performance/);
+  it('documents only the two closed owner summaries, including the component allowlist', () => {
+    const path = '/v1/suppliers/{id}/performance';
+    const document = enrichOpenApiDocument(withPaths({ [path]: { get: {} } }));
+    const response = op(document, path, 'get').responses['200'];
+    expect(response.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
+    const variants = response.content['application/json'].schema.anyOf;
+    expect(variants).toHaveLength(2);
+    const [unavailable, measured] = variants;
+    const common = ['supplierId', 'organizationId', 'status'];
+    const component = measured.properties.components.items;
+    for (const [shape, fields] of [
+      [unavailable, [...common, 'reason']],
+      [
+        measured,
+        [
+          ...common,
+          'score',
+          'formulaVersion',
+          'windowStart',
+          'windowEnd',
+          'calculatedAt',
+          'eligibleSampleCount',
+          'coverageBp',
+          'components',
+        ],
+      ],
+      [
+        component,
+        [
+          'component',
+          'configuredWeightBp',
+          'effectiveWeightBp',
+          'componentScoreCentis',
+          'sampleCount',
+        ],
+      ],
+    ] as const) {
+      expect(shape.additionalProperties).toBe(false);
+      expect(Object.keys(shape.properties).sort()).toEqual([...fields].sort());
+      expect([...shape.required].sort()).toEqual([...fields].sort());
+    }
+    expect(unavailable.properties.status.enum).toEqual(['UNAVAILABLE']);
+    expect(unavailable.properties.reason.enum).toEqual([
+      'NO_ACTIVE_FORMULA',
+      'INCOMPATIBLE_FORMULA',
+      'INCOMPATIBLE_EVIDENCE',
+      'INSUFFICIENT_DATA',
+      'INSUFFICIENT_COVERAGE',
+    ]);
+    expect(measured.properties.status.enum).toEqual(['MEASURED']);
+    expect(measured.properties.score.type).toBe('string');
+    expect(component.properties.effectiveWeightBp.nullable).toBe(true);
+    expect(component.properties.componentScoreCentis.nullable).toBe(true);
   });
 
   it('names AUDITOR in no @Roles', () => {
