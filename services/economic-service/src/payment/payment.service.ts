@@ -65,7 +65,7 @@ import {
 } from '../shared/idempotency';
 import { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
-import type { PaymentIntent } from '../generated/prisma';
+import type { PaymentIntent, Prisma } from '../generated/prisma';
 
 // Unknown replies leave the reservation at its last confirmed stage. A retry
 // must never turn uncertainty into a new provider call, decline or credit.
@@ -1768,8 +1768,17 @@ export class PaymentService {
   /** This organization's intents, newest first. The cursor is resolved in the
    *  same scope as the page, so it cannot probe another tenant's intents
    *  (shared/cursor.ts). */
-  async list(limit: number, cursor?: string) {
-    const scope = { organizationId: getOrganizationId() };
+  async list(limit: number, cursor?: string, unresolved = false): Promise<PaymentIntent[]> {
+    const scope: Prisma.PaymentIntentWhereInput = { organizationId: getOrganizationId() };
+    if (unresolved) {
+      // Keep this disjunction separate from the keyset's own OR on later pages.
+      scope.AND = {
+        OR: [
+          { status: { in: ['CREATED', 'AUTHORIZED'] } },
+          { status: 'CAPTURED', failureReason: { in: [...REFUND_MARKERS] } },
+        ],
+      };
+    }
     const boundary = await resolveCursor(cursor, (id) =>
       this.prisma.client.paymentIntent
         .findFirst({ where: { ...scope, id }, select: { id: true, createdAt: true } })
