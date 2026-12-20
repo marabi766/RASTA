@@ -3,7 +3,12 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { orderDisputes, orderFailed, orderSettlementFailed } from '../../test/order-fulfilled';
+import {
+  disputeResolutions,
+  orderDisputes,
+  orderFailed,
+  orderSettlementFailed,
+} from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
@@ -88,7 +93,7 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
   };
 }
 
-const orderWarnings = [
+const orderNotifications = [
   { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
   {
     scenario: 'settlement failure',
@@ -96,6 +101,7 @@ const orderWarnings = [
     makeEvent: orderSettlementFailed,
   },
   ...orderDisputes,
+  ...disputeResolutions,
 ];
 
 describe('notification dedupe window', () => {
@@ -189,7 +195,7 @@ describe('notification dedupe window', () => {
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
 
-  it.each(orderWarnings)('deduplicates $scenario replays', async ({ makeEvent }) => {
+  it.each(orderNotifications)('deduplicates $scenario replays', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
@@ -207,7 +213,7 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
-      if (event.eventName === 'ORDER_DISPUTED') {
+      if (event.eventName === 'ORDER_DISPUTED' || event.eventName === 'ORDER_DISPUTE_RESOLVED') {
         expect(await ingest({ ...event, eventId: ulid(), streamSeq: 2 })).toBe('DEDUPED');
         const next = {
           ...event,
@@ -681,14 +687,23 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it.each(orderWarnings)(
+  it.each(orderNotifications)(
     'limits $scenario to eligible buyer inboxes',
     async ({ makeEvent, ruleKey }) => {
       const h = fixture();
+      h.preferences.length = 0;
       for (const recipient of h.recipients) {
         recipient.role = recipient.userId === 'one' ? 'ORGANIZATION_ADMIN' : 'PROCUREMENT_USER';
+        // Even an explicit opt-in cannot send order details by email.
+        h.preferences.push({
+          userId: recipient.userId,
+          scope: 'CATEGORY',
+          scopeKey: 'ORDERS',
+          channel: 'EMAIL',
+          enabled: true,
+        });
       }
-      h.preferences.splice(0, h.preferences.length, {
+      h.preferences.push({
         userId: 'three',
         scope: 'CATEGORY',
         scopeKey: 'ORDERS',
@@ -1203,6 +1218,7 @@ describe('provincial notification claims', () => {
         'order.failed',
         'order.settlement-failed',
         'order.disputed',
+        'order.dispute-resolved',
       ],
     },
     {
@@ -1217,6 +1233,7 @@ describe('provincial notification claims', () => {
         'order.failed',
         'order.settlement-failed',
         'order.disputed',
+        'order.dispute-resolved',
       ],
     },
     { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },

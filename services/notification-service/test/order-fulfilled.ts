@@ -69,6 +69,32 @@ export const orderDisputes = [
   },
 ];
 
+export const disputeResolutions = (['SETTLE', 'REFUND'] as const).map((outcome) => ({
+  scenario: 'dispute resolution ' + outcome,
+  ruleKey: 'order.dispute-resolved',
+  outcome,
+  makeEvent(buyer: string, supplier: string): ReturnType<typeof orderFulfilled> {
+    const envelope = orderFulfilled(buyer, supplier);
+    return {
+      ...envelope,
+      eventName: 'ORDER_DISPUTE_RESOLVED',
+      payload: {
+        orderId: envelope.aggregateId,
+        disputeId: 'DSP_' + ulid(),
+        buyerOrganizationId: buyer,
+        supplierOrganizationId: supplier,
+        outcome,
+        orderStatus: outcome === 'SETTLE' ? 'CONFIRMED' : 'CANCELLING',
+        responsibility: 'UNDETERMINED',
+        resolvedBy: 'USR_PRIVATE',
+        resolvedAt: envelope.occurredAt,
+        reason: 'PRIVATE-REASON',
+        resolution: 'PRIVATE-RESOLUTION',
+      },
+    };
+  },
+}));
+
 export function orderFailed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,
