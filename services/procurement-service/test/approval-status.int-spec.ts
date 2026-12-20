@@ -103,6 +103,7 @@ describe('isolated HTTP approval status', () => {
   const rfqId = 'RFQ_' + '2'.repeat(26);
   const steps = requiredSteps(organizationId);
   const pending = { status: 'PENDING', currentStepOrder: 2, steps };
+  const chain = steps.map((step, index) => ({ ...step, stepOrder: index === 0 ? 1 : 3 }));
   const query = jest.fn<Promise<unknown[]>, [TemplateStringsArray, ...unknown[]]>();
   let f: Awaited<ReturnType<typeof isolated>>;
   beforeEach(async () => {
@@ -133,10 +134,66 @@ describe('isolated HTTP approval status', () => {
     const [sql, org, id, memberships] = query.mock.calls[0]!;
     expect([org, id]).toEqual([organizationId, rfqId]);
     expect(memberships).toEqual(expect.arrayContaining([organizationId, signed, current]));
+    expect(sql.join('?')).toMatch(/a\.organization_id = r\.organization_id AND a\.rfq_id = r\.id/);
     expect(sql.join('?')).not.toMatch(
       /\b(insert|update|delete|terms|quotation_id|requester|policy_snapshot)\b/i,
     );
     expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  it.each(['APPROVED', 'REJECTED'])(
+    'reads steps 1 → 3 → %s without exposing terms',
+    async (status) => {
+      for (const snapshot of [
+        { status: 'PENDING', currentStepOrder: 1, steps: chain },
+        { status: 'PENDING', currentStepOrder: 3, steps: chain },
+        { status, currentStepOrder: null, steps: chain },
+      ]) {
+        query.mockResolvedValueOnce([snapshot]);
+        await f
+          .get(rfqId)
+          .expect(200, { items: [snapshot] })
+          .expect('Cache-Control', 'private, no-store');
+      }
+      expect(f.audit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['PENDING', null],
+    ['PENDING', 2],
+    ['PENDING', 4],
+    ['APPROVED', 3],
+    ['REJECTED', 1],
+    ['APPROVED', undefined],
+    ['UNKNOWN', null],
+  ])(
+    'withholds the whole list for status %s and invalid cursor %p',
+    async (status, currentStepOrder) => {
+      query.mockResolvedValueOnce([pending, { status, currentStepOrder, steps: chain }]);
+      const result = await f.get(rfqId).expect(500);
+      expect(f.audit).toHaveBeenCalledTimes(1);
+      expectNotDisclosed(
+        [result.body, f.audit.mock.calls],
+        steps.map((step) => step.label),
+      );
+    },
+  );
+
+  it.each([
+    ['reversed', [...chain].reverse()],
+    ['out of range', [{ ...chain[0], stepOrder: 21 }]],
+    ['empty', []],
+  ])('withholds approved requests with %s steps', async (_reason, invalidSteps) => {
+    query.mockResolvedValueOnce([
+      { status: 'APPROVED', currentStepOrder: null, steps: invalidSteps },
+    ]);
+    const result = await f.get(rfqId).expect(500);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(
+      [result.body, f.audit.mock.calls],
+      steps.map((step) => step.label),
+    );
   });
 
   it('distinguishes an empty owned list from a concealed RFQ and audits the latter', async () => {

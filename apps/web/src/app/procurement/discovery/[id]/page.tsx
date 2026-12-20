@@ -248,7 +248,7 @@ export default async function RfqPage(props: {
               <Section
                 headingId="rfq-approvals"
                 title="پیگیری تأیید سفارش خرید"
-                description="فقط درخواست‌های در انتظار بررسی نمایش داده می‌شوند. از این فهرست نمی‌توان تأیید نهایی یا صدور سفارش خرید را نتیجه گرفت."
+                description="مراحل بررسی و نتیجهٔ هر درخواست را اینجا ببینید. تأیید درخواست به معنای صدور سفارش خرید نیست."
               >
                 {query.side === 'BUYER' &&
                 query.approvals === '1' &&
@@ -282,15 +282,24 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
     );
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.</Alert>;
-  if (!result.data.items.length) return <p>درخواستی در انتظار تأیید نیست.</p>;
+  if (!result.data.items.length) return <p>درخواست تأییدی برای این استعلام ثبت نشده است.</p>;
   return (
     <div dir="rtl" className="space-y-4">
-      {result.data.items.map(({ currentStepOrder, steps }, index) => (
+      {result.data.items.map(({ status, currentStepOrder, steps }, index) => (
         <div key={index}>
           <h3 className="font-semibold">درخواست {formatCount(index + 1)}</h3>
+          {status === 'APPROVED' && <p className="font-medium">درخواست تأیید شد.</p>}
+          {status === 'REJECTED' && (
+            <Alert tone="warning">
+              <strong>درخواست رد شد.</strong> مرحلهٔ رد درخواست مشخص نیست.
+            </Alert>
+          )}
           <ol className="space-y-3">
             {steps.map((step) => {
               const current = step.stepOrder === currentStepOrder;
+              const completed =
+                status === 'APPROVED' ||
+                (status === 'PENDING' && step.stepOrder < currentStepOrder);
               return (
                 <li
                   key={step.stepOrder}
@@ -305,7 +314,11 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
                     {roleLabel(step.role)} در سازمان{' '}
                     <Identifier>{step.authorityOrganizationId}</Identifier>
                   </p>
-                  {current ? <strong>در انتظار بررسی</strong> : <span>در نوبت</span>}
+                  {completed && <span>تأیید شد</span>}
+                  {current && <strong>در انتظار بررسی</strong>}
+                  {status === 'PENDING' && step.stepOrder > currentStepOrder && (
+                    <span>در نوبت</span>
+                  )}
                 </li>
               );
             })}

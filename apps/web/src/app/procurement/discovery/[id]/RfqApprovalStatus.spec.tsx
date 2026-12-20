@@ -95,7 +95,7 @@ function reply(data: unknown): void {
 const endpoint = root + '/purchase-order-approvals';
 const later = { ...step, stepOrder: 4, label: 'بررسی نهایی', role: 'PROCUREMENT_USER' };
 const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later] };
-const empty = 'درخواستی در انتظار تأیید نیست.';
+const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
 const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
 
 function query(session = buyer): Record<string, string> {
@@ -156,7 +156,66 @@ it('opens a context-bound panel for a buyer reader without reading bids or renum
   expect(next).toHaveTextContent('در نوبت');
   expect(next).not.toHaveAttribute('aria-current');
   expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
-  expect(screen.getByText(/از این فهرست نمی‌توان/)).toBeInTheDocument();
+  expect(screen.getByText(/تأیید درخواست به معنای صدور سفارش خرید نیست/)).toBeInTheDocument();
+});
+
+it.each(['APPROVED', 'REJECTED'])(
+  'follows 1 → 3 → %s without claiming issuance',
+  async (status) => {
+    const steps = [
+      { ...step, stepOrder: 1 },
+      { ...later, stepOrder: 3 },
+    ];
+    reply(rfq);
+    reply({ items: [{ status: 'PENDING', currentStepOrder: 1, steps }] });
+    const view = render(await page());
+    const first = () => screen.getByText(step.label).closest('li');
+    const last = () => screen.getByText(later.label).closest('li');
+    expect(first()).toHaveAttribute('aria-current', 'step');
+    expect(last()).toHaveTextContent('در نوبت');
+
+    reply(rfq);
+    reply({ items: [{ status: 'PENDING', currentStepOrder: 3, steps }] });
+    view.rerender(await page());
+    expect(first()).toHaveTextContent('تأیید شد');
+    expect(first()).not.toHaveAttribute('aria-current');
+    expect(last()).toHaveAttribute('aria-current', 'step');
+    expect(last()).toHaveTextContent('مرحله ۳');
+    expect(last()).toHaveTextContent('در انتظار بررسی');
+
+    reply(rfq);
+    reply({ items: [{ status, currentStepOrder: null, steps }] });
+    view.rerender(await page());
+    expect(view.container.querySelector('[aria-current="step"]')).toBeNull();
+    expect(view.container).not.toHaveTextContent(/در نوبت|در انتظار بررسی|صادر شد|ریال/);
+    expect(screen.getByText(/تأیید درخواست به معنای صدور سفارش خرید نیست/)).toBeInTheDocument();
+    if (status === 'APPROVED') {
+      expect(screen.getByText('درخواست تأیید شد.')).toBeInTheDocument();
+      expect(screen.getAllByText('تأیید شد')).toHaveLength(2);
+    } else {
+      expect(screen.getByText('درخواست رد شد.')).toBeInTheDocument();
+      expect(first()).not.toHaveTextContent(/تأیید شد|رد شد/);
+      expect(last()).not.toHaveTextContent(/تأیید شد|رد شد/);
+    }
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+      root,
+      endpoint,
+      root,
+      endpoint,
+      root,
+      endpoint,
+    ]);
+  },
+);
+
+it('distinguishes completed, current and remaining steps in a single request', async () => {
+  const last = { ...step, stepOrder: 6, label: 'بررسی تکمیلی' };
+  reply(rfq);
+  reply({ items: [{ ...pending, currentStepOrder: 4, steps: [step, later, last] }] });
+  render(await page());
+  expect(screen.getByText(step.label).closest('li')).toHaveTextContent('تأیید شد');
+  expect(screen.getByText(later.label).closest('li')).toHaveAttribute('aria-current', 'step');
+  expect(screen.getByText(last.label).closest('li')).toHaveTextContent('در نوبت');
 });
 
 it('shows each pending request independently', async () => {
@@ -167,7 +226,7 @@ it('shows each pending request independently', async () => {
   expect(screen.getByRole('heading', { name: 'درخواست ۲' })).toBeInTheDocument();
 });
 
-it('renders an empty pending list without inferring an outcome', async () => {
+it('renders an empty list without inferring an outcome', async () => {
   reply(rfq);
   reply({ items: [] });
   render(await page());
@@ -179,13 +238,18 @@ it('renders an empty pending list without inferring an outcome', async () => {
 it.each([
   ['empty chain', { steps: [] }],
   ['missing current', { currentStepOrder: 1 }],
-  ['current after first', { currentStepOrder: 4 }],
+  ['skipped step', { currentStepOrder: 3 }],
+  ['pending without cursor', { currentStepOrder: null }],
   ['duplicate', { steps: [step, step] }],
   ['reversed', { currentStepOrder: 4, steps: [later, step] }],
   ['illegal order', { steps: [step, { ...later, stepOrder: 21 }] }],
   ['unknown role', { steps: [{ ...step, role: 'UNKNOWN' }] }],
   ['invisible direction override', { steps: [{ ...step, label: 'نام\u202e' }] }],
-  ['unexpected outcome', { status: 'APPROVED' }],
+  ['approved with cursor', { status: 'APPROVED' }],
+  ['rejected with cursor', { status: 'REJECTED' }],
+  ['missing terminal cursor', { status: 'APPROVED', currentStepOrder: undefined }],
+  ['unknown outcome', { status: 'UNKNOWN', currentStepOrder: null }],
+  ['foreign request', { organizationId: 'ORG-B', status: 'APPROVED', currentStepOrder: null }],
   ['supplier data', { supplierOrganizationId: 'ORG-SUPPLIER', quotationId: 'QOT_PRIVATE' }],
   ['price data', { steps: [{ ...step, amountMinor: '9007199254740993' }] }],
 ] as const)('rejects the entire response for %s', async (_reason, overrides) => {
