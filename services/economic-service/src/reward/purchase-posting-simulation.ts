@@ -11,6 +11,7 @@ import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import { readPurchaseReversalCase } from './purchase-reversal';
 import {
   type PurchasePointsStatement,
   PurchaseReversalSimulation,
@@ -153,6 +154,30 @@ export class PurchasePostingFixtureStore {
     return order?.userId === userId && order.settlementId === settlementId ? order.reversal : null;
   }
 
+  /** Resolve the posting without accepting buyer or settlement claims from delivery. */
+  async compensate(organizationId: string, reversalId: string): Promise<number | null> {
+    if (
+      !this.reversalDb ||
+      !organizationIdSchema.safeParse(organizationId).success ||
+      !canAccessPurchaseReservation(organizationId)
+    )
+      return null;
+    try {
+      const target = await readPurchaseReversalCase(this.reversalDb, organizationId, reversalId);
+      if (target?.status !== 'APPLIED') return null;
+      const { orderId } = target;
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (!order?.reversal || order.settlementId !== target.settlementId) return null;
+
+      // The first read only routes the case. Revalidate it against the frozen
+      // purchase and all grants before touching shared compensation state.
+      const { userId, settlementId } = order;
+      return order.reversal.simulate({ organizationId, orderId, userId, settlementId }, reversalId);
+    } catch {
+      return null;
+    }
+  }
+
   /** Recheck scope and current reversal state after the asynchronous read.
    * Validation, replay comparison and insertion form one synchronous step. */
   record(scope: Scope, evidence: unknown, readReversal: ReadReversal): number | null {
@@ -242,6 +267,11 @@ export class PurchasePostingSimulation {
 
   reversal(scope: Purchase): PurchaseReversalSimulation | null {
     return this.store.reversal(scope);
+  }
+
+  /** SYSTEM only. Newly offset grant count, zero on verified replay, null if unresolved. */
+  compensate(organizationId: string, reversalId: string): Promise<number | null> {
+    return this.store.compensate(organizationId, reversalId);
   }
 
   /** Only a seeded posting has grant identities to reconcile. */

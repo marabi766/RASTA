@@ -176,6 +176,136 @@ function reversed(purchase: Purchase) {
 }
 
 describe('isolated purchase posting simulation', () => {
+  it('recovers by case ID and offsets each frozen grant once across concurrent applied siblings', () =>
+    runWithContext(principal, async () => {
+      const bonus = `RWR_${'2'.repeat(26)}`;
+      const frozen = await reserve(first, 15n, true, [{ id: bonus, used: 9n }]);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const db = { $queryRaw: jest.fn() };
+      const store = new PurchasePostingFixtureStore(db);
+      const read = jest.fn().mockResolvedValueOnce(frozen);
+      const handler = () => new PurchasePostingSimulation(read, clear, store);
+      expect(await handler().simulate(first)).toBe(16);
+      const opening = handler().statement(purchase);
+      if (!opening) throw new Error('Expected seeded posting');
+      const reversalId = `SRV_${'1'.repeat(26)}`;
+      const sibling = `SRV_${'2'.repeat(26)}`;
+      const target = {
+        orderId: first.orderId,
+        settlementId: frozen.settlementId,
+        status: 'APPLIED',
+      };
+      const full = {
+        status: 'REVERSED',
+        fullyReversed: true,
+        cases: ['APPLIED'],
+        grants: opening.lines.map(({ grantId, ruleId, awardedPoints }) => ({
+          id: grantId,
+          userId,
+          ruleId,
+          points: Number(awardedPoints),
+        })),
+        evaluation: {
+          userId,
+          rules: frozen.details.map(({ ruleId, points }) => ({ ruleId, reservedPoints: points })),
+        },
+      };
+      const compensate = (id: string) => handler().compensate(organizationId, id);
+      db.$queryRaw.mockRejectedValueOnce(new Error('case unavailable'));
+      expect(await compensate(reversalId)).toBeNull();
+      expect(handler().statement(purchase)).toEqual(opening);
+
+      let snapshot: typeof full | null = null;
+      db.$queryRaw.mockImplementation(async (_sql: unknown, query: { values: unknown[] }) => {
+        if (!query.values.includes(organizationId)) return [];
+        const id = [reversalId, sibling].find((key) => query.values.includes(key));
+        if (id) return [{ ...target, reversalId: id }];
+        if (!snapshot) throw new Error('grants unavailable');
+        return [snapshot];
+      });
+      expect(await compensate(reversalId)).toBeNull();
+      snapshot = { ...full, cases: ['APPLIED', 'OPEN'] };
+      expect(await compensate(sibling)).toBeNull();
+      const otherBuyer = 'USR-TEST-OTHER';
+      snapshot = {
+        ...full,
+        grants: full.grants.map((grant) => ({ ...grant, userId: otherBuyer })),
+        evaluation: { ...full.evaluation, userId: otherBuyer },
+      };
+      expect(await compensate(reversalId)).toBeNull();
+      expect(handler().statement(purchase)).toEqual(opening);
+
+      snapshot = full;
+      const results = await Promise.all([reversalId, sibling, reversalId].map(compensate));
+      expect(results.sort()).toEqual([0, 0, 2]);
+      expect(await compensate(sibling)).toBe(0);
+      const closing = {
+        ...opening,
+        compensationPoints: -16n,
+        netPoints: 0n,
+        lines: opening.lines.map((line) => ({
+          ...line,
+          compensationPoints: -line.awardedPoints,
+          netPoints: 0n,
+        })),
+      };
+      expect(handler().statement(purchase)).toEqual(closing);
+      snapshot = null;
+      expect(await compensate(reversalId)).toBeNull();
+      expect(handler().statement(purchase)).toEqual(closing);
+      expect(read).toHaveBeenCalledTimes(1);
+    }));
+
+  it('keeps the opening balance for unauthorized, foreign, pending or conflicting cases', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 15n);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const db = { $queryRaw: jest.fn() };
+      const handler = new PurchasePostingSimulation(async () => frozen, clear, db);
+      expect(await handler.simulate(first)).toBe(5);
+      const opening = handler.statement(purchase);
+      expect(opening?.netPoints).toBe(5n);
+      const reversalId = `SRV_${'1'.repeat(26)}`;
+      const compensate = () => handler.compensate(organizationId, reversalId);
+      for (const caller of [
+        { ...principal, roles: [] },
+        { ...principal, authType: 'USER' as const },
+        { ...principal, callerService: 'marketplace-service' },
+        { ...principal, organizationId: supplier },
+      ]) {
+        await runWithContext(caller, async () => {
+          expect(await compensate()).toBeNull();
+        });
+      }
+      expect(await handler.compensate(supplier, reversalId)).toBeNull();
+      expect(await handler.compensate(organizationId, 'invalid')).toBeNull();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+
+      const target = {
+        reversalId,
+        orderId: first.orderId,
+        settlementId: frozen.settlementId,
+        status: 'APPLIED',
+      };
+      for (const rows of [
+        [],
+        [{ ...target, status: 'OPEN' }],
+        [{ ...target, status: 'PROPOSED' }],
+        [{ ...target, orderId: second.orderId }],
+        [{ ...target, settlementId: `STL_${'9'.repeat(26)}` }],
+        [{ ...target, reversalId: `SRV_${'2'.repeat(26)}` }],
+      ]) {
+        db.$queryRaw.mockClear().mockResolvedValueOnce(rows);
+        expect(await compensate()).toBeNull();
+        expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+      }
+      db.$queryRaw
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([{ ...target, status: 'OPEN' }]);
+      expect(await compensate()).toBeNull();
+      expect(handler.statement(purchase)).toEqual(opening);
+    }));
+
   it('reconciles each capped award to its own compensation across reversal and replay', () =>
     runWithContext(principal, async () => {
       const bonus = `RWR_${'2'.repeat(26)}`;
