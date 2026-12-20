@@ -2140,6 +2140,105 @@ describe('fixture comparison', () => {
     });
   }
 
+  describe('recorded periods alongside a proposed renewal', () => {
+    const region = { name: 'مقایسهٔ آزمایشی تمدید' };
+    const source = { ...renewal, validTo: '2027-01-14T20:30:00Z' };
+    const window = {
+      ...comparison.window,
+      validFrom: '2027-01-15T00:00:00Z',
+      validTo: '2028-01-15T00:00:00Z',
+    };
+    const props = { ...renewalProps, renewal: source, quotes: ok({ ...comparison, window }) };
+    const first = policy({
+      id: 'INS-FIRST',
+      policyNumber: 'POL-FIRST',
+      coverage: source.coverage,
+      validTo: '2027-01-15T00:00:00.001Z',
+    });
+    const last = {
+      ...first,
+      id: 'INS-LAST',
+      policyNumber: 'POL-LAST',
+      validFrom: '2028-01-14T23:59:59.999Z',
+      validTo: '2028-02-01T00:00:00Z',
+    };
+
+    it('clips both ends of the proposed renewal to exact Tehran instants without implying issuance', async () => {
+      const { container } = render(
+        <AssetRecords {...props} policies={ok([source, first, last])} />,
+      );
+      const section = within(screen.getByRole('region', region));
+      const warning = section.getByRole('alert');
+      expect(warning).toHaveTextContent(/دورهٔ پیشنهادی تمدید/);
+      expect(warning).not.toHaveTextContent(/مانع تمدید|ریال/);
+      expect(warning.querySelector('button, a')).toBeNull();
+      expect(section.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeVisible();
+      const rows = within(warning).getAllByRole('listitem');
+      expect(rows).toHaveLength(2);
+      for (const [index, record, start, end, label] of [
+        [0, first, window.validFrom, first.validTo, /۰۳:۳۰ تا پیش از .*۰۳:۳۰:۰۰٫۰۰۱/],
+        [1, last, last.validFrom, window.validTo, /۰۳:۲۹:۵۹٫۹۹۹ تا پیش از .*۰۳:۳۰/],
+      ] as const) {
+        const row = within(rows[index]!);
+        expect(row.getByText(record.policyNumber)).toBeVisible();
+        const interval = row.getByText('بازهٔ هم‌پوشانی').nextElementSibling!;
+        expect(interval.closest('dl')).toHaveAttribute('dir', 'rtl');
+        expect(interval).toHaveTextContent(label);
+        expect(interval).toHaveTextContent('به وقت تهران');
+        expect(Array.from(interval.querySelectorAll('time'), (time) => time.dateTime)).toEqual(
+          [start, end].map((instant) => new Date(instant).toISOString()),
+        );
+      }
+      expect(await axe(container)).toHaveNoViolations();
+    });
+
+    it('excludes the source by ID, touching endpoints, other coverage and terminal policies', () => {
+      const records = [
+        { ...first, id: source.id },
+        { ...first, id: 'before', validTo: window.validFrom },
+        { ...last, id: 'after', validFrom: window.validTo },
+        policy({ coverage: 'COMPREHENSIVE' }),
+        { ...first, id: 'expired', status: 'EXPIRED' as const },
+        { ...first, id: 'cancelled', status: 'CANCELLED' as const },
+      ];
+      render(<AssetRecords {...props} policies={ok(records)} />);
+      const section = within(screen.getByRole('region', region));
+      expect(section.getByText('دورهٔ پوشش پیشنهادی نمونه')).toBeVisible();
+      expect(section.queryByText(/هم‌پوشانی/)).toBeNull();
+    });
+
+    it('clears matches when history or the pinned comparison becomes unavailable', () => {
+      const policies = ok([source, first]);
+      const { rerender } = render(<AssetRecords {...props} policies={policies} />);
+      expect(
+        within(screen.getByRole('region', region)).getByText(first.policyNumber),
+      ).toBeVisible();
+      for (const history of [
+        { kind: 'FORBIDDEN' },
+        { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' },
+        { kind: 'MALFORMED', correlationId: 'test' },
+        ok([]),
+      ] as const) {
+        rerender(<AssetRecords {...props} policies={history} />);
+        expect(screen.queryByText(first.policyNumber)).toBeNull();
+        expect(within(screen.getByRole('region', region)).queryByText(/هم‌پوشانی/)).toBeNull();
+      }
+      for (const review of [
+        { ...selectable.review, assetId: 'AST-OTHER', renewalPolicyId: source.id },
+        { ...selectable.review, renewalPolicyId: 'INS-OTHER' },
+      ]) {
+        rerender(
+          <AssetRecords {...props} policies={policies} quotes={{ ...props.quotes, review }} />,
+        );
+        expect(
+          within(screen.getByRole('region', region)).queryByText(first.policyNumber),
+        ).toBeNull();
+      }
+      rerender(<AssetRecords {...props} policies={policies} quotes={{ kind: 'FORBIDDEN' }} />);
+      expect(screen.queryByRole('region', region)).toBeNull();
+    });
+  });
+
   it('pins the renewal link, identifies the selected policy and discloses a Tehran-midnight gap', async () => {
     const { container } = render(
       <AssetRecords

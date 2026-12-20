@@ -617,27 +617,42 @@ function CoveragePeriod({
   );
 }
 
-function NewSaleOverlap({
+function ComparisonOverlap({
   period,
+  renewalId,
   policies,
   quoteLinks,
   now,
 }: Pick<AssetRecordsProps, 'policies' | 'quoteLinks' | 'now'> & {
   period: InsuranceComparison['window'];
+  renewalId: string | undefined;
 }): ReactNode {
-  // The quote flags overlap without naming records. The visible history can span
-  // ownership changes, so describe date matches only, using half-open periods.
+  // Visible asset history can span ownership changes. A date match is not a
+  // service decision about renewal eligibility (see renewalBlockers).
   const start = Date.parse(period.validFrom);
   const end = Date.parse(period.validTo);
   const matches =
-    policies?.kind === 'OK' ? activeOverlaps(policies.data, period.coverage, start, end) : [];
+    policies?.kind === 'OK'
+      ? activeOverlaps(policies.data, period.coverage, start, end).filter(
+          (policy) => policy.id !== renewalId,
+        )
+      : [];
+  // Only a new sale has an independent overlap flag from the quote service.
+  if (renewalId !== undefined && matches.length === 0) return null;
 
   return (
     <Alert tone="warning">
-      <p>
-        دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از انتخاب
-        پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
-      </p>
+      {renewalId !== undefined ? (
+        <p>
+          دورهٔ پیشنهادی تمدید با دورهٔ بیمه‌نامه‌های فعال دیگری برای همین پوشش در سوابق این دارایی
+          هم‌پوشانی دارد. این مقایسه فقط تاریخ‌های ثبت‌شده را نشان می‌دهد.
+        </p>
+      ) : (
+        <p>
+          دورهٔ پیشنهادی با دورهٔ بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد. پیش از انتخاب
+          پیشنهاد، تاریخ‌های پوشش را بررسی کنید.
+        </p>
+      )}
       {matches.length > 0 && (
         <div dir="rtl" className="mt-2">
           <p className="font-medium">بیمه‌نامه‌های دارای هم‌پوشانی زمانی در سوابق قابل مشاهده</p>
@@ -653,7 +668,7 @@ function NewSaleOverlap({
                     <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
                     <Identifier>{policy.policyNumber}</Identifier>
                   </span>
-                  <dl className="grid gap-2 sm:grid-cols-2">
+                  <dl dir="rtl" className="grid gap-2 sm:grid-cols-2">
                     <Pair term="دورهٔ بیمه‌نامه">
                       <CoveragePeriod start={from} end={to} />
                     </Pair>
@@ -661,7 +676,7 @@ function NewSaleOverlap({
                       <CoveragePeriod start={overlapStart} end={overlapEnd} showDuration />
                     </Pair>
                   </dl>
-                  {renewalLink(policy, quoteLinks, now)}
+                  {renewalId === undefined && renewalLink(policy, quoteLinks, now)}
                 </li>
               );
             })}
@@ -752,14 +767,20 @@ export function AssetRecords({
     renewal !== null &&
     quotes?.kind === 'OK' &&
     insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
+  const review =
+    quoteLinks &&
+    quotes?.review?.assetId === quoteLinks.assetId &&
+    quotes.review.renewalPolicyId === (renewal?.id ?? null)
+      ? quotes.review
+      : undefined;
+  const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
   const baseline =
     policies &&
     renewal === undefined &&
     quoteLinks?.requireSelection &&
     quoteLinks.expiredPolicyId &&
     validComparison &&
-    (!quotes.review ||
-      (quotes.review.assetId === quoteLinks.assetId && quotes.review.renewalPolicyId === null)) &&
+    canCompareHistory &&
     (quotes.data.offers.sampleA.status === 'AVAILABLE' ||
       quotes.data.offers.sampleB.status === 'AVAILABLE')
       ? expiredPolicyBaseline(
@@ -824,9 +845,10 @@ export function AssetRecords({
                   />
                 </Pair>
               </dl>
-              {renewal === undefined && quotes.data.coverageOverlap ? (
-                <NewSaleOverlap
+              {(renewal ? canCompareHistory : quotes.data.coverageOverlap) ? (
+                <ComparisonOverlap
                   period={quotes.data.window}
+                  renewalId={renewal?.id}
                   policies={policies}
                   quoteLinks={quoteLinks}
                   now={now}
@@ -841,18 +863,16 @@ export function AssetRecords({
               ) : null}
               <InsuranceQuotes data={quotes.data} baseline={baseline} />
               <OfferDifferences offers={quotes.data.offers} />
-              {quoteLinks &&
-              quotes.review?.assetId === quoteLinks.assetId &&
-              quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (
+              {quoteLinks && review ? (
                 <InsuranceReview
                   key={JSON.stringify([
                     quoteLinks.context,
                     quoteLinks.requireSelection,
                     quoteLinks.expiredPolicyId,
-                    quotes.review.tokens,
+                    review.tokens,
                   ])}
                   requireSelection={quoteLinks.requireSelection ?? false}
-                  review={quotes.review}
+                  review={review}
                   samples={samples}
                 />
               ) : null}
