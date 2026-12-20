@@ -782,6 +782,98 @@ describe('settlement return evidence through the provincial gateway', () => {
   });
 });
 
+describe('RFQ approval previews through the provincial gateway', () => {
+  const rfq = '/v1/rfqs/RFQ_00000000000000000000000001';
+  const path = `${rfq}/purchase-order/approval-preview`;
+  const selection = {
+    expectedVersion: 4,
+    quotationId: 'QOT_00000000000000000000000001',
+    justification: 'آزمون',
+  };
+
+  it('relays a keyless private read only for an authenticated member of the selected tenant', async () => {
+    const port = await startGateway(service.port, ['procurement', 'rfq'], {
+      sub: 'subject-buyer',
+      rastaUserId: 'USR_BUYER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:PROCUREMENT_USER', 'ORG_B:ORGANIZATION_ADMIN'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    });
+    const api = request(`http://127.0.0.1:${port}`);
+    const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+    const preview = { amountMinor: '9007199254740993' };
+    behaviour = (_req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return preview;
+    };
+
+    await api.post(path).set('x-test-caller', 'ANON').send(selection).expect(401);
+    await api
+      .post(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_C')
+      .send(selection)
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+    expect(received).toHaveLength(0);
+
+    await api
+      .post(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_B')
+      .set('x-user-roles', 'SYSTEM_ADMIN')
+      .send(selection)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, preview);
+    expect(received).toHaveLength(1);
+    const call = received[0]!;
+    expect(call).toMatchObject({
+      method: 'POST',
+      path,
+      body: selection,
+      headers: {
+        authorization: headers.authorization,
+        'x-organization-id': 'ORG_B',
+        'x-user-id': 'USR_BUYER',
+        'x-user-roles': 'ORGANIZATION_ADMIN',
+      },
+    });
+    expect(call.headers).not.toHaveProperty('idempotency-key');
+    await expect(
+      internalTokens.verify(String(call.headers['x-internal-token']), 'procurement-service'),
+    ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+  });
+
+  it('keeps the RFQ module gate on the preview', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    expect(await send(port, { method: 'POST', path })).toMatchObject({ status: 403 });
+    expect(received).toHaveLength(0);
+  });
+
+  it('still requires keys for commands, other methods and similar paths', async () => {
+    const port = await startGateway(service.port, ['procurement', 'rfq']);
+    for (const attempt of [
+      { method: 'PUT', path },
+      { method: 'POST', path: `${path}/extra` },
+      { method: 'POST', path: `${rfq}/extra/purchase-order/approval-preview` },
+      { method: 'POST', path: `${rfq}/purchase-order` },
+      { method: 'POST', path: `${rfq}/open-quotations` },
+      { method: 'POST', path: `${rfq}/evaluations` },
+      { method: 'POST', path: `${rfq}/close` },
+      { method: 'PUT', path: `${rfq}/quotations/mine` },
+    ]) {
+      expect(await send(port, attempt)).toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+    }
+    expect(received).toHaveLength(0);
+    const key = randomBytes(16).toString('hex');
+    await send(port, { method: 'POST', path: `${rfq}/close`, headers: { 'idempotency-key': key } });
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers['idempotency-key']).toBe(key);
+  });
+});
+
 describe('aggregation settings through the provincial gateway', () => {
   const path = '/v1/aggregation-settings';
   const settings = { windowHours: 48, minQuantity: 25, shortfallPolicy: 'REFER' };
