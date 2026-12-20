@@ -1,10 +1,11 @@
+import { expectNotDisclosed } from '@rasta/testing';
 import { cleanup, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import { formatMoney } from '@/lib/format';
 import { RETURN_LIST_SIDE_LABELS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
 import { RETURNS_PER_PAGE } from '@/server/returns';
@@ -32,7 +33,11 @@ import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
 jest.mock('@/server/return-replay', () => {
   const actual =
     jest.requireActual<typeof import('@/server/return-replay')>('@/server/return-replay');
@@ -461,6 +466,13 @@ describe('resolved return to payer settlement', () => {
   };
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
+  const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
+  const evidence = [
+    `/v1/returns/${RETURN_ID}`,
+    `/v1/orders/${ORDER_ID}`,
+    `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+    `/v1/settlements/${settlement.id}/returns/${RETURN_ID}`,
+  ];
 
   function respond(...rows: unknown[]): void {
     for (const data of rows) gateway.mockResolvedValueOnce({ data, correlationId: 'fixture' });
@@ -605,15 +617,83 @@ describe('resolved return to payer settlement', () => {
     });
   });
 
-  async function detail(session: WebSession): Promise<void> {
+  async function detail(session: WebSession, url?: URL): Promise<void> {
     jest.mocked(currentSession).mockResolvedValue(session);
     show(
       await ReturnPage({
-        params: Promise.resolve({ id: RETURN_ID }),
-        searchParams: Promise.resolve({}),
+        params: Promise.resolve({ id: url ? url.pathname.slice('/returns/'.length) : RETURN_ID }),
+        searchParams: Promise.resolve(url ? Object.fromEntries(url.searchParams) : {}),
       }),
     );
   }
+
+  function refreshLink(): URL {
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: refreshName });
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
+    expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+    return url;
+  }
+
+  it('recovers from a temporary refund lookup failure with fresh GETs for the same return', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-unavailable'));
+    await detail(payer);
+    expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(document.body.textContent).not.toContain('ریال');
+
+    const url = refreshLink();
+    respond(request, order, shipments, reversal);
+    await detail(payer, url);
+    expect(screen.getByText(RETURN_ID)).toBeVisible();
+    expect(link(allForOrder)).toEqual({
+      ctx: pageContext(payer),
+      role: 'BUYER',
+      orderId: ORDER_ID,
+    });
+    expect(screen.getByText(credit)).toBeVisible();
+    expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
+    expect(screen.queryByRole('link', { name: refreshName })).toBeNull();
+    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([...evidence, ...evidence]);
+    for (const [{ method, credential }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${payer.accessToken}`,
+        'x-organization-id': BUYER,
+      });
+    }
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('rejects a pending refund refresh across organizations and rechecks access within the buyer', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+    await detail(payer);
+    const url = refreshLink();
+    gateway.mockClear();
+    await expect(detail(payee, url)).rejects.toMatchObject({
+      digest: expect.stringContaining(';replace;/returns;'),
+    });
+    expect(gateway).not.toHaveBeenCalled();
+
+    respond(request, order, shipments);
+    await detail(buyer, url);
+    expect(screen.getByText(RETURN_ID)).toBeVisible();
+    expect(screen.queryByRole('link', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(document.body.textContent).not.toContain('ریال');
+    expectNotDisclosed(document.body.innerHTML, [
+      reversal.outcome.grossMinor,
+      credit,
+      settlement.id,
+    ]);
+    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual(evidence.slice(0, 3));
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
 
   async function openLink(): Promise<URL> {
     respond(request, order, shipments, reversal);
@@ -659,12 +739,6 @@ describe('resolved return to payer settlement', () => {
     }
     const path = `/v1/settlements/${settlement.id}`;
     const transactionPath = `/v1/transactions/${settlement.transactionId}`;
-    const evidence = [
-      `/v1/returns/${RETURN_ID}`,
-      `/v1/orders/${ORDER_ID}`,
-      `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
-      `${path}/returns/${RETURN_ID}`,
-    ];
     expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
       ...evidence,
       path,
