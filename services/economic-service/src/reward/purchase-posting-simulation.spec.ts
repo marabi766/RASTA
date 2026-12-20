@@ -198,16 +198,17 @@ describe('isolated purchase posting simulation', () => {
     evaluation: null,
   };
 
-  async function postedSettlement() {
-    const { settlementId } = applied;
-    const purchase = { ...first, settlementId };
+  function settlementFor(order: typeof first) {
+    const { organizationId, userId, orderId } = order;
+    const settlementId = orderId.replace('ORD', 'STL');
+    const purchase = { ...order, settlementId };
     const route = {
       ...purchase,
-      journalId: first.orderId.replace('ORD', 'JRN'),
+      journalId: orderId.replace('ORD', 'JRN'),
       settledAt: completedAt,
     };
     const settled = {
-      eventId: 'test-settled',
+      eventId: 'test-settled-' + orderId,
       eventName: 'SETTLEMENT_COMPLETED',
       eventVersion: 1,
       producer: 'economic-service',
@@ -220,7 +221,7 @@ describe('isolated purchase posting simulation', () => {
       payload: {
         organizationId,
         settlementId,
-        transactionId: first.orderId.replace('ORD', 'TXN'),
+        transactionId: orderId.replace('ORD', 'TXN'),
         journalId: route.journalId,
         settledAt: completedAt,
         payerOrganizationId: organizationId,
@@ -231,6 +232,11 @@ describe('isolated purchase posting simulation', () => {
         currency: 'IRR',
       },
     };
+    return { purchase, route, settled };
+  }
+
+  async function postedSettlement() {
+    const { purchase, route, settled } = settlementFor(first);
     const db = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
     const store = new PurchasePostingFixtureStore(db);
     const read = jest.fn(() => reserve(first, 15n));
@@ -328,6 +334,149 @@ describe('isolated purchase posting simulation', () => {
       expect(await retry.compensate(organizationId, caseId)).toBe(0);
       expect(fresh.checkpoint(purchase)).toStrictEqual(committed);
       expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  async function checkpointBatch() {
+    const original = await postedSettlement();
+    const { store, handler, purchase } = original;
+    expect(await handler().compensate(organizationId, caseId)).toBe(1);
+    const peer = settlementFor({ ...second, userId: 'USR-TEST-PEER' });
+    const last = settlementFor({ ...third, orderId: 'ORD_00000000000000000000000000' });
+    const read = jest.fn((scope: typeof first) =>
+      reserve(scope, 15n, true, [{ id: `RWR_${'2'.repeat(26)}`, used: 18n }]),
+    );
+    const resolve = async (_tenant: string, id: string) =>
+      [peer, last].find(({ purchase }) => purchase.settlementId === id)?.route ?? null;
+    const posting = new PurchasePostingSimulation(read, clear, store, resolve);
+    for (const { settled } of [peer, last])
+      expect(await posting.deliver(settled)).toEqual({ addedPoints: 7 });
+
+    const entries = [purchase, peer.purchase, last.purchase].map((scope) => {
+      const checkpoint = store.checkpoint(scope);
+      if (!checkpoint) throw new Error('Missing fixture posting');
+      return { scope, checkpoint };
+    });
+    original.db.$queryRaw.mockClear();
+    return { original, entries, peer, last, read, resolve };
+  }
+
+  it('restores posting order, buyer cursors, frozen grants and offsets across duplicate deliveries', () =>
+    runWithContext(principal, async () => {
+      const { original, entries, peer, last, read, resolve } = await checkpointBatch();
+      const { store, db, settled, state } = original;
+      const page = runWithContext(buyer, () => store.myHistory({ limit: 1 }));
+      expect(page).toStrictEqual({
+        items: [
+          { orderId: first.orderId, originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+        ],
+        nextCursor: first.orderId,
+      });
+      const saved = entries.map(({ scope, checkpoint }) => ({
+        scope,
+        checkpoint: JSON.parse(JSON.stringify(checkpoint)) as unknown,
+      }));
+      const fresh = PurchasePostingFixtureStore.restoreMany(db, saved);
+      if (!fresh) throw new Error('Missing restored store');
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      const history = (cursor?: string) =>
+        runWithContext(buyer, () => fresh.myHistory({ cursor, limit: 1 }));
+      expect(history()).toStrictEqual(page);
+      const totals = { originalPoints: '7', compensationPoints: '0', netPoints: '7' };
+      expect(history(page.nextCursor)).toStrictEqual({
+        items: [{ orderId: last.purchase.orderId, ...totals }],
+      });
+      expect(() => history(peer.purchase.orderId)).toThrow();
+      expect(
+        runWithContext({ ...buyer, userId: peer.purchase.userId }, () => fresh.myHistory({})),
+      ).toStrictEqual({ items: [{ orderId: peer.purchase.orderId, ...totals }] });
+      for (const { scope, checkpoint } of entries)
+        expect(fresh.checkpoint(scope)).toStrictEqual(checkpoint);
+
+      const offset = new PurchasePostingSimulation(original.read, state, fresh, original.resolve);
+      const open = new PurchasePostingSimulation(read, clear, fresh, resolve);
+      expect(
+        await Promise.all([
+          offset.deliver(settled),
+          open.deliver(last.settled),
+          open.deliver({ ...last.settled, eventId: 'test-retry' }),
+        ]),
+      ).toEqual([{ addedPoints: 0 }, { addedPoints: 0 }, { addedPoints: 0 }]);
+      expect(await offset.compensate(organizationId, caseId)).toBe(0);
+      expect(original.read).toHaveBeenCalledTimes(1);
+      for (const { scope, checkpoint } of entries)
+        expect(fresh.checkpoint(scope)).toStrictEqual(checkpoint);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('rejects the entire restart on a late collision, foreign scope or inconsistent record', () =>
+    runWithContext(principal, async () => {
+      const {
+        original: { store, db },
+        entries,
+      } = await checkpointBatch();
+      const [head, peer, tail] = entries;
+      const { scope, checkpoint } = tail;
+      const { claim, grants } = checkpoint;
+      const foreign = { ...scope, organizationId: 'ORG-TEST-FOREIGN' };
+      const duplicateOrder = { ...scope, orderId: head.scope.orderId };
+      const duplicateSettlement = { ...scope, settlementId: head.scope.settlementId };
+      const restore = (batch: Parameters<typeof PurchasePostingFixtureStore.restoreMany>[1]) =>
+        PurchasePostingFixtureStore.restoreMany(db, batch);
+      expect(restore([])).toBeNull();
+      expect(runWithContext(buyer, () => restore(entries))).toBeNull();
+      for (const invalid of [
+        head,
+        { scope: duplicateOrder, checkpoint: { ...checkpoint, purchase: duplicateOrder } },
+        {
+          scope: duplicateSettlement,
+          checkpoint: {
+            ...checkpoint,
+            purchase: duplicateSettlement,
+            claim: { ...claim, settlementId: duplicateSettlement.settlementId },
+          },
+        },
+        {
+          scope: foreign,
+          checkpoint: {
+            ...checkpoint,
+            purchase: foreign,
+            claim: {
+              ...claim,
+              organizationId: foreign.organizationId,
+              payerOrganizationId: foreign.organizationId,
+            },
+          },
+        },
+        { scope: { ...scope, userId: peer.scope.userId }, checkpoint },
+        { scope, checkpoint: null },
+        {
+          scope,
+          checkpoint: {
+            ...checkpoint,
+            claim: { ...claim, journalId: head.checkpoint.claim.journalId },
+          },
+        },
+        {
+          scope,
+          checkpoint: {
+            ...checkpoint,
+            claim: { ...claim, transactionId: head.checkpoint.claim.transactionId },
+          },
+        },
+        {
+          scope,
+          checkpoint: {
+            ...checkpoint,
+            grants: [grants[0], { ...grants[1], id: head.checkpoint.grants[0].id }],
+          },
+        },
+        { scope, checkpoint: { ...checkpoint, offsets: head.checkpoint.offsets } },
+      ])
+        expect(restore([head, peer, invalid])).toBeNull();
+      for (const entry of entries)
+        expect(store.checkpoint(entry.scope)).toStrictEqual(entry.checkpoint);
+      expect(db.$queryRaw).not.toHaveBeenCalled();
       expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 

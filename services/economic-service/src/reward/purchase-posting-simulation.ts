@@ -156,6 +156,8 @@ const fixtureCheckpoint = z.strictObject({
   offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
 });
 type FixtureCheckpoint = z.infer<typeof fixtureCheckpoint>;
+const scopedCheckpoint = z.strictObject({ scope: purchaseSchema, checkpoint: z.unknown() });
+const checkpointBatch = z.array(scopedCheckpoint).nonempty();
 const settlementRoute = purchaseSchema.extend(
   settlementClaim.pick({ journalId: true, settledAt: true }).shape,
 );
@@ -382,27 +384,53 @@ export class PurchasePostingFixtureStore {
     scope: Purchase,
     input: unknown,
   ): PurchasePostingFixtureStore | null {
-    const requested = purchaseSchema.safeParse(scope).data;
-    if (!requested || !canAccessPurchaseReservation(requested.organizationId)) return null;
-    const row = fixtureCheckpoint.safeParse(input).data;
-    if (!row || !isDeepStrictEqual(requested, row.purchase)) return null;
-    const { claim, details, grants, offsets } = row;
-    const { organizationId, orderId, settlementId } = requested;
-    const rules = new Map(details.map((item) => [item.ruleId, item]));
-    if (
-      claim.organizationId !== organizationId ||
-      claim.payerOrganizationId !== organizationId ||
-      claim.settlementId !== settlementId ||
-      rules.size !== details.length ||
-      rules.size !== grants.length ||
-      grants.some((grant) => rules.get(grant.ruleId)?.points !== grant.points)
-    )
-      return null;
-    const seed = PurchaseReversalSimulation.restore(db, requested, grants, offsets);
-    if (!seed) return null;
+    return PurchasePostingFixtureStore.restoreMany(db, [{ scope, checkpoint: input }]);
+  }
+
+  /** Supply independent scopes in original posting order. Only expose the new
+   * tenant store after every posting and compensation has been validated. */
+  static restoreMany(
+    db: ReversalReader,
+    entries: readonly z.infer<typeof scopedCheckpoint>[],
+  ): PurchasePostingFixtureStore | null {
+    const batch = checkpointBatch.safeParse(entries).data;
+    if (!batch) return null;
     const store = new PurchasePostingFixtureStore(db);
-    store.retain(requested, rules, true, seed);
-    store.completions.set(JSON.stringify([organizationId, settlementId]), { orderId, claim });
+    const seen = new Set<string>();
+    for (const { scope, checkpoint } of batch) {
+      const { organizationId, orderId, settlementId } = scope;
+      if (!canAccessPurchaseReservation(organizationId)) return null;
+      const row = fixtureCheckpoint.safeParse(checkpoint).data;
+      if (!row || !isDeepStrictEqual(scope, row.purchase)) return null;
+      const { claim, details, grants, offsets } = row;
+      const rules = new Map(details.map((item) => [item.ruleId, item]));
+      if (
+        claim.organizationId !== organizationId ||
+        claim.payerOrganizationId !== organizationId ||
+        claim.settlementId !== settlementId ||
+        rules.size !== details.length ||
+        rules.size !== grants.length ||
+        grants.some((grant) => rules.get(grant.ruleId)?.points !== grant.points)
+      )
+        return null;
+
+      // These IDs have distinct domain prefixes. Buyers and rules may recur.
+      const ids = [
+        orderId,
+        settlementId,
+        claim.transactionId,
+        claim.journalId,
+        ...grants.map((g) => g.id),
+      ];
+      for (const id of ids) {
+        if (seen.has(id)) return null;
+        seen.add(id);
+      }
+      const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets);
+      if (!seed) return null;
+      store.retain(scope, rules, true, seed);
+      store.completions.set(JSON.stringify([organizationId, settlementId]), { orderId, claim });
+    }
     return store;
   }
 
