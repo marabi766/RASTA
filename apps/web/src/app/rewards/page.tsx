@@ -174,22 +174,32 @@ function PurchaseHistory({
     <>
       <p className="mb-3 text-sm text-content-muted">
         {detail
-          ? 'این جمع فقط شامل امتیازهای ثبت‌شدهٔ این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
+          ? 'امتیازهای در انتظار ثبت در جمع این خرید و موجودی فعلی شما محاسبه نشده‌اند.'
           : ruleFiltered
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
       <ol className="space-y-3">
-        {groups.map(({ subtotal, grants, detailToken, outstandingRuleCount }, index) => (
+        {groups.map(({ subtotal, grants, detailToken, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
               <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
-            {detail && outstandingRuleCount !== undefined && (
+            {detail && pending.outstandingRuleCount !== undefined && (
               <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
                 <span>تعداد قواعدی که هنوز امتیازشان ثبت نشده است</span>
-                <strong className="tabular-nums">{points(outstandingRuleCount)}</strong>
+                <strong className="tabular-nums">{points(pending.outstandingRuleCount)}</strong>
+              </p>
+            )}
+            {detail && (
+              <p className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm text-content-muted">
+                <span>امتیاز رزروشده در انتظار ثبت</span>
+                <strong className="tabular-nums">
+                  {pending.outstandingPoints === undefined
+                    ? 'نامشخص'
+                    : `${points(pending.outstandingPoints)} امتیاز`}
+                </strong>
               </p>
             )}
             {detail && <ReservationTotals grants={grants} />}

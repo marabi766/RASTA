@@ -92,6 +92,7 @@ function purchaseRuleToken(session: WebSession, grantId: string): string {
 export interface PurchaseGroup {
   readonly detailToken?: string;
   readonly outstandingRuleCount?: number;
+  readonly outstandingPoints?: number;
   subtotal: number;
   grants: {
     points: number;
@@ -345,6 +346,7 @@ export async function fetchMyRewards(
         totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
         grossPoints: z.number().int().positive().safe(),
         outstandingRuleCount: z.number().int().nonnegative().safe().optional(),
+        outstandingPoints: z.number().int().nonnegative().safe().optional(),
         grants: z.array(
           grant
             .extend({
@@ -359,7 +361,14 @@ export async function fetchMyRewards(
         ),
       })
       .strict()
-      .refine(({ grossPoints, grants, outstandingRuleCount }) => {
+      .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints }) => {
+        if (
+          outstandingPoints !== undefined &&
+          (outstandingRuleCount === undefined ||
+            outstandingPoints < outstandingRuleCount ||
+            outstandingPoints > outstandingRuleCount * maxGrantPoints)
+        )
+          return false;
         if (
           grants.some(
             ({ matchesEvaluation, matchesReservationPoints, reservedPoints, points }) =>
@@ -394,7 +403,8 @@ export async function fetchMyRewards(
     if (result.kind === 'UNAVAILABLE' && result.status === 400)
       return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
     if (result.kind !== 'OK') return result;
-    const { totalPoints, grossPoints, outstandingRuleCount, grants } = result.data;
+    const { totalPoints, grossPoints, outstandingRuleCount, outstandingPoints, grants } =
+      result.data;
     const rewards = grants.map(({ points, grantedAt, triggerEvent }) => ({
       points,
       grantedAt,
@@ -409,6 +419,7 @@ export async function fetchMyRewards(
           {
             subtotal: grossPoints,
             outstandingRuleCount,
+            outstandingPoints,
             grants: grants.map(
               ({
                 id,

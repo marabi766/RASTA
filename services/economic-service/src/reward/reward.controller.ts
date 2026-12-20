@@ -289,7 +289,7 @@ export class RewardController {
     name: 'includeReservedPoints',
     required: false,
     enum: ['true'],
-    description: 'Include verified post-cap points for matched grants on this purchase.',
+    description: 'Include verified post-cap points for matched grants and the unposted remainder.',
   })
   @ApiOkResponse({
     schema: {
@@ -306,6 +306,12 @@ export class RewardController {
           minimum: 0,
           description:
             'Distinct frozen rules without a grant for this member. Omitted with matchesEvaluation when the member has no usable frozen evaluation.',
+        },
+        outstandingPoints: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'Sum of frozen post-cap points for rules without a grant. Only returned with includeReservedPoints=true and complete evidence for the remaining rules. Zero when none remain. Excluded from grossPoints and totalPoints.',
         },
         grants: {
           type: 'array',

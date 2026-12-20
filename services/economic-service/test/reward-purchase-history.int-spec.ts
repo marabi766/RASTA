@@ -430,7 +430,7 @@ it('counts every purchase grant but each member order once across cursor pages',
           prisma.transaction(async (tx) => {
             const matchingOrder = order();
             const malformedOrder = order();
-            await tx.reward.create({
+            const matchingGrant = await tx.reward.create({
               data: {
                 ...member,
                 id: `RWD_${ulid()}`,
@@ -445,7 +445,7 @@ it('counts every purchase grant but each member order once across cursor pages',
             });
             // Same order key as the member, but different owners of the evidence.
             for (const [actor, sourceReference, ruleIds] of [
-              [member, matchingOrder, [localRule]],
+              [member, matchingOrder, [localRule, nextRule]],
               [member, unknownOrder, []],
               [member, malformedOrder, [localRule, '\u00a0']],
               [peer, sharedOrder, [peerRule, localRule]],
@@ -473,6 +473,7 @@ it('counts every purchase grant but each member order once across cursor pages',
                 (organization_id, trigger_event, source_reference, rule_id, points, period_key)
               VALUES
                 (${org.a}, ${triggerEvent}, ${matchingOrder}, ${localRule}, 7, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${matchingOrder}, ${nextRule}, 5, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${peerRule}, 1, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${localRule}, 1, '2026-01'),
                 (${org.b}, ${triggerEvent}, ${sharedOrder}, ${foreignRule}, 1, '2026-01'),
@@ -489,6 +490,13 @@ it('counts every purchase grant but each member order once across cursor pages',
               },
             });
             const history = wire(scoped).rewards;
+            // nextRule is configured for 15, but only 5 survived the cap at evaluation.
+            expect(await history.myPurchase(matchingGrant.id, true)).toMatchObject({
+              grossPoints: 7,
+              totalPoints: 77,
+              outstandingRuleCount: 1,
+              outstandingPoints: 5,
+            });
             const filtered = await history.myRewards(1, undefined, triggerEvent, differences);
             expect(filtered.rewards.map(({ id }) => id)).toEqual([next, other]);
             expect(filtered.purchaseSummary).toMatchObject({ grossPoints: 18, orderCount: 1 });
@@ -504,6 +512,7 @@ it('counts every purchase grant but each member order once across cursor pages',
             });
             expect(await history.myPurchase(next, true)).toEqual({
               ...posted,
+              outstandingPoints: 0,
               grants: posted.grants.map((grant) => ({
                 ...grant,
                 reservedPoints: grant.id === next ? 5 : 7,

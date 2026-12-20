@@ -908,6 +908,55 @@ describe('reward module selection', () => {
       expect(enqueue).not.toHaveBeenCalled();
     });
 
+    it('sums only unposted frozen rules on opt-in and never reports a partial reservation as exact', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const read = () =>
+        api('driver').get(purchasePath).query({ grantId, includeReservedPoints: 'true' });
+      const clipped = { ...owner, ruleId: 'RWR_clipped', points: 5 };
+      const pending = { ...owner, ruleId: 'RWR_pending', points: 15 };
+      const posted = { ...owner, ruleId: purchase.ruleId, points: 7 };
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.reward.findMany.mockResolvedValue([purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        ruleIds: [posted.ruleId, clipped.ruleId, pending.ruleId, clipped.ruleId],
+      });
+      tx.$queryRaw.mockResolvedValue([posted, clipped, pending]);
+      const base = (await api('driver').get(purchasePath).query({ grantId }).expect(200)).body;
+      expect(base).not.toHaveProperty('outstandingPoints');
+      expect(base).toMatchObject({ grossPoints: 3, totalPoints: 3, outstandingRuleCount: 2 });
+      const exact = (await read().expect(200)).body;
+      expect(exact).toEqual({
+        ...base,
+        outstandingPoints: 20,
+        grants: [{ ...base.grants[0], matchesReservationPoints: false, reservedPoints: 7 }],
+      });
+      expect((await read().expect(200)).body).toEqual(exact);
+      tx.$queryRaw.mockResolvedValueOnce([posted, clipped]);
+      expect((await read().expect(200)).body).not.toHaveProperty('outstandingPoints');
+
+      // Even if only an unrelated legacy grant opens this purchase, all frozen rules remain.
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        ruleIds: [clipped.ruleId, pending.ruleId],
+      });
+      tx.$queryRaw.mockResolvedValueOnce([clipped, pending]);
+      expect((await read().expect(200)).body).toMatchObject({
+        grossPoints: 3,
+        totalPoints: 3,
+        outstandingRuleCount: 2,
+        outstandingPoints: 20,
+        grants: [{ matchesEvaluation: false }],
+      });
+      tx.$queryRaw.mockResolvedValueOnce([{ ...clipped, organizationId: tenantB }, pending]);
+      await read().expect(403);
+      tx.$queryRaw.mockResolvedValueOnce([clipped, { ...pending, userId: 'USR_peer' }]);
+      await read().expect(403);
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
     it('compares clipped points per rule without changing posted totals or guessing legacy amounts', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;
@@ -937,7 +986,13 @@ describe('reward module selection', () => {
         matchesReservationPoints: true,
         reservedPoints: 5,
       };
-      const detail = { ...owner, totalPoints: 28, grossPoints: 8, outstandingRuleCount: 0 };
+      const detail = {
+        ...owner,
+        totalPoints: 28,
+        grossPoints: 8,
+        outstandingRuleCount: 0,
+        outstandingPoints: 0,
+      };
       tx.$queryRaw.mockResolvedValueOnce([reserved]);
       expect((await read().expect(200)).body).toEqual({ ...detail, grants: [match, row] });
       expect(tx.$queryRaw.mock.calls[0]?.[0].values).toEqual([
