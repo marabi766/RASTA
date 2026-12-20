@@ -1,0 +1,187 @@
+// @ts-check
+// Supplemental fixture stage for an isolated backup drill. The caller owns the
+// fresh destination, process journal and cleanup, including on partial failure.
+// Pass the drill's project and createProcessRunner().run. Never regenerate the
+// independently trusted source manifests from the archives under test.
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants, open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.mjs';
+
+/**
+ * @typedef {{profile: string, directory: string, restoreManifest: string, dumpManifest: string}} Bundle
+ * @typedef {{database: string, bytes: number, sha256: string}} Dump
+ * @typedef {{service: string, database: string}} Target
+ * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
+ */
+
+const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_FIXTURE_BYTES = 64 * 1024 * 1024;
+const CHECK_TIMEOUT_MS = 60_000;
+const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
+const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
+  SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
+));`;
+const MARKERS_SQL = `SELECT json_build_array(current_database(),
+  json_agg(json_build_array(organization_id, marker) ORDER BY organization_id COLLATE "C"))
+FROM public.province_restore_marker
+WHERE organization_id IN ('ORG-DRILL-A', 'ORG-DRILL-B');`;
+
+/**
+ * Preserve the raw input for the planner's duplicate-key and shape checks.
+ * @param {string} profile
+ * @param {string[]} args
+ * @param {string} input
+ * @returns {Target[]}
+ */
+function verify(profile, args, input) {
+  if (typeof input !== 'string' || Buffer.byteLength(input) > MAX_MANIFEST_BYTES)
+    throw new Error('Invalid manifest.');
+  const result = spawnSync(process.execPath, [planner, ...args], {
+    env: { RASTA_PROVINCE_PROFILE: profile },
+    input,
+    encoding: 'utf8',
+    timeout: CHECK_TIMEOUT_MS,
+    maxBuffer: MAX_MANIFEST_BYTES,
+  });
+  if (result.status !== 0 || result.error || result.stderr) throw new Error('Verification failed.');
+  return JSON.parse(result.stdout).restoreTargets;
+}
+
+/**
+ * Pin bounded, verified bytes before any destination command. A replacement
+ * between the planner check and opening a file must also match the source hash.
+ * @param {string} directory
+ * @param {Dump} dump
+ * @returns {Promise<Buffer>}
+ */
+async function pinDump(directory, { database, bytes, sha256 }) {
+  const file = await open(
+    join(directory, database + '.dump'),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== bytes) throw new Error('Invalid dump.');
+    const input = Buffer.alloc(bytes);
+    for (let offset = 0; offset < bytes;) {
+      const { bytesRead } = await file.read(input, offset, bytes - offset, offset);
+      if (!bytesRead) throw new Error('Truncated dump.');
+      offset += bytesRead;
+    }
+    if (createHash('sha256').update(input).digest('hex') !== sha256)
+      throw new Error('Changed dump.');
+    return input;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * Only synthetic custom-format archives with public.province_restore_marker
+ * (organization_id text, marker text) belong here. The expected marker for
+ * each of the two fixture tenants is "<database>/<organization_id>".
+ * @param {Bundle} bundle
+ * @param {{project: string, run: DrillRun}} drill
+ * @returns {Promise<{databases: string[]}>}
+ */
+export async function restoreProvinceDrill(
+  { profile, directory, restoreManifest, dumpManifest },
+  { project, run },
+) {
+  let phase = 'preflight';
+  try {
+    if (
+      typeof project !== 'string' ||
+      !DRILL_PROJECT.test(project) ||
+      typeof profile !== 'string' ||
+      typeof directory !== 'string'
+    )
+      throw new Error();
+    const targets = verify(profile, ['--check-restore-manifest'], restoreManifest);
+    const checked = verify(profile, ['--check-dump-manifest', directory], dumpManifest);
+    if (!isDeepStrictEqual(targets, checked)) throw new Error();
+    /** @type {Dump[]} */
+    const dumps = JSON.parse(dumpManifest).dumps;
+    if (dumps.reduce((sum, dump) => sum + dump.bytes, 0) > MAX_FIXTURE_BYTES) throw new Error();
+    const archives = [];
+    for (const { database } of targets) {
+      const dump = dumps.find((entry) => entry.database === database);
+      if (!dump) throw new Error();
+      archives.push({ database, input: await pinDump(directory, dump) });
+    }
+
+    const destination = ['exec', '-i', project + '-restored'];
+    /** @param {string} database @param {string} input @returns {Promise<unknown>} */
+    const query = async (database, input) =>
+      JSON.parse(
+        await run(
+          'docker',
+          [
+            ...destination,
+            'psql',
+            '-X',
+            '-qAt',
+            '-w',
+            '-v',
+            'ON_ERROR_STOP=1',
+            '-U',
+            'rasta',
+            '-d',
+            database,
+          ],
+          { database, input, privateOutput: true },
+        ),
+      );
+
+    phase = 'destination check';
+    matchRestoreTargets(
+      targets.map(({ service }) => service),
+      await query('postgres', DATABASES_SQL),
+    );
+    for (const { database } of targets) {
+      if (!isDeepStrictEqual(await query(database, EMPTY_SQL), [database, true])) throw new Error();
+    }
+
+    for (const { database, input } of archives) {
+      phase = 'archive restore';
+      await run(
+        'docker',
+        [
+          ...destination,
+          'pg_restore',
+          '--format=custom',
+          '--exit-on-error',
+          '--single-transaction',
+          '--no-owner',
+          '--no-acl',
+          '--no-tablespaces',
+          '--no-password',
+          '-U',
+          'rasta',
+          '-d',
+          database,
+        ],
+        { database, input, privateOutput: true },
+      );
+      phase = 'tenant marker check';
+      const expected = ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [id, database + '/' + id]);
+      if (!isDeepStrictEqual(await query(database, MARKERS_SQL), [database, expected]))
+        throw new Error();
+    }
+    return { databases: targets.map(({ database }) => database) };
+  } catch {
+    // Child output, paths, marker values and manifest contents stay private.
+    throw new Error(`Province restore drill failed during ${phase}.`);
+  }
+}
+
+if (import.meta.main) {
+  process.stderr.write('An isolated backup drill runner is required.\n');
+  process.exitCode = 1;
+}
