@@ -1054,6 +1054,77 @@ it('withholds duplicate orders, foreign grants, mixed rules and changed anchors 
   }
 });
 
+it('keeps the points discrepancy filter on a mixed purchase, signed detail and return link', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const history = 'purchases';
+  const query = { history, limit: '1', discrepancy: 'points' };
+  answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
+  const all = await render({ ctx, history, limit: '1' });
+  expect(all).toContain('فقط خریدهای دارای مغایرت امتیاز');
+  expect(all).toContain(pageHref(session, '/rewards', query).replaceAll('&', '&amp;'));
+  const rewards = [
+    purchaseGrant,
+    { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 },
+  ];
+  answer({ balance, purchaseSummary: twiceRewarded, rewards });
+  const html = await render({ ctx, ...query });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&discrepancy=points',
+  );
+  expect(html).toContain('حذف فیلتر مغایرت امتیاز');
+  expect(html).toContain('name="discrepancy" value="points"');
+  expect(html.match(/جمع امتیازهای این خرید/g)).toHaveLength(1);
+  expect(html).toMatch(/جمع امتیازهای این خرید<\/span><strong[^>]*>۱٬۲۱۵ امتیاز/);
+  const detail = detailToken(html);
+  expect(html).toContain(
+    pageHref(session, '/rewards', { ...query, detail }).replaceAll('&', '&amp;'),
+  );
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: twiceRewarded.grossPoints,
+    outstandingRuleCount: 0,
+    grants: rewards.map(({ id, points, grantedAt, triggerEvent }, index) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent,
+      matchesEvaluation: true,
+      matchesReservationPoints: index === 0,
+    })),
+  });
+  const full = await render({ ctx, ...query, detail });
+  expect(full).toContain(pageHref(session, '/rewards', query).replaceAll('&', '&amp;'));
+  expect(full).toContain('امتیاز ثبت‌شده با مقدار رزروشده برابر است');
+  expect(full).toContain('امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد');
+  for (const page of [html, full]) {
+    expectNotDisclosed(page, ['private-', 'IRR', balance.lifetimeCreditMinor, 'RWD_']);
+  }
+});
+
+it('rejects invalid or repeated discrepancy filters without requesting reward history', async () => {
+  const ctx = pageContext(member());
+  answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
+  for (const params of [
+    { discrepancy: 'points' },
+    { history: 'purchases', discrepancy: 'unknown' },
+    { history: 'purchases', discrepancy: ['points', 'points'] },
+    { history: 'purchases', discrepancy: 'points', outstandingCursor: 'invalid' },
+  ]) {
+    expect(await render({ ctx, ...params })).toContain('پیوند سابقه امتیازها معتبر نیست');
+  }
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
+    expect.arrayContaining([rewardsUrl + '/participation', rewardsUrl + '/recognition']),
+  );
+  expect(
+    gateway.mock.calls.every(([url]) =>
+      [rewardsUrl + '/participation', rewardsUrl + '/recognition'].includes(String(url)),
+    ),
+  ).toBe(true);
+});
+
 it('shows each tied purchase once across Tehran-filtered single-order pages', async () => {
   const session = member();
   const ctx = pageContext(session);
