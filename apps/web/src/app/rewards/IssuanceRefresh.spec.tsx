@@ -18,6 +18,7 @@ import {
   revoked,
   stubReads,
 } from './issuance.fixtures';
+import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
 const mockRefresh = jest.fn();
@@ -119,6 +120,44 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   expect(view.container.innerHTML).not.toMatch(
     /private-active|private-revoked|issuanceId|990001|۹۹۰٬۰۰۱/,
   );
+});
+
+it('preserves one-point changes above the safe integer range across refreshes and replay', () => {
+  function read(
+    readId: string,
+    originalPoints: string,
+    compensationPoints = '0',
+    remainingPoints = originalPoints,
+  ): React.JSX.Element {
+    return (
+      <section aria-label="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)">
+        <IssuanceRefresh
+          readId={readId}
+          summary={{ originalPoints, compensationPoints, remainingPoints }}
+        />
+      </section>
+    );
+  }
+
+  const view = render(read('initial', '9007199254740992'));
+  expect(comparison()).toBeEmptyDOMElement();
+
+  refresh();
+  view.rerender(read('first', '9007199254740993'));
+  expectChanges('+۱', '۰', '+۱');
+
+  refresh();
+  view.rerender(read('second', '9007199254740994'));
+  expectChanges('+۱', '۰', '+۱');
+
+  refresh();
+  view.rerender(read('reversal', '9007199254740994', '-1', '9007199254740993'));
+  expectChanges('۰', '−۱', '−۱');
+
+  refresh();
+  view.rerender(read('replay', '9007199254740994', '-1', '9007199254740993'));
+  expectChanges('۰', '۰', '۰');
+  expect(comparison()).toHaveTextContent('تغییری نکرده است');
 });
 
 it('uses a fresh navigation as the baseline without announcing an unsolicited change', async () => {
