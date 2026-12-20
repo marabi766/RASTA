@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { RETURNS_PATH, returnsLoginTarget } from './login-target';
 import { open, seal } from './session';
 
 /**
@@ -101,5 +102,9 @@ export function safeReturnTo(candidate: unknown): string {
   if (!candidate.startsWith('/')) return '/';
   if (candidate.startsWith('//')) return '/';
   if (candidate.includes('\\')) return '/';
+  if (candidate.startsWith(`${RETURNS_PATH}?`)) {
+    const [query] = candidate.slice(RETURNS_PATH.length + 1).split('#', 1);
+    return returnsLoginTarget(new URLSearchParams(query));
+  }
   return candidate;
 }
