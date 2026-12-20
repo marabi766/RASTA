@@ -139,10 +139,11 @@ describe('one request', () => {
   it('labels the recorded wallet credit as simulated', () => {
     const { container } = renderDetail({
       result: { kind: 'OK', data: { ...AUTHORIZED, status: 'RESOLVED' } },
-      refund: { status: 'APPLIED', grossMinor: '8900000' },
+      refund: { status: 'APPLIED', grossMinor: '8900000', receivedValueMinor: '17800000' },
     });
     expect(container.textContent).toContain('هیچ انتقال بانکی واقعی');
     expect(container.textContent).toContain('۸٬۹۰۰٬۰۰۰');
+    expect(container.textContent).toContain('۱۷٬۸۰۰٬۰۰۰');
   });
   it.each([
     ['UNLINKED', 'تصمیم جداگانه'],
@@ -156,6 +157,7 @@ describe('one request', () => {
     });
     expect(container.textContent).toContain(message);
     expect(container.textContent).not.toContain('به کیف پول خریدار برگشت');
+    expect(container.textContent).not.toContain('به قیمت خرید');
   });
 
   it('the supplier, offered both decisions', async () => {

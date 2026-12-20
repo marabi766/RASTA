@@ -315,8 +315,15 @@ function RefundNotice({
     >
       {refund.status === 'APPLIED' ? (
         <>
-          در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای این
-          بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+          <p>
+            در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای
+            این بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+          </p>
+          <p className="mt-2">
+            ارزش اقلام مرجوعی دریافت‌شده به قیمت خرید{' '}
+            <bdi>{formatMoney(refund.receivedValueMinor, IRR)}</bdi> است. این مقایسه نشان‌دهندهٔ
+            بدهی یا طلب نیست.
+          </p>
         </>
       ) : (
         messages[refund.status]

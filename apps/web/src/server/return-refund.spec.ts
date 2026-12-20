@@ -69,14 +69,12 @@ const record = {
 const unavailable = { status: 'UNVERIFIED' };
 
 function respond(body: unknown, status = 200): void {
-  jest
-    .mocked(fetch)
-    .mockResolvedValueOnce(
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'content-type': 'application/json', 'x-correlation-id': 'corr-1' },
-      }),
-    );
+  jest.mocked(fetch).mockResolvedValueOnce(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json', 'x-correlation-id': 'corr-1' },
+    }),
+  );
 }
 beforeEach(() => {
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected gateway call'));
@@ -98,7 +96,7 @@ it('reads only a linked partial credit for one received and disposed unit out of
       result.kind === 'OK' ? result.data : null,
       assessment,
     ),
-  ).toEqual(record.outcome);
+  ).toEqual({ ...record.outcome, receivedValueMinor: '8900000' });
   expect(String(jest.mocked(fetch).mock.calls[1]?.[0])).toContain(
     '/v1/settlements/' + order.economicSettlementId + '/returns/' + id,
   );
@@ -144,6 +142,9 @@ it.each([
 });
 it('does not infer a refund from authorization or an unverified physical resolution', async () => {
   expect(await readReturnRefund(session(), id, AUTHORIZED, order, assessment)).toBeNull();
+  expect(
+    await readReturnRefund(session(), id, request, order, { ...assessment, unverified: 1 }),
+  ).toEqual(unavailable);
   for (const patch of [
     { id: 'other' },
     { organizationId: STRANGER },

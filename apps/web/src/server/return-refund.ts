@@ -11,7 +11,11 @@ import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { fetchReturnReversal, type ReturnReversal } from './settlements';
 
-export type ReturnRefund = ReturnReversal['outcome'] | { status: 'UNVERIFIED' };
+type Outcome = ReturnReversal['outcome'];
+export type ReturnRefund =
+  | { status: 'UNVERIFIED' }
+  | Exclude<Outcome, { status: 'APPLIED' }>
+  | (Extract<Outcome, { status: 'APPLIED' }> & { readonly receivedValueMinor: string });
 
 // Q-133(7) remains open. This is a ceiling for displaying existing evidence,
 // never an eligibility rule, a price proposal, or a command to move funds.
@@ -30,7 +34,8 @@ function disposedValue(
     !request.returnShipmentId ||
     !request.resolvedAt ||
     shipments?.kind !== 'KNOWN' ||
-    shipments.verified.length !== 1
+    shipments.verified.length !== 1 ||
+    shipments.unverified !== 0
   )
     return null;
   const [shipment] = shipments.verified;
@@ -128,5 +133,7 @@ export async function readReturnRefund(
     (record.outcome.status === 'APPLIED' && BigInt(record.outcome.grossMinor) > ceiling)
   )
     return unavailable;
-  return record.outcome;
+  return record.outcome.status === 'APPLIED'
+    ? { ...record.outcome, receivedValueMinor: ceiling.toString() }
+    : record.outcome;
 }
