@@ -11,7 +11,10 @@ import {
   TopBar,
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
-import { pageHref } from '@/server/page-context';
+import { CONTEXT_PARAM } from '@/lib/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
+import { provinceDiscoveryEnabled } from '@/server/province';
+import { INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
 import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
 import { fetchShipments, fetchWarehouses } from '@/server/inventory';
@@ -26,7 +29,7 @@ import { ProvinceBoard } from '@/app/platform/ProvinceBoard';
 import { fetchProvinceSnapshot } from '@/server/province-overview';
 import { fetchOrganization } from '@/server/organizations';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
-import Link from 'next/link';
+import Link, { type LinkProps } from 'next/link';
 import {
   actingOrganizationId,
   actingOrganizationLabel,
@@ -68,6 +71,7 @@ const RETURN_QUEUES = [
 ] as const;
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const EVALUATED_RFQS = 'evaluated-rfqs';
+const PENDING_APPROVALS = 'pending-approvals';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const OUTSTANDING_PURCHASES = 'outstanding-purchases';
 const LATEST_OUTSTANDING_PURCHASE = 'latest-outstanding-purchase';
@@ -83,7 +87,8 @@ const PURCHASE_FILTERS = [
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK, OUTBOUND_SHIPMENT,
-  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
+  '/procurement/demands', AGGREGATIONS, PENDING_APPROVALS, BUYER_RFQS, EVALUATED_RFQS,
+  SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   PURCHASE_REWARDS, OUTSTANDING_PURCHASES, LATEST_OUTSTANDING_PURCHASE,
   ...PURCHASE_FILTERS.map(filter => filter.destination),
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
@@ -112,6 +117,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [SELLER_LOW_STOCK]: 'پیشنهادهای منتشرشده با موجودی کمتر از حداقل سفارش',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
+  [PENDING_APPROVALS]: 'مشاهدهٔ سفارش‌های خرید در انتظار تأیید، بدون امکان ثبت تصمیم',
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
   [EVALUATED_RFQS]: 'مرور استعلام‌های خرید پس از پایان ارزیابی',
   [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
@@ -167,7 +173,7 @@ export default async function HomePage() {
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [result, province, overview, returns, rewards, discrepancies, shipments] = await Promise.all([
+  const [result, province, overview, returns, rewards, discrepancies, shipments, hasPendingApprovals] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
@@ -202,6 +208,11 @@ export default async function HomePage() {
         }))
       : [],
     canFollowOutbound ? fetchShipments(session, { side: 'origin' }) : null,
+    // The inbox checks RFQ access and validates the whole page. Keep only visibility here.
+    actingOrganization && process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && provinceDiscoveryEnabled('detail')
+      ? readApproverInbox(session, { kind: 'bare', params: {} })
+          .then(inbox => inbox.kind === 'OK' && inbox.items.length > 0)
+      : false,
   ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
@@ -213,7 +224,14 @@ export default async function HomePage() {
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
-  const queues = new Map<string, { href: string; label: string }>();
+  const queues = new Map<string, { href: LinkProps['href']; label: string }>();
+  if (hasPendingApprovals) {
+    queues.set(PENDING_APPROVALS, {
+      // Pin even the first page so an old shortcut expires on an organization switch.
+      href: { pathname: INBOX_PATH, query: { [CONTEXT_PARAM]: pageContext(session) } },
+      label: 'کارتابل تأیید سفارش خرید',
+    });
+  }
   if (actingOrganization && visibleDestinations.has('/orders')) {
     if (buyer) {
       queues.set(BUYER_RECEIPTS, {
@@ -377,8 +395,14 @@ export default async function HomePage() {
               const Icon = queues.has(destination) ? ClipboardCheck : portalNavAppearance(destination)?.icon;
               const descriptionId = `shortcut-${destination.replace(/^\//, '').replace(/[^a-z0-9-]/g, '-')}`;
               return (
-                <li key={href}>
-                  <Link href={href} className={styles.shortcut} aria-label={label} aria-describedby={descriptionId}>
+                <li key={destination}>
+                  <Link
+                    href={href}
+                    prefetch={destination === PENDING_APPROVALS ? false : null}
+                    className={styles.shortcut}
+                    aria-label={label}
+                    aria-describedby={descriptionId}
+                  >
                     <span className={styles.shortcutIcon}>{Icon ? <Icon size={22} strokeWidth={1.8} aria-hidden /> : null}</span>
                     <span className={styles.shortcutText}>
                       <strong>{label}</strong>
