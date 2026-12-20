@@ -450,6 +450,14 @@ const simulationSelection = reviewSelection.extend({
   submissionId: z.uuidv4(),
   renewalPolicyId: policyId.nullable().prefault(null),
 });
+const renewalTerms = z.strictObject({
+  window: insuranceComparisonSchema.shape.window,
+  offer: insuranceOfferSchema,
+  ownershipBinding: quoteResponseSchema.shape.ownershipBinding.unwrap(),
+});
+type RenewalTerms = z.infer<typeof renewalTerms>;
+// Older references only contain a digest and still require a matching quote.
+const recoverySelection = simulationSelection.extend({ renewalTerms: renewalTerms.optional() });
 const simulationReceipt = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
@@ -579,14 +587,14 @@ export function insuranceComparisonTarget(
 }
 
 // Bind the disclosed gap or overlap even if dates and prices stay the same.
-// Renewal amounts and policy details stay behind the digest.
+// The current policy must still match, including for a restored receipt.
 function termsDigest(
-  data: InsuranceQuoteResponse,
+  data: InsuranceQuoteResponse | RenewalTerms,
   sample: Sample,
   renewal?: InsurancePolicySummary,
   original?: SampleAmounts,
 ): string {
-  const offer = data.offers[sample];
+  const offer = 'offers' in data ? data.offers[sample] : data.offer;
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -594,7 +602,7 @@ function termsDigest(
         original ? { ...offer, ...original } : offer,
         // Keep the two empty date slots for existing new-policy selections.
         ...(renewal ? [currentTerms(renewal), data.ownershipBinding] : [null, null]),
-        ...(data.coverageOverlap ? [data.coverageOverlap] : []),
+        ...('coverageOverlap' in data && data.coverageOverlap ? [data.coverageOverlap] : []),
       ]),
     )
     .digest('base64url');
@@ -771,7 +779,16 @@ export async function reviewInsuranceQuote(
       { ...command, original: amountsOf(offer) },
       ttl,
     ),
-    recoveryReference: await new EncryptJWT(command)
+    recoveryReference: await new EncryptJWT({
+      ...command,
+      ...(renewal && {
+        renewalTerms: {
+          window: reviewed.window,
+          offer,
+          ownershipBinding: result.data.ownershipBinding,
+        },
+      }),
+    })
       .setProtectedHeader(RECOVERY_HEADER)
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
       .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId)),
@@ -791,6 +808,7 @@ export async function confirmInsuranceSimulation(
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
   // Keep signed in-memory status checks working. A restored reference can never authorize dispatch.
   let selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  let restored: RenewalTerms | undefined;
   if (!selection && operation === status && token.length <= RECOVERY_MAX_LENGTH) {
     try {
       const { payload } = await jwtDecrypt(
@@ -802,7 +820,9 @@ export async function confirmInsuranceSimulation(
           requiredClaims: ['exp'],
         },
       );
-      selection = simulationSelection.parse(payload);
+      const recovery = recoverySelection.parse(payload);
+      selection = recovery;
+      if (operation === 'RENEWAL_STATUS') restored = recovery.renewalTerms;
     } catch {
       return undefined;
     }
@@ -825,24 +845,32 @@ export async function confirmInsuranceSimulation(
   if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
-  const quotes = await readInsuranceQuotes(session, assetId, renewal);
-  if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
-  if (quotes.kind !== 'OK') return readFailure;
+  let data: InsuranceQuoteResponse | RenewalTerms;
+  if (restored && renewal) {
+    // The asset service checks the live ownership episode and the original
+    // attempt hash. A new offer cannot describe an earlier dispatch.
+    data = restored;
+  } else {
+    const quotes = await readInsuranceQuotes(session, assetId, renewal);
+    if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+    if (quotes.kind !== 'OK') return readFailure;
+    data = quotes.data;
+  }
   const { sample, terms, submissionId } = selection;
-  const offer = quotes.data.offers[sample];
-  const { ownershipBinding } = quotes.data;
+  const offer = 'offers' in data ? data.offers[sample] : data.offer;
+  const { ownershipBinding } = data;
   if (
     offer.status !== 'AVAILABLE' ||
     (renewal && !ownershipBinding) ||
-    termsDigest(quotes.data, sample, renewal) !== terms
+    termsDigest(data, sample, renewal) !== terms
   ) {
     // A changed quote cannot establish the outcome of an earlier dispatch.
-    return operation === 'CONFIRM'
-      ? changedQuote(quotes.data, selection, renewal)
+    return operation === 'CONFIRM' && 'offers' in data
+      ? changedQuote(data, selection, renewal)
       : { kind: 'STATUS_TERMS_CHANGED', confirmation: token };
   }
 
-  const reviewed = { sample, window: quotes.data.window, offer };
+  const reviewed = { sample, window: data.window, offer };
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
