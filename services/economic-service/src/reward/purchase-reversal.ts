@@ -114,6 +114,10 @@ const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
 const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
   OR ${appliedCoverage}`;
 
+const pendingQuery = worklistQuery.extend({
+  postedGrantsOnly: z.boolean().optional(),
+});
+
 const applicationsQuery = worklistQuery.extend({
   outstandingOnly: z.boolean().optional(),
   reservationPointMismatchOnly: z.boolean().optional(),
@@ -147,6 +151,15 @@ function purchaseGrantRule(organizationId: string): Prisma.Sql {
     AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
     AND rule.trigger_event = g.trigger_event
     AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL`;
+}
+
+// A frozen evaluation or a reservation alone is not a posted grant.
+function hasPostedPurchaseGrant(organizationId: string): Prisma.Sql {
+  return Prisma.sql`AND EXISTS (
+    SELECT 1 FROM reward g
+    JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+    WHERE ${purchaseGrant(organizationId)}
+  )`;
 }
 
 // Only an evaluated purchase establishes a frozen pair to compare against.
@@ -242,19 +255,19 @@ export async function readAppliedPurchaseReversals(
 /**
  * Internal discovery only. Each row still has an OPEN or PROPOSED case.
  * Seek by immutable settlement ID, even if the previous case has since closed.
- * No grants, subjects, balances or reversal payloads are read for this page.
+ * The optional grant check exposes no grant details, subjects or amounts.
  */
 export async function readPurchaseReversalWorklist(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
-  query: z.input<typeof worklistQuery> = {},
+  query: z.input<typeof pendingQuery> = {},
 ): Promise<Page<WorklistItem> | null> {
   if (!canReviewPurchases(organizationId)) return null;
-  const parsed = worklistQuery.safeParse(query);
+  const parsed = pendingQuery.safeParse(query);
   if (!parsed.success) return null;
-  const { limit, cursor } = parsed.data;
+  const { limit, cursor, postedGrantsOnly } = parsed.data;
   const rows = await db.$queryRaw<WorklistItem[]>`
-    ${verifiedPurchases(organizationId, { cursor, view: 'pending' })}
+    ${verifiedPurchases(organizationId, { cursor, view: 'pending', postedGrantsOnly })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
            CASE status WHEN 'SETTLED' THEN 'PENDING'
                        WHEN 'REVERSED' THEN 'APPLIED'
@@ -374,7 +387,8 @@ function verifiedPurchases(
   organizationId: string,
   lookup:
     | { orderId: string; settlementId: string | undefined; caseView?: 'applied' | 'pending' }
-    | { cursor: string | undefined; view: 'pending' | 'applied' },
+    | { cursor: string | undefined; view: 'applied' }
+    | { cursor: string | undefined; view: 'pending'; postedGrantsOnly: boolean | undefined },
 ): Prisma.Sql {
   const detail = 'orderId' in lookup;
   const caseScope =
@@ -385,6 +399,7 @@ function verifiedPurchases(
     ? Prisma.sql`AND t.source_reference = ${lookup.orderId}
         AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`
     : Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}
+        ${lookup.view === 'pending' && lookup.postedGrantsOnly ? hasPostedPurchaseGrant(organizationId) : Prisma.empty}
         ${lookup.cursor ? Prisma.sql`AND s.id > ${lookup.cursor}` : Prisma.empty}
         AND EXISTS (
           SELECT 1 FROM settlement_reversal sibling

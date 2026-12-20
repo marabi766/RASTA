@@ -72,6 +72,9 @@ describe('internal purchase reversal impact', () => {
       const read = (): Promise<unknown> => list(db, buyer);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
     }
+    const posted = (): Promise<unknown> =>
+      readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: true });
+    await expect(caller ? runWithContext(caller, posted) : posted()).resolves.toBeNull();
     for (const review of reviews) {
       for (const settlement of [undefined, 'test-settlement']) {
         const read = (): Promise<unknown> => review(db, buyer, 'test-order', settlement);
@@ -611,6 +614,28 @@ describe('internal order reversal summary', () => {
 });
 
 describe('internal purchase reversal worklist', () => {
+  it('accepts a strict posted-grant flag only for pending settlement discovery', async () => {
+    const db = { $queryRaw: jest.fn().mockResolvedValue([]) };
+    const query = { limit: 1, postedGrantsOnly: true };
+    await runWithContext(principal, async () => {
+      await expect(
+        // @ts-expect-error A string must not silently enable or disable this filter.
+        readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: 'false' }),
+      ).resolves.toBeNull();
+      await expect(readAppliedPurchaseReversals(db, buyer, query)).resolves.toBeNull();
+      for (const cases of caseReaders) {
+        await expect(cases(db, buyer, order, settlement, query)).resolves.toBeNull();
+      }
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      for (const postedGrantsOnly of [true, false]) {
+        await expect(
+          readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly }),
+        ).resolves.toStrictEqual({ items: [] });
+      }
+      expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it.each([
     { limit: 0 },
     { limit: 101 },
