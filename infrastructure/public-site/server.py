@@ -182,11 +182,14 @@ ROLES = dict(SYSTEM_ADMIN="مدیر سامانه", UNION_ADMIN="مدیر اتح�
              SUPPLIER="تأمین‌کننده", WORKSHOP="تعمیرگاه", CONTRACTOR="پیمانکار", AUDITOR="حسابرس")
 
 
+AUDIENCE_SOCKET = '/run/rasta-audience/check.sock'
+
+
 class MembershipConnection(HTTPConnection):
     def connect(self):
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
-        self.sock.connect('/run/rasta-audience/check.sock')
+        self.sock.connect(AUDIENCE_SOCKET)
 
 
 def membership(cookie,directory=False):

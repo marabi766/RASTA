@@ -4,10 +4,18 @@ const http = require('node:http'),
 const { createRequire } = require('node:module');
 const req = createRequire(process.cwd() + '/package.json');
 const ts = req('typescript');
+// Exact local dependencies of the portal session boundary, including its query validators.
+const portalModules = new Set([
+  'session',
+  'session-organization',
+  'realm-roles',
+  'organization-directory-query',
+  'pending-registration-query',
+]);
 const cache = new Map();
 function portal(name) {
+  if (!portalModules.has(name)) throw Error('Unsupported portal module: ' + name);
   if (cache.has(name)) return cache.get(name);
-  if (!['session', 'session-organization', 'realm-roles'].includes(name)) throw Error();
   const src = fs.readFileSync('src/server/' + name + '.ts', 'utf8');
   const js = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -24,7 +32,6 @@ const { sessionRoles, personalCredential, credentialHeaders, actingOrganizationI
   portal('session-organization');
 const { globalRealmRoles } = portal('realm-roles');
 const env = process.env;
-const sock = '/run/rasta-audience/check.sock';
 const base = env.API_GATEWAY_URL;
 const server = http.createServer(async (r, res) => {
   function send(x) {
@@ -82,5 +89,13 @@ const server = http.createServer(async (r, res) => {
     send({});
   }
 });
-fs.rmSync(sock, { force: true });
-server.listen(sock, () => fs.chmodSync(sock, 0o660));
+function listen(sock) {
+  return server.listen(sock, () => fs.chmodSync(sock, 0o660));
+}
+
+if (require.main === module) {
+  const sock = '/run/rasta-audience/check.sock';
+  fs.rmSync(sock, { force: true });
+  listen(sock);
+}
+module.exports = { listen, portal };

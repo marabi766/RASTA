@@ -19,4 +19,8 @@ Verify fresh login at /site/manage, guest denial of /site/summary and /site/answ
 
 ## Audience service
 
+The adapter loads `session.ts`, `session-organization.ts`, `realm-roles.ts`, `organization-directory-query.ts` and `pending-registration-query.ts` from the same portal revision under `apps/web/src/server`. Its working directory must resolve TypeScript, Zod and the built `@rasta/contracts` package.
+
+From `apps/web`, run `python3 -B -m unittest discover -s ../../infrastructure/public-site -p test_audience.py` to verify startup, directory permissions and restricted listing and submission. The test uses a private Unix socket, synthetic sealed sessions, simulated upstream responses and a temporary site database.
+
 Create the system group rasta-audience. Install audience.cjs under /opt/rasta-public. Configure the rasta-audience unit with the portal working directory and portal environment file for this deployment. The runtime must have TypeScript and the matching session modules. Start the audience service before restarting the public unit. The socket is private to the service group. A missing or expired identity never grants a restricted form. Test through /site/ with a signed-in role after upgrades.
