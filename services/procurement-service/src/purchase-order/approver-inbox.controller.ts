@@ -1,9 +1,18 @@
-import { Controller, Get, Header, Inject, Query, UseGuards } from '@nestjs/common';
-import { ApiOkResponse, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { RequirePlatformUserId } from '@rasta/nest-common';
+import { Controller, Get, Header, Inject, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  ApiNotFoundResponse,
+  ApiOkResponse,
+  ApiOperation,
+  ApiQuery,
+  ApiTags,
+} from '@nestjs/swagger';
+import { RequirePlatformUserId, toJsonSchema } from '@rasta/nest-common';
 import { RfqEnabledGuard } from '../rfq/rfq-enabled.guard';
 import {
+  approvalDetailSchema,
+  getApproverInboxDetail,
   listApproverInbox,
+  type ApprovalDetail,
   type ApproverInbox,
   type ApproverInboxDependencies,
 } from './approver-inbox';
@@ -39,5 +48,21 @@ export class ApproverInboxController {
   list(@Query() query: Record<string, unknown>): Promise<ApproverInbox> {
     // Preserve duplicates and unknown fields for strict validation and refusal audit.
     return listApproverInbox(this.dependencies, Object.keys(query).length ? query : undefined);
+  }
+
+  @Get(':id')
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    operationId: 'getPurchaseOrderApproval',
+    summary: 'Read frozen purchase order terms for the current approval authority',
+  })
+  @ApiOkResponse({ schema: toJsonSchema(approvalDetailSchema) })
+  @ApiNotFoundResponse({ description: 'No visible pending approval for this ID.' })
+  detail(
+    @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<ApprovalDetail> {
+    return getApproverInboxDetail(this.dependencies, id, query);
   }
 }

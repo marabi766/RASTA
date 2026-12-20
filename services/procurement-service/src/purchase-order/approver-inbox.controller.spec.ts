@@ -15,6 +15,7 @@ import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { AppModule } from '../app.module';
 import type { ProcurementEnv } from '../config/env';
+import type { Prisma } from '../generated/prisma';
 import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from '../rfq/key-provider';
@@ -65,6 +66,8 @@ function round(index: number, organizationId = buyer) {
 const first = Array.from({ length: pageSize }, (_, index) => round(index + 1));
 const last = round(pageSize, 'ORG-SECOND');
 const cursor = { approvalId: last.approvalId, organizationId: buyer };
+const target = first[0]!;
+const detailPath = path + '/' + target.approvalId;
 
 describe('isolated purchase order approver inbox', () => {
   let app: INestApplication;
@@ -89,11 +92,12 @@ describe('isolated purchase order approver inbox', () => {
       _sql: TemplateStringsArray,
       organizationId: string,
       roles: string[],
-      afterId: string,
-      afterBuyer: string,
-      limit: number,
+      position: Prisma.Sql,
     ) => {
       if (organizationId !== authority || !roles.includes(role)) return [];
+      if (position.values.length === 2)
+        return [...first, last].filter(({ approvalId }) => approvalId === position.values[0]);
+      const [afterId, afterBuyer, limit] = position.values as [string, string, number];
       return [...first, last]
         .filter(
           ({ approvalId, terms }) =>
@@ -112,10 +116,11 @@ describe('isolated purchase order approver inbox', () => {
     clock: { now: async () => now },
     prisma: { transaction: async (run) => run(tx) },
   };
-  const get = (token = role): request.Test =>
+  const get = (token = role, route = path): request.Test =>
     request(app.getHttpServer())
-      .get(path)
+      .get(route)
       .set('Authorization', 'Bearer ' + token);
+  const detail = (token = role): request.Test => get(token, detailPath);
 
   beforeAll(async () => {
     const tokenVerifier = {
@@ -194,12 +199,103 @@ describe('isolated purchase order approver inbox', () => {
         items: [view(last)],
         nextCursor: null,
       });
-    expect(query.mock.calls.map((call) => call.slice(1))).toEqual([
+    expect(
+      query.mock.calls.map(([, org, roles, position]) => [org, roles, ...position.values]),
+    ).toEqual([
       [authority, [role], '', '', pageSize],
       [authority, [role], cursor.approvalId, buyer, pageSize],
     ]);
     expect(read).toHaveBeenCalledTimes(2);
     expect(audit).not.toHaveBeenCalled();
+  });
+
+  it('returns only the exact frozen terms of the requested approval under the live step', async () => {
+    const { approvalId, currentStepOrder, terms } = target;
+    await detail()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { approvalId, currentStepOrder, terms });
+    expect(query).toHaveBeenCalledWith(
+      expect.anything(),
+      authority,
+      [role],
+      expect.objectContaining({ values: [approvalId, 2] }),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it('gives the same absence response for missing, foreign, revoked, stale and conflicted detail', async () => {
+    query.mockResolvedValueOnce([]);
+    const missing = await detail().expect(404);
+    const absent = async (call: request.Test): Promise<void> => {
+      const response = await call.expect(404);
+      expect(response.body).toEqual({
+        ...missing.body,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      expectNotDisclosed(
+        [response.body, audit.mock.calls],
+        [
+          buyer,
+          supplier,
+          justification,
+          unitPriceMinor,
+          target.terms.amountMinor,
+          'CONFLICT_OF_INTEREST',
+        ],
+      );
+    };
+    await absent(detail('foreign'));
+    read.mockResolvedValueOnce({
+      asOf: now.toISOString(),
+      memberships: [{ organizationId: authority, roles: ['DRIVER'] }],
+    });
+    await absent(detail());
+    query.mockResolvedValueOnce([{ ...target, terms: { ...target.terms, amountMinor: '1' } }]);
+    await absent(detail());
+    query.mockResolvedValueOnce([{ ...target, bidderOrganizationIds: [] }]);
+    await absent(detail());
+    read.mockResolvedValueOnce({
+      asOf: now.toISOString(),
+      memberships: [grant, { organizationId: supplier, roles: [] }],
+    });
+    await absent(detail());
+    expect(audit.mock.calls.map(([event]) => event.code)).toEqual([
+      'NOT_FOUND',
+      'NOT_FOUND',
+      'NOT_FOUND',
+      'NOT_FOUND',
+      'CONFLICT',
+      'FORBIDDEN',
+    ]);
+    expectNotDisclosed(audit.mock.calls, [target.approvalId, target.terms.rfqId]);
+  });
+
+  it('never chooses between buyers or returns a different approval', async () => {
+    await get(role, path + '/' + last.approvalId).expect(404);
+    query.mockResolvedValueOnce([last]);
+    await detail().expect(404);
+    expect(audit).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects invalid IDs and buyer overrides before identity or storage', async () => {
+    await get(role, path + '/invalid').expect(400);
+    await detail().query({ organizationId: buyer }).expect(400);
+    expect(audit).toHaveBeenCalledTimes(2);
+    expect(read).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('keeps detail authenticated and decisions unavailable', async () => {
+    await request(app.getHttpServer()).get(detailPath).expect(401);
+    await detail('unlinked').expect(403);
+    await request(app.getHttpServer())
+      .post(detailPath + '/decision')
+      .set('Authorization', 'Bearer ' + role)
+      .expect(404);
+    expect(read).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
   });
 
   it.each([
