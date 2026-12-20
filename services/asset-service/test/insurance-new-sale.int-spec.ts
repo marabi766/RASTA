@@ -5,10 +5,14 @@ import { hashRequest } from '../src/asset/idempotency';
 import { createInsuranceService } from '../src/insurance/insurance.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
-import { FixtureInsuranceComparison } from '../src/insurance/insurance-quotes';
+import { fixtureOffers, fixtureSaleWindow } from '../src/insurance/insurance-quotes';
 import { asActor, id, newPrisma, tenants } from './helpers';
 
-const comparison = new FixtureInsuranceComparison().compare(new Date('2028-02-28T12:00:00Z'));
+const comparison = {
+  source: 'FIXTURE',
+  window: fixtureSaleWindow(new Date('2028-02-28T12:00:00Z')),
+  offers: fixtureOffers,
+} as const;
 const insurance = { compareQuotes: async () => comparison };
 const selection = {
   kind: 'REVIEWED',
@@ -94,7 +98,7 @@ describe('durable fixture issuance', () => {
         { sample: 'sampleA' },
         { offer: { ...offer, premiumMinor: offers.sampleA.premiumMinor } },
         { offer: { ...offer, deductibleMinor: offers.sampleA.deductibleMinor } },
-        { window: new FixtureInsuranceComparison().compare(new Date(window.validFrom)).window },
+        { window: fixtureSaleWindow(new Date(window.validFrom)) },
       ];
       await asActor(actor, async () => {
         for (const change of changes) {

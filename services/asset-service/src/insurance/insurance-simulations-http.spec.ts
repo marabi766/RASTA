@@ -13,7 +13,11 @@ import { AssetService } from '../asset/asset.service';
 import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
-import { FixtureInsuranceComparison, insuranceQuoteResponseSchema } from './insurance-quotes';
+import {
+  fixtureOffers as offers,
+  fixtureSaleWindow,
+  insuranceQuoteResponseSchema,
+} from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
@@ -23,8 +27,7 @@ const assetId = 'AST_01J00000000000000000000000';
 const path = `/v1/assets/${assetId}/insurance-simulations`;
 const key = 'sample-simulation-key';
 const now = new Date('2028-02-28T15:00:00Z');
-const quotes = new FixtureInsuranceComparison();
-const { window, offers } = quotes.compare(now);
+const window = fixtureSaleWindow(now);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
 const enabled = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
   '{"provinceId":"sample","modules":["insurance"]}',
@@ -120,7 +123,7 @@ describe('POST insurance-simulations', () => {
     });
     findFirst.mockImplementation(({ where }) =>
       where.organizationId === 'org-a' && where.id === assetId && where.deletedAt === null
-        ? { organizationId: 'org-a', status: 'ACTIVE' }
+        ? { organizationId: 'org-a', status: 'ACTIVE', ownershipGeneration: 0 }
         : null,
     );
     attempts = attemptDelegate();
@@ -386,13 +389,13 @@ describe('POST insurance-simulations', () => {
 
   it('rejects altered prices and expired windows without consuming the key', async () => {
     const offer = { ...selection.offer, premiumMinor: '9999999999' };
-    const stale = quotes.compare(new Date('2028-02-27T15:00:00Z'));
+    const stale = fixtureSaleWindow(new Date('2028-02-27T15:00:00Z'));
     const changed = await post()
       .send({ selection: { ...selection, offer } })
       .expect(422);
     expect(changed.text).not.toContain(offer.premiumMinor);
     await post()
-      .send({ selection: { ...selection, window: stale.window } })
+      .send({ selection: { ...selection, window: stale } })
       .expect(422);
     expect(attempts.createMany).not.toHaveBeenCalled();
     expect(simulate).not.toHaveBeenCalled();

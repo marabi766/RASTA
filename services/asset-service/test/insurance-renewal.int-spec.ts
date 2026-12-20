@@ -398,7 +398,7 @@ describe('HTTP fixture renewal', () => {
     const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
     const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
-    const { window, offers } = new FixtureInsuranceComparison().compareWindow(
+    const { window, offers } = await new FixtureInsuranceComparison().compareWindow(
       fixtureWindow(policy.validTo),
     );
     const review = {

@@ -7,6 +7,7 @@ import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quo
 import {
   INSURANCE_QUOTE_ROLES,
   FixtureInsuranceComparison,
+  fixtureSaleWindow,
   fixtureWindow,
   type InsuranceQuoteResponse,
 } from './insurance-quotes';
@@ -277,6 +278,59 @@ export class InsuranceService {
   ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
+    const request = {
+      organizationId,
+      assetId,
+      renewalPolicyId,
+      reviewedOwnership,
+      includeOverlap,
+      bindOwnership,
+    };
+    const initial = await this.comparisonContext(request);
+    const comparison = await quotes.compareWindow(initial.window);
+
+    // Recheck the ownership episode and policy eligibility after both providers settle.
+    const current = await this.comparisonContext(request, initial.ownershipGeneration);
+    if (initial.ownershipBinding !== current.ownershipBinding) {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    if (
+      initial.window.validFrom !== current.window.validFrom ||
+      initial.window.validTo !== current.window.validTo
+    ) {
+      throw RastaError.businessRule('Insurance comparison window changed.');
+    }
+    return {
+      ...comparison,
+      ...(current.coverageOverlap && { coverageOverlap: true }),
+      ...(current.ownershipBinding && { ownershipBinding: current.ownershipBinding }),
+    };
+  }
+
+  private async comparisonContext(
+    request: {
+      organizationId: string;
+      assetId: string;
+      renewalPolicyId: string | undefined;
+      reviewedOwnership: number | string | undefined;
+      includeOverlap: boolean;
+      bindOwnership: boolean;
+    },
+    expectedGeneration?: number,
+  ): Promise<{
+    ownershipGeneration: number;
+    window: InsuranceWindow;
+    coverageOverlap?: boolean;
+    ownershipBinding?: string;
+  }> {
+    const {
+      organizationId,
+      assetId,
+      renewalPolicyId,
+      reviewedOwnership,
+      includeOverlap,
+      bindOwnership,
+    } = request;
     const needsBinding = bindOwnership || typeof reviewedOwnership === 'string';
     const asset = await this.repository.client.asset.findFirst({
       where: { id: assetId, organizationId, deletedAt: null },
@@ -318,11 +372,21 @@ export class InsuranceService {
               },
       },
     });
-    if (!asset || asset.organizationId !== organizationId || asset.status === 'DECOMMISSIONED') {
+    if (
+      !asset ||
+      asset.organizationId !== organizationId ||
+      asset.status === 'DECOMMISSIONED' ||
+      !Number.isSafeInteger(asset.ownershipGeneration) ||
+      asset.ownershipGeneration < 0 ||
+      (expectedGeneration !== undefined && expectedGeneration !== asset.ownershipGeneration)
+    ) {
       throw RastaError.notFound('Asset', assetId);
     }
+    const { ownershipGeneration } = asset;
     const now = new Date();
-    if (renewalPolicyId === undefined && !includeOverlap) return quotes.compare(now);
+    if (renewalPolicyId === undefined && !includeOverlap) {
+      return { ownershipGeneration, window: fixtureSaleWindow(now) };
+    }
 
     // A policy may follow the vehicle (Q-66). A reviewed renewal must still
     // belong to the same ownership episode as the quote, even after a return.
@@ -334,12 +398,12 @@ export class InsuranceService {
         row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
     );
     if (renewalPolicyId === undefined) {
-      const comparison = quotes.compare(now);
-      const overlaps = overlapsActiveCoverage(comparison.window);
+      const window = fixtureSaleWindow(now);
+      const overlaps = overlapsActiveCoverage(window);
       const warn = policies.some(
         (row) => row.ownershipGeneration === asset.ownershipGeneration && overlaps(row),
       );
-      return warn ? { ...comparison, coverageOverlap: true } : comparison;
+      return { ownershipGeneration, window, coverageOverlap: warn };
     }
     const policy = policies.find((row) => row.id === renewalPolicyId);
     const decision =
@@ -352,7 +416,7 @@ export class InsuranceService {
           : 'Policy is not eligible for a renewal comparison.',
       );
     }
-    const comparison = quotes.compareWindow(decision.window);
+    const comparison = { ownershipGeneration, window: decision.window };
     if (!needsBinding) return comparison;
 
     // Transfer history moves with the asset (ADR-012). Each change appends one

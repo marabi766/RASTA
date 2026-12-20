@@ -19,13 +19,14 @@ import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import { insuranceSimulationBodySchema } from './new-sale-issuance';
 import { fixtureVerification } from './policy-verification';
 import {
   countsForCurrentOwner,
   DEFAULT_TRANSFER_INSURANCE_POLICY,
   type TransferInsurancePolicy,
 } from './ownership';
-import { FixtureInsuranceComparison } from './insurance-quotes';
+import { FixtureInsuranceComparison, type InsuranceQuoteResponse } from './insurance-quotes';
 
 const now = new Date('2028-02-28T23:59:59.999Z');
 const expectedWindow = {
@@ -36,9 +37,9 @@ const expectedWindow = {
 const unavailable = { status: 'UNAVAILABLE' };
 
 describe('fixture comparison', () => {
-  it('uses the same next UTC day and 365-day term for both samples', () => {
+  it('uses the same next UTC day and 365-day term for both samples', async () => {
     const fixtures = new FixtureInsuranceComparison();
-    const result = insuranceComparisonSchema.parse(fixtures.compare(now));
+    const result = insuranceComparisonSchema.parse(await fixtures.compare(now));
     expect(result.window).toEqual(expectedWindow);
     expect(result.offers.sampleA).toMatchObject({
       premiumMinor: '12000000',
@@ -48,25 +49,25 @@ describe('fixture comparison', () => {
       premiumMinor: '14000000',
       deductibleMinor: '1000000',
     });
-    expect(fixtures.compare(now)).toEqual(result);
+    expect(await fixtures.compare(now)).toEqual(result);
   });
 
   it.each([
     { validFrom: '2028-03-01T00:00:00.000Z' },
     { validTo: '2029-03-01T00:00:00.000Z' },
     { coverage: 'LIABILITY' },
-  ])('does not compare different coverage or terms %#', (other) => {
-    const quote = jest.fn((window: InsuranceWindow) => ({
+  ])('does not compare different coverage or terms %#', async (other) => {
+    const quote = jest.fn(async (window: InsuranceWindow) => ({
       window: { ...window, ...other },
       offer: { status: 'AVAILABLE', currency: 'IRR', premiumMinor: '1', deductibleMinor: '0' },
     }));
-    const result = new FixtureInsuranceComparison({ quote }).compare(now);
+    const result = await new FixtureInsuranceComparison({ quote }).compare(now);
     expect(quote).toHaveBeenCalledWith(expectedWindow);
     expect(result.offers.sampleA).toEqual(unavailable);
     expect(result.offers.sampleB.status).toBe('AVAILABLE');
   });
 
-  it('never falls back to a price or exposes provider errors when both fail', () => {
+  it('never falls back to a price or exposes provider errors when both fail', async () => {
     const comparison = new FixtureInsuranceComparison(
       {
         quote: () => {
@@ -85,7 +86,7 @@ describe('fixture comparison', () => {
         }),
       },
     );
-    expect(comparison.compare(now)).toEqual({
+    expect(await comparison.compare(now)).toEqual({
       source: 'FIXTURE',
       window: expectedWindow,
       offers: { sampleA: unavailable, sampleB: unavailable },
@@ -129,20 +130,208 @@ function service(
   profile: string | undefined,
   warningDays = 30,
   transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
+  quotes?: FixtureInsuranceComparison,
 ): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
-  return createInsuranceService(
-    {
-      findById: findFirst,
-      client: { asset: { findFirst }, insurancePolicy: { findMany } },
-    } as unknown as AssetRepository,
-    {
-      policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
-        countsForCurrentOwner(row, generation, transfer),
-    } as unknown as AssetService,
-    { EXPIRY_WARNING_DAYS: warningDays, RASTA_PROVINCE_PROFILE: selection },
-  );
+  const repository = {
+    findById: findFirst,
+    client: { asset: { findFirst }, insurancePolicy: { findMany } },
+  } as unknown as AssetRepository;
+  const assets = {
+    policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
+      countsForCurrentOwner(row, generation, transfer),
+  } as unknown as AssetService;
+  if (quotes) return new InsuranceService(repository, assets, warningDays, selection, quotes);
+  return createInsuranceService(repository, assets, {
+    EXPIRY_WARNING_DAYS: warningDays,
+    RASTA_PROVINCE_PROFILE: selection,
+  });
 }
+
+describe('asynchronous local comparisons', () => {
+  const timeoutMs = 100;
+  const replyMs = timeoutMs - 1;
+  const asset = {
+    organizationId: actor.organizationId,
+    status: 'ACTIVE',
+    ownershipGeneration: policy.ownershipGeneration,
+    policies: [policy],
+    transfers: [{ id: 'first' }, { id: 'second' }],
+  };
+  const offer = {
+    status: 'AVAILABLE',
+    currency: 'IRR',
+    premiumMinor: '9007199254740993',
+    deductibleMinor: '0',
+  };
+  const delayed = (window: InsuranceWindow): Promise<unknown> =>
+    new Promise((resolve) => setTimeout(() => resolve({ window, offer }), replyMs));
+
+  function compare(
+    quotes: FixtureInsuranceComparison,
+    policyId?: string,
+    includeOverlap = false,
+    bindOwnership = false,
+  ): Promise<InsuranceQuoteResponse> {
+    const insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY, quotes);
+    return runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, policyId, undefined, includeOverlap, bindOwnership),
+    );
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: new Date('2028-02-28T12:00:00Z') });
+    findFirst.mockReset().mockResolvedValue(asset);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each([0, -1, 1.5, Infinity, 2 ** 31])('rejects invalid timer budget %s', (budget) => {
+    expect(() => new FixtureInsuranceComparison(undefined, undefined, budget)).toThrow(
+      'Invalid quote timeout',
+    );
+  });
+
+  describe.each([
+    { kind: 'sale', policyId: undefined, window: expectedWindow },
+    {
+      kind: 'renewal',
+      policyId: policy.id,
+      window: {
+        ...expectedWindow,
+        validFrom: policy.validTo.toISOString(),
+        validTo: '2029-03-01T00:00:00.000Z',
+      },
+    },
+  ])('$kind', ({ policyId, window }) => {
+    it('starts both providers together and ignores a late matching price', async () => {
+      let finish!: () => void;
+      const slow = jest.fn(
+        (requested: InsuranceWindow) =>
+          new Promise((resolve) => {
+            finish = () => resolve({ window: requested, offer });
+          }),
+      );
+      const good = jest.fn(delayed);
+      const pending = compare(
+        new FixtureInsuranceComparison({ quote: slow }, { quote: good }, timeoutMs),
+        policyId,
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      expect(slow).toHaveBeenCalledWith(window);
+      expect(good).toHaveBeenCalledWith(window);
+      expect(Object.isFrozen(good.mock.calls[0]?.[0])).toBe(true);
+      await jest.advanceTimersByTimeAsync(replyMs);
+      expect(findFirst).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(timeoutMs - replyMs);
+      const result = await pending;
+      const expected = {
+        source: 'FIXTURE',
+        window,
+        offers: { sampleA: unavailable, sampleB: offer },
+      };
+      expect(result).toEqual(expected);
+      for (const sample of ['sampleA', 'sampleB'] as const) {
+        const review = insuranceSimulationBodySchema.safeParse({
+          selection: {
+            kind: 'REVIEWED',
+            sample,
+            window: result.window,
+            offer: result.offers[sample],
+          },
+        });
+        expect(review.success).toBe(sample === 'sampleB');
+      }
+      finish();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result).toEqual(expected);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('keeps the delayed matching offer after a private rejection without waiting out the deadline', async () => {
+      const pending = compare(
+        new FixtureInsuranceComparison(
+          { quote: delayed },
+          {
+            quote: async () => {
+              throw new Error('confidential');
+            },
+          },
+          timeoutMs,
+        ),
+        policyId,
+      );
+      await jest.advanceTimersByTimeAsync(replyMs);
+      await expect(pending).resolves.toEqual({
+        source: 'FIXTURE',
+        window,
+        offers: { sampleA: offer, sampleB: unavailable },
+      });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([null, { ...asset, organizationId: 'ORG_B' }, { ...asset, ownershipGeneration: 4 }])(
+      'withholds both prices after a loss or return of ownership %#',
+      async (changed) => {
+        const pending = compare(new FixtureInsuranceComparison({ quote: delayed }), policyId);
+        const denied = expect(pending).rejects.toMatchObject({ status: 404 });
+        await jest.advanceTimersByTimeAsync(0);
+        findFirst.mockResolvedValue(changed);
+        await jest.advanceTimersByTimeAsync(replyMs);
+        await denied;
+        expect(findFirst).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: { id: assetId, organizationId: actor.organizationId, deletedAt: null },
+          }),
+        );
+      },
+    );
+  });
+
+  it.each([{ status: 'CANCELLED' }, { validTo: new Date('2028-03-02T00:00:00Z') }])(
+    'refuses a renewal if the underlying policy changes mid-comparison %#',
+    async (change) => {
+      findFirst
+        .mockResolvedValueOnce(asset)
+        .mockResolvedValue({ ...asset, policies: [{ ...policy, ...change }] });
+      const pending = compare(new FixtureInsuranceComparison({ quote: delayed }), policy.id);
+      const stale = expect(pending).rejects.toMatchObject({ status: 422 });
+      await jest.advanceTimersByTimeAsync(replyMs);
+      await stale;
+    },
+  );
+
+  it('refuses a changed ownership binding before returning a renewal', async () => {
+    findFirst
+      .mockResolvedValueOnce(asset)
+      .mockResolvedValue({ ...asset, transfers: [{ id: 'first' }, { id: 'changed' }] });
+    const pending = compare(
+      new FixtureInsuranceComparison({ quote: delayed }),
+      policy.id,
+      false,
+      true,
+    );
+    const denied = expect(pending).rejects.toMatchObject({ status: 404 });
+    await jest.advanceTimersByTimeAsync(replyMs);
+    await denied;
+  });
+
+  it('uses the latest overlap warning at disclosure', async () => {
+    findFirst.mockResolvedValueOnce({ ...asset, policies: [] });
+    const pending = compare(new FixtureInsuranceComparison({ quote: delayed }), undefined, true);
+    await jest.advanceTimersByTimeAsync(replyMs);
+    await expect(pending).resolves.toMatchObject({ coverageOverlap: true });
+  });
+
+  it('refuses a stale sale window across UTC midnight', async () => {
+    jest.setSystemTime(now);
+    const pending = compare(new FixtureInsuranceComparison({ quote: delayed }));
+    const stale = expect(pending).rejects.toMatchObject({ status: 422 });
+    await jest.advanceTimersByTimeAsync(replyMs);
+    await stale;
+  });
+});
 
 describe('GET insurance-quotes', () => {
   let app: INestApplication;
@@ -179,7 +368,9 @@ describe('GET insurance-quotes', () => {
     compare.mockClear();
     context = actor;
     insurance = service(enabled);
-    findFirst.mockReset().mockResolvedValue({ organizationId: 'ORG_A', status: 'ACTIVE' });
+    findFirst
+      .mockReset()
+      .mockResolvedValue({ organizationId: 'ORG_A', status: 'ACTIVE', ownershipGeneration: 0 });
   });
 
   afterAll(async () => {
