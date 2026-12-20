@@ -4,10 +4,12 @@ import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
 import { RETURN_LIST_SIDE_LABELS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
-import { callGateway } from '@/server/gateway';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
+import { mintReturnSubmission } from '@/server/return-replay';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
+import { submissionBinding } from '@/server/submission';
 import {
   AUTHORIZED,
   BUYER,
@@ -22,12 +24,18 @@ import {
 } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 
+import { OrderReturns } from '../orders/[id]/OrderReturns';
 import SettlementPage from '../settlements/[id]/page';
 import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
+jest.mock('@/server/return-replay', () => {
+  const actual =
+    jest.requireActual<typeof import('@/server/return-replay')>('@/server/return-replay');
+  return { ...actual, mintReturnSubmission: jest.fn(actual.mintReturnSubmission) };
+});
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -174,6 +182,99 @@ it.each([
   expect(gateway).toHaveBeenCalledTimes(1);
   expect(screen.getByText(/فهرست درخواست‌های بازگشت خوانده نشد/)).toBeInTheDocument();
   expect(document.body.innerHTML).not.toContain('RET_');
+});
+
+describe('return detail links for the two parties to the same order', () => {
+  type Query = Record<string, string | string[] | undefined>;
+
+  function detail(session: WebSession, query: Query): Promise<React.JSX.Element> {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    return ReturnPage({
+      params: Promise.resolve({ id: RETURN_ID }),
+      searchParams: Promise.resolve(query),
+    });
+  }
+
+  async function expectRejected(query: Query): Promise<void> {
+    gateway.mockClear();
+    jest.mocked(callGatewayWrite).mockClear();
+    jest.mocked(mintReturnSubmission).mockClear();
+    await expect(detail(supplier, query)).rejects.toMatchObject({
+      digest: expect.stringContaining(';replace;/returns;'),
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(mintReturnSubmission).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  it.each(['list', 'order'])(
+    'rejects the buyer’s %s link after switching to supplier',
+    async (entry) => {
+      if (entry === 'list') {
+        gateway.mockResolvedValueOnce({
+          data: { items: [REQUESTED], nextCursor: null },
+          correlationId: 'list',
+        });
+        await visit(buyer, { ctx: pageContext(buyer), role: 'BUYER', orderId: ORDER_ID });
+      } else {
+        jest.mocked(currentSession).mockResolvedValue(buyer);
+        render(
+          await OrderReturns({
+            orderId: ORDER_ID,
+            requests: { kind: 'OK', data: { items: [REQUESTED], complete: true } },
+            offered: [],
+            lines: [],
+            notCompleted: false,
+            csrfToken: buyer.csrfToken,
+            binding: submissionBinding(buyer),
+            sessionMaxAgeSeconds: 3600,
+            pageHref: `/orders/${ORDER_ID}`,
+          }),
+        );
+      }
+      const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
+      const url = new URL(anchor.href);
+      expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
+      expect([...url.searchParams]).toEqual([['ctx', pageContext(buyer)]]);
+      cleanup();
+      await expectRejected(Object.fromEntries(url.searchParams));
+    },
+  );
+
+  it.each([
+    { ctx: '' },
+    { ctx: 'invalid' },
+    { ctx: [pageContext(supplier), pageContext(supplier)] },
+  ])('rejects malformed or repeated context before reading a return %#', expectRejected);
+
+  it.each([
+    { session: buyer, query: { ctx: pageContext(buyer) }, command: 'لغو درخواست بازگشت' },
+    { session: buyer, query: {}, command: 'لغو درخواست بازگشت' },
+    { session: supplier, query: { ctx: pageContext(supplier) }, command: 'پذیرفتن بازگشت' },
+    { session: supplier, query: {}, command: 'پذیرفتن بازگشت' },
+  ])(
+    'keeps authorized detail reads and commands in the active organization %#',
+    async ({ session, query, command }) => {
+      jest.mocked(callGatewayWrite).mockClear();
+      for (const data of [REQUESTED, COMPLETED_ORDER, { items: [], nextCursor: null }]) {
+        gateway.mockResolvedValueOnce({ data, correlationId: 'detail' });
+      }
+      show(await detail(session, query));
+      expect(await screen.findByRole('form', { name: command })).toBeInTheDocument();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+        `/v1/returns/${RETURN_ID}`,
+        `/v1/orders/${ORDER_ID}`,
+        `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+      ]);
+      for (const [{ credential }] of gateway.mock.calls) {
+        expect(credentialHeaders(credential)).toEqual({
+          authorization: `Bearer ${session.accessToken}`,
+          'x-organization-id': session.organizationId,
+        });
+      }
+    },
+  );
 });
 
 describe('resolved return to payer settlement', () => {
