@@ -9,6 +9,7 @@ import {
   fetchStock,
   fetchWarehouse,
   fetchWarehouses,
+  readOrderShipments,
   shipmentFilter,
 } from './inventory';
 import type { WebSession } from './session';
@@ -21,9 +22,8 @@ import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('./session-organization', () => {
-  const actual = jest.requireActual<typeof import('./session-organization')>(
-    './session-organization',
-  );
+  const actual =
+    jest.requireActual<typeof import('./session-organization')>('./session-organization');
   return { ...actual, tenantCredential: jest.fn(actual.tenantCredential) };
 });
 
@@ -481,6 +481,68 @@ const TRACKING = {
   events: [],
 };
 
+describe('order shipment routing', () => {
+  const order = {
+    id: 'ORD_01J0000000000000000000000A',
+    buyerOrganizationId: INCOMING.consigneeOrganizationId,
+    supplierOrganizationId: INCOMING.organizationId,
+  };
+  const shipment = {
+    ...INCOMING,
+    id: 'SHP_01J0000000000000000000000A',
+    orderReference: order.id,
+    dispatchedAt: null,
+    deliveredAt: null,
+  };
+  const buyer = order.buyerOrganizationId;
+  const supplier = order.supplierOrganizationId;
+  const third = UNRELATED.consigneeOrganizationId;
+  // The token stays active at the supplier even when the session switches organizations.
+  const accessToken = actingAccessToken(supplier, [], {
+    org_ids: [buyer, supplier, third],
+    org_roles: [`${buyer}:PROCUREMENT_USER`, `${supplier}:OPERATOR`, `${third}:OPERATOR`],
+  });
+
+  it.each([
+    { organizationId: buyer, side: 'consignee' },
+    { organizationId: supplier, side: 'origin' },
+  ])('reads only the pinned party’s $side shipments', async ({ organizationId, side }) => {
+    const session = { ...SESSION, organizationId, accessToken };
+    const { impl, urls } = answering(page([shipment]));
+    const tenants: (string | null)[] = [];
+    const result = await withFetch(
+      (url, init) => {
+        tenants.push(new Headers(init?.headers).get('x-organization-id'));
+        return impl(url, init);
+      },
+      () => readOrderShipments(session, order),
+    );
+    expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/shipments?limit=20&side=${side}`]);
+    expect(tenants).toEqual([organizationId]);
+    expect(result).toMatchObject({
+      complete: true,
+      items: [{ id: shipment.id, status: shipment.status }],
+    });
+  });
+
+  it.each([
+    { reason: 'unrelated organization', organizationId: third, accessToken },
+    { reason: 'no organization', organizationId: null, accessToken },
+    { reason: 'lost membership', organizationId: buyer, accessToken: actingAccessToken(supplier) },
+    {
+      reason: 'buyer without incoming access',
+      organizationId: buyer,
+      accessToken: actingAccessToken(buyer),
+    },
+  ])('makes no upstream read for $reason', async ({ organizationId, accessToken }) => {
+    const { impl, urls } = answering(page([shipment]));
+    const session = { ...SESSION, organizationId, accessToken };
+    expect(await withFetch(impl, () => readOrderShipments(session, order))).toBeNull();
+    expect(tenantCredential).not.toHaveBeenCalled();
+    expect(urls).toEqual([]);
+  });
+});
+
 describe('inventory response binding', () => {
   const withheld = { kind: 'MALFORMED', correlationId: expect.any(String) };
   // Q-113: exercise response binding with a reader allowed on both sides by default.
@@ -725,30 +787,27 @@ describe('inventory response binding', () => {
         org_ids: [WAREHOUSE.organizationId, OTHER_WAREHOUSE.organizationId],
       }),
     ],
-  ])(
-    'makes no inventory request when the pin loses its %s',
-    async (_reason, accessToken) => {
-      const session = { ...SESSION, accessToken };
-      const { impl, urls } = answering(INCOMING);
-      await expect(withFetch(impl, () => fetchWarehouses(session))).rejects.toThrow(
-        UnresolvedSessionOrganization,
-      );
-      expect(tenantCredential).not.toHaveBeenCalled();
-      await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
-        UnresolvedSessionOrganization,
-      );
-      await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
-        UnresolvedSessionOrganization,
-      );
-      await expect(
-        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
-      ).rejects.toThrow(UnresolvedSessionOrganization);
-      await expect(
-        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
-      ).rejects.toThrow(UnresolvedSessionOrganization);
-      expect(urls).toEqual([]);
-    },
-  );
+  ])('makes no inventory request when the pin loses its %s', async (_reason, accessToken) => {
+    const session = { ...SESSION, accessToken };
+    const { impl, urls } = answering(INCOMING);
+    await expect(withFetch(impl, () => fetchWarehouses(session))).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    expect(tenantCredential).not.toHaveBeenCalled();
+    await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    await expect(
+      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
+    ).rejects.toThrow(UnresolvedSessionOrganization);
+    await expect(
+      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
+    ).rejects.toThrow(UnresolvedSessionOrganization);
+    expect(urls).toEqual([]);
+  });
 });
 
 describe('what the service answers instead', () => {

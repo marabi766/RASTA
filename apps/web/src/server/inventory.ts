@@ -541,8 +541,12 @@ export async function readOrderShipments(
   session: WebSession,
   order: ShipmentOrder,
 ): Promise<OrderShipments | null> {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId) return null;
+  const party = sideOf(authority, order);
+  if (!party) return null;
   const { id } = order;
-  const side = session.organizationId === order.buyerOrganizationId ? 'consignee' : 'origin';
+  const side = party === 'BUYER' ? 'consignee' : 'origin';
   const matches = await readOrderShipmentBatch(session, [order], side);
   return matches?.get(id) ?? null;
 }
