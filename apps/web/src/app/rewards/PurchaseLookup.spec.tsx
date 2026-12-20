@@ -11,6 +11,15 @@ const statementAction: (form: FormData, intent: 'statement') => Promise<Purchase
 const lookup = jest.mocked(statementAction);
 const orderId = 'ORD_' + '1'.repeat(26);
 const label = 'صورت‌حساب امتیاز آزمایشی';
+const recheck = 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
+const award = {
+  kind: 'found',
+  totals: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+} as const;
+const compensated = {
+  kind: 'found',
+  totals: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+} as const;
 const csrf = 'test-csrf';
 const submission = 'test-submission';
 
@@ -124,33 +133,22 @@ it('retains the input for retry, separates simulated points and removes stale to
   expect(screen.queryByText('نتیجهٔ جست‌وجوی پیشین')).toBeNull();
 });
 
-it('clears stale totals on failed refresh and shows zero after a full reversal on retry', async () => {
-  lookup
-    .mockResolvedValueOnce({
-      kind: 'found',
-      totals: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
-    })
-    .mockRejectedValueOnce(new Error('statement unavailable'))
-    .mockResolvedValueOnce({
-      kind: 'found',
-      totals: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
-    });
+it('reports a confirmed compensation once and compares replays with the latest success', async () => {
+  lookup.mockResolvedValueOnce(award).mockResolvedValue(compensated);
   const input = openStatement();
-  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۵$/);
-  expect(screen.getByText('اصلاح امتیاز').nextElementSibling).toHaveTextContent(/^۰$/);
-  expect(lookup).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByRole('button', { name: label }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب');
-  expect(lookup).toHaveBeenCalledTimes(2);
-  expect(screen.queryByText('امتیاز خالص')).toBeNull();
-  expect(screen.queryByText('امتیاز اولیه')).toBeNull();
-  expect(screen.queryByText('اصلاح امتیاز')).toBeNull();
-  expect(screen.queryAllByText(/^[۵۰]$/)).toHaveLength(0);
-  expect(input).toHaveValue(orderId);
-  fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
-  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(await screen.findByRole('status')).not.toHaveTextContent('آخرین بررسی موفق');
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('status')).toHaveTextContent(
+    'از آخرین بررسی موفق، ۵ امتیاز آزمایشی بابت اصلاح این سفارش کسر شده است.',
+  );
+  expect(screen.getByText('−۵')).toHaveAttribute('dir', 'ltr');
+  expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('status')).toHaveTextContent('تغییری نکرده‌اند');
+  expect(screen.queryByText(/کسر شده/)).toBeNull();
   expect(screen.getByText('−۵')).toBeVisible();
-  expect(screen.queryByRole('alert')).toBeNull();
+  expect(input).toHaveValue(orderId);
   expect(lookup).toHaveBeenCalledTimes(3);
   for (const [form, intent] of lookup.mock.calls) {
     expectOrderForm(form);
@@ -158,6 +156,111 @@ it('clears stale totals on failed refresh and shows zero after a full reversal o
   }
   expect(window.location.href).not.toContain(orderId);
 });
+
+it('compares exact offsets independently of changes to the award or net points', async () => {
+  lookup
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: {
+        originalPoints: '9007199254740997',
+        compensationPoints: '-9007199254740992',
+        netPoints: '5',
+      },
+    })
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: {
+        originalPoints: '9007199254740998',
+        compensationPoints: '-9007199254740993',
+        netPoints: '5',
+      },
+    })
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: {
+        originalPoints: '9007199254740997',
+        compensationPoints: '-9007199254740993',
+        netPoints: '4',
+      },
+    });
+  openStatement();
+  fireEvent.click(await screen.findByRole('button', { name: recheck }));
+  expect(await screen.findByRole('status')).toHaveTextContent('۱ امتیاز آزمایشی بابت اصلاح');
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('status')).toHaveTextContent('تغییر کرده است');
+  expect(screen.queryByText(/کسر شده/)).toBeNull();
+});
+
+it('clears stale totals on failed refresh and shows zero after a full reversal on retry', async () => {
+  lookup
+    .mockResolvedValueOnce(award)
+    .mockRejectedValueOnce(new Error('statement unavailable'))
+    .mockResolvedValueOnce({ kind: 'unavailable' })
+    .mockResolvedValueOnce(compensated);
+  const input = openStatement();
+  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۵$/);
+  expect(screen.getByText('اصلاح امتیاز').nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(lookup).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب');
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('status')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب');
+  expect(screen.queryByText(/کسر شده|آخرین بررسی موفق/)).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('امتیاز اولیه')).toBeNull();
+  expect(screen.queryByText('اصلاح امتیاز')).toBeNull();
+  expect(screen.queryAllByText(/^[۵۰]$/)).toHaveLength(0);
+  expect(input).toHaveValue(orderId);
+  fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
+  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(screen.getByRole('status')).toHaveTextContent('۵ امتیاز آزمایشی بابت اصلاح');
+  expect(screen.getByText('−۵')).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(4);
+  for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(intent).toBe('statement');
+  }
+  expect(window.location.href).not.toContain(orderId);
+});
+
+it('drops the comparison on order edits even after a failed recheck', async () => {
+  lookup
+    .mockResolvedValueOnce(award)
+    .mockResolvedValueOnce({ kind: 'unavailable' })
+    .mockResolvedValueOnce(compensated);
+  const input = openStatement();
+  fireEvent.click(await screen.findByRole('button', { name: recheck }));
+  expect(await screen.findByRole('alert')).toBeVisible();
+  const otherOrder = 'ORD_' + '2'.repeat(26);
+  fireEvent.change(input, { target: { value: otherOrder } });
+  expect(screen.queryByRole('alert')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  expect(await screen.findByRole('status')).not.toHaveTextContent(/آخرین بررسی موفق|کسر شده/);
+  expect(screen.getByText('−۵')).toBeVisible();
+  expect(lookup.mock.calls[2][0].getAll('orderId')).toEqual([otherOrder]);
+  expect(window.location.href).not.toContain(otherOrder);
+});
+
+it.each(['missing', 'forbidden', 'invalid'] as const)(
+  'forgets prior evidence after %s on recheck',
+  async (kind) => {
+    lookup
+      .mockResolvedValueOnce(award)
+      .mockResolvedValueOnce({ kind })
+      .mockResolvedValueOnce(compensated);
+    openStatement();
+    fireEvent.click(await screen.findByRole('button', { name: recheck }));
+    const retry = await screen.findByRole('button', { name: label });
+    expect(screen.queryByText('امتیاز خالص')).toBeNull();
+    expect(screen.queryByText(/کسر شده/)).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByRole('status')).not.toHaveTextContent(/آخرین بررسی موفق|کسر شده/);
+    expect(screen.getByText('−۵')).toBeVisible();
+  },
+);
 
 it('groups large totals without rounding', async () => {
   lookup.mockResolvedValueOnce({
