@@ -5251,6 +5251,39 @@ it.each([401, 403, 404, 503, 'offline'])(
   },
 );
 
+async function clickRetry(path: string, failure: string, recover: () => void): Promise<string> {
+  const { chromium } = await import('@playwright/test');
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ locale: 'fa-IR' });
+    const url = 'http://portal.test' + path;
+    const requests: string[] = [];
+    await page.route('**/*', async (route) => {
+      const request = route.request();
+      if (!request.isNavigationRequest() || request.url() !== url) return route.abort();
+      requests.push(request.method());
+      const query = Object.fromEntries(new URL(request.url()).searchParams);
+      const html = await render(query);
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<!doctype html><html lang="fa" dir="rtl"><body>${html}</body></html>`,
+      });
+    });
+    await page.goto(url);
+    expect(await page.content()).toContain(failure);
+    gateway.mockClear();
+    recover();
+    await page.getByRole('link', { name: 'تلاش دوباره', exact: true }).click();
+    expect(requests).toEqual(['GET', 'GET']);
+    expect(page.url()).toBe(url);
+    const recovered = await page.content();
+    expect(recovered).not.toContain(failure);
+    return recovered;
+  } finally {
+    await browser.close();
+  }
+}
+
 describe('participation retry after a 503', () => {
   const cursor = rewardId(2);
   const filters = { history: 'purchases', limit: '100', ...grantDates, cursor };
@@ -5282,50 +5315,24 @@ describe('participation retry after a 503', () => {
   // Run with REWARDS_BROWSER_TEST=true in a Chromium-equipped job. Unit CI has no browser.
   if (process.env.REWARDS_BROWSER_TEST === 'true') {
     it.each(['bare', 'filtered'])('click reloads the %s document', async (view) => {
-      const { chromium } = await import('@playwright/test');
-      const browser = await chromium.launch();
-      try {
-        const page = await browser.newPage({ locale: 'fa-IR' });
-        const filtered = view === 'filtered';
-        const path = filtered ? pageHref(member(), '/rewards', filters) : '/rewards';
-        const url = 'http://portal.test' + path;
-        const data = filtered ? statement : { balance, rewards: [grant] };
-        const requests: string[] = [];
-        await page.route('**/*', async (route) => {
-          const request = route.request();
-          if (!request.isNavigationRequest() || request.url() !== url) return route.abort();
-          requests.push(request.method());
-          const query = Object.fromEntries(new URL(request.url()).searchParams);
-          const html = await render(query);
-          await route.fulfill({
-            contentType: 'text/html; charset=utf-8',
-            body: `<!doctype html><html lang="fa" dir="rtl"><body>${html}</body></html>`,
-          });
-        });
-        answer(data, 200, { message: 'private-error' }, 503);
-        await page.goto(url);
-        expect(await page.content()).toContain('دریافت شاخص مشارکت ممکن نشد');
-        gateway.mockClear();
-        answer(data, 200, scored);
-        await page.getByRole('link', { name: 'تلاش دوباره', exact: true }).click();
-        expect(requests).toEqual(['GET', 'GET']);
-        expect(page.url()).toBe(url);
-        const calls = gateway.mock.calls.map(([target]) => String(target));
-        expect(calls.filter((target) => target === rewardsUrl + '/participation')).toHaveLength(1);
-        expect(calls).toContain(
-          filtered
-            ? expandedPurchasesUrl +
-                '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
-                cursor
-            : rewardsUrl,
-        );
-        const recovered = await page.content();
-        expect(recovered).toContain('مجموع مشارکت در این بازه');
-        expect(recovered).toContain(filtered ? '۱٬۲۰۰ امتیاز' : '۱۵ امتیاز');
-        expect(recovered).not.toContain('دریافت شاخص مشارکت ممکن نشد');
-      } finally {
-        await browser.close();
-      }
+      const filtered = view === 'filtered';
+      const path = filtered ? pageHref(member(), '/rewards', filters) : '/rewards';
+      const data = filtered ? statement : { balance, rewards: [grant] };
+      answer(data, 200, { message: 'private-error' }, 503);
+      const recovered = await clickRetry(path, 'دریافت شاخص مشارکت ممکن نشد', () =>
+        answer(data, 200, scored),
+      );
+      const calls = gateway.mock.calls.map(([target]) => String(target));
+      expect(calls.filter((target) => target === rewardsUrl + '/participation')).toHaveLength(1);
+      expect(calls).toContain(
+        filtered
+          ? expandedPurchasesUrl +
+              '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+              cursor
+          : rewardsUrl,
+      );
+      expect(recovered).toContain('مجموع مشارکت در این بازه');
+      expect(recovered).toContain(filtered ? '۱٬۲۰۰ امتیاز' : '۱۵ امتیاز');
     });
   }
 });
@@ -5423,27 +5430,42 @@ it.each([401, 403, 404, 503, 'offline'])('isolates recognition failures (%s)', a
   if (status === 403 || status === 404) expect(html).not.toContain('تلاش دوباره');
 });
 
-it('retries recognition at the current expanded history position', async () => {
-  const session = member();
+describe('recognition retry after a 503', () => {
   const cursor = rewardId(2);
   const history = { limit: '100', cursor };
-  answerRecognition(evaluated, 503);
-  const unavailable = await render({ ...history, ctx: pageContext(session) });
-  expect(unavailable).toContain('دریافت سطح و نشان‌ها ممکن نشد');
-  expect(unavailable).toContain('id="recognition"');
-  const retryHref = unavailable.match(/<a\b[^>]*href="([^"]*)"[^>]*>تلاش دوباره<\/a>/)?.[1];
-  const href = pageHref(session, '/rewards#recognition', history);
-  expect(retryHref?.replaceAll('&amp;', '&')).toBe(href);
+  const failure = 'دریافت سطح و نشان‌ها ممکن نشد';
 
-  gateway.mockClear();
-  answerRecognition(evaluated);
-  const retried = await render(
-    Object.fromEntries(new URL(href, 'https://portal.test').searchParams),
-  );
-  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl + '&cursor=' + cursor);
-  expect(retried).toContain('امتیازهای پیشین');
-  expect(retried).toContain('خبره');
-  expect(retried).toContain('همیار');
-  expect(retried).toContain('پیشگام');
-  expect(retried).not.toContain('تلاش دوباره');
+  it.each(['default', 'expanded'])('links directly to the %s history', async (view) => {
+    const session = member();
+    const params = view === 'expanded' ? history : {};
+    answerRecognition(evaluated, 503);
+    const unavailable = await render({
+      ...params,
+      ctx: pageContext(session),
+      ignored: 'private-input',
+    });
+    expect(unavailable).toContain(failure);
+    expect(unavailable).toContain('id="recognition"');
+    expect(unavailable).not.toContain('private-input');
+    const retryHref = unavailable.match(/<a\b[^>]*href="([^"]*)"[^>]*>تلاش دوباره<\/a>/)?.[1];
+    expect(retryHref?.replaceAll('&amp;', '&')).toBe(pageHref(session, '/rewards', params));
+  });
+
+  if (process.env.REWARDS_BROWSER_TEST === 'true') {
+    it.each(['default', 'expanded'])('click reloads the %s history', async (view) => {
+      const expanded = view === 'expanded';
+      const path = expanded ? pageHref(member(), '/rewards', history) : '/rewards';
+      answerRecognition(evaluated, 503);
+      const recovered = await clickRetry(path, failure, () => answerRecognition(evaluated));
+      const calls = gateway.mock.calls.map(([url]) => String(url));
+      expect(calls.filter((url) => url === rewardsUrl + '/recognition')).toHaveLength(1);
+      expect(calls).toContain(expanded ? expandedUrl + '&cursor=' + cursor : rewardsUrl);
+      if (expanded) expect(recovered).toContain('امتیازهای پیشین');
+      expect(recovered).toContain('۱۵ امتیاز');
+      expect(recovered).toContain('خبره');
+      expect(recovered).toContain('همیار');
+      expect(recovered).toContain('پیشگام');
+      expect(recovered).not.toContain('تلاش دوباره');
+    });
+  }
 });
