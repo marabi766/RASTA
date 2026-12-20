@@ -38,9 +38,11 @@ const messages = {
 export function RewardRuleForm({
   csrf,
   submission,
+  ordersHref = '/rewards/rules',
 }: {
   csrf: string;
   submission: { id: string; replay: string };
+  ordersHref?: string;
 }): React.JSX.Element {
   const [state, setState] = useState<RuleState | { kind: 'RECOVERY_FAILED' }>({ kind: 'IDLE' });
   const [checking, setChecking] = useState(true);
@@ -202,8 +204,8 @@ export function RewardRuleForm({
     return (
       <p role="status">
         ثبت قاعدهٔ غیرفعال تأیید شد.{' '}
-        <a className="underline" href="/rewards/rules#rules">
-          مشاهدهٔ فهرست به‌روز
+        <a className="underline" href={`${ordersHref}#rules`}>
+          مشاهدهٔ همهٔ قواعد تکمیل سفارش
         </a>
       </p>
     );
@@ -298,7 +300,9 @@ export function RewardRuleForm({
             ? SESSION_REFUSAL_MESSAGES[state.reason]
             : expired
               ? messages.EXPIRED
-              : messages[state.kind]}
+              : state.kind === 'REJECTED'
+                ? (state.message ?? messages.REJECTED)
+                : messages[state.kind]}
         </p>
       )}
       {checking && <p role="status">در حال بررسی درخواست پیشین…</p>}

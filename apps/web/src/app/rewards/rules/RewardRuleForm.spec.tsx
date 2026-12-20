@@ -26,6 +26,21 @@ beforeEach(() => {
   jest.mocked(submitRewardRule).mockReset();
 });
 
+it('shows the localized conflict and leaves the rejected draft editable without a pending retry', async () => {
+  const message = 'هم‌پوشانی بازهٔ اعتبار را با قواعد موجود بررسی کنید.';
+  jest.mocked(submitRewardRule).mockResolvedValueOnce({ kind: 'REJECTED', message });
+  render(<RewardRuleForm csrf="csrf" submission={{ id: 'original', replay: 'original-stamp' }} />);
+  const points = screen.getByLabelText('امتیاز هر سفارش');
+  fireEvent.change(points, { target: { value: '۳۷' } });
+  fireEvent.change(screen.getByLabelText(/آغاز اعتبار/), { target: { value: '۱۴۰۵/۰۱/۱۵ ۱۳:۳۰' } });
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' }));
+  expect((await screen.findByRole('alert')).textContent).toBe(message);
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.getByDisplayValue('۳۷')).toBe(points);
+  expect(points.matches(':disabled')).toBe(false);
+  expect(sessionStorage.length).toBe(0);
+});
+
 it('persists before dispatch, restores a completely lost action after reload and waits for explicit retry', async () => {
   let savedAtDispatch: string | null = null;
   const submit = jest
@@ -51,7 +66,14 @@ it('persists before dispatch, restores a completely lost action after reload and
   expect(sessionStorage.length).toBe(1);
   first.unmount();
 
-  render(<RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'fresh-stamp' }} />);
+  const ordersHref = '/rewards/rules?trigger=ORDER_COMPLETED';
+  render(
+    <RewardRuleForm
+      csrf="csrf"
+      submission={{ id: 'fresh', replay: 'fresh-stamp' }}
+      ordersHref={ordersHref}
+    />,
+  );
   const retry = await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
   expect(submitRewardRuleReview).toHaveBeenLastCalledWith(expect.any(FormData), review.token);
   expect(submit).toHaveBeenCalledTimes(1);
@@ -65,6 +87,9 @@ it('persists before dispatch, restores a completely lost action after reload and
   }
   fireEvent.click(retry);
   await screen.findByRole('status');
+  expect(
+    screen.getByRole('link', { name: 'مشاهدهٔ همهٔ قواعد تکمیل سفارش' }).getAttribute('href'),
+  ).toBe(ordersHref + '#rules');
   expect(submit).toHaveBeenCalledTimes(2);
   expect(submit.mock.calls[1]?.[0]).toEqual({
     kind: 'UNCONFIRMED',

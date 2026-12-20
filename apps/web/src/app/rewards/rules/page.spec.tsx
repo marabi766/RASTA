@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { revalidatePath } from 'next/cache';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as credentials from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
@@ -17,6 +18,7 @@ import { mintSubmissionId } from '@/server/submission';
 import { submitRewardRule, submitRewardRuleReview } from './actions';
 import RewardRulesPage from './page';
 
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
   missingSessionReason: async () => 'NO_SESSION',
@@ -75,6 +77,7 @@ function member(
 }
 
 beforeEach(() => {
+  jest.mocked(revalidatePath).mockClear();
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
   jest.mocked(currentSession).mockReset().mockResolvedValue(member());
   for (const read of [grants, versions, recognition])
@@ -1250,6 +1253,72 @@ describe('inactive order rule creation', () => {
     expect(gateway).not.toHaveBeenCalled();
   });
 
+  it('refreshes the tenant list from the gateway after a confirmed order rule', async () => {
+    const form = await drawnForm();
+    const items: (typeof receipt)[] = [];
+    gateway.mockImplementation(async (url, init) => {
+      if (String(url) !== rulesUrl) return Response.json({ items: [] });
+      if (init.method === 'GET') return Response.json({ items, orderRuleCreationAvailable: true });
+      const rule = { ...receipt, ...JSON.parse(String(init.body)) };
+      items.push(rule);
+      return Response.json(rule, { status: 201 });
+    });
+
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'CREATED' });
+    expect(items).toStrictEqual([receipt]);
+    expect(revalidatePath).toHaveBeenCalledTimes(1);
+    expect(revalidatePath).toHaveBeenCalledWith('/rewards/rules');
+    const html = await render({ trigger: 'ORDER_COMPLETED' });
+    expect(html).toMatch(
+      /تکمیل سفارش<\/h3>.*ویژهٔ این سازمان.*غیرفعال.*۳۷ امتیاز.*هفتگی ۵۰۰ امتیاز/su,
+    );
+    expect(html).not.toContain(receipt.id);
+    expect(
+      gateway.mock.calls.filter(([url]) => String(url) === rulesUrl).map(([, init]) => init.method),
+    ).toEqual(['GET', 'POST', 'GET']);
+  });
+
+  it.each([
+    [409, 'CONFLICT', 'هم‌پوشانی'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'ضوابط پاداش'],
+  ] as const)(
+    'shows a safe %i service refusal when the submitted period overlaps',
+    async (status, code, advice) => {
+      const form = await drawnForm();
+      gateway
+        .mockResolvedValueOnce(
+          Response.json({ items: [receipt], orderRuleCreationAvailable: true }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ code, message: 'private rule detail ORG-B' }, { status }),
+        );
+      const result = await submitRewardRule({ kind: 'IDLE' }, form);
+      expect(result).toEqual({ kind: 'REJECTED', message: expect.stringContaining(advice) });
+      expect(JSON.stringify(result)).not.toMatch(/private|ORG-B/);
+      expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'POST']);
+      expect(JSON.parse(String(gateway.mock.calls[1]?.[1].body))).toStrictEqual(request);
+      expect(revalidatePath).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a pending idempotent write unconfirmed on conflict with Retry-After', async () => {
+    const form = await drawnForm();
+    gateway
+      .mockResolvedValueOnce(availableRules())
+      .mockResolvedValueOnce(
+        Response.json(
+          { code: 'CONFLICT', message: 'pending' },
+          { status: 409, headers: { 'Retry-After': '1' } },
+        ),
+      );
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get('submission'),
+      correlationId: expect.any(String),
+    });
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
   it('replays a lost receipt for exactly one inactive tenant rule with no credit or grant', async () => {
     const form = await drawnForm();
     const stored = new Map<string, typeof receipt>();
@@ -1450,6 +1519,7 @@ describe('inactive order rule creation', () => {
       reason: 'NO_SESSION',
     });
     expect(gateway).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
     await jest.isolateModulesAsync(async () => {
       const { submitRewardRule: disabled } = await import('./actions');
@@ -1478,5 +1548,6 @@ describe('inactive order rule creation', () => {
       submissionId: form.get('submission'),
       correlationId: expect.any(String),
     });
+    expect(revalidatePath).not.toHaveBeenCalled();
   });
 });

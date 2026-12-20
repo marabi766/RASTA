@@ -344,6 +344,7 @@ export default async function RewardRulesPage({
   const validSelection = preview !== null && compareAt !== null;
   const times = validSelection ? { asOf: preview?.local, compareAt: compareAt?.local } : {};
   const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger, ...times });
+  const allOrdersHref = pageHref(session, rulesPath, { trigger: orderTrigger });
   const effectiveHref = pageHref(session, rulesPath, {
     trigger: orderTrigger,
     validity: 'EFFECTIVE',
@@ -482,7 +483,7 @@ export default async function RewardRulesPage({
               context={pageContext(session)}
               preview={preview}
               compareAt={compareAt}
-              resetHref={pageHref(session, rulesPath, { trigger: orderTrigger })}
+              resetHref={allOrdersHref}
             />
           )}
           {second !== undefined && visible.length > 0 && (
@@ -569,6 +570,7 @@ export default async function RewardRulesPage({
           >
             <RewardRuleForm
               key={submissionBinding(session).session}
+              ordersHref={allOrdersHref}
               csrf={session.csrfToken}
               submission={creation.submission}
             />

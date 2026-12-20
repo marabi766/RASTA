@@ -214,7 +214,8 @@ const input = z.strictObject({
 });
 
 export type RuleOutcome =
-  | { kind: CreationBlocked | 'CREATED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED' }
+  | { kind: CreationBlocked | 'CREATED' | 'REFUSED' | 'EXPIRED' | 'INVALID' }
+  | { kind: 'REJECTED'; message?: string }
   | { kind: 'UNCONFIRMED'; correlationId: string; submissionId: string };
 
 function checkRuleRequest(session: WebSession, form: FormData) {
@@ -337,7 +338,16 @@ export async function createInactiveOrderRule(
     body,
     submissionId,
     replayDeadline: terms.deadline,
-    mapping: { paths: {} },
+    mapping: {
+      paths: {},
+      byCode: {
+        // A conflict alone does not establish which rule or dates caused it.
+        CONFLICT:
+          'ثبت قاعده به دلیل تعارض رد شد. هم‌پوشانی بازهٔ اعتبار را با قواعد موجود بررسی کنید.',
+        BUSINESS_RULE_VIOLATION:
+          'قاعده با ضوابط پاداش سازگار نیست. بازهٔ اعتبار و مقادیر امتیاز را بررسی کنید.',
+      },
+    },
     schema: z.object({
       id: z.string().regex(/^RWR_[0-9A-HJKMNP-TV-Z]{26}$/),
       organizationId: z.literal(body.organizationId),
@@ -359,5 +369,7 @@ export async function createInactiveOrderRule(
   if (result.kind === 'CREATED') return { kind: 'CREATED' };
   if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS')
     return { kind: 'UNCONFIRMED', correlationId: result.correlationId, submissionId };
+  if (result.kind === 'INVALID' && result.message)
+    return { kind: 'REJECTED', message: result.message };
   return { kind: 'REJECTED' };
 }
