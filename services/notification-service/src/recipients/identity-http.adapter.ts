@@ -126,6 +126,10 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
           // Verify both filters before a row can claim a user's address or
           // count toward the limit, even if identity ignored the query.
           if (user.status !== 'ACTIVE' || !user.roles.includes(role)) continue;
+          if (query.matchesUser) {
+            if (!query.matchesUser(user.id, user.roles)) continue;
+            return { recipients: [{ userId: user.id, role, email: null }], truncated: false };
+          }
           if (merged.has(user.id)) continue;
           if (merged.size >= query.limit)
             return { recipients: [...merged.values()], truncated: true };

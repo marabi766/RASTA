@@ -21,6 +21,7 @@ import {
   type ReturnResolvedPayload,
   TRANSACTION_TEXT_BOUNDS,
   ULID_REGEX,
+  userIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
@@ -104,6 +105,12 @@ export interface NotificationRule<TPayload = unknown> {
   organizationId(payload: TPayload): string;
   readonly subjectType: string;
   subjectId(payload: TPayload): string;
+  /** Personal notices bind the intended reader to the opaque inbox subject. */
+  matchesRecipient?(
+    intent: { organizationId: string; sourcePartitionKey: string; subjectId: string },
+    userId: string,
+    roles: readonly string[],
+  ): boolean;
   /**
    * The coarse time bucket the dedupe key closes over (ADR § 3). Two events
    * with the same subject and the same bucket are one notification.
@@ -1087,6 +1094,60 @@ const reconciliationResolvedPayload = simulatedPaymentPayload
     { path: ['resolution'] },
   );
 
+const rewardGrantedPayload = z.object({
+  organizationId: organizationIdSchema,
+  rewardId: prefixedIdSchema(ID_PREFIXES.reward),
+  userId: userIdSchema,
+});
+
+function rewardSubject(organizationId: string, rewardId: string, userId: string): string {
+  return createHash('sha256').update([organizationId, rewardId, userId].join('|')).digest('hex');
+}
+
+export const REWARD_GRANTED_RULE: NotificationRule<z.infer<typeof rewardGrantedPayload>> = {
+  ruleKey: 'reward.granted',
+  eventName: 'REWARD_GRANTED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.economic,
+  subjectProducer: 'economic-service',
+  payloadSchema: rewardGrantedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  subjectType: 'Reward',
+  sourceIdentity: ({ rewardId }) => ({
+    aggregateId: rewardId,
+    streamKey: rewardId,
+    requireSequence: true,
+  }),
+  subjectId: ({ organizationId, rewardId, userId }) =>
+    rewardSubject(organizationId, rewardId, userId),
+  matchesRecipient: ({ organizationId, sourcePartitionKey, subjectId }, userId, roles) =>
+    !roles.includes('AUDITOR') &&
+    rewardSubject(organizationId, sourcePartitionKey, userId) === subjectId,
+  dedupeBucket: () => 'granted',
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'FINANCE',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: [
+    'DRIVER',
+    'OPERATOR',
+    'FLEET_MANAGER',
+    'ORGANIZATION_ADMIN',
+    'UNION_ADMIN',
+    'SYSTEM_ADMIN',
+  ],
+  template: {
+    version: TEMPLATE_CATALOGUE_VERSION,
+    key: 'reward.granted.in-app',
+    requiredVariables: [],
+    actionPath: '/rewards',
+    title: 'پاداش تازه‌ای برای شما ثبت شد',
+    body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
+  },
+};
+
 // No amount, wallet id, operator or provider diagnostics in context or links.
 const paymentScope = {
   organizationId: (payload: z.infer<typeof simulatedPaymentPayload>): string =>
@@ -1326,6 +1387,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE.eventName,
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
+  [REWARD_GRANTED_RULE.eventName, REWARD_GRANTED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
@@ -1355,7 +1417,10 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
       ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
-        (financeEnabled && rule.category === 'FINANCE') ||
+        (rule.category === 'FINANCE' &&
+          (event === REWARD_GRANTED_RULE.eventName
+            ? profile.modules.includes('rewards')
+            : financeEnabled)) ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
           event === INSURANCE_EXPIRED_RULE.eventName ||
           rule.category === 'CLAIMS') &&

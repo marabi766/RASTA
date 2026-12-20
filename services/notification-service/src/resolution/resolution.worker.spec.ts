@@ -13,6 +13,7 @@ import {
 } from '../recipients/recipient.port';
 import { IdentityHttpRecipientAdapter } from '../recipients/identity-http.adapter';
 import type { ScrubbedLogger } from '../logging/scrub';
+import { REWARD_GRANTED_RULE } from '../rules/rules';
 import { ResolutionWorker, type ResolutionWorkerOptions } from './resolution.worker';
 
 const options: ResolutionWorkerOptions = {
@@ -160,6 +161,58 @@ async function counter(name: string, labels: Record<string, string>): Promise<nu
 }
 
 describe('ResolutionWorker', () => {
+  it('dispatches only to the grant owner once even if the directory returns extra users and roles', async () => {
+    const payload = {
+      organizationId: 'ORG-ONE',
+      userId: 'USR-ONE',
+      rewardId: 'RWD_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    };
+    const grant = intent({
+      organizationId: payload.organizationId,
+      ruleKey: REWARD_GRANTED_RULE.ruleKey,
+      subjectId: REWARD_GRANTED_RULE.subjectId(payload),
+      sourcePartitionKey: payload.rewardId,
+      contextData: {},
+    });
+    const repo = fakeRepository([grant]);
+    const owner = { userId: payload.userId, role: 'DRIVER', email: 'private@example.test' };
+    const recipients = port(async () => ({
+      recipients: [
+        { ...owner, userId: 'USR-TWO', role: 'ORGANIZATION_ADMIN' },
+        owner,
+        { ...owner, role: 'OPERATOR' },
+      ],
+      truncated: false,
+    }));
+    await new ResolutionWorker(repo.repository, recipients, options, silent()).tick();
+    expect(recipients.queries[0]).toMatchObject({
+      organizationId: payload.organizationId,
+      fresh: true,
+      matchesUser: expect.any(Function),
+    });
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: [{ ...owner, email: null }],
+        rendered: {
+          actionPath: '/rewards',
+          title: 'پاداش تازه‌ای برای شما ثبت شد',
+          body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
+        },
+        rule: { requiresScopedOptIn: true },
+        emailTemplate: null,
+      },
+    ]);
+
+    const revoked = fakeRepository([grant]);
+    const others = port(async () => ({
+      recipients: [{ ...owner, userId: 'USR-TWO' }],
+      truncated: false,
+    }));
+    await new ResolutionWorker(revoked.repository, others, options, silent()).tick();
+    expect(revoked.dispatched).toHaveLength(0);
+    expect(revoked.suppressed).toEqual([{ id: grant.id, reason: 'NO_ELIGIBLE_RECIPIENT' }]);
+  });
+
   it('dispatches one in-app delivery per resolved recipient, inside the intent tenant context', async () => {
     const repo = fakeRepository([intent()]);
     const recipients = port(async () => ({

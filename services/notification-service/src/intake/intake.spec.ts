@@ -1,10 +1,69 @@
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
+import { rewardGranted } from '../../test/reward-granted';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
 const delivery = Object.freeze({ topic: 'rasta.insurance.v1', partition: 0 });
+
+describe('reward grant intake', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
+  );
+  const event = rewardGranted('ORG-ONE', 'USR-ONE');
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+
+  it('keeps one opaque subject on replay without retaining grant details', () => {
+    const first = decideIntake(event, source, rules);
+    const replay = decideIntake(
+      { ...event, eventId: ulid() },
+      { ...source, topic: source.topic + '.retry' },
+      rules,
+    );
+    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT')
+      throw new Error('expected grant intents');
+    expect(first.intent).toMatchObject({
+      ruleKey: 'reward.granted',
+      sourcePartitionKey: event.aggregateId,
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      dedupeKey: replay.intent.dedupeKey,
+    });
+    expect(first.intent.contextData).toEqual({});
+    expect(first.rule.matchesRecipient?.(first.intent, 'USR-ONE', ['DRIVER'])).toBe(true);
+    expect(first.rule.matchesRecipient?.(first.intent, 'USR-TWO', ['DRIVER'])).toBe(false);
+    expect(first.rule.matchesRecipient?.(first.intent, 'USR-ONE', ['DRIVER', 'AUDITOR'])).toBe(
+      false,
+    );
+    expect(
+      first.rule.matchesRecipient?.({ ...first.intent, organizationId: 'ORG-TWO' }, 'USR-ONE', [
+        'DRIVER',
+      ]),
+    ).toBe(false);
+  });
+
+  it.each([
+    { tenantId: 'ORG-TWO' },
+    { producer: 'other-service' },
+    { aggregateType: 'PaymentIntent' },
+    { aggregateId: 'RWD_' + ulid() },
+    { streamKey: 'RWD_' + ulid() },
+    { streamSeq: undefined },
+    { eventVersion: 2 },
+    { payload: { ...event.payload, userId: 'invalid' } },
+    { payload: { ...event.payload, userId: undefined } },
+  ])('refuses invalid grant identity or origin %#', (overrides) => {
+    expect(() => decideIntake({ ...event, ...overrides }, source, rules)).toThrow(PoisonEventError);
+  });
+
+  it('rejects a foreign topic and ignores grants for parts-only deployments', () => {
+    expect(() => decideIntake(event, delivery, rules)).toThrow(PoisonEventError);
+    const parts = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    expect(decideIntake(event, source, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
 
 function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
   return {

@@ -51,6 +51,39 @@ const query = {
 };
 
 describe('IdentityHttpRecipientAdapter', () => {
+  it('selects only the active personal recipient before limiting the list and drops email', async () => {
+    const roles = ['FLEET_MANAGER'];
+    const { fetch } = fakeFetch(() =>
+      jsonResponse({
+        items: [
+          user('USR_1', roles),
+          user('USR_2', roles),
+          user('USR_3', roles, 'SUSPENDED'),
+          user('USR_4', roles),
+        ],
+        hasMore: false,
+        nextCursor: null,
+      }),
+    );
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test:3101', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+    for (const id of ['USR_3', 'USR_4']) {
+      const result = await adapter.resolve({
+        ...query,
+        roles,
+        limit: 1,
+        matchesUser: (candidate) => candidate === id,
+      });
+      expect(result).toEqual({
+        recipients: id === 'USR_3' ? [] : [{ userId: id, role: 'FLEET_MANAGER', email: null }],
+        truncated: false,
+      });
+    }
+  });
+
   it('calls GET /v1/users per role with a SERVICE token minted for identity and the organization', async () => {
     const { fetch, calls } = fakeFetch((url) =>
       jsonResponse({

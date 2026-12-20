@@ -14,12 +14,14 @@ import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
 import { claimNotices } from './insurance-claim-opened';
+import { rewardGranted } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
   asUser,
   cleanup,
+  deliver,
   brokers,
   DEDUPE_RETENTION_DAYS,
   insuranceExpiring,
@@ -107,7 +109,7 @@ describeWithKafka('event flow over Kafka', () => {
 
   beforeAll(async () => {
     const rules = rulesForProfile(
-      parseProvinceProfile({ provinceId: 'example', modules: ['insurance', 'parts'] }),
+      parseProvinceProfile({ provinceId: 'example', modules: ['insurance', 'parts', 'rewards'] }),
     );
     w = wire(silentLogger, {}, rules);
     await w.prisma.onModuleInit();
@@ -189,6 +191,23 @@ describeWithKafka('event flow over Kafka', () => {
     await w.prisma.stop();
   }, 120_000);
 
+  async function optIntoRewards(organizationId: string, userId: string): Promise<void> {
+    await runUnscoped('seed scoped in-app reward consent', () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id: 'NPF_' + ulid(),
+          organizationId,
+          userId,
+          scope: 'RULE',
+          scopeKey: 'reward.granted',
+          channel: 'IN_APP',
+          enabled: true,
+          updatedBy: userId,
+        },
+      }),
+    );
+  }
+
   async function financeAdmins(organizationId: string): Promise<{ user: string; muted: string }> {
     const user = newUserId();
     const muted = newUserId();
@@ -231,6 +250,132 @@ describeWithKafka('event flow over Kafka', () => {
       250,
     );
   }
+
+  it(
+    'delivers one private reward notice after broker replay and hides it when rewards are disabled',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      organizations.push(organizationId);
+      const userId = newUserId();
+      const other = newUserId();
+      const event = rewardGranted(organizationId, userId);
+      w.recipients.answers.set(organizationId, [
+        { userId: other, role: 'ORGANIZATION_ADMIN' },
+        { userId, role: 'DRIVER' },
+      ]);
+      await optIntoRewards(organizationId, userId);
+      await optIntoRewards(organizationId, other);
+
+      const parts = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+      );
+      const disabled = wire(silentLogger, {}, parts, w.prisma);
+      await expect(deliver(disabled, event, SOURCE_TOPICS.economic)).resolves.toBe('SKIPPED');
+      expect((await rowsFor(w.prisma, organizationId)).intents).toHaveLength(0);
+
+      await publish(SOURCE_TOPICS.economic, event);
+      await waitFor(
+        'grant intent',
+        intentFor(event.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await disabled.worker.tick();
+      expect((await rowsFor(w.prisma, organizationId)).intents).toMatchObject([
+        { status: 'PENDING' },
+      ]);
+      await w.worker.tick();
+      await replayAndWait(SOURCE_TOPICS.economic, organizationId, event);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(1);
+      expect(rows.intents[0]?.contextData).toEqual({});
+      expect(rows.resolutions).toMatchObject([{ userId, emailSnapshot: null }]);
+      expect(rows.deliveries).toMatchObject([{ userId, status: 'SENT', attemptCount: 1 }]);
+      expect(rows.emailDeliveries).toMatchObject([
+        { userId, status: 'SUPPRESSED', attemptCount: 0 },
+      ]);
+      expect(rows.inApp).toMatchObject([{ organizationId, userId }]);
+      const page = await asUser(organizationId, userId, () => inbox.list({ limit: 2 }));
+      expect(page.items).toMatchObject([
+        {
+          ruleKey: 'reward.granted',
+          actionPath: '/rewards',
+          subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+          title: 'پاداش تازه‌ای برای شما ثبت شد',
+          body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
+        },
+      ]);
+      expectNotDisclosed(
+        page,
+        [userId, event.aggregateId, /\b98765\b/, /\b45678901\b/, 'IRR', 'private-reference'],
+        { input: event.payload },
+      );
+      const publisher = new EventPublisher({ SERVICE_VERSION: '0.1.0' } as NotificationEnv);
+      const disabledInbox = new NotificationApiService(
+        new InAppRepository(w.prisma, publisher, parts),
+        silentLogger,
+        parts,
+      );
+      for (const [tenant, actor, api] of [
+        [organizationId, other, inbox],
+        [organization(), userId, inbox],
+        [organizationId, userId, disabledInbox],
+      ] as const) {
+        await asUser(tenant, actor, async () => {
+          expect((await api.list({ limit: 2 })).items).toHaveLength(0);
+          await expect(api.get(page.items[0]!.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        });
+      }
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it.each(['revoked', 'foreign', 'no consent'])(
+    'suppresses a broker grant for an ineligible recipient (%s)',
+    async (scenario) => {
+      const organizationId = 'ORG_' + ulid();
+      organizations.push(organizationId);
+      const userId = newUserId();
+      const event = rewardGranted(organizationId, userId);
+      const other = { userId: newUserId(), role: 'DRIVER' };
+      const owner = { userId, role: 'DRIVER' };
+      await optIntoRewards(organizationId, other.userId);
+      const membershipTenant = scenario === 'foreign' ? organization() : organizationId;
+      if (scenario !== 'no consent') await optIntoRewards(membershipTenant, userId);
+      w.recipients.answers.set(organizationId, [other]);
+      w.recipients.answers.set(membershipTenant, [
+        owner,
+        ...(membershipTenant === organizationId ? [other] : []),
+      ]);
+      await publish(SOURCE_TOPICS.economic, event);
+      await waitFor(
+        'grant awaiting eligibility',
+        intentFor(event.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      if (scenario === 'revoked') w.recipients.answers.set(organizationId, [other]);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(w.recipients.queries).toContainEqual(
+        expect.objectContaining({ organizationId, fresh: true }),
+      );
+      expect(rows.inApp).toHaveLength(0);
+      if (scenario === 'no consent') {
+        expect(rows.deliveries).toMatchObject([
+          { userId, status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT' },
+        ]);
+      } else {
+        expect(rows.intents).toMatchObject([
+          { status: 'SUPPRESSED', terminalReason: 'NO_ELIGIBLE_RECIPIENT' },
+        ]);
+        expect(rows.resolutions).toHaveLength(0);
+        expect(rows.deliveries).toHaveLength(0);
+      }
+    },
+    DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
 
   it(
     'keeps a reconciled simulated top-up visible once only to the opted-in administrator after replay',
