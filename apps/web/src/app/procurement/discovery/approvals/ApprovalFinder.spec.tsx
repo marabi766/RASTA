@@ -1,13 +1,16 @@
 /** @jest-environment jsdom */
 import { fireEvent, render, screen } from '@testing-library/react';
 import { readApproverInbox } from '@/server/rfq-approver-inbox';
+import { submitNextMatch, type MatchResult } from './actions';
 import ApprovalsPage from './page';
 
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/ui', () => ({ ...jest.requireActual('@/ui'), TopBar: () => null }));
-jest.mock('./actions', () => ({ submitReview: jest.fn() }));
-jest.mock('@/server/current-session', () => ({ currentSession: async () => ({}) }));
+jest.mock('./actions', () => ({ submitReview: jest.fn(), submitNextMatch: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: async () => ({ csrfToken: 'csrf' }),
+}));
 jest.mock('@/server/rfq-capability', () => ({ rfqEnabled: () => true }));
 jest.mock('@/server/session-organization', () => ({
   actingScope: () => 'scope',
@@ -108,4 +111,90 @@ it('keeps navigation independent of empty results and resets filters on each pag
   expect(back).toBe(first);
   rerender(await page(back!));
   expect(refreshLinks()).toEqual(rows.map(({ refreshHref }) => refreshHref));
+});
+
+const find = jest.mocked(submitNextMatch);
+beforeEach(() => {
+  find.mockReset();
+});
+
+const match: MatchResult = {
+  kind: 'FOUND',
+  nextHref: null,
+  matches: [
+    {
+      buyerId: 'ORG-TARGET',
+      rfqId: 'RFQ_77',
+      approvalId: 'POA_TEST',
+      refreshHref: inbox + '?refresh=sealed&ctx=scope',
+    },
+  ],
+};
+
+it('searches only on click from an empty filtered page and keeps normalized criteria out of links', async () => {
+  render(await page(first));
+  const before = window.location.href;
+  expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+  fireEvent.change(screen.getByRole('searchbox', { name: /خریدار/ }), {
+    target: { value: ' target ' },
+  });
+  fireEvent.change(screen.getByRole('searchbox', { name: /استعلام/ }), {
+    target: { value: 'rfq_۷۷' },
+  });
+  expect(refreshLinks()).toEqual([]);
+  expect(find).not.toHaveBeenCalled();
+  find
+    .mockResolvedValueOnce({ kind: 'MORE', nextHref: next + '2' })
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(match);
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/در این سه صفحه/);
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  fireEvent.click(await screen.findByText('تلاش دوباره'));
+  const detail = await screen.findByRole('link', { name: /مشاهدهٔ درخواست/ });
+  expect(detail.getAttribute('href')).toBe(inbox + '?refresh=sealed&ctx=scope');
+  expect(find.mock.calls.map(([form]) => Object.fromEntries(form))).toEqual(
+    [next, next + '2', next + '2'].map((href) => ({
+      buyer: 'TARGET',
+      rfq: 'RFQ_77',
+      csrf: 'csrf',
+      href,
+    })),
+  );
+  expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+  expect(window.location.href).toBe(before);
+  for (const link of screen.getAllByRole('link'))
+    expect(link.getAttribute('href')).not.toMatch(/target|rfq_/i);
+  fireEvent.click(screen.getByText('پاک کردن فیلترها'));
+  expect(screen.queryByText('ORG-TARGET')).toBeNull();
+});
+
+it('allows retry after temporary session loss and stops at the end of the inbox', async () => {
+  render(await page(first));
+  fireEvent.change(screen.getByRole('searchbox', { name: /استعلام/ }), {
+    target: { value: '۷۷' },
+  });
+  find
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'END' });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  fireEvent.click(await screen.findByText('تلاش دوباره'));
+  await screen.findByText(/تا پایان کارتابل/);
+  expect(find.mock.calls.map(([form]) => form.get('href'))).toEqual([next, next]);
+  expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+  expect(screen.queryByText('تلاش دوباره')).toBeNull();
+});
+
+it('discards late matches after editing and stops on expired scope', async () => {
+  render(await page(first));
+  const buyer = screen.getByRole('searchbox', { name: /خریدار/ });
+  fireEvent.change(buyer, { target: { value: 'target' } });
+  find.mockResolvedValueOnce(match).mockResolvedValueOnce({ kind: 'EXPIRED' });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  fireEvent.change(buyer, { target: { value: 'other' } });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/کارتابل را دوباره باز کنید/);
+  expect(screen.queryByText('ORG-TARGET')).toBeNull();
+  expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+  expect(screen.queryByText('تلاش دوباره')).toBeNull();
 });

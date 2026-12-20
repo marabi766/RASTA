@@ -160,7 +160,12 @@ export default async function ApprovalsPage({
             {context.params.refresh !== undefined ? (
               steps.map(({ card }) => card)
             ) : steps.length > 0 ? (
-              <ApprovalFinder key={String(context.params.cursor ?? 'first')} steps={steps} />
+              <ApprovalFinder
+                key={String(context.params.cursor ?? 'first')}
+                steps={steps}
+                csrf={session.csrfToken}
+                nextHref={result.nextHref}
+              />
             ) : null}
             <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
               {!result.first && (
