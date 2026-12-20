@@ -25,6 +25,7 @@ import {
 import { actingAccessToken } from '@/test/session-token';
 
 import { OrderReturns } from '../orders/[id]/OrderReturns';
+import OrderPage from '../orders/[id]/page';
 import SettlementPage from '../settlements/[id]/page';
 import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
@@ -64,6 +65,7 @@ const second = {
   orderId: 'ORD_01J0000000000000000000000D',
 };
 const gateway = jest.mocked(callGateway);
+const allForOrder = 'همهٔ درخواست‌های بازگشت این سفارش';
 
 async function visit(
   session: WebSession,
@@ -194,6 +196,129 @@ describe('return detail links for the two parties to the same order', () => {
       searchParams: Promise.resolve(query),
     });
   }
+
+  const parties = [
+    { session: buyer, role: 'BUYER', switched: supplier, other: 'SUPPLIER' },
+    { session: supplier, role: 'SUPPLIER', switched: buyer, other: 'BUYER' },
+  ];
+
+  async function openDetail(session: WebSession, other: string): Promise<void> {
+    for (const data of [REQUESTED, COMPLETED_ORDER, { items: [], nextCursor: null }]) {
+      gateway.mockResolvedValueOnce({ data, correlationId: 'detail' });
+    }
+    show(
+      await detail(session, {
+        ctx: pageContext(session),
+        role: other,
+        orderId: second.orderId,
+        status: 'REQUESTED',
+        cursor: second.id,
+        lookup: 'private-value',
+      }),
+    );
+  }
+
+  it.each(parties)(
+    'opens all states for only the verified order as $role',
+    async ({ session, role, other }) => {
+      await openDetail(session, other);
+      const filters = link(allForOrder);
+      expect(filters).toEqual({ role, orderId: ORDER_ID, ctx: pageContext(session) });
+      const sibling = { ...AUTHORIZED, id: 'RET_' + 'E'.repeat(26) };
+      gateway.mockResolvedValueOnce({
+        data: {
+          items: [{ ...REQUESTED, requestedBy: 'private-actor' }, sibling],
+          nextCursor: null,
+        },
+        correlationId: 'siblings',
+      });
+      await visit(session, filters);
+      expect(gateway).toHaveBeenCalledTimes(4);
+      const [{ path, credential }] = gateway.mock.calls[3];
+      expect(path).toBe(`/v1/returns?role=${role}&limit=20&orderId=${ORDER_ID}`);
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': session.organizationId,
+      });
+      const rows = screen.getAllByRole('listitem');
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toHaveTextContent(RETURN_ID);
+      expect(rows[0]).toHaveTextContent('در انتظار تصمیم تأمین‌کننده');
+      expect(rows[1]).toHaveTextContent(sibling.id);
+      expect(rows[1]).toHaveTextContent('پذیرفته‌شده، در انتظار ارسال کالا');
+      expect(document.body.innerHTML).not.toContain('private-actor');
+
+      gateway.mockResolvedValueOnce({
+        data: { items: [REQUESTED, second], nextCursor: null },
+        correlationId: 'unrelated',
+      });
+      await visit(session, filters);
+      expect(screen.getByText(/فهرست درخواست‌های بازگشت خوانده نشد/)).toBeInTheDocument();
+      expect(document.body.innerHTML).not.toContain('RET_');
+    },
+  );
+
+  it.each(parties)(
+    'rejects both $role links after switching organizations',
+    async ({ session, switched, role, other }) => {
+      await openDetail(session, other);
+      const order = new URL(screen.getByRole<HTMLAnchorElement>('link', { name: ORDER_ID }).href);
+      expect(order.pathname).toBe(`/orders/${ORDER_ID}`);
+      const query = Object.fromEntries(order.searchParams);
+      expect(query).toEqual({ role, ctx: pageContext(session) });
+      const filters = link(allForOrder);
+      gateway.mockClear();
+      jest.mocked(callGatewayWrite).mockClear();
+      jest.mocked(mintReturnSubmission).mockClear();
+      await visit(switched, filters);
+      expect(screen.getByRole('alert')).toHaveTextContent('بازنشانی فیلترها');
+      show(
+        await OrderPage({
+          params: Promise.resolve({ id: ORDER_ID }),
+          searchParams: Promise.resolve(query),
+        }),
+      );
+      expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
+      expect(gateway).not.toHaveBeenCalled();
+      expect(mintReturnSubmission).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('withholds both links when the order names a different supplier', async () => {
+    for (const data of [
+      REQUESTED,
+      { ...COMPLETED_ORDER, supplierOrganizationId: STRANGER },
+      { items: [] },
+    ]) {
+      gateway.mockResolvedValueOnce({ data, correlationId: 'mismatch' });
+    }
+    show(await detail(buyer, {}));
+    expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: ORDER_ID })).toBeNull();
+    expect(screen.queryByRole('link', { name: allForOrder })).toBeNull();
+  });
+
+  it('does not navigate without a returns read role in the active organization', async () => {
+    await openDetail({ ...buyer, accessToken: actingAccessToken(BUYER, ['OPERATOR']) }, 'BUYER');
+    expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: ORDER_ID })).toBeNull();
+    expect(screen.queryByRole('link', { name: allForOrder })).toBeNull();
+  });
+
+  it('never looks up or links a malformed order reference', async () => {
+    const orderId = ORDER_ID + '&role=SUPPLIER';
+    for (const data of [{ ...REQUESTED, orderId }, { items: [] }]) {
+      gateway.mockResolvedValueOnce({ data, correlationId: 'invalid-order' });
+    }
+    show(await detail(buyer, {}));
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      `/v1/returns/${RETURN_ID}`,
+      `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+    ]);
+    expect(screen.queryByRole('link', { name: orderId })).toBeNull();
+    expect(screen.queryByRole('link', { name: allForOrder })).toBeNull();
+  });
 
   async function expectRejected(query: Query): Promise<void> {
     gateway.mockClear();
@@ -522,6 +647,13 @@ describe('resolved return to payer settlement', () => {
     expect(gateway).toHaveBeenCalledTimes(rows.length);
     expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name })).toBeNull();
+    if (session === payee) {
+      expect(link(allForOrder)).toEqual({
+        ctx: pageContext(payee),
+        role: 'SUPPLIER',
+        orderId: ORDER_ID,
+      });
+    }
     expect(document.body.innerHTML).not.toContain(settlement.id);
     expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
     expect(screen.queryByText(credit)).toBeNull();

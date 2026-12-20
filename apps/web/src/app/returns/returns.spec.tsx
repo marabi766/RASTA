@@ -123,6 +123,7 @@ function renderDetail(overrides: Partial<Parameters<typeof ReturnDetailScreen>[0
   return render(
     <ReturnDetailScreen
       result={{ kind: 'OK', data: REQUESTED }}
+      orderLinks={null}
       productNames={NAMES}
       shipments={{ kind: 'KNOWN', verified: [], unverified: 0 }}
       offered={[]}
