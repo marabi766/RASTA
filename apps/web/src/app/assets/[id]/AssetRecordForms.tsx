@@ -1,6 +1,7 @@
 'use client';
 
-import { useActionState, useState, type ReactNode } from 'react';
+import { TZDate } from '@date-fns/tz';
+import { useActionState, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import {
   Alert,
@@ -12,10 +13,13 @@ import {
   JalaliDateInput,
 } from '@/ui';
 import {
+  DISPLAY_TIME_ZONE,
   formatJalaliDateLong,
+  formatJalaliDateTime,
   normalizePersianLetters,
   normalizePersianText,
   toLatinDigits,
+  toPersianDigits,
 } from '@/lib/format';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -147,8 +151,8 @@ function Disclosure({
 // ---------------------------------------------------------------------------
 
 type PolicyKey = Pick<RecordPolicyFormValues, 'policyNumber' | 'insurerName'>;
-type ExistingPolicy = PolicyKey &
-  Pick<RecordPolicyFormValues, 'coverage' | 'validFrom' | 'validTo'>;
+type PolicyPeriod = Pick<RecordPolicyFormValues, 'coverage' | 'validFrom' | 'validTo'>;
+type ExistingPolicy = PolicyKey & PolicyPeriod;
 
 interface PolicyFormProps extends RecordIdentity {
   readonly policies?: readonly ExistingPolicy[];
@@ -175,6 +179,77 @@ function matchingPolicy(
     (policy) =>
       canonicalIdentifier(policy.policyNumber) === number &&
       canonicalIdentifier(policy.insurerName) === insurer,
+  );
+}
+
+// Mirror localDateToIso in server/drivers for the canonical days submitted by JalaliDateInput.
+function dayStart(day: string): number {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  if (!parts) return NaN;
+  const [, year, month, date] = parts;
+  const start = new TZDate(
+    Number(year),
+    Number(month) - 1,
+    Number(date),
+    0,
+    0,
+    0,
+    DISPLAY_TIME_ZONE,
+  );
+  return start.getMonth() === Number(month) - 1 && start.getDate() === Number(date)
+    ? start.getTime()
+    : NaN;
+}
+
+function overlapTime(instant: number): ReactNode {
+  const date = new Date(instant);
+  // Keep sub-minute intersections visible, as in the quote comparison.
+  const seconds = date.getUTCSeconds();
+  const milliseconds = date.getUTCMilliseconds();
+  const suffix = seconds || milliseconds ? `:${String(seconds).padStart(2, '0')}` : '';
+  const fraction = milliseconds ? `٫${String(milliseconds).padStart(3, '0')}` : '';
+  return (
+    <time dir="ltr" dateTime={date.toISOString()}>
+      {formatJalaliDateTime(date)}
+      {toPersianDigits(suffix + fraction)}
+    </time>
+  );
+}
+
+function PeriodPreview({
+  period,
+  policies,
+}: {
+  period: PolicyPeriod;
+  policies: readonly ExistingPolicy[];
+}): ReactNode {
+  const { coverage, validFrom, validTo } = period;
+  if (!POLICY_COVERAGES.some((choice) => choice === coverage)) return null;
+  const start = dayStart(validFrom);
+  const end = dayStart(validTo);
+  if (!(start < end)) return null;
+
+  const overlaps = policies.flatMap((policy) => {
+    if (policy.coverage !== coverage) return [];
+    const from = Math.max(start, Date.parse(policy.validFrom));
+    const to = Math.min(end, Date.parse(policy.validTo));
+    return from < to ? [{ policy, from, to }] : [];
+  });
+  if (!overlaps.length) return null;
+  return (
+    <Alert tone="warning" className="sm:col-span-2 [overflow-wrap:anywhere]">
+      دورهٔ پیشنهادی با سوابق ثبت‌شدهٔ پوشش {policyCoverageLabel(coverage)} برای این دارایی
+      هم‌پوشانی دارد. پیش از ثبت، بازه‌های مشترک را به وقت تهران بررسی کنید.
+      <ul className="mt-2 flex flex-col gap-2">
+        {overlaps.map(({ policy, from, to }, index) => (
+          <li key={index}>
+            <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
+            <Identifier>{policy.policyNumber}</Identifier>، از {overlapTime(from)} تا پیش از{' '}
+            {overlapTime(to)}
+          </li>
+        ))}
+      </ul>
+    </Alert>
   );
 }
 
@@ -209,6 +284,35 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
   const match = retry
     ? undefined
     : matchingPolicy({ policyNumber, insurerName }, identity.policies ?? []);
+  const fields = useRef<HTMLFieldSetElement>(null);
+  const [period, setPeriod] = useState<PolicyPeriod>();
+  useEffect(() => {
+    const group = fields.current;
+    if (!group || retry || !identity.policies?.length) return;
+    const coverage = group.querySelector<HTMLSelectElement>('select[name="coverage"]');
+    if (!coverage) return;
+    let last: PolicyPeriod | undefined;
+    const readPeriod = (): void => {
+      const validFrom =
+        group.querySelector<HTMLInputElement>('input[name="validFrom"]')?.value ?? '';
+      const validTo = group.querySelector<HTMLInputElement>('input[name="validTo"]')?.value ?? '';
+      const choice = coverage.value;
+      if (last?.coverage === choice && last.validFrom === validFrom && last.validTo === validTo)
+        return;
+      last = { coverage: choice, validFrom, validTo };
+      setPeriod(last);
+    };
+    // The calendar picker updates the named hidden input without a text change event.
+    // Observe the canonical values so both entry paths preview exactly what will be sent.
+    const observer = new MutationObserver(readPeriod);
+    observer.observe(group, { subtree: true, attributeFilter: ['value'], childList: true });
+    coverage.addEventListener('change', readPeriod);
+    readPeriod();
+    return () => {
+      observer.disconnect();
+      coverage.removeEventListener('change', readPeriod);
+    };
+  }, [retry, state, identity.policies?.length]);
 
   return (
     <Disclosure summary="ثبت بیمه‌نامه…" open={state.kind !== 'IDLE'}>
@@ -239,6 +343,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
             <input key={name} type="hidden" name={name} value={values[name]} />
           ))}
         <fieldset
+          ref={fields}
           key={retry ? 'retry' : 'edit'}
           disabled={retry}
           className="grid gap-4 sm:grid-cols-2"
@@ -341,6 +446,9 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
               />
             )}
           </Field>
+          {!retry && period && identity.policies?.length ? (
+            <PeriodPreview period={period} policies={identity.policies} />
+          ) : null}
           <Field label="حق بیمه (ریال)" error={errors.premium} hint="اختیاری.">
             {(control) => (
               <input

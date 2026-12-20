@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -197,6 +197,121 @@ describe('the policy form', () => {
     });
   }
 
+  // ۲۸ شهریور ۱۴۰۵, from Tehran midnight up to (but excluding) the next midnight.
+  const recorded = {
+    ...policy,
+    validFrom: '2026-09-18T20:30:00.000Z',
+    validTo: '2026-09-19T20:30:00.000Z',
+  };
+
+  async function enterPeriod(
+    container: HTMLElement,
+    from: string,
+    to: string,
+    coverage = recorded.coverage,
+  ): Promise<void> {
+    await act(async () => {
+      fireEvent.change(container.querySelector('select[name="coverage"]')!, {
+        target: { value: coverage },
+      });
+      fireEvent.change(container.querySelector('[data-jalali-for="validFrom"]')!, {
+        target: { value: from },
+      });
+      fireEvent.change(container.querySelector('[data-jalali-for="validTo"]')!, {
+        target: { value: to },
+      });
+    });
+  }
+
+  it('clips every same-coverage intersection independently of the insurer and number', async () => {
+    const earlyEnd = '2026-09-18T20:30:00.001Z';
+    const lateStart = '2026-09-19T12:00:00.000Z';
+    const policies = [
+      { ...recorded, validFrom: '2026-09-01T00:00:00.000Z', validTo: earlyEnd },
+      { ...policy, policyNumber: 'POL-2', insurerName: 'بیمه دوم', validFrom: lateStart },
+      { ...recorded, policyNumber: 'POL-3', coverage: 'LIABILITY' },
+    ];
+    const { container } = render(<RecordPolicyForm {...IDENTITY} policies={policies} />);
+    fireEvent.click(screen.getByText('ثبت بیمه‌نامه…'));
+    const form = container.querySelector('form')!;
+    const submit = jest.fn();
+    form.addEventListener('submit', submit);
+    enterKey(container, 'POL-NEW', 'بیمه تازه');
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۲۹');
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent(/هم‌پوشانی.*تهران/);
+    expect(warning).toHaveTextContent('شخص ثالث');
+    expect(warning).toHaveTextContent(policy.policyNumber);
+    expect(warning).toHaveTextContent('بیمه دوم');
+    expect(warning).not.toHaveTextContent('POL-3');
+    expect(warning).toHaveTextContent('۱۴۰۵/۰۶/۲۸ ۰۰:۰۰:۰۰٫۰۰۱');
+    expect(Array.from(warning.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+      recorded.validFrom,
+      earlyEnd,
+      lateStart,
+      recorded.validTo,
+    ]);
+    expect(submit).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'ثبت بیمه‌نامه' })).toBeEnabled();
+    expect(Object.fromEntries(new FormData(form))).toMatchObject({
+      validFrom: '2026-09-19',
+      validTo: '2026-09-20',
+      coverage: recorded.coverage,
+      policyNumber: 'POL-NEW',
+      insurerName: 'بیمه تازه',
+    });
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('excludes both touching boundaries and updates on date, coverage and history changes', async () => {
+    const { container, rerender } = render(
+      <RecordPolicyForm {...IDENTITY} policies={[recorded]} />,
+    );
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۷', '۱۴۰۵/۰۶/۲۸');
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۷', '۱۴۰۵/۰۶/۳۰');
+    expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۹', '۱۴۰۵/۰۶/۳۰');
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۳۰');
+    expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۳۰', 'LIABILITY');
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+    rerender(
+      <RecordPolicyForm {...IDENTITY} policies={[{ ...recorded, coverage: 'LIABILITY' }]} />,
+    );
+    expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
+    rerender(<RecordPolicyForm {...IDENTITY} policies={[]} />);
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+  });
+
+  it('reads the end day applied by the Jalali picker without a text change event', async () => {
+    const { container } = render(<RecordPolicyForm {...IDENTITY} policies={[recorded]} />);
+    fireEvent.click(screen.getByText('ثبت بیمه‌نامه…'));
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۷', '۱۴۰۵/۰۶/۲۸');
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByText('انتخاب از تقویم شمسی')[1]!);
+    fireEvent.change(await screen.findByLabelText('روز'), { target: { value: '29' } });
+    fireEvent.click(screen.getByRole('button', { name: 'اعمال تاریخ' }));
+    expect(await screen.findByText(/هم‌پوشانی/)).toBeInTheDocument();
+  });
+
+  it('clears the preview for incomplete, impossible, equal or reversed inputs', async () => {
+    const { container } = render(<RecordPolicyForm {...IDENTITY} policies={[recorded]} />);
+    for (const [from, to, coverage] of [
+      ['', '۱۴۰۵/۰۶/۲۹', recorded.coverage],
+      ['۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۷/۳۱', recorded.coverage],
+      ['۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۲۸', recorded.coverage],
+      ['۱۴۰۵/۰۶/۲۹', '۱۴۰۵/۰۶/۲۸', recorded.coverage],
+      ['۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۲۹', ''],
+    ] as const) {
+      await enterPeriod(container, '۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۲۹');
+      expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
+      await enterPeriod(container, from, to, coverage);
+      expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
+    }
+  });
+
   it('identifies a normalized match without submitting, rewriting or blocking the draft', () => {
     const { container } = render(<RecordPolicyForm {...IDENTITY} policies={[policy]} />);
     fireEvent.click(screen.getByText('ثبت بیمه‌نامه…'));
@@ -237,12 +352,14 @@ describe('the policy form', () => {
 
   it.each([{ assetId: 'AST_01J00000000000000000000001' }, { csrfToken: 'another-session' }])(
     'drops the draft on an identity switch %o and uses only current history',
-    (change) => {
+    async (change) => {
       const { container, rerender } = render(
         <RecordPolicyForm {...IDENTITY} policies={[policy]} />,
       );
       enterKey(container, policy.policyNumber, policy.insurerName);
       expect(screen.getByRole('alert')).toBeInTheDocument();
+      await enterPeriod(container, '۱۴۰۵/۰۸/۰۱', '۱۴۰۵/۰۹/۰۱');
+      expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
       rerender(<RecordPolicyForm {...IDENTITY} {...change} policies={[policy]} />);
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(container.querySelector('input[name="policyNumber"]')).toHaveValue('');
@@ -254,7 +371,7 @@ describe('the policy form', () => {
     },
   );
 
-  it('replays the exact policy after a lost reply even when the page supplies a fresh key', () => {
+  it('replays the exact policy after a lost reply even when the page supplies a fresh key', async () => {
     const values = {
       policyNumber: 'POL-1405-77',
       insurerName: 'بیمه ایران',
@@ -265,8 +382,14 @@ describe('the policy form', () => {
       validTo: '2027-10-01',
     };
     const { container, rerender } = render(<RecordPolicyForm {...IDENTITY} policies={[policy]} />);
+    await enterPeriod(container, '۱۴۰۵/۰۸/۰۱', '۱۴۰۵/۰۹/۰۱');
+    enterKey(container, 'POL-۱۴۰۵-۷۷', 'بیمه دیگر');
+    expect(screen.getByRole('alert')).toHaveTextContent('هم‌پوشانی');
+    enterKey(container, 'POL-OTHER', policy.insurerName);
+    expect(screen.getByRole('alert')).toHaveTextContent('هم‌پوشانی');
     enterKey(container, 'POL-۱۴۰۵-۷۷', policy.insurerName);
-    expect(screen.getByRole('alert')).toHaveTextContent('با همین شماره');
+    expect(screen.getByText(/با همین شماره/)).toBeInTheDocument();
+    expect(screen.getByText(/هم‌پوشانی/)).toBeInTheDocument();
     setState({ kind: 'UNCONFIRMED', correlationId: 'corr-lost', submissionId: SUBMISSION, values });
     rerender(
       <RecordPolicyForm
@@ -277,6 +400,7 @@ describe('the policy form', () => {
     );
 
     expect(screen.queryByText(/با همین شماره/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/هم‌پوشانی/)).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('corr-lost');
     expect(screen.getByRole('alert')).toHaveTextContent('بدون ارسال دوبارهٔ درخواست');
     expect(screen.getByRole('alert')).not.toHaveTextContent('صفحه را تازه کنید');
