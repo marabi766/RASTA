@@ -381,6 +381,87 @@ it('keeps the review filter across pages, detail and restart after rejection of 
   expect(requests.at(-2)?.url.search).toBe('?limit=10&awaitingReview=true');
 });
 
+const refundPage = {
+  ...newerPage,
+  items: newerPage.items.map((item) => ({ ...item, kind: 'REFUND' })),
+};
+const refundOnly = { ...empty, items: [items[0]] };
+
+it('finds pending captures beyond the first page and carries kind through detail and refresh', async () => {
+  reviewResponse = refundPage;
+  const reviews = await render(switchScope(await render(), true));
+  const controls = formParams(reviews, 'فیلتر نوع بازپرداخت');
+  expect(controls).toEqual({ ctx: pageContext(actor), awaitingReview: 'true' });
+  const kindButton = (html: string): string | undefined =>
+    html
+      .match(/<button [^>]*name="kind"[^>]*>/g)
+      ?.find((button) => button.includes('value="UNCREDITED_REFUND"'));
+  expect(kindButton(reviews)).toContain('aria-pressed="false"');
+  const filter = { ...controls, kind: 'UNCREDITED_REFUND' };
+  const captures = items.map((item, index) => ({
+    ...item,
+    id: 'PRT_PAY-CAPTURE-' + index,
+    paymentIntentId: 'PAY-CAPTURE-' + index,
+    kind: filter.kind,
+  }));
+  const boundary = captures.at(-1)?.id;
+  reviewResponse = { items: captures, hasMore: true, nextCursor: boundary };
+  const page = await render(filter);
+  const query = '?limit=10&awaitingReview=true&kind=UNCREDITED_REFUND';
+  expect(requests.at(-2)?.url.search).toBe(query);
+  expect(page).toContain('PAY-CAPTURE-0');
+  expect(page).not.toContain('PAY-FIRST-');
+  expect(kindButton(page)).toContain('aria-pressed="true"');
+  const next = paging(page);
+  expect(next).toMatchObject(filter);
+  reviewResponse = { ...empty, items: [items[1]] };
+  detailResponse = detail(1);
+  const link = selected(await render(next));
+  expect(link).toMatchObject(next);
+  const open = await render(link);
+  expect(requests.at(-3)?.url.search).toBe(query + '&cursor=' + boundary);
+  expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  expect(formParams(open, 'تازه‌سازی از ابتدای صف')).toEqual(filter);
+  expect(formParams(open, 'فیلتر نوع بازپرداخت')).toEqual(controls);
+  expect(formParams(open, 'فیلتر صف بازپرداخت‌ها')).toEqual({
+    ctx: controls.ctx,
+    kind: filter.kind,
+  });
+});
+
+it('rejects invalid kinds and mismatched or foreign cursor and detail links before reading', async () => {
+  const ctx = pageContext(actor);
+  const mixed = await render();
+  reviewResponse = refundPage;
+  const filtered = await render({ ctx, kind: 'REFUND', awaitingReview: 'true' });
+  const links = [paging(filtered), selected(filtered)];
+  const count = requests.length;
+  for (const kind of ['', 'refund', 'CAPTURE', ['REFUND', 'UNCREDITED_REFUND']]) {
+    expect(await render({ ctx, kind })).toContain('دیگر معتبر نیست');
+  }
+  for (const link of [paging(mixed), selected(mixed)]) {
+    expect(await render({ ...link, kind: 'REFUND' })).toContain('دیگر معتبر نیست');
+  }
+  for (const link of links) {
+    expect(await render({ ...link, kind: 'UNCREDITED_REFUND' })).toContain('دیگر معتبر نیست');
+    const withoutKind: Record<string, string> = { ...link };
+    delete withoutKind.kind;
+    expect(await render(withoutKind)).toContain('دیگر معتبر نیست');
+  }
+  actor = session('ORG-B');
+  for (const link of links) {
+    expect(await render({ ...link, ctx: pageContext(actor) })).toContain('دیگر معتبر نیست');
+  }
+  expect(requests).toHaveLength(count);
+});
+
+it('withholds mixed gateway results when a kind was requested', async () => {
+  const html = await render({ ctx: pageContext(actor), kind: 'REFUND' });
+  expect(html).toContain('دریافت صف بازپرداخت‌ها ممکن نشد');
+  expect(html).not.toMatch(/PAY-A|name="cursor"/);
+  expect(requests.map(({ url }) => url.search)).toEqual(['?limit=10&kind=REFUND']);
+});
+
 it('rejects invalid flags and cross-scope or cross-tenant links before reading', async () => {
   const all = await render();
   const filtered = await render(switchScope(all, true));
@@ -1015,13 +1096,14 @@ describe('admin requeue', () => {
   });
 
   it('rechecks the signed cursor and leaves the final authorization decision to economic', async () => {
-    response = newerPage;
-    const next = paging(await render());
-    response = { ...empty, items: [items[0]] };
+    response = refundPage;
+    const next = paging(await render({ ctx: pageContext(actor), kind: 'REFUND' }));
+    response = refundOnly;
     const form = await offeredForm(next);
     onRequeue = () =>
       Response.json({ code: 'INSUFFICIENT_ROLE', message: 'private-refusal' }, { status: 403 });
     expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'ACCESS' });
+    expect(requests.at(-3)?.url.searchParams.get('kind')).toBe('REFUND');
     expect(requests.at(-3)?.url.searchParams.get('cursor')).toBe(newerPage.nextCursor);
     expect(requests.at(-2)?.url.pathname).toBe(detailPath(0));
     expect(requests.at(-1)?.url.pathname).toBe(REQUEUE);
@@ -1176,9 +1258,14 @@ describe('second resolver rejection', () => {
     actor = asResolver();
   });
 
-  async function rejectionForm(filtered = true): Promise<FormData> {
+  async function rejectionForm(
+    filtered = true,
+    filter: Record<string, string> = {},
+  ): Promise<FormData> {
     const all = await render();
-    const params = selected(filtered ? await render(switchScope(all, true)) : all);
+    const params = selected(
+      filtered ? await render({ ...switchScope(all, true), ...filter }) : all,
+    );
     const html = await render(params, true);
     expect(html).toContain('دلیل رد پیشنهاد');
     expect(html).toContain('وضعیت مسدودی تغییر نمی‌کند');
@@ -1238,10 +1325,12 @@ describe('second resolver rejection', () => {
   });
 
   it('sends only a reason to reject the selected proposal and requires a matching decision', async () => {
-    const form = await rejectionForm();
+    reviewResponse = refundOnly;
+    const form = await rejectionForm(true, { kind: 'REFUND' });
     onReject = jest.fn(() => Response.json(receipt));
     expect(await submitRejection(idle, form)).toEqual({ kind: 'CONFIRMED' });
     expect(onReject).toHaveBeenCalledTimes(1);
+    expect(requests.at(-3)?.url.searchParams.get('kind')).toBe('REFUND');
     expect(requests.at(-3)?.url.searchParams.get('awaitingReview')).toBe('true');
     expect(requests.at(-2)?.url.pathname).toBe(detailPath(0));
     expect(requests.at(-1)?.url.pathname).toBe(REJECT);
@@ -1375,8 +1464,8 @@ describe('simulated refund proposal', () => {
     detailResponse = open;
   });
 
-  async function proposalForm(): Promise<FormData> {
-    const html = await render(selected(await render()), true);
+  async function proposalForm(params: Record<string, string> = {}): Promise<FormData> {
+    const html = await render(selected(await render(params)), true);
     const markup =
       html.match(/<form[^>]*aria-label="ثبت پیشنهاد بازپرداخت"[\s\S]*?<\/form>/)?.[0] ?? '';
     expect(markup).toContain('شناسهٔ مدرک');
@@ -1415,7 +1504,8 @@ describe('simulated refund proposal', () => {
   });
 
   it('creates only one pending proposal across tabs, with no approval, balance write or evidence echo', async () => {
-    const form = await proposalForm();
+    response = refundOnly;
+    const form = await proposalForm({ ctx: pageContext(actor), kind: 'REFUND' });
     const tab = await proposalForm();
     expect(tab.get('submission')).toBe(form.get('submission'));
     form.set('paymentIntentId', items[1]!.paymentIntentId);
