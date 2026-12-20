@@ -4,6 +4,7 @@ import { issuanceReversalScope, IssuanceReversalSimulation } from './issuance-re
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
+type Owner = Pick<Dependencies, 'profile' | 'readIssuance'>;
 type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
 type SimulationResult =
   | { status: 'REFUSED'; reason: Extract<Preview, { eligible: false }>['reason'] }
@@ -37,17 +38,17 @@ interface Award {
 const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
 const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
 
-/**
- * One isolated fixture run. Usage is the opening snapshot, never a caller's
- * running total. No persistence, events, credit or authority to post (ADR-033).
- * The injected owner double must model the authenticated tenant lookup (ADR-061).
- */
-export class IssuancePostingSimulation {
+// Only the handler below can submit an owner-confirmed preview.
+const record = Symbol('record');
+
+/** One in-memory fixture run. Keep the owner double with the seeded reversals
+ * so a replacement handler cannot switch their evidence source (ADR-061). */
+export class IssuancePostingFixtureStore {
   private readonly awards = new Map<string, Award>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
-  constructor(private readonly owner: Pick<Dependencies, 'profile' | 'readIssuance'>) {}
+  constructor(readonly owner: Owner) {}
 
   /** All deliveries for one award share its offset, independent of period usage. */
   reversal(input: unknown): IssuanceReversalSimulation | null {
@@ -58,20 +59,10 @@ export class IssuancePostingSimulation {
     return reversal?.balance(scope) ? reversal : null;
   }
 
-  async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
-    const terms = fixtureSchema.safeParse(fixture).data;
-    if (!terms) return exhausted;
-    const preview = await previewIssuancePoints(
-      input,
-      {
-        ...terms,
-        profile: this.owner.profile,
-        readIssuance: (tenant, issuance) => this.owner.readIssuance(tenant, issuance),
-      },
-      asOf,
-    );
-    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
-
+  [record](
+    preview: Extract<Preview, { eligible: true }>,
+    terms: z.infer<typeof fixtureSchema>,
+  ): SimulationResult {
     const { organizationId, issuanceId } = preview.replayIdentity;
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
     if (!canAccessPurchaseReservation(organizationId)) return conflict;
@@ -112,5 +103,39 @@ export class IssuancePostingSimulation {
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
     this.awards.set(issuanceKey, { bucket, kind, issuedAt, reversal });
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
+  }
+}
+
+/** Usage is the opening snapshot. No persistence, events, credit or authority
+ * to post (ADR-033). Passing just an owner starts an isolated fixture. */
+export class IssuancePostingSimulation {
+  private readonly store: IssuancePostingFixtureStore;
+
+  constructor(fixture: Owner | IssuancePostingFixtureStore) {
+    this.store =
+      fixture instanceof IssuancePostingFixtureStore
+        ? fixture
+        : new IssuancePostingFixtureStore(fixture);
+  }
+
+  reversal(input: unknown): IssuanceReversalSimulation | null {
+    return this.store.reversal(input);
+  }
+
+  async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
+    const terms = fixtureSchema.safeParse(fixture).data;
+    if (!terms) return exhausted;
+    const { owner } = this.store;
+    const preview = await previewIssuancePoints(
+      input,
+      {
+        ...terms,
+        profile: owner.profile,
+        readIssuance: (tenant, issuance) => owner.readIssuance(tenant, issuance),
+      },
+      asOf,
+    );
+    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
+    return this.store[record](preview, terms);
   }
 }

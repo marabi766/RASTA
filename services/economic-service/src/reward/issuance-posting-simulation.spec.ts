@@ -1,5 +1,8 @@
 import { createSystemContext, runWithContext, tryGetContext } from '@rasta/nest-common';
-import { IssuancePostingSimulation } from './issuance-posting-simulation';
+import {
+  IssuancePostingFixtureStore,
+  IssuancePostingSimulation,
+} from './issuance-posting-simulation';
 
 const organizationId = 'ORG-TEST-BUYER';
 const otherTenant = 'ORG-TEST-OTHER';
@@ -59,7 +62,7 @@ function setup(modules = ['insurance', 'rewards']) {
     ...issued,
     issuanceId: id,
   }));
-  const simulation = new IssuancePostingSimulation({
+  const store = new IssuancePostingFixtureStore({
     profile: { provinceId: 'test', modules },
     readIssuance(tenant, id) {
       expect(tryGetContext()).toMatchObject({
@@ -71,17 +74,105 @@ function setup(modules = ['insurance', 'rewards']) {
       return readIssuance(tenant, id);
     },
   });
+  const recreate = () => new IssuancePostingSimulation(store);
+  const simulation = recreate();
   const simulate = (scope = request, terms = fixture) =>
     runWithContext(principal(scope.organizationId), () => simulation.simulate(scope, terms, asOf));
-  return { readIssuance, simulation, simulate };
+  return { readIssuance, simulation, simulate, recreate, store };
 }
 
 describe('isolated issuance awards', () => {
+  it('shares caps only within each tenant and beneficiary across concurrent handlers', async () => {
+    const { recreate, readIssuance } = setup();
+    const buckets = [
+      [organizationId, beneficiaryUserId, 100, 20],
+      [organizationId, otherUser, 100, 10],
+      [otherTenant, beneficiaryUserId, 85, 15],
+      [otherTenant, otherUser, 85, 25],
+    ] as const;
+    const owners = new Map<string, typeof request>();
+    readIssuance.mockImplementation(async (tenant, id) => ({
+      ...issued,
+      ...owners.get(JSON.stringify([tenant, id])),
+    }));
+
+    await Promise.all(
+      buckets.map(async ([tenant, user, periodCap, usedPoints]) => {
+        const terms = {
+          rule: { ...rule, organizationId: tenant, periodCap },
+          usage: { ...usage, organizationId: tenant, beneficiaryUserId: user, usedPoints },
+        };
+        const scopeFor = (suffix: string) => {
+          const id = `test-${user}-${suffix}`;
+          const scope = { organizationId: tenant, beneficiaryUserId: user, issuanceId: id };
+          owners.set(JSON.stringify([tenant, id]), scope);
+          return scope;
+        };
+        const deliver = (scope: typeof request) =>
+          runWithContext(principal(tenant), () => recreate().simulate(scope, terms, asOf));
+        const totals = await Promise.all(
+          [scopeFor('one'), scopeFor('two')].map(async (scope) => {
+            const pair = await Promise.all([deliver(scope), deliver(scope)]);
+            const balance = runWithContext(principal(tenant), () =>
+              recreate().reversal(scope)?.balance(scope),
+            );
+            const frozenPoints = balance?.netPoints;
+            const duplicate = { ...replay, frozenPoints };
+            expect(pair).toEqual(
+              expect.arrayContaining([
+                { ...first, addedPoints: frozenPoints, frozenPoints },
+                duplicate,
+              ]),
+            );
+            await expect(deliver(scope)).resolves.toStrictEqual(duplicate);
+            return frozenPoints;
+          }),
+        );
+        expect(totals).toEqual(
+          expect.arrayContaining([rule.points, periodCap - usedPoints - rule.points]),
+        );
+        await expect(deliver(scopeFor('overflow'))).resolves.toStrictEqual(exhausted);
+      }),
+    );
+    // Two concurrent deliveries and a replay for each issuance, plus one over cap.
+    expect(readIssuance).toHaveBeenCalledTimes(buckets.length * (2 * 3 + 1));
+  });
+
+  it('keeps identity, rule terms and opening usage pinned through handler replacement', async () => {
+    const { simulate, recreate, readIssuance, store } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    await runWithContext(principal(), async () => {
+      const changed = { ...request, beneficiaryUserId: otherUser };
+      readIssuance.mockResolvedValueOnce({ ...issued, ...changed });
+      await expect(
+        recreate().simulate(
+          changed,
+          { rule, usage: { ...usage, beneficiaryUserId: otherUser } },
+          asOf,
+        ),
+      ).resolves.toStrictEqual(refused);
+      for (const terms of [
+        { rule: { ...rule, periodCap: 200 }, usage },
+        { rule, usage: { ...usage, usedPoints: 0 } },
+      ]) {
+        await expect(recreate().simulate(nextIssuance, terms, asOf)).resolves.toStrictEqual(
+          refused,
+        );
+      }
+      await expect(recreate().simulate(request, fixture, asOf)).resolves.toStrictEqual(replay);
+      await expect(recreate().simulate(nextIssuance, fixture, asOf)).resolves.toStrictEqual(
+        partial,
+      );
+      const isolated = new IssuancePostingSimulation(store.owner);
+      await expect(isolated.simulate(request, fixture, asOf)).resolves.toStrictEqual(first);
+    });
+  });
+
   it.each(['NEW_SALE', 'RENEWAL'])(
     'offsets only the capped %s award once without releasing its period capacity',
     (kind) =>
       runWithContext(principal(), async () => {
-        const { simulation, simulate, readIssuance } = setup();
+        const { simulation, simulate, readIssuance, recreate } = setup();
         const terms = { rule: { ...rule, kind }, usage };
         readIssuance.mockImplementation(async (_tenant, id) => ({
           ...issued,
@@ -103,7 +194,7 @@ describe('isolated issuance awards', () => {
         const stale = simulate(request, terms);
         const evidence = { ...revoked, kind };
         readIssuance.mockResolvedValueOnce(evidence).mockResolvedValueOnce(evidence);
-        const run = () => simulation.reversal(request)!.simulate(revoke, asOf);
+        const run = () => recreate().reversal(request)!.simulate(revoke, asOf);
         const duplicate = { status: 'REPLAY', addedPoints: 0 };
         expect(await Promise.all([run(), run()])).toEqual(
           expect.arrayContaining([{ status: 'SIMULATED', addedPoints: -30 }, duplicate]),
