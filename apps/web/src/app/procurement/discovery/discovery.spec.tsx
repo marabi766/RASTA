@@ -42,6 +42,7 @@ it.each([
   expect(screen.getByRole('heading', { name })).toBeTruthy();
   expect(screen.getByText(message)).toBeTruthy();
   expect(screen.getByRole<HTMLSelectElement>('combobox').value).toBe('');
+  expect(screen.queryByRole('link', { name: 'پاک کردن فیلتر وضعیت' })).toBeNull();
   expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
 });
 
@@ -107,6 +108,9 @@ it.each([
     const form = screen.getByRole<HTMLFormElement>('form', { name: 'پالایش استعلام‌ها' });
     expect(form.method).toBe('get');
     expect(form.getAttribute('action')).toBe('/procurement/discovery');
+    expect(
+      within(form).getByRole('link', { name: 'پاک کردن فیلتر وضعیت' }).getAttribute('href'),
+    ).toBe(`/procurement/discovery?view=${view}&ctx=${context}`);
     for (const value of [changed, '']) {
       fireEvent.change(select(), { target: { value } });
       expect(Object.fromEntries(new FormData(form))).toEqual({ ctx: context, view, status: value });
@@ -134,6 +138,9 @@ it('resets the grouped purchase cursor on either filter change and clears the fi
   });
   expect(select.value).toBe('OPEN');
   expect(Array.from(select.options, (option) => option.value)).toEqual(['', 'OPEN']);
+  expect(
+    within(form).getByRole('link', { name: 'پاک کردن فیلتر وضعیت' }).getAttribute('href'),
+  ).toBe(`/procurement/discovery?view=aggregations&ctx=${ctx}`);
   expect(screen.getByRole('link', { name: 'از ابتدای فهرست' }).getAttribute('href')).toBe(
     '/procurement/discovery?view=aggregations&status=OPEN&ctx=tenant-tag',
   );
