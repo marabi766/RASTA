@@ -75,6 +75,7 @@ import {
   createParticipationRuleSchema,
   createRecognitionRuleSchema,
   createRewardRuleSchema,
+  PURCHASE_TRIGGER,
   legacyCreateRewardRuleSchema,
   REWARD_FINGERPRINT_VERSION,
   listRewardRulesQuerySchema,
@@ -981,7 +982,7 @@ export class RewardController {
         orderRuleCreationAvailable: {
           type: 'boolean',
           description:
-            'Whether the service accepts ORDER_COMPLETED rule creation, even for inactive rules. SYSTEM_ADMIN is still required.',
+            'Whether the service accepts tenant-scoped inactive ORDER_COMPLETED points drafts. SYSTEM_ADMIN is still required.',
         },
       },
     },
@@ -1011,6 +1012,8 @@ export class RewardController {
   @ApiOperation({
     summary: 'Define a reward rule',
     description:
+      'ORDER_COMPLETED requires the current organizationId, explicit INACTIVE status, ' +
+      'POINTS and no creditPerPointMinor. It cannot be activated or grant rewards. ' +
       'Omit `creditPerPointMinor` — the expected case — and the rule grants points only and ' +
       'posts no ledger journal. Supply it and each grant becomes a real recorded platform ' +
       'expense, debited to reward expense and credited to the organization wallet, exactly as ' +
@@ -1027,26 +1030,31 @@ export class RewardController {
     @Body() raw: unknown,
   ) {
     this.assertAccess();
-    this.rewards.assertAwardsAvailable();
+    const purchase = z.object({ triggerEvent: z.literal(PURCHASE_TRIGGER) }).safeParse(raw).success;
+    if (!purchase) this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
-    const legacyBody = () =>
-      zodPipe(legacyCreateRewardRuleSchema).transform(
-        canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
-        { type: 'body' },
+    // Purchase drafts have no pre-v2 receipts.
+    if (!purchase) {
+      const legacyBody = () =>
+        zodPipe(legacyCreateRewardRuleSchema).transform(
+          canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
+          { type: 'body' },
+        );
+      const legacy = ruleReplay((stored) => this.replays.reward(key, legacyBody(), stored));
+      const retained = await this.idempotency.replayLegacy(
+        RULE_ENDPOINT.reward,
+        key,
+        legacyBody,
+        legacy.mayReplay,
       );
-    const legacy = ruleReplay((stored) => this.replays.reward(key, legacyBody(), stored));
-    const retained = await this.idempotency.replayLegacy(
-      RULE_ENDPOINT.reward,
-      key,
-      legacyBody,
-      legacy.mayReplay,
-    );
-    if (retained) return legacy.stored();
+      if (retained) return legacy.stored();
+    }
     const dto = zodPipe(createRewardRuleSchema).transform(
       canonicalPipe(createRewardRuleSchema).transform(raw, { type: 'body' }),
       { type: 'body' },
     );
+    this.rewards.assertRuleCreationAllowed(dto, key);
 
     return this.idempotency.run(
       RULE_ENDPOINT.reward,

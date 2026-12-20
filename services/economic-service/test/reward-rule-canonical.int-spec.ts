@@ -107,6 +107,61 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
     await harness.close();
   });
 
+  it('persists one inactive purchase draft after a lost response and no grants or ledger entries', async () => {
+    const label = 'draft-' + ulid();
+    const key = id('draft');
+    const draft = {
+      organizationId: org,
+      triggerEvent: 'ORDER_COMPLETED',
+      status: 'INACTIVE',
+      rewardType: 'POINTS',
+      points: 37,
+      label,
+    };
+    // This suite otherwise opts in to the legacy engine.
+    const grants = jest
+      .spyOn(harness.app.get(RewardService), 'grantsEnabled', 'get')
+      .mockReturnValue(false);
+    try {
+      await createRule(draft, key).expect(201);
+      const retry = await createRule(draft, key).expect(201);
+      await createRule({ ...draft, status: 'ACTIVE' }, key).expect(403);
+      await request(http)
+        .patch('/v1/rewards/rules/' + retry.body.id)
+        .set('authorization', asSystem())
+        .set('idempotency-key', id('activate'))
+        .send({ status: 'ACTIVE' })
+        .expect(403);
+      await runUnscoped(
+        'verify the synthetic tenant’s purchase draft and financial effects',
+        async () => {
+          const db = harness.prisma.client;
+          const where = { organizationId: org };
+          const rows = await db.rewardRule.findMany({
+            where: { ...where, label },
+            include: { statusHistory: { select: { status: true } } },
+          });
+          expect(rows).toHaveLength(1);
+          expect(rows[0]).toMatchObject({
+            ...draft,
+            id: retry.body.id,
+            creditPerPointMinor: null,
+            statusHistory: [{ status: 'INACTIVE' }],
+          });
+          expect(
+            await db.outboxMessage.count({
+              where: { ...where, eventName: 'REWARD_RULE_CHANGED', aggregateId: retry.body.id },
+            }),
+          ).toBe(1);
+          expect(await db.reward.count({ where })).toBe(0);
+          expect(await db.ledgerEntry.count({ where })).toBe(0);
+        },
+      );
+    } finally {
+      grants.mockRestore();
+    }
+  });
+
   it('rejects a system administrator without a tenant role before reserving the key', async () => {
     const marker = 'no-membership-' + ulid();
     const key = id('no-membership');

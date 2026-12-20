@@ -47,17 +47,25 @@ const root = '/v1/rewards';
 const tenantA = 'ORG-ALPHA';
 const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
-const closedCapabilities = {
+const draftCapabilities = {
   grantsAvailable: false,
-  purchaseTriggerAvailable: false,
-  orderRuleCreationAvailable: false,
+  purchaseTriggerAvailable: true,
+  orderRuleCreationAvailable: true,
 };
 
 function expectNoCapabilities(body: unknown): void {
-  for (const field of Object.keys(closedCapabilities)) expect(body).not.toHaveProperty(field);
+  for (const field of Object.keys(draftCapabilities)) expect(body).not.toHaveProperty(field);
 }
 
 const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
+const orderDraft = {
+  organizationId: tenantA,
+  triggerEvent: 'ORDER_COMPLETED',
+  rewardType: 'POINTS',
+  status: 'INACTIVE',
+  points: 37,
+  validFrom: '2026-04-04T10:00:00.000Z',
+};
 const participation = {
   expectedCurrentVersion: 0,
   windowDays: 7,
@@ -236,7 +244,9 @@ async function start(
     },
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
+    ledgerEntry: { create: jest.fn(), createMany: jest.fn() },
     reward: {
+      create: jest.fn(),
       findFirst: jest.fn().mockResolvedValue(null),
       findMany: jest.fn().mockResolvedValue([]),
     },
@@ -3234,7 +3244,7 @@ describe('reward module selection', () => {
     const { api, db } = harness;
     await api('other')
       .get(root + '/rules')
-      .expect(200, { items: [], ...closedCapabilities });
+      .expect(200, { items: [], ...draftCapabilities });
     for (const path of ['/participation-rules', '/recognition-rules']) {
       await api('other')
         .get(root + path)
@@ -3247,58 +3257,137 @@ describe('reward module selection', () => {
     );
   });
 
-  it.each(['orgAdmin', 'unionAdmin'])('reports read-only capabilities to %s', async (actor) => {
-    harness = await start(profile('parts', 'procurement', 'rfq', 'rewards'));
-    const { api, db, replay, run, enqueue, app } = harness;
+  it.each(['orgAdmin', 'unionAdmin'])(
+    'allows %s to read rules but refuses purchase drafts',
+    async (actor) => {
+      harness = await start(profile('parts', 'procurement', 'rfq', 'rewards'));
+      const { api, db, replay, run, enqueue, app } = harness;
+      const grant = jest.spyOn(app.get(RewardService), 'grantFor');
+      await api(actor)
+        .get(root + '/rules')
+        .expect(200, { items: [], ...draftCapabilities });
+      await api(actor)
+        .post(root + '/rules')
+        .set('Idempotency-Key', key)
+        .send(orderDraft)
+        .expect(403);
+      expect(db.rewardRule.create).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(grant).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it('replays a lost order draft response with one inactive rule, one audit and no financial effect', async () => {
+    harness = await start(profile('rewards'));
+    const { api, app, db, tx, enqueue, revoked, replay } = harness;
     const grant = jest.spyOn(app.get(RewardService), 'grantFor');
-    await api(actor)
-      .get(root + '/rules')
-      .expect(200, { items: [], ...closedCapabilities });
-    await api(actor)
-      .post(root + '/rules')
-      .set('Idempotency-Key', key)
-      .send(rule)
+    const post = (actor = 'admin') =>
+      api(actor)
+        .post(root + '/rules')
+        .set('Idempotency-Key', key);
+    const first = await post().send(orderDraft).expect(201);
+    expect(first.body).toMatchObject({
+      ...orderDraft,
+      creditPerPointMinor: null,
+      createdBy: 'USR_admin',
+    });
+    await post()
+      .send({ ...orderDraft, rewardType: undefined })
+      .expect(201, first.body);
+    await post()
+      .send({ ...orderDraft, points: 38 })
+      .expect(409);
+    await post('second').send(orderDraft).expect(409);
+    await post('other').send(orderDraft).expect(403);
+    await post()
+      .send({ ...orderDraft, status: 'ACTIVE' })
       .expect(403);
-    expect(db.rewardRule.create).not.toHaveBeenCalled();
+    await api('admin')
+      .patch(root + '/rules/' + first.body.id)
+      .set('Idempotency-Key', key)
+      .send({ status: 'ACTIVE' })
+      .expect(403);
+    await api('admin')
+      .get(root + '/rules')
+      .query({ triggerEvent: orderDraft.triggerEvent })
+      .expect(200, { items: [], ...draftCapabilities });
+    expect(db.rewardRule.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          triggerEvent: orderDraft.triggerEvent,
+          OR: [{ organizationId: null }, { organizationId: tenantA }],
+        },
+      }),
+    );
+    revoked.add('admin');
+    await post().send(orderDraft).expect(403);
     expect(replay).not.toHaveBeenCalled();
-    expect(run).not.toHaveBeenCalled();
+    expect(db.rewardRule.create).toHaveBeenCalledTimes(1);
+    expect(db.rewardRule.update).not.toHaveBeenCalled();
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(1);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ ruleId: first.body.id, status: 'INACTIVE' }),
+    });
+    expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue.mock.calls[0][1]).toMatchObject({
+      eventName: 'REWARD_RULE_CHANGED',
+      organizationId: tenantA,
+      aggregateId: first.body.id,
+      payload: {
+        changedBy: 'USR_admin',
+        before: null,
+        after: { ...orderDraft, creditPerPointMinor: null },
+      },
+    });
     expect(grant).not.toHaveBeenCalled();
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(tx.reward.create).not.toHaveBeenCalled();
+    expect(tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
-  it('reports inactive order creation closed and rejects the admin form before replay or storage', async () => {
+  it('refuses unauthorized, active, global and monetary order drafts before reservation', async () => {
     harness = await start(profile('rewards'));
-    const { api, app, storage, replay, run } = harness;
-    const admin = api('admin');
-    const order = {
-      organizationId: tenantA,
-      triggerEvent: 'ORDER_COMPLETED',
-      rewardType: 'POINTS',
-      status: 'INACTIVE',
-      points: 37,
-      validFrom: '2026-04-04T10:00:00.000Z',
-    };
-    const denied = await admin
+    const { api, storage, replay, run, enqueue, app } = harness;
+    const post = (actor = 'admin') =>
+      api(actor)
+        .post(root + '/rules')
+        .set('Idempotency-Key', key);
+    await api('admin')
       .post(root + '/rules')
-      .set('Idempotency-Key', key)
-      .send(order)
+      .send(orderDraft)
+      .expect(400);
+    await post('auditor').send(orderDraft).expect(403);
+    await post('driver').send(orderDraft).expect(403);
+    await post()
+      .send({ ...orderDraft, points: 0 })
+      .expect(400);
+    for (const change of [
+      { organizationId: undefined },
+      { organizationId: tenantB },
+      { status: 'ACTIVE' },
+      { status: undefined },
+      { creditPerPointMinor: '10' },
+      { rewardType: 'CASHBACK' },
+    ]) {
+      await post()
+        .send({ ...orderDraft, ...change })
+        .expect(403);
+    }
+    // Restoring legacy awards cannot enable order payouts.
+    jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(true);
+    await post()
+      .send({ ...orderDraft, status: 'ACTIVE' })
       .expect(403);
-    expect(denied.body.message).toContain('تا زمان تأیید رویدادهای مجاز');
+    await post()
+      .send({ ...orderDraft, creditPerPointMinor: '10' })
+      .expect(403);
     expect(storage).not.toHaveBeenCalled();
     expect(replay).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
-    await admin.get(root + '/rules').expect(200, { items: [], ...closedCapabilities });
-
-    // Lifting the general award restriction alone cannot authorize an unsupported trigger.
-    expect(createRewardRuleSchema.safeParse(order).success).toBe(false);
-    jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(true);
-    await admin.get(root + '/rules').expect(200, {
-      items: [],
-      ...closedCapabilities,
-      grantsAvailable: true,
-    });
-    expect(harness.db.rewardRule.create).not.toHaveBeenCalled();
-    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
   });
 
   it('refuses rule activation and retained success receipts before storage even for an opted-in admin', async () => {
@@ -3473,7 +3562,7 @@ describe('reward module selection', () => {
         { id: globalRule.id, organizationId: null, creditPerPointMinor: '9007199254740993' },
         { id: own.id, organizationId: tenantA, creditPerPointMinor: '9007199254740993' },
       ]);
-      expect(response.body).toMatchObject(closedCapabilities);
+      expect(response.body).toMatchObject(draftCapabilities);
     });
   });
 

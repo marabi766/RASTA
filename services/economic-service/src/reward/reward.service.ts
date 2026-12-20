@@ -11,6 +11,7 @@ import {
   WorkerAbandonedError,
   workerOperation,
 } from '@rasta/nest-common';
+import { assertNotAuditor, RULE_ADMIN_ROLES } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { WalletService } from '../wallet/wallet.service';
@@ -38,6 +39,7 @@ import { lockRewardConfiguration } from './configuration-lock';
 import { readOwnedPurchaseReversal, type PurchaseReversal } from './purchase-reversal';
 import {
   createRewardRuleSchema,
+  PURCHASE_TRIGGER,
   evaluationKeySchema,
   type CreateRewardRuleDto,
   type MyRewardsQuery,
@@ -58,7 +60,6 @@ interface RewardStanding {
 }
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
-const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 const OUTSTANDING_PURCHASE_LIMIT = 5;
 export interface OutstandingSummary extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
@@ -753,7 +754,7 @@ export class RewardService {
     return this.moduleEnabled === true && this.grantsEnabled === true;
   }
 
-  // Purchase history can be read even when the rule engine rejects its trigger.
+  // Configuration support is independent of permission to grant points.
   get purchaseTriggerAvailable(): boolean {
     return (
       this.moduleEnabled === true &&
@@ -762,7 +763,32 @@ export class RewardService {
   }
 
   get orderRuleCreationAvailable(): boolean {
-    return this.grantsAvailable && this.purchaseTriggerAvailable;
+    return this.purchaseTriggerAvailable;
+  }
+
+  // Check before receipt lookup and again at the write boundary. A draft can
+  // never inherit the platform-wide scope or ACTIVE default of a legacy rule.
+  assertRuleCreationAllowed(dto: CreateRewardRuleDto, key?: string): void {
+    if (dto.triggerEvent !== PURCHASE_TRIGGER) return this.assertAwardsAvailable();
+
+    assertNotAuditor();
+    const actor = getContext();
+    if (
+      !this.orderRuleCreationAvailable ||
+      actor.authType !== 'USER' ||
+      !actor.userId ||
+      !RULE_ADMIN_ROLES.some((role) => actor.roles.includes(role)) ||
+      !key ||
+      !dto.organizationId ||
+      dto.organizationId !== getOrganizationId() ||
+      dto.status !== 'INACTIVE' ||
+      dto.rewardType !== 'POINTS' ||
+      dto.creditPerPointMinor !== undefined
+    ) {
+      throw RastaError.forbidden(
+        'فقط پیش‌نویس غیرفعال پاداش امتیازی خرید برای سازمان جاری مجاز است.',
+      );
+    }
   }
 
   assertAwardsAvailable(): void {
@@ -1297,7 +1323,7 @@ export class RewardService {
     answer: IdempotentAnswer<RewardRuleRow>,
     key?: string,
   ): Promise<RewardRuleRow> {
-    this.assertAwardsAvailable();
+    this.assertRuleCreationAllowed(dto, key);
     const actor = getContext().userId ?? SERVICE_NAME;
 
     if (dto.rewardType === 'CASHBACK' && !this.env.ECONOMIC_REWARD_CASHBACK_ENABLED) {
@@ -1450,6 +1476,9 @@ export class RewardService {
       );
       if (existing.id !== id || existing.organizationId !== locked.organizationId) {
         throw RastaError.internal('Locked reward rule could not be verified');
+      }
+      if (existing.triggerEvent === PURCHASE_TRIGGER && dto.status === 'ACTIVE') {
+        throw RastaError.forbidden('فعال‌سازی پاداش خرید مجاز نیست.');
       }
 
       const [clock] = await tx.$queryRaw<

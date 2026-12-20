@@ -38,15 +38,7 @@ import {
 export const REWARD_TYPES = ['POINTS', 'CASHBACK'] as const;
 export const PERIOD_TYPES = ['DAY', 'WEEK', 'MONTH'] as const;
 
-/**
- * Trigger events a rule may be written against.
- *
- * A closed set of the events this service actually consumes. Accepting an
- * arbitrary string would let someone configure a rule for an event that never
- * arrives — a reward programme that silently does nothing, which is worse than
- * one that is refused at configuration time (ADR-032 lists what is consumed
- * and what is deferred).
- */
+/** Consumed sources only (ADR-032). Draft triggers cannot drive participation. */
 export const REWARD_TRIGGER_EVENTS = ['USAGE_RECORDED', 'MAINTENANCE_COMPLETED'] as const;
 
 /**
@@ -118,11 +110,14 @@ export function canonicalCondition(node: unknown): unknown {
   return copy;
 }
 
+export const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
+const ruleTrigger = z.enum([...REWARD_TRIGGER_EVENTS, PURCHASE_TRIGGER]);
+
 export const createRewardRuleSchema = z
   .object({
     /** Omit for a platform-wide rule. */
     organizationId: organizationIdSchema.optional(),
-    triggerEvent: z.enum(REWARD_TRIGGER_EVENTS),
+    triggerEvent: ruleTrigger,
     rewardType: z.enum(REWARD_TYPES).prefault('POINTS'),
     condition: conditionSchema.optional(),
     /** Positive. A rule granting nothing should be INACTIVE instead. */
@@ -189,6 +184,7 @@ function legacyCanonicalCondition(node: unknown): unknown {
 export const legacyCreateRewardRuleSchema = z
   .object({
     ...createRewardRuleSchema.shape,
+    triggerEvent: z.enum(REWARD_TRIGGER_EVENTS),
     condition: legacyConditionSchema.optional(),
   })
   .strict()
@@ -222,7 +218,7 @@ export type UpdateRewardRuleDto = z.infer<typeof updateRewardRuleSchema>;
 
 export const listRewardRulesQuerySchema = z
   .object({
-    triggerEvent: z.enum(REWARD_TRIGGER_EVENTS).optional(),
+    triggerEvent: ruleTrigger.optional(),
   })
   .strict();
 
