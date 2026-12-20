@@ -8,6 +8,7 @@ import { readFlash } from '@/server/flash';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
+import { readOrderShipments } from '@/server/inventory';
 import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder } from '@/server/orders';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
@@ -132,9 +133,13 @@ export default async function OrderPage({
     }
   }
 
-  const [demoMode, finance] = await Promise.all([
+  const [demoMode, finance, shipments] = await Promise.all([
     fetchDemoMode(session),
     isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
+    // An optional inventory outage must not block marketplace receipt review.
+    isBuyer && result.kind === 'OK'
+      ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
+      : null,
   ]);
 
   return renderOrderPage(
@@ -143,6 +148,7 @@ export default async function OrderPage({
       result={result}
       isBuyer={isBuyer}
       finance={finance}
+      shipments={shipments}
       offerLinks={result.kind === 'OK' ? sellerOfferLinks(session, result.data) : undefined}
       csrfToken={session.csrfToken}
       queueToken={queueToken}
