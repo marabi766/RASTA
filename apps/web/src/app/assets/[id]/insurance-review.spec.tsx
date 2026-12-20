@@ -34,6 +34,22 @@ const preview = {
   window: coverageWindow,
   offers: { sampleA: offer, sampleB: { ...offer, premiumMinor: '510000' } },
 };
+const choiceProps = { samples, newSaleOffers: preview.offers };
+function expectNoReceipt(renewalPolicyId: string | null): void {
+  expect(screen.queryByText(/^رسید شبیه‌سازی|هیچ پرداختی انجام نشد/)).toBeNull();
+  // Only current new-sale choices may show amounts before a receipt is verified.
+  expect(screen.queryAllByText(/ریال/).map((node) => node.textContent)).toEqual(
+    renewalPolicyId === null
+      ? [
+          'حق بیمه ۵۰۰٬۰۰۰ ریال',
+          'فرانشیز ۳۵٬۰۰۰ ریال',
+          'حق بیمه ۵۱۰٬۰۰۰ ریال',
+          'فرانشیز ۳۵٬۰۰۰ ریال',
+        ]
+      : [],
+  );
+}
+
 const policyId = 'INS-TEST';
 const review = {
   assetId: 'AST-TEST',
@@ -45,7 +61,133 @@ const confirm = { name: /^تأیید شبیه‌سازی/ };
 const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در این زبانه' };
 
 beforeEach(() => {
+  action.mockReset();
   sessionStorage.clear();
+});
+
+type SaleOffers = Extract<InsuranceQuoteRead, { kind: 'OK' }>['data']['offers'];
+function salePage(
+  offers: SaleOffers,
+  requireSelection: boolean,
+  tokens: Partial<typeof review.tokens> = review.tokens,
+): React.ReactElement {
+  return (
+    <AssetRecords
+      now={new Date('2027-01-10T08:00:00Z')}
+      inspections={{ kind: 'OK', data: [] }}
+      policies={{ kind: 'OK', data: [] }}
+      quoteLinks={{ assetId: review.assetId, context: 'test-context', requireSelection }}
+      renewal={undefined}
+      quotes={{
+        kind: 'OK',
+        data: { source: 'FIXTURE', window: coverageWindow, offers },
+        review: { ...review, renewalPolicyId: null, tokens },
+      }}
+    />
+  );
+}
+
+describe('new-sale choices', () => {
+  const second = { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' };
+  const offers = { sampleA: offer, sampleB: second };
+  const firstTerms = 'حق بیمه ۵۰۰٬۰۰۰ ریال فرانشیز ۳۵٬۰۰۰ ریال';
+  const secondTerms = 'حق بیمه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال فرانشیز ۰ ریال';
+  const reviewB = { name: 'بررسی پیشنهاد ' + samples.sampleB };
+
+  it('describes each direct review button with its own exact amounts', () => {
+    render(salePage(offers, false));
+    expect(
+      screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }),
+    ).toHaveAccessibleDescription(firstTerms);
+    expect(screen.getByRole('button', reviewB)).toHaveAccessibleDescription(secondTerms);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+  });
+
+  it.each([true, false])('omits unavailable or unsigned offers (selection %s)', (select) => {
+    const { rerender } = render(
+      salePage({ ...offers, sampleA: { status: 'UNAVAILABLE' } }, select),
+    );
+    const choices = () =>
+      select
+        ? screen.queryAllByRole('radio')
+        : screen.queryAllByRole('button', { name: /^بررسی پیشنهاد/ });
+    expect(choices()).toHaveLength(1);
+    expect(choices()[0]).toHaveAccessibleDescription(secondTerms);
+    rerender(salePage(offers, select, { sampleA: review.tokens.sampleA }));
+    expect(choices()).toHaveLength(1);
+    expect(choices()[0]).toHaveAccessibleDescription(firstTerms);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('binds the second choice through explicit review and confirmation and stops on repricing', async () => {
+    const fresh = { premiumMinor: '9223372036854775806', deductibleMinor: '1' };
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        sample: 'sampleB',
+        window: coverageWindow,
+        offer: second,
+        confirmation: 'signed-b',
+      })
+      .mockResolvedValueOnce({
+        kind: 'CHANGED',
+        comparisonHref: '/assets/AST-TEST',
+        repricing: { sample: 'sampleB', original: second, fresh },
+      });
+    const { rerender } = render(salePage(offers, true));
+    const radioB = () => screen.getByRole('radio', { name: samples.sampleB });
+    expect(screen.getByRole('radio', { name: samples.sampleA })).toHaveAccessibleDescription(
+      firstTerms,
+    );
+    expect(radioB()).toHaveAccessibleDescription(secondTerms);
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    fireEvent.click(radioB());
+    expect(radioB()).toBeChecked();
+    expect(action).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', reviewB));
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(screen.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeVisible();
+    expect(screen.getByText('فرانشیز نمونه ۰ ریال')).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(1);
+    const [assetId, policy, , baseline] = action.mock.calls[0]!;
+    expect([assetId, policy]).toEqual([review.assetId, null]);
+    expect(Array.from(baseline.entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, review.tokens.sampleB],
+    ]);
+    fireEvent.click(confirmation);
+    const change = await screen.findByRole('table', {
+      name: /تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ ب/,
+    });
+    expect(change).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
+    expect(change).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال');
+    const deductible = within(change).getByRole('row', { name: /فرانشیز/ });
+    expect(within(deductible).getByRole('cell', { name: '۰ ریال' })).toBeVisible();
+    expect(within(deductible).getByRole('cell', { name: '۱ ریال' })).toBeVisible();
+    expect(Array.from(action.mock.calls[1]![3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, 'signed-b'],
+    ]);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    rerender(
+      salePage({ ...offers, sampleB: { ...second, ...fresh } }, true, {
+        ...review.tokens,
+        sampleB: 'fresh-b',
+      }),
+    );
+    expect(radioB()).toHaveAccessibleDescription(
+      'حق بیمه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال فرانشیز ۱ ریال',
+    );
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    fireEvent.click(radioB());
+    expect(screen.getByRole('button', reviewB)).toBeEnabled();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+  });
 });
 
 it.each([
@@ -68,7 +210,7 @@ it.each([
       .mockResolvedValueOnce({ ...terms, confirmation: 'fresh' });
     const { container } = render(
       <InsuranceReview
-        samples={samples}
+        {...choiceProps}
         requireSelection={requireSelection}
         review={{ ...review, renewalPolicyId, ...(renewalPolicyId && { preview }) }}
       />,
@@ -130,7 +272,7 @@ it('returns to the only renewal offer without enabling confirmation for review-o
   });
   render(
     <InsuranceReview
-      samples={samples}
+      {...choiceProps}
       requireSelection={false}
       review={{
         ...review,
@@ -171,7 +313,7 @@ it.each([
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation });
     render(
       <InsuranceReview
-        samples={samples}
+        {...choiceProps}
         requireSelection={false}
         review={{ ...review, renewalPolicyId, ...(renewalPolicyId && { preview }) }}
       />,
@@ -218,7 +360,7 @@ it.each([
     const recoveryReference = 'opaque-reference';
     const slot = 'rasta:insurance:' + recoveryKey;
     const props = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
-    const page = <InsuranceReview samples={samples} requireSelection review={props} />;
+    const page = <InsuranceReview {...choiceProps} requireSelection review={props} />;
     const terms = {
       sample: 'sampleB',
       window: coverageWindow,
@@ -279,7 +421,7 @@ it.each([
     }
     third.rerender(
       <InsuranceReview
-        samples={samples}
+        {...choiceProps}
         requireSelection
         review={{ ...props, recoveryKey: 'another-scope' }}
       />,
@@ -318,7 +460,7 @@ it.each([
       .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
     const first = render(
       <InsuranceReview
-        samples={samples}
+        {...choiceProps}
         requireSelection
         review={{ ...scope, ...(renewalPolicyId && { preview }) }}
       />,
@@ -419,7 +561,7 @@ it.each([
     const recoveryKey = 'scope';
     const reference = 'opaque-status';
     const scope = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
-    const page = <InsuranceReview samples={samples} requireSelection review={scope} />;
+    const page = <InsuranceReview {...choiceProps} requireSelection review={scope} />;
     const terms = {
       sample: 'sampleB',
       window: coverageWindow,
@@ -444,7 +586,7 @@ it.each([
     expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': reference });
 
     const next = render(page);
-    expect(screen.queryByText(/ریال|هیچ پرداختی انجام نشد/)).toBeNull();
+    expectNoReceipt(renewalPolicyId);
     expect(action).toHaveBeenCalledTimes(2);
     expect(screen.getByRole('radio', { name: samples.sampleA })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', reopen));
@@ -463,12 +605,12 @@ it.each([
     ]);
     next.rerender(
       <InsuranceReview
-        samples={samples}
+        {...choiceProps}
         requireSelection
         review={{ ...scope, recoveryKey: 'other-org' }}
       />,
     );
-    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expectNoReceipt(renewalPolicyId);
   },
 );
 
@@ -482,11 +624,11 @@ it('retries a receipt lookup without using the selected offer or replaying confi
     window: coverageWindow,
     offer: preview.offers.sampleB,
   });
-  render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+  render(<InsuranceReview {...choiceProps} requireSelection review={scope} />);
   fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
   fireEvent.click(screen.getByRole('button', reopen));
   expect(await screen.findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
-  expect(screen.queryByText(/ریال|هیچ پرداختی انجام نشد/)).toBeNull();
+  expectNoReceipt(null);
   expect({ ...sessionStorage }).toEqual({ [slot]: 'reference' });
   fireEvent.click(screen.getByRole('button', reopen));
   expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
@@ -507,11 +649,12 @@ it('drops an expired receipt without exposing terms or disabling fresh review', 
   sessionStorage.setItem(slot, 'expired');
   action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
   const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
-  render(<InsuranceReview samples={samples} requireSelection={false} review={scope} />);
+  render(<InsuranceReview {...choiceProps} requireSelection={false} review={scope} />);
   fireEvent.click(screen.getByRole('button', reopen));
   expect(await screen.findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
   expect(sessionStorage.getItem(slot)).toBeNull();
-  expect(screen.queryByText(/ریال|expired|هیچ پرداختی انجام نشد/)).toBeNull();
+  expectNoReceipt(null);
+  expect(screen.queryByText(/expired/)).toBeNull();
   expect(screen.queryByRole('button', reopen)).toBeNull();
   expect(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA })).toBeEnabled();
   expect(action).toHaveBeenCalledTimes(1);
@@ -550,7 +693,7 @@ it.each([
         window: windowA,
         offer: { ...offer, premiumMinor: '480000', deductibleMinor: '32000' },
       });
-    render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+    render(<InsuranceReview {...choiceProps} requireSelection review={scope} />);
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
     const confirmB = await screen.findByRole('button', confirm);
@@ -601,7 +744,7 @@ it('keeps a pending request ahead of a saved receipt and promotes only verified 
   action
     .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'uncertain' })
     .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
-  render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+  render(<InsuranceReview {...choiceProps} requireSelection review={scope} />);
   fireEvent.click(screen.getByRole('button', status));
   const retry = await screen.findByRole('button', status);
   expect(screen.getAllByRole('button')).toEqual([retry]);
@@ -622,7 +765,7 @@ it('ignores a late receipt after switching organizations', async () => {
   );
   const page = (recoveryKey: string) => (
     <InsuranceReview
-      samples={samples}
+      {...choiceProps}
       requireSelection
       review={{ ...review, recoveryKey, renewalPolicyId: null }}
     />
@@ -634,7 +777,7 @@ it('ignores a late receipt after switching organizations', async () => {
   await act(async () => {
     resolve({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
   });
-  expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+  expectNoReceipt(null);
   expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': 'reference' });
 });
 
@@ -645,7 +788,7 @@ it('clears a rejected recovery reference without suggesting success or resubmitt
   action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
   render(
     <InsuranceReview
-      samples={samples}
+      {...choiceProps}
       requireSelection
       review={{ ...review, renewalPolicyId: null, recoveryKey }}
     />,
@@ -668,7 +811,7 @@ it('stops before dispatch if the tab cannot retain the status reference', async 
   });
   render(
     <InsuranceReview
-      samples={samples}
+      {...choiceProps}
       requireSelection={false}
       review={{ ...review, renewalPolicyId: null, recoveryKey: 'full' }}
     />,
@@ -707,7 +850,7 @@ it('permits a pre-dispatch retry then restores only status for an uncertain resp
     .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
   const page = (
     <InsuranceReview
-      samples={samples}
+      {...choiceProps}
       requireSelection={false}
       review={{ ...review, renewalPolicyId: null, recoveryKey }}
     />
