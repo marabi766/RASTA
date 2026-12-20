@@ -63,6 +63,7 @@ const choiceProps = { samples, newSale: { window: coverageWindow, offers: previe
 const receiptComparison = { name: /مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ/ };
 const proposedPeriods = { name: /دوره‌های پیشنهادی/ };
 const savedComparison = { name: 'مقایسهٔ دو رسید شبیه‌سازی' };
+const savedDifferences = { name: 'تفاوت مبالغ دو رسید' };
 const renewalComparison = { name: 'مقایسهٔ رسید شبیه‌سازی با بیمه‌نامهٔ فعلی' };
 const premiumLabel = 'سقف حق بیمه (ریال)';
 const deductibleLabel = 'سقف فرانشیز (ریال)';
@@ -1040,7 +1041,13 @@ describe('saved renewal simulation against its source policy', () => {
   it('compares only renewals of the selected policy through status fields', async () => {
     sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
     sessionStorage.setItem('rasta:insurance:other:receipt', 'unrelated');
-    action.mockResolvedValue(receipt);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({
+        ...receipt,
+        offer: { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' },
+      });
     render(page(source.validTo, null, true));
     fireEvent.click(
       screen.getByRole('button', {
@@ -1053,6 +1060,13 @@ describe('saved renewal simulation against its source policy', () => {
       }),
     );
     expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+    const differences = within(screen.getByRole('group', savedDifferences));
+    expect(
+      differences.getByText('حق بیمهٔ رسید شمارهٔ ۱، ۱ ریال بیشتر از رسید شمارهٔ ۲ است.'),
+    ).toBeVisible();
+    expect(
+      differences.getByText('فرانشیز رسید شمارهٔ ۱، ۳۵٬۰۰۰ ریال کمتر از رسید شمارهٔ ۲ است.'),
+    ).toBeVisible();
     expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
     expect(action).toHaveBeenCalledTimes(3);
     for (const [index, ref] of ['second', 'second', 'first'].entries()) {
@@ -1247,7 +1261,7 @@ describe('saved new-sale simulation in policy history', () => {
     ...receipt,
     sample: 'sampleA',
     window: earlierWindow,
-    offer: { ...offer, premiumMinor: '9223372036854775807' },
+    offer: { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' },
   } as const;
   const twoReferences = JSON.stringify([reference, 'older-reference']);
   async function compareSaved(): Promise<void> {
@@ -1259,7 +1273,7 @@ describe('saved new-sale simulation in policy history', () => {
     });
   }
 
-  it('rechecks both sales and aligns exact premiums and both coverage dates by saved receipt', async () => {
+  it('rechecks both sales and aligns premiums, deductibles and dates without comparing shifted periods', async () => {
     sessionStorage.setItem(saved, twoReferences);
     const { submitInsuranceReview: submit } =
       jest.requireActual<typeof InsuranceActions>('./insurance-actions');
@@ -1284,6 +1298,7 @@ describe('saved new-sale simulation in policy history', () => {
         formatMoney(receipt.offer.premiumMinor),
         formatMoney(olderReceipt.offer.premiumMinor),
       ],
+      ['فرانشیز نمونه', formatMoney(receipt.offer.deductibleMinor), '۰ ریال'],
       [
         'شروع پوشش',
         formatJalaliDateTime(coverageWindow.validFrom),
@@ -1295,6 +1310,8 @@ describe('saved new-sale simulation in policy history', () => {
         formatJalaliDateTime(earlierWindow.validTo),
       ],
     ]);
+    expect(history().queryByRole('group', savedDifferences)).toBeNull();
+    expect(history().getByText(/تفاوت مبالغ محاسبه نمی‌شود/)).toBeVisible();
     expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
     expect(screen.queryByRole('button', confirm)).toBeNull();
     expect(view.container.innerHTML).not.toMatch(/opaque-history-status|older-reference/);
@@ -1314,6 +1331,96 @@ describe('saved new-sale simulation in policy history', () => {
     expect(history().queryByText(/ریال/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(3);
   });
+
+  it('distinguishes equal premiums from a one-rial deductible difference on equivalent UTC dates', async () => {
+    sessionStorage.setItem(saved, twoReferences);
+    const first = {
+      ...receipt,
+      offer: { ...receipt.offer, deductibleMinor: '9223372036854775806' },
+    };
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({
+        ...olderReceipt,
+        window: {
+          ...coverageWindow,
+          validFrom: '2027-01-11T00:00:00.000Z',
+          validTo: '2028-01-11T00:00:00.000Z',
+        },
+        offer: { ...receipt.offer, deductibleMinor: '9223372036854775807' },
+      });
+    render(page());
+    await compareSaved();
+    const table = within(await history().findByRole('table', savedComparison));
+    const row = table.getByRole('row', { name: /فرانشیز نمونه/ });
+    expect(
+      within(row)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال', '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال']);
+    const differences = within(history().getByRole('group', savedDifferences));
+    expect(differences.getByText('حق بیمهٔ دو رسید برابر است.')).toBeVisible();
+    expect(
+      differences.getByText('فرانشیز رسید شمارهٔ ۲، ۱ ریال بیشتر از رسید شمارهٔ ۱ است.'),
+    ).toBeVisible();
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+  });
+
+  // @ts-expect-error Only third-party coverage is available today. Exercise the guard in isolation.
+  const otherCoverage: typeof coverageWindow.coverage = 'COMPREHENSIVE';
+  it.each([
+    ['start', { validFrom: earlierWindow.validFrom }],
+    ['end', { validTo: earlierWindow.validTo }],
+    ['coverage', { coverage: otherCoverage }],
+  ] as const)('withholds both differences when only the %s differs', async (_, change) => {
+    sessionStorage.setItem(saved, twoReferences);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({
+        ...olderReceipt,
+        window: { ...coverageWindow, ...change },
+      });
+    render(page());
+    await compareSaved();
+    expect(await history().findByRole('table', savedComparison)).toBeVisible();
+    expect(history().getByText(/تفاوت مبالغ محاسبه نمی‌شود/)).toBeVisible();
+    expect(history().queryByRole('group', savedDifferences)).toBeNull();
+    expect(history().queryByText(/بیشتر از رسید|کمتر از رسید|دو رسید برابر/)).toBeNull();
+  });
+
+  it.each([1, 2])(
+    'withdraws both receipts when access is revoked at status check %i',
+    async (step) => {
+      sessionStorage.setItem(saved, twoReferences);
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockImplementation(submit);
+      const check = jest.mocked(confirmInsuranceSimulation).mockClear();
+      const csrf = jest.mocked(verifyCsrf).mockClear();
+      for (let i = 0; i <= step; i++) {
+        csrf.mockReturnValueOnce({ ok: true });
+        // The scoped status reader returns undefined on lost write permission or FORBIDDEN.
+        check.mockResolvedValueOnce(i === step ? undefined : receipt);
+      }
+      render(page());
+      await compareSaved();
+      expect(await history().findByText(/مهلت نمایش/)).toBeVisible();
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByRole('group', savedDifferences)).toBeNull();
+      expect(history().queryByText(/ریال|^رسید شبیه‌سازی|دو رسید برابر/)).toBeNull();
+      expect(check.mock.calls.map(([, , , ref, operation]) => [ref, operation])).toEqual(
+        [reference, reference, 'older-reference']
+          .slice(0, step + 1)
+          .map((ref) => [ref, 'NEW_SALE_STATUS']),
+      );
+      expect(csrf).toHaveBeenCalledTimes(step + 1);
+      expect(sessionStorage.getItem(saved)).toBe(
+        JSON.stringify([step === 1 ? 'older-reference' : reference]),
+      );
+    },
+  );
 
   it.each([
     ['expired first', { kind: 'UNAVAILABLE' }, undefined, /مهلت نمایش/, ['older-reference']],
