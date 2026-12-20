@@ -1,4 +1,4 @@
-import { RFQ_AGGREGATE } from '@rasta/contracts';
+import { PURCHASE_ORDER_APPROVAL_AGGREGATE, RFQ_AGGREGATE } from '@rasta/contracts';
 import type { ProcurementEventName } from './events';
 
 /**
@@ -29,6 +29,7 @@ export const AGGREGATE_OF = {
   AGGREGATION_CANCELLED: AGGREGATION_AGGREGATE_TYPE,
   AGGREGATION_SETTING_CHANGED: SETTING_AGGREGATE_TYPE,
   PURCHASE_ORDER_POLICY_CHANGED: 'PurchaseOrderPolicy',
+  PURCHASE_ORDER_APPROVAL_ACTION: PURCHASE_ORDER_APPROVAL_AGGREGATE,
   RFQ_ISSUED: RFQ_AGGREGATE_TYPE,
   RFQ_CLOSED: RFQ_AGGREGATE_TYPE,
   RFQ_CANCELLED: RFQ_AGGREGATE_TYPE,
@@ -50,6 +51,7 @@ export const AGGREGATE_OF = {
 
 /** The events keyed by the RFQ they concern (ADR-070 § 9: an RFQ and its quotations are one stream). */
 const RFQ_KEYED: ReadonlySet<ProcurementEventName> = new Set([
+  'PURCHASE_ORDER_APPROVAL_ACTION',
   'RFQ_ISSUED',
   'RFQ_CLOSED',
   'RFQ_CANCELLED',

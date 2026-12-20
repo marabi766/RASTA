@@ -1,4 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { parseEnvelope, type PurchaseOrderApprovalActionPayload } from '@rasta/contracts';
+import { runWithContext, type OutboxRow } from '@rasta/nest-common';
+import { createEnqueueRequestAudit } from '../purchase-order/approval-request-audit';
 import { AGGREGATE_OF, resolvePartitionKey } from './routing';
 import {
   PROCUREMENT_EVENT_SCHEMAS,
@@ -21,6 +24,17 @@ const window = {
 };
 
 const QUOTATION = 'QOT_01JABCDEFGHJKMNPQRSTVWXYZ4';
+
+const APPROVAL_REQUEST = {
+  action: 'REQUESTED',
+  organizationId: 'ORG-BUYER',
+  rfqId: RFQ,
+  approvalId: 'POA_01JABCDEFGHJKMNPQRSTVWXYZ3',
+  actorId: 'USR_SELECTOR',
+  requestedAt: AT,
+  requestId: randomUUID(),
+  correlationId: randomUUID(),
+} satisfies PurchaseOrderApprovalActionPayload;
 
 /** A quotation's receipt as published: digests and identifiers, never a price, answer or note. */
 const QUOTATION_RECEIPT = {
@@ -184,6 +198,7 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     hierarchyVersion: 7,
     status: 'ACTIVE',
   },
+  PURCHASE_ORDER_APPROVAL_ACTION: APPROVAL_REQUEST,
   AGGREGATION_SETTING_CHANGED: {
     organizationId: 'ORG_BUYER',
     settingVersion: 2,
@@ -251,13 +266,14 @@ const KEY_OF = (name: ProcurementEventName): string =>
     : name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
       ? 'ORG_BUYER'
       : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
+          name === 'PURCHASE_ORDER_APPROVAL_ACTION' ||
           name.startsWith('QUOTATION_') ||
           name.startsWith('QUOTATIONS_')
         ? RFQ
         : 'AGG_1';
 
-describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => {
-  it('have a schema and an aggregate for each demand, aggregation, RFQ and quotation event', () => {
+describe('the procurement events (ADR-070 § 9)', () => {
+  it('have a schema and an aggregate for every registered event', () => {
     const names = [
       'DEMAND_SUBMITTED',
       'DEMAND_WITHDRAWN',
@@ -268,6 +284,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'AGGREGATION_CANCELLED',
       'AGGREGATION_SETTING_CHANGED',
       'PURCHASE_ORDER_POLICY_CHANGED',
+      'PURCHASE_ORDER_APPROVAL_ACTION',
       'RFQ_ISSUED',
       'RFQ_CLOSED',
       'RFQ_CANCELLED',
@@ -292,7 +309,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
   });
 
   it.each(Object.keys(PUBLISHED) as ProcurementEventName[])(
-    '%s accepts its payload as published and is keyed by the aggregation — a setting by its organization, an RFQ’s by the RFQ',
+    '%s accepts its published payload and selects the expected partition',
     (name) => {
       const payload = validateProcurementPayload(name, PUBLISHED[name]);
       expect(resolvePartitionKey(name, payload).key).toBe(KEY_OF(name));
@@ -309,6 +326,99 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       }
     },
   );
+
+  describe('purchase order approval request evidence', () => {
+    const name = PROCUREMENT_EVENTS.PURCHASE_ORDER_APPROVAL_ACTION;
+    const audit = APPROVAL_REQUEST;
+    const actor = {
+      authType: 'USER' as const,
+      organizationId: audit.organizationId,
+      organizationIds: [audit.organizationId],
+      roles: ['ORGANIZATION_ADMIN'],
+      requestId: audit.requestId,
+      correlationId: audit.correlationId,
+      startedAt: 0,
+      userId: audit.actorId,
+      platformUserId: true,
+      issuer: 'issuer',
+      subject: 'selector',
+    };
+
+    function fixture() {
+      const enqueue = createEnqueueRequestAudit({ SERVICE_VERSION: '1.0.0' });
+      const allocate = jest.fn().mockResolvedValue([{ allocated: 7n }]);
+      const create = jest.fn<Promise<void>, [{ data: OutboxRow }]>().mockResolvedValue(undefined);
+      const tx = {
+        $queryRawUnsafe: allocate,
+        outboxMessage: { create },
+      } as unknown as Parameters<typeof enqueue>[0];
+      return {
+        allocate,
+        create,
+        write: (input: PurchaseOrderApprovalActionPayload) =>
+          runWithContext(actor, () => enqueue(tx, input)),
+      };
+    }
+
+    it('round-trips the writer’s approval aggregate on the RFQ stream', async () => {
+      const { write, allocate, create } = fixture();
+      await write(audit);
+      expect(allocate).toHaveBeenCalledWith(expect.any(String), 'rasta.procurement.v1', RFQ);
+      expect(create).toHaveBeenCalledTimes(1);
+      const row = create.mock.calls[0]?.[0].data;
+      const wire: unknown = JSON.parse(JSON.stringify(row?.payload));
+      const envelope = parseEnvelope(wire, PROCUREMENT_EVENT_SCHEMAS[name]);
+      expect(envelope).toMatchObject({
+        eventName: name,
+        aggregateType: 'PurchaseOrderApprovalRequest',
+        aggregateId: audit.approvalId,
+        tenantId: audit.organizationId,
+        actor: { type: 'USER', id: audit.actorId },
+        correlationId: audit.correlationId,
+        occurredAt: AT,
+        streamSeq: 7,
+        streamKey: RFQ,
+      });
+      const payload = validateProcurementPayload(name, envelope.payload);
+      expect(payload).toStrictEqual(audit);
+      expect(row).toMatchObject({
+        topic: 'rasta.procurement.v1',
+        partitionKey: resolvePartitionKey(name, payload).key,
+        aggregateType: AGGREGATE_OF[name],
+        aggregateId: payload.approvalId,
+        organizationId: payload.organizationId,
+      });
+    });
+
+    it('refuses another tenant before allocating a sequence or writing evidence', async () => {
+      const { write, allocate, create } = fixture();
+      await expect(write({ ...audit, organizationId: 'ORG-OTHER' })).rejects.toThrow(
+        'Invalid purchase order approval evidence',
+      );
+      expect(allocate).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('never falls back to another partition when the RFQ is missing', () => {
+      expect(() =>
+        resolvePartitionKey(name, {
+          organizationId: audit.organizationId,
+          aggregationId: AGGREGATION,
+        }),
+      ).toThrow(/no rfqId/);
+    });
+
+    it('rejects frozen quotation terms at the registry boundary', () => {
+      const terms = {
+        quotationId: QUOTATION,
+        supplierOrganizationId: 'ORG-SELLER',
+        unitPriceMinor: '100',
+      };
+      expect(() => validateProcurementPayload(name, { ...audit, terms })).toThrow(
+        /does not match its published contract/,
+      );
+    });
+  });
 
   it('keeps scoring decisions and denials free of scores, identities of suppliers and reasons', () => {
     const { quotationId, ...audit } = PUBLISHED.RFQ_SCORING;

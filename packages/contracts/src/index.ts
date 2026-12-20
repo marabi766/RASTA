@@ -35,7 +35,11 @@ export {
   orderReviewReceiptSchema,
   type OrderReviewReceipt,
 } from './common/order-review-receipt';
-export { ORDER_PLACEMENT, orderPlacementMessage, orderPlacementReceiptSchema } from './common/order-placement';
+export {
+  ORDER_PLACEMENT,
+  orderPlacementMessage,
+  orderPlacementReceiptSchema,
+} from './common/order-placement';
 export { RETURN_WRITE, returnReceiptMessage, returnReceiptSchema } from './common/return-receipt';
 
 export {
@@ -296,6 +300,13 @@ export type {
   QuotationRevisedPayload,
   QuotationWithdrawnPayload,
 } from './events/procurement-quotation';
+export {
+  PROCUREMENT_APPROVAL_EVENTS,
+  PROCUREMENT_APPROVAL_EVENT_SCHEMAS,
+  PURCHASE_ORDER_APPROVAL_AGGREGATE,
+  purchaseOrderApprovalActionPayloadSchema,
+} from './events/procurement-approval';
+export type { PurchaseOrderApprovalActionPayload } from './events/procurement-approval';
 export {
   INVENTORY_SHIPMENT_EVENTS,
   INVENTORY_SHIPMENT_EVENT_SCHEMAS,
