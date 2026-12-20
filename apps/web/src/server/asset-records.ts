@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { EncryptJWT, jwtDecrypt } from 'jose';
 import { z } from 'zod';
 import {
   amountMinorSchema,
@@ -370,6 +371,30 @@ async function readInsuranceQuotes(
 
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
+const RECOVERY_MAX_LENGTH = 2048;
+const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
+
+// Separate the public storage slot from the server-only status encryption key.
+function recoveryDigest(
+  purpose: 'slot' | 'status',
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+): Buffer {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/insurance/v1',
+        purpose,
+        session.subject,
+        session.csrfToken,
+        actingOrganizationId(session),
+        assetId,
+        renewalPolicyId,
+      ]),
+    )
+    .digest();
+}
 const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
 type SampleAmounts = z.infer<typeof sampleAmounts>;
 
@@ -409,6 +434,7 @@ function currentTerms(
 }
 
 export interface InsuranceReviewForm {
+  readonly recoveryKey?: string;
   readonly assetId: string;
   readonly renewalPolicyId: string | null;
   readonly csrfToken: string;
@@ -579,6 +605,7 @@ export async function fetchInsuranceQuotes(
   return {
     ...comparison,
     review: {
+      recoveryKey: recoveryDigest('slot', session, assetId, renewalPolicyId).toString('base64url'),
       assetId,
       renewalPolicyId,
       csrfToken: session.csrfToken,
@@ -609,7 +636,8 @@ export type InsuranceSimulationResult =
   | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
 
 export type InsuranceReviewResult =
-  ReviewFailure | ({ kind: 'REVIEWED'; confirmation?: string } & ReviewedTerms);
+  | ReviewFailure
+  | ({ kind: 'REVIEWED'; confirmation?: string; recoveryReference?: string } & ReviewedTerms);
 
 async function freshReviewContext(
   session: WebSession,
@@ -671,14 +699,21 @@ export async function reviewInsuranceQuote(
   }
   const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
   if (renewal && !result.data.ownershipBinding) return reviewed;
+  const command = {
+    assetId,
+    renewalPolicyId,
+    sample,
+    terms: selection.terms,
+    submissionId: randomUUID(),
+  };
+  const ttl = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
   return {
     ...reviewed,
-    confirmation: signPayload(
-      session,
-      SIMULATION_PURPOSE,
-      { assetId, renewalPolicyId, sample, terms: selection.terms, submissionId: randomUUID() },
-      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
-    ),
+    confirmation: signPayload(session, SIMULATION_PURPOSE, command, ttl),
+    recoveryReference: await new EncryptJWT(command)
+      .setProtectedHeader(RECOVERY_HEADER)
+      .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
+      .encrypt(recoveryDigest('status', session, assetId, renewalPolicyId)),
   };
 }
 
@@ -693,7 +728,24 @@ export async function confirmInsuranceSimulation(
     return undefined;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
-  const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  // Keep signed in-memory status checks working. A restored reference can never authorize dispatch.
+  let selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  if (!selection && operation === status && token.length <= RECOVERY_MAX_LENGTH) {
+    try {
+      const { payload } = await jwtDecrypt(
+        token,
+        recoveryDigest('status', session, assetId, renewalPolicyId),
+        {
+          keyManagementAlgorithms: [RECOVERY_HEADER.alg],
+          contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
+          requiredClaims: ['exp'],
+        },
+      );
+      selection = simulationSelection.parse(payload);
+    } catch {
+      return undefined;
+    }
+  }
   const organizationId = actingOrganizationId(session);
   if (
     !selection ||

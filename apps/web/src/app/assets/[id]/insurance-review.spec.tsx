@@ -199,3 +199,180 @@ it.each([
     }
   },
 );
+
+it.each([
+  [null, NEW_SALE_STATUS_FIELD],
+  [policyId, RENEWAL_STATUS_FIELD],
+] as const)(
+  'restores a lost acknowledgement after reload without another dispatch (policy %s)',
+  async (renewalPolicyId, field) => {
+    const recoveryKey = 'opaque-slot';
+    const recoveryReference = 'opaque-reference';
+    const slot = 'rasta:insurance:' + recoveryKey;
+    const props = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
+    const page = <InsuranceReview samples={samples} requireSelection review={props} />;
+    const terms = {
+      sample: 'sampleB',
+      window: coverageWindow,
+      offer: preview.offers.sampleB,
+    } as const;
+    const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+    let savedAtDispatch: string | null = null;
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        ...terms,
+        confirmation: 'dispatch',
+        recoveryReference,
+      })
+      .mockImplementationOnce(async () => {
+        savedAtDispatch = sessionStorage.getItem(slot);
+        throw new Error('lost acknowledgement');
+      })
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: recoveryReference })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    const first = render(page);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+    const dispatch = await screen.findByRole('button', confirm);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    fireEvent.click(dispatch);
+    expect(await screen.findByRole('button', status)).toBeVisible();
+    expect(savedAtDispatch).toBe(recoveryReference);
+    expect(sessionStorage.length).toBe(1);
+    first.unmount();
+
+    const second = render(page);
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+    const check = screen.getByRole('button', status);
+    expect(screen.getAllByRole('button')).toEqual([check]);
+    fireEvent.click(check);
+    expect(await screen.findByText(/پاسخ شبیه‌ساز تأیید نشد/)).toBeVisible();
+    expect(sessionStorage.getItem(slot)).toBe(recoveryReference);
+    second.unmount();
+
+    const third = render(page);
+    fireEvent.click(screen.getByRole('button', status));
+    expect(
+      await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+    ).toBeVisible();
+    expect(screen.getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(4);
+    expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
+    for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
+      expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [field, recoveryReference],
+      ]);
+    }
+    third.rerender(
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        review={{ ...props, recoveryKey: 'another-scope' }}
+      />,
+    );
+    expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+  },
+);
+
+it('clears a rejected recovery reference without suggesting success or resubmitting', async () => {
+  const recoveryKey = 'stale-slot';
+  const slot = 'rasta:insurance:' + recoveryKey;
+  sessionStorage.setItem(slot, 'expired');
+  action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  render(
+    <InsuranceReview
+      samples={samples}
+      requireSelection
+      review={{ ...review, renewalPolicyId: null, recoveryKey }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
+  expect(await screen.findByText(/مهلت پیگیری پایان یافته است/)).toBeVisible();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(sessionStorage.getItem(slot)).toBeNull();
+  expect(action).toHaveBeenCalledTimes(1);
+});
+
+it('stops before dispatch if the tab cannot retain the status reference', async () => {
+  action.mockResolvedValueOnce({
+    kind: 'REVIEWED',
+    sample: 'sampleA',
+    window: coverageWindow,
+    offer,
+    confirmation: 'dispatch',
+    recoveryReference: 'reference',
+  });
+  render(
+    <InsuranceReview
+      samples={samples}
+      requireSelection={false}
+      review={{ ...review, renewalPolicyId: null, recoveryKey: 'full' }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+  const button = await screen.findByRole('button', confirm);
+  const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+    throw new Error('full');
+  });
+  try {
+    fireEvent.click(button);
+    expect(await screen.findByText(/ذخیرهٔ شناسهٔ پیگیری/)).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button')).toBeNull();
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+it('permits a pre-dispatch retry then restores only status for an uncertain response', async () => {
+  const recoveryKey = 'retry';
+  const slot = 'rasta:insurance:' + recoveryKey;
+  const confirmation = 'dispatch';
+  const recoveryReference = 'reference';
+  action
+    .mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: coverageWindow,
+      offer,
+      confirmation,
+      recoveryReference,
+    })
+    .mockResolvedValueOnce({ kind: 'RETRY', confirmation, retryConfirmation: true })
+    .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
+    .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+  const page = (
+    <InsuranceReview
+      samples={samples}
+      requireSelection={false}
+      review={{ ...review, renewalPolicyId: null, recoveryKey }}
+    />
+  );
+  const first = render(page);
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+  fireEvent.click(await screen.findByRole('button', confirm));
+  const retry = await screen.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' });
+  expect(sessionStorage.getItem(slot)).toBeNull();
+  fireEvent.click(retry);
+  const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+  expect(await screen.findByRole('button', status)).toBeVisible();
+  expect(sessionStorage.getItem(slot)).toBe(recoveryReference);
+  first.unmount();
+  render(page);
+  fireEvent.click(screen.getByRole('button', status));
+  expect(await screen.findByText(/رسید شبیه‌سازی/)).toBeVisible();
+  expect(action.mock.calls.map(([, , , form]) => form.get(SUBMISSION_FIELD))).toEqual([
+    null,
+    confirmation,
+    confirmation,
+    null,
+  ]);
+  expect(action.mock.calls[3]?.[3].get(NEW_SALE_STATUS_FIELD)).toBe(recoveryReference);
+  expect(sessionStorage.getItem(slot)).toBeNull();
+});
