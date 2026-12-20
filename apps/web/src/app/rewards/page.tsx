@@ -1164,8 +1164,10 @@ function ParticipationDetails({
 
 function RecognitionDetails({
   result,
+  retryHref,
 }: {
   result: Awaited<ReturnType<typeof fetchMyRecognition>>;
+  retryHref: string;
 }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
     return <p>سطح و نشان‌ها در دسترس نیستند.</p>;
@@ -1173,7 +1175,7 @@ function RecognitionDetails({
     return (
       <div className="space-y-3">
         <ErrorState title="دریافت سطح و نشان‌ها ممکن نشد" correlationId={result.correlationId} />
-        <ButtonLink href="/rewards" tone="quiet">
+        <ButtonLink href={retryHref} tone="quiet">
           تلاش دوباره
         </ButtonLink>
       </div>
@@ -1477,7 +1479,13 @@ export default async function RewardsPage({
               />
             </Section>
             <Section headingId="recognition" title="سطح و نشان‌های من">
-              <RecognitionDetails result={recognition} />
+              <RecognitionDetails
+                result={recognition}
+                retryHref={pageHref(session, '/rewards#recognition', {
+                  ...historyParams(expanded, returnCursor),
+                  review: undefined,
+                })}
+              />
             </Section>
             {issuance && (
               <Section
