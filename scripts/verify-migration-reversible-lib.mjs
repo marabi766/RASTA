@@ -3759,6 +3759,9 @@ export const EXPECTED = {
       'performance_score_source_event',
       // ADR-052 step 5: orders that concluded, for the Q-78 denominator.
       'performance_concluded_outcome',
+      // ADR-052 §§8,12,15. A marker distinguishes an empty outcome set from unknown history.
+      'performance_score_private_snapshot',
+      'performance_score_source_outcome',
     ],
     // ADR-052 step 2. The freeze, the no-truncate pair, the deferred 100% sum
     // and the successor rule. A round trip that lost any one of them would
@@ -3789,6 +3792,13 @@ export const EXPECTED = {
       // ADR-052 step 5. The concluded-outcome store is append-only too.
       'trg_performance_concluded_outcome_append_only',
       'trg_performance_concluded_outcome_no_truncate',
+      'trg_performance_score_private_snapshot_append_only',
+      'trg_performance_score_private_snapshot_no_truncate',
+      'trg_performance_score_private_snapshot_sealed',
+      'trg_performance_score_source_outcome_append_only',
+      'trg_performance_score_source_outcome_no_truncate',
+      'trg_performance_score_source_outcome_sealed',
+      'trg_performance_score_private_sources',
     ],
     functions: [
       'performance_formula_version_guard',
@@ -3800,6 +3810,8 @@ export const EXPECTED = {
       'performance_score_child_sealed',
       'performance_score_snapshot_consistent',
       'performance_concluded_outcome_append_only',
+      'performance_score_private_sealed',
+      'performance_score_private_sources',
     ],
     indexes: [
       'ux_performance_formula_version_number',
@@ -3816,6 +3828,11 @@ export const EXPECTED = {
       'ux_performance_score_snapshot_tenant',
       // ADR-052 step 5: rule 8 for concluded outcomes.
       'ux_performance_concluded_outcome_source',
+      'ux_supplier_tenant_id',
+      'ux_performance_concluded_outcome_tenant_source',
+      'ux_performance_score_snapshot_supplier',
+      'ux_performance_score_snapshot_replay',
+      'ix_performance_score_source_outcome_source',
     ],
     types: [
       'PerformanceFormulaStatus',
@@ -3881,6 +3898,11 @@ export const EXPECTED = {
       // ADR-052 step 5.
       'ck_performance_event_dispute',
       'ck_performance_concluded_outcome_text_not_blank',
+      'ck_performance_score_snapshot_replay',
+      'performance_score_private_snapshot_snapshot_fkey',
+      'performance_score_private_snapshot_supplier_fkey',
+      'performance_score_source_outcome_snapshot_fkey',
+      'performance_score_source_outcome_outcome_fkey',
     ],
   },
   /**
