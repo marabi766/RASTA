@@ -76,6 +76,29 @@ it('persists before dispatch, restores a completely lost action after reload and
   expect(sessionStorage.length).toBe(0);
 });
 
+it('does not restore or replay a confirmed retry on a subsequent same-tab mount', async () => {
+  sessionStorage.setItem('rewards.inactive-order-rule.v1', review.token);
+  const submit = jest.mocked(submitRewardRule).mockResolvedValueOnce({ kind: 'CREATED' });
+  const recovered = render(
+    <RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'new' }} />,
+  );
+
+  const retry = await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  expect((await screen.findByRole('status')).textContent).toContain('تأیید شد');
+  expect(submit).toHaveBeenCalledTimes(1);
+  recovered.unmount();
+
+  await act(async () => {
+    render(<RewardRuleForm csrf="csrf" submission={{ id: 'fresh', replay: 'new' }} />);
+  });
+
+  expect(screen.queryByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeNull();
+  expect(submitRewardRuleReview).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
 it.each(['INVALID', 'EXPIRED', 'REFUSED'] as const)(
   'discards %s recovery without exposing terms or writing',
   async (kind) => {
