@@ -107,20 +107,22 @@ describe('the policies', () => {
     },
   );
 
-  it('names both differing coverage dates in Persian in chronological order', () => {
+  it.each([
+    [['validFrom'], 'تاریخ شروع اعتبار'],
+    [['validTo'], 'تاریخ پایان اعتبار'],
+    [['validTo', 'validFrom'], 'تاریخ شروع اعتبار و تاریخ پایان اعتبار'],
+  ] as const)('labels only the differing dates %j in Persian, start first', (fields, label) => {
     const row = policy({
       verification: {
         source: 'FIXTURE',
         result: 'MISMATCH',
         live: 'UNCONFIRMED',
-        mismatchedFields: ['validTo', 'validFrom'],
+        mismatchedFields: [...fields],
       },
     });
     render(<AssetRecords policies={ok([row])} inspections={ok([])} now={NOW} />);
     const list = within(screen.getByTestId('policy-list'));
-    expect(
-      list.getByText('مغایرت با نمونه در تاریخ شروع اعتبار و تاریخ پایان اعتبار'),
-    ).toBeVisible();
+    expect(list.getByText(`مغایرت با نمونه در ${label}`)).toBeVisible();
     expect(list.getByText('تأیید نشده است')).toBeVisible();
   });
 
