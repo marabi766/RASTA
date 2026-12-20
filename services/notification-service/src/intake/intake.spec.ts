@@ -18,7 +18,7 @@ function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
     correlationId: 'COR_1',
     causationId: 'CAU_1',
     payload: {
-      assetId: 'AST_1',
+      assetId: 'AST-SEED-1',
       organizationId: 'ORG_A',
       policyId: 'POL_1',
       insurerName: 'Insurer',
@@ -69,7 +69,7 @@ describe('intake decision', () => {
     expect(intent.subjectId).toBe('POL_1');
     expect(intent.dedupeKey).toMatch(/^[0-9a-f]{64}$/);
     expect(intent.contextData).toEqual({
-      assetId: 'AST_1',
+      assetId: 'AST-SEED-1',
       policyId: 'POL_1',
       insurerName: 'Insurer',
       validTo: '2026-10-17T00:00:00.000Z',
@@ -130,7 +130,7 @@ describe('intake decision', () => {
 
     it('refuses a payload that fails the rule schema, naming paths and never values', () => {
       const bad = envelope({
-        payload: { assetId: 'AST_1', daysRemaining: 'seven', secret: 'hunter2' },
+        payload: { assetId: 'AST-SEED-1', daysRemaining: 'seven', secret: 'hunter2' },
       });
       let caught: PoisonEventError | undefined;
       try {

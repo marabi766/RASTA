@@ -146,7 +146,7 @@ describe('rule catalogue — NTF-001 cut', () => {
 
   it('accepts a payload with extra fields — a producer adding one is not a poison event', () => {
     const parsed = INSURANCE_EXPIRING_RULE.payloadSchema.safeParse({
-      assetId: 'a',
+      assetId: 'AST-SEED-1',
       organizationId: 'o',
       policyId: 'p',
       insurerName: 'i',

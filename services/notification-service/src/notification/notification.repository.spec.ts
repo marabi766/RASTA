@@ -1,8 +1,11 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
+import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { ulid } from 'ulid';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
-import type { IntentInput } from '../intake/intake';
+import { DispatcherConsumer } from '../intake/dispatcher.consumer';
+import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
@@ -58,6 +61,30 @@ describe('quietWindowFor', () => {
     });
   });
 });
+
+const inspectionDelivery = { topic: 'rasta.insurance.v1', partition: 0 };
+
+function inspectionEvent(organizationId: string, assetId: string): EventEnvelope {
+  return {
+    eventId: ulid(),
+    eventName: 'INSPECTION_EXPIRING',
+    eventVersion: 1,
+    occurredAt: '2026-01-01T00:00:00.000Z',
+    producer: 'asset-service',
+    producerVersion: '0.1.0',
+    aggregateType: 'TechnicalInspection',
+    aggregateId: 'inspection-a',
+    tenantId: organizationId,
+    correlationId: 'correlation-a',
+    payload: {
+      assetId,
+      inspectionId: 'inspection-a',
+      organizationId,
+      validTo: '2026-01-08T00:00:00.000Z',
+      daysRemaining: 7,
+    },
+  };
+}
 
 describe('notification dedupe window', () => {
   const dayMs = 86_400_000;
@@ -149,6 +176,38 @@ describe('notification dedupe window', () => {
     } as unknown as PrismaService;
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
+
+  it('accepts one inspection per tenant across retries and repeated facts', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const consumer = new DispatcherConsumer(
+        () => {
+          throw new Error('Unexpected broker access');
+        },
+        repository,
+        1,
+        { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
+      );
+      const retry = { ...inspectionDelivery, topic: inspectionDelivery.topic + '.retry' };
+      for (const organizationId of ['org-a', 'org-b']) {
+        const event = inspectionEvent(organizationId, 'AST-SEED-1');
+        await expect(consumer.handle(event, inspectionDelivery)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(
+          consumer.handle({ ...event, eventId: ulid() }, inspectionDelivery),
+        ).resolves.toBe('SKIPPED');
+        expect(create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ organizationId, sourceEventId: event.eventId }),
+          }),
+        );
+      }
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
 
   describe.each([
     { path: 'fresh', seq: 3n, kind: 'CREATED', status: 'PENDING', reason: null },
@@ -374,6 +433,7 @@ describe('notification dispatch transaction', () => {
       },
     });
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const inbox = jest.fn(table('inAppNotification').createMany);
     const tx = {
       notificationIntent: { updateMany },
       notificationPreference: { findMany: async () => preferences },
@@ -381,7 +441,7 @@ describe('notification dispatch transaction', () => {
       recipientResolution: table('recipientResolution'),
       notificationDelivery: table('notificationDelivery'),
       deliveryAttempt: table('deliveryAttempt'),
-      inAppNotification: table('inAppNotification'),
+      inAppNotification: { createMany: inbox },
     };
     const commit = jest.fn();
     const transaction = jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
@@ -424,6 +484,7 @@ describe('notification dispatch transaction', () => {
       defer: () => repository.deferResolution(intent, 'RETRY', now),
       suppress: () => repository.suppress(intent, 'NO_ELIGIBLE_RECIPIENT'),
       dispatch,
+      inbox,
       intent,
       updateMany,
       transaction,
@@ -432,6 +493,31 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  it.each([
+    ['org-a', 'AST-SEED-1'],
+    ['org-b', `AST_${ulid()}`],
+  ])(
+    'dispatches the exact inspection link only to opted-in recipients in %s',
+    async (organizationId, assetId) => {
+      const h = fixture();
+      const decision = decideIntake(inspectionEvent(organizationId, assetId), inspectionDelivery);
+      if (decision.kind !== 'INTENT') throw new Error('Expected an inspection intent');
+      Object.assign(h.intent, decision.intent);
+      await h.run();
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: ['one', 'two'].map((userId) =>
+          expect.objectContaining({
+            organizationId,
+            userId,
+            subjectId: 'inspection-a',
+            actionPath: `/assets/${assetId}`,
+          }),
+        ),
+      });
+    },
+  );
 
   it.each([undefined, null, '', ' \t\n'])(
     'refuses every resolution write with claim token %p',

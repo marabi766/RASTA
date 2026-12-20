@@ -1,4 +1,5 @@
 import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
+import { assetIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import type { ContextData } from './context-sanitiser';
@@ -95,9 +96,10 @@ export interface NotificationRule<TPayload = unknown> {
 // Payload shapes — the fields read, with the producer's own types
 // ---------------------------------------------------------------------------
 
+// Validate asset links before context sanitisation can change the destination ID.
 const insuranceExpiringPayload = z
   .object({
-    assetId: z.string().min(1),
+    assetId: assetIdSchema,
     organizationId: z.string().min(1),
     policyId: z.string().min(1),
     insurerName: z.string(),
@@ -108,7 +110,7 @@ const insuranceExpiringPayload = z
 
 const inspectionExpiringPayload = z
   .object({
-    assetId: z.string().min(1),
+    assetId: assetIdSchema,
     organizationId: z.string().min(1),
     inspectionId: z.string().min(1),
     validTo: z.string(),
@@ -119,7 +121,7 @@ const inspectionExpiringPayload = z
 const maintenanceDuePayload = z
   .object({
     scheduleId: z.string().min(1),
-    assetId: z.string().min(1),
+    assetId: assetIdSchema,
     organizationId: z.string().min(1),
     title: z.string(),
     basis: z.string(),
