@@ -1,15 +1,15 @@
 'use client';
 
 import { plainText } from '@rasta/contracts';
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
 import { roleLabel } from '@/lib/organization-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { ApprovalPreviewState } from '@/server/rfq-approval-preview';
+import type { ApprovalRequestState, ApprovalReview } from '@/server/rfq-approval-request';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount } from '../../ProcurementFacts';
-import { submitRfqApprovalPreview } from './selection-actions';
+import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
 
 // Match procurement selection's canonical text and visible-content test (ADR-070 §6).
 const MAX_JUSTIFICATION_LENGTH = 2000;
@@ -36,6 +36,7 @@ export function RfqSelectionDraft(props: DraftProps): React.JSX.Element {
 function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
   const [text, setText] = useState('');
   const [review, setReview] = useState(false);
+  const [locked, setLocked] = useState(false);
   const parsed = justification.safeParse(text);
   const error = !parsed.success
     ? 'دلیل باید حداکثر ۲٬۰۰۰ نویسه باشد و نویسه‌های کنترل جهت متن نداشته باشد.'
@@ -63,16 +64,17 @@ function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
             rows={4}
             autoComplete="off"
             spellCheck={false}
+            disabled={locked}
             value={text}
             onChange={(event) => edit(event.currentTarget.value)}
           />
         )}
       </Field>
       <div className="flex flex-wrap gap-2">
-        <Button type="button" onClick={() => setReview(true)}>
+        <Button type="button" disabled={locked} onClick={() => setReview(true)}>
           پیش‌نمایش دلیل
         </Button>
-        <Button type="button" tone="quiet" onClick={() => edit('')}>
+        <Button type="button" tone="quiet" disabled={locked} onClick={() => edit('')}>
           پاک کردن پیش‌نویس
         </Button>
       </div>
@@ -80,7 +82,7 @@ function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
         {review && !error && <bdi>{parsed.data || 'بدون دلیل انتخاب'}</bdi>}
       </div>
       {review && !error && parsed.success && (
-        <ApprovalPreview {...selection} reason={parsed.data} />
+        <ApprovalPreview {...selection} reason={parsed.data} setLocked={setLocked} />
       )}
     </div>
   );
@@ -107,20 +109,37 @@ function ApprovalPreview({
   quotationTag,
   version,
   reason,
-}: Omit<DraftProps, 'required'> & { reason: string }): React.JSX.Element {
-  const [state, setState] = useState<ApprovalPreviewState | { kind: 'LOADING' } | null>(null);
+  setLocked,
+}: Omit<DraftProps, 'required'> & {
+  reason: string;
+  setLocked: (value: boolean) => void;
+}): React.JSX.Element {
+  const [state, setState] = useState<ApprovalReview | { kind: 'LOADING' } | null>(null);
+  const confirmationId = useId();
+  const [confirmed, setConfirmed] = useState(false);
+  const [request, setRequest] = useState<ApprovalRequestState | { kind: 'SENDING' } | null>(null);
+  const sending = useRef(false);
   const pending = state?.kind === 'LOADING';
 
-  async function check(): Promise<void> {
+  function selectionForm(): FormData | null {
     const form = previewForm();
-    if (!form) {
-      setState({ kind: 'UNAVAILABLE' });
-      return;
-    }
+    if (!form) return null;
     form.set('context', context);
     form.set('quotationTag', quotationTag);
     form.set('version', String(version));
     form.set('justification', reason);
+    return form;
+  }
+
+  async function check(): Promise<void> {
+    if (sending.current) return;
+    setConfirmed(false);
+    setRequest(null);
+    const form = selectionForm();
+    if (!form) {
+      setState({ kind: 'UNAVAILABLE' });
+      return;
+    }
     setState({ kind: 'LOADING' });
     try {
       setState(await submitRfqApprovalPreview(form));
@@ -129,8 +148,57 @@ function ApprovalPreview({
     }
   }
 
+  async function send(): Promise<void> {
+    if (sending.current || !confirmed || state?.kind !== 'PREVIEW' || !state.confirmation) return;
+    const form = selectionForm();
+    setState(null);
+    setConfirmed(false);
+    if (!form || form.get('rfqId') !== state.data.rfqId) {
+      setRequest({ kind: 'UNAVAILABLE' });
+      return;
+    }
+    form.set('confirmed', 'yes');
+    form.set('confirmation', state.confirmation);
+    sending.current = true;
+    setLocked(true);
+    setRequest({ kind: 'SENDING' });
+    try {
+      const result = await submitRfqApprovalRequest(form);
+      setRequest(result);
+      if (result.kind === 'REFUSED' || result.kind === 'UNAVAILABLE') {
+        sending.current = false;
+        setLocked(false);
+      }
+    } catch {
+      setRequest({ kind: 'UNKNOWN_OUTCOME' });
+    }
+  }
+
+  if (request?.kind === 'SENDING') return <p role="status">در حال ارسال درخواست تأیید…</p>;
+  if (request?.kind === 'PENDING')
+    return (
+      <p role="status">
+        درخواست <Identifier>{request.approvalId}</Identifier> در انتظار تأیید است. سفارش خریدی صادر
+        نشده است.
+      </p>
+    );
+  if (request?.kind === 'UNKNOWN_OUTCOME')
+    return (
+      <Alert tone="warning">
+        نتیجه ارسال مشخص نیست. تا روشن شدن وضعیت درخواست، دوباره ارسال نکنید.
+      </Alert>
+    );
+
   return (
     <div className="flex flex-col gap-3">
+      {request?.kind === 'REFUSED' && (
+        <Alert tone="warning">{SESSION_REFUSAL_MESSAGES[request.reason]}</Alert>
+      )}
+      {request?.kind === 'UNAVAILABLE' && (
+        <Alert tone="warning">
+          امکان ارسال درخواست نیست. شرایط و مراحل تأیید را دوباره بررسی کنید.
+        </Alert>
+      )}
       <p className="text-sm">
         این بررسی انتخاب را ثبت نمی‌کند، درخواست تأیید نمی‌فرستد و سفارش خریدی صادر نمی‌کند.
       </p>
@@ -146,7 +214,35 @@ function ApprovalPreview({
             پیش‌نمایش در دسترس نیست. صفحه را تازه کنید و پیشنهاد را دوباره بررسی کنید.
           </Alert>
         )}
-        {state?.kind === 'PREVIEW' && <Terms data={state.data} />}
+        {state?.kind === 'PREVIEW' && (
+          <div className="flex flex-col gap-3">
+            <Terms data={state.data} />
+            {state.confirmation ? (
+              <label htmlFor={confirmationId} className="flex items-start gap-2">
+                <input
+                  id={confirmationId}
+                  aria-labelledby={`${confirmationId}-text`}
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(event) => setConfirmed(event.currentTarget.checked)}
+                />
+                <span id={`${confirmationId}-text`}>
+                  شرایط ثابت پیشنهاد، مبلغ کل، دلیل انتخاب و مراحل تأیید را بررسی کردم و ارسال
+                  درخواست را تأیید می‌کنم.
+                </span>
+              </label>
+            ) : (
+              <p className="text-sm">ارسال درخواست تأیید هنوز فعال نیست.</p>
+            )}
+            <Button
+              type="button"
+              disabled={!state.confirmation || !confirmed}
+              onClick={() => void send()}
+            >
+              ارسال درخواست تأیید خرید
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -155,7 +251,7 @@ function ApprovalPreview({
 function Terms({
   data,
 }: {
-  data: Extract<ApprovalPreviewState, { kind: 'PREVIEW' }>['data'];
+  data: Extract<ApprovalReview, { kind: 'PREVIEW' }>['data'];
 }): React.JSX.Element {
   return (
     <section
