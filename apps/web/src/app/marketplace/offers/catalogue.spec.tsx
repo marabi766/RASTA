@@ -589,16 +589,51 @@ it('removes a withdrawn offer on buyer refresh, refuses the open checkout and re
 });
 
 const receiptLabel = 'افزودن کالای دریافتی به موجودی';
+const prefillLabel = /پر کردن تعداد دریافتی برای حداقل سفارش/;
 
-function openReceipt(offer: SellerOffer): HTMLInputElement {
+function renderReceiptForm(offer: SellerOffer): void {
   jest.clearAllMocks();
   jest.mocked(currentSession).mockResolvedValue(seller);
   render(
     <OfferForm csrfToken={seller.csrfToken} offer={offer} {...mintSellerForm(seller, offer)} />,
   );
+}
+
+function openReceipt(offer: SellerOffer): HTMLInputElement {
+  renderReceiptForm(offer);
   fireEvent.click(screen.getByRole('checkbox', { name: receiptLabel }));
   return screen.getByRole('textbox', { name: /تعداد دریافتی/ });
 }
+
+it.each([8, 9])('offers only manual receipts when stock %i meets the minimum of eight', (stock) => {
+  renderReceiptForm({ ...saved, availableQuantity: stock, minimumQuantity: 8 });
+  expect(screen.queryByRole('button', { name: prefillLabel })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('checkbox', { name: receiptLabel }));
+  expect(screen.getByRole('textbox', { name: /تعداد دریافتی/ })).toHaveValue('');
+  expect(screen.queryByRole('button', { name: prefillLabel })).not.toBeInTheDocument();
+});
+
+it('preserves manual edits and fills an empty receipt with ungrouped editable digits', () => {
+  renderReceiptForm({ ...saved, availableQuantity: 0, minimumQuantity: 1200 });
+  const withdraw = screen.getByRole('checkbox', { name: /توقف انتشار/ });
+  fireEvent.click(withdraw);
+  expect(screen.queryByRole('button', { name: prefillLabel })).not.toBeInTheDocument();
+  fireEvent.click(withdraw);
+  const stock = screen.getByRole('textbox', { name: /موجودی اعلام‌شده/ });
+  fireEvent.change(stock, { target: { value: '۳' } });
+  expect(screen.queryByRole('button', { name: prefillLabel })).not.toBeInTheDocument();
+  fireEvent.change(stock, { target: { value: '۰' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: receiptLabel }));
+  const input = screen.getByRole('textbox', { name: /تعداد دریافتی/ });
+  fireEvent.click(screen.getByRole('button', { name: prefillLabel }));
+  expect(input).toHaveValue('۱۲۰۰');
+  fireEvent.change(input, { target: { value: '۹' } });
+  expect(screen.queryByRole('button', { name: prefillLabel })).not.toBeInTheDocument();
+  expect(screen.getByRole('status', { name: 'راهنمای تعداد سفارش' })).toHaveTextContent(
+    'موجودی پس از دریافت ۹ عدد',
+  );
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
 
 it('blocks invalid receipts and sums beyond the declaration limit without falling back to saved stock', () => {
   const input = openReceipt({ ...saved, availableQuantity: 9_999_998 });
@@ -622,9 +657,24 @@ it('blocks invalid receipts and sums beyond the declaration limit without fallin
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-it('refuses a receipt against a stale stock revision without rebasing or retrying', async () => {
-  const input = openReceipt({ ...saved, availableQuantity: 2, minimumQuantity: 5 });
-  fireEvent.change(input, { target: { value: '۳' } });
+it('prefills the shortfall for review and refuses a stale stock-only save without retrying', async () => {
+  renderReceiptForm({ ...saved, availableQuantity: 3, minimumQuantity: 8 });
+  const save = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره تغییرات' });
+  const key = new FormData(save.form!).get(SUBMISSION_FIELD);
+  const prefill = screen.getByRole('button', { name: prefillLabel });
+  expect(prefill).toHaveTextContent('۵ عدد');
+  fireEvent.click(prefill);
+  const input = screen.getByRole('textbox', { name: /تعداد دریافتی/ });
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue('۵');
+  expect(screen.getByRole('checkbox', { name: receiptLabel })).toBeChecked();
+  expect(screen.getByRole('textbox', { name: /قیمت واحد/ })).toHaveValue('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+  expect(screen.getByRole('status', { name: 'راهنمای تعداد سفارش' })).toHaveTextContent(
+    'موجودی پس از دریافت ۸ عدد',
+  );
+  expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+  expect(currentSession).not.toHaveBeenCalled();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
   jest.mocked(callGatewayWrite).mockRejectedValueOnce(
     new GatewayRequestError(409, 'test-stale', {
       code: 'CONFLICT',
@@ -632,12 +682,20 @@ it('refuses a receipt against a stale stock revision without rebasing or retryin
       details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' }],
     }),
   );
-  fireEvent.click(screen.getByRole('button', { name: 'ذخیره تغییرات' }));
+  fireEvent.click(save);
   expect(await screen.findByText(/پیشنهاد تغییر کرده/)).toBeInTheDocument();
-  expect(screen.getByRole('button', { name: 'ذخیره تغییرات' })).toBeDisabled();
+  expect(save).toBeDisabled();
+  expect(input).toHaveAttribute('readonly');
   expect(callGatewayWrite).toHaveBeenCalledTimes(1);
-  expect(jest.mocked(callGatewayWrite).mock.calls[0]![0].body).toStrictEqual({
-    availableQuantity: 5,
+  const [patch] = jest.mocked(callGatewayWrite).mock.calls[0]!;
+  expect(patch).toMatchObject({
+    method: 'PATCH',
+    path: '/v1/offers/OFR_1',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: key,
+  });
+  expect(patch.body).toStrictEqual({
+    availableQuantity: 8,
     expectedRevision: saved.revision,
   });
 });
