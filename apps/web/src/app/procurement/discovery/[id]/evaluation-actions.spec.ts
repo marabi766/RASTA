@@ -9,7 +9,7 @@ import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import {
   checkFinalization,
-  checkScoreRevision,
+  checkEvaluation,
   submitEvaluation,
   submitFinalization,
 } from './evaluation-actions';
@@ -105,7 +105,8 @@ const matrix = {
 const held = { kind: 'UNCONFIRMED', correlationId: 'COR-1' } as const;
 const unavailable = { ...held, status: 'UNAVAILABLE' };
 
-describe('audited score revision after a lost response', () => {
+describe('audited evaluation after a lost response', () => {
+  const decisions = ['SCORED', 'RECUSED'] as const;
   const quotationId = matrix.rows[0]!.quotationId;
   const otherId = 'QOT_01J00000000000000000000002';
   const target = {
@@ -134,7 +135,10 @@ describe('audited score revision after a lost response', () => {
     };
   }
 
-  async function lostScore(revision = 2): Promise<{
+  async function lostDecision(
+    decision: (typeof decisions)[number],
+    revision = 2,
+  ): Promise<{
     data: FormData;
     write: FormData;
     state: Awaited<ReturnType<typeof submitEvaluation>>;
@@ -161,20 +165,22 @@ describe('audited score revision after a lost response', () => {
     const write = new FormData();
     write.set('csrf', fields.csrfToken);
     write.set('baseline', fields.baseline);
-    write.set('decision', 'SCORED');
-    write.set('criterionCode', 'QUALITY');
-    write.set('score', '۸');
-    write.set('expectedRevision', String(revision));
+    write.set('decision', decision);
+    if (decision === 'SCORED') {
+      write.set('criterionCode', 'QUALITY');
+      write.set('score', '۸');
+      write.set('expectedRevision', String(revision));
+    } else write.set('reasonCode', 'CONFLICT_OF_INTEREST');
     answer(target);
     gateway.mockRejectedValueOnce(new Error('lost'));
     const state = await submitEvaluation(null, write);
-    if (state.kind !== 'UNCONFIRMED' || !state.scoreCheck)
-      throw new Error('Expected unresolved score');
+    if (state.kind !== 'UNCONFIRMED' || !state.evaluationCheck)
+      throw new Error('Expected unresolved evaluation');
     const original = gateway.mock.calls.at(-1)?.[1];
-    if (original?.method !== 'POST') throw new Error('Expected score submission');
+    if (original?.method !== 'POST') throw new Error('Expected evaluation submission');
     const data = new FormData();
     data.set('csrf', fields.csrfToken);
-    data.set('baseline', state.scoreCheck);
+    data.set('baseline', state.evaluationCheck);
     gateway.mockClear();
     return { data, write, state, original };
   }
@@ -188,10 +194,10 @@ describe('audited score revision after a lost response', () => {
   ] as const)(
     'reports only own revision from %i to %i without attributing another edit',
     async (before, revision, status) => {
-      const { data } = await lostScore(before);
+      const { data } = await lostDecision('SCORED', before);
       answer(target);
       answer(snapshot(revision));
-      expect(await checkScoreRevision(data)).toEqual({ status, revision });
+      expect(await checkEvaluation(data)).toEqual({ status, revision });
       expect(
         gateway.mock.calls.map(([url, init]) => [
           String(url),
@@ -205,11 +211,70 @@ describe('audited score revision after a lost response', () => {
     },
   );
 
+  it('reports only a matching personal recusal with no second write or reason disclosure', async () => {
+    const { data, original } = await lostDecision('RECUSED');
+    expect(JSON.parse(String(original.body))).toEqual({
+      kind: 'RECUSAL',
+      quotationId,
+      reasonCode: 'CONFLICT_OF_INTEREST',
+    });
+    const token = String(data.get('baseline'));
+    expect(Buffer.from(token.split('.')[0]!, 'base64url').toString()).not.toContain(
+      'CONFLICT_OF_INTEREST',
+    );
+    for (const [view, status] of [
+      [snapshot(2), 'NOT_SEEN'],
+      [matrix, 'NOT_SEEN'],
+      [
+        {
+          ...matrix,
+          ready: false,
+          readinessBlockedBy: 'INCOMPLETE_SCORING',
+          ownScoring: [{ quotationId: otherId, revisions: null }],
+        },
+        'NOT_SEEN',
+      ],
+      [snapshot(null), 'RECUSED'],
+    ] as const) {
+      answer(target);
+      answer(view);
+      expect(await checkEvaluation(data)).toEqual({ status });
+      expect(
+        gateway.mock.calls.map(([url, init]) => [
+          String(url),
+          init?.method,
+          new Headers(init?.headers).get('x-organization-id'),
+        ]),
+      ).toEqual([
+        [root, 'GET', 'ORG-A'],
+        [root + '/evaluation', 'GET', 'ORG-A'],
+      ]);
+      gateway.mockClear();
+    }
+  });
+
+  it('keeps recusal unresolved on lost authority, outage or inconsistent matrix', async () => {
+    const { data } = await lostDecision('RECUSED');
+    const recused = snapshot(null);
+    for (const [status, payload] of [
+      [403, { private: 'conflict' }],
+      [503, { private: 'unavailable' }],
+      [200, { ...recused, rfqId: 'RFQ_01J00000000000000000000001' }],
+      [200, { ...recused, ownScoring: [...recused.ownScoring, { quotationId, revisions: null }] }],
+      [200, { ...recused, peerScores: [8] }],
+    ] as const) {
+      answer(target);
+      answer(payload, status);
+      expect(await checkEvaluation(data)).toEqual(denied);
+    }
+    expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
   it('preserves the original request, key and check through an advanced revision and failed retry', async () => {
-    const { data, write, state, original } = await lostScore();
+    const { data, write, state, original } = await lostDecision('SCORED');
     answer(target);
     answer(snapshot(4));
-    expect(await checkScoreRevision(data)).toEqual({ status: 'ADVANCED', revision: 4 });
+    expect(await checkEvaluation(data)).toEqual({ status: 'ADVANCED', revision: 4 });
     gateway.mockClear();
     write.set('expectedRevision', '4');
     expect(await submitEvaluation(state, write)).toEqual(state);
@@ -225,8 +290,8 @@ describe('audited score revision after a lost response', () => {
     expect(new Headers(retry?.headers).get('idempotency-key')).toBe(key);
   });
 
-  it('denies a changed evaluator, role, organization or login before any read', async () => {
-    const { data } = await lostScore();
+  it.each(decisions)('%s denies changed authority before any read', async (decision) => {
+    const { data } = await lostDecision(decision);
     const actor = { rasta_uid: 'USR-test' };
     for (const session of [
       {
@@ -247,17 +312,19 @@ describe('audited score revision after a lost response', () => {
       null,
     ]) {
       jest.mocked(currentSession).mockResolvedValueOnce(session);
-      expect(await checkScoreRevision(data)).toEqual(denied);
+      expect(await checkEvaluation(data)).toEqual(denied);
     }
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('rejects forged, substituted, expired, repeated and extra check fields', async () => {
-    const { data, write } = await lostScore();
+  it.each(decisions)('%s rejects forged, expired or extra fields', async (decision) => {
+    const { data, write } = await lostDecision(decision);
     for (const [key, value] of [
       ['csrf', 'bad'],
       ['baseline', 'forged'],
       ['baseline', write.get('baseline')!],
+      ['quotationId', otherId],
+      ['decision', 'RECUSED'],
       ['criterionCode', 'DELIVERY'],
       ['expectedRevision', '0'],
       ['score', '8'],
@@ -265,30 +332,30 @@ describe('audited score revision after a lost response', () => {
       const changed = new FormData();
       data.forEach((v, k) => changed.set(k, v));
       changed.set(key, value);
-      expect(await checkScoreRevision(changed)).toEqual(denied);
+      expect(await checkEvaluation(changed)).toEqual(denied);
     }
     jest.spyOn(Date, 'now').mockReturnValueOnce(Date.now() + 86400000);
-    expect(await checkScoreRevision(data)).toEqual(denied);
+    expect(await checkEvaluation(data)).toEqual(denied);
     data.append('csrf', buyer.csrfToken);
-    expect(await checkScoreRevision(data)).toEqual(denied);
+    expect(await checkEvaluation(data)).toEqual(denied);
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('rejects changed lifecycle, tenant or criterion order before the matrix read', async () => {
-    const { data } = await lostScore();
+  it.each(decisions)('%s rejects lifecycle, tenant or criteria changes', async (decision) => {
+    const { data } = await lostDecision(decision);
     for (const detail of [
       frozen,
       { ...target, organizationId: 'ORG-B' },
       { ...target, criteria: [...target.criteria].reverse() },
     ]) {
       answer(detail);
-      expect(await checkScoreRevision(data)).toEqual(denied);
+      expect(await checkEvaluation(data)).toEqual(denied);
     }
     expect(gateway).toHaveBeenCalledTimes(3);
   });
 
   it('withholds all details on revoked access, outage, recusal or inconsistent scoring history', async () => {
-    const { data } = await lostScore();
+    const { data } = await lostDecision('SCORED');
     for (const [status, payload] of [
       [403, { private: 'denied' }],
       [503, { private: 'unavailable' }],
@@ -300,7 +367,7 @@ describe('audited score revision after a lost response', () => {
     ] as const) {
       answer(target);
       answer(payload, status);
-      expect(await checkScoreRevision(data)).toEqual(denied);
+      expect(await checkEvaluation(data)).toEqual(denied);
     }
     expect(gateway.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
   });
