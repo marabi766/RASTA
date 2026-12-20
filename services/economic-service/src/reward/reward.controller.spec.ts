@@ -959,11 +959,15 @@ describe('reward module selection', () => {
       expect(exact).toEqual({
         ...base,
         outstandingPoints: 20,
+        reservationShortfallPoints: 4,
+        reservationExcessPoints: 0,
         grants: [{ ...base.grants[0], matchesReservationPoints: false, reservedPoints: 7 }],
       });
       expect((await read().expect(200)).body).toEqual(exact);
       tx.$queryRaw.mockResolvedValueOnce([posted, clipped]);
-      expect((await read().expect(200)).body).not.toHaveProperty('outstandingPoints');
+      const partial = (await read().expect(200)).body;
+      expect(partial).not.toHaveProperty('outstandingPoints');
+      expect(partial).toMatchObject({ reservationShortfallPoints: 4, reservationExcessPoints: 0 });
 
       // Even if only an unrelated legacy grant opens this purchase, all frozen rules remain.
       tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
@@ -971,7 +975,10 @@ describe('reward module selection', () => {
         ruleIds: [clipped.ruleId, pending.ruleId],
       });
       tx.$queryRaw.mockResolvedValueOnce([clipped, pending]);
-      expect((await read().expect(200)).body).toMatchObject({
+      const unmatched = (await read().expect(200)).body;
+      expect(unmatched).not.toHaveProperty('reservationShortfallPoints');
+      expect(unmatched).not.toHaveProperty('reservationExcessPoints');
+      expect(unmatched).toMatchObject({
         grossPoints: 3,
         totalPoints: 3,
         outstandingRuleCount: 2,
@@ -982,6 +989,55 @@ describe('reward module selection', () => {
       await read().expect(403);
       tx.$queryRaw.mockResolvedValueOnce([clipped, { ...pending, userId: 'USR_peer' }]);
       await read().expect(403);
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('keeps offsetting five-point differences separate from missing rules and legacy grants', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const above = { ...purchase, id: rewardId(3), ruleId: 'RWR_above', points: 12 };
+      const legacy = { ...purchase, id: rewardId(4), ruleId: 'RWR_legacy', points: 2 };
+      const pending = { ...owner, ruleId: 'RWR_pending', points: 9 };
+      const short = { ...owner, ruleId: purchase.ruleId, points: 8 };
+      const excess = { ...owner, ruleId: above.ruleId, points: 7 };
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.reward.findMany.mockResolvedValue([legacy, above, purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, totalPoints: 28 });
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        ruleIds: [short.ruleId, pending.ruleId, excess.ruleId, short.ruleId],
+      });
+      tx.$queryRaw.mockResolvedValue([pending, short, excess]);
+      const read = () =>
+        api('driver')
+          .get(purchasePath)
+          .query({ grantId, includeReservedPoints: 'true' })
+          .expect(200);
+      const totals = { grossPoints: 17, totalPoints: 28, outstandingRuleCount: 1 };
+      const base = (await api('driver').get(purchasePath).query({ grantId }).expect(200)).body;
+      expect(base).toMatchObject(totals);
+      expect(base).not.toHaveProperty('reservationShortfallPoints');
+      expect(base).not.toHaveProperty('reservationExcessPoints');
+      const exact = (await read()).body;
+      expect(exact).toMatchObject({
+        ...totals,
+        reservationShortfallPoints: 5,
+        reservationExcessPoints: 5,
+        outstandingPoints: 9,
+        grants: [
+          { matchesEvaluation: false },
+          { points: 12, reservedPoints: 7 },
+          { points: 3, reservedPoints: 8 },
+        ],
+      });
+      expect((await read()).body).toEqual(exact);
+      for (const known of [short, excess]) {
+        tx.$queryRaw.mockResolvedValueOnce([pending, known]);
+        const incomplete = (await read()).body;
+        expect(incomplete).toMatchObject({ ...totals, outstandingPoints: 9 });
+        expect(incomplete).not.toHaveProperty('reservationShortfallPoints');
+        expect(incomplete).not.toHaveProperty('reservationExcessPoints');
+      }
       expect(enqueue).not.toHaveBeenCalled();
     });
 
@@ -1029,14 +1085,19 @@ describe('reward module selection', () => {
         purchase.triggerEvent,
         purchase.sourceReference,
       ]);
-      for (const points of [2, 4]) {
+      for (const points of [2, 3, 4]) {
         tx.$queryRaw.mockResolvedValueOnce([
           { ...owner, ruleId: purchase.ruleId, points },
           reserved,
         ]);
         expect((await read().expect(200)).body).toEqual({
           ...detail,
-          grants: [match, { ...row, matchesReservationPoints: false, reservedPoints: points }],
+          reservationShortfallPoints: points === 4 ? 1 : 0,
+          reservationExcessPoints: points === 2 ? 1 : 0,
+          grants: [
+            match,
+            { ...row, matchesReservationPoints: points === 3, reservedPoints: points },
+          ],
         });
       }
       tx.$queryRaw.mockResolvedValueOnce([reserved]);
@@ -1136,12 +1197,14 @@ describe('reward module selection', () => {
       const read = () => api('driver').get(root + '/me');
       const before = await read().expect(200);
       expect(before.body.balance.totalPoints).toBe(3);
-      for (const [actor, organizationId] of [
-        ['admin', tenantA],
-        ['other', tenantB],
+      for (const [actor, organizationId, query] of [
+        ['admin', tenantA, { grantId }],
+        ['other', tenantB, { grantId }],
+        ['admin', tenantA, { grantId, includeReservedPoints: 'true' }],
+        ['other', tenantB, { grantId, includeReservedPoints: 'true' }],
       ] as const) {
         tx.reward.findFirst.mockResolvedValueOnce(purchase);
-        const denied = await api(actor).get(purchasePath).query({ grantId }).expect(400);
+        const denied = await api(actor).get(purchasePath).query(query).expect(400);
         expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
           expect.objectContaining({
             where: {
@@ -1156,6 +1219,8 @@ describe('reward module selection', () => {
       }
       expect(tx.rewardBalance.findUnique).toHaveBeenCalledTimes(1);
       expect(tx.reward.findMany).toHaveBeenCalledTimes(1);
+      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
       expect((await read().expect(200)).body.balance).toEqual(before.body.balance);
     });
 

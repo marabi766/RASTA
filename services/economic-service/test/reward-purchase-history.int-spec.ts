@@ -539,6 +539,9 @@ it('counts every purchase grant but each member order once across cursor pages',
         await expect(asActor(actor, () => rewards.myPurchase(id))).rejects.toThrow(
           'Invalid purchase grant',
         );
+        await expect(asActor(actor, () => rewards.myPurchase(id, true))).rejects.toThrow(
+          'Invalid purchase grant',
+        );
       }
     }
     expect((await read()).balance?.totalPoints).toBe(72);
@@ -752,6 +755,8 @@ it('counts every purchase grant but each member order once across cursor pages',
             expect(await history.myPurchase(matchingGrant.id, true)).toMatchObject({
               grossPoints: 7,
               totalPoints: 77,
+              reservationShortfallPoints: 0,
+              reservationExcessPoints: 0,
               outstandingRuleCount: 1,
               outstandingPoints: 5,
             });
@@ -770,6 +775,8 @@ it('counts every purchase grant but each member order once across cursor pages',
             });
             expect(await history.myPurchase(next, true)).toEqual({
               ...posted,
+              reservationShortfallPoints: 0,
+              reservationExcessPoints: 6,
               outstandingPoints: 0,
               grants: posted.grants.map((grant) => ({
                 ...grant,
@@ -846,8 +853,8 @@ it('counts every purchase grant but each member order once across cursor pages',
               );
             }
             // The two grants offset exactly against the frozen 5 and 15 points.
-            const above = { ...extraGrant(pendingOrder), ruleId: localRule, points: 7 };
-            const below = { ...extraGrant(pendingOrder), ruleId: nextRule, points: 13 };
+            const above = { ...extraGrant(pendingOrder), ruleId: localRule, points: 10 };
+            const below = { ...extraGrant(pendingOrder), ruleId: nextRule, points: 10 };
             const short = { ...extraGrant(shortOrder), ruleId: localRule, points: 4 };
             await tx.reward.createMany({
               data: [
@@ -855,6 +862,13 @@ it('counts every purchase grant but each member order once across cursor pages',
                 { ...below, grantedAt: new Date(end.getTime() + 1000) },
                 { ...short, grantedAt: new Date(end.getTime() + 3000) },
               ],
+            });
+            expect(await history.myPurchase(above.id, true)).toMatchObject({
+              grossPoints: 20,
+              totalPoints: 77,
+              reservationShortfallPoints: 5,
+              reservationExcessPoints: 5,
+              outstandingPoints: 0,
             });
             for (const [discrepancy, firstIds, lastIds, grossPoints] of [
               ['shortfall', [short.id], [above.id, below.id], 24],

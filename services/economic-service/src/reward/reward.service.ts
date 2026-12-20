@@ -125,6 +125,8 @@ export interface PurchaseDetail extends RewardOwner {
   grossPoints: number;
   outstandingRuleCount?: number;
   outstandingPoints?: number;
+  reservationShortfallPoints?: number;
+  reservationExcessPoints?: number;
   grants: (RewardOwner & {
     id: string;
     triggerEvent: typeof PURCHASE_TRIGGER;
@@ -229,6 +231,28 @@ function outstandingReservationPoints(
   }
   if (!Number.isSafeInteger(total)) throw RastaError.forbidden();
   return total;
+}
+
+// Compare only posted frozen rules. A missing amount makes both directions
+// unknown, even when the remaining grants would cancel each other out.
+function postedReservationDifferences(
+  grants: PurchaseDetail['grants'],
+): { reservationShortfallPoints: number; reservationExcessPoints: number } | undefined {
+  let reservationShortfallPoints = 0;
+  let reservationExcessPoints = 0;
+  for (const { matchesEvaluation, points, reservedPoints } of grants) {
+    if (!matchesEvaluation) continue;
+    if (reservedPoints === undefined) return undefined;
+    const difference = points - reservedPoints;
+    if (difference < 0) reservationShortfallPoints -= difference;
+    else reservationExcessPoints += difference;
+  }
+  if (
+    !Number.isSafeInteger(reservationShortfallPoints) ||
+    !Number.isSafeInteger(reservationExcessPoints)
+  )
+    throw RastaError.forbidden();
+  return { reservationShortfallPoints, reservationExcessPoints };
 }
 
 type OutstandingStatus = MyRewardsQuery['outstandingStatus'];
@@ -1665,22 +1689,26 @@ export class RewardService {
           includeReservedPoints && reserved
             ? outstandingReservationPoints(outstanding, reserved)
             : undefined;
+        const compared = grants.map((grant) => {
+          const ruleId = matchedGrants.get(grant.id);
+          const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);
+          return {
+            ...grant,
+            matchesEvaluation: ruleId !== undefined,
+            ...(expected !== undefined && {
+              matchesReservationPoints: grant.points === expected,
+              ...(includeReservedPoints && { reservedPoints: expected }),
+            }),
+          };
+        });
         return {
           ...detail,
           outstandingRuleCount: outstanding.size,
           ...(outstandingPoints !== undefined && { outstandingPoints }),
-          grants: grants.map((grant) => {
-            const ruleId = matchedGrants.get(grant.id);
-            const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);
-            return {
-              ...grant,
-              matchesEvaluation: ruleId !== undefined,
-              ...(expected !== undefined && {
-                matchesReservationPoints: grant.points === expected,
-                ...(includeReservedPoints && { reservedPoints: expected }),
-              }),
-            };
-          }),
+          ...(includeReservedPoints &&
+            matchedGrants.size > 0 &&
+            postedReservationDifferences(compared)),
+          grants: compared,
         };
       },
       { isolationLevel: 'RepeatableRead' },
