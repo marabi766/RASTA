@@ -89,6 +89,7 @@ const grantFilterLabels = {
   unmatched: 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه',
   excess: 'فقط پاداش‌های دارای مازاد امتیاز',
   shortfall: 'فقط پاداش‌های دارای کسری امتیاز',
+  incomplete: 'فقط پاداش‌های با مقدار رزرو نامشخص',
 };
 type GrantFilter = keyof typeof grantFilterLabels;
 
@@ -151,6 +152,8 @@ interface GrantView {
   active?: GrantFilter;
   href: (filter?: GrantFilter) => string;
   unmatchedPoints: number;
+  postedWithoutAmount: number;
+  mismatchesWithoutAmount: number;
   matched: number;
   compared: number;
   excess: number;
@@ -164,6 +167,8 @@ function purchaseGrantView(
 ): GrantView {
   const selected: PurchaseGroup['grants'] = [];
   let unmatchedPoints = 0;
+  let postedWithoutAmount = 0;
+  let mismatchesWithoutAmount = 0;
   let matched = 0;
   let compared = 0;
   let excess = 0;
@@ -175,7 +180,12 @@ function purchaseGrantView(
     }
     if (grant.matchesEvaluation !== true) continue;
     matched++;
-    if (grant.reservedPoints === undefined) continue;
+    if (grant.reservedPoints === undefined) {
+      if (filter === 'incomplete') selected.push(grant);
+      postedWithoutAmount += grant.points;
+      if (grant.matchesReservationPoints === false) mismatchesWithoutAmount++;
+      continue;
+    }
     compared++;
     const difference = grant.points - grant.reservedPoints;
     if (difference > 0) {
@@ -194,6 +204,8 @@ function purchaseGrantView(
     active,
     href,
     unmatchedPoints,
+    postedWithoutAmount,
+    mismatchesWithoutAmount,
     matched,
     compared,
     excess,
@@ -289,6 +301,31 @@ function PurchaseHistory({
               </p>
             )}
             {grantView && <ReservationTotals view={grantView} />}
+            {grantView && grantView.postedWithoutAmount > 0 && (
+              <div className="mt-3 space-y-2 rounded-md bg-surface-sunken p-3 text-sm">
+                <p>
+                  {points(grantView.matched - grantView.compared)} پاداش با مقدار رزرو نامشخص
+                  <strong className="block tabular-nums">
+                    {points(grantView.postedWithoutAmount)} از {points(subtotal)} امتیاز ثبت‌شده
+                  </strong>
+                </p>
+                {grantView.mismatchesWithoutAmount > 0 && (
+                  <p>
+                    در {points(grantView.mismatchesWithoutAmount)} مورد مغایرت تأیید شده، اما مقدار
+                    و جهت اختلاف مشخص نیست.
+                  </p>
+                )}
+                {grantView.active !== 'incomplete' && grantView.postedWithoutAmount < subtotal && (
+                  <ButtonLink
+                    href={grantView.href('incomplete')}
+                    tone="secondary"
+                    className="min-h-11 w-full text-center sm:w-auto"
+                  >
+                    {grantFilterLabels.incomplete}
+                  </ButtonLink>
+                )}
+              </div>
+            )}
             {grantView && grantView.unmatchedPoints > 0 && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
                 <p>
@@ -307,7 +344,7 @@ function PurchaseHistory({
             {grantView?.active && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
                 <strong>{grantFilterLabels[grantView.active]}</strong>
-                <ButtonLink tone="quiet" href={grantView.href()}>
+                <ButtonLink tone="quiet" className="min-h-11" href={grantView.href()}>
                   نمایش همهٔ پاداش‌های این خرید
                 </ButtonLink>
               </div>
@@ -621,25 +658,26 @@ export default async function RewardsPage({
       outstandingStatus: status,
       outstandingCursor: token,
     });
-  const historyHref = (
+  const historyParams = (
     expand: boolean,
     cursor?: string,
     token?: string,
     grants?: GrantFilter,
-  ): string =>
-    pageHref(session, '/rewards#recent-grants', {
-      history: purchases ? PURCHASE_HISTORY : undefined,
-      limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
-      grantedFrom,
-      grantedThrough,
-      rule,
-      discrepancy,
-      cursor,
-      outstandingStatus: cursor ? undefined : outstandingStatus,
-      outstandingCursor: cursor ? undefined : outstandingCursor,
-      detail: token,
-      grants,
-    });
+  ): Record<string, string | undefined> => ({
+    history: purchases ? PURCHASE_HISTORY : undefined,
+    limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
+    grantedFrom,
+    grantedThrough,
+    rule,
+    discrepancy,
+    cursor,
+    outstandingStatus: cursor ? undefined : outstandingStatus,
+    outstandingCursor: cursor ? undefined : outstandingCursor,
+    detail: token,
+    grants,
+  });
+  const historyHref = (...args: Parameters<typeof historyParams>): string =>
+    pageHref(session, '/rewards#recent-grants', historyParams(...args));
   const detailToken = typeof params.detail === 'string' ? params.detail : undefined;
   const grantFilter = detailToken && isGrantFilter(params.grants) ? params.grants : undefined;
   // A verified purchase detail contains one group. Never narrow the history response.
@@ -722,9 +760,24 @@ export default async function RewardsPage({
               actions={
                 <div className="flex flex-wrap gap-2">
                   {detail ? (
-                    <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
-                      بازگشت به سابقهٔ خریدها
-                    </ButtonLink>
+                    <>
+                      <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
+                        بازگشت به سابقهٔ خریدها
+                      </ButtonLink>
+                      <form method="get" action="/rewards#recent-grants">
+                        <ContextField context={pageContext(session)} />
+                        {Object.entries(
+                          historyParams(expanded, returnCursor, detailToken, grantView?.active),
+                        ).map(([name, value]) =>
+                          value === undefined ? null : (
+                            <input key={name} type="hidden" name={name} value={value} />
+                          ),
+                        )}
+                        <Button type="submit" tone="secondary" className="min-h-11">
+                          بررسی دوبارهٔ این خرید
+                        </Button>
+                      </form>
+                    </>
                   ) : (
                     <>
                       <ButtonLink href={toggleHistoryHref} tone="quiet">
