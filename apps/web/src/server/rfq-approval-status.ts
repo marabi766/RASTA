@@ -23,20 +23,25 @@ const step = z.strictObject({
   label: plainText().min(1).max(MAX_LABEL_LENGTH),
 });
 
-// The current GET only returns pending requests at the first applicable step.
-// Policy thresholds can skip steps, so preserve the original numbers.
-const pending = z
-  .strictObject({
-    status: z.literal('PENDING'),
-    currentStepOrder: z.int().positive(),
-    steps: z.array(step).min(1).max(MAX_STEPS),
-  })
-  .refine(
-    ({ currentStepOrder, steps }) =>
-      currentStepOrder === steps[0]?.stepOrder &&
-      steps.every(({ stepOrder }, i) => stepOrder > (steps[i - 1]?.stepOrder ?? 0)),
-  );
-const approvals = z.strictObject({ items: z.array(pending) });
+// The cursor names an applicable policy step, even when thresholds skip ordinals.
+const steps = z
+  .array(step)
+  .min(1)
+  .max(MAX_STEPS)
+  .refine((chain) => chain.every((item, i) => item.stepOrder > (chain[i - 1]?.stepOrder ?? 0)));
+const approval = z.union([
+  z
+    .strictObject({ status: z.literal('PENDING'), currentStepOrder: step.shape.stepOrder, steps })
+    .refine(({ currentStepOrder, steps: chain }) =>
+      chain.some((item) => item.stepOrder === currentStepOrder),
+    ),
+  z.strictObject({
+    status: z.enum(['APPROVED', 'REJECTED']),
+    currentStepOrder: z.literal(null),
+    steps,
+  }),
+]);
+const approvals = z.strictObject({ items: z.array(approval) });
 
 export function canReadRfqApprovalStatus(session: WebSession, rfq: RfqDetail): boolean {
   return (
