@@ -107,9 +107,9 @@ const MS_PER_MINUTE = 60_000;
 const MINUTES_PER_HOUR = 60;
 const HOURS_PER_DAY = 24;
 
-/** Eligible policies are still in force. Never round their remaining cover up. */
-function remainingCoverage(validTo: string, now: Date): string {
-  const totalMinutes = Math.floor((Date.parse(validTo) - now.getTime()) / MS_PER_MINUTE);
+/** Never round remaining cover up. */
+function coverageDuration(milliseconds: number): string {
+  const totalMinutes = Math.floor(milliseconds / MS_PER_MINUTE);
   if (totalMinutes < 1) return 'کمتر از یک دقیقه';
   const totalHours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
   const days = Math.floor(totalHours / HOURS_PER_DAY);
@@ -298,7 +298,7 @@ function PolicyList({
             {view === 'ready' ? (
               <>
                 <Pair term="زمان باقی‌مانده از پوشش">
-                  <strong>{remainingCoverage(policy.validTo, now)}</strong>
+                  <strong>{coverageDuration(Date.parse(policy.validTo) - now.getTime())}</strong>
                 </Pair>
                 <Pair term="دورهٔ بیمه‌نامه">
                   <PolicyPeriod policy={policy} />
@@ -460,6 +460,29 @@ function OfferDifferences({ offers }: { offers: InsuranceComparison['offers'] })
   );
 }
 
+function CoverageTime({ instant }: { instant: number }): ReactNode {
+  const date = new Date(instant);
+  // Minute-only labels can make a short intersection look like two touching periods.
+  const seconds = date.getUTCSeconds();
+  const milliseconds = date.getUTCMilliseconds();
+  const suffix = seconds || milliseconds ? `:${String(seconds).padStart(2, '0')}` : '';
+  const fraction = milliseconds ? `٫${String(milliseconds).padStart(3, '0')}` : '';
+  return (
+    <time dir="ltr" dateTime={date.toISOString()}>
+      {formatJalaliDateTime(date)}
+      {toPersianDigits(suffix + fraction)}
+    </time>
+  );
+}
+
+function CoveragePeriod({ start, end }: { start: number; end: number }): ReactNode {
+  return (
+    <span>
+      از <CoverageTime instant={start} /> تا پیش از <CoverageTime instant={end} /> به وقت تهران
+    </span>
+  );
+}
+
 function NewSaleOverlap({
   period,
   policies,
@@ -485,16 +508,33 @@ function NewSaleOverlap({
         <div dir="rtl" className="mt-2">
           <p className="font-medium">بیمه‌نامه‌های دارای هم‌پوشانی زمانی در سوابق قابل مشاهده</p>
           <ul className="mt-2 flex flex-col gap-3">
-            {matches.map((policy) => (
-              <li key={policy.id} className="flex flex-col gap-1">
-                <span>
-                  <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
-                  <Identifier>{policy.policyNumber}</Identifier>
-                </span>
-                <PolicyPeriod policy={policy} />
-                {renewalLink(policy, quoteLinks, now)}
-              </li>
-            ))}
+            {matches.map((policy) => {
+              const from = Date.parse(policy.validFrom);
+              const to = Date.parse(policy.validTo);
+              const overlapStart = Math.max(start, from);
+              const overlapEnd = Math.min(end, to);
+              const duration = overlapEnd - overlapStart;
+              return (
+                <li key={policy.id} className="flex flex-col gap-1">
+                  <span>
+                    <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
+                    <Identifier>{policy.policyNumber}</Identifier>
+                  </span>
+                  <dl className="grid gap-2 sm:grid-cols-2">
+                    <Pair term="دورهٔ بیمه‌نامه">
+                      <CoveragePeriod start={from} end={to} />
+                    </Pair>
+                    <Pair term="بازهٔ هم‌پوشانی">
+                      <CoveragePeriod start={overlapStart} end={overlapEnd} />
+                      {duration % MS_PER_MINUTE === 0 && (
+                        <strong className="block">{coverageDuration(duration)}</strong>
+                      )}
+                    </Pair>
+                  </dl>
+                  {renewalLink(policy, quoteLinks, now)}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -517,13 +557,6 @@ function InsuranceQuotes({
 }) {
   return (
     <div dir="rtl" className="flex flex-col gap-3">
-      <dl className="grid gap-3 sm:grid-cols-2">
-        <Pair term="پوشش">{policyCoverageLabel(data.window.coverage)}</Pair>
-        <Pair term="دورهٔ پوشش">
-          {formatJalaliDateLong(data.window.validFrom)} تا{' '}
-          {formatJalaliDateLong(data.window.validTo)}
-        </Pair>
-      </dl>
       {baseline ? (
         <p className="text-sm text-content">
           حق بیمهٔ ثبت‌شده برای بیمه‌نامهٔ منقضی‌شدهٔ{' '}
@@ -635,6 +668,15 @@ export function AssetRecords({
           )}
           {validComparison ? (
             <>
+              <dl dir="rtl" className="grid gap-3 sm:grid-cols-2">
+                <Pair term="پوشش">{policyCoverageLabel(quotes.data.window.coverage)}</Pair>
+                <Pair term="دورهٔ پوشش پیشنهادی نمونه">
+                  <CoveragePeriod
+                    start={Date.parse(quotes.data.window.validFrom)}
+                    end={Date.parse(quotes.data.window.validTo)}
+                  />
+                </Pair>
+              </dl>
               {renewal === undefined && quotes.data.coverageOverlap ? (
                 <NewSaleOverlap
                   period={quotes.data.window}
