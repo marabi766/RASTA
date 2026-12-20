@@ -36,9 +36,8 @@ import { runRecord } from './record-runner';
  */
 
 type State<V, F extends string> = RecordFormState<V, F>;
-type PolicyState = State<RecordPolicyFormValues, RecordPolicyField> & {
-  readonly history?: PolicyHistoryCheck;
-};
+type PolicyState = State<RecordPolicyFormValues, RecordPolicyField> &
+  (PolicyHistoryCheck | { readonly history?: never });
 
 async function refreshHistory(
   assetId: string,
@@ -64,7 +63,7 @@ async function refreshHistory(
   if (!isDeepStrictEqual(posted, values)) return unavailable;
   const parsed = parseRecordPolicyForm(posted);
   if (!parsed.ok) return unavailable;
-  return { ...held, history: await checkPolicyHistory(session, assetId, parsed.body) };
+  return { ...held, ...(await checkPolicyHistory(session, assetId, parsed.body)) };
 }
 
 export async function submitRecordPolicy(

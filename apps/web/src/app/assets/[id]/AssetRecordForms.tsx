@@ -259,7 +259,7 @@ export function RecordPolicyForm(identity: PolicyFormProps): ReactNode {
   return <PolicyForm key={`${identity.assetId}:${identity.csrfToken}`} {...identity} />;
 }
 
-const HISTORY_MESSAGES: Record<PolicyHistoryCheck, string> = {
+const HISTORY_MESSAGES: Record<PolicyHistoryCheck['history'], string> = {
   MATCH: 'در سوابق قابل بررسی، بیمه‌نامه‌ای با همین مشخصات پیدا شد.',
   CONFLICT:
     'شماره و نام بیمه‌گر در سوابق قابل بررسی دیده شد، اما مشخصات متفاوت است یا چند سابقه وجود دارد.',
@@ -332,6 +332,16 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
               : 'می‌توانید بدون ارسال دوبارهٔ درخواست، سوابق را بررسی کنید.'}{' '}
             بررسی سوابق، ثبت این درخواست یا صدور بیمه‌نامه را تأیید نمی‌کند. کد پیگیری:{' '}
             {state.correlationId}
+            {state.history === 'MATCH' && !pending && (
+              <a
+                className="block font-medium underline underline-offset-4"
+                href={state.historyHref}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                مشاهدهٔ بیمه‌نامه در سوابق (زبانهٔ جدید)
+              </a>
+            )}
           </Alert>
         ) : (
           <Banner state={state} forbidden="اجازهٔ ثبت بیمه‌نامه به شما داده نشده است." />

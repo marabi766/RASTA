@@ -53,7 +53,7 @@ import { renderableDate, utcInstant } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
-import type { PageParamsResult } from './page-context';
+import { pageHref, type PageParamsResult } from './page-context';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
@@ -897,15 +897,23 @@ export async function confirmInsuranceSimulation(
 
 // The display list tolerates older responses without amounts. A comparison
 // must distinguish omitted fields from an explicitly empty amount.
-const policyCheckSchema = policyListSchema.and(
-  z.array(
-    z.object({
-      id: policyId,
-      premiumMinor: z.string().nullable(),
-      insuredValueMinor: z.string().nullable(),
-    }),
-  ),
-);
+function policyCheckSchema(
+  organizationId: string,
+  assetId: string,
+): z.ZodType<InsurancePolicySummary[]> {
+  return policyListSchema.and(
+    z.array(
+      z.object({
+        id: policyId,
+        // The list is scoped by the request. Reject contradictory scope if supplied.
+        organizationId: z.literal(organizationId).optional(),
+        assetId: z.literal(assetId).optional(),
+        premiumMinor: z.string().nullable(),
+        insuredValueMinor: z.string().nullable(),
+      }),
+    ),
+  );
+}
 
 function readPolicyList(
   session: WebSession,
@@ -1329,7 +1337,9 @@ function samePolicyTerms(row: PolicyTerms, body: RecordPolicyBody): boolean {
   );
 }
 
-export type PolicyHistoryCheck = 'MATCH' | 'CONFLICT' | 'ABSENT' | 'UNAVAILABLE';
+export type PolicyHistoryCheck =
+  | { readonly history: 'MATCH'; readonly historyHref: string }
+  | { readonly history: 'CONFLICT' | 'ABSENT' | 'UNAVAILABLE' };
 
 /** History cannot identify the submission that created a row or prove issuance. */
 export async function checkPolicyHistory(
@@ -1337,16 +1347,25 @@ export async function checkPolicyHistory(
   assetId: string,
   body: RecordPolicyBody,
 ): Promise<PolicyHistoryCheck> {
-  if (!insuranceEnabled() || !canReviewInsurance(session, assetId)) return 'UNAVAILABLE';
-  const result = await readPolicyList(session, assetId, policyCheckSchema);
-  if (result.kind !== 'OK') return 'UNAVAILABLE';
+  const unavailable = { history: 'UNAVAILABLE' } as const;
+  if (!insuranceEnabled() || !canReviewInsurance(session, assetId)) return unavailable;
+  const organizationId = actingOrganizationId(session);
+  if (!organizationId) return unavailable;
+  const result = await readPolicyList(session, assetId, policyCheckSchema(organizationId, assetId));
+  if (result.kind !== 'OK') return unavailable;
   // listPolicies only includes verification for comparison-authorized rows
   // in this ownership generation. Its fixture verdict is irrelevant here.
-  const [row, duplicate] = result.data.filter(
-    (entry) => entry.verification && samePolicyKey(entry, body),
-  );
-  if (!row) return 'ABSENT';
-  return !duplicate && samePolicyTerms(row, body) ? 'MATCH' : 'CONFLICT';
+  const candidates = result.data.filter((entry) => samePolicyKey(entry, body));
+  const row = candidates.find((entry) => entry.verification);
+  if (!row) return { history: 'ABSENT' };
+  if (candidates.length !== 1 || !samePolicyTerms(row, body)) return { history: 'CONFLICT' };
+  const anchor = policyHistoryAnchor(session, assetId, row.id);
+  return {
+    history: 'MATCH',
+    historyHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
+      policyFocus: anchor,
+    }),
+  };
 }
 
 function policyReceiptSchema(

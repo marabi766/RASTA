@@ -577,12 +577,13 @@ describe('manual policy replay', () => {
     }
   });
 
-  it('records once when the first reply is lost and confirms only an explicit identical retry', async () => {
+  it('links only a unique exact history match after a lost reply and confirms only an explicit identical retry', async () => {
     const gateway =
       jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
     const submission = mintSubmissionId(SESSION);
     const values = { ...policy.valid, premium: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' };
     const expectedBody = { ...POLICY_BODY, premiumMinor: '9007199254740993' };
+    const policyId = 'INS_01J00000000000000000000001';
     const requests: { key: string; body: string }[] = [];
     const recorded = new Map<string, string>();
     const fetchImpl: typeof fetch = async (_url, init) => {
@@ -593,7 +594,7 @@ describe('manual policy replay', () => {
       if (stored === undefined) {
         const view = {
           ...expectedBody,
-          id: 'INS_01J',
+          id: policyId,
           insuredValueMinor: null,
           status: 'ACTIVE' as const,
           daysUntilExpiry: 362,
@@ -634,12 +635,15 @@ describe('manual policy replay', () => {
     replay.set('policyIntent', 'refresh');
     const row = {
       ...expectedBody,
-      id: 'INS_01J00000000000000000000001',
+      id: policyId,
       insuredValueMinor: null,
       status: 'ACTIVE',
       daysUntilExpiry: 362,
       verification: { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' },
     };
+    const second = { ...row, id: 'INS_01J00000000000000000000002' };
+    const anchor = gateway.policyHistoryAnchor(SESSION, ASSET_ID, policyId);
+    const historyHref = `/assets/${ASSET_ID}?policyFocus=${anchor}&ctx=${pageContext(SESSION)}#${anchor}`;
     const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
     let checked: Awaited<ReturnType<typeof actions.submitRecordPolicy>> = first;
     try {
@@ -649,15 +653,20 @@ describe('manual policy replay', () => {
         [Response.json([{ ...row, insuredValueMinor: '0' }]), 'CONFLICT'],
         [Response.json([{ ...row, validTo: POLICY_BODY.validFrom }]), 'CONFLICT'],
         [Response.json([{ ...row, coverage: 'BODY' }]), 'CONFLICT'],
-        [Response.json([row, { ...row, id: 'INS_01J00000000000000000000002' }]), 'CONFLICT'],
+        [Response.json([row, second]), 'CONFLICT'],
+        [Response.json([{ ...second, insuredValueMinor: '0' }, row]), 'CONFLICT'],
+        [Response.json([row, { ...second, verification: undefined }]), 'CONFLICT'],
+        [Response.json([{ ...second, policyNumber: 'OTHER' }, row]), 'MATCH'],
         [
           Response.json([
             { ...row, insurerName: 'دیگر' },
-            { ...row, id: 'INS_01J00000000000000000000002', policyNumber: 'OTHER' },
+            { ...second, policyNumber: 'OTHER' },
           ]),
           'ABSENT',
         ],
         [Response.json([{ ...row, verification: undefined }]), 'ABSENT'],
+        [Response.json([{ ...row, assetId: OTHER_ASSET_ID }]), 'UNAVAILABLE'],
+        [Response.json([{ ...row, organizationId: 'ORG-OTHER' }]), 'UNAVAILABLE'],
         [Response.json([]), 'ABSENT'],
         [Response.json([row]), 'MATCH'],
         [Response.json([row, row]), 'UNAVAILABLE'],
@@ -668,7 +677,11 @@ describe('manual policy replay', () => {
       ] as const) {
         read.mockResolvedValueOnce(response);
         checked = await actions.submitRecordPolicy(ASSET_ID, checked, replay);
-        expect(checked).toEqual({ ...first, history });
+        expect(checked).toStrictEqual({
+          ...first,
+          history,
+          ...(history === 'MATCH' ? { historyHref } : {}),
+        });
         expect(read).toHaveBeenCalledTimes(1);
         const [url, init] = read.mock.calls[0]!;
         expect(String(url)).toBe(
@@ -680,6 +693,21 @@ describe('manual policy replay', () => {
         expect(headers.get('Authorization')).toBe(`Bearer ${SESSION.accessToken}`);
         expect(headers.has('Idempotency-Key')).toBe(false);
         read.mockClear();
+        if (checked.history === 'MATCH') {
+          const link = new URL(checked.historyHref, 'http://localhost:3200');
+          read.mockResolvedValueOnce(Response.json([row]));
+          const policies = await gateway.fetchInsurancePolicies(
+            SESSION,
+            link.pathname.slice('/assets/'.length),
+          );
+          expect(policies).toMatchObject({
+            kind: 'OK',
+            data: [{ historyAnchor: link.hash.slice(1) }],
+          });
+          expect(read).toHaveBeenCalledTimes(1);
+          expect(read.mock.calls[0]![1]).toMatchObject({ method: 'GET', cache: 'no-store' });
+          read.mockClear();
+        }
         expect(requests).toHaveLength(1);
         expect(redirect).not.toHaveBeenCalled();
       }
@@ -691,7 +719,7 @@ describe('manual policy replay', () => {
     expect(requests[0]!.key).toBe(submission);
     expect(requests).toEqual([requests[0], requests[0]]);
     expect(recorded.size).toBe(1);
-    expect(target.hash).toBe(`#${gateway.policyHistoryAnchor(SESSION, ASSET_ID, 'INS_01J')}`);
+    expect(target.hash).toBe(`#${anchor}`);
     expect(readFlash(SESSION, target.searchParams.get('flash'), ASSET_ID, [policy.notice])).toBe(
       policy.notice,
     );
