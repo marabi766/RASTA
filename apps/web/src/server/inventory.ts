@@ -473,7 +473,10 @@ export async function readOrderShipments(
       items.push({
         id: key,
         status,
-        href: pageHref(pinned, `/inventory/shipments/${encodeURIComponent(key)}`),
+        // A nonempty query keeps the buyer's context on the shipment link.
+        href: pageHref(pinned, `/inventory/shipments/${encodeURIComponent(key)}`, {
+          from: 'order',
+        }),
       });
     }
     const { hasMore, nextCursor } = result.data;

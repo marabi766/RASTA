@@ -339,10 +339,12 @@ describe('the ledger', () => {
 describe('the shipments', () => {
   it('lists each with a link to its page, its status in words, and the two ends', () => {
     render(<InventoryScreen {...props({ write: undefined })} />);
-    expect(screen.getByRole('link', { name: SHIPMENT_ID })).toHaveAttribute(
+    const link = screen.getByRole('link', { name: SHIPMENT_ID });
+    expect(link).toHaveAttribute(
       'href',
-      `/inventory/shipments/${SHIPMENT_ID}`,
+      `/inventory/shipments/${SHIPMENT_ID}?from=inventory&ctx=${TEST_CONTEXT}`,
     );
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
     expect(screen.getByText('ارسال‌شده، در راه')).toBeInTheDocument();
     expect(screen.getByText('ORG-DEH-0002')).toBeInTheDocument();
   });

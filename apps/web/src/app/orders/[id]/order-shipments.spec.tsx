@@ -1,6 +1,8 @@
+import { URLSearchParams as ServerSearchParams } from 'node:url';
 import { render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
+import ShipmentPage from '@/app/inventory/shipments/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
@@ -132,6 +134,15 @@ async function visit(
   return session;
 }
 
+// jsdom lacks URLSearchParams.size, so it tags empty queries that Node leaves bare.
+const domSearchParams = globalThis.URLSearchParams;
+beforeAll(() => {
+  Object.assign(globalThis, { URLSearchParams: ServerSearchParams });
+});
+afterAll(() => {
+  globalThis.URLSearchParams = domSearchParams;
+});
+
 beforeEach(() => {
   jest.clearAllMocks();
 });
@@ -160,7 +171,7 @@ it('reads successive consignee pages without warehouse access and binds each tra
     const link = within(row).getByRole('link', { name: new RegExp(shipment.id) });
     expect(link).toHaveAttribute(
       'href',
-      `/inventory/shipments/${shipment.id}?${CONTEXT_PARAM}=${pageContext(session)}`,
+      `/inventory/shipments/${shipment.id}?from=order&${CONTEXT_PARAM}=${pageContext(session)}`,
     );
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   }
@@ -173,6 +184,29 @@ it('reads successive consignee pages without warehouse access and binds each tra
   const fields = new FormData(form as HTMLFormElement);
   expect(fields.get('csrf')).toBe(session.csrfToken);
   expect(fields.get('submission')).toBeTruthy();
+});
+
+it('rejects the rendered order link before shipment or tracking reads after switching to the supplier', async () => {
+  const buyer = await visit([page([inTransit])]);
+  const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
+  const url = new URL(link.href);
+  jest.mocked(currentSession).mockResolvedValue({
+    ...buyer,
+    organizationId: SUPPLIER,
+    accessToken: actingAccessToken(SUPPLIER, ['OPERATOR']),
+  });
+  gateway.mockClear();
+  gateway.mockResolvedValue({ data: inTransit, correlationId: 'test-read' });
+
+  const result = await ShipmentPage({
+    params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
+    searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+  });
+  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([]);
+  const { children } = result.props as { children: ReactNode };
+  const view = render(<>{children}</>);
+  expect(view.container.querySelector('form')).toBeNull();
+  expect(view.container).not.toHaveTextContent(inTransit.id);
 });
 
 it('skips unrelated references and suppliers and never grants receipt from delivery', async () => {

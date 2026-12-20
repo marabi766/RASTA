@@ -505,7 +505,12 @@ function ShipmentsSection({
             >
               <div className="min-w-0 wrap-anywhere">
                 <Link
-                  href={`/inventory/shipments/${encodeURIComponent(shipment.id)}`}
+                  href={contextHref(
+                    query.context,
+                    `/inventory/shipments/${encodeURIComponent(shipment.id)}`,
+                    { from: 'inventory' },
+                  )}
+                  referrerPolicy="no-referrer"
                   className="font-medium underline"
                 >
                   <Identifier>{shipment.id}</Identifier>
