@@ -30,11 +30,13 @@ export function TopUpForm({
   csrfToken,
   submissionId,
   initialState = IDLE_TOP_UP_FORM,
+  paymentRefreshFormId,
 }: {
   walletId: string;
   csrfToken: string;
   submissionId: string;
   initialState?: TopUpFormState;
+  paymentRefreshFormId?: string;
 }) {
   const [state, action, pending] = useActionState(submitTopUp.bind(null, walletId), initialState);
 
@@ -90,6 +92,7 @@ export function TopUpForm({
           walletId={walletId}
           csrfToken={csrfToken}
           releaseToken={state.releaseToken}
+          paymentRefreshFormId={paymentRefreshFormId}
         />
       ) : null}
       {form}

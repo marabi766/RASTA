@@ -22,6 +22,7 @@ import {
 } from '@/ui';
 
 const HISTORY = '/wallet#payment-history';
+export const PAYMENT_REFRESH_FORM_ID = 'wallet-payment-refresh';
 type Progress = PaymentPage['items'][number]['progress'];
 const labels: Record<Progress, string> = {
   CREATED: 'درخواست افزایش موجودی ثبت شد',
@@ -208,7 +209,7 @@ function Rows({
 export function PaymentHistory({
   result,
   selection,
-  retryPaymentId,
+  refreshPaymentId,
   retryCursor,
   transactions,
   context,
@@ -218,7 +219,7 @@ export function PaymentHistory({
 }: {
   result: ReadResult<PaymentPage>;
   selection?: PaymentSelection;
-  retryPaymentId?: string;
+  refreshPaymentId?: string;
   retryCursor?: string;
   transactions: TransactionListQuery;
   context: string;
@@ -237,8 +238,7 @@ export function PaymentHistory({
     pendingRefund: pendingRefund ? 'true' : undefined,
   };
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
-  const retry = selection?.result.kind === 'UNAVAILABLE';
-  const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : retryPaymentId;
+  const retry = refreshPaymentId && selection?.result.kind !== 'OK';
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each submit reads the wallet again.
   const paymentRefresh = refreshRequested ? undefined : 'true';
@@ -273,15 +273,14 @@ export function PaymentHistory({
           >
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
-          <form method="get" action={HISTORY}>
+          <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
             <ContextField context={context} />
-            {Object.entries({ ...current, paymentId, paymentRefresh }).map(([name, value]) =>
-              value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+            {Object.entries({ ...current, paymentId: refreshPaymentId, paymentRefresh }).map(
+              ([name, value]) =>
+                value ? <input key={name} type="hidden" name={name} value={value} /> : null,
             )}
             <Button type="submit" tone="secondary">
-              {retry || retryPaymentId
-                ? 'تلاش دوباره برای دریافت وضعیت پرداخت'
-                : 'به‌روزرسانی وضعیت'}
+              {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
             </Button>
           </form>
           {selection && (

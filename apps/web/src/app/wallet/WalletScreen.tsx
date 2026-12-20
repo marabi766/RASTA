@@ -77,6 +77,7 @@ export interface WalletScreenProps {
   readonly csrfToken: string;
   readonly submissionId: string;
   readonly topUpState?: TopUpFormState;
+  readonly paymentRefreshFormId?: string;
   readonly releaseOutcome?: string;
 }
 
@@ -313,6 +314,7 @@ export function WalletScreen({
   csrfToken,
   submissionId,
   topUpState,
+  paymentRefreshFormId,
   releaseOutcome,
 }: WalletScreenProps) {
   const filtered = Boolean(query.status || query.transactionType);
@@ -384,6 +386,7 @@ export function WalletScreen({
                   csrfToken={csrfToken}
                   submissionId={submissionId}
                   initialState={topUpState}
+                  paymentRefreshFormId={paymentRefreshFormId}
                 />
               </>
             ) : (
