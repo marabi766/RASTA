@@ -14,6 +14,7 @@ import { LedgerService } from '../ledger/ledger.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
+import { after, resolveCursor } from '../shared/cursor';
 import { paymentIntentsTotal } from '../observability/metrics';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
@@ -26,6 +27,7 @@ import {
   type PaymentReconciliationTask,
 } from '../generated/prisma';
 import { refundTermsSchema, type PaymentProvider } from './provider';
+import type { ListEscalatedReconciliationsQuery } from './dto';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
 import {
   matchesPaymentWallet,
@@ -71,6 +73,20 @@ export interface ResolutionView {
   decidedBy: string | null;
   decidedAt: string | null;
   decisionReason: string | null;
+}
+
+export interface EscalatedReconciliationPage {
+  items: Array<{
+    id: string;
+    paymentIntentId: string;
+    kind: PaymentReconciliationKind;
+    status: 'ESCALATED';
+    attempts: number;
+    lastOutcome: string | null;
+    escalatedAt: string;
+  }>;
+  hasMore: boolean;
+  nextCursor: string | null;
 }
 
 export interface ReconciliationTaskView {
@@ -218,6 +234,51 @@ export class PaymentReconciliationOperator {
 
   private get fourEyes(): boolean {
     return this.env.ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES;
+  }
+
+  async listEscalated({
+    cursor,
+    limit,
+  }: ListEscalatedReconciliationsQuery): Promise<EscalatedReconciliationPage> {
+    this.authorize();
+    const tasks = this.prisma.client.paymentReconciliationTask;
+    // Requeue retains the escalation timestamp. Both reads must check current membership.
+    const scope = {
+      organizationId: getOrganizationId(),
+      kind: { in: ['REFUND', 'UNCREDITED_REFUND'] },
+      status: 'ESCALATED',
+      escalatedAt: { not: null },
+    } satisfies Prisma.PaymentReconciliationTaskWhereInput;
+    const boundary = await resolveCursor(cursor, async (id) => {
+      const task = await tasks.findFirst({
+        where: { ...scope, id },
+        select: { id: true, escalatedAt: true },
+      });
+      return task?.escalatedAt ? { id: task.id, at: task.escalatedAt } : null;
+    });
+    const rows = await tasks.findMany({
+      where: boundary ? { ...scope, ...after('escalatedAt', boundary) } : scope,
+      orderBy: [{ escalatedAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      select: {
+        id: true,
+        paymentIntentId: true,
+        kind: true,
+        attempts: true,
+        lastOutcome: true,
+        escalatedAt: true,
+      },
+    });
+    const hasMore = rows.length > limit;
+    const items = rows.slice(0, limit).map((row) => {
+      if (!row.escalatedAt) throw RastaError.internal('Missing escalation timestamp');
+      return {
+        ...row,
+        status: 'ESCALATED' as const,
+        escalatedAt: row.escalatedAt.toISOString(),
+      };
+    });
+    return { items, hasMore, nextCursor: hasMore ? (items.at(-1)?.id ?? null) : null };
   }
 
   /** The intent's reconciliation as an operator needs it: the task, every resolution and requeue. */

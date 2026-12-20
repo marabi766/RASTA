@@ -88,6 +88,17 @@ export const listPaymentsQuerySchema = z
 
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 
+export const listEscalatedReconciliationsQuerySchema = listPaymentsQuerySchema.extend({
+  cursor: cursorQueryParameter
+    .unwrap()
+    .regex(/^[A-Za-z0-9_-]{1,128}$/)
+    .optional(),
+});
+
+export type ListEscalatedReconciliationsQuery = z.infer<
+  typeof listEscalatedReconciliationsQuerySchema
+>;
+
 export interface PaymentIntentView {
   id: string;
   organizationId: string;
