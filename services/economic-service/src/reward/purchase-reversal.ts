@@ -107,6 +107,8 @@ function settlementPage<T extends WorklistItem>(rows: T[], limit: number): Page<
 const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
   ((status = 'REVERSED' AND "fullyReversed")
     OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
+const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
+  OR ${appliedCoverage}`;
 
 const applicationsQuery = worklistQuery.extend({
   outstandingOnly: z.boolean().optional(),
@@ -199,8 +201,7 @@ export async function readPurchaseReversalWorklist(
                        WHEN 'REVERSED' THEN 'APPLIED'
                        ELSE 'PARTIALLY_APPLIED' END AS status
     FROM verified
-    WHERE (status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
-       OR ${appliedCoverage}
+    WHERE ${settledOrApplied}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
@@ -212,15 +213,50 @@ const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 const reversalPattern = `^SRV_${ulidSuffix}`;
 const orderIdSchema = prefixedIdSchema(ID_PREFIXES.order);
-const appliedCaseQuery = worklistQuery.extend({
+const caseQuery = worklistQuery.extend({
   cursor: z.string().regex(new RegExp(reversalPattern)).optional(),
 });
+const caseLookup = z.strictObject({
+  orderId: orderIdSchema,
+  settlementId: settlementIdSchema,
+  query: caseQuery,
+});
+type PendingCase = { reversalId: string; status: 'OPEN' | 'PROPOSED' };
 type AppliedCase = {
   reversalId: string;
   grossMinor: bigint;
   commissionMinor: bigint;
   netMinor: bigint;
 };
+
+/** SYSTEM only. A resolved case disappears even if it was the cursor.
+ * A verified settlement with no remaining pending cases gives an empty page.
+ * Proposal amounts and reasons are never part of this review.
+ */
+export async function readPendingPurchaseReversalCases(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+  query: z.input<typeof caseQuery> = {},
+): Promise<Page<PendingCase> | null> {
+  if (!canReviewPurchases(organizationId)) return null;
+  const parsed = caseLookup.safeParse({ orderId, settlementId, query });
+  if (!parsed.success) return null;
+  const { limit, cursor } = parsed.data.query;
+  const rows = await db.$queryRaw<(PendingCase | { reversalId: null })[]>`
+    ${verifiedPurchases(organizationId, { orderId, settlementId, caseView: 'pending' })}
+    SELECT r.id AS "reversalId", r.status::text AS status
+    FROM (SELECT id, settlement_id FROM verified WHERE ${settledOrApplied}) v
+    LEFT JOIN settlement_reversal r ON r.organization_id = ${organizationId}
+     AND r.transaction_id = v.id AND r.settlement_id = v.settlement_id
+     AND r.status IN ('OPEN', 'PROPOSED')
+     ${cursor ? Prisma.sql`AND r.id > ${cursor}` : Prisma.empty}
+    ORDER BY r.id ASC
+    LIMIT ${limit + 1}
+  `;
+  return casePage(rows, limit, ({ reversalId, status }) => ({ reversalId, status }));
+}
 
 /** SYSTEM only. Verify the entire settlement before seeking by case ID, so a
  * reused journal across the page boundary invalidates every page. The left
@@ -232,19 +268,14 @@ export async function readAppliedPurchaseReversalCases(
   organizationId: string,
   orderId: string,
   settlementId: string,
-  query: z.input<typeof appliedCaseQuery> = {},
+  query: z.input<typeof caseQuery> = {},
 ): Promise<Page<AppliedCase> | null> {
   if (!canReviewPurchases(organizationId)) return null;
-  if (
-    !orderIdSchema.safeParse(orderId).success ||
-    !settlementIdSchema.safeParse(settlementId).success
-  )
-    return null;
-  const parsed = appliedCaseQuery.safeParse(query);
+  const parsed = caseLookup.safeParse({ orderId, settlementId, query });
   if (!parsed.success) return null;
-  const { limit, cursor } = parsed.data;
+  const { limit, cursor } = parsed.data.query;
   const rows = await db.$queryRaw<(AppliedCase | { reversalId: null })[]>`
-    ${verifiedPurchases(organizationId, { orderId, settlementId, requireCaseIds: true })}
+    ${verifiedPurchases(organizationId, { orderId, settlementId, caseView: 'applied' })}
     SELECT r.id AS "reversalId", r.gross_minor AS "grossMinor",
            r.commission_minor AS "commissionMinor", r.net_minor AS "netMinor"
     FROM (SELECT id, settlement_id FROM verified WHERE ${appliedCoverage}) v
@@ -255,12 +286,23 @@ export async function readAppliedPurchaseReversalCases(
     ORDER BY r.id ASC
     LIMIT ${limit + 1}
   `;
+  return casePage(rows, limit, ({ reversalId, grossMinor, commissionMinor, netMinor }) => ({
+    reversalId,
+    grossMinor,
+    commissionMinor,
+    netMinor,
+  }));
+}
+
+function casePage<T extends { reversalId: string }>(
+  rows: (T | { reversalId: null })[],
+  limit: number,
+  project: (row: T) => T,
+): Page<T> | null {
   if (!rows.length) return null;
-  const items = rows.slice(0, limit).flatMap((row) => {
-    if (row.reversalId === null) return [];
-    const { reversalId, grossMinor, commissionMinor, netMinor } = row;
-    return [{ reversalId, grossMinor, commissionMinor, netMinor }];
-  });
+  const items = rows
+    .slice(0, limit)
+    .flatMap((row) => (row.reversalId === null ? [] : [project(row)]));
   const last = items.at(-1);
   return rows.length > limit && last ? { items, nextCursor: last.reversalId } : { items };
 }
@@ -272,10 +314,14 @@ export async function readAppliedPurchaseReversalCases(
 function verifiedPurchases(
   organizationId: string,
   lookup:
-    | { orderId: string; settlementId: string | undefined; requireCaseIds?: boolean }
+    | { orderId: string; settlementId: string | undefined; caseView?: 'applied' | 'pending' }
     | { cursor: string | undefined; view: 'pending' | 'applied' },
 ): Prisma.Sql {
   const detail = 'orderId' in lookup;
+  const caseScope =
+    detail && lookup.caseView === 'pending'
+      ? Prisma.sql`r.status IN ('APPLIED', 'OPEN', 'PROPOSED')`
+      : Prisma.sql`r.status = 'APPLIED'`;
   const selection = detail
     ? Prisma.sql`AND t.source_reference = ${lookup.orderId}
         AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`
@@ -328,9 +374,9 @@ function verifiedPurchases(
            AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
         HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
            ${
-             detail && lookup.requireCaseIds
-               ? Prisma.sql`AND count(*) FILTER (WHERE r.status = 'APPLIED') =
-                   count(DISTINCT r.id) FILTER (WHERE r.status = 'APPLIED' AND r.id ~ ${reversalPattern})`
+             detail && lookup.caseView
+               ? Prisma.sql`AND count(*) FILTER (WHERE ${caseScope}) =
+                   count(DISTINCT r.id) FILTER (WHERE ${caseScope} AND r.id ~ ${reversalPattern})`
                : Prisma.empty
            }
            AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
