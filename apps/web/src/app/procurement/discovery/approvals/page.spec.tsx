@@ -4,18 +4,25 @@ import { formatMoney } from '@/lib/format';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import { observationTransport } from '@/server/rfq-approver-transport';
 import type { WebSession } from '@/server/session';
+import { isBoundSubmissionId } from '@/server/submission';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
+import { submitReview } from './actions';
 import ApprovalsPage from './page';
 
 jest.mock('@/server/credential-fetch', () => {
   const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
-  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
-    actual.credentialFetch(input, init, gateway);
+  const credentialFetch: typeof actual.credentialFetch = (input, init, fetchImpl = gateway) =>
+    actual.credentialFetch(input, init, fetchImpl);
   return { ...actual, credentialFetch };
 });
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/rfq-approver-transport', () => ({ observationTransport: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn().mockResolvedValue('NO_SESSION'),
+}));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
@@ -57,6 +64,7 @@ function actor(organizationId = authority, extra: Record<string, unknown> = {}):
 }
 beforeEach(() => {
   gateway.mockReset();
+  jest.mocked(observationTransport).mockReturnValue(null);
   session.mockResolvedValue(actor());
 });
 
@@ -84,12 +92,21 @@ const last = items[19]!;
 const nextCursor = { approvalId: last.approvalId, organizationId: terms.organizationId };
 const path = '/v1/purchase-order-approvals';
 
-async function render(params: Record<string, string | string[]>): Promise<string> {
+async function render(params: Record<string, string | string[]>, review = false): Promise<string> {
   const markup = renderToStaticMarkup(
     await ApprovalsPage({ searchParams: Promise.resolve(params) }),
   );
   expect(markup).toContain('کارتابل تأیید سفارش خرید');
   const content = markup.split('کارتابل تأیید سفارش خرید').at(-1) ?? '';
+  if (review) {
+    expect(content.match(/<form/g)).toHaveLength(1);
+    expect(content).toContain('ثبت بررسی این گام');
+    expect(content).toContain('سفارش خرید صادر نمی‌شود');
+    expect(content).toMatch(
+      /<input[^>]+type="checkbox"[^>]+required=""[^>]+name="confirmed"[^>]+value="yes"/,
+    );
+    return content;
+  }
   expect(content.replace(/<button[^>]*>تلاش دوباره<\/button>/g, '')).not.toMatch(
     /<form|<button|decision/,
   );
@@ -408,4 +425,178 @@ it('drops the query when redirecting to sign in', async () => {
     /^\/login\?returnTo=%2Fprocurement%2Fdiscovery%2Fapprovals$/,
   );
   expect(gateway).not.toHaveBeenCalled();
+});
+
+describe('explicit review after detail refresh', () => {
+  beforeEach(() => {
+    jest.mocked(observationTransport).mockReturnValue(gateway);
+  });
+
+  async function reviewed(params: Record<string, string>): Promise<FormData> {
+    gateway.mockResolvedValueOnce(Response.json(last));
+    const content = await render(params, true);
+    const form = new FormData();
+    for (const [, name, value] of content.matchAll(
+      /<input[^>]*name="([^"]+)"[^>]*value="([^"]+)"/g,
+    ))
+      form.append(name!, value!);
+    expect([...form.keys()].sort()).toEqual(['confirmed', 'csrf', 'review']);
+    expect(form.get('csrf')).toBe(actor().csrfToken);
+    expect(form.get('review')).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
+    expect(content).not.toContain('بررسی این گام ثبت شد');
+    return form;
+  }
+
+  function postKey(): string {
+    const [url, init] = gateway.mock.calls.at(-1)!;
+    expect(String(url)).toBe(
+      'http://gateway.test:3000' + path + '/' + last.approvalId + '/observation',
+    );
+    expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
+    expect(JSON.parse(init.body)).toStrictEqual(last);
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + actor().accessToken);
+    expect(headers.get('x-organization-id')).toBe(authority);
+    const key = headers.get('idempotency-key');
+    expect(isBoundSubmissionId(key, actor())).toBe(true);
+    return key!;
+  }
+
+  it('only records a review on 204, under the authority and for the exact displayed detail', async () => {
+    const form = await reviewed(await selectLast());
+    expectOnlyReads(1);
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'RECORDED' });
+    expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual([
+      'GET',
+      'GET',
+      'GET',
+      'POST',
+    ]);
+    postKey();
+  });
+
+  it('replays the same key and terms after a lost reply, even after reloading the selection', async () => {
+    const params = await selectLast();
+    const form = await reviewed(params);
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockRejectedValueOnce(new Error(terms.justification));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+    const key = postKey();
+    const retry = await reviewed(params);
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(submitReview(retry)).resolves.toEqual({ kind: 'RECORDED' });
+    expect(postKey()).toBe(key);
+  });
+
+  it.each([200, 201, 202])('does not confirm on an empty %i', async (status) => {
+    const form = await reviewed(await selectLast());
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockResolvedValueOnce(new Response(null, { status, headers: { 'content-length': '0' } }));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+    postKey();
+  });
+
+  it('does not post if the current step is no longer visible to this approver', async () => {
+    const form = await reviewed(await selectLast());
+    gateway.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expectOnlyReads(2);
+  });
+
+  it('keeps an undocumented 404 uncertain after submitting the observation', async () => {
+    const form = await reviewed(await selectLast());
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+    postKey();
+  });
+
+  it('reports a documented observation refusal without revealing the reason', async () => {
+    const form = await reviewed(await selectLast());
+    gateway
+      .mockResolvedValueOnce(Response.json(last))
+      .mockResolvedValueOnce(Response.json({ code: 'NOT_FOUND', message: 'no' }, { status: 404 }));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    postKey();
+  });
+
+  it.each([
+    { ...last, currentStepOrder: 4 },
+    { ...last, terms: { ...terms, revision: 3 } },
+    { ...last, terms: { ...terms, organizationId: 'ORG-SECOND' } },
+    { ...last, terms: { ...terms, quantity: 1, amountMinor: terms.unitPriceMinor } },
+    { ...last, terms: { ...terms, amountMinor: '1' } },
+    { ...last, terms: { ...terms, justification: null } },
+    { ...last, terms: { ...terms, matrixDigest: 'b'.repeat(64) } },
+  ])('stops before POST if the step or terms change %#', async (detail) => {
+    const form = await reviewed(await selectLast());
+    gateway.mockResolvedValueOnce(Response.json(detail));
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expectOnlyReads(2);
+  });
+
+  it('requires an explicit, unique confirmation, CSRF and a refresh-only proof', async () => {
+    const params = await selectLast();
+    const form = await reviewed(params);
+    const proof = String(form.get('review'));
+    form.set('review', params.refresh!);
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    form.set('review', 'x' + proof);
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    form.set('review', proof);
+    form.delete('confirmed');
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    form.set('confirmed', 'yes');
+    form.set('csrf', 'other');
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    form.set('csrf', actor().csrfToken);
+    form.append('csrf', 'other');
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    form.set('csrf', actor().csrfToken);
+    form.set('amountMinor', '1');
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expectOnlyReads(1);
+  });
+
+  it('blocks tenant, actor, role and login changes before a new read', async () => {
+    const form = await reviewed(await selectLast());
+    for (const user of [
+      actor('ORG-SECOND'),
+      actor(authority, { rasta_uid: 'USR-OTHER' }),
+      actor(authority, { org_roles: ['ORG-A:ORGANIZATION_ADMIN'] }),
+      actor(authority, { org_roles: ['ORG-A:SUPPLIER'] }),
+      { ...actor(), subject: 'other' },
+    ]) {
+      session.mockResolvedValueOnce(user);
+      await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    }
+    session.mockResolvedValueOnce(null);
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expectOnlyReads(1);
+  });
+
+  it('cannot use a valid proof with a closed route or disabled profile', async () => {
+    const form = await reviewed(await selectLast());
+    const actual = jest.requireActual<typeof import('@/server/rfq-approver-transport')>(
+      '@/server/rfq-approver-transport',
+    );
+    expect(actual.observationTransport()).toBeNull();
+    jest.mocked(observationTransport).mockReturnValueOnce(null);
+    await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    try {
+      await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    } finally {
+      process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    }
+    expectOnlyReads(1);
+  });
 });

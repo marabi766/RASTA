@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { refuseAlteredEnvironment } from '@rasta/config';
 import {
   amountMinorSchema,
   organizationIdSchema,
@@ -7,13 +8,19 @@ import {
 } from '@rasta/contracts';
 import { EncryptJWT, jwtDecrypt } from 'jose';
 import { z } from 'zod';
+import { CONTEXT_PARAM } from '@/lib/page-context';
+import type { SessionRefusal } from '@/lib/session-refusal';
+import { CSRF_FIELD, verifyCsrf } from './csrf';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { pageHref, type PageParamsResult } from './page-context';
+import { pageContext, pageHref, type PageParamsResult } from './page-context';
 import { tokenPerson } from './realm-roles';
+import { observationTransport } from './rfq-approver-transport';
 import { rfqEnabled } from './rfq-capability';
 import type { WebSession } from './session';
 import { sessionAuthority, tenantCredential } from './session-organization';
+import { isBoundSubmissionId, mintSubmissionId } from './submission';
+import { writeThroughGateway } from './write';
 
 export const INBOX_PATH = '/procurement/discovery/approvals';
 const LIST = '/v1/purchase-order-approvals';
@@ -22,6 +29,7 @@ const PAGE_SIZE = 20;
 const MAX_STEPS = 20;
 const MAX_QUANTITY = 2_147_483_647;
 const MAX_JUSTIFICATION = 2000;
+const REVIEW_RECORDED = 204;
 const approvalId = z.string().regex(/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 const cursor = z.strictObject({ approvalId, organizationId: organizationIdSchema });
 type Cursor = z.infer<typeof cursor>;
@@ -53,7 +61,7 @@ type Approval = z.infer<typeof item>;
 type Inbox =
   | {
       kind: 'OK';
-      items: (Approval & { refreshHref: string })[];
+      items: (Approval & { refreshHref: string; review?: string })[];
       nextHref: string | null;
       first: boolean;
     }
@@ -67,18 +75,48 @@ const query = z.union([
   z.strictObject({ cursor: link.optional() }),
   z.strictObject({ refresh: link }),
 ]);
-const selection = z.strictObject({ approvalId, fingerprint: z.string().regex(/^[0-9a-f]{64}$/) });
+const selection = z.strictObject({
+  approvalId,
+  fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  submissionId: z.string(),
+});
+const confirmation = z.strictObject({
+  [CSRF_FIELD]: z.string(),
+  review: link,
+  confirmed: z.literal('yes'),
+});
 
-function linkKey(session: WebSession, authority: string, actorId: string): Buffer {
-  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
-    .update(JSON.stringify([LIST, authority, actorId, session.subject, session.csrfToken]))
+type Scope = { key: Buffer; memberships: readonly string[] };
+function approverScope(session: WebSession): Scope | null {
+  const authority = sessionAuthority(session);
+  const person = tokenPerson(session.accessToken);
+  if (
+    !rfqEnabled() ||
+    !authority?.organizationId ||
+    !person?.platformUser ||
+    !person.actorId ||
+    authority.roles.some((role) => EXCLUDED.has(role))
+  )
+    return null;
+  const key = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        LIST,
+        authority.organizationId,
+        [...new Set(authority.roles)].sort(),
+        person.actorId,
+        session.subject,
+        session.csrfToken,
+      ]),
+    )
     .digest();
+  return { key, memberships: person.memberships };
 }
 
 async function readLink(
   token: string,
   key: Buffer,
-  claim: 'position' | 'selection',
+  claim: 'position' | 'selection' | 'review',
 ): Promise<unknown> {
   try {
     const { payload } = await jwtDecrypt(token, key, {
@@ -110,8 +148,14 @@ async function withRefresh(
   key: Buffer,
   approval: Approval,
 ): Promise<Approval & { refreshHref: string }> {
+  // Reloading the same selection after a lost reply must preserve its key.
+  // Only the distinct review claim issued after a fresh detail read can write.
   const refresh = await new EncryptJWT({
-    selection: { approvalId: approval.approvalId, fingerprint: fingerprint(approval) },
+    selection: {
+      approvalId: approval.approvalId,
+      fingerprint: fingerprint(approval),
+      submissionId: mintSubmissionId(session),
+    },
   })
     .setProtectedHeader(HEADER)
     .setExpirationTime(session.accessTokenExpiresAt)
@@ -119,46 +163,58 @@ async function withRefresh(
   return { ...approval, refreshHref: pageHref(session, INBOX_PATH, { refresh }) };
 }
 
+async function readDetail(
+  session: WebSession,
+  selected: z.infer<typeof selection>,
+  memberships: readonly string[],
+  correlationId: string,
+): Promise<Approval | 'STALE' | 'UNAVAILABLE'> {
+  const { data } = await callGateway<unknown>({
+    correlationId,
+    baseUrl: webServerEnv().API_GATEWAY_URL,
+    credential: tenantCredential(session),
+    path: LIST + '/' + selected.approvalId,
+  });
+  const detail = item.safeParse(data);
+  if (!detail.success || !safeTerms(detail.data.terms, memberships)) return 'UNAVAILABLE';
+  return fingerprint(detail.data) === selected.fingerprint ? detail.data : 'STALE';
+}
+
+// pageHref omits the tag for an empty query. The inbox requires it even on first entry.
+export function approverInboxHref(session: WebSession): string {
+  const query = new URLSearchParams({ [CONTEXT_PARAM]: pageContext(session) });
+  return INBOX_PATH + '?' + query.toString();
+}
+
 export async function readApproverInbox(
   session: WebSession,
   context: PageParamsResult,
 ): Promise<Inbox> {
-  const authority = sessionAuthority(session);
-  const person = tokenPerson(session.accessToken);
-  if (
-    !rfqEnabled() ||
-    !authority?.organizationId ||
-    !person?.platformUser ||
-    !person.actorId ||
-    authority.roles.some((role) => EXCLUDED.has(role))
-  )
-    return { kind: 'FORBIDDEN' };
+  const scope = approverScope(session);
+  if (!scope) return { kind: 'FORBIDDEN' };
 
   const params = query.safeParse(context.params);
   if (context.kind === 'rejected' || !params.success) return { kind: 'EXPIRED' };
-  const key = linkKey(session, authority.organizationId, person.actorId);
+  const { key, memberships } = scope;
   const correlationId = randomUUID();
-  const request = {
-    correlationId,
-    baseUrl: webServerEnv().API_GATEWAY_URL,
-    credential: tenantCredential(session),
-  };
 
   try {
     if ('refresh' in params.data) {
       const selected = selection.safeParse(await readLink(params.data.refresh, key, 'selection'));
       if (!selected.success) return { kind: 'EXPIRED' };
-      const { data } = await callGateway<unknown>({
-        ...request,
-        path: LIST + '/' + selected.data.approvalId,
-      });
-      const detail = item.safeParse(data);
-      if (!detail.success || !safeTerms(detail.data.terms, person.memberships))
-        return { kind: 'UNAVAILABLE', correlationId };
-      if (fingerprint(detail.data) !== selected.data.fingerprint) return { kind: 'STALE' };
+      const detail = await readDetail(session, selected.data, memberships, correlationId);
+      if (detail === 'UNAVAILABLE') return { kind: 'UNAVAILABLE', correlationId };
+      if (detail === 'STALE') return { kind: 'STALE' };
+      const refreshHref = pageHref(session, INBOX_PATH, { refresh: params.data.refresh });
+      const review = observationTransport()
+        ? await new EncryptJWT({ review: selected.data })
+            .setProtectedHeader(HEADER)
+            .setExpirationTime(session.accessTokenExpiresAt)
+            .encrypt(key)
+        : undefined;
       return {
         kind: 'OK',
-        items: [await withRefresh(session, key, detail.data)],
+        items: [{ ...detail, refreshHref, ...(review && { review }) }],
         nextHref: null,
         first: false,
       };
@@ -170,7 +226,9 @@ export async function readApproverInbox(
       after = position.data;
     }
     const { data } = await callGateway<unknown>({
-      ...request,
+      correlationId,
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      credential: tenantCredential(session),
       path: after ? LIST + '?' + new URLSearchParams(after) : LIST,
     });
     const parsed = page.safeParse(data);
@@ -179,7 +237,7 @@ export async function readApproverInbox(
     let previous = after;
     for (const { approvalId, terms } of items) {
       if (
-        !safeTerms(terms, person.memberships) ||
+        !safeTerms(terms, memberships) ||
         (previous &&
           (approvalId < previous.approvalId ||
             (approvalId === previous.approvalId &&
@@ -212,4 +270,58 @@ export async function readApproverInbox(
       return { kind: 'FORBIDDEN' };
     return { kind: 'UNAVAILABLE', correlationId };
   }
+}
+
+export type ObservationResult =
+  | { kind: 'REFUSED'; reason: SessionRefusal }
+  | { kind: 'RECORDED' }
+  | { kind: 'UNAVAILABLE' }
+  | { kind: 'UNKNOWN_OUTCOME' };
+
+export async function recordApprovalReview(
+  session: WebSession,
+  form: FormData,
+): Promise<ObservationResult> {
+  const transport = observationTransport();
+  if (!transport || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return { kind: 'UNAVAILABLE' };
+  const input = confirmation.safeParse(Object.fromEntries(form));
+  if (!input.success || [...form.keys()].length !== Object.keys(confirmation.shape).length)
+    return { kind: 'UNAVAILABLE' };
+  const scope = approverScope(session);
+  if (!scope) return { kind: 'UNAVAILABLE' };
+  const proof = selection.safeParse(await readLink(input.data.review, scope.key, 'review'));
+  if (!proof.success || !isBoundSubmissionId(proof.data.submissionId, session))
+    return { kind: 'UNAVAILABLE' };
+
+  // Recheck the live step and all terms. Never post amounts or identifiers from form fields.
+  let detail: Awaited<ReturnType<typeof readDetail>>;
+  try {
+    detail = await readDetail(session, proof.data, scope.memberships, randomUUID());
+  } catch {
+    return { kind: 'UNAVAILABLE' };
+  }
+  if (typeof detail === 'string') return { kind: 'UNAVAILABLE' };
+
+  // The shared writer also accepts other empty 2xx replies.
+  let recorded = false;
+  const result = await writeThroughGateway(session, {
+    path: LIST + '/' + detail.approvalId + '/observation',
+    body: detail,
+    submissionId: proof.data.submissionId,
+    mapping: { paths: {} },
+    schema: z.undefined(),
+    fetchImpl: async (url, init) => {
+      refuseAlteredEnvironment(transport);
+      const response = await transport(url, init);
+      recorded = response.status === REVIEW_RECORDED;
+      return response;
+    },
+  });
+  if (result.kind === 'CREATED' && recorded) return { kind: 'RECORDED' };
+  return result.kind === 'CREATED' ||
+    result.kind === 'UNKNOWN_OUTCOME' ||
+    result.kind === 'IN_PROGRESS'
+    ? { kind: 'UNKNOWN_OUTCOME' }
+    : { kind: 'UNAVAILABLE' };
 }
