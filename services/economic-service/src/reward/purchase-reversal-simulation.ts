@@ -30,6 +30,16 @@ type Balance = {
   netPoints: bigint;
   compensations: { grantId: string; points: bigint }[];
 };
+type PointTotals = {
+  awardedPoints: bigint;
+  compensationPoints: bigint;
+  netPoints: bigint;
+};
+export type PurchasePointsStatement = PointTotals & {
+  orderId: string;
+  settlementId: string;
+  lines: (PointTotals & { ruleId: string; grantId: string })[];
+};
 
 function authorized(scope: Scope): Scope | null {
   const parsed = scopeSchema.safeParse(scope);
@@ -82,16 +92,41 @@ export class PurchaseReversalSimulation {
     return this.permits(scope) ? this.grants.map((grant) => ({ ...grant })) : null;
   }
 
-  balance(scope: Scope): Balance | null {
+  /** Detached fixture snapshot. Only verified offsets change the net, never
+   * the frozen awards, even when later evidence arrives in a different order. */
+  statement(scope: Scope): PurchasePointsStatement | null {
     if (!this.permits(scope)) return null;
-    const compensations = Array.from(this.compensations, ([grantId, points]) => ({
-      grantId,
-      points,
-    }));
-    const gross = this.grants.reduce((total, grant) => total + BigInt(grant.points), 0n);
+    const lines = this.grants.map(({ id: grantId, ruleId, points }) => {
+      const awardedPoints = BigInt(points);
+      const compensationPoints = this.compensations.get(grantId) ?? 0n;
+      return {
+        grantId,
+        ruleId,
+        awardedPoints,
+        compensationPoints,
+        netPoints: awardedPoints + compensationPoints,
+      };
+    });
+    const awardedPoints = lines.reduce((sum, line) => sum + line.awardedPoints, 0n);
+    const compensationPoints = lines.reduce((sum, line) => sum + line.compensationPoints, 0n);
     return {
-      netPoints: compensations.reduce((total, row) => total + row.points, gross),
-      compensations,
+      orderId: this.purchase.orderId,
+      settlementId: this.purchase.settlementId,
+      lines,
+      awardedPoints,
+      compensationPoints,
+      netPoints: awardedPoints + compensationPoints,
+    };
+  }
+
+  balance(scope: Scope): Balance | null {
+    const statement = this.statement(scope);
+    if (!statement) return null;
+    return {
+      netPoints: statement.netPoints,
+      compensations: statement.lines
+        .filter((line) => line.compensationPoints !== 0n)
+        .map(({ grantId, compensationPoints }) => ({ grantId, points: compensationPoints })),
     };
   }
 

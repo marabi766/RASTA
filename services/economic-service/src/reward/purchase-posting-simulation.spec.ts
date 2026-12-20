@@ -28,6 +28,7 @@ async function reserve(
   { organizationId, orderId, userId }: typeof first,
   used: bigint,
   returnClear = true,
+  additionalRules: { id: string; used: bigint }[] = [],
 ) {
   const settlementId = orderId.replace('ORD', 'STL');
   const transactionId = orderId.replace('ORD', 'TXN');
@@ -70,6 +71,7 @@ async function reserve(
       returnClear,
     }),
   };
+  const rules = [{ id: ruleId, used }, ...additionalRules];
   const tx = {
     $queryRaw: jest
       .fn()
@@ -94,9 +96,9 @@ async function reserve(
         },
       ])
       .mockResolvedValueOnce([{ user_id: userId }])
-      .mockResolvedValueOnce([
-        {
-          id: ruleId,
+      .mockResolvedValueOnce(
+        rules.map(({ id, used }, index) => ({
+          id,
           organizationId,
           triggerEvent,
           rewardType: 'POINTS',
@@ -107,15 +109,22 @@ async function reserve(
           condition: null,
           validFrom: at,
           validTo: null,
-          historyId: 1n,
+          historyId: BigInt(index + 1),
           effectiveAt: at,
           cutoverAt: at,
           evaluated: false,
           used,
           reservations: 0n,
-        },
-      ]),
-    $executeRaw: jest.fn().mockResolvedValue(1),
+        })),
+      ),
+    $executeRaw: jest
+      .fn()
+      .mockResolvedValueOnce(1) // subject lock
+      .mockResolvedValueOnce(1) // source evaluation
+      .mockImplementation(async (...args: unknown[]) => {
+        const ids = args[4];
+        return Array.isArray(ids) ? ids.length : 0;
+      }),
   };
   const db = {
     transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
@@ -167,6 +176,98 @@ function reversed(purchase: Purchase) {
 }
 
 describe('isolated purchase posting simulation', () => {
+  it('reconciles each capped award to its own compensation across reversal and replay', () =>
+    runWithContext(principal, async () => {
+      const bonus = `RWR_${'2'.repeat(26)}`;
+      const frozen = await reserve(first, 15n, true, [{ id: bonus, used: 9n }]);
+      const { settlementId } = frozen;
+      const purchase = { ...first, settlementId };
+      const db = { $queryRaw: jest.fn() };
+      const store = new PurchasePostingFixtureStore(db);
+      let applied = false;
+      const handler = () =>
+        new PurchasePostingSimulation(async () => frozen, applied ? reversed : clear, store);
+      expect(handler().statement(purchase)).toBeNull();
+      expect(await handler().simulate(first)).toBe(16);
+      const reversal = handler().reversal(purchase);
+      const grants = reversal?.postedGrants(purchase);
+      if (!reversal || !grants) throw new Error('Expected seeded grants');
+      expect(grants).toEqual([
+        { id: expect.any(String), ruleId, points: 5 },
+        { id: expect.any(String), ruleId: bonus, points: 11 },
+      ]);
+      const base = { orderId: first.orderId, settlementId, awardedPoints: 16n };
+      const a = { grantId: grants[0]!.id, ruleId, awardedPoints: 5n };
+      const b = { grantId: grants[1]!.id, ruleId: bonus, awardedPoints: 11n };
+      const opening = {
+        ...base,
+        compensationPoints: 0n,
+        netPoints: 16n,
+        lines: [
+          { ...a, compensationPoints: 0n, netPoints: 5n },
+          { ...b, compensationPoints: 0n, netPoints: 11n },
+        ],
+      };
+      const snapshot = handler().statement(purchase);
+      expect(snapshot).toEqual(opening);
+      const otherBuyer = { ...purchase, userId: 'USR-TEST-OTHER' };
+      const otherSettlement = { ...purchase, settlementId: `STL_${'9'.repeat(26)}` };
+      expect(handler().statement(otherBuyer)).toBeNull();
+      expect(handler().statement(otherSettlement)).toBeNull();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+
+      applied = true;
+      const reversalId = `SRV_${'3'.repeat(26)}`;
+      const target = { orderId: first.orderId, settlementId, reversalId, status: 'APPLIED' };
+      const full = {
+        status: 'REVERSED',
+        fullyReversed: true,
+        cases: ['APPLIED'],
+        grants: grants.map((grant) => ({ ...grant, userId })).reverse(),
+        evaluation: {
+          userId,
+          rules: frozen.details.map(({ ruleId, points }) => ({ ruleId, reservedPoints: points })),
+        },
+      };
+      // An equal aggregate with the awards swapped is not a match.
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([
+        {
+          ...full,
+          evaluation: {
+            userId,
+            rules: [
+              { ruleId, reservedPoints: 11 },
+              { ruleId: bonus, reservedPoints: 5 },
+            ],
+          },
+        },
+      ]);
+      expect(await reversal.simulate(purchase, reversalId)).toBeNull();
+      expect(handler().statement(purchase)).toEqual(opening);
+
+      const closing = {
+        ...base,
+        compensationPoints: -16n,
+        netPoints: 0n,
+        lines: [
+          { ...a, compensationPoints: -5n, netPoints: 0n },
+          { ...b, compensationPoints: -11n, netPoints: 0n },
+        ],
+      };
+      for (const added of [2, 0]) {
+        db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
+        expect(await handler().reversal(purchase)?.simulate(purchase, reversalId)).toBe(added);
+        expect(await handler().simulate(first)).toBe(0);
+        expect(handler().statement(purchase)).toEqual(closing);
+        expect(handler().statement(otherBuyer)).toBeNull();
+        expect(handler().statement(otherSettlement)).toBeNull();
+        expect(reversal.postedGrants(purchase)).toEqual(grants);
+        expect(handler().postedPoints(first, ruleId)).toBe(5);
+        expect(handler().postedPoints(first, bonus)).toBe(11);
+      }
+      expect(snapshot).toEqual(opening);
+    }));
+
   it('posts and offsets once across recreated handlers, concurrent retries and applied siblings', () =>
     runWithContext(principal, async () => {
       const frozen = await reserve(first, 15n);
@@ -282,6 +383,7 @@ describe('isolated purchase posting simulation', () => {
         expect(await handler().simulate(first)).toBeNull();
         expect(handler().postedPoints(first, ruleId)).toBeUndefined();
         expect(handler().reversal(purchase)).toBeNull();
+        expect(handler().statement(purchase)).toBeNull();
         const sameOrder = { ...purchase, organizationId: tenant.organizationId };
         expect(handler().reversal(sameOrder)).toBeNull();
         expect(handler().postedPoints(tenant, ruleId)).toBeUndefined();
@@ -352,6 +454,7 @@ describe('isolated purchase posting simulation', () => {
         settlementId: reservations.get(second.orderId)!.settlementId,
       };
       expect(ledger.reversal(suppressed)).toBeNull();
+      expect(ledger.statement(suppressed)).toBeNull();
       expect(balance()).toBe(0);
       const controls = await Promise.all([ledger.simulate(first), ledger.simulate(first)]);
       expect(controls.sort()).toEqual([0, 15]);
