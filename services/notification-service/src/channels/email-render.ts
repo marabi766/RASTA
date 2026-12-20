@@ -77,7 +77,11 @@ export interface EmailRenderOptions {
 export class EmailRenderError extends Error {
   constructor(
     readonly templateKey: string,
-    readonly reason: 'MISSING_VARIABLE' | 'UNDECLARED_PLACEHOLDER' | 'NO_TEMPLATE_FOR_LOCALE',
+    readonly reason:
+      | 'MISSING_VARIABLE'
+      | 'UNDECLARED_PLACEHOLDER'
+      | 'NO_TEMPLATE_FOR_LOCALE'
+      | 'INVALID_VARIABLES',
     readonly detail: string,
   ) {
     super(`Template ${templateKey}: ${reason} (${detail})`);
