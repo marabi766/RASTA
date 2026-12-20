@@ -382,17 +382,19 @@ export class InsuranceService {
     ) {
       throw RastaError.notFound('Asset', assetId);
     }
+    // New sales and renewals must stay in the same ownership episode, even
+    // when the asset has since returned to the original organization.
     const { ownershipGeneration } = asset;
-    const now = new Date();
-    if (renewalPolicyId === undefined && !includeOverlap) {
-      return { ownershipGeneration, window: fixtureSaleWindow(now) };
-    }
-
-    // A policy may follow the vehicle (Q-66). A reviewed renewal must still
-    // belong to the same ownership episode as the quote, even after a return.
-    if (typeof reviewedOwnership === 'number' && reviewedOwnership !== asset.ownershipGeneration) {
+    if (typeof reviewedOwnership === 'number' && reviewedOwnership !== ownershipGeneration) {
       throw RastaError.notFound('Asset', assetId);
     }
+    const ownershipBinding = needsBinding ? this.verifyOwnershipHistory(request, asset) : undefined;
+    const ownership = { ownershipGeneration, ...(bindOwnership && { ownershipBinding }) };
+    const now = new Date();
+    if (renewalPolicyId === undefined && !includeOverlap) {
+      return { ...ownership, window: fixtureSaleWindow(now) };
+    }
+
     const policies = asset.policies.filter(
       (row) =>
         row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
@@ -403,7 +405,7 @@ export class InsuranceService {
       const warn = policies.some(
         (row) => row.ownershipGeneration === asset.ownershipGeneration && overlaps(row),
       );
-      return { ownershipGeneration, window, coverageOverlap: warn };
+      return { ...ownership, window, coverageOverlap: warn };
     }
     const policy = policies.find((row) => row.id === renewalPolicyId);
     const decision =
@@ -416,9 +418,23 @@ export class InsuranceService {
           : 'Policy is not eligible for a renewal comparison.',
       );
     }
-    const comparison = { ownershipGeneration, window: decision.window };
-    if (!needsBinding) return comparison;
+    return { ...ownership, window: decision.window };
+  }
 
+  private verifyOwnershipHistory(
+    {
+      organizationId,
+      assetId,
+      renewalPolicyId,
+      reviewedOwnership,
+    }: {
+      organizationId: string;
+      assetId: string;
+      renewalPolicyId?: string;
+      reviewedOwnership?: number | string;
+    },
+    asset: { ownershipGeneration: number; transfers?: readonly { id: string }[] },
+  ): string {
     // Transfer history moves with the asset (ADR-012). Each change appends one
     // unique ID, even on a return at the same timestamp. Refuse a torn read.
     // Hash the IDs instead of the easily enumerable generation counter.
@@ -432,7 +448,7 @@ export class InsuranceService {
           organizationId,
           getContext().userId,
           assetId,
-          renewalPolicyId,
+          renewalPolicyId ?? null,
           asset.transfers.map(({ id }) => id),
         ]),
       )
@@ -446,7 +462,7 @@ export class InsuranceService {
         throw RastaError.notFound('Asset', assetId);
       }
     }
-    return bindOwnership ? { ...comparison, ownershipBinding } : comparison;
+    return ownershipBinding;
   }
 
   private renewalDecision(

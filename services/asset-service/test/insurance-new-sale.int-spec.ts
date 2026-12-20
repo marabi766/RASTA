@@ -7,13 +7,22 @@ import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
 import { fixtureOffers, fixtureSaleWindow } from '../src/insurance/insurance-quotes';
 import { asActor, id, newPrisma, tenants } from './helpers';
+import { clearingOwners } from './transfer-clearance.fake';
 
 const comparison = {
   source: 'FIXTURE',
   window: fixtureSaleWindow(new Date('2028-02-28T12:00:00Z')),
   offers: fixtureOffers,
 } as const;
-const insurance = { compareQuotes: async () => comparison };
+const insurance = {
+  compareQuotes: async (
+    _assetId: string,
+    _policyId?: string,
+    _reviewed?: number | string,
+    _overlap?: boolean,
+    bindOwnership?: boolean,
+  ) => (bindOwnership ? { ...comparison, ownershipBinding: 'a'.repeat(43) } : comparison),
+};
 const selection = {
   kind: 'REVIEWED',
   sample: 'sampleA',
@@ -24,13 +33,16 @@ const timeoutMs = 100;
 
 function saleReplica(client: ReturnType<typeof newPrisma>) {
   const repository = new AssetRepository(client);
-  const service = createInsuranceService(repository, new AssetService(repository), {
+  const assets = new AssetService(repository, undefined, clearingOwners());
+  const service = createInsuranceService(repository, assets, {
     EXPIRY_WARNING_DAYS: 30,
     RASTA_PROVINCE_PROFILE: { provinceId: 'sample', modules: ['insurance'] },
   });
   const provider = new FixtureNewSaleProvider();
   return {
     service,
+    repository,
+    assets,
     adapter: new NewSaleIssuanceAdapter(
       service,
       provider,
@@ -87,7 +99,10 @@ describe('durable fixture issuance', () => {
       ],
     });
     try {
-      const { window, offers } = await asActor(actor, () => live.service.compareQuotes(assetId));
+      const { window, offers, ownershipBinding } = await asActor(actor, () =>
+        live.service.compareQuotes(assetId, undefined, undefined, false, true),
+      );
+      expect(ownershipBinding).toMatch(/^[A-Za-z0-9_-]{43}$/);
       const offer = offers.sampleB;
       if (offer.status !== 'AVAILABLE' || offers.sampleA.status !== 'AVAILABLE') {
         throw new Error('Expected two available fixture quotes');
@@ -117,6 +132,7 @@ describe('durable fixture issuance', () => {
         userId: actor.userId,
         assetId,
         selection: reviewed,
+        ownershipBinding,
       });
       expect(live.simulate.mock.calls).toEqual([[requestHash]]);
       expect(result).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
@@ -166,6 +182,27 @@ describe('durable fixture issuance', () => {
         await expect(restarted.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
         await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
       });
+      const { repository, assets } = live;
+      for (const [from, to] of [
+        [org.a, org.b],
+        [org.b, org.a],
+      ] as const) {
+        await repository.upsertOrganizationRef({
+          id: to,
+          name: 'سازمان آزمون',
+          type: 'DEHYARI',
+          status: 'ACTIVE',
+          sourceEvent: 'itest',
+        });
+        await asActor({ ...actor, organizationId: from, roles: ['ORGANIZATION_ADMIN'] }, () =>
+          assets.transfer(assetId, { toOrganizationId: to, reason: 'آزمون انتقال' }),
+        );
+      }
+      for (const operation of ['issue', 'status'] as const) {
+        await expect(asActor(actor, () => cold.adapter[operation](command))).rejects.toMatchObject({
+          code: 'IDEMPOTENCY_KEY_REUSED',
+        });
+      }
       expect(cold.simulate).not.toHaveBeenCalled();
       expect(cold.lookup).not.toHaveBeenCalled();
     } finally {
