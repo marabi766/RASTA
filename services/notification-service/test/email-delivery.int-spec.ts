@@ -230,14 +230,17 @@ describe('an email that actually leaves the platform', () => {
     expect(message).toBeDefined();
     // The subject survives the wire byte for byte, Persian digits included.
     expect(message!.Subject).toContain('بیمه‌نامهٔ دستگاه');
-    expect(message!.Subject).toContain('۷');
-    expect(message!.Subject).not.toMatch(/\b7\b/);
+    const date = message!.Subject.match(/[۰-۹]{4}\/[۰-۹]{2}\/[۰-۹]{2}/)?.[0];
+    expect(date).toBeDefined();
 
     const { html, text } = await bodyOf(message!.ID);
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('lang="fa-IR"');
     // A date is shown on the calendar the recipient reads.
-    expect(text).toMatch(/[۰-۹]{4}\/[۰-۹]{2}\/[۰-۹]{2}/);
+    for (const part of [message!.Subject, html, text]) {
+      expect(part).toContain(date);
+      expect(part).not.toContain('روز دیگر');
+    }
     // And the identifier is not converted: it is read back to a human.
     expect(text).toContain('AST_');
   }, 120_000);

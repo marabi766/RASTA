@@ -19,7 +19,7 @@ import {
   type NotificationRule,
 } from './rules';
 import { emailTemplateForRule } from '../channels/email-templates';
-import { renderInApp } from './render';
+import { renderInApp, RenderError } from './render';
 
 /**
  * The rule catalogue's contract — with itself, and with the producers whose
@@ -127,7 +127,9 @@ describe('rule catalogue', () => {
       validTo: '2026-10-17',
       daysRemaining: 7,
     });
-    expect(insurance.title.length).toBeGreaterThan(0);
+    expect(insurance.title).toBe('تاریخ انقضای بیمه‌نامهٔ دستگاه');
+    expect(insurance.body).toContain('1405/07/25');
+    expect(insurance.body).not.toMatch(/روز دیگر|منقضی می‌شود/);
     expect(insurance.body).toContain('AST_1');
     expect(insurance.actionPath).toBe('/assets/AST_1');
 
@@ -159,6 +161,42 @@ describe('rule catalogue', () => {
     });
   });
 
+  it('shows the same Tehran expiry before and after the recorded instant', () => {
+    const context = Object.freeze({
+      assetId: 'AST-SEED-1',
+      insurerName: 'بیمه ایران',
+      validTo: '2026-10-04T21:30:00.000Z',
+      daysRemaining: 1,
+    });
+    jest.useFakeTimers({ now: new Date('2026-10-04T19:00:00Z') });
+    try {
+      const before = renderInApp(INSURANCE_EXPIRING_RULE.template, context);
+      expect(before.body).toContain('1405/07/13');
+      expect(before.body).not.toContain('روز دیگر');
+      jest.setSystemTime(new Date('2026-10-05T03:30:00Z'));
+      expect(renderInApp(INSURANCE_EXPIRING_RULE.template, context)).toEqual(before);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['', 'invalid', '2026-02-29', '2026-04-31T12:00:00Z', '2026-10-04T21:30:00', 42])(
+    'rejects malformed insurance expiry %p at intake and on inbox replay',
+    (validTo) => {
+      const payload = {
+        assetId: 'AST-SEED-1',
+        organizationId: 'ORG_A',
+        policyId: 'POL_1',
+        insurerName: 'بیمه ایران',
+        validTo,
+        daysRemaining: 1,
+      };
+      const parsed = INSURANCE_EXPIRING_RULE.payloadSchema.safeParse(payload);
+      expect(parsed.error?.issues).toMatchObject([{ path: ['validTo'] }]);
+      expect(() => renderInApp(INSURANCE_EXPIRING_RULE.template, payload)).toThrow(RenderError);
+    },
+  );
+
   it('buckets expiry rules by band and the maintenance rule by state', () => {
     const insurance = (daysRemaining: number) =>
       INSURANCE_EXPIRING_RULE.dedupeBucket({
@@ -166,7 +204,7 @@ describe('rule catalogue', () => {
         organizationId: 'o',
         policyId: 'p',
         insurerName: 'i',
-        validTo: 'v',
+        validTo: '2026-10-17',
         daysRemaining,
       });
     expect(insurance(25)).toBe('band:30');
@@ -193,7 +231,7 @@ describe('rule catalogue', () => {
       organizationId: 'o',
       policyId: 'p',
       insurerName: 'i',
-      validTo: 'v',
+      validTo: '2026-10-17T00:00:00.000Z',
       daysRemaining: 3,
       newField: 'ignored',
     });

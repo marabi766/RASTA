@@ -7,6 +7,7 @@ import {
 } from '../notification/notification.repository';
 import type { EventPublisher } from '../events/publisher';
 import type { MailChannel, MailSendResult } from './mail.channel.port';
+import { INSURANCE_EXPIRING_EMAIL } from './email-templates';
 import type { EmailTemplate } from './email-render';
 import { templateReader, type TemplateReader } from './template.reader';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -540,6 +541,55 @@ describe('quiet hours are re-checked at the moment of sending', () => {
     repository.quietWindowFor = preferences.quietWindowFor.bind(preferences);
     return findUnique;
   }
+
+  it('uses the recorded expiry when quiet hours outlast the insurance policy', async () => {
+    jest.useFakeTimers({ now: new Date('2026-10-04T19:00:00Z') });
+    const claimed = delivery({
+      templateVersion: 2,
+      contextData: {
+        assetId: 'AST_1',
+        insurerName: 'بیمه ایران',
+        // 23:30 in Tehran, on the day before the deferred send.
+        validTo: '2026-10-04T20:00:00.000Z',
+        daysRemaining: 1,
+      },
+    });
+    const repo = fakeRepository();
+    jest.mocked(repo.repository.quietWindowFor).mockResolvedValue(night);
+    const mail = fakeMail({});
+    const read = jest.fn(async () => INSURANCE_EXPIRING_EMAIL);
+    const sender = worker(repo, mail, read);
+    await sender.sendOne(claimed);
+    const morning = new Date('2026-10-05T03:30:00Z');
+    expect(repo.released).toEqual([{ at: morning }]);
+    expect(repo.settled).toHaveLength(0);
+    expect(mail.channel.send).not.toHaveBeenCalled();
+
+    jest.setSystemTime(morning);
+    await sender.sendOne({ ...claimed, claimToken: 'token-2' });
+    expect(read).toHaveBeenCalledWith(claimed.templateKey, 2, 'fa-IR');
+    expect(mail.channel.send).toHaveBeenCalledTimes(1);
+    const [message] = jest.mocked(mail.channel.send).mock.calls[0]!;
+    for (const part of [message.subject, message.text, message.html]) {
+      expect(part).toContain('۱۴۰۵/۰۷/۱۲');
+      expect(part).not.toMatch(/روز دیگر|منقضی می‌شود/);
+    }
+  });
+
+  it('never sends a v2 insurance notice with a missing expiry', async () => {
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    await worker(repo, mail, async () => INSURANCE_EXPIRING_EMAIL).sendOne(
+      delivery({
+        templateVersion: 2,
+        contextData: { assetId: 'AST_1', insurerName: 'بیمه ایران' },
+      }),
+    );
+    expect(mail.channel.send).not.toHaveBeenCalled();
+    expect(repo.settled).toMatchObject([
+      { outcome: 'PERMANENT_FAILURE', errorClass: MAIL_ERROR_CLASSES.RENDER_FAILED },
+    ]);
+  });
 
   it.each(['matching', 'absent'])('honours %s preferences at night', async (state) => {
     jest.useFakeTimers({ now: new Date('2026-12-17T19:00:00Z') });
