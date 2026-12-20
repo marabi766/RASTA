@@ -1,7 +1,8 @@
 /** @jest-environment node */
-import type { ReactNode } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { InventoryScreen } from '@/app/inventory/InventoryScreen';
+import { InventoryScreen, type InventoryScreenProps } from '@/app/inventory/InventoryScreen';
+import InventoryPage from '@/app/inventory/page';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { submitSellerOffer } from './actions';
@@ -16,6 +17,8 @@ jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_INVENTORY_READER_ROLES: ['OPERATOR'],
   }),
 }));
 
@@ -71,13 +74,17 @@ async function renderPage(
   return { key: page.key, html: renderToStaticMarkup(children) };
 }
 
-function linkParams(html: string, label: string): Record<string, string> {
+function linkParams(
+  html: string,
+  label: string,
+  pathname = '/marketplace/offers',
+): Record<string, string> {
   const href = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].find(
     ([, , text]) => text === label,
   )?.[1];
   if (!href) throw new Error(`Missing seller link for ${label}`);
   const url = new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test');
-  expect(url.pathname).toBe('/marketplace/offers');
+  expect(url.pathname).toBe(pathname);
   return Object.fromEntries(url.searchParams);
 }
 
@@ -418,6 +425,152 @@ it.each([draft, published, { ...suspended, id: 'OFR_FOREIGN', supplierOrganizati
     expect(fetch).toHaveBeenCalledTimes(1);
   },
 );
+
+const lowStock = { ...published, productId: 'PRD_' + '0'.repeat(26) };
+const stockLabel = 'بررسی موجودی انبار';
+
+async function openInventory(active: WebSession, params: Record<string, string>): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValue(active);
+  const page = await InventoryPage({ searchParams: Promise.resolve(params) });
+  const { children } = page.props as {
+    children: [ReactNode, ReactElement<{ children: ReactElement<InventoryScreenProps> }>];
+  };
+  const screen = children[1].props.children;
+  expect(screen.type).toBe(InventoryScreen);
+  return renderToStaticMarkup(await InventoryScreen(screen.props));
+}
+
+it('opens each low-stock product through warehouse selection without editing either offer', async () => {
+  const reader = {
+    ...session,
+    accessToken: actingAccessToken('ORG_B', [], {
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: ['ORG_A:SUPPLIER', 'ORG_A:OPERATOR', 'ORG_B:SUPPLIER', 'ORG_B:OPERATOR'],
+    }),
+  };
+  const other = {
+    ...published,
+    id: 'OFR_OTHER',
+    productId: 'PRD_' + '1'.repeat(26),
+    availableQuantity: 2,
+  };
+  const warehouse = {
+    id: 'WHS_' + '0'.repeat(26),
+    organizationId: 'ORG_A',
+    name: 'انبار مرکزی',
+    createdAt: draft.revision,
+  };
+  const calls = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [lowStock, other], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      switch (url.pathname) {
+        case '/v1/warehouses':
+          return response({ items: [warehouse] });
+        case '/v1/warehouses/' + warehouse.id:
+          return response(warehouse);
+        case '/v1/stock':
+          return response({
+            items: [
+              {
+                id: 'SKI_TEST',
+                warehouseId: warehouse.id,
+                organizationId: warehouse.organizationId,
+                productId: url.searchParams.get('productId'),
+                onHandQuantity: 10,
+                reservedQuantity: 1,
+                availableQuantity: 9,
+                updatedAt: draft.revision,
+              },
+            ],
+          });
+        case '/v1/stock/movements':
+        case '/v1/shipments':
+          return response({ items: [] });
+        default:
+          throw new Error('unexpected gateway call');
+      }
+    });
+  const { html } = await renderPage(reader, boundQuery(reader, { status: 'LOW_STOCK' }));
+  expect(calls).toHaveBeenCalledTimes(2);
+  const stockReads = (): string[] =>
+    calls.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/v1/stock?'));
+  const selected: Record<string, string>[] = [];
+  for (const [offer, excluded, quantity] of [
+    [lowStock, other, '۰'],
+    [other, lowStock, '۲'],
+  ] as const) {
+    const row = html.split('</tr>').find((part) => part.includes(offer.id))!;
+    expect(row).toMatch(new RegExp(`name="availableQuantity"[^>]*value="${quantity}"`));
+    const params = linkParams(row, stockLabel, '/inventory');
+    expect(params).toEqual(boundQuery(reader, { productId: offer.productId }));
+    const list = await openInventory(reader, params);
+    expect(list).toContain('انبار را انتخاب کنید.');
+    expect(stockReads()).toHaveLength(selected.length);
+    const href = list.match(/href="(\/inventory\?[^"]*warehouse=[^"]+)"/)?.[1];
+    expect(href).toBeDefined();
+    const url = new URL(href!.replaceAll('&amp;', '&'), 'http://gateway.test');
+    const choice = Object.fromEntries(url.searchParams);
+    expect(choice).toEqual({ ...params, warehouse: warehouse.id });
+    selected.push(choice);
+    const stock = await openInventory(reader, choice);
+    expect(stockReads().at(-1)).toBe(
+      `http://gateway.test/v1/stock?limit=20&warehouseId=${warehouse.id}&productId=${offer.productId}`,
+    );
+    expect(stock.split('<tbody>')[1]).toContain(offer.productId);
+    expect(stock).toContain('>۹<');
+    expect(stock).not.toContain(excluded.productId);
+  }
+  for (const [, init] of calls.mock.calls) {
+    expect(init?.method).toBe('GET');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+  }
+  const switched = await openInventory({ ...reader, organizationId: 'ORG_B' }, selected[0]!);
+  expect(switched).not.toMatch(/PRD_|WHS_|انبار مرکزی/);
+  expect(stockReads()).toHaveLength(2);
+});
+
+it.each([
+  actingAccessToken('ORG_B', [], {
+    org_ids: ['ORG_A', 'ORG_B'],
+    org_roles: ['ORG_A:SUPPLIER', 'ORG_B:OPERATOR'],
+  }),
+  actingAccessToken('ORG_A', ['SUPPLIER', 'OPERATOR'], {
+    realm_access: { roles: ['SYSTEM_ADMIN'] },
+  }),
+])(
+  'keeps the warning without a warehouse link for restricted sellers (case %#)',
+  async (accessToken) => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [lowStock], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage({ ...session, accessToken });
+    expect(html).toContain('کمتر از حداقل سفارش');
+    expect(html).not.toContain('/inventory');
+  },
+);
+
+it('links only published shortages with an inventory-compatible product id', async () => {
+  const items = [
+    lowStock,
+    { ...lowStock, id: 'OFR_EQUAL', availableQuantity: lowStock.minimumQuantity },
+    { ...draft, productId: lowStock.productId, availableQuantity: 0 },
+    { ...published, id: 'OFR_SHORT' },
+  ];
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items, nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage({
+    ...session,
+    accessToken: actingAccessToken('ORG_A', ['ORGANIZATION_ADMIN']),
+  });
+  expect(html.match(/href="\/inventory\?/g)).toHaveLength(1);
+  expect(html.split('</tr>').find((part) => part.includes(lowStock.id))).toContain(stockLabel);
+});
 
 it('keeps the published low-stock worklist and product search across pages', async () => {
   const query = { status: 'LOW_STOCK', offerQ: 'OIL' };

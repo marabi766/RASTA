@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 import { ContextField } from '@/app/ContextField';
@@ -5,8 +6,11 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
+import { PRODUCT_ID_PATTERN } from '@/lib/inventory-commands';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
+import { webServerEnv } from '@/server/env';
+import { inventoryReadAccess } from '@/server/inventory-access';
 import {
   catalogueQuery,
   MAX_CATALOGUE_QUERY,
@@ -17,6 +21,7 @@ import {
 import { pageContext, pageHref, pageParams, type PageParams } from '@/server/page-context';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
+import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { OfferForm } from './OfferForm';
 import {
@@ -33,7 +38,7 @@ import {
   type SellerOfferFilters,
   type SellerProduct,
 } from '@/server/seller-offers';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
 import {
   Alert,
   AppShell,
@@ -244,6 +249,11 @@ function OffersTable({
   filters: SellerOfferFilters;
 }): ReactElement {
   const productsById = new Map(products?.map((product) => [product.id, product]));
+  const authority = offers.some(isLowStock) ? sessionAuthority(session) : null;
+  const canCheckStock =
+    authority?.organizationId &&
+    provincePageEnabled('/inventory') &&
+    inventoryReadAccess(authority.roles, webServerEnv()).origin;
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
@@ -280,10 +290,22 @@ function OffersTable({
               <td className="p-3">
                 {toPersianDigits(groupDigits(String(offer.availableQuantity)))}
                 {isLowStock(offer) && (
-                  <span className="block text-xs text-content-muted">
-                    کمتر از حداقل سفارش (
-                    {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
-                  </span>
+                  <>
+                    <span className="block text-xs text-content-muted">
+                      کمتر از حداقل سفارش (
+                      {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
+                    </span>
+                    {canCheckStock && PRODUCT_ID_PATTERN.test(offer.productId) && (
+                      <Link
+                        href={pageHref(session, '/inventory', { productId: offer.productId })}
+                        prefetch={false}
+                        aria-label={`بررسی موجودی انبار برای ${offer.productId}`}
+                        className="mt-1 inline-block font-medium text-accent-on-surface underline"
+                      >
+                        بررسی موجودی انبار
+                      </Link>
+                    )}
+                  </>
                 )}
               </td>
               <td className="p-3 align-top">
