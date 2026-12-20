@@ -10,6 +10,8 @@ import * as unconfirmed from '@/lib/unconfirmed-write';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { SupplierFormState } from './supplier-form-state';
 import { nonStandardSpelling } from '@/test/orthography';
+import { actingAccessToken } from '@/test/session-token';
+import type { WebSession } from '@/server/session';
 
 /**
  * Persian wording (docs/16 § ۱۶٫۱۱, pre-review-checklist item 19): nothing the
@@ -171,23 +173,22 @@ describe('the forms, in every state', () => {
 describe('the shared navigation both supplier screens render', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { PortalSidebar } = require('../PortalSidebar') as typeof import('../PortalSidebar');
-  const jwt = (claims: unknown): string =>
-    `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
-  const sessionWith = (roles: readonly string[]) => ({
-    subject: 'user-1',
-    username: 'u',
-    organizationId: 'ORG-1',
-    accessToken: jwt({
-      org_id: 'ORG-1',
-      org_ids: ['ORG-1'],
-      org_roles: roles.map((role) => `ORG-1:${role}`),
-      realm_access: { roles },
-    }),
-    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 300,
-    refreshToken: 'refresh-token-value',
-    csrfToken: 'csrf-token-for-this-session',
-    issuedAt: Math.floor(Date.now() / 1000) - 60,
-  });
+  function sessionWith(roles: readonly string[]): WebSession {
+    const organizationId = roles.includes('SYSTEM_ADMIN') ? null : 'ORG-1';
+    return {
+      subject: 'user-1',
+      username: 'u',
+      organizationId,
+      accessToken:
+        organizationId === null
+          ? actingAccessToken(null, [], { realm_access: { roles } })
+          : actingAccessToken(organizationId, roles),
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 300,
+      refreshToken: 'refresh-token-value',
+      csrfToken: 'csrf-token-for-this-session',
+      issuedAt: Math.floor(Date.now() / 1000) - 60,
+    };
+  }
 
   // Whatever the role, the sidebar of /suppliers and /suppliers/[id] is this component.
   it.each([
