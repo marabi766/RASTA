@@ -1096,7 +1096,7 @@ export default async function RewardsPage({
   const tied = outstanding?.filter(({ evaluatedAt }) => Date.parse(evaluatedAt) === earliest);
   const oldest = tied?.find((row) => row.detailToken || row.recheckToken) ?? tied?.[0];
   const outstandingCursor =
-    (result.kind === 'OK' || result.kind === 'UNAVAILABLE') &&
+    (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.outstandingCursor === 'string'
       ? params.outstandingCursor
       : undefined;
@@ -1107,6 +1107,9 @@ export default async function RewardsPage({
       outstandingStatus: status,
       outstandingCursor: token,
     });
+  // Carry the original signed batch only into purchase detail and back.
+  // Pagination, comparisons and filter changes start a new review.
+  const review = typeof params.review === 'string' ? params.review : undefined;
   const historyParams = (
     expand: boolean,
     cursor?: string,
@@ -1124,6 +1127,7 @@ export default async function RewardsPage({
     cursor,
     outstandingStatus: cursor ? undefined : outstandingStatus,
     outstandingCursor: cursor ? undefined : outstandingCursor,
+    review: token || detail ? review : undefined,
     detail: token,
     grants,
     reversalRef,
@@ -1746,12 +1750,14 @@ export default async function RewardsPage({
         ) : (
           <div className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
-            {detail && rule && (
+            {detail && (rule || review) && (
               <>
-                <p className="text-sm text-content-muted">
-                  جزئیات کامل این خرید در دسترس نیست. در سابقه فقط سهم قاعدهٔ انتخابی نمایش داده
-                  می‌شود.
-                </p>
+                {rule && (
+                  <p className="text-sm text-content-muted">
+                    جزئیات کامل این خرید در دسترس نیست. در سابقه فقط سهم قاعدهٔ انتخابی نمایش داده
+                    می‌شود.
+                  </p>
+                )}
                 <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
                   بازگشت به سابقهٔ خریدها
                 </ButtonLink>
