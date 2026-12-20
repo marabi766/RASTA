@@ -43,6 +43,7 @@ interface PolicyItem extends PolicyCard {
   readonly validTo: string;
   readonly premium: string | null;
   readonly insuredValue: string | null;
+  readonly simulationLink: ReactNode;
 }
 
 const UNKNOWN = 'نامشخص';
@@ -107,6 +108,8 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
           {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
           {money('حق بیمه', 'premium')}
           {money('سرمایهٔ بیمه', 'insuredValue')}
+          {(first.simulationLink || second.simulationLink) &&
+            row('پیشنهادهای آزمایشی', (p) => p.simulationLink ?? 'در دسترس نیست')}
         </tbody>
       </table>
       <p className="mt-2 text-content-muted">استعلام زنده از بیمه‌گر برای هیچ‌یک تأیید نشده است.</p>
