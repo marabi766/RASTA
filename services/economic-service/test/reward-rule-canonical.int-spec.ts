@@ -26,13 +26,15 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
 
   const org = apiTenant('CANON');
   const person = `canon-${ulid().slice(-8)}`;
+  // ADR-060: DRIVER establishes tenant membership and cannot administer
+  // reward rules. SYSTEM_ADMIN is the separate realm-level permission.
   const asSystem = () =>
     `Bearer ${bearer({
       sub: `sub-${person}`,
       rastaUserId: `USR-${person}`,
       organizationId: org,
       organizationIds: [org],
-      roles: ['SYSTEM_ADMIN'],
+      roles: ['SYSTEM_ADMIN', 'DRIVER'],
     })}`;
 
   const createRule = (body: Record<string, unknown>, key: string) =>
@@ -103,6 +105,30 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
   afterAll(async () => {
     await cleanup(harness.prisma, [org]);
     await harness.close();
+  });
+
+  it('rejects a system administrator without a tenant role before reserving the key', async () => {
+    const marker = 'no-membership-' + ulid();
+    const key = id('no-membership');
+    const withoutMembership = bearer({
+      sub: 'sub-' + person,
+      rastaUserId: 'USR-' + person,
+      organizationId: org,
+      organizationIds: [org],
+      roles: ['SYSTEM_ADMIN'],
+    });
+    const denied = await request(http)
+      .post('/v1/rewards/rules')
+      .set('authorization', 'Bearer ' + withoutMembership)
+      .set('idempotency-key', key)
+      .send(body(marker))
+      .expect(403);
+    expect(denied.body.code).toBe('TENANT_MISMATCH');
+    expect(await rulesOf(marker)).toEqual([]);
+    // A caller with a real membership can still use the same key with a
+    // different amount: no cached refusal and no prior request hash.
+    await createRule(body(marker, { points: 4 }), key).expect(201);
+    expect(await rulesOf(marker)).toHaveLength(1);
   });
 
   it('replays the first rule to retries spelling the amount, the instant and the line endings differently', async () => {
@@ -353,7 +379,7 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
           rastaUserId: 'USR-another',
           organizationId: org,
           organizationIds: [org],
-          roles: ['SYSTEM_ADMIN'],
+          roles: ['SYSTEM_ADMIN', 'DRIVER'],
         })}`;
         const refused = await request(http)
           .post('/v1/rewards/rules')
