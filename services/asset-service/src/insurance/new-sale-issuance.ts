@@ -38,7 +38,7 @@ const replySchema = z.strictObject({
   binding: z.string(),
   reference: z.uuidv4(),
 });
-type FixtureReply = Readonly<z.infer<typeof replySchema>>;
+export type FixtureReply = Readonly<z.infer<typeof replySchema>>;
 type Operation = 'simulate' | 'lookup';
 
 export interface NewSaleProvider {
@@ -46,30 +46,56 @@ export interface NewSaleProvider {
   lookup(binding: string): Promise<unknown>;
 }
 
-// Cache only opaque fixture acknowledgements on this replica. Eviction or
-// restart leaves a missing reply unverified. Only the durable attempt store
-// decides whether a dispatch is allowed.
+// The provider's evidence is independent of the application's dispatch claim.
+// Return the first acknowledgement atomically. Reads must never create one.
+export interface FixtureAcknowledgementStore {
+  recordIfAbsent(reply: FixtureReply): Promise<FixtureReply>;
+  lookup(binding: string): Promise<unknown>;
+}
+
+// Bounded and process-local by default. Losing this store or evicting an
+// acknowledgement leaves the attempt unverified, never eligible for reissue.
 const maxFixtureReplies = 1024;
 
-// ADR-046: the double only acknowledges an opaque request. It cannot register
-// a policy, collect a premium or disclose asset or customer details.
-export class FixtureNewSaleProvider implements NewSaleProvider {
+export class InMemoryFixtureAcknowledgements implements FixtureAcknowledgementStore {
   private readonly replies = new Map<string, FixtureReply>();
 
-  simulate(binding: string): Promise<FixtureReply> {
-    const reply =
-      this.replies.get(binding) ??
-      Object.freeze({ source: 'FIXTURE', binding, reference: randomUUID() } as const);
-    if (!this.replies.has(binding) && this.replies.size >= maxFixtureReplies) {
+  recordIfAbsent(candidate: FixtureReply): Promise<FixtureReply> {
+    const { data } = replySchema.safeParse(candidate);
+    if (!data) return Promise.reject(RastaError.validation([], 'Invalid fixture acknowledgement'));
+    const reply = Object.freeze(data);
+    const existing = this.replies.get(reply.binding);
+    if (existing) return Promise.resolve(existing);
+    if (this.replies.size >= maxFixtureReplies) {
       const oldest = this.replies.keys().next();
       if (!oldest.done) this.replies.delete(oldest.value);
     }
-    this.replies.set(binding, reply);
+    this.replies.set(reply.binding, reply);
     return Promise.resolve(reply);
   }
 
   lookup(binding: string): Promise<unknown> {
     return Promise.resolve(this.replies.get(binding));
+  }
+}
+
+// ADR-046: the double only acknowledges an opaque request. It cannot register
+// a policy, collect a premium or disclose asset or customer details.
+export class FixtureNewSaleProvider implements NewSaleProvider {
+  constructor(
+    private readonly acknowledgements: FixtureAcknowledgementStore = new InMemoryFixtureAcknowledgements(),
+  ) {}
+
+  simulate(binding: string): Promise<FixtureReply> {
+    return this.acknowledgements.recordIfAbsent({
+      source: 'FIXTURE',
+      binding,
+      reference: randomUUID(),
+    });
+  }
+
+  lookup(binding: string): Promise<unknown> {
+    return this.acknowledgements.lookup(binding);
   }
 }
 
