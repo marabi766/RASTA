@@ -1,3 +1,4 @@
+import type { FactoryProvider } from '@nestjs/common';
 import {
   ID_PREFIXES,
   organizationIdSchema,
@@ -546,4 +547,29 @@ export class PurchasePostingSimulation {
       return null;
     }
   }
+}
+
+/**
+ * Opt in with verified fixture readers only. Inject PurchasePostingSimulation
+ * for both SYSTEM deliveries and private controller reads. Allocate the store
+ * inside Nest's factory so reusing the provider never shares points across apps.
+ */
+export function purchasePostingFixtureProvider({
+  readFixture,
+  readReversal,
+  reversalDb,
+}: {
+  readFixture: ReadFixture;
+  readReversal: ReadReversal;
+  reversalDb: ReversalReader;
+}): FactoryProvider<PurchasePostingSimulation> {
+  return {
+    provide: PurchasePostingSimulation,
+    useFactory: () =>
+      new PurchasePostingSimulation(
+        readFixture,
+        readReversal,
+        new PurchasePostingFixtureStore(reversalDb),
+      ),
+  };
 }
