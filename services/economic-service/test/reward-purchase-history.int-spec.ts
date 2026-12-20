@@ -1,5 +1,13 @@
 import { ulid } from 'ulid';
-import { asActor, cleanup, ITEST_ACTOR, newPrisma, tenants, wire } from './helpers';
+import {
+  asActor,
+  cleanup,
+  id as fixtureId,
+  ITEST_ACTOR,
+  newPrisma,
+  tenants,
+  wire,
+} from './helpers';
 
 it('lists only the latest owned purchase evaluations even before the first grant', async () => {
   const prisma = newPrisma();
@@ -109,6 +117,47 @@ function transactionHistory(
     },
   });
   return wire(scoped).rewards;
+}
+
+// Exercise the real reversal read against session-local evidence inside the rollback.
+async function seedAppliedReversal(
+  tx: ReturnType<typeof newPrisma>['client'],
+  buyer: string,
+  supplier: string,
+  orderId: string,
+): Promise<void> {
+  const transaction = fixtureId('TXN');
+  const settlement = fixtureId('STL');
+  const journal = fixtureId('JRN');
+  const gross = 10n;
+  const fee = 1n;
+  const net = gross - fee;
+  await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
+      source_reference, transaction_type, business_line, status, gross_amount_minor,
+      commission_amount_minor, net_amount_minor, currency)
+    VALUES (${transaction}, ${buyer}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
+            'REVERSED', ${gross}, ${fee}, ${net}, 'IRR')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
+      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+    VALUES (${settlement}, ${buyer}, ${transaction}, ${buyer}, ${supplier}, ${gross}, ${fee}, ${net}, 'IRR')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+    VALUES (${journal}, ${buyer}, ${transaction}, 'SETTLEMENT_REVERSAL')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+      status, gross_minor, commission_minor, net_minor, journal_id)
+    VALUES (${fixtureId('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'APPLIED',
+            ${gross}, ${fee}, ${net}, ${journal})
+  `;
 }
 
 it('keeps six frozen purchases across both cursors and subtracts each posted rule once', async () => {
@@ -522,7 +571,9 @@ it('counts every purchase grant but each member order once across cursor pages',
     for (const orderId of [order(), peerOnly, foreignOnly]) {
       expect(await lookup(orderId)).toEqual({ ...member, grantId: null });
     }
-    const { grantId } = await lookup(sharedOrder);
+    const legacy = await lookup(sharedOrder);
+    expect(legacy).toEqual({ ...member, grantId: head });
+    const { grantId } = legacy;
     expect(grantId).toBe(siblings[0]?.id);
     if (!grantId) throw new Error('Expected an owned purchase grant');
     const purchase = await asActor(member, () => rewards.myPurchase(grantId));
@@ -885,6 +936,27 @@ it('counts every purchase grant but each member order once across cursor pages',
               expect(lastPage.nextCursor).toBeUndefined();
               expect(lastPage.purchaseSummary).toEqual(firstPage.purchaseSummary);
               expect(lastPage.balance?.totalPoints).toBe(77);
+            }
+
+            // A newer legacy grant must not mask the reversal of the newest frozen grant.
+            await seedAppliedReversal(tx, org.a, org.c, pendingOrder);
+            await tx.reward.create({
+              data: { ...extraGrant(pendingOrder), grantedAt: new Date(end.getTime() + 4000) },
+            });
+            for (const input of [pendingOrder, recheck]) {
+              const expected = {
+                ...member,
+                grantId: above.id,
+                reversal: { status: 'APPLIED', hasPendingCase: false },
+              };
+              expect(await history.lookupPurchase(input)).toEqual(expected);
+              expect(await history.lookupPurchase(input)).toEqual(expected);
+              for (const actor of [peer, foreign]) {
+                expect(await asActor(actor, () => history.lookupPurchase(input))).toEqual({
+                  ...actor,
+                  grantId: null,
+                });
+              }
             }
             throw rollback;
           }),
