@@ -33,6 +33,8 @@ import {
   purchaseDiscrepancies,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
+  readPurchaseHistory,
+  type PurchaseHistoryResult,
   rewardsEnabled,
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
@@ -54,6 +56,7 @@ import { IssuanceLookup } from './IssuanceLookup';
 import { IssuancePoints } from './IssuancePoints';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
+import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints } from './actions';
 
@@ -1186,6 +1189,11 @@ function RecognitionDetails({
   );
 }
 
+async function purchaseHistoryAction(form: FormData): Promise<PurchaseHistoryResult> {
+  'use server';
+  return readPurchaseHistory(form);
+}
+
 export default async function RewardsPage({
   searchParams,
 }: {
@@ -1210,6 +1218,7 @@ export default async function RewardsPage({
   const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
   const lookupSubmission = purchases && !detail ? mintSubmissionId(session) : undefined;
+  const statements = !!lookupSubmission && purchaseStatementsEnabled(session);
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   const notice =
     purchases && !detail && params.lookup === undefined
@@ -1602,14 +1611,19 @@ export default async function RewardsPage({
                   )}
                 </form>
               )}
+              {statements && lookupSubmission && (
+                <PersonalPurchaseHistory
+                  key={lookupSubmission}
+                  csrf={session.csrfToken}
+                  submission={lookupSubmission}
+                  loadAction={purchaseHistoryAction}
+                />
+              )}
               {lookupSubmission && (
                 <form action={findPurchasePoints} className="mb-4 space-y-2">
                   <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
                   <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
-                  <PurchaseLookup
-                    key={lookupSubmission}
-                    statements={purchaseStatementsEnabled(session)}
-                  >
+                  <PurchaseLookup key={lookupSubmission} statements={statements}>
                     {lookupMessage && <p role="alert">{lookupMessage}</p>}
                     {notice?.evaluation === 'NO_RULE' && (
                       <p role="status">
