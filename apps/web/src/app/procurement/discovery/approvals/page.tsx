@@ -158,23 +158,37 @@ export default async function ApprovalsPage({
               />
             )}
             {context.params.refresh !== undefined ? (
-              steps.map(({ card }) => card)
-            ) : steps.length > 0 ? (
-              <ApprovalFinder
-                key={String(context.params.cursor ?? 'first')}
-                steps={steps}
-                csrf={session.csrfToken}
-                nextHref={result.nextHref}
-              />
-            ) : null}
-            <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
-              {!result.first && (
-                <ButtonLink href={inboxHref} tone="secondary">
-                  صفحه اول
+              <>
+                {steps.map(({ card }) => card)}
+                <ButtonLink
+                  href={inboxHref}
+                  tone="secondary"
+                  referrerPolicy="no-referrer"
+                  className="self-start"
+                >
+                  بازگشت به کارتابل
                 </ButtonLink>
-              )}
-              {result.nextHref && <ButtonLink href={result.nextHref}>صفحه بعد</ButtonLink>}
-            </nav>
+              </>
+            ) : (
+              <>
+                {steps.length > 0 && (
+                  <ApprovalFinder
+                    key={String(context.params.cursor ?? 'first')}
+                    steps={steps}
+                    csrf={session.csrfToken}
+                    nextHref={result.nextHref}
+                  />
+                )}
+                <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
+                  {!result.first && (
+                    <ButtonLink href={inboxHref} tone="secondary">
+                      صفحه اول
+                    </ButtonLink>
+                  )}
+                  {result.nextHref && <ButtonLink href={result.nextHref}>صفحه بعد</ButtonLink>}
+                </nav>
+              </>
+            )}
           </>
         )}
       </div>
