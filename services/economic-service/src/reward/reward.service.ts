@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
@@ -38,6 +39,7 @@ import {
   createRewardRuleSchema,
   type CreateRewardRuleDto,
   type MyRewardsQuery,
+  type PurchaseLookupDto,
   type UpdateRewardRuleDto,
 } from './dto';
 
@@ -60,6 +62,7 @@ export interface OutstandingPurchase extends RewardOwner {
   evaluatedAt: string;
   outstandingRuleCount: number;
   matchedGrantId: string | null;
+  evaluationRef?: string;
 }
 export type PurchaseLookup = RewardOwner &
   (
@@ -189,17 +192,27 @@ async function purchaseReservationPoints(
   return reserved;
 }
 
+// An opaque discriminator for simultaneous decisions, never an authorization credential.
+function evaluationReference(owner: RewardOwner, evaluatedAt: Date, source: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify([owner.organizationId, owner.userId, evaluatedAt, source]))
+    .digest('hex');
+}
+
 // Start with the frozen decisions, including those with no grant. Apply the
 // limit after subtracting owned grants so completed orders never crowd out open ones.
 async function latestOutstandingPurchases(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
 ): Promise<OutstandingPurchase[]> {
-  type Row = Omit<OutstandingPurchase, 'evaluatedAt'> & { evaluatedAt: Date };
+  type Row = Omit<OutstandingPurchase, 'evaluatedAt' | 'evaluationRef'> & {
+    evaluatedAt: Date;
+    sourceReference: string;
+  };
   const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            e.trigger_event AS "triggerEvent", e.outcome, e.evaluated_at AS "evaluatedAt",
-           rules.remaining AS "outstandingRuleCount", rules.anchor AS "matchedGrantId"
+           e.source_reference AS "sourceReference", rules.remaining AS "outstandingRuleCount", rules.anchor AS "matchedGrantId"
     FROM reward_source_evaluation e
     CROSS JOIN LATERAL (
       SELECT (COUNT(DISTINCT f.rule_id) FILTER (WHERE r.id IS NULL))::int AS remaining,
@@ -226,6 +239,7 @@ async function latestOutstandingPurchases(
       evaluatedAt,
       outstandingRuleCount,
       matchedGrantId,
+      sourceReference,
     }) => ({
       organizationId,
       userId,
@@ -234,6 +248,9 @@ async function latestOutstandingPurchases(
       evaluatedAt: evaluatedAt.toISOString(),
       outstandingRuleCount,
       matchedGrantId,
+      ...(matchedGrantId === null && {
+        evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+      }),
     }),
   );
 }
@@ -1258,17 +1275,40 @@ export class RewardService {
   }
 
   // One owned grant opens the existing detail read, independent of list filters or cursors.
-  async lookupPurchase(orderId: string): Promise<PurchaseLookup> {
+  async lookupPurchase(
+    input: string | Extract<PurchaseLookupDto, { evaluationRef: string }>,
+  ): Promise<PurchaseLookup> {
     const scope = this.standingReader();
-    const source = {
-      organizationId: scope.organizationId,
-      triggerEvent: PURCHASE_TRIGGER,
-      sourceReference: orderId,
-    };
+    const purchaseScope = { organizationId: scope.organizationId, triggerEvent: PURCHASE_TRIGGER };
+    const evaluationScope = { ...purchaseScope, subjectUserId: scope.userId, origin: 'EVENT' };
     const missing = { ...scope, grantId: null };
     // A grant can post during lookup. Resolve both answers from the same snapshot.
     return this.prisma.client.$transaction(
       async (tx): Promise<PurchaseLookup> => {
+        // Resolve against the durable evaluation, even after it leaves the recent list.
+        const decision =
+          typeof input === 'string'
+            ? undefined
+            : (
+                await tx.rewardSourceEvaluation.findMany({
+                  where: {
+                    ...evaluationScope,
+                    outcome: 'EVALUATED',
+                    evaluatedAt: new Date(input.evaluatedAt),
+                  },
+                  select: { ...purchaseEvaluation, evaluatedAt: true },
+                })
+              ).find(
+                (row) =>
+                  matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
+                  row.outcome === 'EVALUATED' &&
+                  row.evaluatedAt.toISOString() === input.evaluatedAt &&
+                  evaluationReference(scope, row.evaluatedAt, row.sourceReference) ===
+                    input.evaluationRef,
+              );
+        const orderId = typeof input === 'string' ? input : decision?.sourceReference;
+        if (!orderId) return missing;
+        const source = { ...purchaseScope, sourceReference: orderId };
         const anchor = await tx.reward.findFirst({
           where: { ...source, userId: scope.userId },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
@@ -1283,10 +1323,12 @@ export class RewardService {
           return matches ? { ...scope, grantId: anchor.id } : missing;
         }
 
-        const evaluation = await tx.rewardSourceEvaluation.findFirst({
-          where: { ...source, subjectUserId: scope.userId, origin: 'EVENT' },
-          select: purchaseEvaluation,
-        });
+        const evaluation =
+          decision ??
+          (await tx.rewardSourceEvaluation.findFirst({
+            where: { ...evaluationScope, sourceReference: orderId },
+            select: purchaseEvaluation,
+          }));
         if (
           !evaluation ||
           !matchesPurchaseEvaluation(evaluation, scope, orderId) ||

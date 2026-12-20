@@ -53,8 +53,24 @@ it('lists only the latest owned purchase evaluations even before the first grant
         evaluatedAt: instant(day).toISOString(),
         outstandingRuleCount: 1,
         matchedGrantId: null,
+        evaluationRef: expect.stringMatching(/^[a-f0-9]{64}$/),
       })),
     );
+    const latest = page.outstandingPurchases?.[0];
+    if (!latest?.evaluationRef) throw new Error('Expected recheck reference');
+    const input = { evaluatedAt: latest.evaluatedAt, evaluationRef: latest.evaluationRef };
+    expect(await asActor(member, () => rewards.lookupPurchase(input))).toEqual({
+      ...member,
+      grantId: null,
+      evaluation: 'EVALUATED',
+      outstandingRuleCount: 1,
+    });
+    for (const actor of [foreign, { ...member, userId: ITEST_ACTOR + '-PEER' }]) {
+      expect(await asActor(actor, () => rewards.lookupPurchase(input))).toEqual({
+        ...actor,
+        grantId: null,
+      });
+    }
   } finally {
     for (const actor of [member, foreign]) {
       await asActor(actor, () =>

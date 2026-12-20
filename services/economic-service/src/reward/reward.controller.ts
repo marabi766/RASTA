@@ -152,7 +152,7 @@ export class RewardController {
       'remains independent of the filter. The first unfiltered purchase page also returns ' +
       'outstandingPurchases, up to five latest EVALUATED purchases by evaluatedAt with ' +
       'outstandingRuleCount distinct frozen rules still lacking grants. matchedGrantId is ' +
-      'null if none have posted. Outstanding rules add no points to totals or balance. ' +
+      'null if none have posted, with evaluationRef for rechecking by evaluatedAt. Outstanding rules add no points to totals or balance. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +
       'in the product document asks for it to be visible to anyone else. ' +
@@ -187,18 +187,35 @@ export class RewardController {
   @HttpCode(200)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiOperation({
-    summary: 'Find an owned purchase grant or evaluation by exact order ID',
+    summary: 'Find an owned purchase grant or evaluation by order ID or evaluation reference',
     description:
       'Read only. POST keeps the order reference out of URLs. Absent and foreign orders both return null grantId without an evaluation.',
   })
   @ApiBody({
     schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['orderId'],
-      properties: {
-        orderId: { type: 'string', description: 'ORD_ followed by a 26-character ULID' },
-      },
+      oneOf: [
+        {
+          type: 'object',
+          additionalProperties: false,
+          required: ['orderId'],
+          properties: {
+            orderId: { type: 'string', description: 'ORD_ followed by a 26-character ULID' },
+          },
+        },
+        {
+          type: 'object',
+          additionalProperties: false,
+          required: ['evaluatedAt', 'evaluationRef'],
+          properties: {
+            evaluatedAt: {
+              type: 'string',
+              format: 'date-time',
+              description: 'Original UTC timestamp with milliseconds',
+            },
+            evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          },
+        },
+      ],
     },
   })
   @ApiOkResponse({
@@ -224,12 +241,14 @@ export class RewardController {
       },
     },
   })
-  @ApiBadRequestResponse({ description: 'Invalid order identifier or unexpected fields.' })
+  @ApiBadRequestResponse({
+    description: 'Invalid order identifier, evaluation reference or unexpected fields.',
+  })
   async lookupPurchase(
     @Body(zodPipe(purchaseLookupSchema)) body: PurchaseLookupDto,
   ): Promise<PurchaseLookup> {
     this.assertAccess();
-    const result = await this.rewards.lookupPurchase(body.orderId);
+    const result = await this.rewards.lookupPurchase('orderId' in body ? body.orderId : body);
     assertOwnRewardRows([result]);
     return result;
   }
