@@ -1,4 +1,4 @@
-import type { createHmac } from 'node:crypto';
+import type { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 
 import { amountMinorSchema } from './money';
@@ -76,9 +76,18 @@ export const insurancePolicyReceiptSchema = insurancePolicyCompletionSchema.exte
 export type InsurancePolicyCompletion = z.infer<typeof insurancePolicyCompletionSchema>;
 export type InsurancePolicyReceipt = z.infer<typeof insurancePolicyReceiptSchema>;
 
-/** Resolve Node crypto only when signing or verifying on the server. The
- * contracts barrel is also imported by the browser. Preserve the v1 injected
- * signer for the published tuple while new policy writes use the v2 tuple. */
+// Keep the synchronous CommonJS dependency literal and typed. The portal can
+// discard this branch from client bundles that import the contracts barrel.
+type ReceiptCrypto = { createHmac: typeof createHmac; timingSafeEqual: typeof timingSafeEqual };
+declare function require(id: 'node:crypto'): ReceiptCrypto;
+declare const window: unknown;
+
+function serverCrypto(): ReceiptCrypto {
+  if (typeof window === 'undefined') return require('node:crypto');
+  throw new Error('Receipt authentication requires a server runtime');
+}
+
+/** Preserve the v1 injected signer while new policy writes use the v2 tuple. */
 type LegacyProofArgs = [
   hmac: typeof createHmac,
   bearer: string,
@@ -102,8 +111,8 @@ export function insurancePolicyReceiptProof(...args: LegacyProofArgs | ProofArgs
       .digest('base64url');
   }
   const [organizationId, assetId, submissionId, policy, accessToken] = args;
-  const { createHmac } = process.getBuiltinModule('crypto');
   if (!accessToken.trim()) throw new Error('Missing receipt credential');
+  const { createHmac } = serverCrypto();
   const tuple = [
     RECEIPT_DOMAIN,
     organizationId,
@@ -131,7 +140,7 @@ export function scopedPolicyReceiptSchema(
 ): z.ZodType<InsurancePolicyReceipt> {
   return insurancePolicyReceiptSchema.refine((receipt) => {
     if (!accessToken.trim()) return false;
-    const { createHmac, timingSafeEqual } = process.getBuiltinModule('crypto');
+    const { createHmac, timingSafeEqual } = serverCrypto();
     const expected = Buffer.from(
       insurancePolicyReceiptProof(organizationId, assetId, submissionId, receipt, accessToken),
     );
