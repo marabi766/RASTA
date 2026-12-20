@@ -4,6 +4,7 @@ import type { CurrentUserResult } from '@/server/identity';
 import type { WebSession } from '@/server/session';
 import { Alert, Button, ErrorState, PageHeader, Section, ThemeSwitch } from '@/ui';
 
+import { ContextField } from './ContextField';
 import { PageThemeOwner } from './PageThemeOwner';
 import { portalNavAppearance, type PortalItem } from './nav';
 
@@ -65,9 +66,11 @@ export function OrganizationActions({
 }
 
 export function MembershipRecovery({
+  context,
   session,
   result,
 }: {
+  context: string;
   session: Pick<WebSession, 'subject' | 'csrfToken'>;
   result: CurrentUserResult;
 }): React.JSX.Element {
@@ -90,6 +93,7 @@ export function MembershipRecovery({
         </>
       )}
       <form method="get" action="/">
+        <ContextField context={context} />
         <Button type="submit" className="w-full">
           بررسی دوبارهٔ عضویت
         </Button>

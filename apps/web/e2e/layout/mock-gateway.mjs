@@ -50,8 +50,11 @@ const holds = [4_150_000_000n, 4_150_000_000n, 4_200_000_000n].map((amount, i) =
 }));
 
 // With no override the layout portal selects all fixture modules (web-servers.ts).
-const modules =
-  process.env.RASTA_PROVINCE_PROFILE === undefined ? ['parts'] : loadProvinceProfile().modules;
+const fixture =
+  process.env.RASTA_PROVINCE_PROFILE === undefined
+    ? { modules: ['parts'], provinceId: 'playwright-fixture' }
+    : loadProvinceProfile();
+const modules = fixture.modules;
 const transaction = modules.includes('parts')
   ? {
       transactionType: 'MARKETPLACE_ORDER',
@@ -288,6 +291,21 @@ const ROUTES = new Map([
       activeOrganizationId: ORG,
       status: 'ACTIVE',
       memberships: [{ organizationId: ORG, status: 'ACTIVE', roles: ['ORGANIZATION_ADMIN'] }],
+    },
+  ],
+  [
+    '/v1/organizations',
+    {
+      items: [
+        {
+          id: ORG,
+          name: 'شرکت پشتیبانی ماشین‌آلات راهسازی و خدمات عمرانی',
+          type: 'COMPANY',
+          metadata: { provinceId: fixture.provinceId },
+        },
+      ],
+      nextCursor: null,
+      hasMore: false,
     },
   ],
   [
