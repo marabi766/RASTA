@@ -18,6 +18,7 @@ import {
   type OutstandingStatus,
   type PurchaseDiscrepancy,
   type PurchaseGroup,
+  type ReversalReview,
   RECENT_GRANT_LIMIT,
   comparisonRange,
   fetchMyParticipation,
@@ -297,8 +298,117 @@ function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | n
   );
 }
 
+function ReviewPanel({
+  review,
+  count,
+  href,
+}: {
+  review: ReversalReview;
+  count: number;
+  href: (token?: string) => string;
+}): React.JSX.Element {
+  const { start, size, token, previous, next, evidence } = review;
+  if (!evidence)
+    return (
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-content-muted">
+        <ButtonLink tone="secondary" href={href(token)}>
+          بررسی برگشت تسویهٔ خریدهای این صفحه
+        </ButtonLink>
+        {size < count && (
+          <span>
+            هر بار تا {points(size)} خرید از {points(count)} خرید این صفحه
+          </span>
+        )}
+      </div>
+    );
+  const pending = evidence.filter((item) => typeof item !== 'string' && item.hasPendingCase).length;
+  const applied = evidence.filter(
+    (item) =>
+      typeof item !== 'string' &&
+      (item.status === 'APPLIED' || item.status === 'PARTIALLY_APPLIED'),
+  ).length;
+  const rejected = evidence.filter(
+    (item) => typeof item !== 'string' && item.status === 'REJECTED',
+  ).length;
+  const missing = evidence.filter((item) => item === 'MISSING').length;
+  const unavailable = evidence.filter((item) => item === 'UNAVAILABLE').length;
+  return (
+    <section className="mb-3 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
+      <h3 className="font-medium">
+        بررسی برگشت تسویه برای{' '}
+        {size === 1
+          ? `خرید ${points(start + 1)}`
+          : `خریدهای ${points(start + 1)} تا ${points(start + size)}`}{' '}
+        از {points(count)} خرید این صفحه
+      </h3>
+      <ul className="flex flex-wrap gap-3 tabular-nums">
+        <li>در دست بررسی ({points(pending)})</li>
+        <li>برگشت ثبت‌شده ({points(applied)})</li>
+        <li>درخواست ردشده ({points(rejected)})</li>
+        <li>وضعیت گزارش‌نشده ({points(missing)})</li>
+        <li>جزئیات در دسترس نیست ({points(unavailable)})</li>
+      </ul>
+      <p className="text-content-muted">
+        یک خرید ممکن است هم برگشت ثبت‌شده و هم درخواست در دست بررسی داشته باشد. این وضعیت به معنی
+        کسر امتیاز نیست.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {previous && (
+          <ButtonLink href={href(previous)} tone="secondary">
+            بررسی خریدهای قبلی
+          </ButtonLink>
+        )}
+        {next && (
+          <ButtonLink href={href(next)} tone="secondary">
+            بررسی خریدهای بعدی
+          </ButtonLink>
+        )}
+        {unavailable > 0 && (
+          <ButtonLink href={href(token)} tone="secondary">
+            بررسی دوبارهٔ همین خریدها
+          </ButtonLink>
+        )}
+        <ButtonLink href={href()} tone="quiet">
+          بستن بررسی
+        </ButtonLink>
+      </div>
+    </section>
+  );
+}
+
+function ReversalStatus({
+  evidence,
+}: {
+  evidence: NonNullable<ReversalReview['evidence']>[number] | undefined;
+}): React.JSX.Element {
+  if (!evidence)
+    return <p className="mt-2 text-sm text-content-muted">در این نوبت بررسی نشده است.</p>;
+  return (
+    <div className="mt-3 space-y-1 rounded-md bg-surface-sunken p-3 text-sm">
+      <h4 className="font-medium">وضعیت برگشت تسویه</h4>
+      {typeof evidence === 'string' ? (
+        <p>
+          {evidence === 'MISSING'
+            ? 'وضعیت برگشت برای این خرید گزارش نشده است.'
+            : 'جزئیات این خرید در دسترس نیست.'}
+        </p>
+      ) : (
+        <>
+          <p>{reversalLabels[evidence.status]}</p>
+          {evidence.hasPendingCase && evidence.status !== 'PENDING' && (
+            <p>درخواست دیگری هم در دست بررسی است.</p>
+          )}
+          <p className="text-content-muted">این وضعیت به معنی کسر امتیاز نیست.</p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function PurchaseHistory({
   groups,
+  review,
+  reviewHref,
   detail,
   grantView,
   ruleFiltered,
@@ -306,6 +416,8 @@ function PurchaseHistory({
   ruleHref,
 }: {
   groups: PurchaseGroup[];
+  review: ReversalReview | undefined;
+  reviewHref: (token?: string) => string;
   detail: boolean;
   grantView?: GrantView;
   ruleFiltered: boolean;
@@ -321,22 +433,23 @@ function PurchaseHistory({
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
+      {review && <ReviewPanel review={review} count={groups.length} href={reviewHref} />}
       <ol className="space-y-3">
         {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
-              <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
+              <span>
+                {detail
+                  ? 'جمع ناخالص امتیازهای این خرید'
+                  : review?.evidence
+                    ? `جمع امتیازهای خرید ${points(index + 1)}`
+                    : 'جمع امتیازهای این خرید'}
+              </span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
-            {detail && reversal && (
-              <div className="mt-3 space-y-1 rounded-md bg-surface-sunken p-3 text-sm">
-                <h4 className="font-medium">وضعیت برگشت تسویه</h4>
-                <p>{reversalLabels[reversal.status]}</p>
-                {reversal.hasPendingCase && reversal.status !== 'PENDING' && (
-                  <p>درخواست دیگری هم در دست بررسی است.</p>
-                )}
-                <p className="text-content-muted">این وضعیت به معنی کسر امتیاز نیست.</p>
-              </div>
+            {detail && reversal && <ReversalStatus evidence={reversal} />}
+            {review?.evidence && (
+              <ReversalStatus evidence={review.evidence[index - review.start]} />
             )}
             {detail && pending.outstandingRuleCount !== undefined && (
               <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
@@ -754,6 +867,7 @@ export default async function RewardsPage({
       params.discrepancy,
       params.outstandingStatus,
       requestedComparison,
+      params.review,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -1370,6 +1484,13 @@ export default async function RewardsPage({
               ) : result.data.purchaseGroups ? (
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
+                  review={result.data.review}
+                  reviewHref={(review) =>
+                    pageHref(session, '/rewards#recent-grants', {
+                      ...historyParams(expanded, returnCursor),
+                      review,
+                    })
+                  }
                   detail={detail}
                   grantView={grantView}
                   ruleFiltered={!!rule}

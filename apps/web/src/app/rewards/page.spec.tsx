@@ -225,7 +225,7 @@ function answer(
 function expectNoRewardMoney(html: string): void {
   // Signed link bodies are readable by the browser, even when the text is base64url.
   const bodies = Array.from(
-    html.matchAll(/[?&](?:amp;)?(?:detail|rule|evaluation)=([\w-]+)\./g),
+    html.matchAll(/[?&](?:amp;)?(?:detail|rule|evaluation|review)=([\w-]+)\./g),
     ([, body]) => Buffer.from(body ?? '', 'base64url').toString('utf8'),
   );
   expectNotDisclosed(
@@ -3135,6 +3135,161 @@ it.each([
   expect(page).toContain(`جمع کسری امتیاز</dt><dd>${posted < 10 ? '۲' : '۰'} امتیاز</dd>`);
   expect(page).toContain(`جمع امتیاز مازاد</dt><dd>${posted > 10 ? '۲' : '۰'} امتیاز</dd>`);
   expectNotDisclosed(page, [id, 'private-', 'IRR', balance.lifetimeCreditMinor]);
+});
+
+describe('current page purchase reversal review', () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  const launch = 'بررسی برگشت تسویهٔ خریدهای این صفحه';
+  const purchases = Array.from({ length: 6 }, (_, index) => ({
+    ...purchaseGrant,
+    id: rewardId(20 - index),
+    sourceReference: 'private-source-' + index,
+    points: 10,
+  }));
+  const extra = {
+    ...purchaseGrant,
+    id: rewardId(9),
+    sourceReference: 'private-source-0',
+    ruleId: 'private-other',
+    points: 5,
+  };
+  const outcomes = [
+    { status: 'PENDING', hasPendingCase: true },
+    { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+    { status: 'APPLIED', hasPendingCase: false },
+    undefined,
+    undefined,
+    { status: 'REJECTED', hasPendingCase: false },
+  ];
+
+  function fixture(
+    organizationId = owner.organizationId,
+    failure = 503,
+    rows = purchases,
+  ): string[] {
+    answer({
+      balance: { ...balance, organizationId },
+      rewards: [...rows, extra].map((row) => ({ ...row, organizationId })),
+      purchaseSummary: {
+        ...singlePurchase,
+        organizationId,
+        orderCount: 6,
+        grossPoints: 65,
+        byRule: [
+          { ruleGrantId: rewardId(20), grossPoints: 60, grantCount: 6 },
+          { ruleGrantId: extra.id, grossPoints: 5, grantCount: 1 },
+        ],
+      },
+    });
+    const base = gateway.getMockImplementation();
+    if (!base) throw new Error('Missing gateway fixture');
+    const reads: string[] = [];
+    gateway.mockImplementation(async (...args) => {
+      const url = new URL(String(args[0]));
+      if (url.pathname !== '/v1/rewards/me/purchase') return base(...args);
+      reads.push(url.href);
+      const index = rows.findIndex(({ id }) => id === url.searchParams.get('grantId'));
+      if (index === 4) return Response.json({ message: 'private-error' }, { status: failure });
+      const row = rows[index];
+      if (!row) throw new Error('Unexpected detail');
+      const grants = [row, extra]
+        .filter((item) => item.sourceReference === row.sourceReference)
+        .map(({ id, triggerEvent, grantedAt, points }) => ({
+          ...owner,
+          id,
+          triggerEvent,
+          grantedAt,
+          points,
+          matchesEvaluation: true,
+        }));
+      return Response.json({
+        ...owner,
+        totalPoints: 999,
+        outstandingRuleCount: 0,
+        grossPoints: grants.reduce((sum, item) => sum + item.points, 0),
+        grants,
+        reversal: outcomes[index],
+      });
+    });
+    return reads;
+  }
+
+  it('only reads the selected batch of distinct purchases and keeps partial evidence separate', async () => {
+    const reads = fixture();
+    const history = await render(query);
+    expect(reads).toEqual([]);
+    const first = purchaseFilterQuery(history, launch);
+    expect(
+      JSON.parse(Buffer.from(first.review?.split('.')[0] ?? '', 'base64url').toString()),
+    ).toEqual({
+      start: 0,
+      exp: expect.any(Number),
+    });
+    const page = await render(first);
+    const urls = purchases.map(
+      ({ id }) => rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true',
+    );
+    expect(reads).toEqual(urls.slice(0, 5));
+    for (const text of [
+      'خریدهای ۱ تا ۵ از ۶',
+      'در دست بررسی (۲)',
+      'برگشت ثبت‌شده (۲)',
+      'وضعیت گزارش‌نشده (۱)',
+      'جزئیات در دسترس نیست (۱)',
+      'درخواست دیگری هم در دست بررسی است.',
+      'برگشت بخشی از مبلغ تسویه ثبت شده است.',
+      'برگشت کل مبلغ تسویه ثبت شده است.',
+      'وضعیت برگشت برای این خرید گزارش نشده است.',
+      'جزئیات این خرید در دسترس نیست.',
+      'در این نوبت بررسی نشده است.',
+      'این وضعیت به معنی کسر امتیاز نیست.',
+      '>۱٬۲۳۴</dd>',
+      '>۱۵ امتیاز<',
+    ])
+      expect(page).toContain(text);
+    expectNotDisclosed(page, ['private-', 'RWD_', 'hasPendingCase', 'APPLIED', '۹۹۹']);
+    expect(purchaseFilterQuery(page, 'بررسی دوبارهٔ همین خریدها')).toEqual(first);
+    const last = await render(purchaseFilterQuery(page, 'بررسی خریدهای بعدی'));
+    expect(reads).toEqual(urls);
+    expect(last).toContain('درخواست ردشده (۱)');
+    expect(last).not.toMatch(/بررسی خریدهای بعدی|برگشت کل مبلغ/);
+    expect(purchaseFilterQuery(last, 'بررسی خریدهای قبلی')).toEqual(first);
+    expect(purchaseFilterQuery(last, 'بستن بررسی')).toEqual(query);
+  });
+
+  it('fails closed on a denied detail even when other reads succeeded', async () => {
+    fixture(owner.organizationId, 403);
+    await expect(render(purchaseFilterQuery(await render(query), launch))).rejects.toThrow(
+      'not found',
+    );
+  });
+
+  it('rejects altered, repeated, stale and cross-tenant batches before reading details', async () => {
+    const reads = fixture();
+    const first = purchaseFilterQuery(await render(query), launch);
+    const token = first.review ?? '';
+    for (const change of [{ review: token + 'x' }, { review: [token, token] }, { limit: '100' }]) {
+      expect(await render({ ...first, ...change })).toContain('پیوند سابقه امتیازها معتبر نیست');
+    }
+    expect(reads).toEqual([]);
+    const reordered = fixture(owner.organizationId, 503, [...purchases].reverse());
+    expect(await render(first)).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expect(reordered).toEqual([]);
+    const switched = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    const foreignReads = fixture(switched.organizationId);
+    const page = await render({ ...first, ctx: pageContext(switched) });
+    expect(page).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expectNotDisclosed(page, [token, 'private-', 'ORG-A', 'RWD_']);
+    expect(foreignReads).toEqual([]);
+  });
 });
 
 it.each([
