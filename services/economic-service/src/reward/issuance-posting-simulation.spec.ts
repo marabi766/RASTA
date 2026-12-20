@@ -241,14 +241,76 @@ describe('isolated issuance awards', () => {
       }),
   );
 
-  it('isolates history by beneficiary and tenant even when issuance IDs coincide', async () => {
+  it('totals capped awards across periods once per reversal without restoring period usage', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, readIssuance, recreate, simulation } = setup();
+      const empty = { originalPoints: 0n, compensationPoints: 0n, remainingPoints: 0n };
+      expect(simulation.summary(historyScope)).toStrictEqual(empty);
+      await expect(simulate()).resolves.toStrictEqual(first);
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+      const april = { ...request, issuanceId: 'test-april' };
+      const aprilIssued = { ...issued, ...april, issuedAt: '2026-04-01T01:00:00Z' };
+      readIssuance.mockResolvedValueOnce(aprilIssued);
+      await expect(
+        simulate(april, { rule, usage: { ...usage, periodKey: '2026-04' } }),
+      ).resolves.toStrictEqual(first);
+      const before = simulation.summary(historyScope);
+      expect(before).toStrictEqual({
+        originalPoints: 130n,
+        compensationPoints: 0n,
+        remainingPoints: 130n,
+      });
+
+      const reverse = (scope: typeof request) =>
+        recreate()
+          .reversal(scope)!
+          .simulate({ ...scope, action: 'REVOKE' }, asOf);
+      const cappedRevocation = { ...revoked, ...nextIssuance };
+      readIssuance.mockResolvedValueOnce(cappedRevocation).mockResolvedValueOnce(cappedRevocation);
+      await expect(reverse(nextIssuance)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -30,
+      });
+      await expect(reverse(nextIssuance)).resolves.toStrictEqual({
+        status: 'REPLAY',
+        addedPoints: 0,
+      });
+      expect(recreate().summary(historyScope)).toStrictEqual({
+        originalPoints: 130n,
+        compensationPoints: -30n,
+        remainingPoints: 100n,
+      });
+      readIssuance.mockResolvedValueOnce({
+        ...aprilIssued,
+        status: 'REVOKED',
+        revokedAt: '2026-04-01T02:00:00Z',
+      });
+      await expect(reverse(april)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -50,
+      });
+      await expect(simulate({ ...request, issuanceId: 'test-march-extra' })).resolves.toStrictEqual(
+        exhausted,
+      );
+      const totals = { originalPoints: 130n, compensationPoints: -80n, remainingPoints: 50n };
+      expect(simulation.summary(historyScope)).toStrictEqual(totals);
+      expect(recreate().summary(historyScope)).toStrictEqual(totals);
+      expect(before?.remainingPoints).toBe(130n);
+      expect(setup().simulation.summary(historyScope)).toStrictEqual(empty);
+      expect(readIssuance).toHaveBeenCalledTimes(7);
+    }));
+
+  it('isolates history and totals by beneficiary and tenant even when issuance IDs coincide', async () => {
     const { simulate, readIssuance, recreate } = setup();
     await expect(simulate()).resolves.toStrictEqual(first);
     const sibling = { ...nextIssuance, beneficiaryUserId: otherUser };
     readIssuance.mockResolvedValueOnce({ ...issued, ...sibling });
     await expect(
-      simulate(sibling, { rule, usage: { ...usage, beneficiaryUserId: otherUser } }),
-    ).resolves.toStrictEqual(first);
+      simulate(sibling, {
+        rule,
+        usage: { ...usage, beneficiaryUserId: otherUser, usedPoints: 60 },
+      }),
+    ).resolves.toStrictEqual({ ...first, addedPoints: 40, frozenPoints: 40 });
     const foreign = { ...request, organizationId: otherTenant };
     readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
     await expect(
@@ -266,12 +328,34 @@ describe('isolated issuance awards', () => {
       Object.assign(snapshot![0]!, { remainingPoints: 0 });
       expect(recreate().history(historyScope)).toStrictEqual([row]);
       expect(recreate().history({ organizationId, beneficiaryUserId: otherUser })).toStrictEqual([
-        { ...row, issuanceId: sibling.issuanceId },
+        {
+          issuanceId: sibling.issuanceId,
+          originalPoints: 40,
+          compensationPoints: 0,
+          remainingPoints: 40,
+        },
       ]);
       expect(recreate().history(foreignScope)).toBeNull();
+      expect(recreate().summary(foreignScope)).toBeNull();
+      expect(recreate().summary(historyScope)).toStrictEqual({
+        originalPoints: 50n,
+        compensationPoints: 0n,
+        remainingPoints: 50n,
+      });
+      expect(recreate().summary({ organizationId, beneficiaryUserId: otherUser })).toStrictEqual({
+        originalPoints: 40n,
+        compensationPoints: 0n,
+        remainingPoints: 40n,
+      });
     });
     runWithContext(principal(otherTenant), () => {
       expect(recreate().history(historyScope)).toBeNull();
+      expect(recreate().summary(historyScope)).toBeNull();
+      expect(recreate().summary(foreignScope)).toStrictEqual({
+        originalPoints: 30n,
+        compensationPoints: 0n,
+        remainingPoints: 30n,
+      });
       expect(recreate().history(foreignScope)).toStrictEqual([
         { ...row, originalPoints: 30, remainingPoints: 30 },
       ]);
@@ -279,24 +363,29 @@ describe('isolated issuance awards', () => {
     expect(readIssuance).toHaveBeenCalledTimes(3);
   });
 
-  it('denies malformed history scopes, unauthorized callers and withdrawn modules', async () => {
-    const modules = ['insurance', 'rewards'];
-    const { simulate, recreate, readIssuance } = setup(modules);
-    await expect(simulate()).resolves.toStrictEqual(first);
-    const read = () => recreate().history(historyScope);
-    expect(read()).toBeNull();
-    expect(runWithContext({ ...principal(), roles: [] }, read)).toBeNull();
-    expect(runWithContext({ ...principal(), callerService: 'insurance-service' }, read)).toBeNull();
-    runWithContext(principal(), () => {
-      expect(recreate().history({ organizationId })).toBeNull();
-      expect(recreate().history(request)).toBeNull();
-      modules.pop();
+  it.each(['history', 'summary'] as const)(
+    'denies invalid scopes, callers and withdrawn modules for %s',
+    async (method) => {
+      const modules = ['insurance', 'rewards'];
+      const { simulate, recreate, readIssuance } = setup(modules);
+      await expect(simulate()).resolves.toStrictEqual(first);
+      const read = () => recreate()[method](historyScope);
       expect(read()).toBeNull();
-      modules.splice(0, 1, 'rewards');
-      expect(read()).toBeNull();
-    });
-    expect(readIssuance).toHaveBeenCalledTimes(1);
-  });
+      expect(runWithContext({ ...principal(), roles: [] }, read)).toBeNull();
+      expect(
+        runWithContext({ ...principal(), callerService: 'insurance-service' }, read),
+      ).toBeNull();
+      runWithContext(principal(), () => {
+        expect(recreate()[method]({ organizationId })).toBeNull();
+        expect(recreate()[method](request)).toBeNull();
+        modules.pop();
+        expect(read()).toBeNull();
+        modules.splice(0, 1, 'rewards');
+        expect(read()).toBeNull();
+      });
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('retains the award through owner failures, mismatches and module withdrawal until confirmed', () =>
     runWithContext(principal(), async () => {
