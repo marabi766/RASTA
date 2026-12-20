@@ -1,15 +1,18 @@
 /** @jest-environment node */
+import { checkRfqCancel, submitRfqCancel } from '@/app/procurement/discovery/[id]/cancel-actions';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import type * as transport from './credential-fetch';
+import { currentSession } from './current-session';
 import { demandReplayWindowSeconds } from './demand-replay';
 import type * as serverEnv from './env';
 import { loadWebServerEnv, webServerEnv } from './env';
-import { cancelRfq, mintRfqCancel } from './rfq-cancel';
+import { cancelRfq, mintRfqCancel, readRfqCancellation } from './rfq-cancel';
 import type { WebSession } from './session';
 
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('./env', () => {
   const env = jest.requireActual<typeof serverEnv>('./env');
   return { ...env, webServerEnv: jest.fn() };
@@ -41,6 +44,7 @@ beforeEach(() => {
   jest.mocked(webServerEnv).mockReturnValue(loadWebServerEnv());
 });
 afterEach(() => {
+  jest.mocked(currentSession).mockReset();
   gateway.mockReset();
   jest.useRealTimers();
 });
@@ -107,6 +111,7 @@ it.each([
 ])('requires current buyer issuer authority at mint and submit (case %#)', async (viewer) => {
   expect(mintRfqCancel(viewer, rfq, reasonCode)).toBeNull();
   expect(await cancelRfq(viewer, cancelForm())).toMatchObject({ kind: 'RELOAD' });
+  expect(await readRfqCancellation(viewer, cancelForm())).toEqual({ kind: 'UNAVAILABLE' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -145,6 +150,7 @@ it('rejects a different subject, disabled RFQs and an expired replay before disp
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   jest.setSystemTime(Date.now() + demandReplayWindowSeconds() * 1000);
+  expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -153,11 +159,14 @@ it.each([CSRF_FIELD, BASELINE_FIELD])('refuses missing, forged or duplicate %s',
   const form = cancelForm();
   const original = String(form.get(field));
   form.delete(field);
+  expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   form.set(field, original + 'x');
+  expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   form.set(field, original);
   form.append(field, original);
+  expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -350,4 +359,87 @@ it.each([
   const result = await cancelRfq(buyer, cancelForm());
   expect(result).toEqual({ kind: 'RELOAD', message: expect.stringContaining(message) });
   expect(JSON.stringify(result)).not.toContain(privateText);
+});
+
+describe('buyer cancellation status after a lost reply', () => {
+  const detail = {
+    ...receipt,
+    aggregationId: 'AGG-1',
+    productId: 'sample',
+    procurementNature: 'INQUIRY',
+    totalQuantity: 3,
+    criteria: [
+      {
+        code: 'QUALITY',
+        label: 'کیفیت',
+        weightBp: 10000,
+        scoringMethod: 'MANUAL_SCORE',
+        maxScore: 10,
+      },
+    ],
+    cancelReason: privateText,
+    invitedSupplierOrganizationIds: ['ORG-PRIVATE'],
+  };
+
+  it('uses only the held choice and returns only the status from one fresh buyer GET', async () => {
+    const form = cancelForm();
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const held = await submitRfqCancel(null, form);
+    if (held.kind !== 'UNCONFIRMED') throw new Error('Expected an uncertain write');
+    const check = (input = form) => checkRfqCancel(held.submissionId, input);
+    expect(await check(cancelForm())).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await checkRfqCancel(undefined, form)).toEqual({ kind: 'UNAVAILABLE' });
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await check()).toEqual({ kind: 'UNAVAILABLE' });
+    jest.mocked(currentSession).mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await check()).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+
+    form.set('id', 'RFQ-2');
+    gateway.mockResolvedValueOnce(Response.json(detail));
+    expect(await check()).toEqual({ kind: 'CANCELLED' });
+    expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+    const [url, init] = gateway.mock.calls[1] ?? [];
+    expect(String(url)).toBe(gatewayUrl + '/v1/rfqs/RFQ-1');
+    expect(init?.cache).toBe('no-store');
+    expect(init?.body).toBeUndefined();
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+
+  it.each([401, 403, 404, 503])('never treats a %i body as proof', async (status) => {
+    gateway.mockResolvedValueOnce(Response.json(detail, { status }));
+    expect(await readRfqCancellation(buyer, cancelForm())).toEqual({ kind: 'UNAVAILABLE' });
+  });
+
+  it('keeps a failed GET unconfirmed without disclosing transport errors', async () => {
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    expect(await readRfqCancellation(buyer, cancelForm())).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['GET']);
+  });
+
+  it('requires the same recorded close for cancellation after closing', async () => {
+    const closedAt = rfq.quotationClosingAt;
+    const form = cancelForm({ ...rfq, status: 'CLOSED', version: 2, closedAt });
+    const cancelled = { ...detail, version: 3, closedAt };
+    gateway.mockResolvedValueOnce(Response.json({ ...cancelled, closedAt: receipt.cancelledAt }));
+    expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'UNAVAILABLE' });
+    gateway.mockResolvedValueOnce(Response.json(cancelled));
+    expect(await readRfqCancellation(buyer, form)).toEqual({ kind: 'CANCELLED' });
+  });
+
+  it.each([
+    [{ organizationId: 'ORG-B' }, 'UNAVAILABLE'],
+    [{ id: 'RFQ-2' }, 'UNAVAILABLE'],
+    [{ issuedAt: '2026-12-01T09:00:00.000Z' }, 'UNAVAILABLE'],
+    [{ quotationClosingAt: receipt.cancelledAt }, 'UNAVAILABLE'],
+    [{ cancelledAt: null }, 'UNAVAILABLE'],
+    [rfq, 'UNCHANGED'],
+    [{ closedAt: rfq.quotationClosingAt, version: 3 }, 'CHANGED'],
+  ] as const)('does not confirm a different lifecycle or scope (case %#)', async (patch, kind) => {
+    gateway.mockResolvedValueOnce(Response.json({ ...detail, ...patch }));
+    expect(await readRfqCancellation(buyer, cancelForm())).toEqual({ kind });
+  });
 });
