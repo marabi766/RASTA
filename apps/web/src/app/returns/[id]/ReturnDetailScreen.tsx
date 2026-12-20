@@ -2,6 +2,7 @@ import Link from 'next/link';
 
 import {
   Alert,
+  Button,
   ButtonLink,
   EmptyState,
   ErrorState,
@@ -31,6 +32,7 @@ import {
 import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult } from '@/server/assets';
 import type { ReturnRequest, ReturnShipment, ShipmentAssessment } from '@/server/returns';
+import { ContextField } from '@/app/ContextField';
 
 import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
@@ -47,7 +49,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
-  readonly refundRefreshHref?: string | null;
+  readonly refundRefresh?: { readonly action: string; readonly context: string } | null;
   readonly settlementHref?: string | null;
   readonly orderLinks: { readonly order: string; readonly returns: string } | null;
   readonly result: ReadResult<ReturnRequest>;
@@ -291,11 +293,11 @@ function Goods({
 
 function RefundNotice({
   refund,
-  refreshHref,
+  refresh,
   settlementHref,
 }: {
   refund: ReturnRefund;
-  refreshHref: string | null;
+  refresh: ReturnDetailScreenProps['refundRefresh'];
   settlementHref: string | null;
 }): React.JSX.Element {
   const messages = {
@@ -311,10 +313,13 @@ function RefundNotice({
       className="mt-3"
       actions={
         <>
-          {refreshHref ? (
-            <ButtonLink href={refreshHref} tone="secondary" referrerPolicy="no-referrer">
-              بررسی دوبارهٔ وضعیت بازپرداخت
-            </ButtonLink>
+          {refresh ? (
+            <form method="get" action={refresh.action} rel="noreferrer">
+              <ContextField context={refresh.context} />
+              <Button type="submit" tone="secondary">
+                بررسی دوبارهٔ وضعیت بازپرداخت
+              </Button>
+            </form>
           ) : null}
           {refund.status !== 'UNVERIFIED' && settlementHref ? (
             <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
@@ -345,7 +350,7 @@ function RefundNotice({
 
 export function ReturnDetailScreen({
   refund,
-  refundRefreshHref = null,
+  refundRefresh,
   settlementHref = null,
   orderLinks,
   result,
@@ -416,11 +421,7 @@ export function ReturnDetailScreen({
           صفحه ممکن نیست.
         </p>
         {request.status === 'RESOLVED' && refund ? (
-          <RefundNotice
-            refund={refund}
-            refreshHref={refundRefreshHref}
-            settlementHref={settlementHref}
-          />
+          <RefundNotice refund={refund} refresh={refundRefresh} settlementHref={settlementHref} />
         ) : null}
         <div className="mt-4">
           <History request={request} />

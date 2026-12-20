@@ -29,7 +29,6 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedReturnCommand } from '../ReturnCommands';
-import { returnDetailHref } from '../ReturnsScreen';
 import { ReturnDetailScreen } from './ReturnDetailScreen';
 
 /**
@@ -114,9 +113,9 @@ export default async function ReturnPage({
     result.kind === 'OK'
       ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments)
       : null;
-  const refundRefreshHref =
+  const refundRefresh =
     refund?.status === 'PENDING' || refund?.status === 'UNVERIFIED'
-      ? returnDetailHref(id, pageContext(session))
+      ? { action: href, context: pageContext(session) }
       : null;
 
   // readReturnRefund verifies the payer, settlement and return together. Mirror
@@ -178,7 +177,7 @@ export default async function ReturnPage({
           orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
-          refundRefreshHref={refundRefreshHref}
+          refundRefresh={refundRefresh}
           settlementHref={settlementHref}
           shipments={shipments}
           cancelNotInPortal={result.kind === 'OK' && cancelNotInPortal(caller, result.data)}

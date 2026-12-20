@@ -627,12 +627,24 @@ describe('resolved return to payer settlement', () => {
     );
   }
 
-  function refreshLink(): URL {
-    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: refreshName });
-    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
-    const url = new URL(anchor.href);
+  function submitRefresh(): URL {
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: refreshName });
+    const form = button.form;
+    if (!form) throw new Error('Missing refund status form');
+    expect(form.method).toBe('get');
+    expect(form).toHaveAttribute('rel', 'noreferrer');
+    expect(button).not.toHaveAttribute('formaction');
+    expect(button).not.toHaveAttribute('formmethod');
+    const submit = jest.fn((event: Event) => event.preventDefault());
+    form.addEventListener('submit', submit);
+    button.click();
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    const url = new URL(form.action);
     expect(url.origin).toBe(window.location.origin);
     expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
+    expect(url.search).toBe('');
+    new FormData(form, button).forEach((value, key) => url.searchParams.append(key, String(value)));
     expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
     return url;
   }
@@ -646,7 +658,7 @@ describe('resolved return to payer settlement', () => {
     expect(screen.queryByRole('link', { name })).toBeNull();
     expect(document.body.textContent).not.toContain('ریال');
 
-    const url = refreshLink();
+    const url = submitRefresh();
     respond(request, order, shipments, reversal);
     await detail(payer, url);
     expect(screen.getByText(RETURN_ID)).toBeVisible();
@@ -657,7 +669,7 @@ describe('resolved return to payer settlement', () => {
     });
     expect(screen.getByText(credit)).toBeVisible();
     expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
-    expect(screen.queryByRole('link', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
     expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([...evidence, ...evidence]);
     for (const [{ method, credential }] of gateway.mock.calls) {
       expect(method ?? 'GET').toBe('GET');
@@ -673,7 +685,7 @@ describe('resolved return to payer settlement', () => {
     jest.mocked(callGatewayWrite).mockClear();
     respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
     await detail(payer);
-    const url = refreshLink();
+    const url = submitRefresh();
     gateway.mockClear();
     await expect(detail(payee, url)).rejects.toMatchObject({
       digest: expect.stringContaining(';replace;/returns;'),
@@ -683,7 +695,7 @@ describe('resolved return to payer settlement', () => {
     respond(request, order, shipments);
     await detail(buyer, url);
     expect(screen.getByText(RETURN_ID)).toBeVisible();
-    expect(screen.queryByRole('link', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
     expect(screen.queryByRole('link', { name })).toBeNull();
     expect(document.body.textContent).not.toContain('ریال');
     expectNotDisclosed(document.body.innerHTML, [
