@@ -1,0 +1,298 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
+import type { WebSession } from '@/server/session';
+import { rfqProfile } from '@/test/procurement/profiles';
+import { actingAccessToken } from '@/test/session-token';
+import RfqPage from './page';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+
+const buyer: WebSession = {
+  subject: 'test',
+  username: 'buyer',
+  organizationId: 'ORG-A',
+  accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
+  accessTokenExpiresAt: 2000000000,
+  refreshToken: 'test-refresh',
+  csrfToken: 'test-csrf',
+  issuedAt: 1900000000,
+};
+const rfq: RfqDetail = {
+  id: 'RFQ_01J00000000000000000000000',
+  version: 4,
+  status: 'EVALUATED',
+  organizationId: 'ORG-A',
+  aggregationId: 'AGG-1',
+  productId: 'part',
+  totalQuantity: 3,
+  procurementNature: 'INQUIRY',
+  issuedAt: '2026-12-10T08:00:00.000Z',
+  quotationClosingAt: '2026-12-15T08:00:00.000Z',
+  closedAt: '2026-12-15T08:00:00.000Z',
+  cancelledAt: null,
+  buyerFields: false,
+  criteria: [
+    {
+      code: 'QUALITY',
+      label: 'کیفیت',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE',
+      maxScore: 10,
+    },
+  ],
+};
+const first = {
+  quotationId: 'QOT_01J00000000000000000000001',
+  supplierOrganizationId: 'ORG-B',
+  unitPriceMinor: '9007199254740993',
+  amountMinor: '27021597764222979',
+};
+const second = {
+  quotationId: 'QOT_01J00000000000000000000002',
+  supplierOrganizationId: 'ORG-C',
+  unitPriceMinor: '60',
+  amountMinor: '180',
+};
+const step = {
+  stepOrder: 2,
+  authorityOrganizationId: 'ORG-D',
+  role: 'ORGANIZATION_ADMIN',
+  label: 'تأیید مدیر',
+};
+
+const third = {
+  quotationId: 'QOT_01J00000000000000000000003',
+  supplierOrganizationId: 'ORG-E',
+  unitPriceMinor: '75',
+  amountMinor: '225',
+};
+const bids = [first, second, third];
+const answers = ['درجه یک', 'درجه دو', 'درجه سه'];
+const read = jest.mocked(callGateway);
+const write = jest.mocked(callGatewayWrite);
+const root = '/v1/rfqs/' + rfq.id;
+const reads = [root, root + '/evaluation', root + '/quotations'];
+const draft = /پیش‌نویس دلیل انتخاب/;
+const review = /بررسی پیشنهاد رتبه/;
+
+beforeEach(() => {
+  Object.assign(process.env, {
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+    WEB_SESSION_SECRET: 'synthetic-test-session-key-for-preview-only',
+    RASTA_PROVINCE_PROFILE: rfqProfile,
+    WEB_PROCUREMENT_DEMAND_ROLES: 'ORGANIZATION_ADMIN,PROCUREMENT_USER',
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'ORGANIZATION_ADMIN',
+  });
+  read.mockReset();
+  write.mockReset();
+  jest.mocked(currentSession).mockResolvedValue(buyer);
+  window.history.replaceState(null, '', '/procurement/discovery/' + rfq.id);
+});
+
+function reply(data: unknown): void {
+  read.mockResolvedValueOnce({ data, correlationId: 'COR-test' });
+}
+
+function frozen(items = bids): void {
+  reply(rfq);
+  reply({
+    rfqId: rfq.id,
+    ready: true,
+    readinessBlockedBy: null,
+    ownScoring: [],
+    rows: items.map(({ quotationId }, index) => ({
+      quotationId,
+      rank: index + 1,
+      tied: false,
+      totalScaled: ['10000000', '5000000', '0'][index],
+    })),
+  });
+  reply({
+    rfqId: rfq.id,
+    opened: true,
+    count: items.length,
+    items: items
+      .map(({ quotationId, supplierOrganizationId, unitPriceMinor }, index) => ({
+        quotationId,
+        supplierOrganizationId,
+        status: 'SUBMITTED',
+        receivedAt: '2026-12-12T08:00:00.000Z',
+        content: {
+          unitPriceMinor,
+          answers: [{ criterionCode: 'QUALITY', answer: answers[index] }],
+        },
+      }))
+      .reverse(),
+  });
+}
+
+function page(
+  query: Record<string, string> = {
+    ctx: pageContext(buyer),
+    side: 'BUYER',
+    evaluation: 'finalists',
+  },
+): Promise<React.JSX.Element> {
+  return RfqPage({ params: Promise.resolve({ id: rfq.id }), searchParams: Promise.resolve(query) });
+}
+
+function selection(bid: typeof first): Record<string, string> {
+  return {
+    ctx: pageContext(buyer),
+    side: 'BUYER',
+    evaluation: '1',
+    ranked: rankedQuotationTag(rfq, bid.quotationId),
+  };
+}
+
+it.each([first, second])(
+  'opens and explicitly previews only the compared terms for $quotationId',
+  async (chosen) => {
+    frozen();
+    const comparison = render(await page());
+    fireEvent.change(screen.getByRole('combobox', { name: 'پیشنهاد اول' }), {
+      target: { value: second.quotationId },
+    });
+    fireEvent.change(screen.getByRole('combobox', { name: 'پیشنهاد دوم' }), {
+      target: { value: first.quotationId },
+    });
+    const choices = screen.getAllByRole('link', { name: review });
+    expect(choices).toHaveLength(2);
+    const link = choices.find((item) => item.textContent?.includes(chosen.quotationId));
+    const url = new URL(link!.getAttribute('href')!, window.location.href);
+    expect(url.pathname).toBe(window.location.pathname);
+    expect(url.hash).toBe('#rfq-ranked-quotation');
+    const query = Object.fromEntries(url.searchParams);
+    expect(query).toEqual(selection(chosen));
+    expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
+    expect(read.mock.calls.map(([call]) => call.path)).toEqual(reads);
+    expect(write).not.toHaveBeenCalled();
+    comparison.unmount();
+
+    frozen();
+    window.history.replaceState(null, '', url);
+    const { container } = render(await page(query));
+    const details = container.querySelector('#rfq-ranked-quotation')!;
+    expect(details.textContent).toContain(chosen.quotationId);
+    expect(details.textContent).toContain(chosen.supplierOrganizationId);
+    expect(details.textContent).toContain(formatMoney(chosen.amountMinor));
+    expect(details.textContent).toContain(answers[bids.indexOf(chosen)]);
+    for (const other of bids.filter((bid) => bid !== chosen)) {
+      expect(container.textContent).not.toContain(other.supplierOrganizationId);
+      expect(container.textContent).not.toContain(answers[bids.indexOf(other)]);
+    }
+    const justification = 'تحویل به موقع';
+    fireEvent.change(screen.getByRole('textbox', { name: draft }), {
+      target: { value: justification },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش دلیل' }));
+    expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, ...reads]);
+    expect(write).not.toHaveBeenCalled();
+
+    frozen();
+    write.mockResolvedValueOnce({
+      correlationId: 'COR-test',
+      data: {
+        rfqId: rfq.id,
+        rfqVersion: rfq.version,
+        revision: 2,
+        quantity: rfq.totalQuantity,
+        ...chosen,
+        steps: [step],
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
+    const preview = await screen.findByRole('region', { name: 'پیش‌نمایش تأیید خرید' });
+    expect(preview.textContent).toContain(chosen.quotationId);
+    expect(preview.textContent).toContain(chosen.supplierOrganizationId);
+    expect(preview.textContent).toContain(formatMoney(chosen.unitPriceMinor));
+    expect(preview.textContent).toContain(formatMoney(chosen.amountMinor));
+    expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, ...reads, ...reads]);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0]).toMatchObject({
+      method: 'POST',
+      path: root + '/purchase-order/approval-preview',
+      idempotencyKey: undefined,
+      body: { expectedVersion: rfq.version, quotationId: chosen.quotationId, justification },
+    });
+  },
+);
+
+it('offers both links without a picker for exactly two frozen bids', async () => {
+  frozen([first, second]);
+  render(await page());
+  expect(screen.getAllByRole('link', { name: review })).toHaveLength(2);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([first, second])('does not reopen $quotationId after award', async (bid) => {
+  reply({ ...rfq, status: 'AWARDED', version: 5 });
+  const { container } = render(await page(selection(bid)));
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual([root]);
+  expect(container.querySelector('#rfq-ranked-quotation')).toBeNull();
+  expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([first, second])(
+  'stops before preview if the RFQ advances while drafting $quotationId',
+  async (bid) => {
+    frozen();
+    render(await page(selection(bid)));
+    fireEvent.change(screen.getByRole('textbox', { name: draft }), {
+      target: { value: 'تحویل به موقع' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش دلیل' }));
+    reply({ ...rfq, status: 'AWARDED', version: 5 });
+    fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
+    await screen.findByText(/پیش‌نمایش در دسترس نیست/);
+    expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, root]);
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it('withholds the draft and preview from a buyer reader even with an issuer link', async () => {
+  jest.mocked(currentSession).mockResolvedValue({
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+  });
+  frozen([first, second]);
+  const comparison = render(await page());
+  expect(screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: review })).toBeNull();
+  comparison.unmount();
+  frozen([first, second]);
+  const { container } = render(await page(selection(second)));
+  expect(container.textContent).toContain(formatMoney(second.amountMinor));
+  expect(container.textContent).not.toContain(answers[1]);
+  expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('drops the issuer link on an organization switch before reading any ranks or prices', async () => {
+  jest.mocked(currentSession).mockResolvedValue({
+    ...buyer,
+    organizationId: 'ORG-X',
+    accessToken: actingAccessToken('ORG-X', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
+  });
+  reply({ ...rfq, organizationId: 'ORG-X' });
+  const { container } = render(await page(selection(first)));
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual([root]);
+  expect(container.textContent).not.toContain(first.quotationId);
+  expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});

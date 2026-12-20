@@ -470,6 +470,7 @@ async function evaluationView({
                       criteria={rfq.criteria.map(({ code, label }) => ({ code, label }))}
                       finalists={Array.from(comparison.data.values(), (column) => ({
                         quotationId: column.quotationId,
+                        selectionHref: canDraft ? evaluationHref(column.quotationId) : undefined,
                         rank: column.rank,
                         total: column.total.toString(),
                         difference: formatMoney(column.difference),
