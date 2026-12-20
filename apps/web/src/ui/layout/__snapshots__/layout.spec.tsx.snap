@@ -15,22 +15,22 @@ exports[`AppShell the full shell (ltr) 1`] = `
       پرش به محتوای اصلی
     </a>
     <header
-      class="flex items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 sm:gap-4"
+      class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 md:flex-nowrap md:gap-3"
       data-workspace-topbar="true"
     >
       <div
-        class="flex min-w-0 items-center gap-2 sm:gap-3"
+        class="flex shrink-0 items-center gap-2 md:gap-3"
       >
-        <img
-          alt=""
+        <picture
           class="shrink-0"
-          data-nimg="1"
-          decoding="async"
-          height="34"
-          src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2080%2080%22%20fill%3D%22none%22%3E%0A%20%20%3Ctitle%3ERasta%3C%2Ftitle%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22case%22%20x1%3D%2210%22%20y1%3D%220%22%20x2%3D%2277%22%20y2%3D%2280%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20stop-color%3D%22%231B3F46%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230A232E%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22beam%22%3E%3Cstop%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3Cstop%20offset%3D%22.53%22%20stop-color%3D%22%236CF8B9%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3CclipPath%20id%3D%22monogram%22%3E%3Cpath%20clip-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%2F%3E%3C%2FclipPath%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%2280%22%20height%3D%2280%22%20rx%3D%2222%22%20fill%3D%22url(%23case)%22%2F%3E%0A%20%20%3Crect%20x%3D%22.5%22%20y%3D%22.5%22%20width%3D%2279%22%20height%3D%2279%22%20rx%3D%2221.5%22%20stroke%3D%22%23B1EDE1%22%20stroke-opacity%3D%22.25%22%2F%3E%0A%20%20%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%20fill%3D%22%23F4FBFA%22%2F%3E%0A%20%20%3Cg%20clip-path%3D%22url(%23monogram)%22%3E%0A%20%20%20%20%3Crect%20x%3D%22-29%22%20y%3D%2216%22%20width%3D%2227%22%20height%3D%2254%22%20fill%3D%22url(%23beam)%22%20opacity%3D%22.83%22%20transform%3D%22skewX(-15)%22%3E%0A%20%20%20%20%20%20%3Canimate%20attributeName%3D%22x%22%20values%3D%22-29%3B-29%3B102%3B102%22%20keyTimes%3D%220%3B.08%3B.45%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3C%2Frect%3E%0A%20%20%3C%2Fg%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20fill%3D%22%23A5EAD8%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20stroke%3D%22%2370F4BA%22%20opacity%3D%220%22%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22r%22%20values%3D%222.8%3B2.8%3B9%3B9%22%20keyTimes%3D%220%3B.39%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22opacity%22%20values%3D%220%3B0%3B.55%3B0%3B0%22%20keyTimes%3D%220%3B.39%3B.44%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%3C%2Fcircle%3E%0A%3C%2Fsvg%3E"
-          style="color: transparent;"
-          width="34"
-        />
+        >
+          <img
+            alt=""
+            height="34"
+            src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2080%2080%22%20fill%3D%22none%22%3E%0A%20%20%3Ctitle%3ERasta%3C%2Ftitle%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22case%22%20x1%3D%2210%22%20y1%3D%220%22%20x2%3D%2277%22%20y2%3D%2280%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20stop-color%3D%22%231B3F46%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230A232E%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22beam%22%3E%3Cstop%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3Cstop%20offset%3D%22.53%22%20stop-color%3D%22%236CF8B9%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3CclipPath%20id%3D%22monogram%22%3E%3Cpath%20clip-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%2F%3E%3C%2FclipPath%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%2280%22%20height%3D%2280%22%20rx%3D%2222%22%20fill%3D%22url(%23case)%22%2F%3E%0A%20%20%3Crect%20x%3D%22.5%22%20y%3D%22.5%22%20width%3D%2279%22%20height%3D%2279%22%20rx%3D%2221.5%22%20stroke%3D%22%23B1EDE1%22%20stroke-opacity%3D%22.25%22%2F%3E%0A%20%20%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%20fill%3D%22%23F4FBFA%22%2F%3E%0A%20%20%3Cg%20clip-path%3D%22url(%23monogram)%22%3E%0A%20%20%20%20%3Crect%20x%3D%22-29%22%20y%3D%2216%22%20width%3D%2227%22%20height%3D%2254%22%20fill%3D%22url(%23beam)%22%20opacity%3D%22.83%22%20transform%3D%22skewX(-15)%22%3E%0A%20%20%20%20%20%20%3Canimate%20attributeName%3D%22x%22%20values%3D%22-29%3B-29%3B102%3B102%22%20keyTimes%3D%220%3B.08%3B.45%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3C%2Frect%3E%0A%20%20%3C%2Fg%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20fill%3D%22%23A5EAD8%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20stroke%3D%22%2370F4BA%22%20opacity%3D%220%22%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22r%22%20values%3D%222.8%3B2.8%3B9%3B9%22%20keyTimes%3D%220%3B.39%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22opacity%22%20values%3D%220%3B0%3B.55%3B0%3B0%22%20keyTimes%3D%220%3B.39%3B.44%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%3C%2Fcircle%3E%0A%3C%2Fsvg%3E"
+            width="34"
+          />
+        </picture>
         <span
           class="shrink-0 text-base font-bold text-content"
           data-workspace-brand="true"
@@ -39,19 +39,19 @@ exports[`AppShell the full shell (ltr) 1`] = `
         </span>
         <span
           aria-hidden="true"
-          class="text-content-subtle"
+          class="hidden text-content-subtle md:inline"
         >
           /
         </span>
-        <span
-          class="min-w-0 wrap-anywhere text-sm text-content-muted"
-          data-workspace-tenant="true"
-        >
-          دهیاری نمونه
-        </span>
       </div>
+      <span
+        class="order-last min-w-0 basis-full wrap-anywhere text-sm text-content-muted md:order-none md:basis-auto"
+        data-workspace-tenant="true"
+      >
+        دهیاری نمونه
+      </span>
       <div
-        class="flex shrink-0 items-center gap-2"
+        class="ms-auto flex flex-wrap items-center gap-2 md:shrink-0"
       >
         <button
           aria-label="حالت تیره"
@@ -163,22 +163,22 @@ exports[`AppShell the full shell (rtl) 1`] = `
       پرش به محتوای اصلی
     </a>
     <header
-      class="flex items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 sm:gap-4"
+      class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 md:flex-nowrap md:gap-3"
       data-workspace-topbar="true"
     >
       <div
-        class="flex min-w-0 items-center gap-2 sm:gap-3"
+        class="flex shrink-0 items-center gap-2 md:gap-3"
       >
-        <img
-          alt=""
+        <picture
           class="shrink-0"
-          data-nimg="1"
-          decoding="async"
-          height="34"
-          src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2080%2080%22%20fill%3D%22none%22%3E%0A%20%20%3Ctitle%3ERasta%3C%2Ftitle%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22case%22%20x1%3D%2210%22%20y1%3D%220%22%20x2%3D%2277%22%20y2%3D%2280%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20stop-color%3D%22%231B3F46%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230A232E%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22beam%22%3E%3Cstop%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3Cstop%20offset%3D%22.53%22%20stop-color%3D%22%236CF8B9%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3CclipPath%20id%3D%22monogram%22%3E%3Cpath%20clip-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%2F%3E%3C%2FclipPath%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%2280%22%20height%3D%2280%22%20rx%3D%2222%22%20fill%3D%22url(%23case)%22%2F%3E%0A%20%20%3Crect%20x%3D%22.5%22%20y%3D%22.5%22%20width%3D%2279%22%20height%3D%2279%22%20rx%3D%2221.5%22%20stroke%3D%22%23B1EDE1%22%20stroke-opacity%3D%22.25%22%2F%3E%0A%20%20%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%20fill%3D%22%23F4FBFA%22%2F%3E%0A%20%20%3Cg%20clip-path%3D%22url(%23monogram)%22%3E%0A%20%20%20%20%3Crect%20x%3D%22-29%22%20y%3D%2216%22%20width%3D%2227%22%20height%3D%2254%22%20fill%3D%22url(%23beam)%22%20opacity%3D%22.83%22%20transform%3D%22skewX(-15)%22%3E%0A%20%20%20%20%20%20%3Canimate%20attributeName%3D%22x%22%20values%3D%22-29%3B-29%3B102%3B102%22%20keyTimes%3D%220%3B.08%3B.45%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3C%2Frect%3E%0A%20%20%3C%2Fg%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20fill%3D%22%23A5EAD8%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20stroke%3D%22%2370F4BA%22%20opacity%3D%220%22%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22r%22%20values%3D%222.8%3B2.8%3B9%3B9%22%20keyTimes%3D%220%3B.39%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22opacity%22%20values%3D%220%3B0%3B.55%3B0%3B0%22%20keyTimes%3D%220%3B.39%3B.44%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%3C%2Fcircle%3E%0A%3C%2Fsvg%3E"
-          style="color: transparent;"
-          width="34"
-        />
+        >
+          <img
+            alt=""
+            height="34"
+            src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2080%2080%22%20fill%3D%22none%22%3E%0A%20%20%3Ctitle%3ERasta%3C%2Ftitle%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22case%22%20x1%3D%2210%22%20y1%3D%220%22%20x2%3D%2277%22%20y2%3D%2280%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20stop-color%3D%22%231B3F46%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230A232E%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22beam%22%3E%3Cstop%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3Cstop%20offset%3D%22.53%22%20stop-color%3D%22%236CF8B9%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2352E8A8%22%20stop-opacity%3D%220%22%2F%3E%3C%2FlinearGradient%3E%0A%20%20%20%20%3CclipPath%20id%3D%22monogram%22%3E%3Cpath%20clip-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%2F%3E%3C%2FclipPath%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%2280%22%20height%3D%2280%22%20rx%3D%2222%22%20fill%3D%22url(%23case)%22%2F%3E%0A%20%20%3Crect%20x%3D%22.5%22%20y%3D%22.5%22%20width%3D%2279%22%20height%3D%2279%22%20rx%3D%2221.5%22%20stroke%3D%22%23B1EDE1%22%20stroke-opacity%3D%22.25%22%2F%3E%0A%20%20%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M20%2059V21h21c10.5%200%2017%205.7%2017%2014.2%200%206.3-3.3%2010.8-8.4%2013.1L61%2059H48L36%2047h-5v12H20Zm11-29v8h9.6c4.2%200%206-1.6%206-4s-1.8-4-6-4H31Z%22%20fill%3D%22%23F4FBFA%22%2F%3E%0A%20%20%3Cg%20clip-path%3D%22url(%23monogram)%22%3E%0A%20%20%20%20%3Crect%20x%3D%22-29%22%20y%3D%2216%22%20width%3D%2227%22%20height%3D%2254%22%20fill%3D%22url(%23beam)%22%20opacity%3D%22.83%22%20transform%3D%22skewX(-15)%22%3E%0A%20%20%20%20%20%20%3Canimate%20attributeName%3D%22x%22%20values%3D%22-29%3B-29%3B102%3B102%22%20keyTimes%3D%220%3B.08%3B.45%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3C%2Frect%3E%0A%20%20%3C%2Fg%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20fill%3D%22%23A5EAD8%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2260%22%20cy%3D%2220%22%20r%3D%222.8%22%20stroke%3D%22%2370F4BA%22%20opacity%3D%220%22%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22r%22%20values%3D%222.8%3B2.8%3B9%3B9%22%20keyTimes%3D%220%3B.39%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%20%20%3Canimate%20attributeName%3D%22opacity%22%20values%3D%220%3B0%3B.55%3B0%3B0%22%20keyTimes%3D%220%3B.39%3B.44%3B.64%3B1%22%20dur%3D%225s%22%20repeatCount%3D%22indefinite%22%2F%3E%0A%20%20%3C%2Fcircle%3E%0A%3C%2Fsvg%3E"
+            width="34"
+          />
+        </picture>
         <span
           class="shrink-0 text-base font-bold text-content"
           data-workspace-brand="true"
@@ -187,19 +187,19 @@ exports[`AppShell the full shell (rtl) 1`] = `
         </span>
         <span
           aria-hidden="true"
-          class="text-content-subtle"
+          class="hidden text-content-subtle md:inline"
         >
           /
         </span>
-        <span
-          class="min-w-0 wrap-anywhere text-sm text-content-muted"
-          data-workspace-tenant="true"
-        >
-          دهیاری نمونه
-        </span>
       </div>
+      <span
+        class="order-last min-w-0 basis-full wrap-anywhere text-sm text-content-muted md:order-none md:basis-auto"
+        data-workspace-tenant="true"
+      >
+        دهیاری نمونه
+      </span>
       <div
-        class="flex shrink-0 items-center gap-2"
+        class="ms-auto flex flex-wrap items-center gap-2 md:shrink-0"
       >
         <button
           aria-label="حالت تیره"

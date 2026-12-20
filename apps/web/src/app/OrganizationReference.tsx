@@ -7,8 +7,10 @@ export function OrganizationReference({ id }: { readonly id: string }) {
   if (!GENERATED_ORGANIZATION_ID.test(id)) return <Identifier>{id}</Identifier>;
 
   return (
-    <bdi dir="ltr" className="font-mono text-sm" title={id}>
-      <span aria-hidden="true">…{id.slice(-8)}</span>
+    <bdi dir="ltr" className="text-sm" title={id}>
+      <span aria-hidden="true">
+        …<Identifier>{id.slice(-8)}</Identifier>
+      </span>
       <span className="sr-only">{id}</span>
     </bdi>
   );
