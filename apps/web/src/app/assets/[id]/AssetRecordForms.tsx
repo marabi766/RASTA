@@ -1,8 +1,22 @@
 'use client';
 
-import { useActionState, type ReactNode } from 'react';
+import { useActionState, useState, type ReactNode } from 'react';
 
-import { Alert, Button, Field, controlClassName, JalaliDateInput } from '@/ui';
+import {
+  Alert,
+  Button,
+  Field,
+  Identifier,
+  IsolatedText,
+  controlClassName,
+  JalaliDateInput,
+} from '@/ui';
+import {
+  formatJalaliDateLong,
+  normalizePersianLetters,
+  normalizePersianText,
+  toLatinDigits,
+} from '@/lib/format';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import {
@@ -132,13 +146,45 @@ function Disclosure({
 // Record a policy
 // ---------------------------------------------------------------------------
 
-export function RecordPolicyForm(identity: RecordIdentity) {
+type PolicyKey = Pick<RecordPolicyFormValues, 'policyNumber' | 'insurerName'>;
+type ExistingPolicy = PolicyKey &
+  Pick<RecordPolicyFormValues, 'coverage' | 'validFrom' | 'validTo'>;
+
+interface PolicyFormProps extends RecordIdentity {
+  readonly policies?: readonly ExistingPolicy[];
+}
+
+// Mirror canonicalAssetIdentifier without importing server code. Case, punctuation
+// and ZWNJ are significant. Only the insurer passes through displayText first.
+function canonicalIdentifier(value: string): string {
+  return toLatinDigits(normalizePersianLetters(value.normalize('NFKC')))
+    .replace(/ـ/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchingPolicy(
+  draft: PolicyKey,
+  policies: readonly ExistingPolicy[],
+): ExistingPolicy | undefined {
+  if (!draft.policyNumber || !draft.insurerName) return undefined;
+  const number = canonicalIdentifier(draft.policyNumber);
+  const insurer = canonicalIdentifier(normalizePersianText(draft.insurerName));
+  if (!number || !insurer) return undefined;
+  return policies.find(
+    (policy) =>
+      canonicalIdentifier(policy.policyNumber) === number &&
+      canonicalIdentifier(policy.insurerName) === insurer,
+  );
+}
+
+export function RecordPolicyForm(identity: PolicyFormProps): ReactNode {
   // A new render may mint another submission id. Only changing the asset or
   // login should discard the local action state.
   return <PolicyForm key={`${identity.assetId}:${identity.csrfToken}`} {...identity} />;
 }
 
-function PolicyForm(identity: RecordIdentity) {
+function PolicyForm(identity: PolicyFormProps): ReactNode {
   const [state, action, pending] = useActionState<
     RecordFormState<RecordPolicyFormValues, RecordPolicyField>,
     FormData
@@ -149,6 +195,12 @@ function PolicyForm(identity: RecordIdentity) {
     (state.kind === 'INVALID' || retry ? state.values : null) ?? EMPTY_RECORD_POLICY_FORM;
   const missingRequest = retry && (!state.submissionId || !state.values);
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+  // A new action result owns the fields again. Never use an edit to reconstruct a retry.
+  const [edit, setEdit] = useState<{ source: typeof state; fields: PolicyKey }>();
+  const { policyNumber, insurerName } = edit?.source === state ? edit.fields : values;
+  const match = retry
+    ? undefined
+    : matchingPolicy({ policyNumber, insurerName }, identity.policies ?? []);
 
   return (
     <Disclosure summary="ثبت بیمه‌نامه…" open={state.kind !== 'IDLE'}>
@@ -187,7 +239,13 @@ function PolicyForm(identity: RecordIdentity) {
                 name="policyNumber"
                 type="text"
                 dir="ltr"
-                defaultValue={values.policyNumber}
+                value={policyNumber}
+                onChange={(event) =>
+                  setEdit({
+                    source: state,
+                    fields: { policyNumber: event.currentTarget.value, insurerName },
+                  })
+                }
                 maxLength={64}
                 autoComplete="off"
                 className={controlClassName}
@@ -200,13 +258,31 @@ function PolicyForm(identity: RecordIdentity) {
                 {...control}
                 name="insurerName"
                 type="text"
-                defaultValue={values.insurerName}
+                value={insurerName}
+                onChange={(event) =>
+                  setEdit({
+                    source: state,
+                    fields: { policyNumber, insurerName: event.currentTarget.value },
+                  })
+                }
                 maxLength={200}
                 autoComplete="off"
                 className={controlClassName}
               />
             )}
           </Field>
+          {match && (
+            <Alert tone="warning" className="sm:col-span-2 [overflow-wrap:anywhere]">
+              بیمه‌نامه‌ای با همین شماره و شرکت بیمه برای این دارایی ثبت شده است. پیش از ثبت، این
+              سابقه را بررسی کنید.
+              <p>
+                <IsolatedText>{match.insurerName}</IsolatedText>، شمارهٔ{' '}
+                <Identifier>{match.policyNumber}</Identifier>، {policyCoverageLabel(match.coverage)}
+                ، از {formatJalaliDateLong(match.validFrom)} تا{' '}
+                {formatJalaliDateLong(match.validTo)}
+              </p>
+            </Alert>
+          )}
           <Field label="نوع پوشش" required error={errors.coverage}>
             {(control) => (
               <select

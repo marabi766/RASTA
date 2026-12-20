@@ -1,10 +1,11 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { POLICY_COVERAGES } from '@/lib/asset-record-fields';
 
 import { RecordInspectionForm, RecordPolicyForm } from './AssetRecordForms';
+import { submitRecordPolicy } from './record-actions';
 import type { RecordFormState } from './record-form-state';
 
 /**
@@ -179,6 +180,80 @@ describe.each(FORMS)('$name', (form) => {
 });
 
 describe('the policy form', () => {
+  const policy = {
+    policyNumber: 'POL-1405-77',
+    insurerName: 'بیمه ایران',
+    coverage: 'THIRD_PARTY',
+    validFrom: '2026-10-01T00:00:00.000Z',
+    validTo: '2027-10-01T00:00:00.000Z',
+  };
+
+  function enterKey(container: HTMLElement, number: string, insurer: string): void {
+    fireEvent.change(container.querySelector('input[name="policyNumber"]')!, {
+      target: { value: number },
+    });
+    fireEvent.change(container.querySelector('input[name="insurerName"]')!, {
+      target: { value: insurer },
+    });
+  }
+
+  it('identifies a normalized match without submitting, rewriting or blocking the draft', () => {
+    const { container } = render(<RecordPolicyForm {...IDENTITY} policies={[policy]} />);
+    fireEvent.click(screen.getByText('ثبت بیمه‌نامه…'));
+    const form = container.querySelector('form')!;
+    const submitted = jest.fn();
+    form.addEventListener('submit', submitted);
+    const number = '  ＰOL-۱۴٠٥-۷۷  ';
+    const insurer = ' بيـمه   ايران ';
+    enterKey(container, number, insurer);
+
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent('با همین شماره و شرکت بیمه');
+    expect(warning).toHaveTextContent(policy.policyNumber);
+    expect(warning).toHaveTextContent(policy.insurerName);
+    expect(warning).toHaveTextContent('شخص ثالث');
+    expect(warning).toHaveTextContent(/۱۴۰۵.*۱۴۰۶/);
+    expect(screen.getByRole('button', { name: 'ثبت بیمه‌نامه' })).toBeEnabled();
+    const draft = new FormData(form);
+    expect(draft.getAll('policyNumber')).toEqual([number]);
+    expect(draft.getAll('insurerName')).toEqual([insurer]);
+    expect(draft.getAll(SUBMISSION_FIELD)).toEqual([SUBMISSION]);
+    expect(submitted).not.toHaveBeenCalled();
+    expect(submitRecordPolicy).not.toHaveBeenCalled();
+  });
+
+  it('requires both identifiers on one record and clears the warning as the draft changes', () => {
+    const other = { ...policy, insurerName: 'بیمه آسیا', policyNumber: 'POL-1405-78' };
+    const { container } = render(<RecordPolicyForm {...IDENTITY} policies={[other, policy]} />);
+    enterKey(container, policy.policyNumber, other.insurerName);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    enterKey(container, policy.policyNumber, policy.insurerName);
+    expect(screen.getByRole('alert')).toHaveTextContent(policy.insurerName);
+    for (const number of ['pol-1405-77', 'POL140577', 'POL‌-1405-77', '']) {
+      enterKey(container, number, policy.insurerName);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    }
+  });
+
+  it.each([{ assetId: 'AST_01J00000000000000000000001' }, { csrfToken: 'another-session' }])(
+    'drops the draft on an identity switch %o and uses only current history',
+    (change) => {
+      const { container, rerender } = render(
+        <RecordPolicyForm {...IDENTITY} policies={[policy]} />,
+      );
+      enterKey(container, policy.policyNumber, policy.insurerName);
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      rerender(<RecordPolicyForm {...IDENTITY} {...change} policies={[policy]} />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(container.querySelector('input[name="policyNumber"]')).toHaveValue('');
+      expect(container.querySelector('input[name="insurerName"]')).toHaveValue('');
+      enterKey(container, policy.policyNumber, policy.insurerName);
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      rerender(<RecordPolicyForm {...IDENTITY} {...change} policies={[]} />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    },
+  );
+
   it('replays the exact policy after a lost reply even when the page supplies a fresh key', () => {
     const values = {
       policyNumber: 'POL-1405-77',
@@ -189,10 +264,19 @@ describe('the policy form', () => {
       validFrom: '2026-10-01',
       validTo: '2027-10-01',
     };
-    const { container, rerender } = render(<RecordPolicyForm {...IDENTITY} />);
+    const { container, rerender } = render(<RecordPolicyForm {...IDENTITY} policies={[policy]} />);
+    enterKey(container, 'POL-۱۴۰۵-۷۷', policy.insurerName);
+    expect(screen.getByRole('alert')).toHaveTextContent('با همین شماره');
     setState({ kind: 'UNCONFIRMED', correlationId: 'corr-lost', submissionId: SUBMISSION, values });
-    rerender(<RecordPolicyForm {...IDENTITY} submissionId="sub_BBBBBBBBBBBBBBBBBBBB" />);
+    rerender(
+      <RecordPolicyForm
+        {...IDENTITY}
+        policies={[policy]}
+        submissionId="sub_BBBBBBBBBBBBBBBBBBBB"
+      />,
+    );
 
+    expect(screen.queryByText(/با همین شماره/)).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('corr-lost');
     expect(screen.getByRole('alert')).toHaveTextContent('در زبانه‌ای دیگر');
     expect(screen.getByRole('alert')).not.toHaveTextContent('صفحه را تازه کنید');
