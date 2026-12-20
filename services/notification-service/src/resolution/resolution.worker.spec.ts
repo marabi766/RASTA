@@ -201,41 +201,50 @@ describe('ResolutionWorker', () => {
     ).toBe(before + 2);
   });
 
-  it('dispatches claims only for current tenant reviewers without retaining addresses', async () => {
-    const repo = fakeRepository([
-      intent({
-        sourceEventName: 'INSURANCE_CLAIM_OPENED',
-        ruleKey: 'insurance.claim-opened',
-        templateKey: 'insurance.claim-opened.in-app',
-        subjectType: 'InsuranceClaim',
-        contextData: { assetId: 'AST-SEED-1' },
-      }),
-    ]);
-    const recipients = port(async () => ({
-      recipients: [
-        { userId: 'USR_A', role: 'UNION_ADMIN', email: 'local@example.test' },
-        { userId: 'USR_B', role: 'DRIVER', email: null },
-      ],
-      truncated: false,
-    }));
-    const worker = new ResolutionWorker(repo.repository, recipients, options, silent());
-    await expect(worker.tick()).resolves.toBe(1);
-    expect(recipients.queries).toMatchObject([
-      {
-        organizationId: 'ORG_A',
-        fresh: true,
-        roles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
-      },
-    ]);
-    expect(repo.dispatched).toMatchObject([
-      {
-        recipients: [{ userId: 'USR_A', role: 'UNION_ADMIN', email: null }],
-        emailTemplate: null,
-        rule: { requiresScopedOptIn: true },
-        rendered: { actionPath: '/assets/AST-SEED-1#insurance-claims' },
-      },
-    ]);
-  });
+  it.each([
+    ['INSURANCE_CLAIM_OPENED', 'insurance.claim-opened'],
+    ['INSURANCE_CLAIM_DECIDED', 'insurance.claim-decided'],
+  ])(
+    'dispatches %s only for current tenant reviewers without retaining addresses',
+    async (sourceEventName, ruleKey) => {
+      const repo = fakeRepository([
+        intent({
+          sourceEventName,
+          ruleKey,
+          templateKey: ruleKey + '.in-app',
+          subjectType: 'InsuranceClaim',
+          contextData: {
+            assetId: 'AST-SEED-1',
+            ...(sourceEventName === 'INSURANCE_CLAIM_DECIDED' ? { decision: 'REJECTED' } : {}),
+          },
+        }),
+      ]);
+      const recipients = port(async () => ({
+        recipients: [
+          { userId: 'USR_A', role: 'UNION_ADMIN', email: 'local@example.test' },
+          { userId: 'USR_B', role: 'DRIVER', email: null },
+        ],
+        truncated: false,
+      }));
+      const worker = new ResolutionWorker(repo.repository, recipients, options, silent());
+      await expect(worker.tick()).resolves.toBe(1);
+      expect(recipients.queries).toMatchObject([
+        {
+          organizationId: 'ORG_A',
+          fresh: true,
+          roles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+        },
+      ]);
+      expect(repo.dispatched).toMatchObject([
+        {
+          recipients: [{ userId: 'USR_A', role: 'UNION_ADMIN', email: null }],
+          emailTemplate: null,
+          rule: { requiresScopedOptIn: true },
+          rendered: { actionPath: '/assets/AST-SEED-1#insurance-claims' },
+        },
+      ]);
+    },
+  );
 
   it('resolves expired policies only for the owning tenant and dispatches without email', async () => {
     const repo = fakeRepository([

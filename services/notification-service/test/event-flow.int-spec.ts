@@ -13,7 +13,7 @@ import { InAppRepository } from '../src/api/in-app.repository';
 import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
-import { insuranceClaimOpened } from './insurance-claim-opened';
+import { insuranceClaimDecided, insuranceClaimOpened } from './insurance-claim-opened';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
@@ -603,13 +603,17 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
-  it(
-    'delivers one private claim review link per opted-in tenant reviewer across broker replays',
-    async () => {
+  it.each(['OPENED', 'APPROVED', 'REJECTED'] as const)(
+    'delivers one private %s claim notice per opted-in tenant reviewer across broker replays',
+    async (outcome) => {
       const organizationId = 'ORG_' + ulid();
       const foreign = 'ORG_' + ulid();
       organizations.push(organizationId, foreign);
-      const event = insuranceClaimOpened(organizationId);
+      const event =
+        outcome === 'OPENED'
+          ? insuranceClaimOpened(organizationId)
+          : insuranceClaimDecided(organizationId, outcome);
+      const ruleKey = outcome === 'OPENED' ? 'insurance.claim-opened' : 'insurance.claim-decided';
       const manager = newUserId();
       const admin = newUserId();
       const muted = newUserId();
@@ -630,7 +634,7 @@ describeWithKafka('event flow over Kafka', () => {
             organizationId: userId === unsubscribed ? foreign : organizationId,
             userId,
             scope: userId === admin ? ('CATEGORY' as const) : ('RULE' as const),
-            scopeKey: userId === admin ? 'CLAIMS' : 'insurance.claim-opened',
+            scopeKey: userId === admin ? 'CLAIMS' : ruleKey,
             channel: 'IN_APP' as const,
             enabled: userId !== muted,
             updatedBy: userId,
@@ -643,7 +647,10 @@ describeWithKafka('event flow over Kafka', () => {
       await publish(INSURANCE_TOPIC, {
         ...event,
         eventId: ulid(),
-        payload: { ...event.payload, claimedAmountMinor: 123 },
+        payload: {
+          ...event.payload,
+          [outcome === 'OPENED' ? 'claimedAmountMinor' : 'approvedAmountMinor']: 123,
+        },
       });
       await publish(INSURANCE_TOPIC, event);
       await waitFor(
@@ -658,7 +665,10 @@ describeWithKafka('event flow over Kafka', () => {
 
       const rows = await rowsFor(w.prisma, organizationId);
       expect(rows.intents).toMatchObject([{ sourceEventId: event.eventId, status: 'DISPATCHED' }]);
-      expect(rows.intents[0]?.contextData).toEqual({ assetId: event.payload.assetId });
+      expect(rows.intents[0]?.contextData).toEqual({
+        assetId: event.payload.assetId,
+        ...(outcome === 'OPENED' ? {} : { decision: outcome }),
+      });
       expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
       expect(rows.resolutions.every((row) => row.emailSnapshot === null)).toBe(true);
       expect(rows.inApp).toHaveLength(2);
@@ -676,7 +686,14 @@ describeWithKafka('event flow over Kafka', () => {
           [manager, admin].includes(userId)
             ? [
                 {
-                  ruleKey: 'insurance.claim-opened',
+                  ruleKey,
+                  body: expect.stringContaining(
+                    {
+                      OPENED: 'پروندهٔ تازه',
+                      APPROVED: 'تأیید شد',
+                      REJECTED: 'رد شد',
+                    }[outcome],
+                  ),
                   subjectId: event.aggregateId,
                   actionPath: `/assets/${event.payload.assetId}#insurance-claims`,
                 },
@@ -685,7 +702,13 @@ describeWithKafka('event flow over Kafka', () => {
         );
         expectNotDisclosed(
           page,
-          [String(event.payload.claimedAmountMinor), String(event.payload.policyId)],
+          [
+            event.payload.claimedAmountMinor,
+            event.payload.approvedAmountMinor,
+            event.payload.policyId,
+            event.payload.notes,
+            event.payload.decidedBy,
+          ].filter((field): field is string => typeof field === 'string'),
           { input: event.payload },
         );
       }
