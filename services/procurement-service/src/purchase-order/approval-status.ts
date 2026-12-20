@@ -10,6 +10,14 @@ import type { requestBuyerApproval } from './selection-command';
 // Policy thresholds can leave gaps in the original ordinals (ADR-070 §6).
 const MAX_STEPS = 20;
 const stepOrder = z.int().positive().max(MAX_STEPS);
+const terms = approvalPreviewSchema
+  .omit({ steps: true })
+  .refine(
+    ({ unitPriceMinor, quantity, amountMinor }) =>
+      /^[1-9]\d*$/.test(unitPriceMinor) &&
+      (BigInt(unitPriceMinor) * BigInt(quantity)).toString() === amountMinor,
+  )
+  .nullable();
 const steps = z
   .array(approvalPreviewSchema.shape.steps.element.extend({ stepOrder }))
   .min(1)
@@ -17,7 +25,7 @@ const steps = z
   .refine((chain) => chain.every((step, i) => step.stepOrder > (chain[i - 1]?.stepOrder ?? 0)));
 const statusSchema = z.union([
   z
-    .strictObject({ status: z.literal('PENDING'), currentStepOrder: stepOrder, steps })
+    .strictObject({ status: z.literal('PENDING'), currentStepOrder: stepOrder, steps, terms })
     .refine(({ currentStepOrder, steps: chain }) =>
       chain.some((item) => item.stepOrder === currentStepOrder),
     ),
@@ -25,6 +33,7 @@ const statusSchema = z.union([
     status: z.enum(['APPROVED', 'REJECTED']),
     currentStepOrder: z.literal(null),
     steps,
+    terms,
   }),
 ]);
 
@@ -66,6 +75,10 @@ async function readStatuses(
   const roles = live.memberships.find((m) => m.organizationId === organizationId)?.roles ?? [];
   access.assertRfqBuyerRole({ organizationId, roles }, 'read');
   if (roles.includes('UNION_ADMIN')) throw hidden();
+  // Reading progress alone does not grant access to opened quotation prices.
+  const canReadTerms = [getContext().roles, roles].every((grants) =>
+    env.PROCUREMENT_RFQ_OPEN_ROLES.some((role) => grants.includes(role)),
+  );
   const organizations = [
     ...new Set([...getContext().organizationIds, ...live.memberships.map((m) => m.organizationId)]),
   ];
@@ -74,6 +87,15 @@ async function readStatuses(
   // Read the conflict and request in one snapshot, including withdrawn quotations.
   const rows = await prisma.client.$queryRaw<unknown[]>`
     SELECT a.status, a.current_step_order AS "currentStepOrder",
+      CASE WHEN ${canReadTerms}::boolean AND a.id IS NOT NULL AND r.status = 'EVALUATED'
+        AND a.terms->'quantity' = to_jsonb(r.total_quantity)
+      THEN jsonb_build_object(
+        'rfqId', a.terms->'rfqId', 'rfqVersion', a.terms->'rfqVersion',
+        'quotationId', a.terms->'quotationId', 'revision', a.terms->'revision',
+        'supplierOrganizationId', a.terms->'supplierOrganizationId',
+        'quantity', a.terms->'quantity', 'unitPriceMinor', a.terms->'unitPriceMinor',
+        'amountMinor', a.terms->'amountMinor')
+      END AS terms,
       (SELECT jsonb_agg(jsonb_build_object(
         'stepOrder', step->'stepOrder', 'authorityOrganizationId', step->'authorityOrganizationId',
         'role', step->'role', 'label', step->'label') ORDER BY s.ordinal)
@@ -92,10 +114,25 @@ async function readStatuses(
 
   const result = approvalStatusesSchema.safeParse({ items: rows });
   if (!result.success) throw RastaError.internal('Invalid purchase order approval status');
+  for (const item of result.data.items) {
+    if (item.terms === null) continue;
+    if (
+      !canReadTerms ||
+      item.terms.rfqId !== rfqId ||
+      item.terms.supplierOrganizationId === organizationId ||
+      organizations.includes(item.terms.supplierOrganizationId)
+    )
+      throw hidden();
+  }
   return result.data;
 }
 
-const emptyJoin = z.strictObject({ status: z.null(), currentStepOrder: z.null(), steps: z.null() });
+const emptyJoin = z.strictObject({
+  status: z.null(),
+  currentStepOrder: z.null(),
+  steps: z.null(),
+  terms: z.null(),
+});
 
 export async function listBuyerApprovals(
   deps: ApprovalStatusDependencies,

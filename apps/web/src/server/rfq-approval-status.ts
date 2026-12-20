@@ -1,4 +1,9 @@
-import { organizationIdSchema, plainText } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  organizationIdSchema,
+  plainText,
+  quotationSubmittedPayloadSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { ROLE_LABELS } from '@/lib/organization-fields';
 import type { ReadResult } from './assets';
@@ -12,6 +17,23 @@ import { tenantCredential } from './session-organization';
 
 const MAX_STEPS = 20;
 const MAX_LABEL_LENGTH = 200;
+const terms = z
+  .strictObject({
+    rfqId: quotationSubmittedPayloadSchema.shape.rfqId,
+    rfqVersion: z.int().positive(),
+    quotationId: quotationSubmittedPayloadSchema.shape.quotationId,
+    revision: z.int().positive(),
+    supplierOrganizationId: organizationIdSchema,
+    quantity: z.int().positive(),
+    unitPriceMinor: amountMinorSchema,
+    amountMinor: amountMinorSchema,
+  })
+  .refine(
+    ({ unitPriceMinor, quantity, amountMinor }) =>
+      /^[1-9]\d*$/.test(unitPriceMinor) &&
+      (BigInt(unitPriceMinor) * BigInt(quantity)).toString() === amountMinor,
+  )
+  .nullable();
 const step = z.strictObject({
   stepOrder: z.int().positive().max(MAX_STEPS),
   authorityOrganizationId: organizationIdSchema,
@@ -31,7 +53,12 @@ const steps = z
   .refine((chain) => chain.every((item, i) => item.stepOrder > (chain[i - 1]?.stepOrder ?? 0)));
 const approval = z.union([
   z
-    .strictObject({ status: z.literal('PENDING'), currentStepOrder: step.shape.stepOrder, steps })
+    .strictObject({
+      status: z.literal('PENDING'),
+      currentStepOrder: step.shape.stepOrder,
+      steps,
+      terms,
+    })
     .refine(({ currentStepOrder, steps: chain }) =>
       chain.some((item) => item.stepOrder === currentStepOrder),
     ),
@@ -39,6 +66,7 @@ const approval = z.union([
     status: z.enum(['APPROVED', 'REJECTED']),
     currentStepOrder: z.literal(null),
     steps,
+    terms,
   }),
 ]);
 const approvals = z.strictObject({ items: z.array(approval) });
@@ -64,7 +92,17 @@ export async function fetchRfqApprovalStatus(
       credential: tenantCredential(session),
     });
     const parsed = approvals.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    if (
+      !parsed.success ||
+      parsed.data.items.some(
+        ({ terms: snapshot }) =>
+          snapshot !== null &&
+          (snapshot.rfqId !== rfq.id ||
+            snapshot.supplierOrganizationId === rfq.organizationId ||
+            snapshot.quantity !== rfq.totalQuantity),
+      )
+    )
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;

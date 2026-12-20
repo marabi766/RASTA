@@ -107,7 +107,17 @@ function reply(data: unknown): void {
 
 const endpoint = root + '/purchase-order-approvals';
 const later = { ...step, stepOrder: 4, label: 'بررسی نهایی', role: 'PROCUREMENT_USER' };
-const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later] };
+const terms = {
+  rfqId: rfq.id,
+  rfqVersion: rfq.version,
+  quotationId: 'QOT_01J00000000000000000000001',
+  revision: 2,
+  supplierOrganizationId: 'ORG-B',
+  quantity: rfq.totalQuantity,
+  unitPriceMinor: '9007199254740993',
+  amountMinor: '27021597764222979',
+};
+const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later], terms: null };
 const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
 const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
 
@@ -145,9 +155,7 @@ it('keeps the unregistered GET out of buyer links, deep links and direct reads',
 });
 
 function selectedBid(): string {
-  const quotationId = 'QOT_01J00000000000000000000001';
-  const supplierOrganizationId = 'ORG-B';
-  const unitPriceMinor = '9007199254740993';
+  const { quotationId, supplierOrganizationId, unitPriceMinor } = terms;
   reply(rfq);
   reply({
     rfqId: rfq.id,
@@ -174,14 +182,7 @@ function selectedBid(): string {
     kind: 'PREVIEW',
     confirmation: 'signed-review',
     data: {
-      rfqId: rfq.id,
-      rfqVersion: rfq.version,
-      quotationId,
-      revision: 2,
-      supplierOrganizationId,
-      quantity: 3,
-      unitPriceMinor,
-      amountMinor: '27021597764222979',
+      ...terms,
       steps: [step],
     },
   });
@@ -274,6 +275,8 @@ it('opens a context-bound panel for a buyer reader without reading bids or renum
   expect(next).toHaveTextContent('در نوبت');
   expect(next).not.toHaveAttribute('aria-current');
   expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
+  expect(view.container).toHaveTextContent('شرایط مالی این درخواست برای شما قابل نمایش نیست.');
+  expect(view.container).not.toHaveTextContent(terms.quotationId);
   expect(screen.getByText(/تأیید درخواست به معنای صدور سفارش خرید نیست/)).toBeInTheDocument();
 });
 
@@ -285,7 +288,7 @@ it.each(['APPROVED', 'REJECTED'])(
       { ...later, stepOrder: 3 },
     ];
     reply(rfq);
-    reply({ items: [{ status: 'PENDING', currentStepOrder: 1, steps }] });
+    reply({ items: [{ status: 'PENDING', currentStepOrder: 1, steps, terms }] });
     const view = render(await page());
     const first = () => screen.getByText(step.label).closest('li');
     const last = () => screen.getByText(later.label).closest('li');
@@ -293,7 +296,7 @@ it.each(['APPROVED', 'REJECTED'])(
     expect(last()).toHaveTextContent('در نوبت');
 
     reply(rfq);
-    reply({ items: [{ status: 'PENDING', currentStepOrder: 3, steps }] });
+    reply({ items: [{ status: 'PENDING', currentStepOrder: 3, steps, terms }] });
     view.rerender(await page());
     expect(first()).toHaveTextContent('تأیید شد');
     expect(first()).not.toHaveAttribute('aria-current');
@@ -302,10 +305,11 @@ it.each(['APPROVED', 'REJECTED'])(
     expect(last()).toHaveTextContent('در انتظار بررسی');
 
     reply(rfq);
-    reply({ items: [{ status, currentStepOrder: null, steps }] });
+    reply({ items: [{ status, currentStepOrder: null, steps, terms }] });
     view.rerender(await page());
     expect(view.container.querySelector('[aria-current="step"]')).toBeNull();
-    expect(view.container).not.toHaveTextContent(/در نوبت|در انتظار بررسی|صادر شد|ریال/);
+    expect(view.container).not.toHaveTextContent(/در نوبت|در انتظار بررسی|صادر شد/);
+    expect(view.container).toHaveTextContent('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
     expect(screen.getByText(/تأیید درخواست به معنای صدور سفارش خرید نیست/)).toBeInTheDocument();
     if (status === 'APPROVED') {
       expect(screen.getByText('درخواست تأیید شد.')).toBeInTheDocument();
@@ -334,6 +338,36 @@ it('distinguishes completed, current and remaining steps in a single request', a
   expect(screen.getByText(step.label).closest('li')).toHaveTextContent('تأیید شد');
   expect(screen.getByText(later.label).closest('li')).toHaveAttribute('aria-current', 'step');
   expect(screen.getByText(last.label).closest('li')).toHaveTextContent('در نوبت');
+});
+
+it('reloads a rejected round alongside a changed quotation without repricing it', async () => {
+  const rejected = { ...pending, status: 'REJECTED', currentStepOrder: null, terms };
+  reply(rfq);
+  reply({ items: [rejected] });
+  const view = render(await page());
+  const original = () => screen.getByRole('heading', { name: 'درخواست ۱' }).parentElement;
+  expect(original()).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+
+  const revised = { ...terms, revision: 3, unitPriceMinor: '1200', amountMinor: '3600' };
+  reply(rfq);
+  reply({ items: [{ ...pending, terms: revised }, rejected] });
+  view.rerender(await page());
+  const latest = screen.getByRole('heading', { name: 'درخواست ۲' }).parentElement;
+  expect(latest).toHaveTextContent('۱٬۲۰۰ ریال');
+  expect(latest).toHaveTextContent('۳٬۶۰۰ ریال');
+  expect(latest).toHaveTextContent('در انتظار بررسی');
+  expect(latest).not.toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+  expect(original()).toHaveTextContent('درخواست رد شد.');
+  expect(original()).toHaveTextContent(terms.quotationId);
+  expect(original()).toHaveTextContent(terms.supplierOrganizationId);
+  expect(original()).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+  expect(original()).not.toHaveTextContent('۳٬۶۰۰ ریال');
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    root,
+    endpoint,
+    root,
+    endpoint,
+  ]);
 });
 
 it('shows each pending request independently', async () => {
@@ -368,6 +402,12 @@ it.each([
   ['missing terminal cursor', { status: 'APPROVED', currentStepOrder: undefined }],
   ['unknown outcome', { status: 'UNKNOWN', currentStepOrder: null }],
   ['foreign request', { organizationId: 'ORG-B', status: 'APPROVED', currentStepOrder: null }],
+  ['foreign snapshot', { terms: { ...terms, rfqId: 'RFQ_01J00000000000000000000001' } }],
+  ['self supplier', { terms: { ...terms, supplierOrganizationId: rfq.organizationId } }],
+  ['private rationale', { terms: { ...terms, justification: 'QOT_PRIVATE' } }],
+  ['invalid price', { terms: { ...terms, unitPriceMinor: '1.5' } }],
+  ['inconsistent total', { terms: { ...terms, amountMinor: '27021597764222978' } }],
+  ['wrong quantity', { terms: { ...terms, quantity: 1, amountMinor: terms.unitPriceMinor } }],
   ['supplier data', { supplierOrganizationId: 'ORG-SUPPLIER', quotationId: 'QOT_PRIVATE' }],
   ['price data', { steps: [{ ...step, amountMinor: '9007199254740993' }] }],
 ] as const)('rejects the entire response for %s', async (_reason, overrides) => {
@@ -395,8 +435,9 @@ it.each([403, 404, 503])('keeps status failure %i distinct from an empty list', 
 
 it('discards the open panel on organization switch and binds fresh reads to the new tenant', async () => {
   reply(rfq);
-  reply({ items: [pending] });
+  reply({ items: [{ ...pending, terms }] });
   const view = render(await page());
+  expect(view.container).toHaveTextContent(terms.quotationId);
   expect(screen.getByText(step.label)).toBeInTheDocument();
   const other = {
     ...buyer,
@@ -408,6 +449,8 @@ it('discards the open panel on organization switch and binds fresh reads to the 
   reply(otherDetail);
   view.rerender(await page(query(buyer)));
   expect(screen.queryByText(step.label)).toBeNull();
+  expect(view.container).not.toHaveTextContent(terms.quotationId);
+  expect(view.container).not.toHaveTextContent('ریال');
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint, root]);
   reply(otherDetail);
   reply({ items: [] });
