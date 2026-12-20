@@ -1468,11 +1468,15 @@ describe('saved new-sale simulation in policy history', () => {
     await compareSaved();
     expect(await history().findByRole('table', savedComparison)).toBeVisible();
     sessionStorage.setItem(slot, 'pending-request');
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().queryByRole('table', savedComparison)).toBeNull();
     expect(history().queryByRole('button', { name: /نمایش رسید/ })).toBeNull();
     sessionStorage.removeItem(slot);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
     expect(history().queryByText(/ریال/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(3);
