@@ -1012,30 +1012,57 @@ function CurrentOfferComparison({
   );
 }
 
-function SaleReceiptOverlaps({
+function SalePolicyOverlaps({
   period,
   policies,
+  simulated,
 }: {
   period: Quote['window'];
-  policies: readonly ActivePolicy[];
+  policies: ReviewProps['salePolicies'];
+  simulated: boolean;
 }): ReactElement | null {
   const start = Date.parse(period.validFrom);
   const end = Date.parse(period.validTo);
-  const matches = policies.filter(
-    (policy) =>
-      policy.coverage === period.coverage &&
-      Math.max(start, policy.start) < Math.min(end, policy.end),
-  );
-  if (!matches.length) return null;
-  const label = 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی';
+  const matches: ActivePolicy[] = [];
+  let incomplete = !policies || !(start < end);
+  for (const policy of policies ?? []) {
+    if (policy.coverage !== period.coverage) continue;
+    if (
+      !Number.isFinite(policy.start) ||
+      !Number.isFinite(policy.end) ||
+      policy.start >= policy.end
+    ) {
+      incomplete = true;
+      continue;
+    }
+    const from = Math.max(start, policy.start);
+    const to = Math.min(end, policy.end);
+    if (from < to) matches.push({ ...policy, start: from, end: to });
+  }
+  const unavailable =
+    !simulated && incomplete ? (
+      <p>اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد با بیمه‌نامه‌های فعال کافی نیست.</p>
+    ) : null;
+  if (!matches.length) return unavailable;
+  const label = simulated
+    ? 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی'
+    : 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده';
   return (
     <div dir="rtl" className="flex flex-col gap-2">
-      <p className="font-medium">{label}</p>
+      {simulated ? (
+        <p className="font-medium">{label}</p>
+      ) : (
+        <Alert tone="warning">
+          دورهٔ پیشنهاد انتخاب‌شده با بیمه‌نامه‌های فعال همین پوشش هم‌پوشانی دارد. پیش از تأیید
+          شبیه‌سازی، تاریخ‌ها را بررسی کنید.
+        </Alert>
+      )}
       <p className="text-content-muted">
         این مقایسه فقط بر اساس تاریخ‌های ثبت‌شده در سوابق قابل مشاهدهٔ این دارایی است.
       </p>
+      {unavailable}
       <ul aria-label={label} className="flex flex-col gap-2">
-        {matches.map(({ href, insurerName, policyNumber }, index) => {
+        {matches.map(({ href, insurerName, policyNumber, start: from, end: to }, index) => {
           const title = (
             <>
               <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
@@ -1044,12 +1071,18 @@ function SaleReceiptOverlaps({
           );
           return (
             <li key={href ?? index} className="break-words">
-              {href ? (
+              {simulated && href ? (
                 <a href={href} className="underline underline-offset-4">
                   {title}
                 </a>
               ) : (
                 title
+              )}
+              {!simulated && (
+                <p>
+                  بازهٔ هم‌پوشانی از <Identifier>{formatJalaliDateTime(from)}</Identifier> تا{' '}
+                  <Identifier>{formatJalaliDateTime(to)}</Identifier> به وقت تهران
+                </p>
               )}
             </li>
           );
@@ -1125,6 +1158,8 @@ function OfferTerms({
         </div>
       ) : !simulated && renewal ? (
         <RenewalReviewCoverage currentEnd={source?.validTo} period={state.window} />
+      ) : !simulated && !(Date.parse(state.window.validFrom) < Date.parse(state.window.validTo)) ? (
+        <p>دورهٔ پیشنهاد انتخاب‌شده در دسترس نیست.</p>
       ) : (
         <p>
           <CoveragePeriod period={state.window} />
@@ -1135,8 +1170,8 @@ function OfferTerms({
       {simulated && renewal && source && (
         <RenewalReceiptComparison source={source} receipt={state} />
       )}
-      {simulated && !renewal && salePolicies && (
-        <SaleReceiptOverlaps period={state.window} policies={salePolicies} />
+      {!renewal && (
+        <SalePolicyOverlaps period={state.window} policies={salePolicies} simulated={simulated} />
       )}
       {!shifted && available.length > 0 && (
         <>
