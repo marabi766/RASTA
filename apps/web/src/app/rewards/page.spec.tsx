@@ -47,6 +47,7 @@ jest.mock('next/navigation', () => ({
 
 const gateway = jest.mocked(credentialFetch);
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
+const originalStatementFixture = process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
 const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
 const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
 const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
@@ -276,6 +277,9 @@ afterEach(() => {
   jest.restoreAllMocks();
   if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
   else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
+  if (originalStatementFixture === undefined)
+    delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+  else process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = originalStatementFixture;
 });
 
 it.each([
@@ -1464,6 +1468,107 @@ describe('exact purchase lookup', () => {
     }
   });
 
+  function renderedLookup(html: string): FormData {
+    const form = new FormData();
+    const markup =
+      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
+    for (const [, name, value] of markup.matchAll(/name="(csrf|submission)" value="([^"]+)"/g)) {
+      if (name && value) form.set(name, value);
+    }
+    form.set('orderId', orderId);
+    return form;
+  }
+
+  it('keeps the owner statement independent of a purchase history 503', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['rewards', 'parts'],
+    });
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    await jest.isolateModulesAsync(async () => {
+      const { default: page } = await import('./page');
+      const { renderToStaticMarkup: renderPage } = await import('react-dom/server');
+      const { findPurchasePoints: lookup } = await import('./actions');
+      const { currentSession: session } = await import('@/server/current-session');
+      const { credentialFetch: request } = await import('@/server/credential-fetch');
+      const transport = jest.mocked(request);
+      const actor = member();
+      jest.mocked(session).mockResolvedValue(actor);
+      transport.mockImplementation(async (url) =>
+        String(url) === purchasesUrl
+          ? Response.json({ message: 'private-outage' }, { status: 503 })
+          : Response.json({}, { status: 403 }),
+      );
+      const html = renderPage(await page({ searchParams: Promise.resolve(query) }));
+      expectNoRewardMoney(html);
+      expect(nonStandardSpelling(html)).toBeNull();
+      expect(html).toContain('دریافت امتیازها ممکن نشد');
+      expect(html).toContain('تلاش دوباره');
+      expect(html).toContain('صورت‌حساب امتیاز آزمایشی');
+      expectNotDisclosed(html, [orderId, 'private-outage']);
+      const form = renderedLookup(html);
+      transport.mockClear();
+      const forged = renderedLookup(html);
+      forged.set(CSRF_FIELD, 'forged');
+      await expect(lookup(forged, 'statement')).rejects.toThrow('lookup=stale');
+      jest.mocked(session).mockResolvedValueOnce({
+        ...actor,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          sub: actor.subject,
+          rasta_uid: owner.userId,
+        }),
+      });
+      await expect(lookup(form, 'statement')).rejects.toThrow('lookup=stale');
+      expect(transport).not.toHaveBeenCalled();
+
+      const totals = { originalPoints: '47', compensationPoints: '-12', netPoints: '35' };
+      transport.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: totals }));
+      await expect(lookup(form, 'statement')).resolves.toEqual({ kind: 'found', totals });
+      const foreignOrder = 'ORD_' + '2'.repeat(26);
+      form.set('orderId', foreignOrder);
+      transport.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: null }));
+      await expect(lookup(form, 'statement')).resolves.toEqual({ kind: 'missing' });
+      expect(transport).toHaveBeenCalledTimes(2);
+      for (const [index, [url, init]] of transport.mock.calls.entries()) {
+        expect(String(url)).toBe(rewardsUrl + '/purchase/statement');
+        expect(init).toMatchObject({
+          method: 'POST',
+          body: JSON.stringify({ orderId: [orderId, foreignOrder][index] }),
+        });
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + actor.accessToken);
+        expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+      }
+    });
+  });
+
+  it('keeps ordinary lookup and a private miss alongside the outage warning without parts', async () => {
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    answer({}, 503);
+    const html = await render(query);
+    expect(html).toContain('جست‌وجوی امتیاز خرید');
+    expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
+    const form = renderedLookup(html);
+    gateway.mockClear();
+    await expect(findPurchasePoints(form, 'statement')).resolves.toEqual({ kind: 'forbidden' });
+    expect(gateway).not.toHaveBeenCalled();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
+    const url = await submit(form);
+    const retry = await render(Object.fromEntries(url.searchParams));
+    expect(retry).toContain('دریافت امتیازها ممکن نشد');
+    expect(retry).toContain('برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.');
+    expectNotDisclosed([url.href, retry], [orderId]);
+  });
+
+  it.each([401, 400, 200])(
+    'does not offer outage lookup on denied, invalid or malformed history (%i)',
+    async (status) => {
+      answer({}, status);
+      expect(await render(query)).not.toContain('name="orderId"');
+    },
+  );
+
   it('uses the rendered form to open all grants outside the current page and dates without exposing the order', async () => {
     answer({
       balance,
@@ -1475,13 +1580,7 @@ describe('exact purchase lookup', () => {
     expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
     expect(html).toMatch(/<label[^>]*id="order-label"[^>]*>شناسهٔ سفارش<\/label>/);
     expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"[^>]*aria-labelledby="order-label"/);
-    const form = new FormData();
-    const markup =
-      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
-    for (const [, name, value] of markup.matchAll(/name="(csrf|submission)" value="([^"]+)"/g)) {
-      if (name && value) form.set(name, value);
-    }
-    form.set('orderId', orderId);
+    const form = renderedLookup(html);
     const grants = [
       { ...owner, id: rewardId(101), points: 1, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
       {

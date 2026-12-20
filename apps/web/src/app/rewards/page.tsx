@@ -887,6 +887,10 @@ type IssuanceFilter = 'retained' | 'compensated';
 const retryableHistoryClientErrors = new Set([408, 429]);
 const firstServerError = 500;
 
+function isHistoryOutage(status: number): boolean {
+  return status >= firstServerError || retryableHistoryClientErrors.has(status);
+}
+
 function IssuanceDetails({
   session,
   result,
@@ -1309,9 +1313,7 @@ export default async function RewardsPage({
   ]);
   const refresh = issuance && issuanceRefresh(session, issuance);
   // The statement authenticates separately. A failed history read is never proof of access.
-  const historyOutage =
-    issuance?.kind === 'UNAVAILABLE' &&
-    (issuance.status >= firstServerError || retryableHistoryClientErrors.has(issuance.status));
+  const historyOutage = issuance?.kind === 'UNAVAILABLE' && isHistoryOutage(issuance.status);
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.rule === 'string'
@@ -1438,6 +1440,28 @@ export default async function RewardsPage({
           })
       : undefined;
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
+
+  const orderLookup = lookupSubmission && (
+    <form action={findPurchasePoints} className="mb-4 space-y-2">
+      <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
+      <PurchaseLookup key={lookupSubmission} statements={statements}>
+        {lookupMessage && <p role="alert">{lookupMessage}</p>}
+        {notice?.evaluation === 'NO_RULE' && (
+          <p role="status">هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.</p>
+        )}
+        {notice?.evaluation === 'EVALUATED' && (
+          <p role="status">
+            {notice.outstandingRuleCount === undefined
+              ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
+              : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
+            {notice.outstandingPoints !== undefined &&
+              ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
+          </p>
+        )}
+      </PurchaseLookup>
+    </form>
+  );
 
   return (
     <AppShell
@@ -1682,29 +1706,7 @@ export default async function RewardsPage({
                   loadAction={purchaseHistoryAction}
                 />
               )}
-              {lookupSubmission && (
-                <form action={findPurchasePoints} className="mb-4 space-y-2">
-                  <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
-                  <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
-                  <PurchaseLookup key={lookupSubmission} statements={statements}>
-                    {lookupMessage && <p role="alert">{lookupMessage}</p>}
-                    {notice?.evaluation === 'NO_RULE' && (
-                      <p role="status">
-                        هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.
-                      </p>
-                    )}
-                    {notice?.evaluation === 'EVALUATED' && (
-                      <p role="status">
-                        {notice.outstandingRuleCount === undefined
-                          ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
-                          : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
-                        {notice.outstandingPoints !== undefined &&
-                          ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
-                      </p>
-                    )}
-                  </PurchaseLookup>
-                </form>
-              )}
+              {orderLookup}
               {rule &&
                 (detail ? (
                   <p className="mb-2 text-sm text-content-muted">
@@ -2068,7 +2070,7 @@ export default async function RewardsPage({
             </ButtonLink>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div id="recent-grants" className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
             {detail && (rule || review) && (
               <>
@@ -2099,6 +2101,11 @@ export default async function RewardsPage({
             >
               تلاش دوباره
             </ButtonLink>
+            {orderLookup && result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status) && (
+              <Section headingId="order-lookup" title="جست‌وجوی امتیاز یک سفارش">
+                {orderLookup}
+              </Section>
+            )}
           </div>
         )}
       </div>
