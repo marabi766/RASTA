@@ -235,6 +235,12 @@ describe('buyer approval preview', () => {
     submit.mockRejectedValueOnce(new Error('private'));
     fireEvent.click(send);
     expect(await screen.findByText(/نتیجه ارسال مشخص نیست/)).toBeInTheDocument();
+    const bid = screen.getByLabelText('پیشنهاد بررسی‌شده برای این درخواست');
+    expect(bid).toHaveTextContent(`شناسه پیشنهاد${data.quotationId}`);
+    expect(bid).toHaveTextContent('نسخه پیشنهاد۲');
+    expect(document.body.textContent).not.toContain(data.supplierOrganizationId);
+    expect(document.body.textContent).not.toContain(formatMoney(data.amountMinor));
+    expect(document.body.textContent).not.toContain(formatMoney(data.unitPriceMinor));
     expect(screen.queryByText(/private|در انتظار تأیید/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'پیش‌نمایش مراحل تأیید' })).not.toBeInTheDocument();
     expect(editor()).toBeDisabled();
@@ -256,7 +262,9 @@ describe('buyer approval preview', () => {
     fireEvent.click(button);
     fireEvent.click(button);
     expect(button).toBeDisabled();
+    expect(bid).toBeInTheDocument();
     await act(async () => finish());
+    expect(bid).not.toBeInTheDocument();
     expect(screen.getByText(approvalId)).toBeInTheDocument();
     expect(screen.getByText(/به معنی تأیید خرید یا صدور سفارش نیست/)).toBeInTheDocument();
     expect(screen.queryByText(/در انتظار تأیید|تأیید شد|صادر شد|نتیجه ارسال مشخص نیست/)).toBeNull();
@@ -290,6 +298,10 @@ describe('buyer approval preview', () => {
     submit.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
     fireEvent.click(send);
     const button = await screen.findByRole('button', { name: 'بررسی رسید درخواست' });
+    expect(screen.getByText(data.quotationId)).toBeInTheDocument();
+    expect(screen.getByLabelText('پیشنهاد بررسی‌شده برای این درخواست')).toHaveTextContent(
+      'نسخه پیشنهاد۲',
+    );
     recover
       .mockRejectedValueOnce(new Error('private'))
       .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });

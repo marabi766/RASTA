@@ -346,14 +346,25 @@ describe('frozen purchase approval request', () => {
     );
   });
 
-  it.each(['  ا\u0653ماده\r\nتحویل  ', ''])(
-    'recovers a lost 202 using only the original keyed selection (case %#)',
-    async (text) => {
+  it.each([
+    { text: '  ا\u0653ماده\r\nتحویل  ', loss: 'truncated' },
+    { text: '', loss: 'truncated' },
+    { text: reason, loss: 'disconnected' },
+  ])(
+    'recovers revision 2 after a $loss response using only the original keyed selection (case $#)',
+    async ({ text, loss }) => {
       const input = await confirmed(text);
       frozen();
       answer(terms);
-      post.mockResolvedValueOnce(new Response('{"approvalId":', { status: 202 }));
+      if (loss === 'disconnected') post.mockRejectedValueOnce(new TypeError('response lost'));
+      else post.mockResolvedValueOnce(new Response('{"approvalId":', { status: 202 }));
       expect(await requestRfqApproval(buyer, input, post)).toEqual({ kind: 'UNKNOWN_OUTCOME' });
+      expect(gateway).toHaveBeenCalledTimes(4);
+      const original = post.mock.calls[0]?.[1];
+      expect(JSON.parse(String(original?.body))).toMatchObject({
+        quotationId: first.quotationId,
+        expectedRevision: 2,
+      });
       gateway.mockClear();
       answer({ approvalId });
       expect(await submitRfqApprovalReceiptLookup(input)).toEqual({
@@ -364,7 +375,6 @@ describe('frozen purchase approval request', () => {
       expect(gateway).toHaveBeenCalledTimes(1);
       const [url, init] = gateway.mock.calls[0] ?? [];
       expect(String(url)).toBe(root + '/purchase-order/receipt');
-      const original = post.mock.calls[0]?.[1];
       expect(JSON.parse(String(init?.body))).toMatchObject({ expectedRevision: terms.revision });
       expect(init).toMatchObject({
         method: 'POST',

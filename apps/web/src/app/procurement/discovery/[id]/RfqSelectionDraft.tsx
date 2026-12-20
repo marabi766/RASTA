@@ -107,7 +107,25 @@ function previewForm(): FormData | null {
   return form;
 }
 
-function ReceiptCheck({ form }: { form: FormData }): React.JSX.Element {
+type ReviewedBid = Pick<
+  Extract<ApprovalReview, { kind: 'PREVIEW' }>['data'],
+  'quotationId' | 'revision'
+>;
+
+function BidFacts({ bid }: { bid: ReviewedBid }): React.JSX.Element {
+  return (
+    <>
+      <Fact label="شناسه پیشنهاد">
+        <Identifier>{bid.quotationId}</Identifier>
+      </Fact>
+      <Fact label="نسخه پیشنهاد">{formatCount(bid.revision)}</Fact>
+    </>
+  );
+}
+
+type UncertainSubmission = { kind: 'UNKNOWN_OUTCOME'; form: FormData; bid: ReviewedBid };
+
+function ReceiptCheck({ form, bid }: UncertainSubmission): React.JSX.Element {
   const [status, setStatus] = useState<'IDLE' | 'CHECKING' | 'MISSING' | { approvalId: string }>(
     'IDLE',
   );
@@ -156,6 +174,9 @@ function ReceiptCheck({ form }: { form: FormData }): React.JSX.Element {
       <Alert tone="warning">
         نتیجه ارسال مشخص نیست. تا روشن شدن وضعیت درخواست، دوباره ارسال نکنید.
       </Alert>
+      <dl aria-label="پیشنهاد بررسی‌شده برای این درخواست" className="grid gap-3 sm:grid-cols-2">
+        <BidFacts bid={bid} />
+      </dl>
       <Button type="button" disabled={status === 'CHECKING'} onClick={() => void recover()}>
         بررسی رسید درخواست
       </Button>
@@ -170,7 +191,7 @@ function ReceiptCheck({ form }: { form: FormData }): React.JSX.Element {
 type Submission =
   | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' }>
   | { kind: 'SENDING' }
-  | { kind: 'UNKNOWN_OUTCOME'; form: FormData };
+  | UncertainSubmission;
 
 // Editing the reason unmounts this panel, including any pending reply.
 function ApprovalPreview({
@@ -228,18 +249,24 @@ function ApprovalPreview({
     }
     form.set('confirmed', 'yes');
     form.set('confirmation', state.confirmation);
+    const { quotationId, revision } = state.data;
+    const uncertain: UncertainSubmission = {
+      kind: 'UNKNOWN_OUTCOME',
+      form,
+      bid: { quotationId, revision },
+    };
     sending.current = true;
     setLocked(true);
     setRequest({ kind: 'SENDING' });
     try {
       const result = await submitRfqApprovalRequest(form);
-      setRequest(result.kind === 'UNKNOWN_OUTCOME' ? { ...result, form } : result);
+      setRequest(result.kind === 'UNKNOWN_OUTCOME' ? uncertain : result);
       if (result.kind === 'REFUSED' || result.kind === 'UNAVAILABLE') {
         sending.current = false;
         setLocked(false);
       }
     } catch {
-      setRequest({ kind: 'UNKNOWN_OUTCOME', form });
+      setRequest(uncertain);
     }
   }
 
@@ -251,7 +278,7 @@ function ApprovalPreview({
         نشده است.
       </p>
     );
-  if (request?.kind === 'UNKNOWN_OUTCOME') return <ReceiptCheck form={request.form} />;
+  if (request?.kind === 'UNKNOWN_OUTCOME') return <ReceiptCheck {...request} />;
 
   return (
     <div className="flex flex-col gap-3">
@@ -328,10 +355,7 @@ function Terms({
           <Identifier>{data.rfqId}</Identifier>
         </Fact>
         <Fact label="نسخه استعلام">{formatCount(data.rfqVersion)}</Fact>
-        <Fact label="شناسه پیشنهاد">
-          <Identifier>{data.quotationId}</Identifier>
-        </Fact>
-        <Fact label="نسخه پیشنهاد">{formatCount(data.revision)}</Fact>
+        <BidFacts bid={data} />
         <Fact label="شناسه تأمین‌کننده">
           <Identifier>{data.supplierOrganizationId}</Identifier>
         </Fact>
