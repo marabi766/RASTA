@@ -26,6 +26,7 @@ import {
   assertOwnRewardRows,
   assertOwnRewardStanding,
   assertVisibleRewardRules,
+  type OutstandingPurchase,
   type PurchaseDetail,
   type PurchaseLookup,
   type PurchaseSummary,
@@ -148,7 +149,10 @@ export class RewardController {
       'zero totals for empty histories. purchaseSummary.byRule lists ruleGrantId, grossPoints and grantCount ' +
       'per earning rule across the same range, highest points first. Positions are local to ' +
       'the filter and reveal no rule metadata. Reset the cursor when changing filters. The balance ' +
-      'remains independent of the filter. ' +
+      'remains independent of the filter. The first unfiltered purchase page also returns ' +
+      'outstandingPurchases, up to five latest EVALUATED purchases by evaluatedAt with ' +
+      'outstandingRuleCount distinct frozen rules still lacking grants. matchedGrantId is ' +
+      'null if none have posted. Outstanding rules add no points to totals or balance. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +
       'in the product document asks for it to be visible to anyone else. ' +
@@ -162,6 +166,7 @@ export class RewardController {
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery): Promise<{
     balance: RewardBalanceView | null;
     purchaseSummary?: PurchaseSummary;
+    outstandingPurchases?: OutstandingPurchase[];
     rewards: RewardView[];
     nextCursor?: string;
   }> {
@@ -172,6 +177,7 @@ export class RewardController {
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       ...(result.purchaseSummary ? { purchaseSummary: result.purchaseSummary } : {}),
+      ...(result.outstandingPurchases ? { outstandingPurchases: result.outstandingPurchases } : {}),
       rewards: result.rewards.map(toRewardView),
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     };

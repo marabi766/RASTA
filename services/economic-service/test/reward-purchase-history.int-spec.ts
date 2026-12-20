@@ -1,6 +1,72 @@
 import { ulid } from 'ulid';
 import { asActor, cleanup, ITEST_ACTOR, newPrisma, tenants, wire } from './helpers';
 
+it('lists only the latest owned purchase evaluations even before the first grant', async () => {
+  const prisma = newPrisma();
+  const { rewards } = wire(prisma);
+  const org = tenants();
+  const member = { organizationId: org.a, userId: ITEST_ACTOR };
+  const foreign = { ...member, organizationId: org.b };
+  const triggerEvent = 'ORDER_COMPLETED';
+  const rule = `RWR_${ulid()}`;
+  const instant = (day: number) => new Date(Date.UTC(2026, 0, day));
+  const evaluation = (day: number) => ({
+    organizationId: org.a,
+    subjectUserId: member.userId,
+    triggerEvent,
+    sourceReference: `ORD_${ulid()}`,
+    eventId: `EVT_${ulid()}`,
+    origin: 'EVENT',
+    outcome: 'EVALUATED',
+    ruleIds: [rule, rule],
+    occurredAt: instant(1),
+    evaluatedAt: instant(day),
+  });
+  try {
+    await asActor(member, () =>
+      prisma.client.rewardSourceEvaluation.createMany({
+        data: [
+          ...[1, 2, 3, 4, 5, 6].map(evaluation),
+          { ...evaluation(7), outcome: 'NO_RULE' },
+          { ...evaluation(8), subjectUserId: `${ITEST_ACTOR}-PEER` },
+          { ...evaluation(9), ruleIds: [] },
+          { ...evaluation(10), origin: 'BACKFILL', eventId: null },
+        ],
+      }),
+    );
+    await asActor(foreign, () =>
+      prisma.client.rewardSourceEvaluation.create({
+        data: { ...evaluation(11), organizationId: org.b },
+      }),
+    );
+    const page = await asActor(member, () => rewards.myRewards(1, undefined, triggerEvent));
+    expect(page).toMatchObject({
+      balance: null,
+      rewards: [],
+      purchaseSummary: { grossPoints: 0, orderCount: 0 },
+    });
+    expect(page.outstandingPurchases).toEqual(
+      [6, 5, 4, 3, 2].map((day) => ({
+        ...member,
+        triggerEvent,
+        outcome: 'EVALUATED',
+        evaluatedAt: instant(day).toISOString(),
+        outstandingRuleCount: 1,
+        matchedGrantId: null,
+      })),
+    );
+  } finally {
+    for (const actor of [member, foreign]) {
+      await asActor(actor, () =>
+        prisma.client.rewardSourceEvaluation.deleteMany({
+          where: { organizationId: actor.organizationId, triggerEvent },
+        }),
+      );
+    }
+    await prisma.stop();
+  }
+});
+
 it('counts every purchase grant but each member order once across cursor pages', async () => {
   const prisma = newPrisma();
   const org = tenants();
@@ -265,6 +331,9 @@ it('counts every purchase grant but each member order once across cursor pages',
     );
     try {
       const mixed = await asActor(member, () => rewards.myPurchase(grantId));
+      expect((await read()).outstandingPurchases).toMatchObject([
+        { matchedGrantId: sibling, outstandingRuleCount: 1 },
+      ]);
       expect(mixed).toMatchObject({
         grossPoints: 23,
         totalPoints: 72,
@@ -306,6 +375,10 @@ it('counts every purchase grant but each member order once across cursor pages',
     );
     try {
       const partial = await detail();
+      expect(await read()).toMatchObject({
+        balance: { totalPoints: 72 },
+        outstandingPurchases: [{ matchedGrantId: other, outstandingRuleCount: 1 }],
+      });
       expect(partial).toMatchObject({ grossPoints: 13, totalPoints: 72, outstandingRuleCount: 1 });
       expect(await detail()).toEqual(partial);
       const next = await seed(member, 5, otherOrder, triggerEvent, end, nextRule);
@@ -316,6 +389,10 @@ it('counts every purchase grant but each member order once across cursor pages',
         }),
       );
       const complete = await detail();
+      expect(await read()).toMatchObject({
+        balance: { totalPoints: 77 },
+        outstandingPurchases: [],
+      });
       expect(complete).toMatchObject({ grossPoints: 18, totalPoints: 77, outstandingRuleCount: 0 });
       expect(await asActor(member, () => rewards.myPurchase(next))).toEqual(complete);
     } finally {
