@@ -1,13 +1,18 @@
-import { organizationIdSchema } from '@rasta/contracts';
+import { insuranceIssuanceSignalSchema, organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
+import type { EconomicEnv } from '../config/env';
+import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   issuanceHistoryDefaultLimit,
   issuanceHistoryRequest,
-  type IssuancePostingSimulation,
+  issuanceHistoryMaxLimit,
+  IssuancePostingSimulation,
 } from './issuance-posting-simulation';
+import { completionRecord, LocalPurchaseDispatcher } from './purchase-dispatcher';
 import {
   purchaseHistoryRequest,
-  type PurchasePostingSimulation,
+  purchaseHistoryMaxLimit,
+  PurchasePostingSimulation,
 } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
@@ -25,6 +30,27 @@ const start = z.strictObject({
   issuanceLimit: issuanceHistoryRequest.shape.limit.unwrap().prefault(issuanceHistoryDefaultLimit),
 });
 const tenantScope = start.pick({ organizationId: true });
+// Check length before Zod walks the array, including sparse or invalid batches.
+function boundedSignals<T extends z.ZodType>(limit: number, signal: T) {
+  return z
+    .custom<unknown[]>((value) => Array.isArray(value) && value.length <= limit)
+    .pipe(z.array(signal));
+}
+const retained = tenantScope.extend({
+  purchases: boundedSignals(purchaseHistoryMaxLimit, completionRecord),
+  issuances: boundedSignals(
+    issuanceHistoryMaxLimit,
+    insuranceIssuanceSignalSchema.extend({
+      status: z.literal('ISSUED'),
+    }),
+  ),
+});
+type ReplayResult = {
+  purchases: ({ addedPoints: number } | null)[];
+  issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
+  retry: boolean;
+};
+
 const checkpointVersion = 1;
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
 const recoveryCheckpoint = z
@@ -81,6 +107,66 @@ export class RewardFixtureRecovery {
     private readonly purchases: Purchases,
     private readonly issuances: Issuances,
   ) {}
+
+  /** Replay one caller-retained batch against these same local stores, including
+   * sources with no posted history. Results follow input order. Pause each
+   * stream on uncertainty so later awards cannot consume its cap first.
+   * Retry the original batch and cutoff. No payloads enter checkpoints. */
+  async replayRetained(
+    input: unknown,
+    asOf: Date,
+    env: Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>,
+  ): Promise<ReplayResult | null> {
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    if (
+      cutoff === undefined ||
+      !(this.purchases instanceof PurchasePostingSimulation) ||
+      !(this.issuances instanceof IssuancePostingSimulation)
+    )
+      return null;
+    const batch = retained.safeParse(input).data;
+    if (!batch || !canAccessPurchaseReservation(batch.organizationId)) return null;
+    const { organizationId } = batch;
+    if (
+      batch.purchases.some(
+        ({ organizationId: tenant, payload: event }) =>
+          tenant !== organizationId ||
+          event.tenantId !== organizationId ||
+          event.payload.organizationId !== organizationId ||
+          event.payload.payerOrganizationId !== organizationId,
+      ) ||
+      batch.issuances.some((signal) => signal.organizationId !== organizationId)
+    )
+      return null;
+
+    const purchases = new LocalPurchaseDispatcher(this.purchases, env);
+    const issuances = new LocalIssuanceDispatcher(this.issuances, env);
+    const result: ReplayResult = { purchases: [], issuances: [], retry: false };
+    for (const record of batch.purchases) {
+      const delivery = await purchases.dispatch(record);
+      if (!canAccessPurchaseReservation(organizationId)) return null;
+      // A null purchase can mean missing evidence OR an outage. Never infer zero.
+      if (!delivery || !('addedPoints' in delivery)) {
+        result.purchases.push(null);
+        result.retry = true;
+        break;
+      }
+      result.purchases.push(delivery);
+    }
+    for (const signal of batch.issuances) {
+      const delivery = await issuances.dispatch(signal, new Date(cutoff));
+      if (!canAccessPurchaseReservation(organizationId)) return null;
+      result.issuances.push(delivery);
+      if (
+        !delivery ||
+        (delivery.status === 'REFUSED' && delivery.reason === 'UPSTREAM_UNAVAILABLE')
+      ) {
+        result.retry = true;
+        break;
+      }
+    }
+    return result;
+  }
 
   /** Detached JSON for trusted fixture storage only. Never accept event or API data. */
   checkpoint(input: unknown): RecoveryCheckpoint | null {

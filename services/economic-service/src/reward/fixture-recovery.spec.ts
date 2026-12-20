@@ -1,4 +1,4 @@
-import { runWithContext } from '@rasta/nest-common';
+import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
   organizationId,
@@ -9,6 +9,14 @@ import {
   system,
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
+import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
+import { RewardFixtureRecovery } from './fixture-recovery';
+import {
+  IssuancePostingFixtureStore,
+  IssuancePostingSimulation,
+  issuanceHistoryMaxLimit,
+} from './issuance-posting-simulation';
+import { PurchasePostingSimulation, purchaseHistoryMaxLimit } from './purchase-posting-simulation';
 
 describe('local reward fixture recovery', () => {
   it('pins both unavailable pages, then offsets each posting once under concurrent retries', () =>
@@ -187,4 +195,278 @@ describe('local reward fixture recovery', () => {
     expect(readIssuance).not.toHaveBeenCalled();
     expect(await runWithContext(system, resume)).toMatchObject({ next: null });
   });
+});
+
+const env = {
+  NODE_ENV: 'test',
+  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'insurance', 'rewards'] },
+} as const;
+
+function retainedFixture() {
+  const { purchase, award } = rows[0];
+  const { orderId, settlementId } = purchase;
+  const journalId = orderId.replace('ORD_', 'JRN_');
+  const transactionId = orderId.replace('ORD_', 'TXN_');
+  const settledAt = '2026-03-31T23:59:59.000Z';
+  const event = {
+    eventId: orderId.slice(4),
+    eventName: 'SETTLEMENT_COMPLETED',
+    eventVersion: 1,
+    producer: SERVICE_NAME,
+    producerVersion: '1.0.0',
+    aggregateType: 'Settlement',
+    aggregateId: settlementId,
+    tenantId: organizationId,
+    correlationId: system.correlationId,
+    occurredAt: settledAt,
+    streamKey: transactionId,
+    streamSeq: 1,
+    payload: {
+      organizationId,
+      settlementId,
+      transactionId,
+      journalId,
+      settledAt,
+      payerOrganizationId: organizationId,
+      payeeOrganizationId: 'ORG-TEST-SUPPLIER',
+      grossAmountMinor: '100',
+      commissionAmountMinor: '1',
+      netAmountMinor: '99',
+      currency: 'IRR',
+    },
+  };
+  const record = {
+    id: event.eventId,
+    aggregateType: event.aggregateType,
+    aggregateId: settlementId,
+    eventName: event.eventName,
+    eventVersion: event.eventVersion,
+    topic: ECONOMIC_TOPIC,
+    partitionKey: event.streamKey,
+    payload: event,
+    headers: envelopeHeaders(event),
+    organizationId,
+    correlationId: event.correlationId,
+    createdAt: new Date(settledAt),
+    streamSeq: 1,
+  };
+  const signal = { organizationId, issuanceId: award.issuanceId, status: 'ISSUED' };
+  const batch = { organizationId, purchases: [record], issuances: [signal] };
+  const route = { ...purchase, journalId, settledAt };
+  const resolveSettlement = jest.fn().mockResolvedValue(route);
+  const source = {
+    organizationId,
+    triggerEvent: 'ORDER_COMPLETED',
+    sourceReference: orderId,
+  } as const;
+  const ruleId = 'RWR_00000000000000000000000001';
+  const detail = { ruleId, points, periodKey: '2026-03' };
+  const readReversal = jest
+    .fn()
+    .mockReturnValue({ ...purchase, status: 'SETTLED', cases: [], fullyReversed: false });
+  const purchases = new PurchasePostingSimulation(
+    async () => ({
+      settlementId,
+      decision: { eligible: true, source, userId, candidates: [detail] },
+      evaluation: {
+        ...source,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        subjectUserId: userId,
+        ruleIds: [ruleId],
+      },
+      details: [detail],
+    }),
+    readReversal,
+    { $queryRaw: jest.fn() },
+    resolveSettlement,
+  );
+  const issued = {
+    ...award,
+    kind: 'NEW_SALE',
+    issuedAt: settledAt,
+    verified: true,
+    simulated: false,
+    status: 'ISSUED',
+    revokedAt: null,
+  };
+  const readIssuance = jest.fn().mockResolvedValue(issued);
+  const issuances = new IssuancePostingSimulation(
+    new IssuancePostingFixtureStore({ profile: env.RASTA_PROVINCE_PROFILE, readIssuance }, () => ({
+      rule: {
+        organizationId,
+        ruleId,
+        source: 'FIXTURE',
+        status: 'ACTIVE',
+        kind: issued.kind,
+        validFrom: settledAt,
+        validTo: null,
+        points,
+        periodType: 'MONTH',
+        periodCap: points,
+      },
+      usage: {
+        organizationId,
+        beneficiaryUserId: userId,
+        ruleId,
+        periodKey: detail.periodKey,
+        usedPoints: 0,
+      },
+    })),
+  );
+  const recovery = new RewardFixtureRecovery(purchases, issuances);
+  const replay = () => recovery.replayRetained(batch, asOf, env);
+  const balances = () => [
+    purchases.reversal(purchase)?.balance(purchase)?.netPoints,
+    issuances.reversal(award)?.balance(award)?.netPoints,
+  ];
+  return {
+    recovery,
+    replay,
+    batch,
+    balances,
+    resolveSettlement,
+    readReversal,
+    readIssuance,
+    route,
+    issued,
+  };
+}
+
+describe('retained initial reward signals', () => {
+  it('finds missing awards outside posted history and rechecks duplicates without extra credit', () =>
+    runWithContext(system, async () => {
+      const { recovery, replay, balances, resolveSettlement, readIssuance } = retainedFixture();
+      expect(await recovery.reconcileTenant(start, asOf)).toStrictEqual({
+        purchases: [],
+        issuances: [],
+        next: null,
+      });
+      expect(await replay()).toStrictEqual({
+        purchases: [{ addedPoints: points }],
+        issuances: [{ status: 'SIMULATED', addedPoints: points, frozenPoints: points }],
+        retry: false,
+      });
+      expect(await replay()).toStrictEqual({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'REPLAY', addedPoints: 0, frozenPoints: points }],
+        retry: false,
+      });
+      expect(balances()).toEqual([BigInt(points), points]);
+      expect(resolveSettlement).toHaveBeenCalledTimes(2);
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+    }));
+
+  it('pauses each unavailable stream and safely retries the original batch', () =>
+    runWithContext(system, async () => {
+      const { batch, replay, balances, resolveSettlement, readIssuance } = retainedFixture();
+      batch.purchases.push(batch.purchases[0]);
+      batch.issuances.push(batch.issuances[0]);
+      resolveSettlement.mockRejectedValueOnce(new Error('private owner error'));
+      readIssuance.mockRejectedValueOnce(new Error('private owner error'));
+      expect(await replay()).toStrictEqual({
+        purchases: [null],
+        issuances: [{ status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' }],
+        retry: true,
+      });
+      expect(balances()).toEqual([undefined, undefined]);
+      expect(await replay()).toMatchObject({
+        purchases: [{ addedPoints: points }, { addedPoints: 0 }],
+        issuances: [{ addedPoints: points }, { addedPoints: 0 }],
+        retry: false,
+      });
+      expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('keeps the healthy stream independent and credits only once across racing retries', () =>
+    runWithContext(system, async () => {
+      const { replay, balances, resolveSettlement } = retainedFixture();
+      resolveSettlement.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await replay()).toMatchObject({
+        purchases: [null],
+        issuances: [{ addedPoints: points }],
+        retry: true,
+      });
+      expect(balances()).toEqual([undefined, points]);
+      const results = await Promise.all([replay(), replay()]);
+      expect(results.map((result) => result?.purchases[0]?.addedPoints).sort()).toEqual([
+        0,
+        points,
+      ]);
+      for (const result of results)
+        expect(result).toMatchObject({
+          issuances: [{ status: 'REPLAY', addedPoints: 0 }],
+          retry: false,
+        });
+      expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('preserves dispatcher profile and envelope checks before reading owners', () =>
+    runWithContext(system, async () => {
+      const { recovery, batch, resolveSettlement, readIssuance, balances } = retainedFixture();
+      await recovery.replayRetained(batch, asOf, { ...env, NODE_ENV: 'production' });
+      const forged = { ...batch.purchases[0], headers: {} };
+      const result = await recovery.replayRetained(
+        { organizationId, purchases: [forged], issuances: [] },
+        asOf,
+        env,
+      );
+      expect(result).toStrictEqual({ purchases: [null], issuances: [], retry: true });
+      expect(resolveSettlement).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(balances()).toEqual([undefined, undefined]);
+    }));
+
+  it('rejects unauthorized, mixed, non-initial or over-limit batches before any delivery', async () => {
+    const { recovery, replay, batch, resolveSettlement, readIssuance } = retainedFixture();
+    const foreign = 'ORG-TEST-OTHER';
+    expect(await runWithContext({ ...system, roles: [] }, replay)).toBeNull();
+    expect(await runWithContext({ ...system, organizationId: foreign }, replay)).toBeNull();
+    await runWithContext(system, async () => {
+      const [record] = batch.purchases;
+      const [signal] = batch.issuances;
+      expect(await recovery.replayRetained(batch, new Date(NaN), env)).toBeNull();
+      for (const invalid of [
+        { purchases: [{ ...record, organizationId: foreign }] },
+        { purchases: [{ ...record, payload: { ...record.payload, tenantId: foreign } }] },
+        { issuances: [signal, { ...signal, organizationId: foreign }] },
+        { issuances: [{ ...signal, status: 'REVOKED' }] },
+        { purchases: Array.from({ length: purchaseHistoryMaxLimit + 1 }, () => record) },
+        { issuances: Array.from({ length: issuanceHistoryMaxLimit + 1 }, () => signal) },
+      ])
+        expect(await recovery.replayRetained({ ...batch, ...invalid }, asOf, env)).toBeNull();
+    });
+    expect(resolveSettlement).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+
+  it('never credits foreign owner evidence or already reversed and revoked sources', () =>
+    runWithContext(system, async () => {
+      const { replay, balances, resolveSettlement, readReversal, readIssuance, route, issued } =
+        retainedFixture();
+      const foreign = 'ORG-TEST-OTHER';
+      resolveSettlement.mockResolvedValueOnce({ ...route, organizationId: foreign });
+      readIssuance.mockResolvedValueOnce({ ...issued, organizationId: foreign });
+      expect(await replay()).toMatchObject({
+        purchases: [null],
+        issuances: [{ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' }],
+      });
+      expect(balances()).toEqual([undefined, undefined]);
+      readReversal.mockReturnValue({
+        ...rows[0].purchase,
+        status: 'REVERSED',
+        cases: ['APPLIED'],
+        fullyReversed: true,
+      });
+      readIssuance.mockResolvedValue({
+        ...issued,
+        status: 'REVOKED',
+        revokedAt: '2026-04-01T00:00:00Z',
+      });
+      expect(await replay()).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' }],
+      });
+      expect(balances()).toEqual([undefined, undefined]);
+    }));
 });
