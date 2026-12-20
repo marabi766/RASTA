@@ -8,6 +8,7 @@ import {
   IsolatedText,
   PageHeader,
   Section,
+  TableScroll,
   TopBar,
 } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -17,12 +18,13 @@ import {
   PRODUCT_ID_PATTERN,
   type InventoryScope,
 } from '@/lib/inventory-commands';
-import { isWarehouseId } from '@/lib/inventory-fields';
+import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { mintInventoryStamp, mintInventorySubmission } from '@/server/inventory-replay';
 import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
+import type { OrderDetail } from '@/server/orders';
 import type { WebSession } from '@/server/session';
 import {
   fetchMovements,
@@ -163,6 +165,7 @@ async function prepareShipment(
   const warehouse = await fetchWarehouse(session, chosen);
   if (warehouse.kind !== 'OK') return unavailable;
 
+  const preview = await shipmentStockPreview(session, chosen, order.lines);
   const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
   const shipmentOrder = {
     orderReference: order.id,
@@ -186,6 +189,7 @@ async function prepareShipment(
           تغییر انبار
         </ButtonLink>
       </div>
+      {preview}
       <InventoryCommands
         scope={scope}
         offered={[{ command, submission: { id, replay }, shipmentOrder }]}
@@ -195,6 +199,99 @@ async function prepareShipment(
         pageHref={href(chosen)}
       />
     </Section>
+  );
+}
+
+// An order can contain 50 distinct products. Limit concurrent gateway requests.
+const STOCK_READ_BATCH = 4;
+
+async function shipmentStockPreview(
+  session: WebSession,
+  warehouseId: string,
+  lines: OrderDetail['lines'],
+): Promise<React.JSX.Element> {
+  const products = new Map<string, { name: string; required: number }>();
+  for (const { productId, productName, quantity } of lines) {
+    const existing = products.get(productId);
+    if (existing) existing.required += quantity;
+    else products.set(productId, { name: productName, required: quantity });
+  }
+
+  const ids = [...products.keys()].filter((id) => PRODUCT_ID_PATTERN.test(id));
+  const available = new Map<string, number | null>();
+  for (let i = 0; i < ids.length; i += STOCK_READ_BATCH) {
+    const batch = ids.slice(i, i + STOCK_READ_BATCH);
+    const results = await Promise.all(
+      batch.map(async (id) => ({
+        id,
+        stock: await fetchStock(session, warehouseId, undefined, id),
+      })),
+    );
+    // Discard earlier balances if access to the warehouse is lost mid-read.
+    for (const { id, stock } of results) {
+      if (stock.kind === 'FORBIDDEN' || stock.kind === 'NOT_FOUND') {
+        return <Alert tone="warning">موجودی این انبار در دسترس نیست.</Alert>;
+      }
+      if (stock.kind !== 'OK') continue;
+      const { items, hasMore, nextCursor } = stock.data;
+      // Exactly one balance per product. A missing record is distinct from a recorded zero.
+      if (hasMore || nextCursor !== null || items.length > 1) continue;
+      available.set(id, items[0]?.availableQuantity ?? null);
+    }
+    // Avoid waiting through repeated gateway timeouts during an outage.
+    if (results.every(({ stock }) => stock.kind === 'UNAVAILABLE')) break;
+  }
+
+  const title = 'مقایسهٔ موجودی انبار با سفارش';
+  return (
+    <div className="mb-4">
+      <h3 className="font-medium">{title}</h3>
+      <p className="my-2 text-sm text-content-muted">
+        موجودی ممکن است تغییر کند. این پیش‌نمایش کالا را رزرو نمی‌کند و به معنی ارسال یا تحویل سفارش
+        نیست.
+      </p>
+      <TableScroll label={title}>
+        <table className="w-full border-collapse text-start text-sm">
+          <thead>
+            <tr>
+              {['کالا', 'نیاز سفارش', 'قابل‌استفاده', 'نتیجهٔ مقایسه'].map((label) => (
+                <th key={label} scope="col" className="whitespace-nowrap p-2 text-start">
+                  {label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {[...products].map(([id, { name, required }]) => {
+              const balance = available.get(id);
+              return (
+                <tr key={id} className="border-t border-border">
+                  <th scope="row" className="wrap-anywhere p-2 text-start font-normal">
+                    <IsolatedText>{name}</IsolatedText>
+                    <span className="block text-xs text-content-muted">
+                      <Identifier>{id}</Identifier>
+                    </span>
+                  </th>
+                  <td className="p-2">{formatQuantity(required)}</td>
+                  <td className="p-2">{balance == null ? '—' : formatQuantity(balance)}</td>
+                  <td className="whitespace-nowrap p-2">
+                    {balance === undefined ? (
+                      'موجودی خوانده نشد'
+                    ) : balance === null ? (
+                      'موجودی ثبت نشده است'
+                    ) : balance < required ? (
+                      <strong>کسری {formatQuantity(required - balance)}</strong>
+                    ) : (
+                      'موجودی کافی است'
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </TableScroll>
+    </div>
   );
 }
 

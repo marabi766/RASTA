@@ -85,11 +85,17 @@ const created = {
   dispatchedAt: null,
   version: 1,
 };
+const productA = 'PRD_01J0000000000000000000000A';
+const productB = 'PRD_01J0000000000000000000000B';
 const supplier = {
   organizationId: SUPPLIER,
   roles: ['SUPPLIER', 'OPERATOR'],
   current: {
     ...COMPLETED_ORDER,
+    lines: COMPLETED_ORDER.lines.map((line, index) => ({
+      ...line,
+      productId: index === 0 ? productA : productB,
+    })),
     status: 'CONFIRMED',
     fulfilledAt: null,
     receiptConfirmedAt: null,
@@ -488,19 +494,141 @@ async function openInventory(link: HTMLAnchorElement) {
   return within(render(<>{children}</>).container);
 }
 
-async function startPreparation() {
-  const session = await visit([page([])], supplier);
+async function startPreparation(
+  stock: (productId: string) => object = () => page([]),
+  current = supplier.current,
+) {
+  const session = await visit([page([])], { ...supplier, current });
   const link = screen.getByRole<HTMLAnchorElement>('link', { name: /انتخاب انبار/ });
   gateway.mockClear();
   gateway.mockImplementation(async ({ path }) => {
     const correlationId = 'test-read';
-    if (path === `/v1/orders/${ORDER_ID}`) return { data: supplier.current, correlationId };
+    if (path === `/v1/orders/${ORDER_ID}`) return { data: current, correlationId };
     if (path.startsWith('/v1/warehouses?')) return { data: page([origin]), correlationId };
     if (path === `/v1/warehouses/${origin.id}`) return { data: origin, correlationId };
+    if (path.startsWith('/v1/stock?')) {
+      const product = new URL(path, 'http://portal.test').searchParams.get('productId');
+      if (product) return { data: stock(product), correlationId };
+    }
     throw new Error('Unexpected read');
   });
   return { session, link };
 }
+
+function balance(productId: string, availableQuantity: number, reservedQuantity = 0) {
+  return {
+    id: 'SKI_01J0000000000000000000000A',
+    organizationId: SUPPLIER,
+    warehouseId: origin.id,
+    productId,
+    onHandQuantity: availableQuantity + reservedQuantity,
+    reservedQuantity,
+    availableQuantity,
+    updatedAt: order.createdAt,
+  };
+}
+
+async function preview(...options: Parameters<typeof startPreparation>) {
+  const { session, link } = await startPreparation(...options);
+  const picker = await openInventory(link);
+  expect(gateway.mock.calls.some(([r]) => r.path.startsWith('/v1/stock'))).toBe(false);
+  gateway.mockClear();
+  const selected = await openInventory(
+    picker.getByRole<HTMLAnchorElement>('link', { name: /انبار نمونه/ }),
+  );
+  expect(await selected.findByRole('form', { name: 'ایجاد محموله' })).toBeVisible();
+  return { selected, session };
+}
+
+it('combines offers for one product and checks available stock once under the supplier', async () => {
+  const { selected, session } = await preview((id) => page([balance(id, 24, 12)]), {
+    ...supplier.current,
+    lines: supplier.current.lines.map((line) => ({ ...line, productId: productA })),
+  });
+  const reads = gateway.mock.calls.map(([r]) => r).filter((r) => r.path.startsWith('/v1/stock'));
+  expect(reads.map(({ path }) => path)).toEqual([
+    `/v1/stock?limit=20&warehouseId=${origin.id}&productId=${productA}`,
+  ]);
+  for (const { method, credential } of reads) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${session.accessToken}`,
+      'x-organization-id': SUPPLIER,
+    });
+  }
+  const row = selected.getByRole('row', { name: new RegExp(productA) });
+  expect(
+    within(row)
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent),
+  ).toEqual(['۳۰', '۲۴', 'کسری ۶']);
+  expect(selected.getByText(/رزرو نمی‌کند.*ارسال یا تحویل/)).toBeVisible();
+  expect(selected.queryByText('موجودی کافی است')).toBeNull();
+});
+
+it('keeps exact and surplus balances separate even when product names match', async () => {
+  const { selected } = await preview((id) => page([balance(id, id === productA ? 10 : 21)]), {
+    ...supplier.current,
+    lines: supplier.current.lines.map((line) => ({ ...line, productName: 'کالای نمونه' })),
+  });
+  expect(selected.getAllByText('موجودی کافی است')).toHaveLength(2);
+  expect(selected.queryByText(/کسری/)).toBeNull();
+});
+
+it.each([
+  ['outage', new GatewayRequestError(503, 'test-down')],
+  ['another tenant', page([{ ...balance(productA, 987), organizationId: STRANGER }])],
+  ['another warehouse', page([{ ...balance(productA, 987), warehouseId: 'WHS_OTHER' }])],
+  ['another product', page([balance(productB, 987)])],
+  ['duplicate balances', page([balance(productA, 987), balance(productA, 987)])],
+  ['incomplete page', page([balance(productA, 987)], 'next')],
+] as const)(
+  'shows no guessed balance for %s while retaining verified zero stock',
+  async (_, data) => {
+    const { selected } = await preview((id) => {
+      if (id === productB) return page([balance(id, 0, 20)]);
+      if (data instanceof Error) throw data;
+      return data;
+    });
+    expect(selected.getByText('موجودی خوانده نشد')).toBeVisible();
+    expect(selected.getByText('کسری ۲۰')).toBeVisible();
+    expect(selected.queryByText('کسری ۱۰')).toBeNull();
+    expect(selected.queryByText('موجودی کافی است')).toBeNull();
+    expect(selected.queryByText('۹۸۷')).toBeNull();
+  },
+);
+
+it('distinguishes a missing balance from a shortage', async () => {
+  const { selected } = await preview();
+  expect(selected.getAllByText('موجودی ثبت نشده است')).toHaveLength(2);
+  expect(selected.queryByText(/کسری/)).toBeNull();
+});
+
+it('withholds all balances on loss of warehouse access', async () => {
+  const { selected } = await preview((id) => {
+    if (id === productB) throw new GatewayRequestError(403, 'test-refused');
+    return page([balance(id, 987)]);
+  });
+  expect(selected.getByText('موجودی این انبار در دسترس نیست.')).toBeVisible();
+  expect(selected.queryByText('۹۸۷')).toBeNull();
+});
+
+it('rejects a selected warehouse link after switching tenants before any read', async () => {
+  const { session, link } = await startPreparation();
+  const picker = await openInventory(link);
+  gateway.mockClear();
+  jest.mocked(currentSession).mockResolvedValue({
+    ...session,
+    organizationId: STRANGER,
+    accessToken: actingAccessToken(STRANGER, supplier.roles),
+  });
+  const selected = await openInventory(
+    picker.getByRole<HTMLAnchorElement>('link', { name: /انبار نمونه/ }),
+  );
+  expect(gateway).not.toHaveBeenCalled();
+  expect(selected.queryByRole('table')).toBeNull();
+  expect(selected.queryByRole('form')).toBeNull();
+});
 
 async function prepare() {
   const { session, link } = await startPreparation();
