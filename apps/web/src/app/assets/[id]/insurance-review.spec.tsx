@@ -159,6 +159,7 @@ it.each([
         confirmation,
       })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
+      .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation })
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation });
     render(
       <InsuranceReview
@@ -175,15 +176,26 @@ it.each([
     expect(screen.getAllByRole('button')).toEqual([check]);
     expect(screen.queryByRole('radio')).toBeNull();
     fireEvent.click(check);
+    expect(
+      await screen.findByText(/شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست/),
+    ).toBeVisible();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+    const recheck = screen.getByRole('button', status);
+    expect(screen.getAllByRole('button')).toEqual([recheck]);
+    fireEvent.click(recheck);
     expect(await screen.findByText(/پاسخ شبیه‌ساز تأیید نشد/)).toBeVisible();
     expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
     expect(screen.queryByRole('radio')).toBeNull();
-    expect(action).toHaveBeenCalledTimes(3);
-    const [asset, policy, , form] = action.mock.calls[2]!;
-    expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
-    expect(Array.from(form.entries())).toEqual([
-      [CSRF_FIELD, review.csrfToken],
-      [statusField, confirmation],
-    ]);
+    expect(action).toHaveBeenCalledTimes(4);
+    for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
+      expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [statusField, confirmation],
+      ]);
+    }
   },
 );

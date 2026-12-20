@@ -1560,6 +1560,56 @@ describe('reading', () => {
           return form;
         }
 
+        it.each([
+          ['new sale repricing', null, both, repriced, NEW_SALE_STATUS_FIELD],
+          [
+            'renewal repricing',
+            renewal.id,
+            boundRenewal,
+            { ...repricedRenewal, ownershipBinding: binding },
+            RENEWAL_STATUS_FIELD,
+          ],
+          [
+            'ownership change',
+            renewal.id,
+            boundRenewal,
+            { ...renewing, ownershipBinding: 'B'.repeat(43) },
+            RENEWAL_STATUS_FIELD,
+          ],
+          ['missing binding', renewal.id, boundRenewal, renewing, RENEWAL_STATUS_FIELD],
+        ] as const)(
+          'keeps a lost reply unresolved after %s without another POST',
+          async (_reason, policy, initial, changed, statusField) => {
+            const form = await (policy ? renewalConfirmation() : confirmationForm());
+            const confirmation = String(form.get(SUBMISSION_FIELD));
+            const methods: (string | undefined)[] = [];
+            let interrupted = false;
+            await withFetch(
+              async (url, init) => {
+                methods.push(init?.method);
+                if (init?.method === 'POST') {
+                  interrupted = true;
+                  return answering({}, 504).impl(url, init);
+                }
+                if (String(url).endsWith('/insurance-policies'))
+                  return answering([renewal]).impl(url, init);
+                return answering(interrupted ? changed : initial).impl(url, init);
+              },
+              async () => {
+                expect(await submit(form, ASSET, policy)).toEqual({ kind: 'RETRY', confirmation });
+                form.delete(SUBMISSION_FIELD);
+                form.set(statusField, confirmation);
+                expect(await submit(form, ASSET, policy)).toEqual({
+                  kind: 'STATUS_TERMS_CHANGED',
+                  confirmation,
+                });
+              },
+            );
+            const reads = policy ? ['GET', 'GET'] : ['GET'];
+            expect(methods).toEqual([...reads, 'POST', ...reads]);
+          },
+        );
+
         it('checks a lost renewal reply with the original key until both policy and ownership proofs match', async () => {
           const form = await renewalConfirmation();
           const confirmation = String(form.get(SUBMISSION_FIELD));
