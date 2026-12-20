@@ -126,3 +126,12 @@ html[data-rasta-theme='dark'] body :is(#groups, #reader select, .library-tools s
   line-height: 1.55;
   user-select: all;
 }
+
+/* Justify prose, including guide and form copy injected after page load. */
+body p,
+#service-hub .hub-result p {
+  text-align: justify;
+  text-align-last: start;
+  text-justify: inter-word;
+  overflow-wrap: anywhere;
+}
