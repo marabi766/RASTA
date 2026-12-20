@@ -6,6 +6,7 @@ import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { fetchReturnOrder } from '@/server/orders';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { moduleEnabled } from '@/server/province';
 import { readReturnRefund, type ReturnRefund } from '@/server/return-refund';
 import {
   RETURN_ORDER_ID_PATTERN,
@@ -90,7 +91,7 @@ export default async function SettlementPage({
   const payer = result.kind === 'OK' && caller.organizationId === result.data.payerOrganizationId;
   const parsed = returnIdSchema.safeParse(query.returnId);
   const lookup =
-    payer && canReadReturns(caller.roles)
+    moduleEnabled('parts') && payer && canReadReturns(caller.roles)
       ? {
           context: pageContext(session),
           stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
