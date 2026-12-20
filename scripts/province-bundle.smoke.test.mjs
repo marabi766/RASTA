@@ -16,6 +16,7 @@ const workspace = realpathSync(join(import.meta.dirname, '..'));
 const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
 // Each reduced profile needs its own pinned bundle, even with the same services.
 const partsRoot = 'RASTA_PROVINCE_PARTS_SMOKE_ROOT';
+const rewardsRoot = 'RASTA_PROVINCE_REWARDS_SMOKE_ROOT';
 const procurementRoot = 'RASTA_PROVINCE_PROCUREMENT_SMOKE_ROOT';
 const preload = readFileSync(
   join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
@@ -32,15 +33,15 @@ const services = [
   'procurement',
   'supplier',
 ];
-const apiPaths = {
-  parts: ['orders'],
-  procurement: ['demand-requests', 'aggregations'],
-  rfq: ['rfqs', 'rfqs/R1/quotations/mine'],
-  inventory: ['warehouses'],
-  rewards: ['rewards'],
+const apiRoutes = {
+  parts: { service: 'MARKETPLACE_SERVICE_URL', paths: ['orders', 'returns'] },
+  procurement: { service: 'PROCUREMENT_SERVICE_URL', paths: ['demand-requests', 'aggregations'] },
+  rfq: { service: 'PROCUREMENT_SERVICE_URL', paths: ['rfqs', 'rfqs/R1/quotations/mine'] },
+  inventory: { service: 'INVENTORY_SERVICE_URL', paths: ['warehouses'] },
+  rewards: { service: 'ECONOMIC_SERVICE_URL', paths: ['rewards', 'rewards/me'] },
 };
 const pagePaths = {
-  parts: ['/orders'],
+  parts: ['/orders', '/returns', '/returns/R1'],
   procurement: [
     '/procurement/demands',
     '/procurement/discovery',
@@ -51,7 +52,7 @@ const pagePaths = {
     '/procurement/discovery?view=supplier&cursor=next&ctx=abcdefghijklmnop',
   ],
   inventory: ['/inventory'],
-  rewards: ['/rewards'],
+  rewards: ['/rewards', '/rewards/rules'],
 };
 const host = '127.0.0.1';
 const secret = () => randomBytes(32).toString('hex');
@@ -197,12 +198,6 @@ async function gatewayFixture(t, env) {
 }
 
 async function probe(app, port, gateway, webOrigin, modules) {
-  const enabled = [];
-  const disabled = [];
-  for (const [name, paths] of Object.entries(app === 'web' ? pagePaths : apiPaths)) {
-    const target = modules.includes(name) ? enabled : disabled;
-    target.push(...paths);
-  }
   const get = (path, headers) => {
     const url = 'http://' + host + ':' + port + path;
     const signal = AbortSignal.timeout(5000);
@@ -212,30 +207,34 @@ async function probe(app, port, gateway, webOrigin, modules) {
       : credentialFetch(url, { headers, signal });
   };
   if (app === 'api-gateway') {
-    for (const path of [...enabled, ...disabled]) {
+    const routes = Object.entries(apiRoutes).flatMap(([name, { service, paths }]) =>
+      paths.map((path) => ({ path, service, enabled: modules.includes(name) })),
+    );
+    for (const { path } of routes) {
       const response = await get('/v1/' + path);
       assert.equal(response.status, 401, path);
       await response.body?.cancel();
     }
     assert.equal(gateway.requests.length, 0);
-    const foreign = await get('/v1/orders', {
-      ...gateway.headers,
-      'x-organization-id': randomUUID(),
-    });
-    assert.equal(foreign.status, 403);
-    assert.equal((await foreign.json()).code, 'TENANT_MISMATCH');
-    assert.equal(gateway.requests.length, 0);
-    for (const path of disabled) {
+    for (const { path } of routes.filter((route) => route.enabled)) {
+      const foreign = await get('/v1/' + path, {
+        ...gateway.headers,
+        'x-organization-id': randomUUID(),
+      });
+      assert.equal(foreign.status, 403, path);
+      assert.equal((await foreign.json()).code, 'TENANT_MISMATCH', path);
+      assert.equal(gateway.requests.length, 0, path);
+    }
+    for (const { path } of routes.filter((route) => !route.enabled)) {
       const response = await get('/v1/' + path, gateway.headers);
       assert.equal(response.status, 403, path);
       assert.equal((await response.json()).code, 'FORBIDDEN');
       assert.equal(gateway.requests.length, 0, path);
     }
-    for (const path of enabled) {
+    for (const { path, service } of routes.filter((route) => route.enabled)) {
       const response = await get('/v1/' + path, gateway.headers);
       await response.body?.cancel();
       assert.equal(response.status, 503, path);
-      const service = path === 'orders' ? 'MARKETPLACE_SERVICE_URL' : 'PROCUREMENT_SERVICE_URL';
       assert.deepEqual(gateway.requests.splice(0), [
         [service, 'GET', '/v1/' + path, true, true, true],
       ]);
@@ -243,16 +242,35 @@ async function probe(app, port, gateway, webOrigin, modules) {
     return;
   }
   assert.equal(app, 'web');
+  const enabled = [];
+  const disabled = [];
+  for (const [name, paths] of Object.entries(pagePaths)) {
+    const target = modules.includes(name) ? enabled : disabled;
+    target.push(...paths);
+  }
   // The preload binds an ephemeral internal port distinct from WEB_PUBLIC_ORIGIN.
   const login = new URL('/login', webOrigin);
   for (const path of enabled) {
     const response = await get(path);
-    assert.equal(response.status, 307, path);
-    const location = new URL(response.headers.get('location'), webOrigin);
+    let target;
+    if (response.status === 200 && pagePaths.rewards.includes(path)) {
+      // The rewards loading boundary can start streaming before Next redirects to login.
+      const html = await response.text();
+      const redirect =
+        /<meta id="__next-page-redirect" http-equiv="refresh" content="1;url=([^"]+)"\/?>/.exec(
+          html,
+        );
+      target = redirect?.[1];
+    } else {
+      assert.equal(response.status, 307, path);
+      target = response.headers.get('location');
+      await response.body?.cancel();
+    }
+    assert.ok(target, path);
+    const location = new URL(target, webOrigin);
     assert.deepEqual([...location.searchParams], [['returnTo', path]], path);
     location.search = '';
     assert.equal(location.href, login.href, path);
-    await response.body?.cancel();
   }
   for (const path of disabled) {
     const response = await get(path);
@@ -408,6 +426,12 @@ test(
       `Set ${procurementRoot} for procurement without RFQ coverage`,
   },
   (t) => smoke(t, procurementRoot, ['parts', 'procurement']),
+);
+
+test(
+  'relocated production province deployment with parts and rewards',
+  { skip: process.env[rewardsRoot] === undefined && `Set ${rewardsRoot} for rewards coverage` },
+  (t) => smoke(t, rewardsRoot, ['parts', 'rewards']),
 );
 
 test(
