@@ -1,4 +1,10 @@
-import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
+import { eventEnvelopeSchema } from '@rasta/contracts';
+import {
+  RastaError,
+  runWithContext,
+  type OutboxRow,
+  type RequestContext,
+} from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { WORKFLOW, type PolicySnapshot } from '../policy/policy.state-machine';
@@ -7,11 +13,13 @@ import { bindApprovalTerms, type VerifiedOpenedBid } from './approval-terms';
 
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore, idempotentRequest } from '../shared/idempotency';
-import { ApprovalCommand, type ApprovalDependencies } from './approval-command';
+import { ApprovalCommand } from './approval-command';
+import { createEnqueueDecisionAudit } from './approval-decision-audit';
 
 type Decide = Awaited<ReturnType<typeof prepareApprovalDecision>>;
 type Round = Parameters<Decide>[0];
 const env = {
+  SERVICE_VERSION: '1.0.0',
   RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
   PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30000,
   PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 5000,
@@ -19,6 +27,10 @@ const env = {
 } as unknown as ProcurementEnv;
 const access = new ProcurementAccess(env);
 const now = new Date('2031-02-02T12:00:00Z');
+const requestId = '1'.repeat(26);
+const correlationId = '2'.repeat(26);
+const topic = 'rasta.procurement.v1';
+const priorSequence = 6;
 const buyer = 'ORG_' + '1'.repeat(26);
 const supplier = 'ORG_' + '2'.repeat(26);
 const authority = 'ORG-UNION';
@@ -72,7 +84,7 @@ const first = person('first');
 const second = person('second');
 const requester = person('requester');
 const pending: Round = {
-  id: 'approval-sample',
+  id: 'POA_' + '5'.repeat(26),
   policy,
   terms: bindApprovalTerms(selection, opened),
   requester,
@@ -92,12 +104,13 @@ const grant = { decision: 'GRANT' };
 const stale = { status: 409, details: [{ code: 'APPROVAL_STALE' }] };
 const key = 'sample-key';
 type Tx = ExtendedPrismaClient;
-type Audit = Parameters<ApprovalDependencies['enqueueAudit']>[1];
+type Audit = Omit<OutboxRow, 'publishedAt' | 'attempts' | 'lastError'>;
 type Replay = { hash: string; status: number; body: unknown; targetId: string | undefined };
 
 class State {
   round = pending;
   steps: ReturnType<Decide>[] = [];
+  sequence = priorSequence;
   audits: Audit[] = [];
   receipts = new Map<string, Replay>();
 }
@@ -110,7 +123,8 @@ class Harness {
   chosen = selection;
   time = now;
   liveRoles: string[] = [step.role];
-  auditFailure = false;
+  failure?: 'allocation' | 'insert' | 'receipt';
+  readonly allocate = jest.fn();
   affected = 1;
   readonly refused = jest.fn().mockResolvedValue(undefined);
   private tail = Promise.resolve();
@@ -121,7 +135,8 @@ class Harness {
   });
   private readonly command: ApprovalCommand;
 
-  constructor() {
+  constructor(auditPatch: Record<string, unknown> = {}) {
+    const enqueue = createEnqueueDecisionAudit(env);
     jest.spyOn(this.store, 'claim').mockImplementation(async (_endpoint, id, body, hasher) => {
       const row = this.state.receipts.get(id);
       if (!row) return { kind: 'PROCEED', token: hasher.hash(body), claimedAt: now };
@@ -133,6 +148,7 @@ class Harness {
       .spyOn(this.store, 'storeResponse')
       .mockImplementation(async (tx, _endpoint, id, hash, status, body, _deadline, targetId) => {
         this.draft(tx).receipts.set(id, { hash, status, body, targetId });
+        if (this.failure === 'receipt') throw new Error('Receipt unavailable');
       });
     this.command = new ApprovalCommand({
       access,
@@ -150,9 +166,10 @@ class Harness {
           const prior = this.tail;
           this.tail = new Promise<void>((resolve) => this.unlock.set(tx, resolve));
           await prior;
-          const { round, steps, audits, receipts } = this.state;
+          const { round, steps, audits, receipts, sequence } = this.state;
           this.working.set(tx, {
             round,
+            sequence,
             steps: [...steps],
             audits: [...audits],
             receipts: new Map(receipts),
@@ -187,10 +204,7 @@ class Harness {
         draft.steps.push(transition);
         return this.affected;
       },
-      enqueueAudit: async (tx, audit) => {
-        this.draft(tx).audits.push(audit);
-        if (this.auditFailure) throw new Error('Audit unavailable');
-      },
+      enqueueAudit: (tx, audit) => enqueue(tx, { ...audit, ...auditPatch }),
       auditRefusal: this.refused,
     });
   }
@@ -205,7 +219,22 @@ class Harness {
 
   private async transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
     const hold = jest.fn().mockResolvedValue([{ held: 1 }]);
-    const tx = { $queryRaw: hold } as unknown as Tx;
+    const tx = {
+      $queryRaw: hold,
+      $queryRawUnsafe: async (_sql: string, streamTopic: string, partitionKey: string) => {
+        this.allocate(streamTopic, partitionKey);
+        const draft = this.draft(tx);
+        if (this.failure === 'allocation') return [];
+        draft.sequence += 1;
+        return [{ allocated: BigInt(draft.sequence) }];
+      },
+      outboxMessage: {
+        create: async ({ data }: { data: Audit }) => {
+          this.draft(tx).audits.push(data);
+          if (this.failure === 'insert') throw new Error('Private database detail');
+        },
+      },
+    } as unknown as Tx;
     try {
       const result = await work(tx);
       const draft = this.draft(tx);
@@ -235,8 +264,8 @@ class Harness {
       authType: 'USER',
       platformUserId: true,
       startedAt: 0,
-      requestId: 'request',
-      correlationId: 'trace',
+      requestId,
+      correlationId,
     };
     return runWithContext(context, () =>
       this.command.execute(observed, input, idempotentRequest({ 'idempotency-key': requestKey })),
@@ -264,27 +293,74 @@ describe('ApprovalCommand', () => {
     expect(h.state.receipts.size).toBe(1);
   });
 
-  it('replays canonical input after final approval without disclosing terms or advancing again', async () => {
-    const h = new Harness();
-    const receipt = { approvalId: pending.id, stepOrder: 1, decision: 'APPROVED' };
-    expect(await h.execute({ ...grant, reason: 'دلیل\r\nمحرمانه' })).toEqual(receipt);
-    expect(h.state.audits).toEqual([
-      {
+  it.each([
+    ['GRANT', 'APPROVED'],
+    ['REJECT', 'REJECTED'],
+  ] as const)(
+    'records %s once on the locked buyer RFQ even on replay',
+    async (command, decision) => {
+      const h = new Harness();
+      const input = { decision: command, reason: 'دلیل محرمانه' };
+      const receipt = { approvalId: pending.id, stepOrder: 1, decision };
+      expect(await h.execute(input)).toStrictEqual(receipt);
+      expect(await h.execute(input)).toStrictEqual(receipt);
+      expect(h.state.steps).toHaveLength(1);
+      expect(h.state.receipts.size).toBe(1);
+      expect(h.allocate).toHaveBeenCalledTimes(1);
+      expect(h.allocate).toHaveBeenCalledWith(topic, identity.rfqId);
+      const metadata = {
+        aggregateType: 'PurchaseOrderApprovalRequest',
+        aggregateId: pending.id,
+        eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+        streamSeq: priorSequence + 1,
+        correlationId,
+      };
+      expect(h.state.audits).toHaveLength(1);
+      const [row] = h.state.audits;
+      expect(row).toMatchObject({
+        ...metadata,
+        topic,
+        partitionKey: identity.rfqId,
+        organizationId: buyer,
+        createdAt: now,
+      });
+      const envelope = eventEnvelopeSchema.parse(row?.payload);
+      expect(envelope).toMatchObject({
+        ...metadata,
+        eventId: row?.id,
+        tenantId: buyer,
+        streamKey: identity.rfqId,
+        producer: 'procurement-service',
+        producerVersion: env.SERVICE_VERSION,
+        actor: { type: 'USER', id: first.userId },
+        occurredAt: now.toISOString(),
+      });
+      expect(envelope.payload).toStrictEqual({
+        action: 'DECIDED',
         ...receipt,
         actorId: first.userId,
         organizationId: buyer,
         authorityOrganizationId: authority,
         rfqId: identity.rfqId,
         decidedAt: now.toISOString(),
-        requestId: 'request',
-        correlationId: 'trace',
-      },
-    ]);
+        requestId,
+        correlationId,
+      });
+    },
+  );
+
+  it('replays canonical input after final approval without disclosing terms or advancing again', async () => {
+    const h = new Harness();
+    const receipt = { approvalId: pending.id, stepOrder: 1, decision: 'APPROVED' };
+    expect(await h.execute({ ...grant, reason: 'دلیل\r\nمحرمانه' })).toEqual(receipt);
     await h.execute(grant, second, 'final-key', { ...target, currentStepOrder: 2 });
     expect(h.state.round.status).toBe('APPROVED');
     expect(await h.execute({ ...grant, reason: 'دلیل\nمحرمانه' })).toEqual(receipt);
     expect(h.state.steps).toHaveLength(2);
-    expect(h.state.audits).toHaveLength(2);
+    expect(h.state.audits.map((row) => row.streamSeq)).toEqual([
+      priorSequence + 1,
+      priorSequence + 2,
+    ]);
     expect(h.state.receipts.get(key)?.body).toEqual(receipt);
   });
 
@@ -380,15 +456,40 @@ describe('ApprovalCommand', () => {
     expect(h.state).toEqual(new State());
   });
 
-  it('rolls back the decision and outbox on audit failure and permits same-key retry', async () => {
-    const h = new Harness();
-    h.auditFailure = true;
-    await expect(h.execute()).rejects.toThrow('Audit unavailable');
+  it.each([
+    { authorityOrganizationId: buyer },
+    { actorId: second.userId },
+    { requestId: correlationId },
+    { correlationId: requestId },
+    { stepOrder: 0 },
+    { decision: 'PENDING' },
+    { reason: 'محرمانه' },
+    { amountMinor: threshold },
+    { supplierOrganizationId: supplier },
+  ])('refuses mismatched or private evidence before allocation %#', async (patch) => {
+    const h = new Harness(patch);
+    await expect(h.execute()).rejects.toMatchObject({ status: 500 });
+    expect(h.allocate).not.toHaveBeenCalled();
     expect(h.state).toEqual(new State());
-    h.auditFailure = false;
-    await h.execute();
-    expect(h.state.steps).toHaveLength(1);
-    expect(h.state.audits).toHaveLength(1);
-    expect(h.state.receipts.size).toBe(1);
   });
+
+  it.each(['allocation', 'insert', 'receipt'] as const)(
+    'rolls back the decision, sequence, outbox and receipt on %s failure and permits same-key retry',
+    async (failure) => {
+      const h = new Harness();
+      h.failure = failure;
+      await expect(h.execute()).rejects.toThrow(
+        failure === 'receipt'
+          ? 'Receipt unavailable'
+          : 'Could not enqueue purchase order approval decision audit',
+      );
+      expect(h.state).toEqual(new State());
+      delete h.failure;
+      await h.execute();
+      expect(h.state.steps).toHaveLength(1);
+      expect(h.state.audits).toHaveLength(1);
+      expect(h.state.sequence).toBe(priorSequence + 1);
+      expect(h.state.receipts.size).toBe(1);
+    },
+  );
 });
