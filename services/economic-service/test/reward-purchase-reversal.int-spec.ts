@@ -25,6 +25,7 @@ const rewardIds = [id('RWD'), id('RWD')].sort();
 describe('purchase reversal review boundary', () => {
   it.each([
     { query: { outstandingOnly: true }, invalid: { outstandingOnly: 'false' } },
+    { query: { outsideFrozenSetOnly: true }, invalid: { outsideFrozenSetOnly: 'false' } },
     {
       query: { reservationPointMismatchOnly: true },
       invalid: { reservationPointMismatchOnly: 'false' },
@@ -406,6 +407,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       // The local rule differs. Only the foreign tenant has global detail.
       const both = { ...filter, missingReservationDetailOnly: true };
       const beforeRepair = await writes(tx);
+      await expect(applications(tx, buyer, { outsideFrozenSetOnly: true })).resolves.toStrictEqual({
+        items: [],
+      });
       await expect(applications(tx, buyer, both)).resolves.toStrictEqual(page);
       expect(await writes(tx)).toBe(beforeRepair);
       await tx.$executeRaw`
@@ -535,6 +539,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const mismatch = { reservationPointMismatchOnly: true };
       const mismatched = scenario.label === 'mismatched';
       const missing = { missingReservationDetailOnly: true };
+      await expect(
+        applications(tx, buyer, { ...filter, ...missing, outsideFrozenSetOnly: true }),
+      ).resolves.toStrictEqual({ items: scenario.points === null ? [application] : [] });
       await expect(applications(tx, buyer, missing)).resolves.toStrictEqual({
         items: scenario.points === null ? [application] : [],
       });
@@ -950,6 +957,106 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('pages equal-point beneficiary and rule substitutions independently of reservation gaps', async () => {
+    await check('SETTLED', async (tx) => {
+      async function reviewedPurchase(
+        digit: string,
+        userId: string,
+        ruleId: string,
+        organizationId = buyer,
+        orderId = id('ORD'),
+      ): Promise<{
+        orderId: string;
+        settlementId: string;
+        status: 'APPLIED';
+        hasPendingCase: boolean;
+        appliedGrossMinor: bigint;
+        remainingGrossMinor: bigint;
+      }> {
+        const transactionId = id('TXN');
+        const settlementId = `STL_${digit.repeat(26)}`;
+        const subject = organizationId === buyer ? 'member-a' : 'member-c';
+        await seedPurchase(tx, 'REVERSED', organizationId, orderId, transactionId, settlementId);
+        await applied(tx, gross, 1n, { organizationId, transactionId, settlementId });
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward_source_evaluation
+            (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+          VALUES (${organizationId}, 'ORDER_COMPLETED', ${orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                  ARRAY['global'], ${subject})
+        `;
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward_purchase_reservation_detail
+            (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+          VALUES (${organizationId}, 'ORDER_COMPLETED', ${orderId}, 'global', 3, '2026-01')
+        `;
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+            points, monetised, credit_amount_minor, journal_id, currency, user_id)
+          VALUES (${id('RWD')}, ${organizationId}, ${ruleId}, 'ORDER_COMPLETED', ${orderId}, 3, false, 0, NULL, 'IRR', ${userId})
+        `;
+        return {
+          orderId,
+          settlementId,
+          status: 'APPLIED',
+          hasPendingCase: false,
+          appliedGrossMinor: gross,
+          remainingGrossMinor: 0n,
+        };
+      }
+
+      const valid = await reviewedPurchase('1', 'member-a', 'global');
+      const other = await reviewedPurchase('2', 'member-b', 'global', foreign, valid.orderId);
+      const wrongMember = await reviewedPurchase('3', 'member-b', 'global');
+      const wrongRule = await reviewedPurchase('4', 'member-a', 'local');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'foreign', 'ORDER_COMPLETED', ${valid.orderId}, 3, false, 0, NULL, 'IRR', 'member-b'),
+               (${id('RWD')}, ${buyer}, 'local', 'ORDER_COMPLETED', ${valid.orderId}, 3, true, 1, NULL, 'IRR', 'member-b')
+      `;
+      const filter = { outsideFrozenSetOnly: true };
+      const before = await writes(tx);
+      await expect(applications(tx, buyer, { outsideFrozenSetOnly: false })).resolves.toStrictEqual(
+        {
+          items: [valid, wrongMember, wrongRule],
+        },
+      );
+      await expect(applications(tx, foreign, filter)).resolves.toStrictEqual({ items: [other] });
+      await expect(applications(tx, buyer, { ...filter, limit: 1 })).resolves.toStrictEqual({
+        items: [wrongMember],
+        nextCursor: wrongMember.settlementId,
+      });
+      await expect(
+        applications(tx, buyer, { ...filter, limit: 1, cursor: wrongMember.settlementId }),
+      ).resolves.toStrictEqual({ items: [wrongRule] });
+      const mismatched = { ...filter, reservationPointMismatchOnly: true };
+      await expect(applications(tx, buyer, mismatched)).resolves.toStrictEqual({ items: [] });
+      expect(await writes(tx)).toBe(before);
+
+      // Posting the expected pair closes its gap but leaves the extra grant visible.
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${wrongRule.orderId}, 4, false, 0, NULL, 'IRR', 'member-a')
+      `;
+      const after = await writes(tx);
+      await expect(
+        applications(tx, buyer, { ...filter, outstandingOnly: true }),
+      ).resolves.toStrictEqual({
+        items: [wrongMember],
+      });
+      await expect(applications(tx, buyer, mismatched)).resolves.toStrictEqual({
+        items: [wrongRule],
+      });
+      await expect(
+        applications(tx, buyer, { ...filter, missingReservationDetailOnly: true }),
+      ).resolves.toStrictEqual({
+        items: [],
+      });
+      expect(await writes(tx)).toBe(after);
+    });
+  });
+
   it('pages only verified applications once per settlement across partial, full and mixed cases', async () => {
     await check('SETTLED', async (tx) => {
       async function purchase(
@@ -1040,7 +1147,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                (${buyer}, 'ORDER_COMPLETED', ${mixed.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED', ARRAY['global'], 'member-a')
       `;
       const filter = { outstandingOnly: true, limit: 1 };
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${partial.orderId}, 3, false, 0, NULL, 'IRR', 'member-b')
+      `;
       const beforeFilter = await writes(tx);
+      await expect(applications(tx, buyer, { outsideFrozenSetOnly: true })).resolves.toStrictEqual({
+        items: [],
+      });
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({
         items: [second],
         nextCursor: full.settlementId,

@@ -114,6 +114,7 @@ const applicationsQuery = worklistQuery.extend({
   outstandingOnly: z.boolean().optional(),
   reservationPointMismatchOnly: z.boolean().optional(),
   missingReservationDetailOnly: z.boolean().optional(),
+  outsideFrozenSetOnly: z.boolean().optional(),
 });
 
 // Keep discovery and the per-settlement breakdown on the same evidence.
@@ -135,6 +136,26 @@ function purchaseGrant(organizationId: string): Prisma.Sql {
     AND g.trigger_event = 'ORDER_COMPLETED' AND g.source_reference = t.source_reference
     AND g.points > 0 AND NOT g.monetised AND g.credit_amount_minor = 0
     AND g.journal_id IS NULL AND g.currency = t.currency`;
+}
+
+function purchaseGrantRule(organizationId: string): Prisma.Sql {
+  return Prisma.sql`rule.id = g.rule_id
+    AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
+    AND rule.trigger_event = g.trigger_event
+    AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL`;
+}
+
+// Only an evaluated purchase establishes a frozen pair to compare against.
+// Equal points or a separate matching grant cannot clear a substitution.
+function grantOutsideFrozenSet(organizationId: string): Prisma.Sql {
+  return Prisma.sql`AND EXISTS (
+    SELECT 1 FROM reward g
+    JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+    WHERE ${purchaseGrant(organizationId)}
+      AND btrim(e.subject_user_id) <> '' AND btrim(g.user_id) <> '' AND btrim(rule.id) <> ''
+      AND (g.user_id <> e.subject_user_id OR rule.id <> ALL(e.rule_ids))
+  )`;
 }
 
 const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
@@ -189,6 +210,7 @@ export async function readAppliedPurchaseReversals(
     outstandingOnly,
     reservationPointMismatchOnly,
     missingReservationDetailOnly,
+    outsideFrozenSetOnly,
   } = parsed.data;
   const rows = await db.$queryRaw<AppliedItem[]>`
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
@@ -202,6 +224,7 @@ export async function readAppliedPurchaseReversals(
       ${outstandingOnly ? frozenRuleIssue(organizationId, 'outstanding') : Prisma.empty}
       ${reservationPointMismatchOnly ? frozenRuleIssue(organizationId, 'mismatch') : Prisma.empty}
       ${missingReservationDetailOnly ? frozenRuleIssue(organizationId, 'missingDetail') : Prisma.empty}
+      ${outsideFrozenSetOnly ? grantOutsideFrozenSet(organizationId) : Prisma.empty}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
@@ -447,10 +470,7 @@ async function readPurchaseReversalSnapshot(
                         ELSE jsonb_build_object('id', g.id)
                       END ORDER BY g.id), '[]'::jsonb)
              FROM reward g
-             JOIN reward_rule rule ON rule.id = g.rule_id
-              AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
-              AND rule.trigger_event = g.trigger_event
-              AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
+             JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
              WHERE ${purchaseGrant(organizationId)}
            ) AS grants,
            CASE WHEN ${includeMembers} THEN (
