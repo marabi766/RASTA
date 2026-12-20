@@ -94,9 +94,12 @@ describeWithKafka('event flow over Kafka', () => {
     });
   }
 
-  function intentFor(sourceEventId: string) {
+  function intentFor(
+    sourceEventId: string,
+    organizationId = organizations[organizations.length - 1]!,
+  ) {
     return () =>
-      rowsFor(w.prisma, organizations[organizations.length - 1]!).then(
+      rowsFor(w.prisma, organizationId).then(
         (rows) => rows.intents.find((intent) => intent.sourceEventId === sourceEventId) ?? null,
       );
   }
@@ -177,7 +180,7 @@ describeWithKafka('event flow over Kafka', () => {
     await dispatcher?.stop();
     await Promise.all([...producers.values()].map((producer) => producer.disconnect()));
     await cleanup(w.prisma, organizations);
-    await runUnscoped('remove finance opt-outs seeded by this suite', () =>
+    await runUnscoped('remove notification opt-outs seeded by this suite', () =>
       w.prisma.client.notificationPreference.deleteMany({
         where: { organizationId: { in: organizations } },
       }),
@@ -209,12 +212,16 @@ describeWithKafka('event flow over Kafka', () => {
     return { user, muted };
   }
 
-  async function replayPayment(organizationId: string, event: EventEnvelope): Promise<void> {
+  async function replayAndWait(
+    topic: string,
+    organizationId: string,
+    event: EventEnvelope,
+  ): Promise<void> {
     // The new event id increments seenCount on the same partition only after the exact replay.
-    await publish(SOURCE_TOPICS.economic, event);
-    await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
+    await publish(topic, event);
+    await publish(topic, { ...event, eventId: ulid() });
     await waitFor(
-      'deduplicated payment event',
+      'deduplicated ' + event.eventName,
       async () => {
         const { dedupe } = await rowsFor(w.prisma, organizationId);
         return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
@@ -286,7 +293,7 @@ describeWithKafka('event flow over Kafka', () => {
         { input: payload },
       );
 
-      await replayPayment(organizationId, event);
+      await replayAndWait(SOURCE_TOPICS.economic, organizationId, event);
       await w.worker.tick();
       const rows = await rowsFor(w.prisma, organizationId);
       expect(w.recipients.queries).toContainEqual(
@@ -367,7 +374,7 @@ describeWithKafka('event flow over Kafka', () => {
       const { user, muted } = await financeAdmins(organizationId);
       const event = refundEvents(organizationId, 'PAY_' + ulid())[kind];
       await publish(SOURCE_TOPICS.economic, event);
-      await replayPayment(organizationId, event);
+      await replayAndWait(SOURCE_TOPICS.economic, organizationId, event);
       await w.worker.tick();
 
       const rows = await rowsFor(w.prisma, organizationId);
@@ -496,6 +503,104 @@ describeWithKafka('event flow over Kafka', () => {
       ),
     ).toBe(true);
   }, 150_000);
+
+  it(
+    'INSURANCE_EXPIRING reaches only the owning inbox once across replay and honors email opt-out',
+    async () => {
+      const foreign = organization();
+      const organizationId = organization();
+      const userId = newUserId();
+      const assetId = `AST_${ulid()}`;
+      const event = insuranceExpiring({
+        organizationId,
+        assetId,
+        policyId: `POL_${ulid()}`,
+        daysRemaining: 20,
+      });
+      for (const tenant of [organizationId, foreign]) {
+        w.recipients.answers.set(tenant, [{ userId, role: 'FLEET_MANAGER' }]);
+      }
+      await runUnscoped('seed the fleet manager’s email opt-out', () =>
+        w.prisma.client.notificationPreference.create({
+          data: {
+            id: `NPF_${ulid()}`,
+            organizationId,
+            userId,
+            scope: 'GLOBAL',
+            scopeKey: null,
+            channel: 'EMAIL',
+            enabled: false,
+            updatedBy: userId,
+          },
+        }),
+      );
+
+      await publish(INSURANCE_TOPIC, event);
+      const intent = await waitFor(
+        'insurance expiry intent',
+        intentFor(event.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await w.worker.tick();
+      const original = await asUser(organizationId, userId, () => inbox.list({ limit: 2 }));
+      expect(original.items).toMatchObject([
+        {
+          state: 'UNREAD',
+          ruleKey: 'insurance.expiring',
+          subjectType: 'InsurancePolicy',
+          subjectId: event.aggregateId,
+          actionPath: `/assets/${assetId}`,
+        },
+      ]);
+      const notice = original.items[0]!;
+
+      await replayAndWait(INSURANCE_TOPIC, organizationId, event);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(
+        w.recipients.queries.filter((query) => query.correlationId === event.correlationId),
+      ).toMatchObject([{ organizationId }]);
+      expect(rows.intents).toMatchObject([{ id: intent.id, status: 'DISPATCHED' }]);
+      expect(rows.deliveries).toMatchObject([
+        { intentId: intent.id, userId, status: 'SENT', attemptCount: 1 },
+      ]);
+      expect(rows.attempts).toMatchObject([
+        { deliveryId: rows.deliveries[0]!.id, outcome: 'SUCCESS' },
+      ]);
+      expect(rows.emailDeliveries).toMatchObject([
+        {
+          intentId: intent.id,
+          userId,
+          status: 'SUPPRESSED',
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+          attemptCount: 0,
+        },
+      ]);
+      expect(rows.inApp).toMatchObject([{ id: notice.id, intentId: intent.id, userId }]);
+      await asUser(organizationId, userId, async () => {
+        expect(await inbox.list({ limit: 2 })).toEqual(original);
+        expect(await inbox.get(notice.id)).toEqual(notice);
+        expect(await inbox.unreadCount()).toEqual({ count: 1, capped: false });
+      });
+      await asUser(foreign, userId, async () => {
+        expect((await inbox.list({ limit: 2 })).items).toEqual([]);
+        expect(await inbox.unreadCount()).toEqual({ count: 0, capped: false });
+        await expect(inbox.get(notice.id)).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+          status: 404,
+        });
+      });
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+        intents: [],
+        deliveries: [],
+        emailDeliveries: [],
+        attempts: [],
+        inApp: [],
+      });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
 
   it('the same eventId published twice is one intent (layer 1)', async () => {
     const organizationId = organization();
