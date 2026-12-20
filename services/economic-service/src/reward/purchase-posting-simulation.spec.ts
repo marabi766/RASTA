@@ -241,16 +241,16 @@ describe('isolated purchase posting simulation', () => {
       }
       expect(query).not.toHaveBeenCalled();
       expect(await handler().reconcile(page)).toEqual({
-        items: [{ orderId: third.orderId, compensatedGrants: null }],
+        items: [{ orderId: third.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
         nextCursor: third.orderId,
       });
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(await handler().reconcile({ ...page, cursor: third.orderId })).toEqual({
-        items: [{ orderId: first.orderId, compensatedGrants: null }],
-      });
       expect(query).toHaveBeenCalledTimes(2);
+      expect(await handler().reconcile({ ...page, cursor: third.orderId })).toEqual({
+        items: [{ orderId: first.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
+      });
+      expect(query).toHaveBeenCalledTimes(4);
       for (const [index, order] of [third, first].entries()) {
-        expect(query.mock.calls[index][1].values).toEqual(
+        expect(query.mock.calls[index * 2][1].values).toEqual(
           expect.arrayContaining([
             organizationId,
             order.orderId,
@@ -259,6 +259,74 @@ describe('isolated purchase posting simulation', () => {
         );
       }
       expect(await handler().reconcile({ ...page, cursor: first.orderId })).toEqual({ items: [] });
+    }));
+
+  it('reports a mixed page without exposing evidence or skipping purchases after a failed read', () =>
+    runWithContext(principal, async () => {
+      const fourth = { ...first, orderId: 'ORD_00000000000000000000000004' };
+      const orders = [first, second, third, fourth];
+      const query = jest.fn();
+      const handler = new PurchasePostingSimulation((scope) => reserve(scope, 15n), clear, {
+        $queryRaw: query,
+      });
+      for (const order of orders) expect(await handler.simulate(order)).toBe(5);
+      function purchase(order: typeof first): Purchase {
+        return { ...order, settlementId: order.orderId.replace('ORD', 'STL') };
+      }
+      function queueApplied(order: typeof first, reversalId: string): void {
+        const scope = purchase(order);
+        const grants = handler.reversal(scope)?.postedGrants(scope);
+        query
+          .mockResolvedValueOnce([{ reversalId, grossMinor: 100n }])
+          .mockResolvedValueOnce([
+            { ...applied, orderId: scope.orderId, settlementId: scope.settlementId, reversalId },
+          ])
+          .mockResolvedValueOnce([
+            {
+              ...beforePosting,
+              grants: grants?.map((grant) => ({ ...grant, userId })),
+              evaluation: { userId, rules: [{ ruleId, reservedPoints: 5 }] },
+            },
+          ]);
+      }
+      const page = { organizationId, userId, limit: orders.length };
+      queueApplied(first, caseId);
+      expect(await handler.reconcile({ ...page, limit: 1 })).toEqual({
+        items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
+        nextCursor: first.orderId,
+      });
+      queueApplied(first, caseId);
+      query
+        .mockRejectedValueOnce(new Error('reader unavailable'))
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          {
+            id: purchase(third).settlementId,
+            organizationId,
+            payerOrganizationId: organizationId,
+            payeeOrganizationId: supplier,
+            sourceType: 'ORDER',
+            sourceReference: third.orderId,
+            transactionType: 'MARKETPLACE_ORDER',
+            businessLine: 'PARTS',
+            status: 'SETTLED',
+          },
+        ]);
+      queueApplied(fourth, `SRV_${'4'.repeat(26)}`);
+      expect(await handler.reconcile(page)).toEqual({
+        items: [
+          { orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+          { orderId: second.orderId, status: 'UNRESOLVED', compensatedGrants: null },
+          { orderId: third.orderId, status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 },
+          { orderId: fourth.orderId, status: 'COMPENSATED', compensatedGrants: 1 },
+        ],
+      });
+      expect(orders.map((order) => handler.statement(purchase(order))?.netPoints)).toEqual([
+        0n,
+        5n,
+        5n,
+        0n,
+      ]);
     }));
 
   it('recovers missed deliveries across an outage and races event replay without financial writes', () =>
@@ -289,17 +357,24 @@ describe('isolated purchase posting simulation', () => {
         { reversalId: caseId, grossMinor: 100n, commissionMinor: 1n, netMinor: 99n },
       ];
       const recover = () => handler().reconcile({ organizationId, userId });
-      db.$queryRaw.mockRejectedValueOnce(new Error('reader unavailable')).mockResolvedValueOnce([]);
+      db.$queryRaw
+        .mockRejectedValueOnce(new Error('reader unavailable'))
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]);
       const unresolved = {
-        items: [first, second].map(({ orderId }) => ({ orderId, compensatedGrants: null })),
+        items: [first, second].map(({ orderId }) => ({
+          orderId,
+          status: 'UNRESOLVED',
+          compensatedGrants: null,
+        })),
       };
       expect(await recover()).toEqual(unresolved);
-      expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(db.$queryRaw).toHaveBeenCalledTimes(3);
       expect(handler().statement(purchase)?.netPoints).toBe(16n);
 
       db.$queryRaw.mockImplementation(
         async (sql: TemplateStringsArray, query: { values: unknown[] }) => {
-          if (!query.values.includes(organizationId) || query.values.includes(second.orderId))
+          if (!query.values?.includes(organizationId) || query.values.includes(second.orderId))
             return [];
           if (query.values.includes(caseId)) return [applied];
           return sql.join('').includes('jsonb_agg') ? [full] : discover;
@@ -314,7 +389,10 @@ describe('isolated purchase posting simulation', () => {
         [recovery?.items[0]?.compensatedGrants, event, retry?.items[0]?.compensatedGrants].sort(),
       ).toEqual([0, 0, 2]);
       const replay = {
-        items: [{ orderId: first.orderId, compensatedGrants: 0 }, unresolved.items[1]],
+        items: [
+          { orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+          unresolved.items[1],
+        ],
       };
       expect(await recover()).toEqual(replay);
       expect(handler().statement(purchase)?.lines).toEqual(

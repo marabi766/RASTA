@@ -15,6 +15,7 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
 import {
   type PurchasePointsStatement,
+  type PurchaseReconciliation,
   PurchaseReversalSimulation,
   type ReversalReader,
 } from './purchase-reversal-simulation';
@@ -46,7 +47,7 @@ const reconciliationPage = scopeSchema.omit({ orderId: true }).extend({
   limit: z.number().int().min(1).max(100).prefault(25),
 });
 type ReconciliationResult = {
-  items: { orderId: string; compensatedGrants: number | null }[];
+  items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
 };
 
@@ -175,18 +176,22 @@ function trackPosting(
     );
   }
   let current = project();
-  async function refresh(delivery: Promise<number | null>): Promise<number | null> {
-    const result = await delivery;
-    if (result !== null) current = project();
-    return result;
-  }
   return {
     reversal: Object.freeze<Reversal>({
       postedGrants: (scope) => seed.postedGrants(scope),
       statement: (scope) => seed.statement(scope),
       balance: (scope) => seed.balance(scope),
-      simulate: (scope, id) => refresh(seed.simulate(scope, id)),
-      reconcile: (scope) => refresh(seed.reconcile(scope)),
+      simulate: async (scope, id) => {
+        const result = await seed.simulate(scope, id);
+        if (result !== null) current = project();
+        return result;
+      },
+      reconcile: async (scope) => {
+        const result = await seed.reconcile(scope);
+        if (result?.status === 'COMPENSATED' || result?.status === 'ALREADY_COMPENSATED')
+          current = project();
+        return result;
+      },
     }),
     totals: () => current && { ...current },
   };
@@ -245,8 +250,8 @@ export class PurchasePostingFixtureStore {
       : null;
   }
 
-  /** SYSTEM only. Page through this buyer's postings in insertion order. A null
-   * count means no confirmed offset. Retry the same page after reader failure. */
+  /** SYSTEM only. Retry unresolved items by replaying the buyer's bounded page.
+   * A failed evidence read does not block later purchases on the same page. */
   async reconcile(input: unknown): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
     if (!page || !this.reversalDb || !canAccessPurchaseReservation(page.organizationId))
@@ -267,14 +272,14 @@ export class PurchasePostingFixtureStore {
     for (const orderId of batch) {
       const order = this.orders.get(JSON.stringify([organizationId, orderId]));
       if (order?.userId !== userId || !order.posting) return null;
-      const compensatedGrants = await order.posting.reversal.reconcile({
+      const result = await order.posting.reversal.reconcile({
         organizationId,
         userId,
         orderId,
         settlementId: order.settlementId,
       });
-      if (!canAccessPurchaseReservation(organizationId)) return null;
-      items.push({ orderId, compensatedGrants });
+      if (!result || !canAccessPurchaseReservation(organizationId)) return null;
+      items.push({ orderId, ...result });
     }
     const last = batch.at(-1);
     return hasMore && last ? { items, nextCursor: last } : { items };

@@ -30,6 +30,7 @@ const full = {
   evaluation: { userId, rules: [ruleA, ruleB] },
 };
 const opening = { netPoints: 18n, compensations: [] };
+const unresolved = { status: 'UNRESOLVED', compensatedGrants: null };
 const closing = {
   netPoints: 0n,
   compensations: [
@@ -58,26 +59,90 @@ describe('purchase reversal simulation', () => {
         { status: 'PARTIALLY_REVERSED', fullyReversed: false },
         { evaluation: { ...full.evaluation, userId: 'USR-TEST-OTHER' } },
         { grants: [postedA, { ...postedB, userId: 'USR-TEST-OTHER' }] },
+        {
+          grants: [
+            { ...postedA, id: b.id },
+            { ...postedB, id: a.id },
+          ],
+        },
         { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: 10 }] } },
       ]) {
         db.$queryRaw
           .mockResolvedValueOnce(discovery)
           .mockResolvedValueOnce([target])
           .mockResolvedValueOnce([{ ...full, ...change }]);
-        await expect(simulation.reconcile(scope)).resolves.toBeNull();
+        await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
         expect(simulation.balance(scope)).toEqual(opening);
       }
       db.$queryRaw
         .mockResolvedValueOnce(discovery)
         .mockResolvedValueOnce([{ ...target, orderId: `ORD_${'9'.repeat(26)}` }]);
-      await expect(simulation.reconcile(scope)).resolves.toBeNull();
+      await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
       expect(simulation.balance(scope)).toEqual(opening);
       db.$queryRaw
         .mockResolvedValueOnce(discovery)
         .mockResolvedValueOnce([target])
         .mockResolvedValueOnce([full]);
-      await expect(simulation.reconcile(scope)).resolves.toBe(2);
+      await expect(simulation.reconcile(scope)).resolves.toEqual({
+        status: 'COMPENSATED',
+        compensatedGrants: 2,
+      });
       expect(simulation.balance(scope)).toEqual(closing);
+      for (const snapshot of [{ ...full, grants: [postedA] }, full]) {
+        db.$queryRaw
+          .mockResolvedValueOnce(discovery)
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([snapshot]);
+        await expect(simulation.reconcile(scope)).resolves.toEqual(
+          snapshot === full ? { status: 'ALREADY_COMPENSATED', compensatedGrants: 0 } : unresolved,
+        );
+        expect(simulation.balance(scope)).toEqual(closing);
+      }
+      db.$queryRaw.mockResolvedValueOnce([]);
+      await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
+      expect(simulation.balance(scope)).toEqual(closing);
+    }));
+
+  it('requires clear evidence for the original buyer, settlement and order', () =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      const settled = {
+        id: settlementId,
+        organizationId: scope.organizationId,
+        payerOrganizationId: scope.organizationId,
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        status: 'SETTLED',
+      };
+      for (const rows of [
+        [],
+        [settled, settled],
+        [{ ...settled, id: `STL_${'9'.repeat(26)}` }],
+        [{ ...settled, organizationId: 'ORG-TEST-OTHER' }],
+        [{ ...settled, payerOrganizationId: 'ORG-TEST-OTHER' }],
+        [{ ...settled, sourceReference: `ORD_${'9'.repeat(26)}` }],
+        [{ ...settled, status: 'REVERSED' }],
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce(rows);
+        await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
+        expect(simulation.balance(scope)).toEqual(opening);
+      }
+    }));
+
+  it('leaves grants unchanged when discovery, clearance, case or grant reads fail', () =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      const discovery = [{ reversalId: first }];
+      for (const prefix of [[], [[]], [discovery], [discovery, [target]]]) {
+        for (const rows of prefix) db.$queryRaw.mockResolvedValueOnce(rows);
+        db.$queryRaw.mockRejectedValueOnce(new Error('reader unavailable'));
+        await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
+        expect(simulation.balance(scope)).toEqual(opening);
+        expect(db.$queryRaw).toHaveBeenCalledTimes(prefix.length + 1);
+        db.$queryRaw.mockClear();
+      }
     }));
 
   it.each([
