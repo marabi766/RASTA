@@ -2,10 +2,13 @@
 
 import { notFound, redirect } from 'next/navigation';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from '@/server/csrf';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
+  type IssuanceLookupResult,
+  lookupIssuance,
   lookupPurchase,
   lookupPurchaseStatement,
   type PurchaseStatementResult,
@@ -15,6 +18,22 @@ import {
 } from '@/server/rewards';
 import { sessionOrganization } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
+
+export async function submitIssuanceLookup(
+  form: FormData,
+): Promise<IssuanceLookupResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !(form instanceof FormData) ||
+    [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
+    !verifyCsrf(session, form).ok ||
+    !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
+  )
+    return { kind: 'forbidden' };
+  if (form.getAll('issuanceReference').length !== 1) return { kind: 'invalid' };
+  return lookupIssuance(session, form.get('issuanceReference'));
+}
 
 export async function findPurchasePoints(
   form: FormData,

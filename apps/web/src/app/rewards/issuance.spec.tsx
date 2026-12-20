@@ -1,13 +1,16 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expectNotDisclosed } from '@rasta/testing';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchMyIssuance } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
+import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
+import { submitIssuanceLookup } from './actions';
 import {
   issuanceUrl,
   issued,
@@ -21,7 +24,10 @@ import {
 } from './issuance-fixtures';
 import RewardsPage from './page';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -52,6 +58,14 @@ beforeEach(() => {
   gateway.mockReset();
   jest.mocked(currentSession).mockReset();
 });
+
+function lookupForm(reference = issued.issuanceId, session = member()): FormData {
+  const form = new FormData();
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, mintSubmissionId(session));
+  form.set('issuanceReference', reference);
+  return form;
+}
 
 async function render(
   session: WebSession,
@@ -196,6 +210,8 @@ it('hides the filters and skips the issuance read when insurance is disabled', a
       const html = renderIsolated(await page({ searchParams }));
       expect(html).toContain('>۵۷</dd>');
       expect(html).not.toMatch(/issuance|فیلتر سابقهٔ صدور|۱۴٬۳۴۶/);
+      const { submitIssuanceLookup: submit } = await import('./actions');
+      expect(await submit(lookupForm())).toStrictEqual({ kind: 'forbidden' });
       expect(
         jest.mocked(request).mock.calls.some(([url]) => String(url).includes('/issuance')),
       ).toBe(false);
@@ -249,6 +265,7 @@ it.each([
   },
 ])('withholds inconsistent or unexpected data (case %#)', async (change) => {
   const html = await render(member(), { ...fixture, ...change });
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'unavailable' });
   expect(html).toContain('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد');
   expect(html).not.toContain('جمع امتیازهای صدور');
 });
@@ -259,5 +276,70 @@ it.each([
   { ...member(), organizationId: 'ORG-B' },
 ])('never sends credentials for denied roles or a lost tenant grant (case %#)', async (session) => {
   expect(await fetchMyIssuance(session)).toBeNull();
+  jest.mocked(currentSession).mockResolvedValue(session);
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
   expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([issued, revoked])(
+  'returns only the three points for an exact personal match (case %#)',
+  async ({ issuanceId, ...points }) => {
+    jest.mocked(currentSession).mockResolvedValue(member());
+    stubReads(gateway, member(), fixture, 200);
+    expect(await submitIssuanceLookup(lookupForm(issuanceId))).toStrictEqual({
+      kind: 'found',
+      points,
+    });
+    for (const reference of [issuanceId.slice(0, -1), issuanceId.toUpperCase()]) {
+      expect(await submitIssuanceLookup(lookupForm(reference))).toStrictEqual({ kind: 'missing' });
+    }
+  },
+);
+
+it('rejects stale forms and looks for foreign references only in the current personal history', async () => {
+  const other = member('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  stubReads(gateway, other, empty, 200);
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
+  const form = lookupForm(issued.issuanceId, other);
+  form.set('organizationId', 'ORG-A');
+  expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'missing' });
+  expect(gateway).toHaveBeenCalledTimes(1);
+  const [url, init] = gateway.mock.calls[0]!;
+  expect(String(url)).toBe(issuanceUrl);
+  expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+  const headers = new Headers(init.headers);
+  expect(headers.get('authorization')).toBe('Bearer ' + other.accessToken);
+  expect(headers.get('x-organization-id')).toBe(other.organizationId);
+});
+
+it('refuses malformed references and ambiguous or invalid form proofs before reading', async () => {
+  jest.mocked(currentSession).mockResolvedValue(member());
+  for (const value of ['', ' ' + issued.issuanceId, 'a'.repeat(129), 'a/b']) {
+    expect(await submitIssuanceLookup(lookupForm(value))).toStrictEqual({ kind: 'invalid' });
+  }
+  const duplicate = lookupForm();
+  duplicate.append('issuanceReference', revoked.issuanceId);
+  expect(await submitIssuanceLookup(duplicate)).toStrictEqual({ kind: 'invalid' });
+  for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+    const form = lookupForm();
+    form.append(field, 'invalid');
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'forbidden' });
+    form.set(field, 'invalid');
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'forbidden' });
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)('fails closed on %s', async (reason) => {
+  jest.mocked(currentSession).mockResolvedValue(null);
+  jest.mocked(missingSessionReason).mockResolvedValue(reason);
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'REFUSED', reason });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([401, 403, 404])('withholds the result on gateway refusal (%i)', async (status) => {
+  jest.mocked(currentSession).mockResolvedValue(member());
+  stubReads(gateway, member(), fixture, status);
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
 });

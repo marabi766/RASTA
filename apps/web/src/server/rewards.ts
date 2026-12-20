@@ -302,12 +302,13 @@ function rewardOwner(session: WebSession): {
   };
 }
 
+const issuanceReference = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
 const issuanceHistory = z
   .strictObject({
     source: z.literal('FIXTURE'),
     history: z.array(
       z.strictObject({
-        issuanceId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+        issuanceId: issuanceReference,
         originalPoints: z.int().positive().max(maxGrantPoints),
         compensationPoints: z.int().nonpositive(),
         remainingPoints: z.int().nonnegative(),
@@ -349,19 +350,50 @@ export interface IssuanceHistory {
 }
 
 // The /me response has no owner fields. Only the pinned, uncached gateway GET selects the scope.
+async function readMyIssuance(session: WebSession): Promise<ReadResult<IssuanceResponse> | null> {
+  if (!rewardOwner(session) || !moduleEnabled('insurance')) return null;
+  return readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
+}
+
+function issuancePoints({
+  originalPoints,
+  compensationPoints,
+  remainingPoints,
+}: IssuanceResponse['history'][number]): IssuanceHistory['history'][number] {
+  return { originalPoints, compensationPoints, remainingPoints };
+}
+
+function issuanceAccessDenied(result: ReadResult<unknown>): boolean {
+  return (
+    result.kind === 'FORBIDDEN' ||
+    result.kind === 'NOT_FOUND' ||
+    (result.kind === 'UNAVAILABLE' && result.status === 401)
+  );
+}
+
+export type IssuanceLookupResult =
+  | { kind: 'found'; points: IssuanceHistory['history'][number] }
+  | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
+
+export async function lookupIssuance(
+  session: WebSession,
+  reference: unknown,
+): Promise<IssuanceLookupResult> {
+  const parsed = issuanceReference.safeParse(reference);
+  if (!parsed.success) return { kind: 'invalid' };
+  const result = await readMyIssuance(session);
+  if (!result || issuanceAccessDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'OK') return { kind: 'unavailable' };
+  const match = result.data.history.find((row) => row.issuanceId === parsed.data);
+  return match ? { kind: 'found', points: issuancePoints(match) } : { kind: 'missing' };
+}
+
 export async function fetchMyIssuance(
   session: WebSession,
 ): Promise<ReadResult<IssuanceHistory> | null> {
-  if (!rewardOwner(session) || !moduleEnabled('insurance')) return null;
-  const result = await readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
-  if (result.kind !== 'OK') return result;
-  const history = result.data.history.map(
-    ({ originalPoints, compensationPoints, remainingPoints }) => ({
-      originalPoints,
-      compensationPoints,
-      remainingPoints,
-    }),
-  );
+  const result = await readMyIssuance(session);
+  if (result?.kind !== 'OK') return result;
+  const history = result.data.history.map(issuancePoints);
   return { kind: 'OK', data: { summary: result.data.summary, history } };
 }
 
@@ -372,14 +404,7 @@ export function issuanceRefresh(
   result: ReadResult<IssuanceHistory>,
 ): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
   const owner = rewardOwner(session);
-  if (
-    !owner ||
-    !moduleEnabled('insurance') ||
-    result.kind === 'FORBIDDEN' ||
-    result.kind === 'NOT_FOUND' ||
-    (result.kind === 'UNAVAILABLE' && result.status === 401)
-  )
-    return null;
+  if (!owner || !moduleEnabled('insurance') || issuanceAccessDenied(result)) return null;
 
   const scope = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
     .update(
