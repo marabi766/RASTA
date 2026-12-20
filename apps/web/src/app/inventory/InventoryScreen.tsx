@@ -596,8 +596,26 @@ function ShipmentsSection({
 }
 
 function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<InventoryQuery> }) {
+  const statusLabels = page.items.map((shipment) => shipmentStatusLabel(shipment.status));
+
   return (
     <>
+      <div dir="rtl" className="mb-4 text-sm">
+        <p className="font-medium">شمار محموله‌های این صفحه: {formatQuantity(page.items.length)}</p>
+        {statusLabels.length > 0 ? (
+          <ul
+            aria-label="وضعیت محموله‌های این صفحه"
+            className="mt-1 flex flex-wrap gap-x-6 gap-y-1"
+          >
+            {[...new Set(statusLabels)].map((label) => (
+              <li key={label}>
+                <bdi>{label}</bdi>:{' '}
+                {formatQuantity(statusLabels.filter((status) => status === label).length)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
       {page.items.length === 0 ? (
         <EmptyState
           title="محموله‌ای نیست"
