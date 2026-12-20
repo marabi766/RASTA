@@ -8,7 +8,7 @@ import type * as serverEnv from '@/server/env';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { pageContext } from '@/server/page-context';
 import { mintRfqClose } from '@/server/rfq-close';
-import { mintQuotation, readQuotation } from '@/server/rfq-quotation';
+import { mintQuotation, readQuotation, type QuotationReceipt } from '@/server/rfq-quotation';
 import { fetchRfq } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
@@ -16,6 +16,8 @@ import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import AggregationPage from '../aggregations/[id]/page';
 import { loadRfqSuppliers, submitRfqIssue } from '../aggregations/[id]/issue-actions';
+import DiscoveryPage from '../page';
+import { checkQuotationStatus } from '../quotation-status-actions';
 import { submitRfqCancel } from './cancel-actions';
 import { submitRfqClose } from './close-actions';
 import { submitQuotation } from './quotation-actions';
@@ -458,7 +460,8 @@ describe('invited supplier quotation', () => {
     receipt: 'b'.repeat(64),
     withdrawnAt: null,
   };
-  const path = 'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations/mine';
+  const rfqPath = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
+  const path = rfqPath + '/quotations/mine';
   const unit = '3074457345618258602';
   beforeEach(() => {
     jest.useFakeTimers({ now: Date.parse(rfq.issuedAt) });
@@ -470,6 +473,114 @@ describe('invited supplier quotation', () => {
   }
 
   const mixed = member('ORG-B', 'SUPPLIER', 'UNION_ADMIN');
+
+  function statusRequest(): { rfqId: string; context: string; csrfToken: string } {
+    return { rfqId: rfq.id, context: pageContext(supplier), csrfToken: supplier.csrfToken };
+  }
+
+  function linkedQuery(html: string, pathname: string): Record<string, string> {
+    const url = [...html.matchAll(/href="([^"]+)"/g)]
+      .map(([, href]) => new URL(href!.replaceAll('&amp;', '&'), 'http://web.test'))
+      .find((link) => link.pathname === pathname);
+    if (!url) throw new Error('Missing discovery link');
+    return Object.fromEntries(url.searchParams);
+  }
+
+  async function revisitInvitation(receipt: QuotationReceipt): Promise<void> {
+    const offset = gateway.mock.calls.length;
+    const base = '/procurement/discovery';
+    const ctx = pageContext(supplier);
+    const fields = { status: 'PUBLISHED', cursor: 'RFQ-2+&review=1#test', ctx };
+    const origin = { view: 'supplier', ...fields };
+    answer({ items: [rfq], nextCursor: null });
+    const list = renderToStaticMarkup(
+      await DiscoveryPage({ searchParams: Promise.resolve(origin) }),
+    );
+    expect(gateway).toHaveBeenCalledTimes(offset + 1);
+    expect(list).toContain('بررسی وضعیت پیشنهاد من');
+    expectNotDisclosed(list, [
+      receipt.receipt,
+      receipt.contentCommitment,
+      receipt.quotationId,
+      unit,
+      privateText,
+    ]);
+    const query = linkedQuery(list, base + '/' + rfq.id);
+    expect(query).toEqual({ side: 'SUPPLIER', ...fields });
+
+    answer(rfq);
+    answer(receipt);
+    const withdrawn = receipt.status === 'WITHDRAWN';
+    expect(await checkQuotationStatus(statusRequest())).toEqual(
+      withdrawn ? { kind: 'WITHDRAWN' } : { kind: 'SUBMITTED', revision: receipt.revision },
+    );
+    answer(rfq);
+    answer(receipt);
+    const page = await detail(query);
+    expect(linkedQuery(page, base)).toEqual(origin);
+    expect(page).toContain(receipt.receipt);
+    expect(page).toContain(withdrawn ? 'انصراف قطعی ثبت شد' : 'آخرین رسید تأییدشده');
+    expectNotDisclosed(page, [unit, privateText, 'sealed-marker']);
+    const reads = gateway.mock.calls.slice(offset);
+    expect(reads.slice(1).map(([url]) => String(url))).toEqual([rfqPath, path, rfqPath, path]);
+    for (const [, init] of reads) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      expect(headers.has('authorization')).toBe(true);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  }
+
+  it('distinguishes confirmed absence from denied, unavailable or unauthenticated receipts', async () => {
+    answer(rfq);
+    emptyReceipt();
+    expect(await checkQuotationStatus(statusRequest())).toEqual({ kind: 'ABSENT' });
+    for (const status of [403, 404, 503]) {
+      answer(rfq);
+      answer({ detail: privateText }, status);
+      expect(await checkQuotationStatus(statusRequest())).toEqual({ kind: 'UNAVAILABLE' });
+    }
+    answer(rfq);
+    gateway.mockResolvedValueOnce(Response.json({ ...quote, receiptTag: '0'.repeat(64) }));
+    expect(await checkQuotationStatus(statusRequest())).toEqual({ kind: 'UNAVAILABLE' });
+  });
+
+  it('rejects invalid scope, role, input and revoked invitations before reading a receipt', async () => {
+    const request = statusRequest();
+    for (const actor of [null, buyer, mixed, member('ORG-C', 'SUPPLIER')]) {
+      session.mockResolvedValueOnce(actor);
+      expect(await checkQuotationStatus(request)).toEqual({ kind: 'UNAVAILABLE' });
+    }
+    for (const change of [
+      { csrfToken: 'bad' },
+      { context: '' },
+      { rfqId: '../mine' },
+      { organizationId: 'ORG-C' },
+    ]) {
+      expect(await checkQuotationStatus({ ...request, ...change })).toEqual({
+        kind: 'UNAVAILABLE',
+      });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    answer({ detail: privateText }, 403);
+    answer({ ...rfq, organizationId: supplier.organizationId });
+    for (let i = 0; i < 2; i++)
+      expect(await checkQuotationStatus(request)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url] of gateway.mock.calls) expect(String(url)).not.toContain('/mine');
+  });
+
+  it('suppresses receipts on a saved invitation after switching between two suppliers', async () => {
+    const request = statusRequest();
+    session.mockResolvedValue(member('ORG-C', 'SUPPLIER'));
+    answer(rfq);
+    const html = await detail({ ctx: request.context, side: 'SUPPLIER', cursor: 'RFQ-2' });
+    expect(html).not.toMatch(/rfq-quotation|cursor=|answer\.QUALITY/);
+    expect(await checkQuotationStatus(request)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(String(gateway.mock.calls[0]?.[0])).not.toContain('/mine');
+  });
 
   it('keeps invited RFQ discovery for a union administrator without requesting a quotation', async () => {
     session.mockResolvedValueOnce(mixed);
@@ -699,6 +810,7 @@ describe('invited supplier quotation', () => {
       const deadline = Number(headers.get('idempotency-replay-deadline'));
       expect(deadline).toBeGreaterThan(Date.now());
       expect(deadline).toBeLessThanOrEqual(Date.parse(rfq.quotationClosingAt));
+      await revisitInvitation(result.receipt);
       if (withdrawal) {
         expect(result.next).toBeNull();
         continue;

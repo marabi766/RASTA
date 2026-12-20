@@ -22,6 +22,7 @@ import { contextHref } from '@/lib/page-context';
 import type { ReadResult } from '@/server/assets';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import type { RfqDiscovery, RfqDiscoveryPage } from '@/server/rfqs';
+import { QuotationStatusCheck } from './QuotationStatusCheck';
 
 type RfqStatus = RfqDiscovery['status'];
 type DiscoveryStatus = RfqStatus | 'OPEN';
@@ -98,6 +99,7 @@ export function DiscoveryScreen({
   views,
   view,
   context,
+  quotationCsrf,
   cursor,
   status,
   result,
@@ -105,6 +107,7 @@ export function DiscoveryScreen({
   views: readonly View[];
   view: View;
   context: string;
+  quotationCsrf?: string;
   cursor?: string;
   status?: DiscoveryStatus;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
@@ -247,6 +250,7 @@ export function DiscoveryScreen({
                     <>
                       <Link
                         className="font-medium underline"
+                        prefetch={view === 'supplier' ? false : undefined}
                         href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER', {
                           status: status === 'OPEN' ? undefined : status,
                           cursor,
@@ -262,6 +266,14 @@ export function DiscoveryScreen({
                       <p>
                         مهلت پیشنهاد: <ProcurementTime value={row.quotationClosingAt} />
                       </p>
+                      {view === 'supplier' && quotationCsrf ? (
+                        <QuotationStatusCheck
+                          key={`${context}:${row.id}`}
+                          rfqId={row.id}
+                          context={context}
+                          csrfToken={quotationCsrf}
+                        />
+                      ) : null}
                       {view === 'buyer' && views.includes('aggregations') && row.aggregationId ? (
                         <AggregationLink id={row.aggregationId} />
                       ) : null}

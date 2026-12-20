@@ -353,20 +353,18 @@ it('rechecks configured grants, links and detail reads on a pin switch within on
   expect(url).toContain('side=SUPPLIER');
   expect(url).not.toContain('cursor=');
   answer(rfq);
-  answerNoQuotation();
   const switched = await detail(savedLink);
   expect(linkQuery(switched, '/procurement/discovery')).toEqual({
     view: 'supplier',
     ctx: pageContext(b),
   });
   expect(switched).toContain('product-marker');
-  expect(switched).not.toMatch(/AGG-1|view=buyer|sealed-marker/);
+  expect(switched).not.toMatch(/AGG-1|view=buyer|sealed-marker|rfq-quotation/);
   await expect(detail({ ...savedLink, ctx: pageContext(b) })).rejects.toThrow('not found');
   await expect(aggregation()).rejects.toThrow('not found');
   expect(
     gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('X-Organization-Id')),
-  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B', 'ORG-B']);
-  expectSupplierDetailReads(3);
+  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B']);
 });
 
 it('uses the service-authorized side for a bare invitation and rechecks after switching to the buyer', async () => {

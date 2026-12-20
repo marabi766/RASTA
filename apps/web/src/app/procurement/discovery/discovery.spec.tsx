@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
@@ -7,8 +7,10 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './[id]/page';
 import { DiscoveryScreen } from './DiscoveryScreen';
+import { checkQuotationStatus } from './quotation-status-actions';
 
 const mockRefresh = jest.fn();
+jest.mock('./quotation-status-actions', () => ({ checkQuotationStatus: jest.fn() }));
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: mockRefresh }),
   notFound: () => {
@@ -148,14 +150,15 @@ it('resets the grouped purchase cursor on either filter change and clears the fi
   }
 });
 
-it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
-  const product = 'P'.repeat(120);
-  const deadline = '2026-09-18T21:30:01.005Z';
-  render(
+const product = 'P'.repeat(120);
+const deadline = '2026-09-18T21:30:01.005Z';
+function invitation(context: string, quotationCsrf?: string): React.JSX.Element {
+  return (
     <DiscoveryScreen
       views={['aggregations', 'buyer', 'supplier']}
       view="supplier"
-      context="tenant-tag"
+      context={context}
+      quotationCsrf={quotationCsrf}
       cursor="old"
       result={{
         kind: 'OK',
@@ -176,8 +179,53 @@ it('keeps the supplier path focusable and isolates long codes and precise Tehran
           nextCursor: 'next',
         },
       }}
-    />,
+    />
   );
+}
+
+it('checks only on demand, replaces stale results on retry and drops late replies on a switch', async () => {
+  const check = jest.mocked(checkQuotationStatus);
+  const { rerender } = render(invitation('tenant-tag', 'csrf'));
+  const button = screen.getByRole('button', { name: /بررسی وضعیت پیشنهاد من.*RFQ-7/ });
+  const links = (): (string | null)[] =>
+    screen.getAllByRole('link').map((link) => link.getAttribute('href'));
+  const original = links();
+  expect(check).not.toHaveBeenCalled();
+  check
+    .mockResolvedValueOnce({ kind: 'SUBMITTED', revision: 3 })
+    .mockResolvedValueOnce({ kind: 'WITHDRAWN' })
+    .mockResolvedValueOnce({ kind: 'ABSENT' })
+    .mockRejectedValueOnce(new Error('private-error'));
+  for (const message of [
+    /نسخه ۳/,
+    /انصراف سازمان شما/,
+    /تاکنون پیشنهادی/,
+    /وضعیت پیشنهاد خوانده نشد/,
+  ]) {
+    fireEvent.click(button);
+    expect(button.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/در حال بررسی وضعیت/)).toBeTruthy();
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(check).toHaveBeenLastCalledWith({
+      rfqId: 'RFQ-7',
+      context: 'tenant-tag',
+      csrfToken: 'csrf',
+    });
+    expect(links()).toEqual(original);
+  }
+  expect(screen.queryByText(/تاکنون پیشنهادی|private-error/)).toBeNull();
+  check.mockResolvedValueOnce({ kind: 'SUBMITTED', revision: 4 });
+  fireEvent.click(button);
+  rerender(invitation('new-tenant', 'csrf'));
+  await act(async () => {
+    await check.mock.results.at(-1)?.value;
+  });
+  expect(screen.queryByText(/نسخه ۴|در حال بررسی وضعیت/)).toBeNull();
+});
+
+it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
+  render(invitation('tenant-tag'));
+  expect(screen.queryByRole('button', { name: /بررسی وضعیت پیشنهاد من/ })).toBeNull();
   const row = screen.getByRole('listitem');
   expect(row.classList.contains('wrap-anywhere')).toBe(true);
   expect(screen.getByText(product).closest('bdi')?.dir).toBe('auto');
