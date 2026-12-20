@@ -187,6 +187,63 @@ describe('ADR-070 §6 purchase order approval round', () => {
     ).resolves.toMatchObject({ status: 'APPROVED', currentStepOrder: null });
   });
 
+  it('preserves the prior grant when the final applicable step rejects after a skip', async () => {
+    const round: Round = {
+      ...pending,
+      policy: {
+        ...policy,
+        steps: [
+          policy.steps[0],
+          { ...step, stepOrder: 2, maxAmountMinor: threshold },
+          { ...policy.steps[1], stepOrder: 3 },
+        ],
+      },
+    };
+    const grant = await decide(round);
+    expect(grant).toMatchObject({ status: 'PENDING', currentStepOrder: 3 });
+    const finalRound: Round = {
+      ...round,
+      currentStepOrder: grant.currentStepOrder,
+      previous: [grant.step],
+    };
+    const expectedGrant = {
+      stepOrder: 1,
+      decision: 'APPROVED',
+      actor: { ...first },
+      decidedAt: now.toISOString(),
+      reason: null,
+    };
+    expect(finalRound.previous).toStrictEqual([expectedGrant]);
+
+    const rejection = { decision: 'REJECT', reason: 'رد درخواست' };
+    const result = await decide(finalRound, second, rejection);
+    const expectedRejection = {
+      stepOrder: 3,
+      decision: 'REJECTED',
+      actor: { ...second },
+      decidedAt: now.toISOString(),
+      reason: rejection.reason,
+    };
+    expect(result).toStrictEqual({
+      status: 'REJECTED',
+      currentStepOrder: null,
+      step: expectedRejection,
+    });
+    expect(finalRound.previous).toStrictEqual([expectedGrant]);
+
+    const rejected: Round = {
+      ...finalRound,
+      status: result.status,
+      currentStepOrder: result.currentStepOrder,
+      previous: [...finalRound.previous, result.step],
+    };
+    for (const input of [rejection, { decision: 'GRANT' }]) {
+      await expect(decide(rejected, second, input, { expected: 3 })).rejects.toMatchObject(stale);
+      expect(rejected).toMatchObject({ status: 'REJECTED', currentStepOrder: null });
+      expect(rejected.previous).toStrictEqual([expectedGrant, expectedRejection]);
+    }
+  });
+
   it.each([pending, next])('makes rejection terminal at step $currentStepOrder', async (round) => {
     const result = await decide(round, second, { decision: 'REJECT', reason: 'رد\r\nدرخواست' });
     expect(result).toMatchObject({
