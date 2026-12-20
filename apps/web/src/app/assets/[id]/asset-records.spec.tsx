@@ -255,10 +255,11 @@ describe('comparing two records in the authorized insurance history', () => {
   const props = { policies: ok([first, second]), inspections: ok([]), now: NOW };
   const firstInput = (): HTMLElement => screen.getByRole('combobox', { name: 'بیمه‌نامهٔ اول' });
   const secondInput = (): HTMLElement => screen.getByRole('combobox', { name: 'بیمه‌نامهٔ دوم' });
-  const choose = (): void => {
-    fireEvent.change(firstInput(), { target: { value: first.historyAnchor } });
-    fireEvent.change(secondInput(), { target: { value: second.historyAnchor } });
+  const choose = (a = first, b = second): void => {
+    fireEvent.change(firstInput(), { target: { value: a.historyAnchor } });
+    fireEvent.change(secondInput(), { target: { value: b.historyAnchor } });
   };
+  const periodRow = (): HTMLElement => screen.getByRole('row', { name: /مقایسهٔ دوره‌ها/ });
 
   it('distinguishes repeated numbers, separates verification and shows exact signed rial changes', async () => {
     const url = window.location.href;
@@ -272,7 +273,11 @@ describe('comparing two records in the authorized insurance history', () => {
       second.validFrom,
       first.validTo,
       second.validTo,
+      first.validFrom,
     ]);
+    expect(periodRow()).toHaveTextContent(
+      `پایان یک دوره و آغاز دورهٔ دیگر در ${formatJalaliDateTime(first.validFrom)} به وقت تهران هم‌زمان‌اند.`,
+    );
     expect(table).toHaveTextContent(formatJalaliDateTime(second.validFrom));
     expect(table).toHaveTextContent(/با نمونه مطابقت دارند/);
     expect(table).toHaveTextContent('مغایرت با نمونه در نوع پوشش');
@@ -281,6 +286,61 @@ describe('comparing two records in the authorized insurance history', () => {
     expect(table).toHaveTextContent('نسبت به بیمه‌نامهٔ اول ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال کمتر');
     expect(window.location.href).toBe(url);
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('shows the same one-millisecond intersection across Tehran midnight in either order', () => {
+    const later = { ...first, validFrom: '2027-01-10T20:29:59.999Z' };
+    const earlier = { ...second, validTo: '2027-01-10T20:30:00.000Z' };
+    render(<AssetRecords {...props} policies={ok([earlier, later])} />);
+    for (const [a, b] of [
+      [later, earlier],
+      [earlier, later],
+    ]) {
+      choose(a, b);
+      expect(periodRow()).toHaveTextContent(
+        'بازهٔ مشترک از ۱۴۰۵/۱۰/۲۰ ۲۳:۵۹:۵۹٫۹۹۹ تا پیش از ۱۴۰۵/۱۰/۲۱ ۰۰:۰۰ به وقت تهران',
+      );
+      expect(Array.from(periodRow().querySelectorAll('time'), (t) => t.dateTime)).toEqual([
+        later.validFrom,
+        earlier.validTo,
+      ]);
+    }
+  });
+
+  it('uses the entire contained period and drops the result for an invalid refreshed period', () => {
+    const inner = {
+      ...second,
+      validFrom: '2027-01-10T20:30:00.001Z',
+      validTo: '2027-01-10T20:30:05.000Z',
+      status: 'CANCELLED' as const,
+    };
+    const { rerender } = render(<AssetRecords {...props} policies={ok([first, inner])} />);
+    choose();
+    expect(periodRow()).toHaveTextContent(
+      'بازهٔ مشترک از ۱۴۰۵/۱۰/۲۱ ۰۰:۰۰:۰۰٫۰۰۱ تا پیش از ۱۴۰۵/۱۰/۲۱ ۰۰:۰۰:۰۵ به وقت تهران',
+    );
+    expect(periodRow()).toHaveTextContent('این مقایسه پوشش بیمه را تأیید نمی‌کند.');
+    rerender(
+      <AssetRecords {...props} policies={ok([first, { ...inner, validTo: inner.validFrom }])} />,
+    );
+    expect(periodRow()).toHaveTextContent('نامشخص');
+    expect(periodRow().querySelector('time')).toBeNull();
+  });
+
+  it('limits a gap to the selected pair even when a third policy bridges it', () => {
+    const earlier = { ...second, validTo: '2027-01-10T20:29:59.999Z' };
+    const later = { ...first, validFrom: '2027-01-10T20:30:00.000Z' };
+    const bridge = policy({ id: 'INS_3', historyAnchor: 'a-bridge' });
+    render(<AssetRecords {...props} policies={ok([earlier, bridge, later])} />);
+    choose(later, earlier);
+    expect(periodRow()).toHaveTextContent(
+      'فاصلهٔ بین دو دوره از ۱۴۰۵/۱۰/۲۰ ۲۳:۵۹:۵۹٫۹۹۹ تا پیش از ۱۴۰۵/۱۰/۲۱ ۰۰:۰۰ به وقت تهران',
+    );
+    expect(periodRow()).toHaveTextContent('فقط تاریخ‌های دو بیمه‌نامهٔ انتخابی مقایسه شده‌اند.');
+    expect(periodRow()).toHaveTextContent('این مقایسه پوشش بیمه را تأیید نمی‌کند.');
+    choose(earlier, bridge);
+    expect(periodRow()).toHaveTextContent('بازهٔ مشترک');
+    expect(periodRow()).not.toHaveTextContent('فاصلهٔ بین دو دوره');
   });
 
   it('keeps undisclosed amounts and their differences unknown, even against zero', () => {
