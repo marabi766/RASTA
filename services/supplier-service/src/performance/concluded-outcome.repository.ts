@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { RastaError, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { assertValidConcludedOutcome, type ConcludedOutcomeInput } from './concluded-outcome';
@@ -88,9 +88,13 @@ export class ConcludedOutcomeRepository {
   }
 
   /** The caller's tenant's concluded outcomes in `[from, to)`, in ADR-052 § 10's order. */
-  async listInWindow(from: Date, to: Date): Promise<ConcludedOutcomeRow[]> {
-    return this.prisma.client.performanceConcludedOutcome.findMany({
-      where: { occurredAt: { gte: from, lt: to } },
+  async listInWindow(
+    from: Date,
+    to: Date,
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<ConcludedOutcomeRow[]> {
+    return tx.performanceConcludedOutcome.findMany({
+      where: { organizationId: getOrganizationId(), occurredAt: { gte: from, lt: to } },
       orderBy: [{ occurredAt: 'asc' }, { sourceEventId: 'asc' }],
     });
   }

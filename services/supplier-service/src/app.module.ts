@@ -46,6 +46,8 @@ import { SuspensionService } from './supplier/suspension.service';
 import { SupplierController } from './supplier/supplier.controller';
 import { HealthController, MetricsController } from './health/health.controller';
 import { ConcludedOutcomeRepository } from './performance/concluded-outcome.repository';
+import { PerformanceFormulaRepository } from './performance/formula.repository';
+import { PerformanceReadService } from './performance/performance-read.service';
 import { PerformanceEventRepository } from './performance/performance-event.repository';
 import {
   PERFORMANCE_CONSUMED_TOPICS,
@@ -134,6 +136,8 @@ import { loadSupplierEnv, SERVICE_NAME, type SupplierEnv } from './config/env';
     SuspensionService,
     PerformanceEventRepository,
     ConcludedOutcomeRepository,
+    PerformanceFormulaRepository,
+    PerformanceReadService,
 
     {
       provide: PerformanceConsumer,
