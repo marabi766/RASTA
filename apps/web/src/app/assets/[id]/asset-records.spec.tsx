@@ -819,6 +819,102 @@ describe('fixture comparison', () => {
         byDate().getByRole('button', { name: 'مقایسهٔ بیمه‌نامه‌های انتخاب‌شده' });
       const comparisonTable = { name: /مقایسهٔ سوابق بیمه/ };
 
+      describe('overlapping recorded periods', () => {
+        const region = { name: 'هم‌پوشانی‌های زمانی در سوابق' };
+        const overlaps = (): HTMLElement => byDate().getByRole('region', region);
+
+        it('clips both ends and splits nested records at each change of contributors', () => {
+          const finish = '2027-01-12T20:30:00.000Z';
+          const from = '2027-01-11T08:30:00.000Z';
+          const until = '2027-01-11T08:30:00.001Z';
+          const outer = { ...activeRecord, validTo: cancelledRecord.validTo };
+          const left = another(3, { historyAnchor: 'left', validTo: end });
+          const right = another(4, {
+            historyAnchor: 'right',
+            validFrom: end,
+            validTo: outer.validTo,
+          });
+          const inner = another(5, { historyAnchor: 'inner', validFrom: from, validTo: until });
+          const other = another(6, { coverage: 'COMPREHENSIVE', validTo: finish });
+          const records = [right, inner, outer, left, other];
+          render(<AssetRecords {...pairProps} policies={ok(records)} />);
+          enterDate(day);
+          enterEnd('۱۴۰۵/۱۰/۲۲');
+          expect(byDate().queryByRole('region', region)).toBeNull();
+          selectCoverage('THIRD_PARTY');
+          expect(gapTimes()).toEqual([]);
+          expect(overlaps()).toHaveTextContent('۱۲:۰۰ تا پیش از ۱۴۰۵/۱۰/۲۱ ۱۲:۰۰:۰۰٫۰۰۱');
+          const spans = within(overlaps()).getAllByRole('listitem');
+          expect(
+            spans.map((span) => ({
+              times: Array.from(span.querySelectorAll('time'), (time) => time.dateTime),
+              links: within(span)
+                .getAllByRole('link')
+                .map((link) => link.getAttribute('href'))
+                .sort(),
+            })),
+          ).toEqual([
+            { times: [start, from], links: ['#left', '#policy-active'] },
+            { times: [from, until], links: ['#inner', '#left', '#policy-active'] },
+            { times: [until, end], links: ['#left', '#policy-active'] },
+            { times: [end, finish], links: ['#policy-active', '#right'] },
+          ]);
+        });
+
+        it('reveals each same-number record even when hidden, without submitting or exposing money', () => {
+          const action = jest.mocked(submitInsuranceReview).mockClear();
+          const url = window.location.href;
+          render(<AssetRecords {...pairProps} />);
+          enterDate(day);
+          selectCoverage('THIRD_PARTY');
+          expect(byDate().getByText(/استعلام زنده از بیمه‌گر را تأیید نمی‌کند/)).toBeVisible();
+          expect(overlaps()).not.toHaveTextContent(formatMoney('120000000'));
+          const links = within(overlaps()).getAllByRole('link', { name: /POL-TEST-1/ });
+          expect(links).toHaveLength(2);
+          expect(links[0]).toHaveAccessibleName(/سابقهٔ ۱/);
+          expect(links[1]).toHaveAccessibleName(/سابقهٔ ۲/);
+          for (const anchor of ['policy-active', 'policy-cancelled']) {
+            fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'NO-MATCH' } });
+            expect(document.getElementById(anchor)).toBeNull();
+            fireEvent.click(links.find((link) => link.getAttribute('href') === `#${anchor}`)!);
+            expect(document.getElementById(anchor)).toHaveFocus();
+          }
+          expect(window.location.href).toBe(url);
+          expect(action).not.toHaveBeenCalled();
+        });
+
+        it('shows gaps alongside overlaps, excludes touching periods and drops revoked results', () => {
+          const middle = '2027-01-11T08:30:00.000Z';
+          const first = another(3, { validTo: middle });
+          const second = another(4, { validFrom: middle, validTo: cancelledRecord.validFrom });
+          const touching = [first, second];
+          const { rerender } = render(
+            <AssetRecords
+              {...pairProps}
+              policies={ok([...touching, another(5, { validTo: middle })])}
+            />,
+          );
+          enterDate(day);
+          selectCoverage('THIRD_PARTY');
+          expect(gapTimes()).toEqual([second.validTo, end]);
+          const links = within(overlaps()).getAllByRole('link');
+          expect(links).toHaveLength(2);
+          for (const link of links) {
+            const target = document.getElementById(link.getAttribute('href')!.slice(1));
+            expect(target).toHaveTextContent(within(link).getByText(/POL-TEST-/).textContent!);
+          }
+          selectCoverage('LIABILITY');
+          expect(within(overlaps()).queryByRole('link')).toBeNull();
+          selectCoverage('THIRD_PARTY');
+          expect(within(overlaps()).getAllByRole('link')).toHaveLength(2);
+          rerender(<AssetRecords {...pairProps} policies={ok(touching)} />);
+          expect(overlaps()).toHaveTextContent('هم‌پوشانی پیدا نشد');
+          expect(gapTimes()).toEqual([second.validTo, end]);
+          rerender(<AssetRecords {...pairProps} policies={{ kind: 'FORBIDDEN' }} />);
+          expect(screen.queryByRole('region', region)).toBeNull();
+        });
+      });
+
       it('opens the existing comparison in pick order with full periods for repeated numbers', () => {
         const action = jest.mocked(submitInsuranceReview).mockClear();
         const url = window.location.href;
