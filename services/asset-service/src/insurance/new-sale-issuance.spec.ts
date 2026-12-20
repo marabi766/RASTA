@@ -5,7 +5,11 @@ import { assetEnvSchema } from '../config/env';
 import { attemptStore } from '../../test/insurance-attempt-store';
 import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
-import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
+import {
+  FixtureNewSaleProvider,
+  InMemoryFixtureAcknowledgements,
+  NewSaleIssuanceAdapter,
+} from './new-sale-issuance';
 
 const actor: RequestContext = {
   requestId: 'req-test',
@@ -54,7 +58,8 @@ function setup() {
       ),
     },
   );
-  const provider = new FixtureNewSaleProvider();
+  const acknowledgements = new InMemoryFixtureAcknowledgements();
+  const provider = new FixtureNewSaleProvider(acknowledgements);
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
@@ -64,7 +69,18 @@ function setup() {
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.status(input));
-  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance, store, provider };
+  return {
+    issue,
+    status,
+    simulate,
+    lookup,
+    acknowledge,
+    findFirst,
+    insurance,
+    store,
+    provider,
+    acknowledgements,
+  };
 }
 
 async function timedOutSale() {
@@ -321,18 +337,57 @@ describe('isolated new-sale simulation', () => {
     await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
   });
 
-  it('reconciles once across UTC midnight only after an explicit lookup finds late evidence', async () => {
-    const { issue, status, simulate, lookup, finish, record } = await timedOutSale();
+  it('retains the first acknowledgement across providers only when storage is shared', async () => {
+    const shared = new InMemoryFixtureAcknowledgements();
+    const first = new FixtureNewSaleProvider(shared);
+    const second = new FixtureNewSaleProvider(shared);
+    const binding = 'a'.repeat(64);
+    const original = await first.simulate(binding);
+    await expect(second.simulate(binding)).resolves.toEqual(original);
+    await expect(first.lookup(binding)).resolves.toEqual(original);
+    await expect(new FixtureNewSaleProvider().lookup(binding)).resolves.toBeUndefined();
+  });
+
+  it('accepts only a snapshot of the strict fixture reply from an independent writer', async () => {
+    const shared = new InMemoryFixtureAcknowledgements();
+    const reader = new FixtureNewSaleProvider(shared);
+    const binding = 'a'.repeat(64);
+    const original = await new FixtureNewSaleProvider().simulate(binding);
+    const extra = { ...original, premiumMinor: '1' };
+    await expect(shared.recordIfAbsent(extra)).rejects.toMatchObject({ status: 400 });
+    await expect(reader.lookup(binding)).resolves.toBeUndefined();
+    const candidate = { ...original };
+    await shared.recordIfAbsent(candidate);
+    candidate.binding = 'b'.repeat(64);
+    await expect(reader.lookup(binding)).resolves.toEqual(original);
+  });
+
+  it('reconciles once across UTC midnight after replacing the adapter and provider', async () => {
+    const { issue, simulate, lookup, finish, record, insurance, store, acknowledgements } =
+      await timedOutSale();
+    const replacement = new FixtureNewSaleProvider(acknowledgements);
+    const redispatch = jest.spyOn(replacement, 'simulate');
+    const read = jest.spyOn(acknowledgements, 'lookup');
+    const restarted = new NewSaleIssuanceAdapter(insurance, replacement, timeoutMs, store);
+    const status = (input: unknown = command) =>
+      runWithContext(actor, () => restarted.status(input));
     await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
     const late = await finish();
-    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    read.mockResolvedValueOnce({ ...late, binding: 'b'.repeat(64) });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(runWithContext(actor, () => restarted.issue(command))).resolves.toEqual({
+      status: 'UNVERIFIED',
+    });
     await expect(issue({ ...command, assetId: 'AST-B' })).rejects.toMatchObject({ status: 409 });
+    expect(read).toHaveBeenCalledTimes(2);
     const [first, concurrent] = await Promise.all([status(), status()]);
     expect(first).toEqual({ status: 'SIMULATED', reference: `SIM-${late.reference}` });
     expect(concurrent).toEqual(first);
     await expect(issue()).resolves.toEqual(first);
     await expect(status({ ...command, idempotencyKey: ' sample-key ' })).resolves.toEqual(first);
-    expect(lookup.mock.calls).toEqual([simulate.mock.calls[0], simulate.mock.calls[0]]);
+    expect(read.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(redispatch).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
     expect(simulate).toHaveBeenCalledTimes(1);
   });

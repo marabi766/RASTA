@@ -5,7 +5,11 @@ import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
 import { fixtureOffers as offers, fixtureSaleWindow, fixtureWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
-import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
+import {
+  FixtureNewSaleProvider,
+  InMemoryFixtureAcknowledgements,
+  NewSaleIssuanceAdapter,
+} from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
 import { RenewalIssuanceAdapter } from './renewal-issuance';
 
@@ -65,7 +69,8 @@ function setup() {
     },
   );
   const record = jest.spyOn(insurance, 'recordPolicy');
-  const provider = new FixtureNewSaleProvider();
+  const acknowledgements = new InMemoryFixtureAcknowledgements();
+  const provider = new FixtureNewSaleProvider(acknowledgements);
   const dispatch = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const loseReply = (): void => {
@@ -86,6 +91,7 @@ function setup() {
     asset,
     policy,
     insurance,
+    acknowledgements,
     provider,
     simulate,
     lookup,
@@ -196,8 +202,19 @@ describe('fixture renewal issuance', () => {
     expect(simulate).not.toHaveBeenCalled();
   });
 
-  it('dispatches once across adapters and reconciles a lost reply only on explicit status', async () => {
-    const { issue, insurance, store, provider, simulate, lookup, record, loseReply } = setup();
+  it('recovers the original lost reply once on explicit status with a replacement provider', async () => {
+    const {
+      issue,
+      insurance,
+      store,
+      provider,
+      simulate,
+      lookup,
+      record,
+      loseReply,
+      acknowledgements,
+    } = setup();
+    const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
     loseReply();
     const peer = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
     const both = Promise.all([issue(), runWithContext(actor, () => peer.issue(command))]);
@@ -205,15 +222,31 @@ describe('fixture renewal issuance', () => {
     const unverified = { status: 'UNVERIFIED' };
     await expect(both).resolves.toEqual([unverified, unverified]);
 
-    const restarted = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
+    expect(write).toHaveBeenCalledTimes(1);
+    const original = write.mock.calls[0]![0];
+    const replacement = new FixtureNewSaleProvider(acknowledgements);
+    const redispatch = jest.spyOn(replacement, 'simulate');
+    const read = jest.spyOn(acknowledgements, 'lookup');
+    const restarted = new RenewalIssuanceAdapter(insurance, replacement, timeoutMs, store);
+    const status = () => runWithContext(actor, () => restarted.status(command));
     await expect(runWithContext(actor, () => restarted.issue(command))).resolves.toEqual(
       unverified,
     );
-    expect(lookup).not.toHaveBeenCalled();
-    const result = await runWithContext(actor, () => restarted.status(command));
-    expect(result).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(read).not.toHaveBeenCalled();
+    read
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...original, binding: 'b'.repeat(64) });
+    await expect(status()).resolves.toEqual(unverified);
+    await expect(status()).resolves.toEqual(unverified);
+    await expect(issue()).resolves.toEqual(unverified);
+    const result = { status: 'SIMULATED', reference: `SIM-${original.reference}` };
+    await expect(Promise.all([status(), status()])).resolves.toEqual([result, result]);
+    await expect(status()).resolves.toEqual(result);
     await expect(issue()).resolves.toEqual(result);
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(redispatch).not.toHaveBeenCalled();
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(record).not.toHaveBeenCalled();
   });
