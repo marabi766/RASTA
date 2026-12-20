@@ -218,6 +218,136 @@ describe('the policies', () => {
   });
 });
 
+describe('comparing two records in the authorized insurance history', () => {
+  const first = policy({
+    historyAnchor: 'a-first',
+    premiumMinor: '9007199254740992',
+    insuredValueMinor: '9223372036854775807',
+    verification: { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED' },
+  });
+  const second = policy({
+    id: 'INS_2',
+    historyAnchor: 'a-second',
+    insurerName: 'بیمهٔ نمونه',
+    validFrom: '2025-09-30T20:30:00.000Z',
+    validTo: '2026-09-30T20:30:00.000Z',
+    premiumMinor: '9007199254740993',
+    insuredValueMinor: '0',
+    verification: {
+      source: 'FIXTURE',
+      result: 'MISMATCH',
+      live: 'UNCONFIRMED',
+      mismatchedFields: ['coverage'],
+    },
+  });
+  const props = { policies: ok([first, second]), inspections: ok([]), now: NOW };
+  const firstInput = (): HTMLElement => screen.getByRole('combobox', { name: 'بیمه‌نامهٔ اول' });
+  const secondInput = (): HTMLElement => screen.getByRole('combobox', { name: 'بیمه‌نامهٔ دوم' });
+  const choose = (): void => {
+    fireEvent.change(firstInput(), { target: { value: first.historyAnchor } });
+    fireEvent.change(secondInput(), { target: { value: second.historyAnchor } });
+  };
+
+  it('distinguishes repeated numbers, separates verification and shows exact signed rial changes', async () => {
+    const url = window.location.href;
+    const { container } = render(<AssetRecords {...props} />);
+    expect(secondInput()).toBeDisabled();
+    choose();
+    const table = screen.getByRole('table', { name: /جامع \(بدنه\)/ });
+    expect(within(table).getAllByText(first.policyNumber)).toHaveLength(2);
+    expect([...table.querySelectorAll('time')].map((time) => time.dateTime)).toEqual([
+      first.validFrom,
+      second.validFrom,
+      first.validTo,
+      second.validTo,
+    ]);
+    expect(table).toHaveTextContent(formatJalaliDateTime(second.validFrom));
+    expect(table).toHaveTextContent(/با نمونه مطابقت دارند/);
+    expect(table).toHaveTextContent('مغایرت با نمونه در نوع پوشش');
+    expect(screen.getByText(/برای هیچ‌یک تأیید نشده/)).toBeInTheDocument();
+    expect(table).toHaveTextContent('نسبت به بیمه‌نامهٔ اول ۱ ریال بیشتر');
+    expect(table).toHaveTextContent('نسبت به بیمه‌نامهٔ اول ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال کمتر');
+    expect(window.location.href).toBe(url);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('keeps undisclosed amounts and their differences unknown, even against zero', () => {
+    const { rerender } = render(<AssetRecords {...props} />);
+    choose();
+    const partial = [
+      { ...first, premiumMinor: null, insuredValueMinor: '0' },
+      { ...second, premiumMinor: '0', insuredValueMinor: null },
+    ];
+    rerender(<AssetRecords {...props} policies={ok(partial)} />);
+    const table = within(screen.getByRole('table'));
+    expect(table.getAllByText('نامشخص')).toHaveLength(2);
+    expect(table.getAllByText('۰ ریال')).toHaveLength(2);
+    expect(table.getAllByText('نسبت به بیمه‌نامهٔ اول نامشخص')).toHaveLength(2);
+    rerender(
+      <AssetRecords
+        {...props}
+        policies={ok([first, { ...second, premiumMinor: first.premiumMinor }])}
+      />,
+    );
+    expect(screen.getByRole('table')).toHaveTextContent('نسبت به بیمه‌نامهٔ اول برابر است');
+  });
+
+  it('rejects a repeated record, another coverage and an unknown record even with injected options', () => {
+    const other = policy({ id: 'INS_3', coverage: 'THIRD_PARTY' });
+    const { rerender } = render(<AssetRecords {...props} policies={ok([first, other])} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    rerender(
+      <AssetRecords {...props} policies={ok([first, second, other, { ...other, id: 'INS_4' }])} />,
+    );
+    choose();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    const input = secondInput();
+    expect(within(input).getAllByRole('option')).toHaveLength(2);
+    for (const value of ['a-first', other.id, 'outside-history']) {
+      input.append(new Option('injected', value));
+      fireEvent.change(input, { target: { value } });
+      expect(screen.queryByRole('table')).toBeNull();
+      expect(input).toHaveValue('');
+    }
+    choose();
+    fireEvent.change(firstInput(), { target: { value: other.id } });
+    expect(secondInput()).toHaveValue('');
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it.each([
+    { assetId: 'AST-B', context: 'pinned' },
+    { assetId: 'AST-A', context: 'other-org' },
+  ])('clears both choices on scope change to %o even with reused IDs', (target) => {
+    const { rerender } = render(
+      <AssetRecords {...props} quoteLinks={{ assetId: 'AST-A', context: 'pinned' }} />,
+    );
+    choose();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    rerender(<AssetRecords {...props} quoteLinks={target} />);
+    expect(firstInput()).toHaveValue('');
+    expect(secondInput()).toHaveValue('');
+    expect(secondInput()).toBeDisabled();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('resets read-only history when scoped anchors change or access is revoked', () => {
+    const { rerender } = render(<AssetRecords {...props} />);
+    choose();
+    const next = [
+      { ...first, historyAnchor: 'b-first' },
+      { ...second, historyAnchor: 'b-second' },
+    ];
+    rerender(<AssetRecords {...props} policies={ok(next)} />);
+    expect(firstInput()).toHaveValue('');
+    expect(secondInput()).toBeDisabled();
+    expect(screen.queryByRole('table')).toBeNull();
+    rerender(<AssetRecords {...props} policies={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByText(first.policyNumber)).toBeNull();
+  });
+});
+
 describe('the inspections', () => {
   it('shows result, date, certificate, centre and the next due date', () => {
     render(<AssetRecords policies={ok([])} inspections={ok([inspection()])} now={NOW} />);

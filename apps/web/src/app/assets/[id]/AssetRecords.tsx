@@ -394,6 +394,7 @@ function PolicyList({
             })
           : undefined;
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
+      const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
       const item = (
         <li
           id={historyAnchor}
@@ -436,9 +437,7 @@ function PolicyList({
               ? continuity.get(Date.parse(policy.validTo))
               : null}
             <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
-            {policy.verification ? (
-              <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
-            ) : null}
+            {verification ? <Pair term="مقایسهٔ شبیه‌سازی‌شده">{verification}</Pair> : null}
             {showRenewalDetails && reason ? (
               <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">{RENEWAL_REASON[reason]}</Pair>
             ) : null}
@@ -486,6 +485,14 @@ function PolicyList({
         historyAnchor,
         mismatch,
         unavailable,
+        insurer: policy.insurerName,
+        coverage: policy.coverage,
+        status: badge.label,
+        verification,
+        validFrom: policy.validFrom,
+        validTo: policy.validTo,
+        premium: policy.premiumMinor,
+        insuredValue: policy.insuredValueMinor,
         item,
       };
     });
@@ -496,7 +503,11 @@ function PolicyList({
       renewals={
         quoteLinks
           ? {
-              ready: policyItems(ready, 'ready'),
+              ready: policyItems(ready, 'ready').map(({ id, number, item }) => ({
+                id,
+                number,
+                item,
+              })),
               upcoming: upcomingRenewals(policies, now, continuity),
             }
           : null
@@ -822,7 +833,7 @@ export function AssetRecords({
               key={
                 quoteLinks
                   ? JSON.stringify([quoteLinks.context, quoteLinks.assetId])
-                  : policies.data[0]?.id
+                  : (policies.data[0]?.historyAnchor ?? policies.data[0]?.id)
               }
               policies={policies.data}
               now={now}

@@ -1,9 +1,18 @@
 'use client';
 
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { normalizePersianLetters, toLatinDigits, toPersianDigits } from '@/lib/format';
+import { POLICY_COVERAGES } from '@/lib/asset-record-fields';
+import {
+  formatJalaliDateTime,
+  formatMoney,
+  normalizePersianLetters,
+  toLatinDigits,
+  toPersianDigits,
+  withoutBidiControls,
+} from '@/lib/format';
+import { policyCoverageLabel } from '@/lib/labels';
 import { CONTEXT_PARAM } from '@/lib/page-context';
-import { Button, EmptyState, Field, controlClassName } from '@/ui';
+import { Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 
 const subscribeNever = () => () => undefined;
 const fa = (value: number): string => toPersianDigits(String(value));
@@ -26,6 +35,148 @@ interface PolicyItem extends PolicyCard {
   readonly historyAnchor: string | undefined;
   readonly mismatch: boolean;
   readonly unavailable: boolean;
+  readonly insurer: string;
+  readonly coverage: string;
+  readonly status: string;
+  readonly verification: string | undefined;
+  readonly validFrom: string;
+  readonly validTo: string;
+  readonly premium: string | null;
+  readonly insuredValue: string | null;
+}
+
+const UNKNOWN = 'نامشخص';
+
+function selectionKey(policy: PolicyItem): string {
+  return policy.historyAnchor ?? policy.id;
+}
+
+function amountChange(first: string | null, second: string | null): string {
+  if (first === null || second === null) return UNKNOWN;
+  const delta = BigInt(second) - BigInt(first);
+  if (delta === 0n) return 'برابر است';
+  return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کمتر' : 'بیشتر'}`;
+}
+
+function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyItem }): ReactNode {
+  const row = (label: string, value: (policy: PolicyItem) => ReactNode): ReactNode => (
+    <tr className="border-t border-border">
+      <th scope="row">{label}</th>
+      <td>{value(first)}</td>
+      <td>{value(second)}</td>
+    </tr>
+  );
+  const money = (label: string, field: 'premium' | 'insuredValue'): ReactNode =>
+    row(label, (policy) => (
+      <>
+        {policy[field] === null ? UNKNOWN : formatMoney(policy[field])}
+        {policy === second && (
+          <span className="block text-content-muted">
+            نسبت به بیمه‌نامهٔ اول {amountChange(first[field], second[field])}
+          </span>
+        )}
+      </>
+    ));
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full table-fixed text-start [overflow-wrap:anywhere] [&_td]:p-2 [&_th]:p-2 [&_th]:text-start">
+        <caption className="py-2 font-medium">
+          مقایسهٔ سوابق بیمهٔ {policyCoverageLabel(first.coverage)}
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col">مشخصات</th>
+            <th scope="col">بیمه‌نامهٔ اول</th>
+            <th scope="col">بیمه‌نامهٔ دوم</th>
+          </tr>
+        </thead>
+        <tbody>
+          {row('شمارهٔ بیمه‌نامه', (p) => (
+            <Identifier>{p.number}</Identifier>
+          ))}
+          {row('بیمه‌گر', (p) => (
+            <IsolatedText>{p.insurer}</IsolatedText>
+          ))}
+          {row('آغاز به وقت تهران', (p) => (
+            <time dateTime={p.validFrom}>{formatJalaliDateTime(p.validFrom)}</time>
+          ))}
+          {row('پایان به وقت تهران', (p) => (
+            <time dateTime={p.validTo}>{formatJalaliDateTime(p.validTo)}</time>
+          ))}
+          {row('وضعیت بر اساس سوابق', (p) => p.status)}
+          {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
+          {money('حق بیمه', 'premium')}
+          {money('سرمایهٔ بیمه', 'insuredValue')}
+        </tbody>
+      </table>
+      <p className="mt-2 text-content-muted">استعلام زنده از بیمه‌گر برای هیچ‌یک تأیید نشده است.</p>
+    </div>
+  );
+}
+
+function HistoryComparison({ history }: { history: readonly PolicyItem[] }): ReactNode {
+  const [firstId, setFirstId] = useState('');
+  const [secondId, setSecondId] = useState('');
+  const counts = new Map<string, number>();
+  for (const { coverage } of history) counts.set(coverage, (counts.get(coverage) ?? 0) + 1);
+  const choices = history.filter(
+    ({ coverage }) =>
+      POLICY_COVERAGES.some((known) => known === coverage) && (counts.get(coverage) ?? 0) >= 2,
+  );
+  if (!choices.length) return null;
+
+  // Resolve both selections against this authorized history on every render, including refreshes.
+  const first = choices.find((p) => selectionKey(p) === firstId);
+  const compatible = choices.filter((p) => p.coverage === first?.coverage && p.id !== first?.id);
+  const second = compatible.find((p) => selectionKey(p) === secondId);
+  const options = (items: readonly PolicyItem[]): ReactNode =>
+    items.map((p) => (
+      <option key={p.id} value={selectionKey(p)}>
+        {withoutBidiControls(p.number)} — {withoutBidiControls(p.insurer)} —{' '}
+        {policyCoverageLabel(p.coverage)} — پایان {formatJalaliDateTime(p.validTo)}
+      </option>
+    ));
+  return (
+    <fieldset
+      dir="rtl"
+      className="min-w-0 space-y-3 rounded-lg border border-border p-3 text-sm text-content"
+    >
+      <legend className="px-1 font-medium">مقایسهٔ دو بیمه‌نامه با پوشش یکسان</legend>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="بیمه‌نامهٔ اول" className="min-w-0">
+          {(control) => (
+            <select
+              {...control}
+              className={controlClassName}
+              value={first ? firstId : ''}
+              onChange={(event) => {
+                setFirstId(event.currentTarget.value);
+                setSecondId('');
+              }}
+            >
+              <option value="">انتخاب از همهٔ سوابق این دارایی</option>
+              {options(choices)}
+            </select>
+          )}
+        </Field>
+        <Field label="بیمه‌نامهٔ دوم" className="min-w-0">
+          {(control) => (
+            <select
+              {...control}
+              className={controlClassName}
+              disabled={!first}
+              value={second ? secondId : ''}
+              onChange={(event) => setSecondId(event.currentTarget.value)}
+            >
+              <option value="">انتخاب بیمه‌نامه با همان پوشش</option>
+              {options(compatible)}
+            </select>
+          )}
+        </Field>
+      </div>
+      {first && second && <ComparisonTable first={first} second={second} />}
+    </fieldset>
+  );
 }
 
 function policyItems(items: readonly PolicyCard[]): ReactNode {
@@ -197,6 +348,12 @@ export function AssetRecordsPolicyLookup({
   const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
   return (
     <>
+      {hydrated && (
+        <HistoryComparison
+          key={JSON.stringify(history.map((p) => [selectionKey(p), p.coverage]))}
+          history={history}
+        />
+      )}
       {lookup}
       {filters}
       {rows.length > 0 && (
