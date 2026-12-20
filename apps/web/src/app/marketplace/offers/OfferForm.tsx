@@ -1,7 +1,7 @@
 'use client';
 
 import { digitsToBigInt, MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { useActionState, useId, useState, type ReactElement } from 'react';
+import { useActionState, useEffect, useId, useRef, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
@@ -114,6 +114,15 @@ export function OfferForm({
   // Only the absolute quantity belongs in the signed edit. Recompute it from
   // the same snapshot on every keystroke, including after an uncertain save.
   const [received, setReceived] = useState<string | null>(null);
+  const receiptInput = useRef<HTMLInputElement>(null);
+  const focusPrefill = useRef(false);
+  useEffect(() => {
+    if (focusPrefill.current) {
+      focusPrefill.current = false;
+      receiptInput.current?.focus();
+    }
+  }, [received]);
+  const shortfall = offer ? offer.minimumQuantity - offer.availableQuantity : 0;
   const receiving = offer !== null && received !== null;
   const units = receiving ? declaredQuantity(received) : null;
   const total =
@@ -225,6 +234,19 @@ export function OfferForm({
             {receiptLabel}
           </label>
         )}
+        {shortfall > 0 && !quantityEdited && !withdraw && !received && (
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={locked}
+            onClick={() => {
+              focusPrefill.current = true;
+              setReceived(toPersianDigits(String(shortfall)));
+            }}
+          >
+            پر کردن تعداد دریافتی برای حداقل سفارش ({quantityLabel(shortfall)} عدد)
+          </Button>
+        )}
         {receiving ? (
           <Field
             label="تعداد دریافتی"
@@ -239,6 +261,7 @@ export function OfferForm({
             {(control) => (
               <input
                 {...control}
+                ref={receiptInput}
                 dir="ltr"
                 required
                 readOnly={locked}
