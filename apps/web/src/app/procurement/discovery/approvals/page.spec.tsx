@@ -98,6 +98,7 @@ async function render(params: Record<string, string | string[]>, review = false)
   );
   expect(markup).toContain('کارتابل تأیید سفارش خرید');
   const content = markup.split('کارتابل تأیید سفارش خرید').at(-1) ?? '';
+  if (params.refresh !== undefined) expect(content).not.toContain('role="search"');
   if (review) {
     expect(content.match(/<form/g)).toHaveLength(1);
     expect(content).toContain('ثبت بررسی این گام');
@@ -107,9 +108,10 @@ async function render(params: Record<string, string | string[]>, review = false)
     );
     return content;
   }
-  expect(content.replace(/<button[^>]*>تلاش دوباره<\/button>/g, '')).not.toMatch(
-    /<form|<button|decision/,
-  );
+  const readOnly = content
+    .replace(/<button[^>]*>تلاش دوباره<\/button>/g, '')
+    .replace(/<button type="button"[^>]*>پاک کردن فیلترها<\/button>/, '');
+  expect(readOnly).not.toMatch(/<form|<button|decision/);
   return markup;
 }
 async function firstPage(): Promise<Record<string, string>> {
@@ -138,6 +140,7 @@ async function firstPage(): Promise<Record<string, string>> {
   return Object.fromEntries(url.searchParams);
 }
 function withheld(html: string): void {
+  expect(html).not.toContain('جست‌وجو در گام‌های همین صفحه');
   for (const value of [
     terms.justification,
     terms.matrixDigest,
