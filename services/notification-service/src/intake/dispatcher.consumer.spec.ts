@@ -1,7 +1,10 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
-import { rulesForProfile } from '../rules/rules';
+import { orderFulfilled } from '../../test/order-fulfilled';
+import { emailTemplateForRule } from '../channels/email-templates';
+import { renderInApp } from '../rules/render';
+import { ORDER_FULFILLED_RULE, rulesForProfile } from '../rules/rules';
 import type { EventEnvelope } from '@rasta/contracts';
 import { registry } from '@rasta/observability';
 import { refundEvents } from '../../test/refund-events';
@@ -98,24 +101,132 @@ describe('DispatcherConsumer.handle', () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
 
+  function setup(module = 'parts') {
+    const { repository } = fakeRepository({ kind: 'CREATED' });
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: [module] }),
+    );
+    const logger = silent();
+    return {
+      ingest: jest.mocked(repository.ingest),
+      logger,
+      consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
+    };
+  }
+
+  describe('parts order fulfillment', () => {
+    const buyer = 'ORG-BUYER';
+    const supplier = 'ORG-SUPPLIER';
+    const event = orderFulfilled(buyer, supplier);
+    const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
+    const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+
+    it('targets buyer admins and procurement in-app with only the order link', async () => {
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(event, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.fulfilled',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+      expect(ORDER_FULFILLED_RULE.recipientRoles).toEqual([
+        'ORGANIZATION_ADMIN',
+        'PROCUREMENT_USER',
+      ]);
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_FULFILLED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'سفارش قطعات در انتظار تأیید دریافت است',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        ['PRIVATE-TRACK', supplier],
+        { input: event.payload },
+      );
+    });
+
+    it('deduplicates by buyer and order across retries and new event IDs', async () => {
+      const { consumer, ingest } = setup();
+      await consumer.handle(event, marketplace);
+      await consumer.handle(event, retry);
+      await consumer.handle(
+        { ...event, eventId: ulid(), payload: { ...event.payload, trackingReference: null } },
+        retry,
+      );
+      await consumer.handle(orderFulfilled(buyer, supplier), marketplace);
+      const other = 'ORG-OTHER';
+      await consumer.handle(
+        {
+          ...event,
+          eventId: ulid(),
+          tenantId: other,
+          payload: { ...event.payload, buyerOrganizationId: other },
+        },
+        marketplace,
+      );
+      const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
+      expect(keys).toEqual([keys[0], keys[0], keys[0], expect.any(String), expect.any(String)]);
+      expect(new Set(keys).size).toBe(3);
+    });
+
+    it('ignores live and retry deliveries without parts', async () => {
+      const { consumer, ingest } = setup('rewards');
+      for (const source of [marketplace, retry]) {
+        await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('rejects foreign tenants, suppliers and mismatched sources or aggregates', async () => {
+      const { consumer, ingest, logger } = setup();
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-OTHER', payload: { ...event.payload, organizationId: 'ORG-OTHER' } },
+        { producer: 'economic-service' },
+        { aggregateType: 'Offer' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+      ]) {
+        await expect(
+          consumer.handle({ ...event, ...override }, marketplace),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      await expect(consumer.handle(event, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, ['PRIVATE-TRACK', supplier], { input: event.payload });
+    });
+
+    it.each([
+      ['buyerOrganizationId', undefined],
+      ['supplierOrganizationId', buyer],
+      ['supplierOrganizationId', 'bad'],
+      ['fulfillmentId', 'bad'],
+      ['trackingReference', 'PRIVATE-TRACK'.repeat(12)],
+      ['fulfilledAt', 'bad'],
+      ['receiptDueAt', event.occurredAt],
+      ['orderId', '../orders/another'],
+    ] as const)('rejects malformed %s without disclosure', async (key, value) => {
+      const { consumer, ingest, logger } = setup();
+      const payload = { ...event.payload, [key]: value };
+      const subject = key === 'orderId' ? { aggregateId: value, streamKey: value } : {};
+      await expect(
+        consumer.handle({ ...event, ...subject, payload }, retry),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expect(logger.lines.join(' ')).not.toContain('PRIVATE-TRACK');
+    });
+  });
+
   describe('simulated payment transitions', () => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
     const { capture, pending, declined, refunded } = refundEvents('ORG_A', 'PAY_1');
     const privateFields = ['WAL_PRIVATE', /\b92001234\b/, 'private-pg'];
-    function setup(module = 'parts') {
-      const { repository } = fakeRepository({ kind: 'CREATED' });
-      const rules = rulesForProfile(
-        parseProvinceProfile({ provinceId: 'example', modules: [module] }),
-      );
-      const logger = silent();
-      return {
-        ingest: jest.mocked(repository.ingest),
-        logger,
-        consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
-      };
-    }
-
     describe.each([
       ['payment.capture-unreconciled', capture, ['CAPTURE_NOT_CREDITED', 'UNKNOWN']],
       ['payment.refund-unreconciled', pending, ['PROVIDER_DECLINED_RELEASE_PENDING']],

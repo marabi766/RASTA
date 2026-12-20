@@ -113,8 +113,7 @@ export function decideIntake(
   }
 
   const payload = parsed.data;
-  const payloadOrganizationId = (payload as { organizationId?: unknown }).organizationId;
-  if (typeof payloadOrganizationId === 'string' && payloadOrganizationId !== envelope.tenantId) {
+  if (rule.organizationId(payload) !== envelope.tenantId) {
     throw new PoisonEventError(
       POISON_REASONS.TENANT_MISMATCH,
       `${envelope.eventName} ${envelope.eventId} names a different organization in its payload than its envelope`,

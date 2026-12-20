@@ -1,0 +1,33 @@
+import type { EventEnvelope } from '@rasta/contracts';
+import { ulid } from 'ulid';
+
+export function orderFulfilled(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const orderId = 'ORD_' + ulid();
+  const occurredAt = '2026-09-17T06:00:00.000Z';
+  return {
+    eventId: ulid(),
+    eventName: 'ORDER_FULFILLED',
+    eventVersion: 1,
+    occurredAt,
+    producer: 'marketplace-service',
+    producerVersion: '0.1.0',
+    tenantId: buyerOrganizationId,
+    correlationId: 'COR_' + ulid(),
+    aggregateType: 'Order',
+    aggregateId: orderId,
+    streamKey: orderId,
+    streamSeq: 1,
+    payload: {
+      orderId,
+      fulfillmentId: 'FUL_' + ulid(),
+      buyerOrganizationId,
+      supplierOrganizationId,
+      trackingReference: 'PRIVATE-TRACK',
+      fulfilledAt: occurredAt,
+      receiptDueAt: '2026-09-20T06:00:00.000Z',
+    },
+  };
+}

@@ -1002,11 +1002,12 @@ describe('provincial notification claims', () => {
     'payment.capture-unreconciled',
   ];
   it.each([
-    { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys] },
+    { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys, 'order.fulfilled'] },
     {
       modules: ['parts', 'insurance'],
-      keys: ['insurance.expiring', 'inspection.expiring', ...paymentKeys],
+      keys: ['insurance.expiring', 'inspection.expiring', ...paymentKeys, 'order.fulfilled'],
     },
+    { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },
   ])('limits both candidate sets before leasing rows for $modules', async ({ modules, keys }) => {

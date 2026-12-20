@@ -6,6 +6,7 @@ import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_FULFILLED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
@@ -48,6 +49,7 @@ const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_FULFILLED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_REFUNDED_RULE,
@@ -68,6 +70,7 @@ describe('rule catalogue', () => {
       'INSPECTION_EXPIRING',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
+      'ORDER_FULFILLED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
@@ -79,7 +82,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
-    { modules: ['parts'], events: financeEvents },
+    { modules: ['parts'], events: [...financeEvents, 'ORDER_FULFILLED'] },
     { modules: ['procurement', 'rfq'], events: financeEvents },
     { modules: ['rewards'], events: financeEvents },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
@@ -87,11 +90,10 @@ describe('rule catalogue', () => {
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
-    expect(subscribedTopics(rules)).toEqual(
-      events.includes('PAYMENT_REFUND_UNRECONCILED')
-        ? ['rasta.insurance.v1', 'rasta.economic.v1']
-        : ['rasta.insurance.v1'],
-    );
+    const topics = ['rasta.insurance.v1'];
+    if (events.includes('PAYMENT_REFUND_UNRECONCILED')) topics.push('rasta.economic.v1');
+    if (modules.includes('parts')) topics.push('rasta.marketplace.v1');
+    expect(subscribedTopics(rules)).toEqual(topics);
     expect(ruleForKey('maintenance.due')).toBe(MAINTENANCE_DUE_RULE);
   });
 
@@ -274,6 +276,14 @@ describe('the producers still declare the fields the catalogue reads', () => {
   ] as const)('%s', (schema, rule) => {
     const upstream = fieldsOf(producerSource('economic-service/src/events/events.ts'), schema);
     for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
+  });
+
+  it('ORDER_FULFILLED', () => {
+    const upstream = fieldsOf(
+      producerSource('marketplace-service/src/events/events.ts'),
+      'orderFulfilledPayload',
+    );
+    for (const key of declaredKeys(ORDER_FULFILLED_RULE)) expect(upstream).toContain(key);
   });
 
   it('MAINTENANCE_DUE', () => {

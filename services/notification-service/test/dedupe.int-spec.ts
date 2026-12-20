@@ -4,6 +4,7 @@ import type { EventPublisher } from '../src/events/publisher';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
+import { orderFulfilled } from './order-fulfilled';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -54,6 +55,51 @@ describe('semantic deduplication against PostgreSQL', () => {
   afterAll(async () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
+  });
+
+  it('delivers one in-app fulfillment notice per buyer recipient across both replay layers', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const recipients = [
+      { userId: newUserId(), role: 'ORGANIZATION_ADMIN' },
+      { userId: newUserId(), role: 'PROCUREMENT_USER' },
+    ];
+    current.recipients.answers.set(buyer, recipients);
+    current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    const event = orderFulfilled(buyer, supplier);
+    await deliver(current, event, SOURCE_TOPICS.marketplace);
+    await current.worker.tick();
+    for (const replay of [event, { ...event, eventId: ulid() }]) {
+      await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
+        'SKIPPED',
+      );
+    }
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({ organizationId: buyer, roles: recipients.map(({ role }) => role) }),
+    ]);
+    const rows = await rowsFor(w.prisma, buyer);
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.intents[0]?.contextData).toEqual({ orderId: event.aggregateId });
+    expect(rows.emailDeliveries).toHaveLength(0);
+    expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
+      recipients.map(({ userId }) => userId).sort(),
+    );
+    for (const notice of rows.inApp) {
+      expect(notice).toMatchObject({
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expect(JSON.stringify(notice)).not.toContain('PRIVATE-TRACK');
+    }
+    expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
   });
 
   it.each(['declined', 'refunded'] as const)(
