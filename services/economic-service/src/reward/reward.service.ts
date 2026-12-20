@@ -35,6 +35,7 @@ import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../ge
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
+import { readOwnedPurchaseReversal, type PurchaseReversal } from './purchase-reversal';
 import {
   createRewardRuleSchema,
   evaluationKeySchema,
@@ -121,6 +122,7 @@ function matchesPurchaseEvaluation(
 }
 
 export interface PurchaseDetail extends RewardOwner {
+  reversal?: PurchaseReversal;
   totalPoints: number;
   grossPoints: number;
   outstandingRuleCount?: number;
@@ -1685,6 +1687,9 @@ export class RewardService {
           matchedGrants.size || includeReservedPoints
             ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
             : undefined;
+        const reversal = matchedGrants.has(grantId)
+          ? await readOwnedPurchaseReversal(tx, grantId, anchor.sourceReference)
+          : null;
         const outstandingPoints =
           includeReservedPoints && reserved
             ? outstandingReservationPoints(outstanding, reserved)
@@ -1703,6 +1708,7 @@ export class RewardService {
         });
         return {
           ...detail,
+          ...(reversal && { reversal }),
           outstandingRuleCount: outstanding.size,
           ...(outstandingPoints !== undefined && { outstandingPoints }),
           ...(includeReservedPoints &&

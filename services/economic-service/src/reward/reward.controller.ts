@@ -21,6 +21,7 @@ import {
 import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
+import { purchaseReversalStatuses } from './purchase-reversal';
 import { RULE_ENDPOINT } from './rule-reservation';
 import {
   assertOwnRewardRows,
@@ -339,6 +340,26 @@ export class RewardController {
         userId: { type: 'string' },
         totalPoints: { type: 'integer', minimum: 0 },
         grossPoints: { type: 'integer', minimum: 1 },
+        reversal: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['status', 'hasPendingCase'],
+          description:
+            'Settlement reversal for the requested grant. Omitted without a verified buyer, matching frozen rule and unambiguous reversal evidence. No points are deducted.',
+          properties: {
+            status: {
+              type: 'string',
+              enum: [...purchaseReversalStatuses],
+              description:
+                'APPLIED means full reversal. Applied amounts take precedence over pending or rejected cases.',
+            },
+            hasPendingCase: {
+              type: 'boolean',
+              description:
+                'An open or proposed case exists, including alongside an applied reversal.',
+            },
+          },
+        },
         reservationShortfallPoints: {
           type: 'integer',
           minimum: 0,

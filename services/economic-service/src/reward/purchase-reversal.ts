@@ -15,19 +15,29 @@ type Evaluation = {
   userId: string;
   rules: { ruleId: string; reservedPoints: number | null }[];
 };
-export type PurchaseReversalStatus = 'PENDING' | 'PARTIALLY_APPLIED' | 'APPLIED' | 'REJECTED';
-type Snapshot = {
+export const purchaseReversalStatuses = [
+  'PENDING',
+  'PARTIALLY_APPLIED',
+  'APPLIED',
+  'REJECTED',
+] as const;
+export type PurchaseReversalStatus = (typeof purchaseReversalStatuses)[number];
+export type PurchaseReversal = {
   status: PurchaseReversalStatus;
   hasPendingCase: boolean;
+};
+type Snapshot = PurchaseReversal & {
   grants: Grant[];
   evaluation: Evaluation | null;
 };
 type SnapshotLookup = { orderId: string; settlementId: string | undefined } | { grantId: string };
 
-type Evidence = {
+type ReversalEvidence = {
   status: TransactionStatus;
   cases: SettlementReversalStatus[];
   fullyReversed: boolean;
+};
+type Evidence = ReversalEvidence & {
   grants: Grant[];
   evaluation: Evaluation | null;
 };
@@ -594,6 +604,36 @@ function verifiedPurchases(
   `;
 }
 
+/** Only the buyer's own frozen grant can disclose settlement status. */
+export async function readOwnedPurchaseReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  grantId: string,
+  orderId: string,
+): Promise<PurchaseReversal | null> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    !caller.organizationId?.trim() ||
+    !caller.userId?.trim() ||
+    !grantIdSchema.safeParse(grantId).success ||
+    !orderIdSchema.safeParse(orderId).success
+  )
+    return null;
+
+  const { organizationId, userId } = caller;
+  const rows = await db.$queryRaw<ReversalEvidence[]>(Prisma.sql`
+    ${verifiedPurchases(organizationId, { grantId })}
+    SELECT t.status, t.cases, t."fullyReversed"
+    FROM verified t
+    JOIN reward g ON ${purchaseGrant(organizationId)}
+    JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+      AND e.subject_user_id = g.user_id AND g.rule_id = ANY(e.rule_ids)
+    WHERE t.source_reference = ${orderId} AND g.id = ${grantId} AND g.user_id = ${userId}
+  `);
+  return rows.length === 1 && rows[0] ? reversalState(rows[0]) : null;
+}
+
 /** Keep status, frozen evaluation and grants in one statement snapshot. */
 async function readPurchaseReversalSnapshot(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
@@ -639,7 +679,8 @@ async function readPurchaseReversalSnapshot(
   `;
   const [row] = rows;
   if (!row || rows.length !== 1) return null;
-  const { status, cases, fullyReversed, evaluation } = row;
+  const state = reversalState(row);
+  if (!state) return null;
   const byId = new Map<string, Grant>();
   for (const grant of row.grants) {
     if (!grant.id?.trim()) return null;
@@ -653,8 +694,15 @@ async function readPurchaseReversalSnapshot(
       return null;
     byId.set(grant.id, grant);
   }
-  const grants = [...byId.values()];
+  if (state.status === 'REJECTED') return { ...state, grants: [], evaluation: null };
+  return { ...state, grants: [...byId.values()], evaluation: row.evaluation };
+}
 
+function reversalState({
+  status,
+  cases,
+  fullyReversed,
+}: ReversalEvidence): PurchaseReversal | null {
   // An applied partial reversal still matters after another request is rejected
   // or while another proposal awaits approval. Never prorate or debit points.
   const hasPendingCase = cases.includes('OPEN') || cases.includes('PROPOSED');
@@ -663,13 +711,10 @@ async function readPurchaseReversalSnapshot(
     return {
       status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
       hasPendingCase,
-      grants,
-      evaluation,
     };
   }
-  if (status !== 'SETTLED') return null;
-  if (hasPendingCase) return { status: 'PENDING', hasPendingCase, grants, evaluation };
-  if (cases.length === 1 && cases[0] === 'REJECTED')
-    return { status: 'REJECTED', hasPendingCase, grants: [], evaluation: null };
+  if (status !== 'SETTLED' || fullyReversed) return null;
+  if (hasPendingCase) return { status: 'PENDING', hasPendingCase };
+  if (cases.length === 1 && cases[0] === 'REJECTED') return { status: 'REJECTED', hasPendingCase };
   return null;
 }
