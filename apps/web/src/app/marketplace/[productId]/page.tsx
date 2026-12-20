@@ -13,6 +13,7 @@ import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { fetchOffers, fetchProduct, OFFER_SORTS } from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 import { OffersScreen } from './OffersScreen';
 import {
   actingOrganizationId,
@@ -104,6 +105,7 @@ export default async function ProductOffersPage({
       product={product}
       offers={offers}
       suppliers={suppliers}
+      supplierScope={supplierRecordScope(session)}
       productId={productId}
       sort={sort}
       demoMode={demoMode}

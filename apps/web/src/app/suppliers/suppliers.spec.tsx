@@ -11,6 +11,7 @@ import {
 } from '@/server/suppliers';
 
 import { SuppliersScreen } from './SuppliersScreen';
+import { supplierRecordScope } from './supplier-record-link';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
@@ -100,9 +101,22 @@ const page = (
 });
 
 describe('the supplier directory', () => {
-  it('shows each supplier with a status word, its categories and a link to it', () => {
-    render(<SuppliersScreen result={page([SUPPLIER])} query={{ context: TEST_CONTEXT }} />);
+  it('shows status and categories for all suppliers and links only the readable record', () => {
+    const other = { ...SUSPENDED_SUPPLIER, organizationId: 'ORG_OTHER' };
+    const scope = supplierRecordScope({
+      organizationId: SUPPLIER.organizationId,
+      accessToken: actingAccessToken(SUPPLIER.organizationId, ['SUPPLIER']),
+    });
+    render(
+      <SuppliersScreen
+        result={page([SUPPLIER, other])}
+        query={{ context: TEST_CONTEXT }}
+        supplierScope={scope}
+      />,
+    );
 
+    expect(screen.getByText(other.displayName)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: other.displayName })).toBeNull();
     expect(screen.getByRole('link', { name: SUPPLIER.displayName })).toHaveAttribute(
       'href',
       '/suppliers/SUP_1',
@@ -111,6 +125,43 @@ describe('the supplier directory', () => {
     // The capability also names a filter link, so the row's own text is one of several matches.
     expect(screen.getAllByText('خدمات تعمیرگاهی').length).toBeGreaterThan(0);
   });
+
+  it.each([
+    ['union admin', actingAccessToken('ORG_OTHER', ['UNION_ADMIN']), 'ORG_OTHER', true],
+    [
+      'system admin',
+      actingAccessToken('ORG_OTHER', ['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+      'ORG_OTHER',
+      true,
+    ],
+    [
+      'auditor veto',
+      actingAccessToken('ORG_OWNER', ['UNION_ADMIN', 'AUDITOR']),
+      'ORG_OWNER',
+      false,
+    ],
+    ['unprivileged member', ACCESS_TOKEN_VALUE, 'ORG_OWNER', false],
+    ['unresolved organization', ACCESS_TOKEN_VALUE, 'ORG_OTHER', false],
+    [
+      'no active tenant',
+      actingAccessToken(null, [], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+      null,
+      false,
+    ],
+  ] as const)(
+    'checks private record access for %s',
+    (_label, accessToken, organizationId, readable) => {
+      render(
+        <SuppliersScreen
+          result={page([SUPPLIER])}
+          query={{ context: TEST_CONTEXT }}
+          supplierScope={supplierRecordScope({ accessToken, organizationId })}
+        />,
+      );
+      expect(screen.getByText(SUPPLIER.displayName)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: SUPPLIER.displayName }) !== null).toBe(readable);
+    },
+  );
 
   it('says a suspended supplier has no active qualification, without hiding the categories it claims', () => {
     render(

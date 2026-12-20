@@ -1,4 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import { supplierRecordHref, type SupplierRecordScope } from '@/app/suppliers/supplier-record-link';
 import {
   Alert,
   Button,
@@ -67,6 +68,7 @@ export interface OffersScreenProps {
   readonly offers: ReadResult<OffersPage>;
   /** The directory entries by organization id; absent or missing means unknown. */
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
+  readonly supplierScope?: SupplierRecordScope;
   readonly productId: string;
   readonly sort?: string;
   /** The pilot only offers order placement on a confirmed simulated provider. */
@@ -141,11 +143,13 @@ function OfferRows({
   orderable,
   productKind,
   suppliers,
+  supplierScope,
 }: {
   offers: OffersPage;
   orderable: ReadonlySet<Offer>;
   productKind: Product['kind'];
   suppliers: ReadonlyMap<string, SupplierSummary>;
+  supplierScope?: SupplierRecordScope;
 }) {
   if (offers.items.length === 0) {
     return (
@@ -188,11 +192,8 @@ function OfferRows({
             const standing = offerSupplierStanding(offer.supplierOrganizationId, supplier);
             // Standing withholds the name for a mismatched organization. A plain anchor
             // requests the private detail only on navigation, under the current session.
-            const recordId = supplier?.id;
             const supplierHref =
-              standing.name && recordId?.trim() && recordId !== '.' && recordId !== '..'
-                ? `/suppliers/${encodeURIComponent(recordId)}`
-                : null;
+              standing.name && supplier ? supplierRecordHref(supplierScope, supplier) : null;
             // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
             const state =
               productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
@@ -329,6 +330,7 @@ export function OffersScreen({
   product,
   offers,
   suppliers = NO_SUPPLIERS,
+  supplierScope,
   productId,
   sort,
   ordering,
@@ -423,6 +425,7 @@ export function OffersScreen({
               orderable={new Set(orderable)}
               productKind={product.data.kind}
               suppliers={suppliers}
+              supplierScope={supplierScope}
             />
           ) : null}
         </Section>

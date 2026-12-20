@@ -13,6 +13,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { RegisterSupplierForm } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
+import { supplierRecordScope } from './supplier-record-link';
 import { actingScope } from '@/server/session-organization';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -66,7 +67,10 @@ export default async function SuppliersPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/suppliers" />}
     >
@@ -79,6 +83,7 @@ export default async function SuppliersPage({
           result={result}
           query={{ ...query, context: pageContext(session) }}
           ownOrganizationId={actor?.organizationId ?? null}
+          supplierScope={supplierRecordScope(session)}
           register={
             actor && canRegisterSupplier(actor) ? (
               <div className="flex flex-col gap-4">

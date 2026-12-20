@@ -52,6 +52,7 @@ function screen(suppliers?: ReadonlyMap<string, SupplierSummary>, items: Offer[]
       product={{ kind: 'OK', data: PRODUCT }}
       offers={{ kind: 'OK', data: { items } }}
       suppliers={suppliers}
+      supplierScope={{ kind: 'PLATFORM' }}
       productId="PRD_1"
       demoMode="REAL"
     />,
@@ -88,7 +89,7 @@ describe('the supplier name and qualification beside an offer', () => {
     }
   });
 
-  it('links each compared name to its own directory record regardless of directory order', () => {
+  it('links each name to its own record for a platform reader regardless of directory order', () => {
     const second = {
       ...SUPPLIER,
       id: 'SUP_2?#',

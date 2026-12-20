@@ -27,6 +27,7 @@ import type {
   ReadResult,
 } from '@/server/suppliers';
 import { withContext, type InContext } from '@/lib/page-context';
+import { supplierRecordHref, type SupplierRecordScope } from './supplier-record-link';
 
 /**
  * The supplier directory (docs/16 § ۱۶٫۶, `/suppliers`).
@@ -50,6 +51,7 @@ export interface SuppliersScreenProps {
    * API has no "my supplier" lookup and this is the only way to find it.
    */
   readonly ownOrganizationId?: string | null;
+  readonly supplierScope?: SupplierRecordScope;
   /** The registration form, when the page found the person may register (`page.tsx`). */
   readonly register?: ReactNode;
 }
@@ -111,16 +113,26 @@ function CapabilityFilter({ query }: { query: InContext<SupplierListQuery> }) {
   );
 }
 
-function SupplierRow({ supplier, own }: { supplier: SupplierSummary; own: boolean }) {
+function SupplierRow({
+  supplier,
+  own,
+  supplierScope,
+}: {
+  supplier: SupplierSummary;
+  own: boolean;
+  supplierScope?: SupplierRecordScope;
+}) {
+  const href = supplierRecordHref(supplierScope, supplier);
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link
-          href={`/suppliers/${encodeURIComponent(supplier.id)}`}
-          className="font-medium underline"
-        >
-          {supplier.displayName}
-        </Link>
+        {href ? (
+          <Link href={href} className="font-medium underline">
+            {supplier.displayName}
+          </Link>
+        ) : (
+          <span className="font-medium">{supplier.displayName}</span>
+        )}
         {own ? <span className="text-sm font-medium">سازمان شما</span> : null}
         <StatusBadge status={supplier.status} label={supplierStatusLabel(supplier.status)} />
       </div>
@@ -151,6 +163,7 @@ export function SuppliersScreen({
   result,
   query,
   ownOrganizationId = null,
+  supplierScope,
   register = null,
 }: SuppliersScreenProps) {
   return (
@@ -162,7 +175,12 @@ export function SuppliersScreen({
       ) : null}
       <StatusFilter query={query} />
       <CapabilityFilter query={query} />
-      <SuppliersBody result={result} query={query} ownOrganizationId={ownOrganizationId} />
+      <SuppliersBody
+        result={result}
+        query={query}
+        ownOrganizationId={ownOrganizationId}
+        supplierScope={supplierScope}
+      />
     </div>
   );
 }
@@ -171,6 +189,7 @@ function SuppliersBody({
   result,
   query,
   ownOrganizationId,
+  supplierScope,
 }: SuppliersScreenProps & { ownOrganizationId: string | null }) {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست تأمین‌کنندگان در اختیار شما نیست." />;
@@ -214,6 +233,7 @@ function SuppliersBody({
               <SupplierRow
                 key={supplier.id}
                 supplier={supplier}
+                supplierScope={supplierScope}
                 own={ownOrganizationId !== null && supplier.organizationId === ownOrganizationId}
               />
             ))}
