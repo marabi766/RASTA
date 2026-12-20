@@ -193,6 +193,7 @@ export class GatewayController {
   private enforceIdempotencyKey(request: Request, route: RouteRule): void {
     if (!route.requiresIdempotencyKey) return;
     if (isSafeMethod(request.method)) return;
+    if (request.method === 'POST' && route.readOnlyPost?.test(request.path)) return;
 
     const key = request.headers['idempotency-key'];
     if (typeof key !== 'string' || key.trim().length === 0) {

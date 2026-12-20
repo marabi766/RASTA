@@ -84,6 +84,10 @@ describe('the committed OpenAPI document', () => {
   });
 
   const committedPath = join(docs, 'procurement-service.openapi.json');
+  const previewPath = '/v1/rfqs/{id}/purchase-order/approval-preview';
+  const planned = JSON.parse(
+    readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
+  ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
 
   type Operation = {
     security?: unknown;
@@ -119,15 +123,13 @@ describe('the committed OpenAPI document', () => {
     expect(readFileSync(committedPath, 'utf8')).toBe(generated);
   });
 
-  it('publishes exactly the operations the planned contract gives ADR-070 plan PRs 1 to 3, 6, 8, 9 opening and review, qualification and matrix, each closed', () => {
-    const planned = JSON.parse(
-      readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
-    ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
+  it('publishes only implemented ADR-070 operations including the PR 12 preview, each closed', () => {
     const built = Object.entries(planned.paths)
       .flatMap(([path, item]) =>
         Object.entries(item)
           .filter(
             ([method, operation]) =>
+              (path === previewPath && method === 'post' && operation['x-step'] === 'PR 12') ||
               (((path === '/v1/rfqs/{id}/evaluate' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluation' && method === 'get')) &&
@@ -163,7 +165,7 @@ describe('the committed OpenAPI document', () => {
       expect({ key, header }).toEqual({
         key,
         header:
-          key.startsWith('POST ') || key.startsWith('PUT ')
+          key !== `POST ${previewPath}` && (key.startsWith('POST ') || key.startsWith('PUT '))
             ? [
                 expect.objectContaining({ name: 'Idempotency-Key', required: true }),
                 expect.objectContaining({
@@ -175,6 +177,60 @@ describe('the committed OpenAPI document', () => {
             : [],
       });
     }
+  });
+
+  it('keeps the buyer preview private with a strict selection, string prices and no replay', () => {
+    const preview = buildProcurementOpenApiDocument(app).paths[previewPath]!.post!;
+    expect(preview.requestBody).toMatchObject({
+      required: true,
+      content: {
+        'application/json': {
+          schema: {
+            required: ['expectedVersion', 'quotationId'],
+            properties: { justification: { type: 'string' } },
+            additionalProperties: false,
+          },
+        },
+      },
+    });
+    const success = preview.responses['200'];
+    expect(success).toMatchObject({
+      headers: { 'Cache-Control': { schema: { enum: ['private, no-store'] } } },
+      content: {
+        'application/json': {
+          schema: {
+            properties: { unitPriceMinor: { type: 'string' }, amountMinor: { type: 'string' } },
+            required: [
+              'rfqId',
+              'rfqVersion',
+              'quotationId',
+              'revision',
+              'supplierOrganizationId',
+              'quantity',
+              'unitPriceMinor',
+              'amountMinor',
+              'steps',
+            ],
+            additionalProperties: false,
+          },
+        },
+      },
+    });
+    expect(success).not.toHaveProperty('content.application/json.schema.properties.justification');
+    for (const status of ['400', '401', '403', '404', '409', '422', '503', '504']) {
+      expect(preview.responses[status]).toBeDefined();
+    }
+    expect(preview.responses['409']).not.toHaveProperty('headers.Retry-After');
+    expect(planned.paths[previewPath]!.post).toMatchObject({
+      parameters: [{ $ref: '#/components/parameters/Id' }],
+      requestBody: preview.requestBody,
+      responses: { 200: success },
+    });
+    expect(planned.paths['/v1/rfqs/{id}/purchase-order']!.post).toMatchObject({
+      parameters: expect.arrayContaining([
+        { $ref: '#/components/parameters/IdempotencyKeyRequired' },
+      ]),
+    });
   });
 
   it('documents 400 on the lists and commands, 404 on every route by id, 409 and 422 on commands and verified review', () => {

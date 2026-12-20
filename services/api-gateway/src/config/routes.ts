@@ -44,6 +44,8 @@ export interface RouteRule {
    * effect (docs/06 § 6.8).
    */
   requiresIdempotencyKey?: boolean;
+  /** Full path of a read sent by POST to keep confidential input out of the URL. */
+  readOnlyPost?: RegExp;
   /**
    * Overrides the default per-user rate limit for expensive endpoints.
    *
@@ -169,7 +171,12 @@ export const ROUTES: readonly RouteRule[] = [
   { prefix: 'demand-requests', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'aggregations', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'aggregation-settings', service: 'procurement', requiresIdempotencyKey: true },
-  { prefix: 'rfqs', service: 'procurement', requiresIdempotencyKey: true },
+  {
+    prefix: 'rfqs',
+    service: 'procurement',
+    requiresIdempotencyKey: true,
+    readOnlyPost: /^\/v1\/rfqs\/[A-Za-z0-9_-]+\/purchase-order\/approval-preview$/,
+  },
   { prefix: 'purchase-orders', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'suppliers', service: 'supplier' },
   // Every unsafe method of inventory-service creates a warehouse, moves stock or creates,
