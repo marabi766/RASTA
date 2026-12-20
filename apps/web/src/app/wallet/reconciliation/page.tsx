@@ -41,6 +41,7 @@ const KIND_LABELS = {
 } as const;
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
 const PATH = '/wallet/reconciliation';
+const RETRYABLE_READ_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const DETAIL_HEADING = 'refund-detail';
 const PROVIDER_CLAIM: Record<RefundDetail['proposals'][number]['providerOutcome'], string> = {
   REFUNDED: 'ارائه‌دهنده وجه را بازپرداخت کرده است',
@@ -276,6 +277,7 @@ export default async function ReconciliationPage({
   const context = pageContext(session);
   const kind = refundKind.safeParse(page.params.kind).data;
   const awaitingReview = page.params.awaitingReview === 'true';
+  const { cursor, selection } = page.params;
 
   return (
     <AppShell
@@ -374,8 +376,23 @@ export default async function ReconciliationPage({
         mode={mode}
         context={context}
         awaitingReview={awaitingReview}
-        cursor={typeof page.params.cursor === 'string' ? page.params.cursor : undefined}
+        cursor={typeof cursor === 'string' ? cursor : undefined}
       />
+      {/* Only an attempted read has passed the scope, filter and signed link checks. */}
+      {result.kind === 'UNAVAILABLE' && RETRYABLE_READ_STATUSES.has(result.status) && (
+        <form method="get" action={PATH} dir="rtl" className="flex justify-center">
+          <ContextField context={context} />
+          {kind && <input type="hidden" name="kind" value={kind} />}
+          {page.params.awaitingReview !== undefined && (
+            <input type="hidden" name="awaitingReview" value={String(awaitingReview)} />
+          )}
+          {typeof cursor === 'string' && <input type="hidden" name="cursor" value={cursor} />}
+          {typeof selection === 'string' && (
+            <input type="hidden" name="selection" value={selection} />
+          )}
+          <Button type="submit">تلاش دوباره برای دریافت صف</Button>
+        </form>
+      )}
       {result.kind !== 'FORBIDDEN' && (
         <form method="get" action={PATH} className="flex flex-wrap gap-3">
           <ContextField context={context} />
