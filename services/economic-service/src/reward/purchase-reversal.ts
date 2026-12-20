@@ -94,7 +94,11 @@ type AppliedItem = WorklistItem & {
   status: 'PARTIALLY_APPLIED' | 'APPLIED';
   hasPendingCase: boolean;
   appliedGrossMinor: bigint;
+  appliedNetMinor: bigint;
+  appliedCommissionMinor: bigint;
   remainingGrossMinor: bigint;
+  remainingNetMinor: bigint;
+  remainingCommissionMinor: bigint;
 };
 type Page<T> = { items: T[]; nextCursor?: string };
 
@@ -193,7 +197,7 @@ function frozenRuleIssue(
 }
 
 /** SYSTEM review of verified applications, including those with no pending
- * siblings. Gross IRR coverage uses the same verified sum as the status.
+ * siblings. All IRR amounts use the same verified cases as the status.
  * Keep PostgreSQL's numeric sums exact until bounded by the bigint settlement.
  */
 export async function readAppliedPurchaseReversals(
@@ -218,7 +222,11 @@ export async function readAppliedPurchaseReversals(
            CASE status WHEN 'REVERSED' THEN 'APPLIED' ELSE 'PARTIALLY_APPLIED' END AS status,
            ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase",
            applied_gross::bigint AS "appliedGrossMinor",
-           (gross_amount_minor - applied_gross)::bigint AS "remainingGrossMinor"
+           applied_net::bigint AS "appliedNetMinor",
+           applied_commission::bigint AS "appliedCommissionMinor",
+           (gross_amount_minor - applied_gross)::bigint AS "remainingGrossMinor",
+           (net_amount_minor - applied_net)::bigint AS "remainingNetMinor",
+           (commission_amount_minor - applied_commission)::bigint AS "remainingCommissionMinor"
     FROM verified t
     WHERE ${appliedCoverage}
       ${outstandingOnly ? frozenRuleIssue(organizationId, 'outstanding') : Prisma.empty}
@@ -411,6 +419,7 @@ function verifiedPurchases(
         )
     ), verified AS (
       SELECT t.*, evidence.cases, evidence.gross AS applied_gross,
+             evidence.net AS applied_net, evidence.commission AS applied_commission,
              evidence.gross = t.gross_amount_minor AS "fullyReversed"
       FROM candidates t
       CROSS JOIN LATERAL (
