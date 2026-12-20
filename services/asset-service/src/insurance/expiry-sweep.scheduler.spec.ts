@@ -82,4 +82,37 @@ describe('InsuranceExpirySweepScheduler', () => {
     const { scheduler } = schedulerWith(() => Promise.reject(new Error('database down')));
     await expect(scheduler.runOnce()).resolves.toBeUndefined();
   });
+
+  it('skips two ticks during an active sweep and starts one sweep on the next tick', async () => {
+    jest.useFakeTimers();
+    let finishSweep!: () => void;
+    const holdSweep = new Promise<void>((resolve) => (finishSweep = resolve));
+    let runs = 0;
+    const { scheduler } = schedulerWith(async () => {
+      runs += 1;
+      if (runs === 1) await holdSweep;
+      return { warned: 0, expired: 0, held: 0 };
+    });
+
+    try {
+      scheduler.start();
+      await jest.advanceTimersByTimeAsync(EXPIRY_SWEEP_INTERVAL_MS);
+      expect(runs).toBe(1);
+
+      await jest.advanceTimersByTimeAsync(EXPIRY_SWEEP_INTERVAL_MS);
+      expect(runs).toBe(1);
+      await jest.advanceTimersByTimeAsync(EXPIRY_SWEEP_INTERVAL_MS);
+      expect(runs).toBe(1);
+
+      finishSweep();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(runs).toBe(1);
+      await jest.advanceTimersByTimeAsync(EXPIRY_SWEEP_INTERVAL_MS);
+      expect(runs).toBe(2);
+    } finally {
+      finishSweep();
+      await scheduler.stop();
+      jest.useRealTimers();
+    }
+  });
 });
