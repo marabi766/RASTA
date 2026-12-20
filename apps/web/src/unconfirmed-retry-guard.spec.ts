@@ -19,13 +19,15 @@
  * static and runtime export by name, including reconciliation exemptions.
  */
 
+import { z } from 'zod';
+
 import type { UnresolvedAttempt, UnresolvedRequest } from '@/server/unresolved-request';
 import type { SupplierBaseline } from '@/server/supplier-commands';
 import { mintCreateStamp } from '@/server/project-create-replay';
 import { mintDemandStamp } from '@/server/demand-replay';
 import { mintSubmissionId } from '@/server/submission';
 import { pageHref } from '@/server/page-context';
-import { signPayload } from '@/server/signed-payload';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { assetRegistrationRequest, driverCreationRequest } from '@/server/create-request';
 import { EMPTY_REGISTER_ASSET_FORM } from '@/lib/asset-form-fields';
 import { EMPTY_CREATE_DRIVER_FORM } from '@/lib/driver-fields';
@@ -383,6 +385,9 @@ it('names only modules that exist in OWN_MECHANISM', () => {
 // Acknowledgement has no previous-state parameter. Replaying the same signed
 // form must keep the original key and tenant, and uncertainty must stay visible.
 describe.each(ACKNOWLEDGEMENTS)('$label (form-only acknowledgement)', ({ action }) => {
+  const purpose = 'notification-read-recheck';
+  const schema = z.object({ tag: z.string().min(1) });
+
   afterEach(() => {
     storeSession = null;
     jest.restoreAllMocks();
@@ -390,7 +395,14 @@ describe.each(ACKNOWLEDGEMENTS)('$label (form-only acknowledgement)', ({ action 
 
   it.each(['UNCONFIRMED', 'IN_PROGRESS'])('does not confirm a retry of %s', async (kind) => {
     const { session, submissionId, form } = signedSubmission();
-    form.set('notification', 'NTF_test');
+    const notificationId = `NTF_test_${kind}`;
+    form.set('notification', notificationId);
+    const other = {
+      ...session,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER', ['OPERATOR'], { sub: session.subject }),
+    };
+    const tag = pending.requestDigest(session, purpose, [session.organizationId, notificationId]);
     const network = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('lost reply'));
     if (kind === 'IN_PROGRESS') {
       network.mockImplementation(async () =>
@@ -400,19 +412,31 @@ describe.each(ACKNOWLEDGEMENTS)('$label (form-only acknowledgement)', ({ action 
         ),
       );
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await expect(action(form)).rejects.toThrow('NEXT_REDIRECT:/activity-center?error=read');
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const message = await action(form).then(
+        () => {
+          throw new Error('Expected an inbox recheck redirect');
+        },
+        (error: Error) => error.message,
+      );
+      const recheck = new URLSearchParams(message.split('?')[1]).get('recheck');
+      expect(message).toBe(`NEXT_REDIRECT:${pageHref(session, '/activity-center', { recheck })}`);
+      expect(verifyPayload(session, purpose, recheck, schema)).toEqual({ tag });
+      expect(verifyPayload(other, purpose, recheck, schema)).toBeNull();
+      const payload = Buffer.from(recheck!.split('.')[0]!, 'base64url').toString();
+      expect(message + payload).not.toContain(notificationId);
+      expect(network).toHaveBeenCalledTimes(attempt);
     }
-    expect(network).toHaveBeenCalledTimes(2);
     for (const [url, init] of network.mock.calls) {
-      expect(String(url)).toBe('http://gateway.test:3000/v1/notifications/NTF_test/read');
+      expect(String(url)).toBe(`http://gateway.test:3000/v1/notifications/${notificationId}/read`);
       expect(init?.method).toBe('POST');
       const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
       expect(headers.get('idempotency-key')).toBe(submissionId);
       expect(headers.get('x-organization-id')).toBe(session.organizationId);
     }
     storeSession = null;
-    await expect(action(form)).rejects.toThrow('NEXT_REDIRECT:/activity-center?error=state');
+    await expect(action(form)).rejects.toThrow(new Error('NEXT_REDIRECT:/login'));
     expect(network).toHaveBeenCalledTimes(2);
   });
 });
