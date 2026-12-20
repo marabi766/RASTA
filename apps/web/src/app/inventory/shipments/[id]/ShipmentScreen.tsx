@@ -3,6 +3,7 @@ import Link from 'next/link';
 
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -213,7 +214,17 @@ export function ShipmentScreen({
         )}
       </Section>
 
-      <Section headingId="shipment-tracking" title="پیگیری محموله">
+      <Section
+        headingId="shipment-tracking"
+        title="پیگیری محموله"
+        actions={
+          tracking.kind === 'UNAVAILABLE' ? (
+            <ButtonLink href={pageHref} tone="secondary" referrerPolicy="no-referrer">
+              تلاش دوباره برای پیگیری محموله
+            </ButtonLink>
+          ) : null
+        }
+      >
         <Tracking result={tracking} />
       </Section>
     </div>
