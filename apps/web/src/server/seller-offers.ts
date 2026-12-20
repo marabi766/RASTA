@@ -177,23 +177,24 @@ export const OFFER_SAVED = 'SELLER_OFFER_SAVED';
 const PURPOSE = 'seller-offer';
 // Stay inside even the shortest marketplace retention (one hour), including transit.
 const FORM_SECONDS = 55 * 60;
-// After confirmation start the worklist again, since replenishment can invalidate its cursor.
-const worklist = z.object({
-  status: z.literal('LOW_STOCK'),
+// An edit can move a row out of the results. Only list filters survive, never the cursor.
+const sellerOfferFilters = z.strictObject({
+  status: sellerOfferFilter.optional(),
   offerQ: sellerOfferQuery,
   productId: sellerProductFilter,
 });
-export type StockWorklist = z.infer<typeof worklist>;
+export type SellerOfferFilters = z.infer<typeof sellerOfferFilters>;
 const baseline = z.object({
   submissionId: z.string(),
   offer: sellerOffer.nullable(),
-  worklist: worklist.optional(),
+  // Keep the signed field name for outstanding low-stock forms and retries.
+  worklist: sellerOfferFilters.optional(),
 });
 
 export function mintSellerForm(
   session: WebSession,
   offer: SellerOffer | null = null,
-  returnTo?: StockWorklist,
+  filters?: SellerOfferFilters,
 ): {
   submissionId: string;
   stamp: string;
@@ -205,7 +206,7 @@ export function mintSellerForm(
   const submissionId = mintSubmissionId(session);
   return {
     submissionId,
-    stamp: signPayload(session, PURPOSE, { submissionId, offer, worklist: returnTo }, FORM_SECONDS),
+    stamp: signPayload(session, PURPOSE, { submissionId, offer, worklist: filters }, FORM_SECONDS),
   };
 }
 
@@ -240,7 +241,7 @@ const edit = (offer: SellerOffer) =>
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 
 type SaveResult =
-  | { kind: 'SAVED'; worklist?: StockWorklist }
+  | { kind: 'SAVED'; filters?: SellerOfferFilters }
   | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
   | { kind: 'UNCONFIRMED'; correlationId: string; values: string; publish?: boolean };
 
@@ -356,7 +357,7 @@ export async function saveSellerOffer(
   });
   switch (result.kind) {
     case 'CREATED':
-      return { kind: 'SAVED', ...(drawn.worklist && { worklist: drawn.worklist }) };
+      return { kind: 'SAVED', ...(drawn.worklist && { filters: drawn.worklist }) };
     case 'UNKNOWN_OUTCOME':
     case 'IN_PROGRESS':
       return {

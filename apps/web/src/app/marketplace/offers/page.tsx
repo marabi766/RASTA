@@ -28,8 +28,8 @@ import {
   sellerProductFilter,
   parseSellerOfferQuery,
   type SellerOffer,
+  type SellerOfferFilters,
   type SellerProduct,
-  type StockWorklist,
 } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
 import {
@@ -53,7 +53,7 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-const STATUS_LABELS: Record<SellerOffer['status'] | StockWorklist['status'], string> = {
+const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
   DRAFT: 'پیش‌نویس',
   PUBLISHED: 'منتشرشده',
@@ -65,9 +65,9 @@ function sellerForm(
   session: WebSession,
   offer: SellerOffer | null,
   products?: readonly CatalogueChoice[],
-  worklist?: StockWorklist,
+  filters?: SellerOfferFilters,
 ): ReactElement {
-  const form = mintSellerForm(session, offer, worklist);
+  const form = mintSellerForm(session, offer, filters);
   return (
     <OfferForm
       key={form.submissionId}
@@ -234,12 +234,12 @@ function OffersTable({
   session,
   offers,
   products,
-  worklist,
+  filters,
 }: {
   session: WebSession;
   offers: readonly SellerOffer[];
   products: readonly SellerProduct[] | undefined;
-  worklist: StockWorklist | undefined;
+  filters: SellerOfferFilters;
 }): ReactElement {
   const productsById = new Map(products?.map((product) => [product.id, product]));
   return (
@@ -293,9 +293,7 @@ function OffersTable({
                     <summary className="cursor-pointer text-accent-on-surface">
                       ویرایش پیشنهاد
                     </summary>
-                    <div className="min-w-60">
-                      {sellerForm(session, offer, undefined, worklist)}
-                    </div>
+                    <div className="min-w-60">{sellerForm(session, offer, undefined, filters)}</div>
                   </details>
                 )}
               </td>
@@ -360,7 +358,9 @@ export default async function SellerOffersPage({
       )}
       {readFlash(session, params[FLASH_PARAM], 'offers', [OFFER_SAVED]) && (
         <Alert tone="success" title="درخواست شما ثبت شد">
-          وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.
+          {status
+            ? 'اگر پیشنهاد دیگر در این فهرست نیست، «همهٔ وضعیت‌ها» را انتخاب کنید.'
+            : 'وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.'}
         </Alert>
       )}
       {result.kind === 'OK' && status !== 'SUSPENDED' && (
@@ -512,7 +512,7 @@ export default async function SellerOffersPage({
                 session={session}
                 offers={result.data.items}
                 products={result.data.products}
-                worklist={status === 'LOW_STOCK' ? { status, offerQ, productId } : undefined}
+                filters={filters}
               />
             </>
           ))}
