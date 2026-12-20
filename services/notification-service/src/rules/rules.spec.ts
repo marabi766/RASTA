@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
+import { decideIntake } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
 import {
@@ -350,6 +351,49 @@ describe('rule catalogue', () => {
     expect(renderInApp(rule.template, {})).toMatchObject({
       title,
       body: expect.stringContaining('کیف پول سازمان'),
+      actionPath: '/wallet',
+    });
+  });
+
+  it('accepts a refund-failure retry with empty context and renders the decline', () => {
+    const failedAt = '2026-10-17T06:00:00.000Z';
+    const decision = decideIntake(
+      {
+        eventId: 'EVENT_SYNTHETIC_REFUND_FAILURE',
+        eventName: 'PAYMENT_REFUND_FAILED',
+        eventVersion: 1,
+        occurredAt: failedAt,
+        producer: 'economic-service',
+        producerVersion: '0.1.0',
+        aggregateType: 'PaymentIntent',
+        aggregateId: 'PAY_TEST',
+        tenantId: 'ORG_TEST',
+        correlationId: 'COR_TEST',
+        causationId: 'CAU_TEST',
+        streamKey: 'PAY_TEST',
+        streamSeq: 2,
+        payload: {
+          organizationId: 'ORG_TEST',
+          paymentIntentId: 'PAY_TEST',
+          simulated: true,
+          reason: 'PROVIDER_DECLINED',
+          failedAt,
+          providerRefundId: 'SYNTHETIC_PROVIDER_REFERENCE',
+          providerMessage: 'SYNTHETIC_PROVIDER_DIAGNOSTIC',
+        },
+      },
+      { topic: 'rasta.economic.v1.retry', partition: 0 },
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+    );
+
+    if (decision.kind !== 'INTENT') throw new Error('expected a refund-failure intent');
+    expect(decision.rule).toBe(PAYMENT_REFUND_FAILED_RULE);
+    expect(ruleForKey(decision.intent.ruleKey)).toBe(PAYMENT_REFUND_FAILED_RULE);
+    expect(decision.intent.templateKey).toBe('payment.refund-failed.in-app');
+    expect(decision.intent.contextData).toStrictEqual({});
+    expect(renderInApp(decision.rule.template, decision.intent.contextData)).toStrictEqual({
+      title: 'بازپرداخت شبیه‌سازی‌شده ناموفق بود',
+      body: 'درخواست بازپرداخت رد شد. برای پیگیری، کیف پول سازمان را بررسی کنید.',
       actionPath: '/wallet',
     });
   });
