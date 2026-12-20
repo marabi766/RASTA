@@ -123,7 +123,7 @@ describe.each(FORMS)('$name', (form) => {
   });
 
   it('keeps the same submission id after an attempt that could not be confirmed, so a resend is a replay', () => {
-    setState({ kind: 'UNCONFIRMED', correlationId: 'corr-unk' });
+    setState({ kind: 'UNCONFIRMED', correlationId: 'corr-unk', submissionId: SUBMISSION });
     const { container } = form.render();
     expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue(SUBMISSION);
   });
@@ -179,6 +179,48 @@ describe.each(FORMS)('$name', (form) => {
 });
 
 describe('the policy form', () => {
+  it('replays the exact policy after a lost reply even when the page supplies a fresh key', () => {
+    const values = {
+      policyNumber: 'POL-1405-77',
+      insurerName: 'بیمه ایران',
+      coverage: 'THIRD_PARTY',
+      premium: '۱۲۰٬۰۰۰٬۰۰۰',
+      insuredValue: '9007199254740993',
+      validFrom: '2026-10-01',
+      validTo: '2027-10-01',
+    };
+    const { container, rerender } = render(<RecordPolicyForm {...IDENTITY} />);
+    setState({ kind: 'UNCONFIRMED', correlationId: 'corr-lost', submissionId: SUBMISSION, values });
+    rerender(<RecordPolicyForm {...IDENTITY} submissionId="sub_BBBBBBBBBBBBBBBBBBBB" />);
+
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-lost');
+    expect(screen.getByRole('alert')).toHaveTextContent('در زبانه‌ای دیگر');
+    expect(screen.getByRole('alert')).not.toHaveTextContent('صفحه را تازه کنید');
+    expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین بیمه‌نامه' })).toBeEnabled();
+    const form = container.querySelector('form')!;
+    const posted = new FormData(form);
+    for (const [name, value] of Object.entries({
+      ...values,
+      [SUBMISSION_FIELD]: SUBMISSION,
+      [BASELINE_FIELD]: BASELINE,
+      [CSRF_FIELD]: CSRF,
+    })) {
+      expect(posted.getAll(name)).toEqual([value]);
+    }
+    for (const [name, value] of Object.entries(values)) {
+      const control = form.querySelector(`fieldset [name="${name}"]`);
+      expect(control).toBeDisabled();
+      expect(control).toHaveValue(value);
+    }
+  });
+
+  it('never substitutes the page key when the unresolved request is unavailable', () => {
+    setState({ kind: 'UNCONFIRMED', correlationId: 'corr-lost' });
+    const { container } = render(<RecordPolicyForm {...IDENTITY} />);
+    expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین بیمه‌نامه' })).toBeDisabled();
+    expect(new FormData(container.querySelector('form')!).get(SUBMISSION_FIELD)).toBe('');
+  });
+
   it('offers exactly the service’s coverages, in Persian, with none chosen', () => {
     const { container } = render(<RecordPolicyForm {...IDENTITY} />);
     const select = container.querySelector('select[name="coverage"]') as HTMLSelectElement;

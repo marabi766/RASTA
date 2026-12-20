@@ -9,6 +9,7 @@ import {
   EMPTY_RECORD_INSPECTION_FORM,
   EMPTY_RECORD_POLICY_FORM,
   POLICY_COVERAGES,
+  RECORD_POLICY_FIELDS,
   type RecordInspectionField,
   type RecordInspectionFormValues,
   type RecordPolicyField,
@@ -132,12 +133,21 @@ function Disclosure({
 // ---------------------------------------------------------------------------
 
 export function RecordPolicyForm(identity: RecordIdentity) {
+  // A new render may mint another submission id. Only changing the asset or
+  // login should discard the local action state.
+  return <PolicyForm key={`${identity.assetId}:${identity.csrfToken}`} {...identity} />;
+}
+
+function PolicyForm(identity: RecordIdentity) {
   const [state, action, pending] = useActionState<
     RecordFormState<RecordPolicyFormValues, RecordPolicyField>,
     FormData
   >(submitRecordPolicy.bind(null, identity.assetId), IDLE_RECORD_FORM);
 
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_RECORD_POLICY_FORM;
+  const retry = state.kind === 'UNCONFIRMED';
+  const values =
+    (state.kind === 'INVALID' || retry ? state.values : null) ?? EMPTY_RECORD_POLICY_FORM;
+  const missingRequest = retry && (!state.submissionId || !state.values);
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
 
   return (
@@ -145,12 +155,31 @@ export function RecordPolicyForm(identity: RecordIdentity) {
       <form action={action} className="flex flex-col gap-4" aria-label="ثبت بیمه‌نامه">
         <Hidden
           csrfToken={identity.csrfToken}
-          submissionId={submissionOf(state, identity.submissionId)}
+          submissionId={
+            retry ? (state.submissionId ?? '') : submissionOf(state, identity.submissionId)
+          }
           baseline={identity.baseline}
         />
-        <Banner state={state} forbidden="اجازهٔ ثبت بیمه‌نامه به شما داده نشده است." />
+        {retry && !missingRequest ? (
+          <Alert tone="warning">
+            ثبت بیمه‌نامه هنوز تأیید نشده است. فهرست بیمه‌نامه‌های این دارایی را در زبانه‌ای دیگر
+            بررسی کنید. اگر بیمه‌نامه را ندیدید، می‌توانید همین درخواست را از این فرم دوباره
+            بفرستید. کد پیگیری: {state.correlationId}
+          </Alert>
+        ) : (
+          <Banner state={state} forbidden="اجازهٔ ثبت بیمه‌نامه به شما داده نشده است." />
+        )}
 
-        <div className="grid gap-4 sm:grid-cols-2">
+        {retry &&
+          !missingRequest &&
+          RECORD_POLICY_FIELDS.map((name) => (
+            <input key={name} type="hidden" name={name} value={values[name]} />
+          ))}
+        <fieldset
+          key={retry ? 'retry' : 'edit'}
+          disabled={retry}
+          className="grid gap-4 sm:grid-cols-2"
+        >
           <Field label="شمارهٔ بیمه‌نامه" required error={errors.policyNumber}>
             {(control) => (
               <input
@@ -253,11 +282,11 @@ export function RecordPolicyForm(identity: RecordIdentity) {
               />
             )}
           </Field>
-        </div>
+        </fieldset>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="submit" disabled={pending}>
-            {pending ? 'در حال ثبت…' : 'ثبت بیمه‌نامه'}
+          <Button type="submit" disabled={pending || missingRequest}>
+            {pending ? 'در حال ثبت…' : retry ? 'ارسال دوبارهٔ همین بیمه‌نامه' : 'ثبت بیمه‌نامه'}
           </Button>
         </div>
       </form>

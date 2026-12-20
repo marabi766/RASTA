@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { redirect } from 'next/navigation';
 
 import { BASELINE_FIELD, FLASH_PARAM } from '@/lib/form-fields';
@@ -81,15 +82,29 @@ export async function runRecord<V, B, F extends string>(
   previous: RecordFormState<V, F>,
   form: FormData,
 ): Promise<RecordFormState<V, F>> {
-  return keepUnconfirmed(previous, form, () => attemptRecord(command, assetId, form));
+  const session = await currentSession();
+  const state = await keepUnconfirmed(previous, form, () =>
+    attemptRecord(command, assetId, form, session, previous),
+  );
+  // The shared retry guard holds the first request even on a refused retry.
+  // Keep the warning, but never return policy details or a key to another login.
+  if (
+    command.record === 'policy' &&
+    state.kind === 'UNCONFIRMED' &&
+    (!session || !isBoundSubmissionId(state.submissionId, session))
+  ) {
+    return { kind: 'UNCONFIRMED', correlationId: state.correlationId };
+  }
+  return state;
 }
 
 async function attemptRecord<V, B, F extends string>(
   command: RecordCommand<V, B, F>,
   assetId: string,
   form: FormData,
+  session: WebSession | null,
+  previous: RecordFormState<V, F>,
 ): Promise<RecordFormState<V, F>> {
-  const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
 
   const csrf = verifyCsrf(session, form);
@@ -110,6 +125,15 @@ async function attemptRecord<V, B, F extends string>(
   if (!baseline || baseline.assetId !== assetId) return { kind: 'REFUSED', reason: 'BASELINE' };
 
   const values = command.valuesOf(form);
+  // A retry can only replay the same fields. Still parse the posted form and
+  // never use client-supplied action state as the source of a gateway request.
+  if (
+    command.record === 'policy' &&
+    previous?.kind === 'UNCONFIRMED' &&
+    !isDeepStrictEqual(values, previous.values)
+  ) {
+    return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  }
   const parsed = command.parse(values);
   if (!parsed.ok) {
     return {
@@ -152,6 +176,10 @@ async function attemptRecord<V, B, F extends string>(
       // portal does not retry for the person; pressing the button again carries
       // the same submission id, so if the first landed the second is its replay
       // and records nothing more.
-      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+      return {
+        kind: 'UNCONFIRMED',
+        correlationId: result.correlationId,
+        ...(command.record === 'policy' ? { submissionId, values } : {}),
+      };
   }
 }
