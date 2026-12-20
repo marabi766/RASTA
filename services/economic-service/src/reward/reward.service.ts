@@ -70,7 +70,12 @@ export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string }
     | { grantId: null; evaluation?: 'NO_RULE' }
-    | { grantId: null; evaluation: 'EVALUATED'; outstandingRuleCount?: number }
+    | {
+        grantId: null;
+        evaluation: 'EVALUATED';
+        outstandingRuleCount?: number;
+        outstandingPoints?: number;
+      }
   );
 const purchaseIdentity = {
   id: true,
@@ -1402,6 +1407,7 @@ export class RewardService {
   // One owned grant opens the existing detail read, independent of list filters or cursors.
   async lookupPurchase(
     input: string | Extract<PurchaseLookupDto, { evaluationRef: string }>,
+    includeReservedPoints = false,
   ): Promise<PurchaseLookup> {
     const scope = this.standingReader();
     const purchaseScope = { organizationId: scope.organizationId, triggerEvent: PURCHASE_TRIGGER };
@@ -1445,10 +1451,18 @@ export class RewardService {
         if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
         // No grant in this snapshot, so every distinct frozen rule is outstanding.
         const rules = frozenPurchaseRules(evaluation.ruleIds);
+        const outstandingPoints =
+          rules && includeReservedPoints
+            ? outstandingReservationPoints(
+                rules,
+                await purchaseReservationPoints(tx, scope, orderId, rules),
+              )
+            : undefined;
         return {
           ...missing,
           evaluation: 'EVALUATED',
           ...(rules && { outstandingRuleCount: rules.size }),
+          ...(outstandingPoints !== undefined && { outstandingPoints }),
         };
       },
       { isolationLevel: 'RepeatableRead' },

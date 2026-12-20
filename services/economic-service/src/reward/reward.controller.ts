@@ -211,6 +211,12 @@ export class RewardController {
     description:
       'Read only. POST keeps the order reference out of URLs. Absent and foreign orders both return null grantId without an evaluation.',
   })
+  @ApiQuery({
+    name: 'includeReservedPoints',
+    required: false,
+    enum: ['true'],
+    description: 'Include the verified unposted total before the first grant.',
+  })
   @ApiBody({
     schema: {
       oneOf: [
@@ -258,6 +264,12 @@ export class RewardController {
           description:
             'Distinct frozen rules for EVALUATED purchases with no posted grant. Omitted if the frozen list is empty or invalid.',
         },
+        outstandingPoints: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Sum of frozen post-cap points, excluded from the balance. Only returned with includeReservedPoints=true for EVALUATED purchases with complete evidence and no posted grant.',
+        },
       },
     },
   })
@@ -266,9 +278,14 @@ export class RewardController {
   })
   async lookupPurchase(
     @Body(zodPipe(purchaseLookupSchema)) body: PurchaseLookupDto,
+    @Query(zodPipe(myPurchaseQuerySchema.pick({ includeReservedPoints: true })))
+    query: Pick<MyPurchaseQuery, 'includeReservedPoints'>,
   ): Promise<PurchaseLookup> {
     this.assertAccess();
-    const result = await this.rewards.lookupPurchase('orderId' in body ? body.orderId : body);
+    const result = await this.rewards.lookupPurchase(
+      'orderId' in body ? body.orderId : body,
+      query.includeReservedPoints === 'true',
+    );
     assertOwnRewardRows([result]);
     return result;
   }
