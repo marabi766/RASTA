@@ -1,13 +1,40 @@
-import { Controller, Get, Header, Inject, Param, Query, UseGuards } from '@nestjs/common';
 import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import {
+  ApiBody,
+  ApiHeader,
+  ApiNoContentResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
-import { RequirePlatformUserId, toJsonSchema } from '@rasta/nest-common';
+import { RequirePlatformUserId, toJsonSchema, zodPipe } from '@rasta/nest-common';
+import { z } from 'zod';
 import { RfqEnabledGuard } from '../rfq/rfq-enabled.guard';
+import {
+  idempotentRequest,
+  REPLAY_DEADLINE_HEADER,
+  type IdempotencyHeaders,
+} from '../shared/idempotency';
+import {
+  APPROVAL_OBSERVATIONS,
+  captureApprovalObservation,
+  type ApprovalObservationRepository,
+} from './approval-observation';
 import {
   approvalDetailSchema,
   getApproverInboxDetail,
@@ -27,6 +54,8 @@ export class ApproverInboxController {
   constructor(
     @Inject(APPROVER_INBOX_DEPENDENCIES)
     private readonly dependencies: ApproverInboxDependencies,
+    @Inject(APPROVAL_OBSERVATIONS)
+    private readonly observations: ApprovalObservationRepository,
   ) {}
 
   @Get()
@@ -64,5 +93,33 @@ export class ApproverInboxController {
     @Query() query: Record<string, unknown>,
   ): Promise<ApprovalDetail> {
     return getApproverInboxDetail(this.dependencies, id, query);
+  }
+
+  @Post(':id/observation')
+  @RequirePlatformUserId()
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiHeader({ name: 'Idempotency-Key', required: true })
+  @ApiHeader({ name: REPLAY_DEADLINE_HEADER, required: false })
+  @ApiOperation({
+    operationId: 'observePurchaseOrderApproval',
+    summary: 'Bind the reviewed terms and step to the key for a subsequent decision',
+  })
+  @ApiBody({ schema: toJsonSchema(approvalDetailSchema) })
+  @ApiNoContentResponse({ description: 'Review recorded. No decision or issuance was made.' })
+  @ApiNotFoundResponse({ description: 'No matching authorized review.' })
+  observe(
+    @Param('id', zodPipe(approvalDetailSchema.shape.approvalId)) id: string,
+    @Query(zodPipe(z.strictObject({}))) _query: Record<string, never>,
+    @Headers() headers: IdempotencyHeaders,
+    @Body(zodPipe(approvalDetailSchema)) reviewed: ApprovalDetail,
+  ): Promise<void> {
+    return captureApprovalObservation(
+      this.dependencies,
+      this.observations,
+      id,
+      reviewed,
+      idempotentRequest(headers),
+    );
   }
 }
