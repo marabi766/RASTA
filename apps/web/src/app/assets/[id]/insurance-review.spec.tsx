@@ -2408,6 +2408,11 @@ describe('saved new-sale simulation in policy history', () => {
     render(page());
     await compareSaved();
     const table = within(await history().findByRole('table', savedComparison));
+    const premiums = within(table.getByRole('row', { name: /حق بیمهٔ نمونه/ }));
+    expect(premiums.getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+      formatMoney(first.offer.premiumMinor),
+      formatMoney(first.offer.premiumMinor),
+    ]);
     const row = table.getByRole('row', { name: /فرانشیز نمونه/ });
     expect(
       within(row)
@@ -2419,6 +2424,15 @@ describe('saved new-sale simulation in policy history', () => {
     expect(
       differences.getByText('فرانشیز رسید شمارهٔ ۲، ۱ ریال بیشتر از رسید شمارهٔ ۱ است.'),
     ).toBeVisible();
+    expect(differences.getAllByText(/حق بیمه/)).toHaveLength(1);
+    expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual(
+      [reference, reference, 'older-reference'].map((ref) => [
+        [CSRF_FIELD, scope.csrfToken],
+        [NEW_SALE_STATUS_FIELD, ref],
+      ]),
+    );
     expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
   });
 
