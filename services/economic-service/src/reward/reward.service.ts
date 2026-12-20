@@ -102,6 +102,7 @@ export interface PurchaseDetail extends RewardOwner {
   grants: (RewardOwner & {
     id: string;
     triggerEvent: typeof PURCHASE_TRIGGER;
+    matchesEvaluation?: boolean;
     points: number;
     grantedAt: string;
   })[];
@@ -1273,10 +1274,22 @@ export class RewardService {
           return detail;
 
         // Legacy grants outside the frozen set cannot satisfy a different rule.
-        const outstanding = frozenPurchaseRules(evaluation.ruleIds);
-        if (!outstanding) return detail;
-        for (const row of rows) outstanding.delete(row.ruleId);
-        return { ...detail, outstandingRuleCount: outstanding.size };
+        const frozen = frozenPurchaseRules(evaluation.ruleIds);
+        if (!frozen) return detail;
+        const outstanding = new Set(frozen);
+        const matchedGrants = new Set<string>();
+        for (const { id, ruleId } of rows) {
+          if (frozen.has(ruleId)) matchedGrants.add(id);
+          outstanding.delete(ruleId);
+        }
+        return {
+          ...detail,
+          outstandingRuleCount: outstanding.size,
+          grants: grants.map((grant) => ({
+            ...grant,
+            matchesEvaluation: matchedGrants.has(grant.id),
+          })),
+        };
       },
       { isolationLevel: 'RepeatableRead' },
     );

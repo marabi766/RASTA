@@ -79,7 +79,7 @@ export interface PurchaseGroup {
   readonly detailToken?: string;
   readonly outstandingRuleCount?: number;
   subtotal: number;
-  grants: { points: number; grantedAt: string; ruleToken?: string }[];
+  grants: { points: number; grantedAt: string; ruleToken?: string; matchesEvaluation?: boolean }[];
 }
 
 interface MyRewards {
@@ -260,12 +260,27 @@ export async function fetchMyRewards(
         outstandingRuleCount: z.number().int().nonnegative().safe().optional(),
         grants: z.array(
           grant
-            .extend({ ...owner, id: grantCursor, triggerEvent: z.literal(purchaseTrigger) })
+            .extend({
+              ...owner,
+              id: grantCursor,
+              triggerEvent: z.literal(purchaseTrigger),
+              matchesEvaluation: z.boolean().optional(),
+            })
             .strict(),
         ),
       })
       .strict()
-      .refine(({ grossPoints, grants }) => {
+      .refine(({ grossPoints, grants, outstandingRuleCount }) => {
+        // Older responses may include only the count. Never infer a grant match from it.
+        if (grants.some((row) => row.matchesEvaluation !== undefined)) {
+          if (
+            outstandingRuleCount === undefined ||
+            grants.some((row) => row.matchesEvaluation === undefined)
+          )
+            return false;
+          if (outstandingRuleCount === 0 && !grants.some((row) => row.matchesEvaluation))
+            return false;
+        }
         const ids = new Set(grants.map((row) => row.id));
         return (
           ids.has(link.grantId) &&
@@ -296,9 +311,10 @@ export async function fetchMyRewards(
           {
             subtotal: grossPoints,
             outstandingRuleCount,
-            grants: grants.map(({ id, points, grantedAt }) => ({
+            grants: grants.map(({ id, points, grantedAt, matchesEvaluation }) => ({
               points,
               grantedAt,
+              matchesEvaluation,
               ruleToken: purchaseRuleToken(session, id),
             })),
           },

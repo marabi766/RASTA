@@ -95,7 +95,8 @@ it('counts every purchase grant but each member order once across cursor pages',
     );
     await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED', start);
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
-    const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start);
+    const peerRule = await createRule(peer, 101);
+    const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start, peerRule);
     const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start);
     const peerOnly = order();
     const foreignOnly = order();
@@ -227,6 +228,7 @@ it('counts every purchase grant but each member order once across cursor pages',
     if (!grantId) throw new Error('Expected an owned purchase grant');
     const purchase = await asActor(member, () => rewards.myPurchase(grantId));
     expect(purchase.grants.map((row) => row.points)).toEqual([11, 7, 5]);
+    for (const grant of purchase.grants) expect(grant).not.toHaveProperty('matchesEvaluation');
     expect(purchase).toMatchObject({ ...member, grossPoints: 23, totalPoints: 72 });
     for (const { id } of siblings) {
       const detail = await asActor(member, () => rewards.myPurchase(id));
@@ -241,6 +243,45 @@ it('counts every purchase grant but each member order once across cursor pages',
       }
     }
     expect((await read()).balance?.totalPoints).toBe(72);
+
+    // The peer's posted grant cannot satisfy this member's frozen rule.
+    const sharedSource = {
+      organizationId: member.organizationId,
+      triggerEvent,
+      sourceReference: sharedOrder,
+    };
+    await asActor(member, () =>
+      prisma.client.rewardSourceEvaluation.create({
+        data: {
+          ...sharedSource,
+          origin: 'EVENT',
+          outcome: 'EVALUATED',
+          eventId: `EVT_${ulid()}`,
+          subjectUserId: member.userId,
+          occurredAt: at,
+          ruleIds: [localRule, peerRule],
+        },
+      }),
+    );
+    try {
+      const mixed = await asActor(member, () => rewards.myPurchase(grantId));
+      expect(mixed).toMatchObject({
+        grossPoints: 23,
+        totalPoints: 72,
+        outstandingRuleCount: 1,
+        grants: [
+          { id: head, matchesEvaluation: false },
+          { id: sibling, matchesEvaluation: true },
+          { id: before, matchesEvaluation: false },
+        ],
+      });
+      for (const privateId of [peerId, peerRule, localRule, hiddenRule, sharedOrder])
+        expect(JSON.stringify(mixed)).not.toContain(privateId);
+    } finally {
+      await asActor(member, () =>
+        prisma.client.rewardSourceEvaluation.deleteMany({ where: sharedSource }),
+      );
+    }
 
     const detail = () => asActor(member, () => rewards.myPurchase(other));
     expect(await detail()).not.toHaveProperty('outstandingRuleCount');

@@ -233,12 +233,53 @@ export class RewardController {
   @ApiOperation({
     summary: 'All of the caller’s completed-purchase grants for one order',
     description:
-      'Returns every matching grant newest first across all pages. grossPoints sums posted grants. totalPoints is the independent current balance. When the member has a frozen evaluation, outstandingRuleCount counts distinct evaluated rules without a posted grant, including zero when all matched. Otherwise it is omitted. No order reference, rule IDs or credit amounts are returned.',
+      'Returns every posted grant newest first. grossPoints includes all grants, even those outside the frozen evaluation. totalPoints is the independent current balance. No order reference, rule IDs or credit amounts are returned.',
   })
   @ApiQuery({
     name: 'grantId',
     required: true,
     description: 'An owned ORDER_COMPLETED reward ID from /me.',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'totalPoints', 'grossPoints', 'grants'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        totalPoints: { type: 'integer', minimum: 0 },
+        grossPoints: { type: 'integer', minimum: 1 },
+        outstandingRuleCount: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'Distinct frozen rules without a grant for this member. Omitted with matchesEvaluation when the member has no usable frozen evaluation.',
+        },
+        grants: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['organizationId', 'userId', 'id', 'triggerEvent', 'points', 'grantedAt'],
+            properties: {
+              organizationId: { type: 'string' },
+              userId: { type: 'string' },
+              id: { type: 'string' },
+              triggerEvent: { type: 'string', enum: ['ORDER_COMPLETED'] },
+              points: { type: 'integer', minimum: 1 },
+              grantedAt: { type: 'string', format: 'date-time' },
+              matchesEvaluation: {
+                type: 'boolean',
+                description:
+                  'Whether the grant rule belongs to the frozen evaluation. Present on every grant only when outstandingRuleCount is available.',
+              },
+            },
+          },
+        },
+      },
+    },
   })
   @ApiBadRequestResponse({ description: 'Invalid grant or outside the caller’s purchase history.' })
   async purchase(
