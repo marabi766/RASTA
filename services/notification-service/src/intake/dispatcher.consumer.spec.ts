@@ -6,6 +6,7 @@ import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
   ORDER_FAILED_RULE,
+  ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   rulesForProfile,
@@ -129,6 +130,7 @@ describe('DispatcherConsumer.handle', () => {
       ...failed,
       payload: { ...failed.payload, refusalReason: 'PRIVATE-REFUSAL' },
     };
+    const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
 
@@ -276,35 +278,85 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('rejects misbound or malformed funding failures before storing an intent', async () => {
+    it('warns the buyer that settlement failed and the funds are still held', async () => {
       const { consumer, ingest, logger } = setup();
-      const invalidId = '../private';
-      for (const override of [
-        { tenantId: supplier },
-        { producer: 'economic-service' },
-        { aggregateType: 'Payment' },
-        { aggregateId: 'ORD_' + ulid() },
-        { streamKey: 'ORD_' + ulid() },
-        {
-          aggregateId: invalidId,
-          streamKey: invalidId,
-          payload: { ...failure.payload, orderId: invalidId },
-        },
-        { payload: { ...failure.payload, supplierOrganizationId: buyer } },
-        { payload: { ...failure.payload, totalAmountMinor: '1.50' } },
-        { payload: { ...failure.payload, currency: '' } },
-        { payload: { ...failure.payload, failedAt: null } },
-      ]) {
-        await expect(consumer.handle({ ...failure, ...override }, retry)).rejects.toBeInstanceOf(
-          PoisonEventError,
-        );
-      }
-      await expect(consumer.handle(failure, delivery)).rejects.toBeInstanceOf(PoisonEventError);
-      expect(ingest).not.toHaveBeenCalled();
-      expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645'], {
-        input: failure.payload,
+      await consumer.handle(settlement, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.settlement-failed',
+        subjectType: 'Order',
+        subjectId: settlement.aggregateId,
+        sourceTopic: marketplace.topic,
+        severity: 'WARNING',
       });
+      expect(intent.contextData).toEqual({ orderId: settlement.aggregateId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'تسویه سفارش قطعات ناموفق بود',
+        body: 'وجه سفارش همچنان در حالت رزرو است. برای بررسی وضعیت، جزئیات سفارش را ببینید.',
+        actionPath: '/orders/' + settlement.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
+        { input: settlement.payload },
+      );
     });
+
+    it('uses failedAt to distinguish settlement attempts without a stream position', async () => {
+      const { consumer, ingest } = setup();
+      const { streamSeq: _seq, streamKey: _key, ...legacy } = settlement;
+      await consumer.handle(legacy, marketplace);
+      await consumer.handle({ ...legacy, eventId: ulid() }, retry);
+      await consumer.handle(
+        {
+          ...legacy,
+          eventId: ulid(),
+          payload: { ...legacy.payload, failedAt: '2026-09-17T06:01:00.000Z' },
+        },
+        marketplace,
+      );
+      const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
+      expect(keys).toHaveLength(3);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).not.toBe(keys[0]);
+    });
+
+    it.each([failure, settlement])(
+      'rejects misbound or malformed $eventName before storing an intent',
+      async (candidate) => {
+        const { consumer, ingest, logger } = setup();
+        const invalidId = '../private';
+        for (const override of [
+          { tenantId: supplier },
+          { tenantId: 'ORG-OTHER' },
+          { producer: 'economic-service' },
+          { aggregateType: 'Payment' },
+          { aggregateId: 'ORD_' + ulid() },
+          { streamKey: 'ORD_' + ulid() },
+          {
+            aggregateId: invalidId,
+            streamKey: invalidId,
+            payload: { ...candidate.payload, orderId: invalidId },
+          },
+          { payload: { ...candidate.payload, supplierOrganizationId: buyer } },
+          { payload: { ...candidate.payload, totalAmountMinor: '1.50' } },
+          { payload: { ...candidate.payload, currency: '' } },
+          { payload: { ...candidate.payload, failedAt: null } },
+        ]) {
+          await expect(
+            consumer.handle({ ...candidate, ...override }, retry),
+          ).rejects.toBeInstanceOf(PoisonEventError);
+        }
+        await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645'], {
+          input: candidate.payload,
+        });
+      },
+    );
 
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
@@ -312,6 +364,7 @@ describe('DispatcherConsumer.handle', () => {
         await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(settlement, source)).resolves.toBe('SKIPPED');
       }
       expect(ingest).not.toHaveBeenCalled();
     });

@@ -290,7 +290,7 @@ const orderWithAmount = orderParties.extend({
   currency: plainText().min(3).max(8),
 });
 
-const orderFailedPayload = orderWithAmount
+const orderFailurePayload = orderWithAmount
   .extend({ failedAt: z.iso.datetime() })
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
     path: ['supplierOrganizationId'],
@@ -355,11 +355,11 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
   },
 };
 
-export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailedPayload>> = {
+export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
   ...buyerOrderRule,
   ruleKey: 'order.failed',
   eventName: 'ORDER_FAILED',
-  payloadSchema: orderFailedPayload,
+  payloadSchema: orderFailurePayload,
   severity: 'WARNING',
   dedupeBucket: () => 'failed',
   template: {
@@ -367,6 +367,23 @@ export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailedPaylo
     key: 'order.failed.in-app',
     title: 'سفارش قطعات ناموفق بود',
     body: 'رزرو وجه برای این سفارش انجام نشد. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_SETTLEMENT_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.settlement-failed',
+  eventName: 'ORDER_SETTLEMENT_FAILED',
+  payloadSchema: orderFailurePayload,
+  severity: 'WARNING',
+  // Distinct attempts can share a timestamp. Prefer the order stream position when available.
+  dedupeBucket: ({ failedAt }, streamSeq) =>
+    streamSeq === undefined ? failedAt : `attempt:${streamSeq}`,
+  template: {
+    ...orderTemplate,
+    key: 'order.settlement-failed.in-app',
+    title: 'تسویه سفارش قطعات ناموفق بود',
+    body: 'وجه سفارش همچنان در حالت رزرو است. برای بررسی وضعیت، جزئیات سفارش را ببینید.',
   },
 };
 
@@ -636,6 +653,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
+  [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;

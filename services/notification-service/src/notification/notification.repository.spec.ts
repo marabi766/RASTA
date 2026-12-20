@@ -3,7 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { orderFailed } from '../../test/order-fulfilled';
+import { orderFailed, orderSettlementFailed } from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
@@ -87,6 +87,11 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
     },
   };
 }
+
+const orderFailures = [
+  { ruleKey: 'order.failed', makeEvent: orderFailed },
+  { ruleKey: 'order.settlement-failed', makeEvent: orderSettlementFailed },
+];
 
 describe('notification dedupe window', () => {
   const dayMs = 86_400_000;
@@ -179,7 +184,7 @@ describe('notification dedupe window', () => {
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
 
-  it('creates only one buyer intent for a failed order across retries and reissued events', async () => {
+  it.each(orderFailures)('deduplicates $ruleKey per attempt', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
@@ -187,7 +192,7 @@ describe('notification dedupe window', () => {
         parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
       );
       const source = { topic: 'rasta.marketplace.v1', partition: 0 };
-      const event = orderFailed('ORG-BUYER', 'ORG-SUPPLIER');
+      const event = makeEvent('ORG-BUYER', 'ORG-SUPPLIER');
       const ingest = async (envelope: EventEnvelope): Promise<string> => {
         const decision = decideIntake(envelope, source, rules);
         if (decision.kind !== 'INTENT') throw new Error('Expected an order intent');
@@ -197,6 +202,12 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+      if (event.eventName === 'ORDER_SETTLEMENT_FAILED') {
+        const next = { ...event, eventId: ulid(), streamSeq: 2 };
+        expect(await ingest(next)).toBe('CREATED');
+        expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
+        expect(create).toHaveBeenCalledTimes(2);
+      }
     } finally {
       db.close();
     }
@@ -653,65 +664,68 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it('writes only eligible buyer inboxes for a failed order and suppresses every email', async () => {
-    const h = fixture();
-    for (const recipient of h.recipients) {
-      recipient.role = recipient.userId === 'one' ? 'ORGANIZATION_ADMIN' : 'PROCUREMENT_USER';
-    }
-    h.preferences.splice(0, h.preferences.length, {
-      userId: 'three',
-      scope: 'CATEGORY',
-      scopeKey: 'ORDERS',
-      channel: 'IN_APP',
-      enabled: false,
-    });
-    const event = orderFailed('ORG-BUYER', 'ORG-SUPPLIER');
-    const decision = decideIntake(
-      event,
-      { topic: 'rasta.marketplace.v1', partition: 0 },
-      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
-    );
-    if (decision.kind !== 'INTENT') throw new Error('Expected an order intent');
-    Object.assign(h.intent, decision.intent);
-    await h.run();
-    expect(h.resolve).toHaveBeenCalledWith(
-      expect.objectContaining({
-        organizationId: 'ORG-BUYER',
-        roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
-      }),
-    );
-    expect(h.inbox).toHaveBeenCalledTimes(1);
-    expect(h.inbox).toHaveBeenCalledWith({
-      data: ['one', 'two'].map((userId) =>
+  it.each(orderFailures)(
+    'limits $ruleKey to eligible buyer inboxes',
+    async ({ makeEvent, ruleKey }) => {
+      const h = fixture();
+      for (const recipient of h.recipients) {
+        recipient.role = recipient.userId === 'one' ? 'ORGANIZATION_ADMIN' : 'PROCUREMENT_USER';
+      }
+      h.preferences.splice(0, h.preferences.length, {
+        userId: 'three',
+        scope: 'CATEGORY',
+        scopeKey: 'ORDERS',
+        channel: 'IN_APP',
+        enabled: false,
+      });
+      const event = makeEvent('ORG-BUYER', 'ORG-SUPPLIER');
+      const decision = decideIntake(
+        event,
+        { topic: 'rasta.marketplace.v1', partition: 0 },
+        rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+      );
+      if (decision.kind !== 'INTENT') throw new Error('Expected an order intent');
+      Object.assign(h.intent, decision.intent);
+      await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
         expect.objectContaining({
           organizationId: 'ORG-BUYER',
-          userId,
-          ruleKey: 'order.failed',
-          actionPath: '/orders/' + event.aggregateId,
+          roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
         }),
-      ),
-    });
-    expect(h.deliveries).toHaveBeenCalledWith({
-      data: expect.arrayContaining([
-        expect.objectContaining({
-          userId: 'three',
-          channel: 'IN_APP',
-          status: 'SUPPRESSED',
-          suppressionReason: 'PREFERENCE_OPT_OUT',
-        }),
-        ...h.recipients.map(({ userId }) =>
+      );
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: ['one', 'two'].map((userId) =>
           expect.objectContaining({
+            organizationId: 'ORG-BUYER',
             userId,
-            channel: 'EMAIL',
-            status: 'SUPPRESSED',
-            attemptCount: 0,
-            suppressionReason: 'NO_EMAIL_TEMPLATE',
+            ruleKey,
+            actionPath: '/orders/' + event.aggregateId,
           }),
         ),
-      ]),
-    });
-    expect(h.writes.notificationDelivery).toBe(2 * h.recipients.length);
-  });
+      });
+      expect(h.deliveries).toHaveBeenCalledWith({
+        data: expect.arrayContaining([
+          expect.objectContaining({
+            userId: 'three',
+            channel: 'IN_APP',
+            status: 'SUPPRESSED',
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          }),
+          ...h.recipients.map(({ userId }) =>
+            expect.objectContaining({
+              userId,
+              channel: 'EMAIL',
+              status: 'SUPPRESSED',
+              attemptCount: 0,
+              suppressionReason: 'NO_EMAIL_TEMPLATE',
+            }),
+          ),
+        ]),
+      });
+      expect(h.writes.notificationDelivery).toBe(2 * h.recipients.length);
+    },
+  );
 
   it.each([
     ['escalated', undefined],
@@ -1169,6 +1183,7 @@ describe('provincial notification claims', () => {
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.failed',
+        'order.settlement-failed',
       ],
     },
     {
@@ -1180,6 +1195,7 @@ describe('provincial notification claims', () => {
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.failed',
+        'order.settlement-failed',
       ],
     },
     { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
