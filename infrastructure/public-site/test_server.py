@@ -1,15 +1,18 @@
 """Exercise the public-site handler and browser cookie jar without network access."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from http.client import HTTPResponse
+from http.client import HTTPResponse, RemoteDisconnected
 from http.cookiejar import CookieJar
 from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 from urllib.request import Request
+from uuid import uuid4
 
 import server
 
@@ -60,9 +63,10 @@ class SiteTestCase(unittest.TestCase):
         server.init()
 
     def request(self, path='/site/requests', cookie='rasta_session=spent', method='GET',
-                origin=ORIGIN, host=HOST, body=b'', address='127.0.0.1'):
+                origin=ORIGIN, host=HOST, body=b'', address='127.0.0.1', keys=()):
+        headers = ''.join(f'Idempotency-Key: {key}\r\n' for key in keys)
         wire = Wire((f'{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n'
-                     f'Cookie: {cookie}\r\nContent-Type: application/json\r\n'
+                     f'{headers}Cookie: {cookie}\r\nContent-Type: application/json\r\n'
                      f'Content-Length: {len(body)}\r\n\r\n').encode() + body)
         server.Site(wire, (address, 12345), None)
         raw = wire.output.getvalue()
@@ -86,10 +90,75 @@ class InquiryIsolationTest(SiteTestCase):
         self.assertEqual(self.connection.call_args.args, ('127.0.0.1', PORTALS[host]))
         return portal() if headers['Cookie'] == SESSIONS[host] else portal(status=403)
 
-    def submit(self, site, name, address='127.0.0.1', **extra):
-        body = json.dumps(dict(name=name, phone='02100000000', **extra)).encode()
+    def submit(self, site, name, address='127.0.0.1', key=None, phone='02100000000', **extra):
+        body = json.dumps(dict(name=name, phone=phone, **extra)).encode()
         return self.request('/site/contact', method='POST', host=site, cookie='',
-                            origin='https://' + site, body=body, address=address)
+                            origin='https://' + site, body=body, address=address, keys=[key or uuid4()])
+
+    def assert_contact_counts(self, count):
+        with closing(server.connect()) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM inquiries').fetchone()[0], count)
+            self.assertEqual(db.execute('SELECT count(*) FROM contact_keys').fetchone()[0], count)
+            self.assertEqual(db.execute('SELECT count(*) FROM limits').fetchone()[0], count)
+
+    def test_concurrent_replays_charge_once_and_fresh_intent_succeeds(self):
+        key = uuid4()
+        barrier = Barrier(2, timeout=5)
+        connect = server.connect
+
+        def simultaneous_connection():
+            db = connect()
+            barrier.wait()
+            return db
+
+        with patch.object(server, 'connect', simultaneous_connection), ThreadPoolExecutor(2) as pool:
+            requests = [pool.submit(self.submit, HOST, 'Test', key=key) for _ in range(2)]
+            for request in requests:
+                reply = request.result()
+                self.assertEqual((reply.status, json.load(reply)), (201, {'ok': True}))
+        self.assert_contact_counts(1)
+        self.assertEqual(self.submit(HOST, 'Test').status, 201)
+        self.assert_contact_counts(2)
+
+    def test_lost_reply_retries_at_limit_after_restart_and_status_change(self):
+        key = uuid4()
+        with patch.object(Wire, 'sendall', return_value=None):
+            with self.assertRaises(RemoteDisconnected):
+                self.submit(HOST, 'Test', key=key, phone='+98 21-00000000')
+        self.assert_contact_counts(1)
+        server.init()
+        self.assertEqual(self.update(HOST, self.listing(HOST)['rows'][0]['id']).status, 200)
+        for _ in range(4):
+            self.assertEqual(self.submit(HOST, 'Other').status, 201)
+        self.assertEqual(self.submit(HOST, 'Test').status, 429)
+        reply = self.submit(HOST, ' Test ', key=key, phone='۰۲۱۰۰۰۰۰۰۰۰')
+        self.assertEqual((reply.status, json.load(reply)), (201, {'ok': True}))
+        self.assert_contact_counts(5)
+
+    def test_contact_key_scoped_to_validated_host_and_all_stored_fields(self):
+        key = uuid4()
+        self.assertEqual(self.submit(HOST, 'Private', key=key, host=IP_HOST).status, 201)
+        for change in (dict(name='Changed'), dict(phone='02100000001'),
+                       dict(organization='Other'), dict(message='Other')):
+            reply = self.submit(HOST, key=key, **{'name': 'Private', **change})
+            self.assertEqual(reply.status, 409)
+            self.assertNotIn('Private', json.load(reply)['error'])
+        self.assert_contact_counts(1)
+        self.assertEqual(self.submit(IP_HOST, 'Second', key=key, host=HOST).status, 201)
+        self.assertEqual([r['name'] for r in self.listing(IP_HOST)['rows']], ['Second'])
+        self.assertEqual([r['name'] for r in self.listing(HOST)['rows']], ['Private'])
+        self.assert_contact_counts(2)
+
+    def test_replay_still_checks_origin_key_and_input(self):
+        key = uuid4()
+        body = json.dumps(dict(name='Test', phone='02100000000')).encode()
+        for keys in ([], [''], ['invalid'], [key, key]):
+            self.assertEqual(self.request('/site/contact', method='POST', body=body, keys=keys).status, 400)
+        self.assertEqual(self.submit(HOST, 'Test', key=key).status, 201)
+        self.assertEqual(self.request('/site/contact', method='POST', body=body, keys=[key],
+                                      origin='https://' + IP_HOST).status, 403)
+        self.assertEqual(self.submit(HOST, 'Test', key=key, website='bot').status, 400)
+        self.assert_contact_counts(1)
 
     def listing(self, host, page=1):
         reply = self.request(f'/site/requests?page={page}', host=host,
@@ -255,16 +324,18 @@ class InquiryIsolationTest(SiteTestCase):
         self.assertEqual(self.request(cookie=SESSIONS[IP_HOST]).status, 403)
         self.assertEqual(self.listing(HOST)['rows'][0]['status'], 'new')
 
-    def test_host_binding_failure_rolls_back_contact_and_rate_limit(self):
-        db = server.connect()
-        db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
-                          if action == sqlite3.SQLITE_INSERT and table == 'inquiry_hosts'
-                          else sqlite3.SQLITE_OK)
-        with patch.object(server, 'connect', return_value=db):
-            self.assertEqual(self.submit(HOST, 'Private').status, 503)
-        with closing(server.connect()) as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM inquiries').fetchone()[0], 0)
-            self.assertEqual(db.execute('SELECT count(*) FROM limits').fetchone()[0], 0)
+    def test_binding_failure_rolls_back_contact_key_and_rate_limit(self):
+        key = uuid4()
+        for target in ('inquiry_hosts', 'contact_keys'):
+            db = server.connect()
+            db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                              if action == sqlite3.SQLITE_INSERT and table == target
+                              else sqlite3.SQLITE_OK)
+            with patch.object(server, 'connect', return_value=db):
+                self.assertEqual(self.submit(HOST, 'Private', key=key).status, 503)
+            self.assert_contact_counts(0)
+        self.assertEqual(self.submit(HOST, 'Private', key=key).status, 201)
+        self.assert_contact_counts(1)
 
 
 class SessionRelayTest(SiteTestCase):
