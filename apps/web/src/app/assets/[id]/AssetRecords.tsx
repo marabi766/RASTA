@@ -36,7 +36,11 @@ import {
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
-import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
+import {
+  AssetRecordsPolicyLookup,
+  CompareBlocker,
+  type PolicyCard,
+} from './AssetRecordsPolicyLookup';
 import {
   HistoryReceipt,
   InsuranceReview,
@@ -338,6 +342,20 @@ function upcomingRenewals(
     }));
 }
 
+function hasUniquePolicyReferences(rows: readonly InsurancePolicySummary[]): boolean {
+  const ids = new Set(rows.map((row) => row.id));
+  return (
+    !ids.has('') &&
+    ids.size === rows.length &&
+    rows.every(
+      ({ id, renewalBlockingPolicyIds: blockers }) =>
+        !blockers ||
+        (new Set(blockers).size === blockers.length &&
+          blockers.every((target) => target !== id && ids.has(target))),
+    )
+  );
+}
+
 function PolicyList({
   context,
   policies,
@@ -361,6 +379,11 @@ function PolicyList({
         title="بیمه‌نامه‌ای ثبت نشده"
         description="تا بیمه‌نامهٔ معتبر ثبت نشود، دارایی قابل فعال‌سازی و اعزام نیست."
       />
+    );
+  }
+  if (!hasUniquePolicyReferences(policies)) {
+    return (
+      <Alert tone="warning">سوابق بیمه‌نامه‌ها ناقص یا تکراری است. مقایسه در دسترس نیست.</Alert>
     );
   }
   const continuity = continuityByExpiry(policies, now);
@@ -461,12 +484,13 @@ function PolicyList({
             {blockers.length > 0 ? (
               <Pair term="بیمه‌نامه‌های مانع تمدید">
                 <ul dir="rtl" aria-label="بیمه‌نامه‌های مانع تمدید" className="flex flex-col gap-2">
-                  {blockers.map((blocker) => (
+                  {blockers.map(({ policy: blocker }) => (
                     <li key={blocker.id} className="flex flex-col gap-1">
                       <span>
                         شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
                       </span>
                       <PolicyPeriod policy={blocker} />
+                      <CompareBlocker sourceId={policy.id} blockerId={blocker.id} />
                     </li>
                   ))}
                 </ul>
@@ -500,6 +524,7 @@ function PolicyList({
         id: policy.id,
         number: policy.policyNumber,
         historyAnchor,
+        blockers: blockers.map(({ policy: row, start, end }) => ({ id: row.id, start, end })),
         mismatch,
         unavailable,
         insurer: policy.insurerName,

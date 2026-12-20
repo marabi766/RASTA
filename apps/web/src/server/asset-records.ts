@@ -309,8 +309,10 @@ export function activeOverlaps(
 export function renewalBlockers(
   policy: InsurancePolicySummary,
   policies: readonly InsurancePolicySummary[],
-): InsurancePolicySummary[] {
+): Array<{ policy: InsurancePolicySummary; start: number; end: number }> {
   if (
+    policy.status !== 'ACTIVE' ||
+    policy.coverage !== 'THIRD_PARTY' ||
     policy.renewalEligible !== false ||
     policy.renewalUnavailableReason !== 'OVERLAP' ||
     !policy.renewalBlockingPolicyIds
@@ -326,7 +328,11 @@ export function renewalBlockers(
     policy.coverage,
     start,
     end.getTime(),
-  );
+  ).map((blocker) => ({
+    policy: blocker,
+    start: Math.max(start, Date.parse(blocker.validFrom)),
+    end: Math.min(end.getTime(), Date.parse(blocker.validTo)),
+  }));
 }
 
 // ADR-046. Read the server clock at validation time, including on requests spanning midnight.

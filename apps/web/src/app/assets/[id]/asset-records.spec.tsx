@@ -3228,6 +3228,93 @@ describe('fixture comparison', () => {
     expect(screen.queryByRole('list', group)).toBeNull();
   });
 
+  const nearer = {
+    ...renewal,
+    renewalEligible: false,
+    id: 'INS-NEAR',
+    historyAnchor: 'near-record',
+    validFrom: '2027-01-10T20:29:59.999Z',
+    validTo: '2027-01-12T00:00:00.000Z',
+  };
+  const laterBlocker = {
+    ...nearer,
+    id: 'INS-LATE',
+    historyAnchor: 'late-record',
+    validFrom: '2028-01-10T23:59:59.999Z',
+    validTo: '2028-02-01T00:00:00.000Z',
+  };
+  const blockedSource = {
+    ...early,
+    historyAnchor: 'source-record',
+    renewalUnavailableReason: 'OVERLAP' as const,
+    renewalBlockingPolicyIds: [laterBlocker.id, nearer.id],
+  };
+  const blockerAction = { name: /مقایسهٔ دو بیمه‌نامهٔ ثبت‌شده/ };
+
+  it('opens the exact pair from each blocker even with identical numbers and reversed references', () => {
+    const url = window.location.href;
+    const props = {
+      ...renewalProps,
+      policies: ok([nearer, blockedSource, laterBlocker]),
+      renewal: blockedSource,
+    };
+    const { rerender } = render(<AssetRecords {...props} />);
+    const list = within(screen.getByRole('list', { name: 'بیمه‌نامه‌های مانع تمدید' }));
+    const actions = list.getAllByRole('button', blockerAction);
+    expect(actions).toHaveLength(2);
+    const period = (name: RegExp): string[] =>
+      [...screen.getByRole('row', { name }).querySelectorAll('time')].map((time) => time.dateTime);
+    const expiry = new Date(renewal.validTo).toISOString();
+    const source = screen.getByRole('combobox', { name: 'بیمه‌نامهٔ اول' });
+    const target = screen.getByRole('combobox', { name: 'بیمه‌نامهٔ دوم' });
+    fireEvent.click(actions[1]!);
+    expect(source.closest('fieldset')).toHaveFocus();
+    expect(source).toHaveValue(blockedSource.historyAnchor);
+    expect(target).toHaveValue(laterBlocker.historyAnchor);
+    expect(period(/مقایسهٔ دوره‌ها.*فاصله/)).toEqual([expiry, laterBlocker.validFrom]);
+    expect(period(/هم‌پوشانی تمدید پیشنهادی/)).toEqual([
+      laterBlocker.validFrom,
+      '2028-01-11T00:00:00.000Z',
+    ]);
+    fireEvent.click(actions[0]!);
+    expect(source).toHaveValue(blockedSource.historyAnchor);
+    expect(target).toHaveValue(nearer.historyAnchor);
+    expect(period(/مقایسهٔ دوره‌ها.*بازهٔ مشترک/)).toEqual([nearer.validFrom, expiry]);
+    expect(period(/هم‌پوشانی تمدید پیشنهادی/)).toEqual([
+      '2027-01-11T00:00:00.000Z',
+      nearer.validTo,
+    ]);
+    expect(screen.getByRole('table')).toHaveTextContent('تمدید در دسترس نیست.');
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    expect(window.location.href).toBe(url);
+
+    rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('button', blockerAction)).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(source).toHaveValue('');
+    expect(target).toBeDisabled();
+  });
+
+  it.each([
+    ['missing blocker', [nearer]],
+    ['duplicate ID', [nearer, laterBlocker, { ...nearer, historyAnchor: 'another' }]],
+    ['ambiguous anchor', [nearer, { ...laterBlocker, historyAnchor: nearer.historyAnchor }]],
+  ] as const)('rejects a blocker comparison with a %s', (_, records) => {
+    render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([blockedSource, ...records])}
+        renewal={blockedSource}
+      />,
+    );
+    expect(screen.queryByRole('button', blockerAction)).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'بیمه‌نامهٔ اول' })).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
   it('explains a blocked direct selection and offers renewal only on fresh eligibility', () => {
     const opening = new Date(renewalOpensAt);
     const { rerender } = render(
