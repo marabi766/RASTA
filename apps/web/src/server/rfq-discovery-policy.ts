@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
+import { procurementSelection } from './province';
 import { canUseDemands, hasProcurementRole } from './demand-commands';
 import { webServerEnv, type WebServerEnv } from './env';
 import type { TokenAuthority } from './realm-roles';
@@ -55,7 +55,7 @@ function discoveryGrants(env: WebServerEnv & DiscoveryGrants): DiscoveryGrants {
 }
 
 function discoveryPolicy() {
-  const modules = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules;
+  const modules = procurementSelection()?.modules;
   if (!modules?.includes('procurement')) return null;
   const env = webServerEnv();
   const grants = discoveryGrants(env);
