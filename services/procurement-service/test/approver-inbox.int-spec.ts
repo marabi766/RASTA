@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
@@ -19,13 +20,37 @@ import {
   type ApproverInboxDependencies,
 } from '../src/purchase-order/approver-inbox';
 import { createApproverInboxReader } from '../src/purchase-order/approver-inbox.reader';
+import * as opening from '../src/quotation/opening';
+import { QUOTATION_SEALING } from '../src/quotation/sealing';
+import * as evaluation from '../src/rfq/evaluation-record';
+import * as proofs from '../src/rfq/opening-proof';
+import * as scoring from '../src/rfq/scoring-record';
 import { rfqViewSchema } from '../src/rfq/dto';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
 import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
+import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import { ENV, RFQ_KEY_PROVIDER } from '../src/tokens';
 import { actor, key } from './api-helpers';
 import { newOrganizationId } from './helpers';
-import { startRfqApi, type RfqHarness } from './rfq-helpers';
+import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
+
+// Expose writable copies for scoped spies. The PostgreSQL cases use the real implementations.
+jest.mock('../src/quotation/opening', () => ({
+  __esModule: true,
+  ...jest.requireActual('../src/quotation/opening'),
+}));
+jest.mock('../src/rfq/evaluation-record', () => ({
+  __esModule: true,
+  ...jest.requireActual('../src/rfq/evaluation-record'),
+}));
+jest.mock('../src/rfq/opening-proof', () => ({
+  __esModule: true,
+  ...jest.requireActual('../src/rfq/opening-proof'),
+}));
+jest.mock('../src/rfq/scoring-record', () => ({
+  __esModule: true,
+  ...jest.requireActual('../src/rfq/scoring-record'),
+}));
 
 const unitPriceMinor = '9007199254740993';
 const role = 'UNION_ADMIN';
@@ -73,7 +98,7 @@ function preview(
       supplierOrganizationId,
       revision,
       quantity,
-      rfqVersion: 6,
+      rfqVersion: 4,
       matrixDigest: 'a'.repeat(64),
       rank: 2,
       tied: false,
@@ -101,18 +126,102 @@ function fixture() {
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 5000,
     PROCUREMENT_COI_RULES: [],
   } as unknown as ProcurementEnv;
+  const original = preview();
+  const { organizationId, rfqId, quotationId, revision, matrixDigest, rank, tied, quantity } =
+    original.terms;
   const row = {
-    ...preview(),
+    ...original,
+    organizationId,
+    rfqId,
+    quotationId,
     requester,
     approvalId: 'POA_' + ulid(),
     currentStepOrder: 2,
-    bidderOrganizationIds: [supplier, withdrawn],
   };
   const query = jest
     .fn<Promise<unknown[]>, [TemplateStringsArray, ...unknown[]]>()
     .mockResolvedValue([row]);
-  const findFirst = jest.fn().mockResolvedValue(null);
-  const tx = { $queryRaw: query, rfq: { findFirst } } as unknown as ExtendedPrismaClient;
+  const findFirst = jest.fn().mockResolvedValue({
+    organizationId,
+    id: rfqId,
+    version: original.terms.rfqVersion,
+    status: 'EVALUATED',
+    issuedAt: new Date('2031-02-01T10:00:00Z'),
+    quotationClosingAt: now,
+    closedAt: now,
+    totalQuantity: quantity,
+  });
+  const receivedAt = new Date('2031-02-01T11:00:00Z');
+  const facts = {
+    revision,
+    receivedAt,
+    ciphertextSha256: 'c'.repeat(64),
+    contentCommitment: 'b'.repeat(64),
+  };
+  const previousReceipt = QUOTATION_SEALING.genesisReceipt(rfqId);
+  const receipt = QUOTATION_SEALING.nextReceipt(rfqId, previousReceipt, {
+    ...facts,
+    entryId: quotationId,
+  });
+  const links = jest
+    .fn()
+    .mockResolvedValue([
+      { ...facts, organizationId, rfqId, seq: 1, quotationId, previousReceipt, receipt },
+    ]);
+  const bid = {
+    ...facts,
+    organizationId,
+    rfqId,
+    id: quotationId,
+    supplierOrganizationId: supplier,
+    status: 'SUBMITTED',
+    withdrawnAt: null,
+  };
+  const bids = jest.fn().mockResolvedValue([
+    bid,
+    {
+      ...bid,
+      id: 'QOT_' + ulid(),
+      supplierOrganizationId: withdrawn,
+      status: 'WITHDRAWN',
+      withdrawnAt: now,
+    },
+  ]);
+  const tx = {
+    $queryRaw: query,
+    rfq: { findFirst },
+    quotation: { findMany: bids },
+    quotationReceipt: { findMany: links },
+  } as unknown as ExtendedPrismaClient;
+  const rows = [{ quotationId, rank, tied, totalScaled: '100' }];
+  const evidenceDigest = 'e'.repeat(64);
+  jest.spyOn(evaluation, 'frozenEvaluation').mockResolvedValue({
+    actorId: 'USR_EVALUATOR',
+    openedAt: now.toISOString(),
+    matrixDigest,
+    rows,
+    evidenceDigest,
+  });
+  jest.spyOn(proofs, 'confirmsEvaluation').mockResolvedValue(true);
+  jest.spyOn(scoring, 'inspectEvaluation').mockResolvedValue({
+    matrix: { rfqId, ready: true, readinessBlockedBy: null, ownScoring: [], rows },
+    selectorConflict: false,
+    evidenceDigest,
+  });
+  jest.spyOn(opening, 'openingSnapshot').mockResolvedValue('snapshot');
+  const review = jest.spyOn(proofs, 'confirmsReview').mockResolvedValue(true);
+  const open = jest
+    .spyOn(opening, 'verifyEnvelopes')
+    .mockImplementation((_keys, _rfq, selected, _chain, reviewed) => {
+      expect(selected).toEqual([bid]);
+      reviewed?.push({
+        quotationId,
+        supplierOrganizationId: supplier,
+        status: 'SUBMITTED',
+        receivedAt: receivedAt.toISOString(),
+        content: { unitPriceMinor, answers: [{ criterionCode: 'FIT', answer: 'پاسخ محرمانه' }] },
+      });
+    });
   const read = jest.fn(async (_userId: string) => ({
     asOf: now.toISOString(),
     memberships: [grant],
@@ -134,15 +243,35 @@ function fixture() {
     runWithContext({ ...caller, ...overrides }, () => listApproverInbox(deps, cursor));
   const detail = (overrides: Partial<RequestContext> = {}) =>
     runWithContext({ ...caller, ...overrides }, () => getApproverInboxDetail(deps, row.approvalId));
-  return { deps, row, list, detail, query, findFirst, read, audit, clock };
+  return {
+    deps,
+    tx,
+    row,
+    list,
+    detail,
+    open,
+    review,
+    links,
+    bids,
+    bid,
+    query,
+    findFirst,
+    read,
+    audit,
+    clock,
+  };
 }
 
 describe('approver inbox', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('binds reads to the current caller and fails closed if the independent outbox write fails', async () => {
     const f = fixture();
     const insert = jest.fn().mockResolvedValue({});
     const tx = {
-      $queryRaw: f.query,
+      ...f.tx,
       $queryRawUnsafe: async () => [{ allocated: 1n }],
       outboxMessage: { create: insert },
     } as unknown as ExtendedPrismaClient;
@@ -217,6 +346,7 @@ describe('approver inbox', () => {
       await expect(
         f.detail(source === 'signed' ? { organizationIds: [authority, withdrawn] } : {}),
       ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      expect(f.open).not.toHaveBeenCalled();
       expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ code: 'FORBIDDEN' }));
     },
   );
@@ -282,7 +412,8 @@ describe('approver inbox', () => {
     'denies the entire page for a %s membership of a withdrawn bidder',
     async (source) => {
       const f = fixture();
-      f.query.mockResolvedValue([{ ...f.row, bidderOrganizationIds: [supplier] }, f.row]);
+      f.query.mockResolvedValue([{ ...f.row, approvalId: 'POA_' + ulid() }, f.row]);
+      f.bids.mockResolvedValueOnce([f.bid]);
       if (source === 'live')
         f.read.mockResolvedValueOnce({
           asOf: now.toISOString(),
@@ -337,17 +468,77 @@ describe('approver inbox', () => {
     expectNotDisclosed([error, f.audit.mock.calls], [unitPriceMinor, f.row.approvalId, supplier]);
   });
 
-  it('requires buyer-scoped evaluation evidence when the evaluator rule is active', async () => {
+  it.each([
+    ['buyer', { organizationId: newOrganizationId() }],
+    ['RFQ', { rfqId: 'RFQ_' + ulid() }],
+    ['quotation', { quotationId: 'QOT_' + ulid() }],
+    ['supplier', { supplierOrganizationId: newOrganizationId() }],
+    ['revision', { revision: 2 }],
+    ['RFQ version', { rfqVersion: 5 }],
+    ['quantity', { quantity: 4, amountMinor: '36028797018963972' }],
+    ['rank', { rank: 1 }],
+    ['tie', { tied: true }],
+    ['matrix', { matrixDigest: 'f'.repeat(64) }],
+    ['missing reason', { justification: null }],
+    [
+      'internally consistent price',
+      { unitPriceMinor: '9007199254740994', amountMinor: '27021597764222982' },
+    ],
+  ] as const)(
+    'rejects changed %s on both reads with evaluator exclusion disabled',
+    async (_field, change) => {
+      const f = fixture();
+      f.query.mockResolvedValue([{ ...f.row, terms: { ...f.row.terms, ...change } }]);
+      for (const read of [f.list, f.detail]) {
+        const failure: unknown = await read().catch((error: unknown) => error);
+        expect(failure).toMatchObject({ status: 404 });
+        expectNotDisclosed(
+          [failure, f.audit.mock.calls],
+          [supplier, unitPriceMinor, f.row.approvalId, 'پاسخ محرمانه'],
+        );
+      }
+      if (_field === 'internally consistent price') expect(f.open).toHaveBeenCalledTimes(2);
+      expect(f.audit).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rejects a receipt from another buyer before opening the bid', async () => {
     const f = fixture();
-    const { organizationId, rfqId } = f.row.terms;
-    f.deps.env.PROCUREMENT_COI_RULES.push('SELECTOR_NOT_EVALUATOR');
+    const [receipt] = await f.links();
+    f.links.mockResolvedValue([{ ...receipt, organizationId: newOrganizationId() }]);
     await expect(f.list()).rejects.toMatchObject({ status: 404 });
     await expect(f.detail()).rejects.toMatchObject({ status: 404 });
-    expect(f.findFirst).toHaveBeenCalledTimes(2);
-    expect(f.findFirst).toHaveBeenCalledWith({
-      where: { organizationId, id: rfqId, version: 6, status: 'EVALUATED' },
-    });
+    expect(f.review).not.toHaveBeenCalled();
+    expect(f.open).not.toHaveBeenCalled();
   });
+
+  it('requires a signed opening before decrypting the selected bid', async () => {
+    const f = fixture();
+    f.review.mockResolvedValue(false);
+    await expect(f.list()).rejects.toMatchObject({ status: 404 });
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    expect(f.open).not.toHaveBeenCalled();
+    const { organizationId, rfqId } = f.row;
+    expect(f.links).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId, rfqId } }),
+    );
+  });
+
+  it.each([false, true])(
+    'requires buyer-scoped evaluation evidence with evaluator exclusion %s',
+    async (enabled) => {
+      const f = fixture();
+      const { organizationId, rfqId } = f.row.terms;
+      f.findFirst.mockResolvedValue(null);
+      if (enabled) f.deps.env.PROCUREMENT_COI_RULES.push('SELECTOR_NOT_EVALUATOR');
+      await expect(f.list()).rejects.toMatchObject({ status: 404 });
+      await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+      expect(f.findFirst).toHaveBeenCalledTimes(2);
+      expect(f.findFirst).toHaveBeenCalledWith({
+        where: { organizationId, id: rfqId, version: 4, status: 'EVALUATED' },
+      });
+    },
+  );
 
   it('fails closed on self-approval, modified steps, amount or extraneous terms', async () => {
     const f = fixture();
@@ -387,16 +578,48 @@ describe('approver inbox', () => {
 describe('PostgreSQL approver inbox', () => {
   let h: RfqHarness;
   beforeAll(async () => {
-    // This synthetic round keeps the quotation open for the withdrawal check below.
-    h = await startRfqApi({ PROCUREMENT_COI_RULES: 'EVALUATOR_NOT_RFQ_ISSUER' });
+    h = await startRfqApi({
+      AUDIT_SERVICE_URL: 'http://audit.test',
+      PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
+      PROCUREMENT_COI_RULES: 'EVALUATOR_NOT_RFQ_ISSUER',
+    });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
   afterAll(async () => {
     await h?.close();
   });
 
-  it('scopes a stored pending round to its current authority and role, then rechecks live conflicts', async () => {
-    // Guarded PO history retains the quotation. Use a fresh buyer on disposable PostgreSQL.
-    const { organizationId, aggregation } = await h.readyAggregation(newOrganizationId());
+  it('checks authority and live conflicts against an evaluated RFQ', () =>
+    checkPendingRound('evaluated'));
+  it('withholds open and withdrawn quotations', () => checkPendingRound('withdrawn'));
+
+  async function checkPendingRound(state: 'evaluated' | 'withdrawn'): Promise<void> {
+    h.clock.set(null);
+    const { api, clock } = h;
+    const now = await clock.now(api.prisma.client);
+    // Keep the buyer's guarded history in the disposable database. The approval FK
+    // prevents the RFQ harness from deleting its quotation at teardown.
+    const { organizationId, aggregation } = await h.readyAggregation(
+      newOrganizationId(),
+      new Date(now.getTime() - 13 * HOUR),
+    );
+    const biddingWindowMs = state === 'evaluated' ? 8000 : HOUR;
+    const deadline = new Date(now.getTime() + biddingWindowMs);
+    const body = h.issueBody(aggregation, {
+      quotationClosingAt: deadline.toISOString(),
+      criteria: [
+        {
+          code: 'FIT',
+          label: 'تناسب',
+          scoringMethod: 'MANUAL_SCORE',
+          weightBp: 10000,
+          maxScore: 10,
+        },
+      ],
+    });
+
     const reviewer = { organizationId: h.org(), roles: [role] };
     const foreign = { organizationId: h.org(), roles: [role] };
     const context = (scope = reviewer): RequestContext => ({
@@ -406,10 +629,11 @@ describe('PostgreSQL approver inbox', () => {
       requestId: randomUUID(),
       correlationId: randomUUID(),
     });
-    const body = h.issueBody(aggregation);
+    const first = h.admin(organizationId, 'U1');
     const { id: rfqId, totalQuantity } = rfqViewSchema.parse(
-      (await h.admin(organizationId).issueRfq(aggregation.id, body).expect(201)).body,
+      (await first.issueRfq(aggregation.id, body).expect(201)).body,
     );
+    clock.set(null);
     const bidder = body.invitedSupplierOrganizationIds[0]!;
     await http(h.api.app.getHttpServer())
       .put('/v1/rfqs/' + rfqId + '/quotations/mine')
@@ -418,19 +642,61 @@ describe('PostgreSQL approver inbox', () => {
       .send({
         content: {
           unitPriceMinor,
-          answers: [
-            { criterionCode: 'PRICE', answer: 'پاسخ محرمانه' },
-            { criterionCode: 'ISO', answer: 'بله' },
-          ],
+          answers: [{ criterionCode: 'FIT', answer: 'پاسخ محرمانه' }],
         },
       })
       .expect(200);
-    const { quotationId, revision } = quotationSubmittedPayloadSchema.parse(
+    const bid = quotationSubmittedPayloadSchema.parse(
       (await h.events(organizationId, 'QUOTATION_SUBMITTED')).find(
         (event) => event.rfqId === rfqId,
       ),
     );
-    const stored = preview(
+    const { quotationId, revision } = bid;
+    if (state === 'evaluated') {
+      jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
+        rfqId: rfqId,
+        genesis: bid.previousReceipt,
+        head: bid.receipt,
+        links: [
+          {
+            seq: 1,
+            quotationId,
+            revision,
+            receivedAt: bid.receivedAt,
+            contentCommitment: bid.contentCommitment,
+            ciphertextSha256: bid.ciphertextSha256,
+            previousReceipt: bid.previousReceipt,
+            receipt: bid.receipt,
+          },
+        ],
+      });
+
+      // PostgreSQL independently enforces the closing time.
+      while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
+      const closed = rfqViewSchema.parse((await first.closeRfq(rfqId).expect(200)).body);
+      const proposal = await first
+        .openQuotations(rfqId, { expectedVersion: closed.version })
+        .expect(202);
+      await h
+        .admin(organizationId, 'U2')
+        .openQuotations(rfqId, { expectedVersion: closed.version, proposal: proposal.body })
+        .expect(200);
+      const evaluator = h.admin(organizationId, 'U3');
+      await evaluator
+        .recordEvaluation(rfqId, { kind: 'QUALIFICATION', quotationId, qualified: true })
+        .expect(201);
+      await evaluator
+        .recordEvaluation(rfqId, {
+          kind: 'SCORE',
+          quotationId,
+          criterionCode: 'FIT',
+          scoreScaled: 100,
+        })
+        .expect(201);
+
+      await evaluator.evaluate(rfqId, { expectedVersion: closed.version + 1 }).expect(200);
+    }
+    const draft = preview(
       organizationId,
       rfqId,
       quotationId,
@@ -448,13 +714,28 @@ describe('PostgreSQL approver inbox', () => {
     };
     const { prisma, app } = h.api;
     const env = app.get<ProcurementEnv>(ENV);
-    const { approvalId } = await runWithContext(buyer, () =>
+    const keys = app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER);
+    const { approvalId, stored } = await runWithContext(buyer, () =>
       prisma.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
-        return recordApprovalRequest(tx, stored, {
+        const rfq = await tx.rfq.findFirstOrThrow({ where: { organizationId, id: rfqId } });
+        const stored =
+          state === 'evaluated'
+            ? {
+                ...draft,
+                terms: {
+                  ...draft.terms,
+                  rank: 1,
+                  rfqVersion: rfq.version,
+                  matrixDigest: (await evaluation.frozenEvaluation(tx, keys, rfq)).matrixDigest,
+                },
+              }
+            : draft;
+        const result = await recordApprovalRequest(tx, stored, {
           clock: h.clock,
           enqueueAudit: createEnqueueRequestAudit(env),
         });
+        return { ...result, stored };
       }),
     );
     const memberships = h.api.get(OpeningMemberships);
@@ -464,16 +745,9 @@ describe('PostgreSQL approver inbox', () => {
       env,
       prisma,
       clock: h.clock,
-      keys: app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER),
+      keys,
     });
     const detail = () => reader.detail(approvalId);
-    const item = { approvalId, currentStepOrder: 2, terms: stored.terms };
-    await expect(runWithContext(context(), detail)).resolves.toStrictEqual(item);
-    await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
-      items: [item],
-      nextCursor: null,
-    });
-
     const denied = 'PURCHASE_ORDER_APPROVAL_DENIED';
     const privateValues = [
       organizationId,
@@ -518,6 +792,33 @@ describe('PostgreSQL approver inbox', () => {
     }
 
     await expect(h.events(reviewer.organizationId, denied)).resolves.toEqual([]);
+    if (state === 'withdrawn') {
+      // A pending row alone cannot authorize an open or withdrawn quotation.
+      await refused(context(), detail, 'NOT_FOUND', 404);
+      await refused(context(), reader.list, 'NOT_FOUND', 404);
+      await http(h.api.app.getHttpServer())
+        .post('/v1/rfqs/' + rfqId + '/quotations/mine/withdraw')
+        .set('authorization', 'Bearer ' + actor(bidder, ['SUPPLIER']))
+        .set('idempotency-key', key())
+        .send({ expectedRevision: revision })
+        .expect(200);
+      await refused(context(), detail, 'NOT_FOUND', 404);
+      await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
+        items: [],
+        nextCursor: null,
+      });
+
+      await expect(h.events(organizationId, denied)).resolves.toEqual([]);
+      await expect(h.events(bidder, denied)).resolves.toEqual([]);
+      return;
+    }
+    const item = { approvalId, currentStepOrder: 2, terms: stored.terms };
+    await expect(runWithContext(context(), detail)).resolves.toStrictEqual(item);
+    await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
+      items: [item],
+      nextCursor: null,
+    });
+
     await refused(context(), () => reader.detail('POA_' + ulid()), 'NOT_FOUND', 404);
     for (const outsider of [{ ...reviewer, roles: [laterRole] }, foreign]) {
       await refused(context(outsider), detail, 'NOT_FOUND', 404);
@@ -548,18 +849,7 @@ describe('PostgreSQL approver inbox', () => {
     read.mockRejectedValueOnce(new Error(unitPriceMinor));
     await refused(context(), reader.list, 'UPSTREAM_UNAVAILABLE', 503);
     read.mockRestore();
-    await http(h.api.app.getHttpServer())
-      .post('/v1/rfqs/' + rfqId + '/quotations/mine/withdraw')
-      .set('authorization', 'Bearer ' + actor(bidder, ['SUPPLIER']))
-      .set('idempotency-key', key())
-      .send({ expectedRevision: revision })
-      .expect(200);
-    await refused(context(), detail, 'NOT_FOUND', 404);
-    await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
-      items: [],
-      nextCursor: null,
-    });
     await expect(h.events(organizationId, denied)).resolves.toEqual([]);
     await expect(h.events(bidder, denied)).resolves.toEqual([]);
-  });
+  }
 });
