@@ -6,6 +6,7 @@ import {
   fetchHolds,
   fetchPaymentProvider,
   fetchTransactions,
+  fetchUnresolvedPaymentIntents,
   fetchWallet,
   type TransactionListQuery,
 } from '@/server/wallet';
@@ -121,11 +122,19 @@ export default async function WalletPage({
     return shell(screen);
   }
 
-  const payments = await fetchPaymentIntents(session, wallet.data, one(params.paymentCursor));
+  const unresolved = params.unresolved === 'true';
+  const cursor = one(params.paymentCursor);
+  const fetchHistory = unresolved ? fetchUnresolvedPaymentIntents : fetchPaymentIntents;
+  const payments = await fetchHistory(session, wallet.data, cursor);
   return shell(
     <>
       {screen}
-      <PaymentHistory result={payments} context={context} />
+      <PaymentHistory
+        result={payments}
+        context={context}
+        unresolved={unresolved}
+        restarted={unresolved && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
+      />
     </>,
   );
 }

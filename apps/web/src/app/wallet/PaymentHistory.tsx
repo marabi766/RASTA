@@ -5,6 +5,7 @@ import { contextHref } from '@/lib/page-context';
 import type { PaymentPage } from '@/server/payment-intents';
 import type { ReadResult } from '@/server/wallet';
 import {
+  Alert,
   Button,
   ButtonLink,
   EmptyState,
@@ -78,38 +79,57 @@ function Rows({ result }: { result: ReadResult<PaymentPage> }): JSX.Element {
 export function PaymentHistory({
   result,
   context,
+  unresolved,
+  restarted,
 }: {
   result: ReadResult<PaymentPage>;
   context: string;
+  unresolved: boolean;
+  restarted: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
+  const filter = { unresolved: unresolved ? 'true' : undefined };
   return (
     <Section
       headingId="payment-history"
-      title="سوابق افزایش موجودی و بازپرداخت"
+      title={
+        unresolved
+          ? 'پرداخت‌ها و بازپرداخت‌های تعیین‌تکلیف‌نشده'
+          : 'سوابق افزایش موجودی و بازپرداخت'
+      }
       description="همهٔ پرداخت‌ها و بازپرداخت‌های این فهرست شبیه‌سازی شده‌اند و پول واقعی جابه‌جا نمی‌شود."
       actions={
-        <form method="get" action={HISTORY}>
-          <ContextField context={context} />
-          {page?.cursor && <input type="hidden" name="paymentCursor" value={page.cursor} />}
-          <Button type="submit" tone="secondary">
-            به‌روزرسانی وضعیت
-          </Button>
-        </form>
+        <div className="flex flex-wrap gap-2">
+          <ButtonLink
+            tone="secondary"
+            href={unresolved ? HISTORY : contextHref(context, HISTORY, { unresolved: 'true' })}
+          >
+            {unresolved ? 'نمایش همهٔ سوابق' : 'فقط موارد تعیین‌تکلیف‌نشده'}
+          </ButtonLink>
+          <form method="get" action={HISTORY}>
+            <ContextField context={context} />
+            {unresolved && <input type="hidden" name="unresolved" value="true" />}
+            {page?.cursor && <input type="hidden" name="paymentCursor" value={page.cursor} />}
+            <Button type="submit" tone="secondary">
+              به‌روزرسانی وضعیت
+            </Button>
+          </form>
+        </div>
       }
     >
+      {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
       <Rows result={result} />
       {page?.cursor || page?.nextCursor ? (
         <nav className="flex flex-wrap gap-2" aria-label="صفحه‌های سوابق افزایش موجودی">
           {page.cursor && (
-            <ButtonLink tone="secondary" href={HISTORY}>
+            <ButtonLink tone="secondary" href={contextHref(context, HISTORY, filter)}>
               جدیدترین پرداخت‌ها
             </ButtonLink>
           )}
           {page.nextCursor && (
             <ButtonLink
               tone="secondary"
-              href={contextHref(context, HISTORY, { paymentCursor: page.nextCursor })}
+              href={contextHref(context, HISTORY, { ...filter, paymentCursor: page.nextCursor })}
             >
               پرداخت‌های قدیمی‌تر
             </ButtonLink>

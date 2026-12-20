@@ -4,6 +4,7 @@ import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchPaymentIntents } from '@/server/payment-intents';
+import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import WalletPage from './page';
@@ -58,12 +59,14 @@ function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebS
 }
 
 let items: unknown[];
+let historyResponse: ((url: URL) => Response) | undefined;
 let requests: Array<{ url: URL; init: RequestInit }>;
 const original = globalThis.fetch;
 
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
+  historyResponse = undefined;
   items = [payment];
   jest.mocked(currentSession).mockResolvedValue(session());
   globalThis.fetch = async (input, init = {}) => {
@@ -86,7 +89,7 @@ beforeEach(() => {
       case '/v1/wallets/provider':
         return Response.json({ provider: 'mock', simulated: true });
       case '/v1/payment-intents':
-        return Response.json({ items });
+        return historyResponse?.(url) ?? Response.json({ items });
       default:
         return Response.json({ items: [], nextCursor: null, hasMore: false });
     }
@@ -200,8 +203,12 @@ it('rejects unauthorized roles, pin mismatches, foreign wallets and malformed cu
     session('ORG-B'),
   ]) {
     expect(await fetchPaymentIntents(actor, wallet)).toEqual({ kind: 'FORBIDDEN' });
+    expect(await fetchUnresolvedPaymentIntents(actor, wallet)).toEqual({ kind: 'FORBIDDEN' });
   }
   expect(await fetchPaymentIntents(session(), wallet, 'PAY-A&limit=1')).toEqual({
+    kind: 'FORBIDDEN',
+  });
+  expect(await fetchUnresolvedPaymentIntents(session(), wallet, 'PAY-A&unresolved=false')).toEqual({
     kind: 'FORBIDDEN',
   });
   expect(requests).toHaveLength(0);
@@ -229,4 +236,137 @@ it.each([
     { ...payment, id: 'PAY-LAST', ...patch },
   ];
   expect(await fetchPaymentIntents(session(), wallet)).toMatchObject({ kind: 'MALFORMED' });
+});
+
+const pending = { ...payment, status: 'CREATED', capturedAt: null, transactionId: null };
+const refund = { ...payment, failureReason: 'REFUND_UNKNOWN' };
+const filteredSearch = '?limit=11&unresolved=true';
+
+function historySearches(): string[] {
+  return requests
+    .filter(({ url }) => url.pathname === '/v1/payment-intents')
+    .map(({ url }) => url.search);
+}
+
+it('requests only open payments and unfinished refunds, then restores all history on clear', async () => {
+  const open = [
+    { ...pending, id: 'PAY-NEW' },
+    { ...pending, id: 'PAY-AUTH', status: 'AUTHORIZED', failureReason: 'CAPTURED_NOT_CREDITED' },
+    ...[
+      'REFUND_REQUESTED',
+      'REFUND_UNKNOWN',
+      'REFUNDED_NOT_REVERSED',
+      'REFUND_DECLINED_RELEASE_PENDING',
+    ].map((failureReason, i) => ({ ...refund, id: `PAY-OPEN-${i}`, failureReason })),
+  ];
+  const resolved = [
+    { ...payment, id: 'PAY-CREDIT' },
+    { ...pending, id: 'PAY-FAIL', status: 'FAILED', failureReason: 'PRIVATE_CODE' },
+    { ...payment, id: 'PAY-DONE', status: 'REFUNDED', refundedAt: createdAt },
+  ];
+  historyResponse = ({ searchParams }) =>
+    Response.json({
+      items: searchParams.get('unresolved') === 'true' ? open : [...resolved, ...open],
+    });
+  const ctx = pageContext(session());
+  const all = await render();
+  expect(all).toContain(`href="/wallet?unresolved=true&amp;ctx=${ctx}#payment-history"`);
+  const filtered = await render({ ctx, unresolved: 'true' });
+  expect(filtered).toContain('href="/wallet#payment-history"');
+  expect(filtered).toContain('نمایش همهٔ سوابق');
+  for (const { id } of open) expect(filtered).toContain(id);
+  expect(filtered).toContain(formatMoney(payment.amountMinor));
+  expect(filtered).toContain('شبیه‌سازی');
+  expect(filtered).not.toMatch(
+    /PRIVATE_CODE|private-reference|CAPTURED_|REFUND_|تکمیل شد|موجودی افزایش یافت/,
+  );
+  const cleared = await render();
+  for (const { id } of resolved) {
+    expect(filtered).not.toContain(id);
+    expect(cleared).toContain(id);
+  }
+  expect(historySearches()).toEqual(['?limit=11', filteredSearch, '?limit=11']);
+});
+
+it('keeps the filtered cursor on older pages and refresh, resetting it on newest or tenant switch', async () => {
+  const ctx = pageContext(session());
+  const query = { ctx, unresolved: 'true', paymentCursor: 'PAY-9' };
+  items = Array.from({ length: 11 }, (_, i) => ({ ...refund, id: `PAY-${i}` }));
+  const first = await render({ ctx, unresolved: 'true', cursor: 'TXN-OTHER' });
+  expect(first).toContain(`unresolved=true&amp;paymentCursor=PAY-9&amp;ctx=${ctx}#payment-history`);
+  expect(first).not.toContain('PAY-10');
+  items = items.slice(-1);
+  const older = await render(query);
+  expect(older).toContain('PAY-10');
+  expect(older).toContain('name="unresolved" value="true"');
+  expect(older).toContain('name="paymentCursor" value="PAY-9"');
+  expect(older).toContain(`href="/wallet?unresolved=true&amp;ctx=${ctx}#payment-history"`);
+  expect(older).toContain('href="/wallet#payment-history"');
+  jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+  items = [{ ...payment, id: 'PAY-B', organizationId: 'ORG-B', walletId: 'WLT-B' }];
+  const switched = await render(query);
+  expect(switched).toContain('PAY-B');
+  expect(switched).not.toMatch(/PAY-9|PAY-10|name="unresolved"/);
+  expect(historySearches()).toEqual([
+    filteredSearch,
+    `${filteredSearch}&cursor=PAY-9`,
+    '?limit=11',
+  ]);
+});
+
+const invalidCursor = {
+  code: 'VALIDATION_FAILED',
+  message: 'validation failed',
+  details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+};
+
+it('restarts once within the same filter when the cursor leaves the list', async () => {
+  historyResponse = ({ searchParams }) =>
+    searchParams.has('cursor')
+      ? Response.json(invalidCursor, { status: 400 })
+      : Response.json({ items: [refund] });
+  const html = await render({
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+  });
+  expect(historySearches()).toEqual([`${filteredSearch}&cursor=PAY-OLD`, filteredSearch]);
+  expect(html).toContain('صفحهٔ اول دوباره بارگذاری شد');
+  expect(html).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+  expect(html).toContain('name="unresolved" value="true"');
+  expect(html).not.toMatch(/PAY-OLD|paymentCursor|validation failed|cursor is not/);
+  for (const { init } of requests) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.get('authorization')).toBe(`Bearer ${session().accessToken}`);
+    expect(headers.has('idempotency-key')).toBe(false);
+  }
+});
+
+it.each([
+  [403, invalidCursor, 'FORBIDDEN'],
+  [400, { ...invalidCursor, details: [{ path: 'limit', message: 'invalid' }] }, 'UNAVAILABLE'],
+  [503, invalidCursor, 'UNAVAILABLE'],
+] as const)('never widens or retries a different failure (%i)', async (status, problem, kind) => {
+  historyResponse = () => Response.json(problem, { status });
+  expect(await fetchUnresolvedPaymentIntents(session(), wallet, 'PAY-OLD')).toMatchObject({ kind });
+  expect(historySearches()).toEqual([`${filteredSearch}&cursor=PAY-OLD`]);
+});
+
+it.each([
+  payment,
+  { ...payment, status: 'REFUNDED', refundedAt: createdAt },
+  { ...pending, status: 'FAILED' },
+  { ...refund, organizationId: 'ORG-B' },
+  { ...refund, walletId: 'WLT-B' },
+  { ...refund, amountMinor: '9223372036854775808' },
+  { ...refund, simulated: false },
+  { ...refund, id: 'PAY-0' },
+  { ...refund, failureReason: 'PRIVATE_CODE' },
+])('withholds the filtered page for invalid lookahead %#', async (extra) => {
+  items = [...Array.from({ length: 10 }, (_, i) => ({ ...pending, id: `PAY-${i}` })), extra];
+  expect(await fetchUnresolvedPaymentIntents(session(), wallet)).toMatchObject({
+    kind: 'MALFORMED',
+  });
 });
