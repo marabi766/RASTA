@@ -43,6 +43,7 @@ import { type openingBids, writeOpeningProof } from '../rfq/opening-proof';
 import { SUPPLIER_SERVICE, type StandingOfOrganization } from '../rfq/supplier-standing.client';
 import { bindSelection, type SelectionBinding, type SelectionEvidence } from './selection';
 import { EventPublisher } from '../events/publisher';
+import type * as QuotationOpening from '../quotation/opening';
 import { lockOpeningRows, openingSnapshot, verifyEnvelopes } from '../quotation/opening';
 import { checkReceipts, assertLocalReceipts } from '../quotation/receipt-check';
 import { WORKFLOW } from '../policy/policy.state-machine';
@@ -56,7 +57,7 @@ import {
 } from './selection-command';
 
 jest.mock('../quotation/opening', () => ({
-  ...jest.requireActual<typeof import('../quotation/opening')>('../quotation/opening'),
+  ...jest.requireActual<typeof QuotationOpening>('../quotation/opening'),
   lockOpeningRows: jest.fn(),
   openingSnapshot: jest.fn(),
   verifyEnvelopes: jest.fn(),
@@ -1149,6 +1150,8 @@ describe('internal buyer approval terms', () => {
     expect(f.insert).not.toHaveBeenCalled();
   });
 
+  const approvalChoice = { ...choice, expectedRevision: first.revision };
+
   async function openingFixture() {
     const f = await previewFixture();
     const store = new IdempotencyStore(f.deps.prisma as PrismaService, f.env, f.clock);
@@ -1171,7 +1174,7 @@ describe('internal buyer approval terms', () => {
       store,
       enqueueAudit,
     };
-    const request = (command: unknown = choice, context: Partial<typeof buyer> = {}) =>
+    const request = (command: unknown = approvalChoice, context: Partial<typeof buyer> = {}) =>
       runWithContext({ ...buyer, ...context }, () =>
         requestBuyerApproval(
           requestDeps,
@@ -1256,9 +1259,23 @@ describe('internal buyer approval terms', () => {
         Object.assign(f.deps.prisma.client, { $queryRaw: lookup });
       });
 
+      it.each([undefined, null, 0, -1, 1.5, '2'])(
+        'requires a positive integer revision before submission or lookup (case %#)',
+        async (expectedRevision) => {
+          const invalid = { ...approvalChoice, expectedRevision };
+          await post().send(invalid).expect(400);
+          await recover().send(invalid).expect(400);
+          expect(f.findRfq).not.toHaveBeenCalled();
+          expect(f.claim).not.toHaveBeenCalled();
+          expect(lookup).not.toHaveBeenCalled();
+        },
+      );
+
       // Discard the HTTP response. Seed the read double only from the actual writes.
-      async function submit(): Promise<{ id: string; token: string; expiresAt: Date }> {
-        await post().send(choice).expect(202);
+      async function submit(
+        command: typeof approvalChoice & { justification?: string } = approvalChoice,
+      ): Promise<{ id: string; token: string; expiresAt: Date }> {
+        await post().send(command).expect(202);
         const [, org, id, parent, quote, , requester] = f.insert.mock.calls[0]!;
         const [, endpoint, storedKey, , status, body, , targetId] = f.complete.mock.calls[0]!;
         expect(body).toStrictEqual({ approvalId: id });
@@ -1281,6 +1298,16 @@ describe('internal buyer approval terms', () => {
         return row;
       }
 
+      it('recovers the same receipt for a canonically equivalent justification', async () => {
+        const { id } = await submit({
+          ...approvalChoice,
+          justification: '  ا\u0653ماده\r\nتحویل  ',
+        });
+        await recover()
+          .send({ ...approvalChoice, justification: 'آماده\nتحویل' })
+          .expect(200, { approvalId: id });
+      });
+
       it('recovers the exact receipt repeatedly without a new claim, audit, bid read or write', async () => {
         const { id } = await submit();
         const effects = [
@@ -1301,7 +1328,7 @@ describe('internal buyer approval terms', () => {
         const before = counts();
         for (let attempt = 0; attempt < 2; attempt++) {
           await recover()
-            .send(choice)
+            .send(approvalChoice)
             .expect(200, { approvalId: id })
             .expect('Cache-Control', 'private, no-store');
         }
@@ -1328,25 +1355,31 @@ describe('internal buyer approval terms', () => {
         const other = 'RFQ_' + '8'.repeat(26);
         f.findRfq.mockResolvedValueOnce({ ...rfq, id: other });
         const responses = [
-          await recover('buyer', other).send(choice).expect(404),
-          await recover('peer').send(choice).expect(404),
-          await recover('other-subject').send(choice).expect(404),
-          await recover().set('Idempotency-Key', 'missing-receipt').send(choice).expect(404),
+          await recover('buyer', other).send(approvalChoice).expect(404),
+          await recover('peer').send(approvalChoice).expect(404),
+          await recover('other-subject').send(approvalChoice).expect(404),
           await recover()
-            .send({ ...choice, quotationId: second.id })
+            .set('Idempotency-Key', 'missing-receipt')
+            .send(approvalChoice)
             .expect(404),
           await recover()
-            .send({ ...choice, expectedVersion: rfq.version + 1 })
+            .send({ ...approvalChoice, quotationId: second.id })
             .expect(404),
           await recover()
-            .send({ ...choice, justification: confidential[2] })
+            .send({ ...approvalChoice, expectedRevision: first.revision - 1 })
+            .expect(404),
+          await recover()
+            .send({ ...approvalChoice, expectedVersion: rfq.version + 1 })
+            .expect(404),
+          await recover()
+            .send({ ...approvalChoice, justification: confidential[2] })
             .expect(404),
         ];
         f.read.mockResolvedValueOnce({
           ...live,
           memberships: [membership, { organizationId: first.supplierOrganizationId, roles: [] }],
         });
-        responses.push(await recover().send(choice).expect(404));
+        responses.push(await recover().send(approvalChoice).expect(404));
         expectNotDisclosed(
           responses.map((response) => response.body),
           [...confidential, id, key],
@@ -1369,17 +1402,17 @@ describe('internal buyer approval terms', () => {
           })
           .mockRejectedValueOnce(new Error(id));
         const denied = [
-          await recover('foreign').send(choice).expect(404),
-          await recover('reader').send(choice).expect(403),
-          await recover('unlinked').send(choice).expect(403),
-          await recover().unset('Authorization').send(choice).expect(401),
-          await recover().send(choice).expect(403),
-          await recover().send(choice).expect(403),
-          await recover().send(choice).expect(403),
-          await recover().send(choice).expect(503),
+          await recover('foreign').send(approvalChoice).expect(404),
+          await recover('reader').send(approvalChoice).expect(403),
+          await recover('unlinked').send(approvalChoice).expect(403),
+          await recover().unset('Authorization').send(approvalChoice).expect(401),
+          await recover().send(approvalChoice).expect(403),
+          await recover().send(approvalChoice).expect(403),
+          await recover().send(approvalChoice).expect(403),
+          await recover().send(approvalChoice).expect(503),
         ];
         f.env.RASTA_PROVINCE_PROFILE = { provinceId: 'test', modules: ['procurement'] };
-        denied.push(await recover().send(choice).expect(403));
+        denied.push(await recover().send(approvalChoice).expect(403));
         expectNotDisclosed(
           denied.map((response) => response.body),
           [...confidential, id, key],
@@ -1389,13 +1422,13 @@ describe('internal buyer approval terms', () => {
       });
 
       it('never creates a missing receipt or accepts an invalid request', async () => {
-        await recover().unset('Idempotency-Key').send(choice).expect(400);
+        await recover().unset('Idempotency-Key').send(approvalChoice).expect(400);
         await recover()
-          .send({ ...choice, amountMinor })
+          .send({ ...approvalChoice, amountMinor })
           .expect(400);
-        await recover().set('Idempotency-Replay-Deadline', '1').send(choice).expect(409);
+        await recover().set('Idempotency-Replay-Deadline', '1').send(approvalChoice).expect(409);
         expect(lookup).not.toHaveBeenCalled();
-        await recover().send(choice).expect(404);
+        await recover().send(approvalChoice).expect(404);
         expect(f.claim).not.toHaveBeenCalled();
         expect(f.insert).not.toHaveBeenCalled();
         expect(f.enqueueAudit).not.toHaveBeenCalled();
@@ -1411,7 +1444,7 @@ describe('internal buyer approval terms', () => {
           .mockResolvedValueOnce(new Date(deadline + 1));
         const expired = await recover()
           .set('Idempotency-Replay-Deadline', String(deadline))
-          .send(choice)
+          .send(approvalChoice)
           .expect(409);
         expect(lookup).toHaveBeenCalledTimes(1);
         expectNotDisclosed(expired.body, [...confidential, row.id]);
@@ -1425,7 +1458,7 @@ describe('internal buyer approval terms', () => {
           .mockResolvedValueOnce([row, row])
           .mockRejectedValueOnce(new Error(row.id));
         for (const status of [404, 404, 404, 500]) {
-          const response = await recover().send(choice).expect(status);
+          const response = await recover().send(approvalChoice).expect(status);
           expectNotDisclosed(response.body, [...confidential, row.id, row.token]);
         }
         const stale = new Date(
@@ -1435,7 +1468,7 @@ describe('internal buyer approval terms', () => {
           .spyOn(f.clock, 'now')
           .mockResolvedValueOnce(rfq.updatedAt)
           .mockResolvedValueOnce(stale);
-        const denied = await recover().send(choice).expect(503);
+        const denied = await recover().send(approvalChoice).expect(503);
         expectNotDisclosed(denied.body, [...confidential, row.id]);
         expect(f.claim).toHaveBeenCalledTimes(1);
       });
@@ -1443,7 +1476,7 @@ describe('internal buyer approval terms', () => {
 
     it('returns one pending receipt on replay, rechecks the round and never issues an order', async () => {
       const accepted = await post()
-        .send(choice)
+        .send(approvalChoice)
         .expect(202)
         .expect('Cache-Control', 'private, no-store');
       expect(accepted.body).toStrictEqual({
@@ -1460,7 +1493,7 @@ describe('internal buyer approval terms', () => {
       f.claim.mockResolvedValue({ kind: 'REPLAY', status, body, targetId });
       f.query.mockResolvedValue([{ id: targetId, matches: true }]);
       await post()
-        .send(choice)
+        .send(approvalChoice)
         .expect(202, accepted.body)
         .expect('Cache-Control', 'private, no-store');
       expect(f.claim.mock.calls[1]!.slice(0, 3)).toEqual(f.claim.mock.calls[0]!.slice(0, 3));
@@ -1468,13 +1501,13 @@ describe('internal buyer approval terms', () => {
 
       const hidden = [...confidential, accepted.body.approvalId];
       f.read.mockResolvedValueOnce({ ...live, memberships: [] });
-      const revoked = await post().send(choice).expect(403);
-      const foreign = await post('foreign').send(choice).expect(404);
+      const revoked = await post().send(approvalChoice).expect(403);
+      const foreign = await post('foreign').send(approvalChoice).expect(404);
       expectNotDisclosed([revoked.body, foreign.body], hidden);
       expect(f.claim).toHaveBeenCalledTimes(2);
 
       f.query.mockResolvedValueOnce([{ id: targetId, matches: false }]);
-      const stale = await post().send(choice).expect(409);
+      const stale = await post().send(approvalChoice).expect(409);
       expect(stale.body.details).toMatchObject([{ code: 'APPROVAL_STALE' }]);
       expectNotDisclosed(stale.body, hidden);
       expect(f.insert).toHaveBeenCalledTimes(1);
@@ -1505,27 +1538,27 @@ describe('internal buyer approval terms', () => {
       await http(app.getHttpServer())
         .post(path)
         .set('Idempotency-Key', key)
-        .send(choice)
+        .send(approvalChoice)
         .expect(401);
-      await post('unlinked').send(choice).expect(403);
-      await post('reader').send(choice).expect(403);
-      await post('foreign').send(choice).expect(404);
+      await post('unlinked').send(approvalChoice).expect(403);
+      await post('reader').send(approvalChoice).expect(403);
+      await post('foreign').send(approvalChoice).expect(404);
       f.env.RASTA_PROVINCE_PROFILE = { provinceId: 'test', modules: ['procurement'] };
-      await post().send(choice).expect(403);
+      await post().send(approvalChoice).expect(403);
       expect(f.read).not.toHaveBeenCalled();
       expect(f.claim).not.toHaveBeenCalled();
       expect(f.insert).not.toHaveBeenCalled();
     });
 
     it('rejects missing keys, client pricing and issuance fields before selection', async () => {
-      await post().unset('Idempotency-Key').send(choice).expect(400);
+      await post().unset('Idempotency-Key').send(approvalChoice).expect(400);
       for (const extra of [
         { amountMinor },
         { approvalRequestId: 'POA_' + '1'.repeat(26) },
         { organizationId },
       ]) {
         const response = await post()
-          .send({ ...choice, ...extra })
+          .send({ ...approvalChoice, ...extra })
           .expect(400);
         expectNotDisclosed(response.body, confidential);
       }
@@ -1535,17 +1568,41 @@ describe('internal buyer approval terms', () => {
     });
 
     it('refuses selection when the issuer is missing for conflict checks', async () => {
-      await post('no-issuer').send(choice).expect(403);
+      await post('no-issuer').send(approvalChoice).expect(403);
       expect(f.insert).not.toHaveBeenCalled();
       expect(f.complete).not.toHaveBeenCalled();
     });
 
+    it.each(['new', 'replay'])(
+      'rejects a stale reviewed revision under lock on %s',
+      async (mode) => {
+        const targetId = 'POA_01J00000000000000000000001';
+        if (mode === 'replay') {
+          f.claim.mockResolvedValueOnce({
+            kind: 'REPLAY',
+            status: 202,
+            targetId,
+            body: { approvalId: targetId },
+          });
+        }
+        const stale = await post()
+          .send({ ...approvalChoice, expectedRevision: first.revision - 1 })
+          .expect(409);
+        expect(stale.body.details).toMatchObject([{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }]);
+        expectNotDisclosed(stale.body, [...confidential, targetId]);
+        expect(f.lockRfq).toHaveBeenCalledTimes(1);
+        expect(f.insert).not.toHaveBeenCalled();
+        expect(f.enqueueAudit).not.toHaveBeenCalled();
+        expect(f.complete).not.toHaveBeenCalled();
+      },
+    );
+
     it('rejects stale versions and quotations outside this RFQ without opening a round', async () => {
       const stale = await post()
-        .send({ ...choice, expectedVersion: rfq.version - 1 })
+        .send({ ...approvalChoice, expectedVersion: rfq.version - 1 })
         .expect(409);
       const foreign = await post()
-        .send({ ...choice, quotationId: bid('9').id })
+        .send({ ...approvalChoice, quotationId: bid('9').id })
         .expect(404);
       expectNotDisclosed([stale.body, foreign.body], confidential);
       expect(f.fetchStanding).not.toHaveBeenCalled();
@@ -1556,7 +1613,7 @@ describe('internal buyer approval terms', () => {
 
     it('never issues directly when no approval step covers the sealed amount', async () => {
       f.snapshot.mockResolvedValueOnce({ ...f.policy, steps: f.policy.steps.slice(0, 1) });
-      const response = await post().send(choice).expect(422);
+      const response = await post().send(approvalChoice).expect(422);
       expect(response.body.details).toMatchObject([{ code: 'APPROVAL_POLICY_REQUIRED' }]);
       expectNotDisclosed(response.body, confidential);
       expect(f.insert).not.toHaveBeenCalled();
@@ -1567,7 +1624,7 @@ describe('internal buyer approval terms', () => {
 
     it('fails closed without completing the key when the audit cannot be enqueued', async () => {
       f.enqueueAudit.mockRejectedValueOnce(new Error('audit unavailable'));
-      const response = await post().send(choice).expect(500);
+      const response = await post().send(approvalChoice).expect(500);
       expectNotDisclosed(response.body, [...confidential, 'audit unavailable']);
       expect(f.complete).not.toHaveBeenCalled();
       expect(f.release).toHaveBeenCalledTimes(1);
@@ -1623,16 +1680,19 @@ describe('internal buyer approval terms', () => {
 
   it('rechecks selection on replay, never trusting a cached body or reopening a missing round', async () => {
     const f = await openingFixture();
-    const body = await f.request();
+    const canonical = { ...approvalChoice, justification: 'آماده\nتحویل' };
+    const body = await f.request({ ...approvalChoice, justification: '  ا\u0653ماده\r\nتحویل  ' });
+    expect(f.claim.mock.calls[0]![2]).toMatchObject({ command: canonical });
     const replay = { kind: 'REPLAY' as const, targetId: body.approvalId, body, status: 202 };
     f.claim.mockResolvedValue(replay);
     f.query.mockResolvedValue([{ id: body.approvalId, matches: true }]);
-    await expect(f.request()).resolves.toEqual(body);
+    await expect(f.request(canonical)).resolves.toEqual(body);
+    expect(f.claim.mock.calls[1]![2]).toStrictEqual(f.claim.mock.calls[0]![2]);
     expect(f.lockRfq).toHaveBeenCalledTimes(2);
     f.claim.mockResolvedValueOnce({ ...replay, body: { ...body, amountMinor } });
-    await expect(f.request()).rejects.toMatchObject({ status: 409 });
+    await expect(f.request(canonical)).rejects.toMatchObject({ status: 409 });
     f.query.mockResolvedValue([]);
-    await expect(f.request()).rejects.toMatchObject({ status: 409 });
+    await expect(f.request(canonical)).rejects.toMatchObject({ status: 409 });
     expect(f.insert).toHaveBeenCalledTimes(1);
     expect(f.enqueueAudit).toHaveBeenCalledTimes(1);
     expect(f.complete).toHaveBeenCalledTimes(1);
@@ -1656,12 +1716,14 @@ describe('internal buyer approval terms', () => {
     const f = await openingFixture();
     const foreign = first.supplierOrganizationId;
     await expect(
-      f.request(choice, { organizationId: foreign, organizationIds: [foreign] }),
+      f.request(approvalChoice, { organizationId: foreign, organizationIds: [foreign] }),
     ).rejects.toMatchObject({ status: 404 });
-    await expect(f.request(choice, { roles: ['PROCUREMENT_USER'] })).rejects.toMatchObject({
+    await expect(f.request(approvalChoice, { roles: ['PROCUREMENT_USER'] })).rejects.toMatchObject({
       status: 403,
     });
-    await expect(f.request({ ...choice, amountMinor: '1' })).rejects.toMatchObject({ status: 400 });
+    await expect(f.request({ ...approvalChoice, amountMinor: '1' })).rejects.toMatchObject({
+      status: 400,
+    });
     expect(f.claim).not.toHaveBeenCalled();
     expect(f.insert).not.toHaveBeenCalled();
   });

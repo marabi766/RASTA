@@ -37,6 +37,7 @@ const binding = z.strictObject({
   submissionId: z.string(),
   terms: z.string(),
   quotationId: quotationSubmittedPayloadSchema.shape.quotationId,
+  expectedRevision: z.int().positive(),
 });
 const confirmedSelection = z.strictObject({
   [CSRF_FIELD]: z.string(),
@@ -91,6 +92,7 @@ export async function reviewRfqApproval(
       submissionId: mintSubmissionId(session),
       terms: digest(review.data),
       quotationId: review.data.quotationId,
+      expectedRevision: review.data.revision,
     },
     CONFIRMATION_SECONDS,
   );
@@ -131,6 +133,7 @@ function frozenSelection(session: WebSession, form: FormData) {
     rfqId,
     body: {
       expectedVersion: version,
+      expectedRevision: proof.expectedRevision,
       quotationId: proof.quotationId,
       ...(justification ? { justification } : {}),
     },
@@ -179,11 +182,11 @@ export async function requestRfqApproval(
   }
 
   // Repeat CSRF, capability, buyer scope, audited bid reads and policy preview.
-  // ADR-070 §6 accepts expectedVersion but no client-supplied quotation revision.
   const current = await previewRfqApproval(session, input);
   if (
     current.kind !== 'PREVIEW' ||
     current.data.quotationId !== body.quotationId ||
+    current.data.revision !== body.expectedRevision ||
     digest(current.data) !== proof.terms ||
     !verifyPayload(session, scope, confirmation, binding)
   )

@@ -16,6 +16,7 @@ import { PurchaseOrderPolicies } from '../src/policy/policy.service';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import {
   recordApprovalRequest,
+  recoverApprovalReceipt,
   type ApprovalReceipt,
   type ApprovalRequestAudit,
   type ApprovalRequestPreview,
@@ -314,8 +315,22 @@ it('rejects a revision stale before prefetch and rechecks matching retries under
         requestBuyerApproval(
           deps,
           id,
-          { expectedVersion, quotationId, expectedRevision },
+          {
+            expectedVersion,
+            quotationId,
+            expectedRevision,
+            justification: '  ا\u0653ماده\r\nتحویل  ',
+          },
           idempotentRequest({ 'idempotency-key': requestKey }),
+        ),
+      );
+    const recover = (expectedRevision: number) =>
+      runWithContext(actor, () =>
+        recoverApprovalReceipt(
+          deps,
+          id,
+          { expectedVersion, quotationId, expectedRevision, justification: 'آماده\nتحویل' },
+          idempotentRequest({ 'idempotency-key': retryKey }),
         ),
       );
     const requests = () => api.prisma.client.$queryRaw`
@@ -341,6 +356,9 @@ it('rejects a revision stale before prefetch and rechecks matching retries under
 
     const receipt = await submit(revised);
     lock.mockClear();
+    await expect(recover(revised)).resolves.toStrictEqual(receipt);
+    await expect(recover(original)).rejects.toMatchObject({ status: 404 });
+    expect(lock).not.toHaveBeenCalled();
     await expect(submit(revised)).resolves.toStrictEqual(receipt);
     expect(lock).toHaveBeenCalledWith(expect.anything(), organizationId, id);
     await expect(submit(original)).rejects.toMatchObject({
