@@ -20,9 +20,11 @@ import {
   fetchRewardRules,
   rewardRuleTime,
   newRewardRuleSubmission,
+  newRecognitionSubmission,
 } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
+import { RecognitionRuleForm } from './RecognitionRuleForm';
 import { RewardRuleForm } from './RewardRuleForm';
 import {
   Alert,
@@ -329,6 +331,7 @@ export default async function RewardRulesPage({
   if (recognition.kind === 'FORBIDDEN' || recognition.kind === 'NOT_FOUND') notFound();
 
   const creation = newRewardRuleSubmission(session, result);
+  const recognitionSubmission = newRecognitionSubmission(session, result, recognition);
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
@@ -667,6 +670,13 @@ export default async function RewardRulesPage({
                 </li>
               ))}
             </ol>
+          )}
+          {recognitionSubmission && (
+            <RecognitionRuleForm
+              key={submissionBinding(session).session}
+              csrf={session.csrfToken}
+              submission={recognitionSubmission}
+            />
           )}
         </Section>
       </div>

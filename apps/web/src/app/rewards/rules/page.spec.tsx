@@ -15,7 +15,7 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
 import { mintSubmissionId } from '@/server/submission';
-import { submitRewardRule, submitRewardRuleReview } from './actions';
+import { submitRecognitionRule, submitRewardRule, submitRewardRuleReview } from './actions';
 import RewardRulesPage from './page';
 
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
@@ -1548,6 +1548,201 @@ describe('inactive order rule creation', () => {
       submissionId: form.get('submission'),
       correlationId: expect.any(String),
     });
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+});
+
+describe('platform recognition configuration', () => {
+  const admin = member(['DRIVER'], system);
+  const levels = [
+    { name: 'آغاز', threshold: 0 },
+    { name: 'پیشرو', threshold: 90 },
+  ];
+  const badges = [{ name: 'همراه', code: 'TEST_A', threshold: 42 }];
+  const basis = 'PARTICIPATION_SCORE';
+  const receipt = {
+    id: 'RCR_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    createdAt: platform.validFrom,
+    createdBy: 'USR-A',
+    version: 1,
+    label: null,
+    basis,
+    levels: levels.map((row, i) => ({ ...row, rank: i + 1 })),
+    badges,
+  };
+  const writes = () => gateway.mock.calls.filter(([, init]) => init.method === 'POST');
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable: true }));
+  });
+
+  async function drawnForm(): Promise<FormData> {
+    const section = (await render()).split('aria-labelledby="recognition-rules"')[1] ?? '';
+    expect(section).toContain('ثبت نسخه برای همهٔ سازمان‌ها');
+    expect(section).not.toMatch(/TEST_A|USR-A|RCR_|name="(levels|badges)\./);
+    expect(section).not.toMatch(/value="(PARTICIPATION_SCORE|REWARD_POINTS_CUMULATIVE)" selected/);
+    const form = new FormData();
+    for (const name of [
+      'csrf',
+      'submission',
+      'replay',
+      'expectedCurrentVersion',
+      'levels',
+      'badges',
+    ]) {
+      const value = section.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
+      if (!value) throw new Error('Missing ' + name);
+      form.set(name, value);
+    }
+    expect(form.get('levels')).toBe('0');
+    expect(form.get('badges')).toBe('0');
+    for (const [name, value] of Object.entries({
+      basis,
+      levels: '2',
+      'levels.0.name': '  آغاز ',
+      'levels.0.threshold': '۰',
+      'levels.1.name': 'پیشرو',
+      'levels.1.threshold': '۹۰',
+      badges: '1',
+      'badges.0.name': 'همراه',
+      'badges.0.code': 'TEST_A',
+      'badges.0.threshold': '٤٢',
+    }))
+      form.set(name, value);
+    gateway.mockClear();
+    return form;
+  }
+
+  it('sends one scoped identity on both SYSTEM_ADMIN attempts and reads back the new version', async () => {
+    const form = await drawnForm();
+    expect(form.get('expectedCurrentVersion')).toBe('0');
+    recognition.mockImplementation(async () => Response.json(receipt, { status: 201 }));
+    expect(await submitRecognitionRule(form)).toBe('CREATED');
+    expect(await submitRecognitionRule(form)).toBe('CREATED');
+    expect(writes()).toHaveLength(2);
+    for (const [url, init] of writes()) {
+      expect(String(url)).toBe(recognitionUrl);
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(JSON.parse(String(init.body))).toEqual({
+        expectedCurrentVersion: 0,
+        basis,
+        levels,
+        badges,
+      });
+    }
+    expect(revalidatePath).toHaveBeenCalledWith('/rewards/rules');
+    recognition.mockImplementation(async () => Response.json({ items: [receipt] }));
+    const html = await render();
+    expect(html).toMatch(/نسخهٔ ۱.*جاری.*پیشرو.*حد نصاب ۹۰.*همراه.*حد نصاب ۴۲/u);
+    expect((await drawnForm()).get('expectedCurrentVersion')).toBe('1');
+  });
+
+  it('sends the signed version seen by the administrator and reports stale writes', async () => {
+    recognition.mockResolvedValueOnce(Response.json({ items: [receipt] }));
+    const form = await drawnForm();
+    form.set('expectedCurrentVersion', '2');
+    expect(await submitRecognitionRule(form)).toBe('REFUSED');
+    expect(gateway).not.toHaveBeenCalled();
+    form.set('expectedCurrentVersion', '1');
+    recognition.mockResolvedValueOnce(
+      Response.json({ code: 'OPTIMISTIC_LOCK_FAILED', message: 'stale' }, { status: 409 }),
+    );
+    expect(await submitRecognitionRule(form)).toBe('STALE');
+    expect(JSON.parse(String(writes()[0]?.[1].body))).toMatchObject({ expectedCurrentVersion: 1 });
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing, duplicate, out-of-range, unordered or injected terms before dispatch', async () => {
+    const form = await drawnForm();
+    for (const field of ['basis', 'levels', 'badges', 'levels.0.threshold', 'badges.0.code']) {
+      const original = String(form.get(field));
+      form.delete(field);
+      expect(await submitRecognitionRule(form)).toBe('INVALID');
+      form.set(field, original);
+    }
+    for (const [key, value] of [
+      ['basis', ''],
+      ['levels', '51'],
+      ['badges', '101'],
+      ['levels.1.name', 'آغاز'],
+      ['levels.1.threshold', '۰'],
+      ['levels.0.threshold', '91'],
+      ['badges.0.threshold', '-1'],
+      ['badges.0.threshold', '۲.۵'],
+      ['badges.0.threshold', '2147483648'],
+      ['badges.0.code', 'x'],
+      ['organizationId', 'ORG-B'],
+      ['creditPerPointMinor', '1'],
+    ] as const) {
+      const original = form.get(key);
+      form.set(key, value);
+      expect(await submitRecognitionRule(form)).toBe('INVALID');
+      if (original === null) form.delete(key);
+      else form.set(key, original);
+    }
+    form.append('basis', basis);
+    expect(await submitRecognitionRule(form)).toBe('INVALID');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('binds CSRF, session, organization and role and rechecks the grant policy', async () => {
+    const form = await drawnForm();
+    for (const field of ['csrf', 'submission', 'replay', 'expectedCurrentVersion']) {
+      const original = String(form.get(field));
+      form.delete(field);
+      expect(await submitRecognitionRule(form)).toBe('REFUSED');
+      form.set(field, original);
+    }
+    for (const session of [
+      null,
+      member(),
+      member(['UNION_ADMIN']),
+      member(['SYSTEM_ADMIN']),
+      member(['AUDITOR'], system),
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitRecognitionRule(form)).toBe('REFUSED');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable: false }));
+    expect(await submitRecognitionRule(form)).toBe('UNAVAILABLE');
+    expect(await render()).not.toContain('ثبت نسخه برای همهٔ سازمان‌ها');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('keeps the form hidden for readers and when the current history cannot be trusted', async () => {
+    jest.mocked(currentSession).mockResolvedValue(member());
+    expect(await render()).not.toContain('ثبت نسخه برای همهٔ سازمان‌ها');
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    recognition.mockResolvedValueOnce(Response.json({ items: [receipt, receipt] }));
+    expect(await render()).not.toContain('ثبت نسخه برای همهٔ سازمان‌ها');
+  });
+
+  it('never confirms a different version, actor, threshold or badge', async () => {
+    const form = await drawnForm();
+    for (const change of [
+      { version: 2 },
+      { createdBy: 'USR-B' },
+      { levels: [{ name: 'آغاز', threshold: 1, rank: 1 }] },
+      { badges: [] },
+    ]) {
+      recognition.mockResolvedValueOnce(Response.json({ ...receipt, ...change }, { status: 201 }));
+      expect(await submitRecognitionRule(form)).toBe('UNCONFIRMED');
+    }
     expect(revalidatePath).not.toHaveBeenCalled();
   });
 });

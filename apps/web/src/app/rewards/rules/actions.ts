@@ -6,6 +6,8 @@ import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   createInactiveOrderRule,
+  createRecognitionRule,
+  type RecognitionOutcome,
   reviewInactiveOrderRule,
   type RuleReview,
   type RuleOutcome,
@@ -50,4 +52,12 @@ export async function submitRewardRule(previous: RuleState, form: FormData): Pro
   if (result.kind !== 'CREATED') return result;
   revalidatePath('/rewards/rules');
   return { kind: 'CREATED' };
+}
+
+export async function submitRecognitionRule(form: FormData): Promise<RecognitionOutcome> {
+  const session = await currentSession();
+  if (!session) return 'REFUSED';
+  const outcome = await createRecognitionRule(session, form);
+  if (outcome === 'CREATED') revalidatePath('/rewards/rules');
+  return outcome;
 }
