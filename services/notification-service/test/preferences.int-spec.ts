@@ -12,7 +12,7 @@ import {
   wire,
   type Wiring,
 } from './helpers';
-import { orderFailed } from './order-fulfilled';
+import { orderDisputes, orderFailed } from './order-fulfilled';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -74,7 +74,11 @@ describe('preferences decide who is told', () => {
     );
   }
 
-  it('delivers a funding failure once per opted-in buyer, in-app only', async () => {
+  const cases = [
+    { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
+    ...orderDisputes,
+  ];
+  it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -100,7 +104,7 @@ describe('preferences decide who is told', () => {
       enabled: false,
     });
 
-    const event = orderFailed(buyer, supplier);
+    const event = testCase.makeEvent(buyer, supplier);
     await deliver(current, event, SOURCE_TOPICS.marketplace);
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
@@ -121,10 +125,16 @@ describe('preferences decide who is told', () => {
     );
     for (const notice of rows.inApp) {
       expect(notice).toMatchObject({
-        ruleKey: 'order.failed',
+        ruleKey: testCase.ruleKey,
         subjectId: event.aggregateId,
         actionPath: '/orders/' + event.aggregateId,
       });
+      if (event.eventName === 'ORDER_DISPUTED') {
+        const stored = JSON.stringify(notice);
+        expect(stored).not.toContain(String(event.payload.reason));
+        expect(stored).not.toContain(String(event.payload.raisedBy));
+        expect(stored).not.toContain(String(event.payload.disputeId));
+      }
     }
     expect(rows.deliveries.find(({ userId }) => userId === muted)).toMatchObject({
       status: 'SUPPRESSED',

@@ -32,6 +32,43 @@ export function orderFulfilled(
   };
 }
 
+function orderDisputed(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+  raisedBy: string,
+  reason: string,
+): ReturnType<typeof orderFulfilled> {
+  const envelope = orderFulfilled(buyerOrganizationId, supplierOrganizationId);
+  return {
+    ...envelope,
+    eventName: 'ORDER_DISPUTED',
+    payload: {
+      orderId: envelope.aggregateId,
+      disputeId: 'DSP_' + ulid(),
+      buyerOrganizationId,
+      supplierOrganizationId,
+      reason,
+      raisedBy,
+      raisedAt: envelope.occurredAt,
+    },
+  };
+}
+
+export const orderDisputes = [
+  {
+    scenario: 'buyer filing',
+    ruleKey: 'order.disputed',
+    makeEvent: (buyer: string, supplier: string) =>
+      orderDisputed(buyer, supplier, 'USR_' + ulid(), 'PRIVATE-DISPUTE-REASON'),
+  },
+  {
+    scenario: 'automated escalation',
+    ruleKey: 'order.disputed',
+    makeEvent: (buyer: string, supplier: string) =>
+      orderDisputed(buyer, supplier, 'economic-service', 'PRIVATE-ESCALATION\u200f-REASON'),
+  },
+];
+
 export function orderFailed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,

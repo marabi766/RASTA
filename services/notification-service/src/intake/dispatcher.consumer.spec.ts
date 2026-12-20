@@ -1,10 +1,16 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
-import { orderFailed, orderFulfilled, orderReceiptConfirmed } from '../../test/order-fulfilled';
+import {
+  orderDisputes,
+  orderFailed,
+  orderFulfilled,
+  orderReceiptConfirmed,
+} from '../../test/order-fulfilled';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
+  ORDER_DISPUTED_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -358,6 +364,67 @@ describe('DispatcherConsumer.handle', () => {
       },
     );
 
+    it.each(orderDisputes)('discloses only the order link for $scenario', async ({ makeEvent }) => {
+      const { consumer, ingest, logger } = setup();
+      const candidate = makeEvent(buyer, supplier);
+      await consumer.handle(candidate, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.disputed',
+        subjectType: 'Order',
+        subjectId: candidate.aggregateId,
+        severity: 'WARNING',
+      });
+      expect(intent.contextData).toEqual({ orderId: candidate.aggregateId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_DISPUTED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'برای سفارش قطعات اختلاف ثبت شد',
+        actionPath: '/orders/' + candidate.aggregateId,
+      });
+      const { reason, raisedBy, disputeId } = candidate.payload;
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [String(reason), String(raisedBy), String(disputeId), supplier],
+        { input: candidate.payload },
+      );
+    });
+
+    it.each(orderDisputes)('rejects misbound or malformed $scenario', async ({ makeEvent }) => {
+      const { consumer, ingest, logger } = setup();
+      const candidate = makeEvent(buyer, supplier);
+      const { payload } = candidate;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-OTHER' },
+        { producer: 'economic-service' },
+        { aggregateType: 'Payment' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, disputeId: candidate.aggregateId } },
+        { payload: { ...payload, disputeId: 'DSP_invalid' } },
+        { payload: { ...payload, reason: '' } },
+        { payload: { ...payload, reason: 'short' } },
+        { payload: { ...payload, raisedBy: '' } },
+        { payload: { ...payload, raisedAt: null } },
+      ]) {
+        await expect(consumer.handle({ ...candidate, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [String(payload.reason), String(payload.raisedBy), supplier],
+        {
+          input: payload,
+        },
+      );
+    });
+
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
       for (const source of [marketplace, retry]) {
@@ -365,6 +432,11 @@ describe('DispatcherConsumer.handle', () => {
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(settlement, source)).resolves.toBe('SKIPPED');
+        for (const { makeEvent } of orderDisputes) {
+          await expect(consumer.handle(makeEvent(buyer, supplier), source)).resolves.toBe(
+            'SKIPPED',
+          );
+        }
       }
       expect(ingest).not.toHaveBeenCalled();
     });

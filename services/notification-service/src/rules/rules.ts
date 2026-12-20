@@ -2,9 +2,11 @@ import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@ra
 import {
   assetIdSchema,
   ID_PREFIXES,
+  keptTextWithin,
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
+  TRANSACTION_TEXT_BOUNDS,
   ULID_REGEX,
 } from '@rasta/contracts';
 import { z } from 'zod';
@@ -262,6 +264,7 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
 };
 
 const FULFILLMENT_PREFIX = 'FUL_';
+const DISPUTE_PREFIX = 'DSP_';
 const orderParties = z.object({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
   buyerOrganizationId: organizationIdSchema,
@@ -283,6 +286,21 @@ const orderFulfilledPayload = orderParties
   })
   .refine((payload) => Date.parse(payload.receiptDueAt) > Date.parse(payload.fulfilledAt), {
     path: ['receiptDueAt'],
+  });
+
+const orderDisputedPayload = orderParties
+  .extend({
+    disputeId: z
+      .string()
+      .startsWith(DISPUTE_PREFIX)
+      .refine((id) => ULID_REGEX.test(id.slice(DISPUTE_PREFIX.length))),
+    // Escalations carry economic-service's original text. Validate its bounds and discard it.
+    reason: keptTextWithin(z.string().trim(), TRANSACTION_TEXT_BOUNDS.disputeReason),
+    raisedBy: plainText().min(1).max(128),
+    raisedAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
   });
 
 const orderWithAmount = orderParties.extend({
@@ -352,6 +370,22 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
     key: 'order.receipt-confirmed.in-app',
     title: 'دریافت سفارش قطعات تأیید شد',
     body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_DISPUTED_RULE: NotificationRule<z.infer<typeof orderDisputedPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.disputed',
+  eventName: 'ORDER_DISPUTED',
+  payloadSchema: orderDisputedPayload,
+  severity: 'WARNING',
+  // Marketplace assigns a fresh dispute ID even when the order has been disputed before.
+  dedupeBucket: ({ disputeId }) => disputeId,
+  template: {
+    ...orderTemplate,
+    key: 'order.disputed.in-app',
+    title: 'برای سفارش قطعات اختلاف ثبت شد',
+    body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
   },
 };
 
@@ -654,6 +688,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
+  [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
