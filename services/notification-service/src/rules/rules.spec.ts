@@ -6,6 +6,7 @@ import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
@@ -48,6 +49,7 @@ const RULES = [
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
+  PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
 ] as const;
@@ -57,6 +59,7 @@ const financeEvents = [
   'PAYMENT_REFUND_UNRECONCILED',
   'PAYMENT_REFUNDED',
   'PAYMENT_REFUND_FAILED',
+  'PAYMENT_CAPTURE_UNRECONCILED',
 ];
 
 describe('rule catalogue', () => {
@@ -65,6 +68,7 @@ describe('rule catalogue', () => {
       'INSPECTION_EXPIRING',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
+      'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
@@ -146,6 +150,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    [PAYMENT_CAPTURE_UNRECONCILED_RULE, 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد'],
     [PAYMENT_REFUND_UNRECONCILED_RULE, 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است'],
     [PAYMENT_REFUNDED_RULE, 'بازپرداخت شبیه‌سازی‌شده انجام شد'],
     [PAYMENT_REFUND_FAILED_RULE, 'بازپرداخت شبیه‌سازی‌شده ناموفق بود'],
@@ -262,6 +267,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['paymentCaptureUnreconciledPayload', PAYMENT_CAPTURE_UNRECONCILED_RULE],
     ['paymentRefundUnreconciledPayload', PAYMENT_REFUND_UNRECONCILED_RULE],
     ['paymentRefundedPayload', PAYMENT_REFUNDED_RULE],
     ['paymentRefundFailedPayload', PAYMENT_REFUND_FAILED_RULE],

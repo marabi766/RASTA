@@ -199,8 +199,13 @@ describe('parts-only preferences', () => {
   );
 });
 
-const refundKeys = ['payment.refund-unreconciled', 'payment.refunded', 'payment.refund-failed'];
-describe.each(refundKeys)('refund notice preferences for %s', (ruleKey) => {
+const paymentKeys = [
+  'payment.refund-unreconciled',
+  'payment.refunded',
+  'payment.refund-failed',
+  'payment.capture-unreconciled',
+];
+describe.each(paymentKeys)('payment notice preferences for %s', (ruleKey) => {
   const optOut = { scope: 'RULE', scopeKey: ruleKey, channel: 'IN_APP', enabled: false } as const;
   function setup(module: string) {
     const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };

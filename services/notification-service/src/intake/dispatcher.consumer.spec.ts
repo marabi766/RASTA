@@ -98,10 +98,10 @@ describe('DispatcherConsumer.handle', () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
 
-  describe('simulated refund transitions', () => {
+  describe('simulated payment transitions', () => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
-    const { pending, declined, refunded } = refundEvents('ORG_A', 'PAY_1');
+    const { capture, pending, declined, refunded } = refundEvents('ORG_A', 'PAY_1');
     const privateFields = ['WAL_PRIVATE', /\b92001234\b/, 'private-pg'];
     function setup(module = 'parts') {
       const { repository } = fakeRepository({ kind: 'CREATED' });
@@ -117,21 +117,22 @@ describe('DispatcherConsumer.handle', () => {
     }
 
     describe.each([
+      ['payment.capture-unreconciled', capture, ['CAPTURE_NOT_CREDITED', 'UNKNOWN']],
       ['payment.refund-unreconciled', pending, ['PROVIDER_DECLINED_RELEASE_PENDING']],
       ['payment.refund-failed', declined, ['PROVIDER_DECLINED']],
       ['payment.refunded', refunded, ['JRN_PRIVATE', 'USR_PRIVATE']],
-    ] as const)('handles %s', (ruleKey, refund, sensitive) => {
-      const payload = refund.payload;
+    ] as const)('handles %s', (ruleKey, event, sensitive) => {
+      const payload = event.payload;
       it('replays the same tenant-scoped fact without storing financial context', async () => {
         const { consumer, ingest, logger } = setup();
         ingest
           .mockResolvedValueOnce({ kind: 'CREATED' })
           .mockResolvedValueOnce({ kind: 'DUPLICATE_EVENT' });
-        await expect(consumer.handle(refund, economic)).resolves.toBeUndefined();
-        await expect(consumer.handle(refund, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await consumer.handle(
           {
-            ...refund,
+            ...event,
             eventId: ulid(),
             tenantId: 'ORG_B',
             payload: { ...payload, organizationId: 'ORG_B' },
@@ -145,7 +146,7 @@ describe('DispatcherConsumer.handle', () => {
           ruleKey,
           sourceTopic: economic.topic,
           subjectType: 'PaymentIntent',
-          subjectId: refund.aggregateId,
+          subjectId: event.aggregateId,
         });
         expect(intents[0]!.contextData).toEqual({});
         expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
@@ -163,7 +164,7 @@ describe('DispatcherConsumer.handle', () => {
       it('ignores backlog and retries when finance is disabled', async () => {
         const { consumer, ingest } = setup('procurement');
         for (const source of [economic, retry]) {
-          await expect(consumer.handle(refund, source)).resolves.toBe('SKIPPED');
+          await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
         }
         expect(ingest).not.toHaveBeenCalled();
       });
@@ -171,7 +172,7 @@ describe('DispatcherConsumer.handle', () => {
       it('rejects tenant, source, subject and simulation mismatches without exposing values', async () => {
         const { consumer, ingest, logger } = setup();
         await expect(
-          consumer.handle({ ...refund, tenantId: 'ORG_B' }, economic),
+          consumer.handle({ ...event, tenantId: 'ORG_B' }, economic),
         ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
         for (const change of [
           { producer: 'other-service' },
@@ -183,11 +184,11 @@ describe('DispatcherConsumer.handle', () => {
           { payload: { ...payload, paymentIntentId: '|' } },
           { aggregateId: 'PAY_\0', payload: { ...payload, paymentIntentId: 'PAY_\0' } },
         ]) {
-          await expect(consumer.handle({ ...refund, ...change }, economic)).rejects.toMatchObject({
+          await expect(consumer.handle({ ...event, ...change }, economic)).rejects.toMatchObject({
             reason: 'PAYLOAD_INVALID',
           });
         }
-        await expect(consumer.handle(refund, expiryDelivery)).rejects.toMatchObject({
+        await expect(consumer.handle(event, expiryDelivery)).rejects.toMatchObject({
           reason: 'PAYLOAD_INVALID',
         });
         expect(ingest).not.toHaveBeenCalled();
@@ -217,6 +218,9 @@ describe('DispatcherConsumer.handle', () => {
     it('rejects unconfirmed outcomes and invalid attempt times', async () => {
       const { consumer, ingest } = setup();
       for (const [event, change] of [
+        [capture, { reason: 'invalid' }],
+        [capture, { providerRefund: 'ACCEPTED' }],
+        [capture, { detectedAt: 'invalid' }],
         [refunded, { reversalJournalId: undefined }],
         [refunded, { refundedAt: 'invalid' }],
         [declined, { reason: 'UNKNOWN' }],

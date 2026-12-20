@@ -58,11 +58,12 @@ describe('in-app deployment scope', () => {
         'payment.refund-unreconciled',
         'payment.refunded',
         'payment.refund-failed',
+        'payment.capture-unreconciled',
       ],
     },
   };
 
-  it('keeps only owned inspections and refunds on the page behind newer hidden notices', async () => {
+  it('keeps only owned inspections and payments on the page behind newer hidden notices', async () => {
     const { unreadCount, query, listPage } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
@@ -74,6 +75,9 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refunded' },
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-failed' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.capture-unreconciled' },
+      { ...actor, userId: 'USR_B', ruleKey: 'payment.capture-unreconciled' },
+      { ...actor, id: 'NTN_5', ruleKey: 'payment.capture-unreconciled' },
       { ...actor, id: 'NTN_4', ruleKey: 'payment.refunded' },
       { ...actor, id: 'NTN_3', ruleKey: 'payment.refund-failed' },
       { ...actor, id: 'NTN_2', ruleKey: 'payment.refund-unreconciled' },
@@ -88,8 +92,8 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 4 })).toEqual({
-      rows: rows.slice(-4),
+    expect(await listPage({ actor, now, limit: 5 })).toEqual({
+      rows: rows.slice(-5),
       hasMore: false,
     });
     expect(
@@ -99,7 +103,7 @@ describe('in-app deployment scope', () => {
       rows: rows.slice(-1),
       hasMore: false,
     });
-    expect(await unreadCount(actor, 5)).toBe(4);
+    expect(await unreadCount(actor, 6)).toBe(5);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {
@@ -137,6 +141,7 @@ describe('in-app deployment scope', () => {
   it('scopes every state and cursor before lookahead and the unread cap', async () => {
     const { unreadCount, query, listPage } = harness(parts);
     const cursor = { createdAtUtc: '2026-09-09T23:59:59.123900Z', id: 'NTN_BOUNDARY' };
+    const placeholders = scope.ruleKey.in.map(() => '?').join(',');
     for (const [state, predicate] of [
       [undefined, 'dismissed_at IS NULL'],
       ['UNREAD', 'read_at IS NULL AND dismissed_at IS NULL'],
@@ -156,8 +161,7 @@ describe('in-app deployment scope', () => {
         `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"`,
       );
       expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
-        'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?,?,?,?) AND ' +
-          predicate,
+        `WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (${placeholders}) AND ${predicate}`,
       );
       expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
         'AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',

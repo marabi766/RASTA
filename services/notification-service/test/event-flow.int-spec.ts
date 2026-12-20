@@ -165,81 +165,97 @@ describeWithKafka('event flow over Kafka', () => {
     await w.prisma.stop();
   }, 120_000);
 
-  it('dispatches one private simulated refund warning in-app and honors finance opt-out', async () => {
-    const organizationId = organization();
-    const user = newUserId();
-    const muted = newUserId();
-    w.recipients.answers.set(
-      organizationId,
-      [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
-    );
-    await runUnscoped('seed one administrator finance opt-out', () =>
-      w.prisma.client.notificationPreference.create({
-        data: {
-          id: 'NPF_' + ulid(),
-          organizationId,
-          userId: muted,
-          scope: 'CATEGORY',
-          scopeKey: 'FINANCE',
-          channel: 'IN_APP',
-          enabled: false,
-          updatedBy: muted,
-        },
-      }),
-    );
-    const { pending: event } = refundEvents(organizationId, 'PAY_' + ulid());
-    // Same partition: the final fact proves both copies have been consumed.
-    await publish(SOURCE_TOPICS.economic, event);
-    await publish(SOURCE_TOPICS.economic, event);
-    await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
-    await waitFor(
-      'deduplicated refund',
-      async () => {
-        const { dedupe } = await rowsFor(w.prisma, organizationId);
-        return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
-      },
-      DELIVERY_TIMEOUT_MS,
-      250,
-    );
-    await w.worker.tick();
-
-    const rows = await rowsFor(w.prisma, organizationId);
-    expect(w.recipients.queries).toContainEqual(
-      expect.objectContaining({
-        organizationId,
-        roles: ['ORGANIZATION_ADMIN'],
-        correlationId: event.correlationId,
-      }),
-    );
-    expect(rows.intents).toHaveLength(1);
-    expect(rows.intents[0]).toMatchObject({ sourceEventId: event.eventId, status: 'DISPATCHED' });
-    expect(rows.intents[0]!.contextData).toEqual({});
-    expect(rows.deliveries).toHaveLength(2);
-    expect(rows.deliveries).toContainEqual(
-      expect.objectContaining({
-        userId: muted,
-        status: 'SUPPRESSED',
-        suppressionReason: 'PREFERENCE_OPT_OUT',
-      }),
-    );
-    expect(rows.inApp).toHaveLength(1);
-    expect(rows.inApp[0]).toMatchObject({
-      organizationId,
-      userId: user,
+  const walletWarnings = [
+    {
+      kind: 'pending',
       ruleKey: 'payment.refund-unreconciled',
       title: 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است',
       body: 'نتیجهٔ بازپرداخت هنوز قطعی نیست. برای پیگیری، کیف پول سازمان را بررسی کنید.',
-      actionPath: '/wallet',
-    });
-    expect(rows.emailDeliveries).toHaveLength(2);
-    for (const email of rows.emailDeliveries) {
-      expect(email).toMatchObject({
-        status: 'SUPPRESSED',
-        suppressionReason: 'NO_EMAIL_TEMPLATE',
-        attemptCount: 0,
+    },
+    {
+      kind: 'capture',
+      ruleKey: 'payment.capture-unreconciled',
+      title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
+      body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
+    },
+  ] as const;
+  it.each(walletWarnings)(
+    'honors finance opt-out for $ruleKey',
+    async ({ kind, ...expected }) => {
+      const organizationId = organization();
+      const user = newUserId();
+      const muted = newUserId();
+      w.recipients.answers.set(
+        organizationId,
+        [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
+      );
+      await runUnscoped('seed one administrator finance opt-out', () =>
+        w.prisma.client.notificationPreference.create({
+          data: {
+            id: 'NPF_' + ulid(),
+            organizationId,
+            userId: muted,
+            scope: 'CATEGORY',
+            scopeKey: 'FINANCE',
+            channel: 'IN_APP',
+            enabled: false,
+            updatedBy: muted,
+          },
+        }),
+      );
+      const event = refundEvents(organizationId, 'PAY_' + ulid())[kind];
+      // Same partition: the final fact proves both copies have been consumed.
+      await publish(SOURCE_TOPICS.economic, event);
+      await publish(SOURCE_TOPICS.economic, event);
+      await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
+      await waitFor(
+        'deduplicated payment warning',
+        async () => {
+          const { dedupe } = await rowsFor(w.prisma, organizationId);
+          return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
+        },
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await w.worker.tick();
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(w.recipients.queries).toContainEqual(
+        expect.objectContaining({
+          organizationId,
+          roles: ['ORGANIZATION_ADMIN'],
+          correlationId: event.correlationId,
+        }),
+      );
+      expect(rows.intents).toHaveLength(1);
+      expect(rows.intents[0]).toMatchObject({ sourceEventId: event.eventId, status: 'DISPATCHED' });
+      expect(rows.intents[0]!.contextData).toEqual({});
+      expect(rows.deliveries).toHaveLength(2);
+      expect(rows.deliveries).toContainEqual(
+        expect.objectContaining({
+          userId: muted,
+          status: 'SUPPRESSED',
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+        }),
+      );
+      expect(rows.inApp).toHaveLength(1);
+      expect(rows.inApp[0]).toMatchObject({
+        organizationId,
+        userId: user,
+        ...expected,
+        actionPath: '/wallet',
       });
-    }
-  }, 150_000);
+      expect(rows.emailDeliveries).toHaveLength(2);
+      for (const email of rows.emailDeliveries) {
+        expect(email).toMatchObject({
+          status: 'SUPPRESSED',
+          suppressionReason: 'NO_EMAIL_TEMPLATE',
+          attemptCount: 0,
+        });
+      }
+    },
+    150_000,
+  );
 
   it('delivers each simulated terminal transition once and discards late pending notices', async () => {
     const organizationId = organization();

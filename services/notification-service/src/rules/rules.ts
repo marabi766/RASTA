@@ -245,30 +245,35 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
 };
 
 // Match the intent columns and exclude controls, whitespace and the dedupe separator.
-const refundIdentifier = z
+const paymentIdentifier = z
   .string()
   .max(128)
   .regex(/^[^\s|\p{Cc}]+$/u);
-const refundPayload = z.object({
-  organizationId: refundIdentifier,
-  paymentIntentId: refundIdentifier,
+const simulatedPaymentPayload = z.object({
+  organizationId: paymentIdentifier,
+  paymentIntentId: paymentIdentifier,
   simulated: z.literal(true),
 });
-const refundedPayload = refundPayload.extend({
-  reversalJournalId: refundIdentifier,
+const captureUnreconciledPayload = simulatedPaymentPayload.extend({
+  reason: z.enum(['WALLET_BALANCE_LIMIT', 'CAPTURE_NOT_CREDITED']),
+  providerRefund: z.enum(['DECLINED', 'UNKNOWN']),
+  detectedAt: z.iso.datetime(),
+});
+const refundedPayload = simulatedPaymentPayload.extend({
+  reversalJournalId: paymentIdentifier,
   refundedAt: z.iso.datetime(),
 });
-const refundFailedPayload = refundPayload.extend({
+const refundFailedPayload = simulatedPaymentPayload.extend({
   reason: z.literal('PROVIDER_DECLINED'),
   failedAt: z.iso.datetime(),
 });
 
 // No amount, wallet id, operator or provider diagnostics in context or links.
-const refundScope = {
+const paymentScope = {
   topic: SOURCE_TOPICS.economic,
   subjectProducer: 'economic-service',
   subjectType: 'PaymentIntent',
-  subjectId: (payload: z.infer<typeof refundPayload>): string => payload.paymentIntentId,
+  subjectId: (payload: z.infer<typeof simulatedPaymentPayload>): string => payload.paymentIntentId,
   contextAllowlist: [],
   classification: 'ROUTINE',
   category: 'FINANCE',
@@ -281,11 +286,30 @@ const walletTemplate = {
   actionPath: '/wallet',
 } as const;
 
-export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<z.infer<typeof refundPayload>> = {
-  ...refundScope,
+export const PAYMENT_CAPTURE_UNRECONCILED_RULE: NotificationRule<
+  z.infer<typeof captureUnreconciledPayload>
+> = {
+  ...paymentScope,
+  ruleKey: 'payment.capture-unreconciled',
+  eventName: 'PAYMENT_CAPTURE_UNRECONCILED',
+  payloadSchema: captureUnreconciledPayload,
+  dedupeBucket: () => 'pending',
+  severity: 'WARNING',
+  template: {
+    ...walletTemplate,
+    key: 'payment.capture-unreconciled.in-app',
+    title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
+    body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
+  },
+};
+
+export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<
+  z.infer<typeof simulatedPaymentPayload>
+> = {
+  ...paymentScope,
   ruleKey: 'payment.refund-unreconciled',
   eventName: 'PAYMENT_REFUND_UNRECONCILED',
-  payloadSchema: refundPayload,
+  payloadSchema: simulatedPaymentPayload,
   dedupeBucket: () => 'pending',
   severity: 'WARNING',
   template: {
@@ -297,7 +321,7 @@ export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<z.infer<typeof r
 };
 
 export const PAYMENT_REFUNDED_RULE: NotificationRule<z.infer<typeof refundedPayload>> = {
-  ...refundScope,
+  ...paymentScope,
   ruleKey: 'payment.refunded',
   eventName: 'PAYMENT_REFUNDED',
   payloadSchema: refundedPayload,
@@ -312,7 +336,7 @@ export const PAYMENT_REFUNDED_RULE: NotificationRule<z.infer<typeof refundedPayl
 };
 
 export const PAYMENT_REFUND_FAILED_RULE: NotificationRule<z.infer<typeof refundFailedPayload>> = {
-  ...refundScope,
+  ...paymentScope,
   ruleKey: 'payment.refund-failed',
   eventName: 'PAYMENT_REFUND_FAILED',
   payloadSchema: refundFailedPayload,
@@ -343,6 +367,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [PAYMENT_REFUNDED_RULE.eventName, PAYMENT_REFUNDED_RULE as NotificationRule],
   [PAYMENT_REFUND_FAILED_RULE.eventName, PAYMENT_REFUND_FAILED_RULE as NotificationRule],
+  [
+    PAYMENT_CAPTURE_UNRECONCILED_RULE.eventName,
+    PAYMENT_CAPTURE_UNRECONCILED_RULE as NotificationRule,
+  ],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
