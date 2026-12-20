@@ -417,6 +417,8 @@ export async function fetchMyRewards(
         grossPoints: z.number().int().positive().safe(),
         outstandingRuleCount: z.number().int().nonnegative().safe().optional(),
         outstandingPoints: z.number().int().nonnegative().safe().optional(),
+        reservationShortfallPoints: z.number().int().nonnegative().safe().optional(),
+        reservationExcessPoints: z.number().int().nonnegative().safe().optional(),
         grants: z.array(
           grant
             .extend({
@@ -457,6 +459,28 @@ export async function fetchMyRewards(
           ids.has(link.grantId) &&
           ids.size === grants.length &&
           grants.reduce((sum, row) => sum + row.points, 0) === grossPoints
+        );
+      })
+      .refine(({ grants, reservationShortfallPoints, reservationExcessPoints }) => {
+        if (reservationShortfallPoints === undefined && reservationExcessPoints === undefined)
+          return true;
+        if (reservationShortfallPoints === undefined || reservationExcessPoints === undefined)
+          return false;
+
+        // Only posted matches contribute. Opposite differences must never cancel out.
+        let matched = false;
+        let shortfall = 0;
+        let excess = 0;
+        for (const { matchesEvaluation, points, reservedPoints } of grants) {
+          if (!matchesEvaluation) continue;
+          if (reservedPoints === undefined) return false;
+          matched = true;
+          const difference = points - reservedPoints;
+          if (difference < 0) shortfall -= difference;
+          else excess += difference;
+        }
+        return (
+          matched && shortfall === reservationShortfallPoints && excess === reservationExcessPoints
         );
       });
     const result = await readFromGateway(
