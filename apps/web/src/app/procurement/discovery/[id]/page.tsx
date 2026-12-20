@@ -279,6 +279,52 @@ export default async function RfqPage(props: {
   );
 }
 
+type ApprovalRound = Extract<
+  Awaited<ReturnType<typeof fetchRfqApprovalStatus>>,
+  { kind: 'OK' }
+>['data']['items'][number];
+
+const comparableTerms = [
+  ['rfqVersion', 'نسخه استعلام'],
+  ['revision', 'نسخه پیشنهاد'],
+  ['quantity', 'مقدار'],
+  ['unitPriceMinor', 'قیمت واحد'],
+  ['amountMinor', 'مبلغ کل'],
+] as const;
+
+function approvalChanges(
+  terms: NonNullable<ApprovalRound['terms']>,
+  previous: ApprovalRound | undefined,
+  previousNumber: number,
+): React.JSX.Element | null {
+  const before = previous?.terms;
+  if (
+    previous?.status !== 'REJECTED' ||
+    !before ||
+    before.rfqId !== terms.rfqId ||
+    before.quotationId !== terms.quotationId ||
+    before.supplierOrganizationId !== terms.supplierOrganizationId
+  )
+    return null;
+
+  // Both prices are canonical minor-unit strings from the two frozen snapshots.
+  const changed = comparableTerms.filter(([field]) => before[field] !== terms[field]);
+  return (
+    <div className="space-y-1 border-s-2 border-border ps-3">
+      <h5 className="font-medium">مقایسه با درخواست ردشدهٔ {formatCount(previousNumber)}</h5>
+      {changed.length ? (
+        <ul className="flex flex-wrap gap-x-4 gap-y-1">
+          {changed.map(([field, label]) => (
+            <li key={field}>{label} تغییر کرده است.</li>
+          ))}
+        </ul>
+      ) : (
+        <p>شرایط ثبت‌شده تغییری نکرده است.</p>
+      )}
+    </div>
+  );
+}
+
 async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<React.JSX.Element> {
   const result = await fetchRfqApprovalStatus(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
@@ -305,6 +351,12 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
           {terms ? (
             <>
               <h4 className="font-semibold">شرایط ثبت‌شده هنگام درخواست</h4>
+              {/* Newest first. Never skip a hidden or unrelated round to infer a resubmission. */}
+              {approvalChanges(
+                terms,
+                result.data.items[index + 1],
+                result.data.items.length - index - 1,
+              )}
               <dl className="grid gap-3 sm:grid-cols-2">
                 <Fact label="نسخه استعلام">{formatCount(terms.rfqVersion)}</Fact>
                 <Fact label="شناسه تأمین‌کننده">
