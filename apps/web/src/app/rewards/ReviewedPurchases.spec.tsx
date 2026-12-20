@@ -137,6 +137,39 @@ it('counts visible grants once per cohort, including overlap, unavailable eviden
   }
 });
 
+it('keeps one filter pressed when switching overlapping filters and returning to all', async () => {
+  render(await page(first));
+  const status = screen.getByRole('status');
+  const allSummary = '۶ خرید متمایز در فهرست فعلی، ۲۱۵ امتیاز ناخالص';
+  expect(screen.getAllByRole('button', { pressed: true })).toEqual([
+    screen.getByRole('button', { name: all }),
+  ]);
+  expect(status).toHaveAttribute('aria-atomic', 'true');
+  expect(status).toHaveTextContent(allSummary);
+
+  const selections = [
+    {
+      name: 'در دست بررسی (۲)',
+      rows: ['۱', '۲'],
+      summary: '۲ خرید متمایز در فهرست فعلی، ۳۵ امتیاز ناخالص',
+    },
+    {
+      name: 'برگشت ثبت‌شده (۲)',
+      rows: ['۲', '۳'],
+      summary: '۲ خرید متمایز در فهرست فعلی، ۵۰ امتیاز ناخالص',
+    },
+    { name: all, rows: ['۱', '۲', '۳', '۴', '۵', '۶'], summary: allSummary },
+  ];
+  for (const { name, rows, summary } of selections) {
+    select(name, rows, summary);
+    expect(screen.getAllByRole('button', { pressed: true })).toEqual([
+      screen.getByRole('button', { name }),
+    ]);
+    expect(status).toHaveTextContent(summary);
+  }
+  expect(fetchMyRewards).toHaveBeenCalledTimes(1);
+});
+
 it('resets the selection on batch change and keeps page numbering for the last purchase', async () => {
   const view = render(await page(first));
   select('در دست بررسی (۲)', ['۱', '۲'], '۲ خرید متمایز در فهرست فعلی، ۳۵ امتیاز ناخالص');
