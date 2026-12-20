@@ -5,8 +5,10 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import {
   disputeResolutions,
+  orderCancelled,
   orderDisputes,
   orderFailed,
+  orderFulfilled,
   orderSettlementFailed,
 } from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
@@ -94,6 +96,13 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
 }
 
 const orderNotifications = [
+  { scenario: 'fulfilment', ruleKey: 'order.fulfilled', makeEvent: orderFulfilled },
+  {
+    scenario: 'cancellation',
+    ruleKey: 'order.cancelled',
+    makeEvent: (buyer: string, supplier: string): ReturnType<typeof orderCancelled> =>
+      orderCancelled(orderFulfilled(buyer, supplier)),
+  },
   { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
   {
     scenario: 'settlement failure',
@@ -1214,6 +1223,7 @@ describe('provincial notification claims', () => {
         ...paymentKeys,
         'order.fulfilled',
         'order.receipt-confirmed',
+        'order.cancelled',
         'order.completed',
         'order.failed',
         'order.settlement-failed',
@@ -1229,6 +1239,7 @@ describe('provincial notification claims', () => {
         ...paymentKeys,
         'order.fulfilled',
         'order.receipt-confirmed',
+        'order.cancelled',
         'order.completed',
         'order.failed',
         'order.settlement-failed',

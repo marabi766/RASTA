@@ -5,6 +5,7 @@ import type { Prisma } from '../generated/prisma';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
+  ORDER_CANCELLED_RULE as cancelled,
   ORDER_FULFILLED_RULE as fulfilled,
   ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
@@ -83,6 +84,7 @@ describe('in-app deployment scope', () => {
         'payment.reconciliation-escalated',
         'order.fulfilled',
         'order.receipt-confirmed',
+        'order.cancelled',
         'order.completed',
         'order.failed',
         'order.settlement-failed',
@@ -486,6 +488,7 @@ describe('active order prompts and refund warnings', () => {
     id: string,
     rule:
       | typeof fulfilled
+      | typeof cancelled
       | typeof confirmed
       | typeof capture
       | typeof escalated
@@ -542,13 +545,17 @@ describe('active order prompts and refund warnings', () => {
     }
   }
 
-  it.each([true, false])('retires only the matched prompt, receipt first = %s', async (first) => {
+  it.each(
+    [confirmed, cancelled].flatMap((rule) =>
+      [true, false].map((first) => ({ rule, first, key: rule.ruleKey })),
+    ),
+  )('retires only the matched prompt for $key, outcome first = $first', async ({ rule, first }) => {
     const order = { subject: 'ORD_1' };
-    const receipt = () => deliver('R', confirmed, 2, order);
-    if (first) receipt();
+    const outcome = (): void => deliver('R', rule, 2, order);
+    if (first) outcome();
     deliver('Z', fulfilled, 1, order);
     deliver('A', fulfilled, 1, { subject: 'ORD_2' });
-    if (!first) receipt();
+    if (!first) outcome();
     expect(await inbox.listPage({ actor, now, limit: 1 })).toEqual({
       rows: [{ id: 'R' }],
       hasMore: true,
@@ -581,17 +588,24 @@ describe('active order prompts and refund warnings', () => {
     expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toEqual([{ id: 'A' }]);
   });
 
-  it('requires an in-app receipt sent to this buyer and recipient', async () => {
-    const order = { subject: 'ORD_1' };
-    deliver('P', fulfilled, 1, order);
-    deliver('B', confirmed, 2, { ...order, organizationId: 'ORG_B' });
-    deliver('C', confirmed, 2, { ...order, userId: 'USR_B' });
-    deliver('D', confirmed, 2, { ...order, status: 'SUPPRESSED' });
-    deliver('E', confirmed, 2, { ...order, channel: 'EMAIL' });
-    expect((await inbox.listPage({ actor, now, limit: 1 })).rows).toEqual([{ id: 'P' }]);
-    expect(await inbox.unreadCount(actor, 2)).toBe(1);
-    expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(1);
-  });
+  it.each([confirmed, cancelled])(
+    'requires $ruleKey sent in-app to this buyer and recipient',
+    async (rule) => {
+      const order = { subject: 'ORD_1' };
+      deliver('P', fulfilled, 1, order);
+      deliver('B', rule, 2, { ...order, organizationId: 'ORG_B' });
+      deliver('C', rule, 2, { ...order, userId: 'USR_B' });
+      deliver('D', rule, 2, { ...order, status: 'SUPPRESSED' });
+      deliver('E', rule, 2, { ...order, channel: 'EMAIL' });
+      expect((await inbox.listPage({ actor, now, limit: 1 })).rows).toEqual([{ id: 'P' }]);
+      inbox.findFirst.mockResolvedValue({ id: 'P', ruleKey: fulfilled.ruleKey });
+      await expect(
+        inbox.asActor(() => inbox.repository.findOwned(actor, 'P', now)),
+      ).resolves.toMatchObject({ id: 'P' });
+      expect(await inbox.unreadCount(actor, 2)).toBe(1);
+      expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(1);
+    },
+  );
 
   it.each([
     ['REFUND', pending, 'REFUND_NOT_REACHED', 'UNCREDITED_REFUNDED'],

@@ -32,6 +32,31 @@ export function orderFulfilled(
   };
 }
 
+export function orderCancelled(
+  fulfilled: ReturnType<typeof orderFulfilled>,
+): ReturnType<typeof orderFulfilled> {
+  const occurredAt = '2026-09-17T07:00:00.000Z';
+  const { orderId, buyerOrganizationId, supplierOrganizationId } = fulfilled.payload;
+  return {
+    ...fulfilled,
+    eventId: ulid(),
+    eventName: 'ORDER_CANCELLED',
+    occurredAt,
+    streamSeq: 2,
+    payload: {
+      orderId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      totalAmountMinor: '918273645',
+      currency: 'IRR',
+      reason: 'PRIVATE-REASON',
+      cancelledBy: 'PRIVATE-ACTOR',
+      cancelledAt: occurredAt,
+      cancellationCause: 'BUYER',
+    },
+  };
+}
+
 function orderDisputed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,
