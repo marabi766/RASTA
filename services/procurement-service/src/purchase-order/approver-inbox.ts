@@ -2,21 +2,28 @@ import { isDeepStrictEqual } from 'node:util';
 import { organizationIdSchema } from '@rasta/contracts';
 import { getContext, RastaError, runUnscoped, type ActorIdentity } from '@rasta/nest-common';
 import { z } from 'zod';
-import { MAX_INVITEES_LIMIT } from '../config/env';
-import { Prisma } from '../generated/prisma';
+import { QUOTATION_RECEIPT_CHAIN_LIMIT } from '../config/env';
+import { Prisma, type Rfq } from '../generated/prisma';
 import type { PolicySnapshot } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import { MAX_AMOUNT_MINOR } from '../quotation/dto';
-import { SHA256_HEX } from '../quotation/sealing';
+import { MAX_AMOUNT_MINOR, type ReviewedQuotation } from '../quotation/dto';
+import { openingRows, openingSnapshot, verifyEnvelopes } from '../quotation/opening';
+import { QUOTATION_SEALING, SHA256_HEX } from '../quotation/sealing';
+import { verifyReceipts } from '../quotation/verify-receipts';
 import { frozenEvaluation } from '../rfq/evaluation-record';
 import { distinctFromSelector } from '../rfq/evaluator-identity';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { assertFreshMemberships } from '../rfq/opening-memberships.client';
-import { confirmsEvaluation, openingBids } from '../rfq/opening-proof';
+import { confirmsEvaluation, confirmsReview } from '../rfq/opening-proof';
+import { CLOSED_VERSION } from '../rfq/opening-replay';
+import type { RfqChain } from '../rfq/rfq-evidence.client';
+import { CLOSED_RFQ_STATES } from '../rfq/rfq.state-machine';
 import { inspectEvaluation } from '../rfq/scoring-record';
 import { applicableApprovalSteps, prepareApprovalActor } from './approval-actors';
 import type { ApprovalDependencies } from './approval-command';
 import { approvalPreviewSchema } from './approval-preview';
+import { bindApprovalTerms } from './approval-terms';
+import { selectionSchema } from './selection';
 
 const RESOURCE = 'PurchaseOrderApproval';
 const PAGE_SIZE = 20;
@@ -43,7 +50,9 @@ type StoredRound = ApprovalDetail & {
   policy: PolicySnapshot;
   requester: ActorIdentity;
   steps: PolicySnapshot['steps'];
-  bidderOrganizationIds: string[];
+  organizationId: string;
+  rfqId: string;
+  quotationId: string;
 };
 
 export type ApproverInboxDependencies = Pick<
@@ -61,53 +70,162 @@ export type ApproverInboxDependencies = Pick<
   }): Promise<void>;
 };
 
-// The selector rule also covers the approver. Recheck both the final evaluator
-// and the scoring history against the current actor, never the requester.
-async function evaluatorConflict(
+// Read the local links in this same snapshot. Their head is trusted only after
+// matching the signed review of the original, audit-verified opening below.
+async function receiptChain(tx: ExtendedPrismaClient, rfq: Rfq): Promise<RfqChain> {
+  const receipts = await tx.quotationReceipt.findMany({
+    where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+    orderBy: { seq: 'asc' },
+    take: QUOTATION_RECEIPT_CHAIN_LIMIT + 1,
+  });
+  const last = receipts.at(-1);
+  if (!last || receipts.length > QUOTATION_RECEIPT_CHAIN_LIMIT) throw RastaError.notFound(RESOURCE);
+  const chain = {
+    rfqId: rfq.id,
+    genesis: QUOTATION_SEALING.genesisReceipt(rfq.id),
+    head: last.receipt,
+    links: receipts.map(
+      ({
+        seq,
+        quotationId,
+        revision,
+        receivedAt,
+        ciphertextSha256,
+        contentCommitment,
+        previousReceipt,
+        receipt,
+      }) => ({
+        seq,
+        quotationId,
+        revision,
+        receivedAt: receivedAt.toISOString(),
+        ciphertextSha256,
+        contentCommitment,
+        previousReceipt,
+        receipt,
+      }),
+    ),
+  };
+  if (!verifyReceipts(rfq, receipts, chain)) throw RastaError.notFound(RESOURCE);
+  return chain;
+}
+
+async function verifyRound(
   tx: ExtendedPrismaClient,
   keys: RfqKeyProvider,
-  terms: ApprovalDetail['terms'],
-): Promise<boolean> {
-  const rfq = await tx.rfq.findFirst({
-    where: {
-      organizationId: terms.organizationId,
-      id: terms.rfqId,
-      version: terms.rfqVersion,
-      status: 'EVALUATED',
-    },
-  });
-  if (!rfq || rfq.cancelledAt || !rfq.closedAt || rfq.totalQuantity !== terms.quantity)
+  round: StoredRound,
+  checkEvaluator: boolean,
+  authorize: Awaited<ReturnType<typeof prepareApprovalActor>>,
+  now: Date,
+): Promise<void> {
+  const { organizationId, rfqId, quotationId, terms } = round;
+  if (
+    terms.organizationId !== organizationId ||
+    terms.rfqId !== rfqId ||
+    terms.quotationId !== quotationId
+  )
     throw RastaError.notFound(RESOURCE);
-  const bids = await openingBids(tx, rfq);
+  const rfq = await tx.rfq.findFirst({
+    where: { organizationId, id: rfqId, version: terms.rfqVersion, status: 'EVALUATED' },
+  });
+  if (
+    !rfq ||
+    rfq.cancelledAt ||
+    !rfq.closedAt ||
+    rfq.status !== 'EVALUATED' ||
+    rfq.organizationId !== organizationId ||
+    rfq.id !== rfqId ||
+    rfq.version !== terms.rfqVersion ||
+    rfq.version !== CLOSED_VERSION + CLOSED_RFQ_STATES.indexOf('EVALUATED') ||
+    rfq.totalQuantity !== terms.quantity
+  )
+    throw RastaError.notFound(RESOURCE);
+  const bids = await openingRows(tx, rfq);
+  const submitted = bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null);
+  const row = submitted.find((bid) => bid.id === quotationId);
+  if (
+    !row ||
+    row.revision !== terms.revision ||
+    row.supplierOrganizationId !== terms.supplierOrganizationId
+  )
+    throw RastaError.notFound(RESOURCE);
   const frozen = await frozenEvaluation(tx, keys, rfq);
+  const rank = frozen.rows.find((bid) => bid.quotationId === quotationId);
+  const chosen = selectionSchema.safeParse({
+    expectedVersion: rfq.version,
+    quotationId,
+    justification: terms.justification ?? undefined,
+  }).data;
+  if (
+    !rank ||
+    rank.rank !== terms.rank ||
+    rank.tied !== terms.tied ||
+    frozen.matrixDigest !== terms.matrixDigest ||
+    !chosen ||
+    (chosen.justification !== undefined &&
+      !/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\p{C}\p{M}]/u.test(
+        chosen.justification,
+      )) ||
+    ((rank.rank !== 1 || rank.tied) && !chosen.justification)
+  )
+    throw RastaError.notFound(RESOURCE);
   const opening = {
     ...rfq,
     status: 'EVALUATING',
     version: rfq.version - 1,
     updatedAt: new Date(frozen.openedAt),
   };
-  if (
-    frozen.matrixDigest !== terms.matrixDigest ||
-    bids.some((bid) => bid.organizationId !== terms.organizationId || bid.rfqId !== terms.rfqId) ||
-    bids.length > MAX_INVITEES_LIMIT ||
-    !(await confirmsEvaluation(tx, keys, opening, bids))
-  )
-    throw RastaError.notFound(RESOURCE);
-  if (!distinctFromSelector(keys, rfq, frozen)) return true;
-  const verified = await inspectEvaluation(
-    tx,
-    keys,
-    opening,
-    bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
-    true,
-  );
+  if (!(await confirmsEvaluation(tx, keys, opening, bids))) throw RastaError.notFound(RESOURCE);
+  const verified = await inspectEvaluation(tx, keys, opening, submitted, checkEvaluator);
   if (
     !verified.matrix.ready ||
     verified.evidenceDigest !== frozen.evidenceDigest ||
     !isDeepStrictEqual(verified.matrix.rows, frozen.rows)
   )
     throw RastaError.notFound(RESOURCE);
-  return verified.selectorConflict;
+
+  // Only actor exclusion is configurable. Never open a price for a conflicted actor.
+  authorize(
+    {
+      ...round,
+      previous: [],
+      bidderOrganizationIds: bids.map((bid) => bid.supplierOrganizationId),
+      selectorConflict:
+        checkEvaluator && (!distinctFromSelector(keys, rfq, frozen) || verified.selectorConflict),
+    },
+    now,
+  );
+  const chain = await receiptChain(tx, rfq);
+  const closed = { ...rfq, status: 'CLOSED', version: CLOSED_VERSION, updatedAt: rfq.closedAt };
+  const snapshot = await openingSnapshot(tx, closed, bids, chain, keys);
+  if (!(await confirmsReview(tx, keys, rfq, snapshot))) throw RastaError.notFound(RESOURCE);
+  const reviewed: ReviewedQuotation[] = [];
+  verifyEnvelopes(keys, rfq, [row], chain, reviewed);
+  const [bid] = reviewed;
+  if (!bid || reviewed.length !== 1) throw RastaError.notFound(RESOURCE);
+  const expected = bindApprovalTerms(
+    {
+      organizationId: rfq.organizationId,
+      rfqId: rfq.id,
+      rfqVersion: rfq.version,
+      quantity: rfq.totalQuantity,
+      matrixDigest: frozen.matrixDigest,
+      quotationId: row.id,
+      revision: row.revision,
+      supplierOrganizationId: row.supplierOrganizationId,
+      rank: rank.rank,
+      tied: rank.tied,
+      justification: chosen.justification ?? null,
+    },
+    {
+      ...bid,
+      organizationId: row.organizationId,
+      rfqId: row.rfqId,
+      revision: row.revision,
+      withdrawnAt: null,
+    },
+  );
+  if (!isDeepStrictEqual(terms, expected)) throw RastaError.notFound(RESOURCE);
 }
 
 async function readInbox(
@@ -150,13 +268,10 @@ async function readInbox(
           const now = await clock.now(tx);
           assertFreshMemberships(asOf, now, env);
           // The immutable request stores only the first applicable step as current.
-          // Keep withdrawn and unsuccessful suppliers in the conflict set.
           const rows = await tx.$queryRaw<StoredRound[]>`
         SELECT a.id AS "approvalId", a.current_step_order AS "currentStepOrder",
-               a.terms, a.policy_snapshot AS policy, a.steps, a.requester,
-               ARRAY(SELECT q.supplier_organization_id FROM quotation q
-                     WHERE q.organization_id = a.organization_id AND q.rfq_id = a.rfq_id)
-                 AS "bidderOrganizationIds"
+               a.organization_id AS "organizationId", a.rfq_id AS "rfqId",
+               a.quotation_id AS "quotationId", a.terms, a.policy_snapshot AS policy, a.steps, a.requester
         FROM purchase_order_approval_request a
         JOIN quotation chosen ON chosen.organization_id = a.organization_id
           AND chosen.rfq_id = a.rfq_id AND chosen.id = a.quotation_id
@@ -185,10 +300,14 @@ async function readInbox(
               !isDeepStrictEqual(row.steps, applicableApprovalSteps(row))
             )
               throw RastaError.notFound(RESOURCE);
-            const selectorConflict =
-              env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR') &&
-              (await evaluatorConflict(tx, keys, terms));
-            check({ ...row, previous: [], selectorConflict }, now);
+            await verifyRound(
+              tx,
+              keys,
+              row,
+              env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR'),
+              check,
+              now,
+            );
             items.push(item.data);
           }
           assertFreshMemberships(asOf, await clock.now(tx), env);
@@ -255,7 +374,13 @@ async function withRefusalAudit<T>(
     // Keep the reason in the audit without confirming a guessed ID to the caller.
     if (
       operation === 'detail' &&
-      ['NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'ACTOR_IDENTITY_UNKNOWN'].includes(failure.code)
+      [
+        'NOT_FOUND',
+        'FORBIDDEN',
+        'CONFLICT',
+        'ACTOR_IDENTITY_UNKNOWN',
+        'BUSINESS_RULE_VIOLATION',
+      ].includes(failure.code)
     )
       throw RastaError.notFound(RESOURCE);
     throw failure;

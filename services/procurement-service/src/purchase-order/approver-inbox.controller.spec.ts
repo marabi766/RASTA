@@ -16,9 +16,11 @@ import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { AppModule } from '../app.module';
 import type { ProcurementEnv } from '../config/env';
-import type { Prisma } from '../generated/prisma';
+import type { Prisma, Quotation, Rfq } from '../generated/prisma';
 import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { ReviewedQuotation } from '../quotation/dto';
+import { QUOTATION_SEALING } from '../quotation/sealing';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { ENV } from '../tokens';
 import {
@@ -41,15 +43,66 @@ const step = { authorityOrganizationId: authority, role, label: 'بررسی سف
 const unitPriceMinor = '9007199254740993';
 const justification = 'زمان تحویل کوتاه‌تر';
 
+// Supply the signed evidence independently of the approval JSON returned by the page.
+function mockRanking(rfq: Rfq) {
+  const quotationId = rfq.id.replace('RFQ_', 'QOT_');
+  return [{ quotationId, rank: 1, tied: true, totalScaled: '100' }];
+}
+
+jest.mock('../rfq/evaluation-record', () => ({
+  ...jest.requireActual('../rfq/evaluation-record'),
+  frozenEvaluation: async (_tx: unknown, _keys: unknown, rfq: Rfq) => ({
+    openedAt: now.toISOString(),
+    matrixDigest: 'a'.repeat(64),
+    evidenceDigest: 'e'.repeat(64),
+    rows: mockRanking(rfq),
+  }),
+}));
+jest.mock('../rfq/scoring-record', () => ({
+  ...jest.requireActual('../rfq/scoring-record'),
+  inspectEvaluation: async (_tx: unknown, _keys: unknown, rfq: Rfq) => ({
+    evidenceDigest: 'e'.repeat(64),
+    matrix: { ready: true, rows: mockRanking(rfq) },
+  }),
+}));
+jest.mock('../rfq/opening-proof', () => ({
+  ...jest.requireActual('../rfq/opening-proof'),
+  confirmsEvaluation: async () => true,
+  confirmsReview: async () => true,
+}));
+jest.mock('../quotation/opening', () => ({
+  ...jest.requireActual('../quotation/opening'),
+  openingSnapshot: async () => 'snapshot',
+  verifyEnvelopes: (
+    _keys: unknown,
+    _rfq: Rfq,
+    rows: Quotation[],
+    _chain: unknown,
+    reviewed: ReviewedQuotation[],
+  ) => {
+    for (const row of rows)
+      reviewed.push({
+        quotationId: row.id,
+        supplierOrganizationId: row.supplierOrganizationId,
+        status: 'SUBMITTED',
+        receivedAt: row.receivedAt.toISOString(),
+        content: { unitPriceMinor, answers: [{ criterionCode: 'FIT', answer: 'پاسخ محرمانه' }] },
+      });
+  },
+}));
+
 function round(index: number, organizationId = buyer) {
   const suffix = String(index).padStart(26, '0');
   return {
     approvalId: 'POA_' + suffix,
+    organizationId,
+    rfqId: 'RFQ_' + suffix,
+    quotationId: 'QOT_' + suffix,
     currentStepOrder: 1,
     terms: {
       organizationId,
       rfqId: 'RFQ_' + suffix,
-      rfqVersion: 6,
+      rfqVersion: 4,
       quotationId: 'QOT_' + suffix,
       supplierOrganizationId: supplier,
       revision: 1,
@@ -64,7 +117,6 @@ function round(index: number, organizationId = buyer) {
     policy: { organizationId, workflowKey: WORKFLOW, steps: [step] },
     steps: [step],
     requester: { issuer: 'test', subject: 'selector', userId: 'USR-SELECTOR' },
-    bidderOrganizationIds: [supplier],
   };
 }
 
@@ -100,7 +152,7 @@ describe('isolated purchase order approver inbox', () => {
     Promise<void>,
     Parameters<ApproverInboxDependencies['auditInboxRefusal']>
   >();
-  // Exercise the real domain checks. Only emulate the ordered, parameterized DB page.
+  // Emulate the ordered, parameterized DB page and its scoped evidence reads.
   const query = jest.fn(
     async (
       _sql: TemplateStringsArray,
@@ -120,7 +172,52 @@ describe('isolated purchase order approver inbox', () => {
         .slice(0, limit);
     },
   );
-  const tx = { $queryRaw: query } as unknown as ExtendedPrismaClient;
+  type BidQuery = { where: { organizationId: string; rfqId: string } };
+  const receivedAt = new Date('2031-02-01T11:00:00Z');
+  const bids = jest.fn(async ({ where }: BidQuery) => [
+    {
+      ...where,
+      id: where.rfqId.replace('RFQ_', 'QOT_'),
+      supplierOrganizationId: supplier,
+      revision: 1,
+      receivedAt,
+      status: 'SUBMITTED',
+      withdrawnAt: null,
+    },
+  ]);
+  const tx = {
+    $queryRaw: query,
+    rfq: {
+      findFirst: async ({ where }: { where: { id: string; organizationId: string } }) => ({
+        ...where,
+        status: 'EVALUATED',
+        version: 4,
+        totalQuantity: 3,
+        issuedAt: new Date('2031-02-01T10:00:00Z'),
+        quotationClosingAt: now,
+        closedAt: now,
+      }),
+    },
+    quotation: { findMany: bids },
+    quotationReceipt: {
+      findMany: async ({ where }: BidQuery) => {
+        const { rfqId } = where;
+        const quotationId = rfqId.replace('RFQ_', 'QOT_');
+        const previousReceipt = QUOTATION_SEALING.genesisReceipt(rfqId);
+        const facts = {
+          revision: 1,
+          receivedAt,
+          ciphertextSha256: 'c'.repeat(64),
+          contentCommitment: 'b'.repeat(64),
+        };
+        const receipt = QUOTATION_SEALING.nextReceipt(rfqId, previousReceipt, {
+          ...facts,
+          entryId: quotationId,
+        });
+        return [{ ...where, ...facts, seq: 1, quotationId, previousReceipt, receipt }];
+      },
+    },
+  } as unknown as ExtendedPrismaClient;
   const dependencies: ApproverInboxDependencies = {
     env,
     access: new ProcurementAccess(env),
@@ -301,10 +398,18 @@ describe('isolated purchase order approver inbox', () => {
     expect(audit).toHaveBeenCalledTimes(5);
   });
 
+  it('rejects a stale quotation revision even when the submitted review matches the page', async () => {
+    const terms = { ...reviewed.terms, revision: reviewed.terms.revision + 1 };
+    query.mockResolvedValueOnce([{ ...target, terms }]);
+    await denied(observe({ ...reviewed, terms }), 404);
+    expect(appendOnce).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
   it('cannot rebind the key to different live terms, a peer or a different live authority', async () => {
     await observe().expect(204);
     const winner = original;
-    const terms = { ...reviewed.terms, revision: reviewed.terms.revision + 1 };
+    const terms = { ...reviewed.terms, justification: 'تحویل در محل' };
     query.mockResolvedValueOnce([{ ...target, terms }]);
     await denied(observe({ ...reviewed, terms }), 404);
     await denied(observe(reviewed, 'peer'), 404);
@@ -330,14 +435,12 @@ describe('isolated purchase order approver inbox', () => {
   it('rejects ambiguous or cross-scope winners and rechecks the deadline after contention', async () => {
     await observe().expect(204);
     const winner = original!;
-    appendOnce
-      .mockResolvedValueOnce([winner, winner])
-      .mockResolvedValueOnce([
-        {
-          ...winner,
-          scope: { ...winner.scope, actor: { ...winner.scope.actor, subject: 'different' } },
-        },
-      ]);
+    appendOnce.mockResolvedValueOnce([winner, winner]).mockResolvedValueOnce([
+      {
+        ...winner,
+        scope: { ...winner.scope, actor: { ...winner.scope.actor, subject: 'different' } },
+      },
+    ]);
     await denied(observe(), 404);
     await denied(observe(), 404);
     const clock = jest.spyOn(dependencies.clock, 'now');
@@ -441,7 +544,10 @@ describe('isolated purchase order approver inbox', () => {
     await absent(detail());
     query.mockResolvedValueOnce([{ ...target, terms: { ...target.terms, amountMinor: '1' } }]);
     await absent(detail());
-    query.mockResolvedValueOnce([{ ...target, bidderOrganizationIds: [] }]);
+    bids.mockResolvedValueOnce([]);
+    await absent(detail());
+    const steps = [{ ...step, stepOrder: 2 }];
+    query.mockResolvedValueOnce([{ ...target, steps, policy: { ...target.policy, steps } }]);
     await absent(detail());
     read.mockResolvedValueOnce({
       asOf: now.toISOString(),
@@ -449,6 +555,7 @@ describe('isolated purchase order approver inbox', () => {
     });
     await absent(detail());
     expect(audit.mock.calls.map(([event]) => event.code)).toEqual([
+      'NOT_FOUND',
       'NOT_FOUND',
       'NOT_FOUND',
       'NOT_FOUND',
