@@ -197,6 +197,115 @@ describe('a message that is accepted', () => {
   });
 });
 
+describe('settlement after SMTP acceptance', () => {
+  function fixture() {
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const logger = { ...silent(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    const current = new MailWorker(
+      repo.repository,
+      mail.channel,
+      repo.publisher,
+      async () => TEMPLATE,
+      options,
+      logger,
+    );
+    const settle = jest.mocked(repo.repository.settleAttempt);
+    return { current, repo, mail, logger, settle };
+  }
+
+  it('repairs a rolled-back success with the same fenced evidence and one SMTP call', async () => {
+    const { current, repo, mail, logger, settle } = fixture();
+    const claimed = delivery({ attemptCount: 5, maxAttempts: 6 });
+    settle.mockRejectedValueOnce(new Error('private database detail'));
+
+    await current.sendOne(claimed);
+
+    expect(mail.sent).toHaveLength(1);
+    expect(settle).toHaveBeenCalledTimes(2);
+    const first = settle.mock.calls[0]![0];
+    expect(settle.mock.calls[1]![0]).toEqual(first);
+    expect(first).toMatchObject({
+      delivery: claimed,
+      outcome: 'SUCCESS',
+      nextAttemptAt: null,
+      renderedHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(repo.released).toHaveLength(0);
+    expect(repo.published).toEqual([
+      {
+        eventName: 'NOTIFICATION_SENT',
+        payload: expect.objectContaining({
+          organizationId: claimed.organizationId,
+          deliveryId: claimed.id,
+          attemptNo: 6,
+          occurredAt: first.finishedAt.toISOString(),
+          renderedHash: first.renderedHash,
+        }),
+      },
+    ]);
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
+  });
+
+  it('keeps a lost commit acknowledgement unconfirmed when the fence refuses replay', async () => {
+    const { current, repo, mail, logger, settle } = fixture();
+    const claimed = delivery();
+    const updateMany = jest
+      .fn()
+      .mockResolvedValueOnce({ count: 1 })
+      .mockResolvedValue({ count: 0 });
+    const create = jest.fn(async ({ data }: { data: unknown }) => data);
+    const tx = { notificationDelivery: { updateMany }, deliveryAttempt: { create } };
+    const transaction = async (work: (client: typeof tx) => Promise<unknown>): Promise<never> => {
+      await work(tx);
+      throw new Error('private database detail');
+    };
+    const repository = new NotificationRepository({ transaction } as unknown as PrismaService);
+    settle.mockImplementation((input) => repository.settleAttempt(input));
+
+    await expect(current.sendOne(claimed)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Delivery NTD_1 accepted by SMTP; settlement UNCONFIRMED',
+    });
+
+    expect(updateMany).toHaveBeenCalledTimes(2);
+    for (const [query] of updateMany.mock.calls) {
+      expect(query).toEqual({
+        where: {
+          id: claimed.id,
+          organizationId: claimed.organizationId,
+          claimToken: claimed.claimToken,
+          status: 'SENDING',
+        },
+        data: expect.objectContaining({ status: 'SENT', claimToken: null }),
+      });
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(repo.published).toHaveLength(1);
+    expect(repo.released).toHaveLength(0);
+    expect(mail.sent).toHaveLength(1);
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+
+  it('bounds a persistent outage and exposes no database detail or success', async () => {
+    const { current, repo, mail, logger, settle } = fixture();
+    settle.mockRejectedValue(new Error('private database detail'));
+
+    await expect(current.sendOne(delivery())).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Delivery NTD_1 accepted by SMTP; settlement UNCONFIRMED',
+    });
+
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(mail.sent).toHaveLength(1);
+    expect(repo.released).toHaveLength(0);
+    expect(repo.published).toHaveLength(0);
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
+  });
+});
+
 describe('which failures are worth another attempt', () => {
   it('schedules a retry on a transient failure and announces nothing', async () => {
     const repo = fakeRepository();
@@ -710,6 +819,8 @@ describe('a lease taken over mid-send', () => {
     const mail = fakeMail({ outcome: 'SENT' });
 
     await expect(worker(repo, mail).sendOne(delivery())).resolves.toBeUndefined();
+    expect(repo.repository.settleAttempt).toHaveBeenCalledTimes(1);
+    expect(repo.published).toHaveLength(0);
   });
 });
 
@@ -784,6 +895,29 @@ describe('stopping on shutdown (OutboxShutdown)', () => {
 describe('claim admission and abandonment', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
+
+  it('never retries a settlement rejected after abandonment', async () => {
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const current = worker(repo, mail);
+    const settle = jest.mocked(repo.repository.settleAttempt);
+    let reject!: (error: Error) => void;
+    settle.mockImplementationOnce(
+      () =>
+        new Promise((_, refuse) => {
+          reject = refuse;
+        }),
+    );
+    const running = current.sendOne(delivery());
+    await jest.advanceTimersByTimeAsync(0);
+    expect(settle).toHaveBeenCalledTimes(1);
+    await current.stop({ deadlineAt: Date.now() });
+    reject(new Error('late rejection'));
+    await expect(running).rejects.toThrow('Worker abandoned');
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(repo.published).toHaveLength(0);
+    expect(mail.sent).toHaveLength(1);
+  });
 
   it.each([
     ['expiry', 'quiet window'],
