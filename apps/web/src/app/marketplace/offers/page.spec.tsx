@@ -11,6 +11,7 @@ import type { WebSession } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
+import ContinueOfferPage from './continue/page';
 import SellerOffersPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -68,9 +69,10 @@ function response(body: unknown, status = 200): Response {
 async function renderPage(
   active: WebSession = session,
   params: Record<string, string | string[] | undefined> = {},
+  Page = SellerOffersPage,
 ): Promise<{ key: string | null; html: string }> {
   jest.mocked(currentSession).mockResolvedValue(active);
-  const page = await SellerOffersPage({ searchParams: Promise.resolve(params) });
+  const page = await Page({ searchParams: Promise.resolve(params) });
   const { children } = page.props as { children: ReactNode };
   return { key: page.key, html: renderToStaticMarkup(children) };
 }
@@ -831,14 +833,23 @@ describe('saved offer lookup', () => {
         .mockResolvedValueOnce(response({ items: [published, draft], nextCursor: null }))
         .mockResolvedValueOnce(response({ simulated: true }));
 
-      const failed = await renderPage(session, { ...query, cursor: 'OFR_9', offerQ: published.id });
+      const Page = resumed ? ContinueOfferPage : SellerOffersPage;
+      const failed = await renderPage(
+        session,
+        { ...query, cursor: 'OFR_9', offerQ: published.id },
+        Page,
+      );
       expect(failed.html).toContain('data-error-code="UPSTREAM_503"');
       expect(failed.html).not.toMatch(/PRIVATE_DETAIL|OFR_|۹٬۰۰۷|ویرایش پیشنهاد|name="baseline"/);
       expect(calls).toHaveBeenCalledTimes(1);
-      const retry = linkParams(failed.html, retryLabel);
+      const retry = linkParams(
+        failed.html,
+        retryLabel,
+        resumed ? '/marketplace/offers/continue' : '/marketplace/offers',
+      );
       expect(retry).toEqual(query);
 
-      const { html } = await renderPage(session, retry);
+      const { html } = await renderPage(session, retry, Page);
       expect(html).toContain(draft.id);
       expect(html.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
       expect(html).toContain('name="baseline"');
@@ -856,10 +867,27 @@ describe('saved offer lookup', () => {
     },
   );
 
+  it('rejects duplicate or orphaned cursors on the original list route too', async () => {
+    const { focus, resume } = continuation(session);
+    for (const params of [{ focus, resume: [resume, resume] }, { resume }]) {
+      const { html } = await renderPage(session, boundQuery(session, params));
+      expect(html).toContain('دسترسی ندارید');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('discloses no offer or retry for foreign, invalid or unbound continuations', async () => {
     const other = { ...session, organizationId: 'ORG_B' };
     const { focus, resume } = continuation(session);
     for (const query of [
+      {},
+      boundQuery(session, { focus }),
+      boundQuery(session, { focus, resume: '' }),
+      boundQuery(session, { focus: [focus, focus], resume }),
+      {
+        ...boundQuery(session, { focus, resume }),
+        ctx: [pageContext(session), pageContext(session)],
+      },
       boundQuery(other, { focus, resume }),
       { focus, resume },
       boundQuery(session, { focus, resume: continuation(other).resume }),
@@ -867,7 +895,7 @@ describe('saved offer lookup', () => {
       boundQuery(session, { focus, resume: [resume, resume] }),
       boundQuery(session, { resume }),
     ]) {
-      const { html } = await renderPage(session, query);
+      const { html } = await renderPage(session, query, ContinueOfferPage);
       expect(html).toContain('دسترسی ندارید');
       expect(html).not.toMatch(/OFR_|PRD_|۹٬۰۰۷|ویرایش پیشنهاد|name="baseline"/);
       expect(html).not.toContain(retryLabel);
