@@ -36,16 +36,17 @@ describe('durable fixture renewal', () => {
     await Promise.all([first?.stop(), second?.stop(), restarted?.stop()]);
   });
 
-  async function setup({ loseReply = true } = {}) {
+  async function setup(reply: 'lost' | 'malformed' | 'valid' = 'lost') {
     const org = tenants();
     const actor = { organizationId: org.a, userId: 'USR-ITEST-MANAGER' };
     const audit = { organizationId: org.a, createdBy: actor.userId, updatedBy: actor.userId };
     const provider = new FixtureNewSaleProvider();
     const receive = provider.simulate.bind(provider);
     const simulate = jest.spyOn(provider, 'simulate');
-    if (loseReply) {
+    if (reply !== 'valid') {
       simulate.mockImplementationOnce(async (binding) => {
-        await receive(binding);
+        const accepted = await receive(binding);
+        if (reply === 'malformed') return { ...accepted, reference: 'invalid' };
         return new Promise<never>(() => {});
       });
     }
@@ -163,7 +164,7 @@ describe('durable fixture renewal', () => {
     };
   }
 
-  it('dispatches once across competing clients and recovers only by explicit status after restart', async () => {
+  it.each(['lost', 'malformed'] as const)('recovers a %s renewal reply once', async (failure) => {
     const {
       actor,
       command,
@@ -173,7 +174,7 @@ describe('durable fixture renewal', () => {
       attempts,
       expectRestrictedLookup,
       expectColdReplay,
-    } = await setup();
+    } = await setup(failure);
     const contenders = replicas.slice(0, 2);
     // Both database reads must miss before either client can claim the key.
     let release!: () => void;
@@ -206,10 +207,12 @@ describe('durable fixture renewal', () => {
     await expect(attempts()).resolves.toEqual([{ ...row, responseBody: { status: 'TIMED_OUT' } }]);
     await expectRestrictedLookup(adapter);
 
+    lookup.mockResolvedValueOnce({ source: 'FIXTURE', binding: 'other', reference: randomUUID() });
+    await expect(asActor(actor, () => adapter.status(command))).resolves.toEqual(unverified);
+    await expect(asActor(actor, () => adapter.issue(command))).resolves.toEqual(unverified);
     const result = await asActor(actor, () => adapter.status(command));
     expect(result).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
-    expect(lookup).toHaveBeenCalledWith(binding);
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual([[binding], [binding]]);
     await expect(attempts()).resolves.toEqual([{ ...row, responseBody: result }]);
 
     await expectColdReplay(result);
@@ -225,9 +228,7 @@ describe('durable fixture renewal', () => {
       attempts,
       expectRestrictedLookup,
       expectColdReplay,
-    } = await setup({
-      loseReply: false,
-    });
+    } = await setup('valid');
     const original = newPrisma();
     const { store, adapter } = replica(original);
     // Fail only the completion write. The claim has already committed in PostgreSQL.

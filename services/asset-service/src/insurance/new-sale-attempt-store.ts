@@ -19,9 +19,13 @@ export const simulationSchema = z.union([
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
 
+// The v1 TIMED_OUT seal means dispatch without a trustworthy acknowledgement.
+// UNVERIFIED rows include pre-dispatch refusals and must remain terminal.
+export const unresolvedDispatch = Object.freeze({ status: 'TIMED_OUT' } as const);
+
 const outcomeSchema = z.discriminatedUnion('status', [
   ...simulationSchema.options,
-  z.strictObject({ status: z.literal('TIMED_OUT') }),
+  z.strictObject({ status: z.literal(unresolvedDispatch.status) }),
 ]);
 
 type Outcome = Readonly<z.infer<typeof outcomeSchema>>;
@@ -113,14 +117,15 @@ export class NewSaleAttemptStore {
     if (outcome.status === 'SIMULATED' && 'recheckRenewal' in request) {
       await request.recheckRenewal();
     }
-    // Only the original claim or the exact saved timeout may be resolved.
-    const resolvingTimeout = token === seal(request, { status: 'TIMED_OUT' });
+    // Only the original claim or an exact unresolved dispatch can be completed.
+    const resolving = token === seal(request, unresolvedDispatch);
+    if (resolving && outcome.status !== 'SIMULATED') return false;
     const { count } = await this.prisma.client.idempotencyKey.updateMany({
       where: {
         ...scope(request),
         requestHash: request.requestHash,
         claimToken: token,
-        state: resolvingTimeout ? 'COMPLETED' : 'IN_PROGRESS',
+        state: resolving ? 'COMPLETED' : 'IN_PROGRESS',
       },
       data: {
         state: 'COMPLETED',
