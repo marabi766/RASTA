@@ -1199,7 +1199,77 @@ describe('exact purchase lookup', () => {
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('withholds any detail or notice for foreign or reversal-bearing recheck responses', async () => {
+  describe.each(['order search', 'evaluation recheck'])('%s reversal contract', (source) => {
+    const recheck = source === 'evaluation recheck';
+    const params = recheck ? history : query;
+    const matched = { ...owner, grantId: purchaseGrant.id };
+
+    it.each([
+      ['PENDING', true],
+      ['REJECTED', false],
+      ['PARTIALLY_APPLIED', false],
+      ['PARTIALLY_APPLIED', true],
+      ['APPLIED', false],
+      ['APPLIED', true],
+      [undefined, undefined],
+    ] as const)('opens signed detail for status %s, pending %s', async (status, hasPendingCase) => {
+      const form = recheck ? await pendingForm() : formFor(orderId);
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...matched, ...(status && { reversal: { status, hasPendingCase } }) }),
+      );
+      const url = await submit(form);
+      const detail = url.searchParams.get('detail');
+      if (!detail) throw new Error('Missing signed purchase detail');
+      expect(Object.fromEntries(url.searchParams)).toEqual({ ...params, detail });
+      expectNotDisclosed(url.href, [orderId, evaluationRef, purchaseGrant.id, 'reversal']);
+      expect(JSON.parse(Buffer.from(detail.split('.')[0] ?? '', 'base64url').toString())).toEqual({
+        grantId: purchaseGrant.id,
+        exp: expect.any(Number),
+      });
+
+      // Only the fresh detail read can supply the displayed settlement status.
+      const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+      answer({
+        ...owner,
+        totalPoints: balance.totalPoints,
+        grossPoints: points,
+        outstandingRuleCount: 0,
+        grants: [{ ...owner, id, triggerEvent, grantedAt, points, matchesEvaluation: true }],
+      });
+      const page = await render(Object.fromEntries(url.searchParams));
+      expect(page).toContain('۱٬۲۰۰ امتیاز');
+      expect(page).not.toContain('وضعیت برگشت تسویه');
+    });
+
+    it('withholds detail and notices for malformed, unmatched or foreign reversals', async () => {
+      const form = recheck ? await pendingForm() : formFor(orderId);
+      const reversal = { status: 'APPLIED', hasPendingCase: false };
+      for (const extra of [
+        { reversal: null },
+        { reversal: { status: 'PENDING', hasPendingCase: false } },
+        { reversal: { status: 'REJECTED', hasPendingCase: true } },
+        { reversal: { status: 'UNKNOWN', hasPendingCase: false } },
+        { reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: 'false' } },
+        { reversal: { status: 'APPLIED' } },
+        { reversal: { ...reversal, amountMinor: '10' } },
+        { reversal, reversalId: 'private-reversal' },
+        { reversal, grantId: null },
+        { reversal, grantId: null, evaluation: 'NO_RULE' },
+        { reversal, grantId: null, evaluation: 'EVALUATED', outstandingRuleCount: 1 },
+        { reversal, evaluation: 'EVALUATED' },
+        { reversal, userId: 'USR-B' },
+        { reversal, organizationId: 'ORG-B' },
+      ]) {
+        gateway.mockResolvedValueOnce(Response.json({ ...matched, ...extra }));
+        expect(Object.fromEntries((await submit(form)).searchParams)).toEqual({
+          ...params,
+          lookup: 'unavailable',
+        });
+      }
+    });
+  });
+
+  it('withholds any detail or notice for foreign rechecks or exposed reversal IDs', async () => {
     const form = await pendingForm();
     for (const extra of [
       { organizationId: 'ORG-B' },
