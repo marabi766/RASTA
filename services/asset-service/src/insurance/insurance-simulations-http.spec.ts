@@ -89,6 +89,9 @@ describe('POST insurance-simulations', () => {
           useValue: {
             compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
               insurance.compareQuotes(...args),
+            assertRenewalStatusAccess: (
+              ...args: Parameters<InsuranceService['assertRenewalStatusAccess']>
+            ) => insurance.assertRenewalStatusAccess(...args),
             simulateNewSale: (...args: Parameters<InsuranceService['simulateNewSale']>) =>
               insurance.simulateNewSale(...args),
           },
@@ -252,9 +255,11 @@ describe('POST insurance-simulations', () => {
       expect(JSON.stringify(audit.mock.calls)).not.toContain(body.ownershipBinding);
     });
 
-    it('recovers a lost bound renewal reply across repeated checks with one fixture dispatch', async () => {
+    it('recovers a lost bound reply after withdrawal without accepting a stale confirmation', async () => {
       const body = await review();
       const status = { ...body, operation: 'RENEWAL_STATUS' };
+      await submit().send(status).expect(200, { status: 'UNVERIFIED' });
+      expect(attempts.createMany).not.toHaveBeenCalled();
       let reference: string | undefined;
       simulate.mockImplementationOnce(async function (
         this: FixtureNewSaleProvider,
@@ -265,13 +270,27 @@ describe('POST insurance-simulations', () => {
         throw new Error('lost fixture reply');
       });
       await submit().send(body).expect(200, { status: 'UNVERIFIED' });
+      const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValue({
+        source: 'FIXTURE',
+        window: body.selection.window,
+        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB },
+      });
+      await submit().send(body).expect(422);
+      compare.mockClear();
       await submit().set('test-role', 'DRIVER').send(status).expect(403);
       await submit().set('test-org', 'org-b').send(status).expect(404);
       await submit().set('test-user', 'another').send(status).expect(404);
+      await submit()
+        .send({
+          ...status,
+          selection: { ...body.selection, offer: { ...body.selection.offer, premiumMinor: '1' } },
+        })
+        .expect(409);
       expect(lookup).not.toHaveBeenCalled();
 
       const result = simulationResponseSchema.parse((await submit().send(status).expect(200)).body);
       expect(result).toEqual({ status: 'SIMULATED', reference, receiptProof: expect.any(String) });
+      expect(compare).not.toHaveBeenCalled();
       insurance = service(enabled);
       await submit().send(status).expect(200, result);
       expect(lookup).toHaveBeenCalledTimes(1);
@@ -279,6 +298,26 @@ describe('POST insurance-simulations', () => {
       expect(audit).toHaveBeenCalledWith(
         expect.objectContaining({ operation: 'RENEWAL_STATUS', status: 'SIMULATED' }),
       );
+    });
+
+    it('withholds a stored bound receipt after transfer, a shifted window or expiry', async () => {
+      const body = await review();
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      await submit().send(body).expect(200);
+      findFirst.mockResolvedValueOnce(returned);
+      await submit().send(status).expect(404);
+      findFirst.mockResolvedValueOnce({
+        ...asset,
+        policies: asset.policies.map((policy) => ({
+          ...policy,
+          validTo: new Date('2028-03-02T00:00:00Z'),
+        })),
+      });
+      await submit().send(status).expect(422);
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      await submit().send(status).expect(422);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
     });
 
     it('rejects mixed, unscoped or stale commands before dispatch', async () => {

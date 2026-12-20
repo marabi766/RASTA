@@ -40,7 +40,7 @@ const replySchema = z.strictObject({
   reference: z.uuidv4(),
 });
 export type FixtureReply = Readonly<z.infer<typeof replySchema>>;
-type Operation = 'simulate' | 'lookup';
+export type Operation = 'simulate' | 'lookup';
 
 export interface NewSaleProvider {
   simulate(binding: string): Promise<unknown>;
@@ -114,13 +114,18 @@ export type PreparedSimulation = {
   beforeDispatch: () => Promise<void>;
 };
 
-export abstract class FixtureIssuanceAdapter {
+export abstract class FixtureIssuanceAdapter<
+  TInsurance extends Pick<InsuranceService, 'compareQuotes'> = Pick<
+    InsuranceService,
+    'compareQuotes'
+  >,
+> {
   // Coalesce overlapping calls here only. The database owns every decision
   // to dispatch, including on another replica or after a restart.
   private readonly inFlight = new Map<string, Promise<Simulation>>();
 
   constructor(
-    protected readonly insurance: Pick<InsuranceService, 'compareQuotes'>,
+    protected readonly insurance: TInsurance,
     private readonly provider: NewSaleProvider,
     private readonly timeoutMs: number,
     private readonly attempts: NewSaleAttemptStore,
@@ -138,10 +143,10 @@ export abstract class FixtureIssuanceAdapter {
     return this.run(input, 'lookup');
   }
 
-  protected abstract prepare(input: unknown): Promise<PreparedSimulation>;
+  protected abstract prepare(input: unknown, operation: Operation): Promise<PreparedSimulation>;
 
   private async run(input: unknown, operation: Operation): Promise<Simulation> {
-    const prepared = await this.prepare(input);
+    const prepared = await this.prepare(input, operation);
     const flight = operation + prepared.request.requestHash;
     let pending = this.inFlight.get(flight);
     if (!pending) {
