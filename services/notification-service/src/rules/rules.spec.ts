@@ -8,6 +8,7 @@ import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_COMPLETED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -57,6 +58,7 @@ const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_COMPLETED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -103,6 +105,7 @@ describe('rule catalogue', () => {
       'INSPECTION_EXPIRING',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
+      'ORDER_COMPLETED',
       'ORDER_DISPUTED',
       'ORDER_FAILED',
       'ORDER_FULFILLED',
@@ -127,6 +130,7 @@ describe('rule catalogue', () => {
         ...financeEvents,
         'ORDER_FULFILLED',
         'ORDER_RECEIPT_CONFIRMED',
+        'ORDER_COMPLETED',
         'ORDER_FAILED',
         'ORDER_SETTLEMENT_FAILED',
         'ORDER_DISPUTED',
@@ -361,6 +365,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['orderCompletedPayload', ORDER_COMPLETED_RULE],
     ['orderDisputedPayload', ORDER_DISPUTED_RULE],
     ['orderFailedPayload', ORDER_FAILED_RULE],
     ['orderFulfilledPayload', ORDER_FULFILLED_RULE],

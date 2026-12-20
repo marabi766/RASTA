@@ -12,7 +12,7 @@ import {
   wire,
   type Wiring,
 } from './helpers';
-import { orderDisputes, orderFailed } from './order-fulfilled';
+import { orderCompleted, orderDisputes, orderFailed, orderFulfilled } from './order-fulfilled';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -76,6 +76,12 @@ describe('preferences decide who is told', () => {
 
   const cases = [
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
+    {
+      scenario: 'order completion',
+      ruleKey: 'order.completed',
+      makeEvent: (buyer: string, supplier: string) =>
+        orderCompleted(orderFulfilled(buyer, supplier)),
+    },
     ...orderDisputes,
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {

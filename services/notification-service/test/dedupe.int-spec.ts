@@ -1,10 +1,16 @@
 import { parseProvinceProfile } from '@rasta/config';
 import { InAppRepository } from '../src/api/in-app.repository';
 import type { EventPublisher } from '../src/events/publisher';
+import { PoisonEventError } from '../src/intake/intake';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
-import { orderFulfilled, orderReceiptConfirmed, orderSettlementFailed } from './order-fulfilled';
+import {
+  orderCompleted,
+  orderFulfilled,
+  orderReceiptConfirmed,
+  orderSettlementFailed,
+} from './order-fulfilled';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -137,6 +143,85 @@ describe('semantic deduplication against PostgreSQL', () => {
       });
     }
     expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+  });
+
+  it('keeps receipt and one completion per order in the buyer inbox across retries', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const userId = newUserId();
+    const actor = { organizationId: buyer, userId };
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    current.recipients.answers.set(buyer, [{ userId, role: 'PROCUREMENT_USER' }]);
+    current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    const receipt = orderReceiptConfirmed(orderFulfilled(buyer, supplier));
+    const completed = orderCompleted(receipt);
+    const other = orderCompleted(orderFulfilled(buyer, supplier));
+    const topic = SOURCE_TOPICS.marketplace;
+    await expect(
+      deliver(current, { ...completed, tenantId: supplier }, topic),
+    ).rejects.toBeInstanceOf(PoisonEventError);
+    await expect(
+      deliver(
+        current,
+        {
+          ...completed,
+          payload: { ...completed.payload, buyerOrganizationId: 'ORG_' + ulid() },
+        },
+        topic,
+      ),
+    ).rejects.toBeInstanceOf(PoisonEventError);
+    expect((await rowsFor(w.prisma, buyer)).intents).toHaveLength(0);
+
+    for (const event of [receipt, completed, other]) {
+      await deliver(current, event, topic);
+      await current.worker.tick();
+    }
+    for (const replay of [completed, { ...completed, eventId: ulid() }]) {
+      await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+    }
+    await current.worker.tick();
+    const rows = await rowsFor(w.prisma, buyer);
+    expect(rows.intents).toHaveLength(3);
+    for (const intent of rows.intents) {
+      expect(intent.contextData).toEqual({ orderId: intent.subjectId });
+    }
+    expect(rows.inApp).toHaveLength(3);
+    const supplierRows = await rowsFor(w.prisma, supplier);
+    expect(supplierRows.intents).toHaveLength(0);
+    expect(supplierRows.inApp).toHaveLength(0);
+    const inbox = new InAppRepository(
+      w.prisma,
+      { enqueue: jest.fn() } as unknown as EventPublisher,
+      rules,
+    );
+    await asUser(buyer, userId, async () => {
+      const now = new Date();
+      const page = await inbox.listPage({ actor, now, limit: 3 });
+      expect(page.hasMore).toBe(false);
+      expect(page.rows).toHaveLength(3);
+      expect(page.rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            ruleKey: 'order.receipt-confirmed',
+            subjectId: receipt.aggregateId,
+          }),
+          ...[completed, other].map(({ aggregateId }) =>
+            expect.objectContaining({
+              ruleKey: 'order.completed',
+              subjectId: aggregateId,
+              actionPath: '/orders/' + aggregateId,
+              title: 'سفارش قطعات تکمیل شد',
+              body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+            }),
+          ),
+        ]),
+      );
+      expect(await inbox.unreadCount(actor, 4, now)).toBe(3);
+    });
   });
 
   it.each([true, false])(

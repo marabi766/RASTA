@@ -70,6 +70,7 @@ export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 export interface NotificationRule<TPayload = unknown> {
   readonly ruleKey: string;
   readonly eventName: string;
+  readonly eventVersion?: number;
   readonly topic: SourceTopic;
   /** When set, the producer must publish the subject as the envelope aggregate. */
   readonly subjectProducer?: string;
@@ -265,6 +266,7 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
 
 const FULFILLMENT_PREFIX = 'FUL_';
 const DISPUTE_PREFIX = 'DSP_';
+const SETTLEMENT_PREFIX = 'STL_';
 const orderParties = z.object({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
   buyerOrganizationId: organizationIdSchema,
@@ -323,6 +325,20 @@ const orderReceiptConfirmedPayload = orderWithAmount
     path: ['supplierOrganizationId'],
   });
 
+const orderCompletedPayload = orderWithAmount
+  .extend({
+    commissionAmountMinor: orderWithAmount.shape.totalAmountMinor,
+    netAmountMinor: orderWithAmount.shape.totalAmountMinor,
+    settlementId: z
+      .string()
+      .startsWith(SETTLEMENT_PREFIX)
+      .refine((id) => ULID_REGEX.test(id.slice(SETTLEMENT_PREFIX.length))),
+    completedAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 const buyerOrderRule = {
   topic: SOURCE_TOPICS.marketplace,
   subjectProducer: 'marketplace-service',
@@ -370,6 +386,21 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
     key: 'order.receipt-confirmed.in-app',
     title: 'دریافت سفارش قطعات تأیید شد',
     body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_COMPLETED_RULE: NotificationRule<z.infer<typeof orderCompletedPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.completed',
+  eventName: 'ORDER_COMPLETED',
+  eventVersion: 1,
+  payloadSchema: orderCompletedPayload,
+  dedupeBucket: () => 'completed',
+  template: {
+    ...orderTemplate,
+    key: 'order.completed.in-app',
+    title: 'سفارش قطعات تکمیل شد',
+    body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
   },
 };
 
@@ -687,6 +718,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
+  [ORDER_COMPLETED_RULE.eventName, ORDER_COMPLETED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
