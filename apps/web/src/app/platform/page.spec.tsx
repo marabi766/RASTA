@@ -2,7 +2,11 @@
 
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
-import { fetchProvinceSnapshot, registrationAgenda } from '@/server/province-overview';
+import {
+  fetchProvinceAdministration,
+  fetchProvinceSnapshot,
+  registrationAgenda,
+} from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
 import { credentialAllowsRequest, credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -159,6 +163,25 @@ it.each([
     expect(html).not.toContain('سفارش مستقیم قطعات');
   },
 );
+
+it('keeps configuration scoped to the original organization across directory reads', async () => {
+  const admin = session(second.id, ['SYSTEM_ADMIN']);
+  gateway.mockImplementation(async ({ path }) => {
+    if (path === '/v1/organizations?limit=100') {
+      admin.organizationId = first.id;
+      return page([office, company]);
+    }
+    if (path === pendingPath) return page([]);
+    throw new Error('Unexpected read');
+  });
+  const result = await fetchProvinceAdministration(admin);
+  expect(result.board?.total).toBe(2);
+  expect(result.canViewConfiguration).toBe(false);
+  expect(gateway).toHaveBeenCalledTimes(2);
+  for (const [{ credential }] of gateway.mock.calls) {
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(second.id);
+  }
+});
 
 it('withholds deployment configuration when an unpinned token gains an active organization', async () => {
   jest.mocked(currentSession).mockResolvedValue({

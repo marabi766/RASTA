@@ -149,7 +149,9 @@ function hasDuplicateProfileFields(raw: string, input: unknown): boolean {
 }
 
 /** One explicit deployment selection, including in development. Never echo the JSON. */
-export function loadProvinceProfile(source: NodeJS.ProcessEnv = process.env): ProvinceProfile {
+export function loadProvinceProfile(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): ProvinceProfile {
   const raw = source.RASTA_PROVINCE_PROFILE ?? '';
   let input: unknown;
   try {

@@ -1,3 +1,6 @@
+import { writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import type { RequestHandler } from 'express';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
@@ -387,7 +390,7 @@ async function completionRecord(app: INestApplication) {
 }
 
 // Keep the real controllers, context middleware, guards and exception filter.
-async function start(adapters?: LocalRewardAdapters) {
+async function start(adapters?: LocalRewardAdapters, portal?: RequestHandler) {
   const env = testEnvironment();
   const root = adapters ? AppModule.forLocalIntegration(env, adapters) : AppModule.forRoot(env);
 
@@ -428,6 +431,7 @@ async function start(adapters?: LocalRewardAdapters) {
     .spyOn(moduleRef.get<AuthGuardOptions>(AUTH_OPTIONS).tokenVerifier, 'verifyUserToken')
     .mockImplementation(apiTokenVerifier(env).verifyUserToken);
   const app = moduleRef.createNestApplication();
+  if (portal) app.use(portal);
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
   return { app, databaseAccess, postJournal, enqueue };
@@ -442,6 +446,76 @@ function issuanceStatement(app: INestApplication, token = reader()): request.Tes
     .post('/v1/rewards/me/issuance/statement')
     .auth(token, { type: 'bearer' })
     .send({ issuanceId });
+}
+
+// A single synthetic subject in two organizations. Both the portal and the
+// existing API test verifier read the same bearer. No identity provider.
+function portalMember(tenant: string): { organizationId: string; accessToken: string } {
+  const roles = ['ORGANIZATION_ADMIN'];
+  const claims = {
+    sub: userId,
+    rastaUserId: userId,
+    organizationId: tenant,
+    organizationIds: [tenant],
+    roles,
+    rasta_uid: userId,
+    org_id: tenant,
+    org_ids: [tenant],
+    org_roles: roles.map((role) => tenant + ':' + role),
+  };
+  return { organizationId: tenant, accessToken: bearer(claims) };
+}
+
+function statementPortal() {
+  const members = [portalMember(organizationId), portalMember(foreign)];
+  const reads: string[] = [];
+  const guard: RequestHandler = (req, res, next) => {
+    const member = members.find(
+      ({ accessToken, organizationId }) =>
+        req.headers.authorization === 'Bearer ' + accessToken &&
+        req.headers['x-organization-id'] === organizationId,
+    );
+    if (!member) return res.sendStatus(401);
+    if (req.method === 'POST' && req.url === path) {
+      reads.push(member.organizationId);
+      return next(); // Real controller, guards and personal statement lookup.
+    }
+    // Only the empty persisted history needed to open the lookup form.
+    if (
+      req.method === 'GET' &&
+      req.path === '/v1/rewards/me' &&
+      req.query.triggerEvent === event.eventName
+    ) {
+      return res.json({
+        balance: null,
+        rewards: [],
+        purchaseSummary: {
+          organizationId: member.organizationId,
+          userId,
+          triggerEvent: event.eventName,
+          grossPoints: 0,
+          orderCount: 0,
+          byRule: [],
+        },
+      });
+    }
+    return res.sendStatus(404);
+  };
+  // Only the parent test can advance the event source, never an HTTP request.
+  const input = createInterface({ input: process.stdin });
+  const commands = input[Symbol.asyncIterator]();
+  return {
+    guard,
+    close: () => input.close(),
+    async observe(app: INestApplication, phase: string): Promise<void> {
+      writeSync(
+        3,
+        JSON.stringify({ phase, url: await app.getUrl(), members, userId, orderId }) + '\n',
+      );
+      expect((await commands.next()).value).toBe(phase);
+      expect(reads.splice(0)).toEqual([organizationId, foreign]);
+    },
+  };
 }
 
 function statementChecks(app: INestApplication, query: jest.Mock) {
@@ -762,6 +836,80 @@ describe('provincial reward statements through AppModule', () => {
     expect(readIssuance.mock.calls).toEqual(Array(3).fill([organizationId, issuanceId]));
     expect(commits).toHaveLength(1);
   });
+
+  it('isolates purchase statements across partial and full reversal replay', async () => {
+    const { adapters, query, commits } = rewardFixture();
+    const portal = process.env.RASTA_STATEMENT_PORTAL_TEST === 'true' ? statementPortal() : null;
+    try {
+      harness = await start(adapters, portal?.guard);
+      const { app } = harness;
+      if (portal) await app.listen(0, '127.0.0.1');
+      const simulation = app.get(PurchasePostingSimulation);
+      const purchase = { ...scope, settlementId };
+      const grants = await runWithContext(system, async () => {
+        expect(await simulation.deliver(settled)).toEqual({ addedPoints: points });
+        return simulation.reversal(purchase)?.postedGrants(purchase);
+      });
+      const [reservation] = commits;
+      if (!reservation || grants?.length !== 1) throw new Error('Expected one reserved grant');
+      const { checkStatement } = statementChecks(app, query);
+      if (portal) await portal.observe(app, 'posted');
+      else await checkStatement('0', '5');
+
+      // The pinned simulation refuses partial coverage. Only the second
+      // applied case completes the purchase and permits a grant offset.
+      const remaining = 'SRV_00000000000000000000000002';
+      const completion = {
+        ...applied,
+        eventId: 'test-remaining',
+        aggregateId: remaining,
+        payload: { ...applied.payload, reversalId: remaining },
+      };
+      for (const [phase, delivery, result] of [
+        ['partial', applied, null],
+        ['partial-replay', applied, null],
+        ['full', completion, { compensatedGrants: 1 }],
+        ['full-replay', completion, { compensatedGrants: 0 }],
+      ] as const) {
+        const fullyReversed = delivery.aggregateId === remaining;
+        const current = { ...target, reversalId: delivery.aggregateId };
+        const selection = expect.objectContaining({
+          values: expect.arrayContaining([organizationId, current.reversalId]),
+        });
+        query
+          .mockClear()
+          .mockResolvedValueOnce([current])
+          .mockResolvedValueOnce([current])
+          .mockResolvedValueOnce([
+            {
+              status: fullyReversed ? 'REVERSED' : 'PARTIALLY_REVERSED',
+              cases: ['APPLIED'],
+              fullyReversed,
+              grants: grants.map((grant) => ({ ...grant, userId })),
+              evaluation: {
+                userId: reservation.evaluation.subjectUserId,
+                rules: reservation.details.map((row) => ({
+                  ruleId: row.ruleId,
+                  reservedPoints: row.points,
+                })),
+              },
+            },
+          ]);
+        expect(await runWithContext(system, () => simulation.deliver(delivery))).toEqual(result);
+        expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+          selection,
+          selection,
+          grantScope,
+        ]);
+        if (portal) await portal.observe(app, phase);
+        else if (fullyReversed) await checkStatement('-5', '0');
+        else await checkStatement('0', '5');
+      }
+      expect(commits).toHaveLength(1);
+    } finally {
+      portal?.close();
+    }
+  }, 90_000);
 
   it('rejects disabled, unauthorized and forged source deliveries before posting', async () => {
     const { adapters, resolveSettlement, query, order, commits } = rewardFixture();

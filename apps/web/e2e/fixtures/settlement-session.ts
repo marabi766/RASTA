@@ -19,13 +19,24 @@ export async function signIn(
   secret: string,
   organizationId: typeof BUYER | typeof STRANGER,
 ): Promise<void> {
+  await signInMember(context, origin, secret, {
+    organizationId,
+    subject: 'fixture-' + organizationId,
+    accessToken: token(organizationId),
+  });
+}
+
+export async function signInMember(
+  context: BrowserContext,
+  origin: string,
+  secret: string,
+  member: { organizationId: string; subject: string; accessToken: string },
+): Promise<void> {
   const issuedAt = Math.floor(Date.now() / 1000);
   const value = sealSession(
     {
-      subject: 'fixture-' + organizationId,
-      organizationId,
+      ...member,
       username: 'operator',
-      accessToken: token(organizationId),
       issuedAt,
       accessTokenExpiresAt: issuedAt + 3600,
       refreshToken: 'fixture',

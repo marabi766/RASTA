@@ -1,4 +1,4 @@
-import { fork, type ChildProcess } from 'node:child_process';
+import { fork, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 // eslint-disable-next-line internal/transport -- inbound loopback listener only. All credentialed requests use guardedFetch.
@@ -19,8 +19,9 @@ import {
 import { guardedFetch } from '@rasta/testing';
 import { z } from 'zod';
 
-import { formatMoney, groupDigits, IRR, toPersianDigits } from '../src/lib/format';
+import { formatMoney, groupDigits, IRR, MINUS_SIGN, toPersianDigits } from '../src/lib/format';
 import { withContext } from '../src/lib/page-context';
+import { contextTagFor } from '../src/server/context-tag';
 import { tokenPerson } from '../src/server/realm-roles';
 import type { Transaction } from '../src/server/transactions';
 import {
@@ -43,7 +44,7 @@ import {
   type Purchase,
 } from './fixtures/credited-return';
 import { settlement, settlementPath, transactionPath } from './fixtures/settlement-return';
-import { isFixtureSession, signIn } from './fixtures/settlement-session';
+import { isFixtureSession, signIn, signInMember } from './fixtures/settlement-session';
 import { installLiveSession, type LiveSession } from './live-session';
 
 const recentOrder = 'ORD_01JE2ERETVRNS0000000000001';
@@ -198,6 +199,19 @@ async function history(session: LiveSession, paid: Purchase): Promise<PurchaseDe
     { body: { orderId: paid.orderId } },
   );
   return fixtureApi(session, `${purchase}?grantId=${grantId}`, purchaseDetail(identity, paid));
+}
+
+// Read the stored personal balance independently of both purchase detail
+// and the opt-in simulation. A fixture compensation must never spend points.
+async function persistedBalance(session: LiveSession): Promise<number> {
+  const { balance } = await fixtureApi(
+    session,
+    '/v1/rewards/me',
+    z.object({
+      balance: z.object({ ...owner(session), totalPoints: z.number().int().nonnegative() }),
+    }),
+  );
+  return balance.totalPoints;
 }
 
 test.describe('purchase detail contract', () => {
@@ -770,6 +784,8 @@ async function exerciseReturn({
     const posted = await history(buyer, paid);
     expect(posted.grants[0].id).toBe(paid.grantId);
     expect(posted.grossPoints).toBe(purchasePoints);
+    const storedPoints = await persistedBalance(buyer);
+    expect(storedPoints).toBe(posted.totalPoints);
     const { id, replayApplication } = await resolveFirst(buyer, supplier, paid, posted);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await noRefund(buyer, supplier, paid, id);
@@ -784,10 +800,12 @@ async function exerciseReturn({
           BigInt(refundMinor),
     ).toBe(true);
     expect(await history(buyer, paid)).toStrictEqual(posted);
+    expect(await persistedBalance(buyer)).toBe(storedPoints);
     await replayApplication();
     expect(isDeepStrictEqual(await wallets(), credited)).toBe(true);
     expect(verifySingleRefund(paid, id)).toEqual(applied);
     expect(await history(buyer, paid)).toStrictEqual(posted);
+    expect(await persistedBalance(buyer)).toBe(storedPoints);
     const fixture = await creditedFixture(page, buyer, supplier, paid, id);
     await lookup(page, buyer, orderId);
     await expectPurchaseDetail(page, paid, posted);
@@ -830,6 +848,7 @@ async function exerciseReturn({
     expect(replay).toStrictEqual(first);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await noRefund(buyer, supplier, paid, returnRequestId);
+    expect(await persistedBalance(buyer)).toBe(storedPoints);
     const stored = await fixtureApi(supplier, `/v1/return-shipments/${shipment.id}`, receipt);
     expect(stored).toEqual(first);
     await waitForReturnStatus(buyer, supplier, paid, returnRequestId, shipment.id, 'RECEIVED');
@@ -942,6 +961,53 @@ function mixedRead(path: string, buyer: boolean, linked: boolean): unknown {
   return undefined;
 }
 
+function startPortal(url: string, secret: string, statements = false): ChildProcess {
+  return fork(resolve(__dirname, 'fixtures/settlement-portal.mjs'), [], {
+    cwd: resolve(__dirname, '..'),
+    execArgv: [],
+    stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'],
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: 'production',
+      NEXT_TELEMETRY_DISABLED: '1',
+      WEB_COOKIE_SECURE: 'false',
+      WEB_REDIS_URL: 'redis://127.0.0.1:1',
+      WEB_SESSION_SECRET: secret,
+      OIDC_CLIENT_ID: 'rasta-web',
+      OIDC_ISSUER_URL: url,
+      API_GATEWAY_URL: url,
+      ...(statements && { WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE: 'true' }),
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId: 'settlement-fixture',
+        modules: [
+          'procurement',
+          'rfq',
+          'inventory',
+          'parts',
+          'return-shipments',
+          ...(statements ? ['rewards'] : []),
+        ],
+      }),
+    },
+  });
+}
+
+async function portalOrigin(portal: ChildProcess): Promise<string> {
+  const output = portal.stdio[3];
+  if (!(output instanceof Readable)) throw new Error('Missing fixture channel');
+  const channel = createInterface({ input: output });
+  const [origin] = await Promise.race([
+    once(channel, 'line'),
+    once(portal, 'exit').then(() => {
+      throw new Error('Fixture stopped during startup');
+    }),
+  ]);
+  channel.close();
+  if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))
+    throw new Error('Invalid portal origin');
+  return origin;
+}
+
 test('mixed reversals keep verified return coverage private on reopen and evidence replay', async ({
   page,
   browser,
@@ -977,38 +1043,8 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
     const address = api.address();
     if (!address || typeof address === 'string') throw new Error('Missing fixture address');
     const url = `http://127.0.0.1:${address.port}`;
-    portal = fork(resolve(__dirname, 'fixtures/settlement-portal.mjs'), [], {
-      cwd: resolve(__dirname, '..'),
-      execArgv: [],
-      stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'],
-      env: {
-        PATH: process.env.PATH,
-        NODE_ENV: 'production',
-        NEXT_TELEMETRY_DISABLED: '1',
-        WEB_COOKIE_SECURE: 'false',
-        WEB_REDIS_URL: 'redis://127.0.0.1:1',
-        WEB_SESSION_SECRET: secret,
-        OIDC_CLIENT_ID: 'rasta-web',
-        OIDC_ISSUER_URL: url,
-        API_GATEWAY_URL: url,
-        RASTA_PROVINCE_PROFILE: JSON.stringify({
-          provinceId: 'settlement-fixture',
-          modules: ['procurement', 'rfq', 'inventory', 'parts', 'return-shipments'],
-        }),
-      },
-    });
-    const output = portal.stdio[3];
-    if (!(output instanceof Readable)) throw new Error('Missing fixture channel');
-    const channel = createInterface({ input: output });
-    const [origin] = await Promise.race([
-      once(channel, 'line'),
-      once(portal, 'exit').then(() => {
-        throw new Error('Fixture stopped during startup');
-      }),
-    ]);
-    channel.close();
-    if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))
-      throw new Error('Invalid portal origin');
+    portal = startPortal(url, secret);
+    const origin = await portalOrigin(portal);
     await signIn(page.context(), origin, secret, BUYER);
     await signIn(other, origin, secret, fixtureSupplier);
     const supplier = await other.newPage();
@@ -1044,6 +1080,101 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
     if (portal?.connected) portal.disconnect();
     api.close();
     api.closeAllConnections();
+    await other.close();
+  }
+});
+
+const memberSchema = z.object({
+  organizationId: z.string().min(1),
+  accessToken: z.string().min(1),
+});
+const statementFrame = z.object({
+  phase: z.string(),
+  url: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/),
+  members: z.tuple([memberSchema, memberSchema]),
+  userId: z.string().min(1),
+  orderId: prefixedIdSchema(ID_PREFIXES.order),
+});
+
+test('authenticated purchase statement isolates partial and full reversal replay', async ({
+  page,
+  browser,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Single isolated app fixture');
+  test.setTimeout(110_000);
+  const secret = randomBytes(32).toString('hex');
+  const other = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
+  const stranger = await other.newPage();
+  // Reuse the economic app's test-only adapters and verifier. Neither the
+  // portal nor the browser gets an endpoint for applying reversal events.
+  const app = spawn(
+    process.execPath,
+    [
+      'node_modules/jest/bin/jest.js',
+      '--runInBand',
+      '--runTestsByPath',
+      'test/province-purchase-flow.int-spec.ts',
+      '--testNamePattern',
+      'isolates purchase statements across partial and full reversal replay',
+    ],
+    {
+      cwd: resolve(__dirname, '../../../services/economic-service'),
+      env: { PATH: process.env.PATH, NODE_ENV: 'test', RASTA_STATEMENT_PORTAL_TEST: 'true' },
+      stdio: ['pipe', 'ignore', 'inherit', 'pipe'],
+    },
+  );
+  const exit = once(app, 'exit');
+  let portal: ChildProcess | undefined;
+  try {
+    const stream = app.stdio[3];
+    if (!(stream instanceof Readable) || !app.stdin) throw new Error('Missing app fixture channel');
+    const frames = createInterface({ input: stream })[Symbol.asyncIterator]();
+    let origin = '';
+    for (const phase of ['posted', 'partial', 'partial-replay', 'full', 'full-replay']) {
+      const frame = await frames.next();
+      if (frame.done) throw new Error('App fixture stopped before ' + phase);
+      const parsed = statementFrame.safeParse(JSON.parse(frame.value));
+      if (!parsed.success || parsed.data.phase !== phase)
+        throw new Error('Unexpected app fixture frame');
+      const { url, members, userId, orderId } = parsed.data;
+      if (!portal) {
+        expect(members[0].organizationId).not.toBe(members[1].organizationId);
+        portal = startPortal(url, secret, true);
+        origin = await portalOrigin(portal);
+        await signInMember(page.context(), origin, secret, { ...members[0], subject: userId });
+        await signInMember(other, origin, secret, { ...members[1], subject: userId });
+      }
+      for (const [target, member] of [
+        [page, members[0]],
+        [stranger, members[1]],
+      ] as const) {
+        const tag = contextTagFor(secret, member.organizationId);
+        await target.goto(origin + withContext(tag, '/rewards?history=purchases'));
+        await expect(target.locator('html')).toHaveAttribute('dir', 'rtl');
+        await target.locator('#orderId').fill(orderId);
+        await target.getByRole('button', { name: 'صورت‌حساب امتیاز آزمایشی', exact: true }).click();
+        const statement = target
+          .getByRole('status')
+          .filter({ hasText: 'صورت‌حساب امتیاز آزمایشی این سفارش' });
+        if (target === page) {
+          await expect(statement.locator('dd')).toHaveText(
+            phase.startsWith('full') ? ['۵', MINUS_SIGN + '۵', '۰'] : ['۵', '۰', '۵'],
+          );
+        } else {
+          await expect(
+            target.getByText('برای این شناسه در خریدهای شما صورت‌حساب آزمایشی پیدا نشد.'),
+          ).toBeVisible();
+          await expect(statement).toHaveCount(0);
+        }
+      }
+      app.stdin.write(phase + '\n');
+    }
+    app.stdin.end();
+    expect((await exit)[0]).toBe(0);
+  } finally {
+    if (portal?.connected) portal.disconnect();
+    if (app.exitCode === null) app.kill();
     await other.close();
   }
 });
