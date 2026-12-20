@@ -1,7 +1,11 @@
 import { z } from 'zod';
 
-import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
-import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
+import {
+  PRODUCT_ID_PATTERN,
+  STOCK_ITEM_ID_PATTERN,
+  SYSTEM_MOVEMENT_ACTOR,
+} from '@/lib/inventory-commands';
+import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
 import {
@@ -40,8 +44,8 @@ export type { ReadResult };
  *
  * On hand, reserved and available are JSON integers in the API
  * (`z.number().int()`), bounded by what the service stores. They are validated
- * as whole, non-negative numbers within that bound and are never computed on
- * here: `available` is the service's figure, not on hand minus reserved.
+ * as whole, non-negative numbers within that bound. The picking preview sums
+ * only the service's available figures across distinct warehouses.
  */
 
 const quantity = z.number().int().min(0).max(MAX_STOCK_QUANTITY);
@@ -374,6 +378,83 @@ export function fetchStock(
       )
     );
   });
+}
+
+// The product-only filter covers all warehouses of the pinned organization.
+// Never apply the list screen's pagination defaults to a stock total.
+const pickingStockItem = stockItemSchema
+  .extend({
+    id: z.string().regex(STOCK_ITEM_ID_PATTERN),
+    warehouseId: z.string().refine(isWarehouseId),
+  })
+  .refine((item) => item.availableQuantity === item.onHandQuantity - item.reservedQuantity);
+const pickingStockPage = stockPageSchema.extend({
+  items: z
+    .array(pickingStockItem)
+    .min(1)
+    .max(STOCK_PER_PAGE)
+    .refine(
+      (items) =>
+        new Set(items.map((item) => item.warehouseId)).size === items.length &&
+        new Set(items.map((item) => item.id)).size === items.length,
+    ),
+  hasMore: z.literal(false),
+  nextCursor: z.null(),
+});
+const PICKING_READ_BATCH = 4;
+const PICKING_PRODUCT_LIMIT = 20;
+
+/** Bound gateway work independently of the number of lines. Omitted products are unknown. */
+export async function readPickingStock(
+  session: WebSession,
+  productIds: readonly string[],
+): Promise<ReadonlyMap<string, number>> {
+  const pinned = { ...session };
+  const ids = [...new Set(productIds)]
+    .filter((id) => PRODUCT_ID_PATTERN.test(id))
+    .slice(0, PICKING_PRODUCT_LIMIT);
+  const totals = new Map<string, number>();
+  for (let i = 0; i < ids.length; i += PICKING_READ_BATCH) {
+    const batch = await Promise.all(
+      ids.slice(i, i + PICKING_READ_BATCH).map(async (productId) => {
+        const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), productId });
+        const result = await read(
+          'warehouse',
+          pinned,
+          `/v1/stock?${search.toString()}`,
+          pickingStockPage,
+          (body, tenant) => {
+            const page = stockPageIdentity.safeParse(body);
+            return (
+              page.success &&
+              page.data.items.every(
+                (item) => item.organizationId === tenant && item.productId === productId,
+              )
+            );
+          },
+        ).catch(() => null);
+        return { productId, result };
+      }),
+    );
+    for (const { productId, result } of batch) {
+      // Discard all balances on loss of access, even those read in an earlier batch.
+      if (
+        !result ||
+        result.kind === 'FORBIDDEN' ||
+        result.kind === 'NOT_FOUND' ||
+        (result.kind === 'UNAVAILABLE' && result.status === 401)
+      )
+        return new Map();
+      if (result.kind !== 'OK') continue;
+      const { items } = result.data;
+      totals.set(
+        productId,
+        items.reduce((sum, item) => sum + item.availableQuantity, 0),
+      );
+    }
+    if (batch.every(({ result }) => result?.kind === 'UNAVAILABLE')) break;
+  }
+  return totals;
 }
 
 /** The ledger of one warehouse, newest first (`GET /v1/stock/movements`). */

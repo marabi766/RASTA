@@ -824,8 +824,134 @@ describe('the list', () => {
       jest.mocked(currentSession).mockReset();
     });
 
-    it('links distinct picks to one product balance only for the current warehouse reader', () => {
-      const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+    const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+    const balance = {
+      id: 'SKI_01HZZZZZZZZZZZZZZZZZZZZZZZ',
+      warehouseId: 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZZ',
+      organizationId: supplier.organizationId,
+      productId,
+      onHandQuantity: 10,
+      reservedQuantity: 3,
+      availableQuantity: 7,
+      updatedAt: ORDER.createdAt,
+    };
+    const complete = { items: [balance], hasMore: false, nextCursor: null };
+    const unknownStock = 'موجودی و کسری نامشخص است';
+    function pickOrder(id: string, quantity: number): Order {
+      const line = ORDER.lines[0];
+      const total = (BigInt(line.unitPriceMinor) * BigInt(quantity)).toString();
+      return {
+        ...ORDER,
+        id,
+        status: 'CONFIRMED',
+        fulfilledAt: null,
+        availableActions: ['FULFILL'],
+        lines: [{ ...line, productId, quantity, lineTotalMinor: total }],
+        totalAmountMinor: total,
+      };
+    }
+    const picks = {
+      query: { context: pageContext(supplier), role: 'SUPPLIER' },
+      demoMode: 'UNKNOWN',
+      result: page([
+        pickOrder('ORD_1', 4),
+        pickOrder('ORD_2', 5),
+        { ...pickOrder('ORD_BLOCKED', 8), availableActions: [] },
+        { ...pickOrder('ORD_SENT', 10), status: 'AWAITING_RECEIPT_CONFIRMATION' },
+      ]),
+    } as const;
+
+    it('compares 4 + 5 confirmed units with 7 available in one tenant read without reserving', async () => {
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' });
+      render(await ordersView(picks, supplier));
+      const summary = screen.getByText(pickingTitle).closest('details')!;
+      expect(summary).toHaveTextContent('نیاز کل محصول: ۹');
+      expect(summary).toHaveTextContent('موجودی قابل استفاده: ۷');
+      expect(summary).toHaveTextContent('کسری: ۲');
+      expect(summary).toHaveTextContent('موجودی را رزرو نمی‌کند');
+      expect(summary.querySelector('form')).toBeNull();
+      expect(summary).not.toHaveTextContent(balance.warehouseId);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const [request] = gateway.mock.calls[0]!;
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(request.credential).toMatchObject({ organizationId: supplier.organizationId });
+      expect(request.path).toBe(`/v1/stock?limit=20&productId=${productId}`);
+    });
+
+    it('sums distinct warehouses and distinguishes verified zero from missing stock', async () => {
+      const empty = { ...balance, onHandQuantity: 3, availableQuantity: 0 };
+      const another = {
+        ...balance,
+        id: balance.id.replace(/Z$/, 'A'),
+        warehouseId: balance.warehouseId.replace(/Z$/, 'A'),
+        onHandQuantity: 4,
+        availableQuantity: 1,
+      };
+      gateway
+        .mockResolvedValueOnce({
+          data: { ...complete, items: [balance, another] },
+          correlationId: 'two',
+        })
+        .mockResolvedValueOnce({ data: { ...complete, items: [empty] }, correlationId: 'zero' });
+      const { rerender } = render(await ordersView(picks, supplier));
+      expect(screen.getByText('موجودی قابل استفاده: ۸')).toBeInTheDocument();
+      expect(screen.getByText('کسری: ۱')).toBeInTheDocument();
+      rerender(await ordersView(picks, supplier));
+      expect(screen.getByText('موجودی قابل استفاده: ۰')).toBeInTheDocument();
+      expect(screen.getByText('کسری: ۹')).toBeInTheDocument();
+    });
+
+    it('skips stock for a buyer view or a foreign supplier order even under the same page context', async () => {
+      await ordersView({ ...picks, query: { ...picks.query, role: 'BUYER' } }, supplier);
+      await ordersView(
+        {
+          ...picks,
+          result: page([{ ...pickOrder('ORD_OTHER', 1), supplierOrganizationId: 'ORG_OTHER' }]),
+        },
+        supplier,
+      );
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['empty', { ...complete, items: [] }],
+      ['missing pagination', { items: [balance] }],
+      ['truncated', { ...complete, hasMore: true }],
+      ['cursor remains', { ...complete, nextCursor: balance.id }],
+      [
+        'duplicate warehouse',
+        { ...complete, items: [balance, { ...balance, id: balance.id.replace(/Z$/, 'A') }] },
+      ],
+      ['other organization', { ...complete, items: [{ ...balance, organizationId: 'ORG_OTHER' }] }],
+      [
+        'other product',
+        { ...complete, items: [{ ...balance, productId: productId.replace(/Z$/, 'A') }] },
+      ],
+      ['inconsistent quantities', { ...complete, items: [{ ...balance, availableQuantity: 10 }] }],
+    ])('leaves %s stock unknown', async (_reason, data) => {
+      gateway.mockResolvedValueOnce({ data, correlationId: 'picking-test' });
+      render(await ordersView(picks, supplier));
+      const summary = screen.getByText(pickingTitle).closest('details')!;
+      expect(summary).toHaveTextContent(unknownStock);
+      expect(summary).not.toHaveTextContent(/موجودی قابل استفاده:|کسری:/);
+    });
+
+    it('discards the entire preview when a second product read is denied', async () => {
+      gateway
+        .mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' })
+        .mockRejectedValueOnce(new GatewayRequestError(403, 'denied'));
+      const second = pickOrder('ORD_2', 5);
+      second.lines[0].productId = productId.replace(/Z$/, 'A');
+      render(
+        await ordersView({ ...picks, result: page([pickOrder('ORD_1', 4), second]) }, supplier),
+      );
+      expect(gateway).toHaveBeenCalledTimes(2);
+      expect(screen.getAllByText(unknownStock)).toHaveLength(2);
+      expect(screen.queryByText(/موجودی قابل استفاده:/)).toBeNull();
+    });
+
+    it('links distinct picks to one product balance only for the current warehouse reader', async () => {
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' });
       const first = { ...ORDER.lines[0], productId };
       const props = {
         result: page([
@@ -840,13 +966,15 @@ describe('the list', () => {
         query: { context: pageContext(supplier), role: 'SUPPLIER' },
         demoMode: 'UNKNOWN',
       } as const;
-      const { rerender } = render(ordersView(props, supplier));
+      const { rerender } = render(await ordersView(props, supplier));
       const toggle = screen.getByText('جمع اقلام برای ارسال در این صفحه', { selector: 'summary' });
       fireEvent.click(toggle);
       const groups = within(toggle.closest('details')!).getAllByRole('listitem');
       expect(groups).toHaveLength(2);
       expect(groups[0]).toHaveTextContent('تعداد کل: ۲');
       expect(groups[1]).toHaveTextContent('تعداد کل: ۳');
+      expect(screen.getAllByText('نیاز کل محصول: ۵')).toHaveLength(1);
+      expect(screen.getAllByText('کسری: ۰')).toHaveLength(1);
       const name = 'بررسی موجودی محصول در انبار';
       for (const group of groups) {
         expect(within(group).getByRole('link', { name })).toHaveAttribute(
@@ -857,7 +985,7 @@ describe('the list', () => {
 
       for (const roles of [['ORGANIZATION_ADMIN'], ['SUPPLIER', 'AUDITOR'], ['OPERATOR']]) {
         rerender(
-          ordersView(props, {
+          await ordersView(props, {
             ...supplier,
             accessToken: actingAccessToken(supplier.organizationId, roles),
           }),
@@ -865,7 +993,7 @@ describe('the list', () => {
         expect(screen.queryByText(name)).toBeNull();
       }
       rerender(
-        ordersView(props, {
+        await ordersView(props, {
           ...supplier,
           organizationId: 'ORG_OTHER',
           accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
@@ -873,8 +1001,10 @@ describe('the list', () => {
       );
       expect(screen.queryByText(name)).toBeNull();
       jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
-      rerender(ordersView(props, supplier));
+      rerender(await ordersView(props, supplier));
       expect(screen.queryByText(name)).toBeNull();
+      expect(screen.getByText(unknownStock)).toBeInTheDocument();
+      expect(gateway).toHaveBeenCalledTimes(1);
     });
 
     async function followLookup(session: WebSession, role: 'BUYER' | 'SUPPLIER'): Promise<void> {
