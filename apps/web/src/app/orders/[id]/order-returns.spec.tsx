@@ -1,8 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { isValidElement, type ReactNode } from 'react';
 
+import SettlementPage from '@/app/settlements/[id]/page';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { ReturnRequest } from '@/server/returns';
 import { credentialHeaders } from '@/server/session-organization';
@@ -19,6 +21,13 @@ import {
 } from '@/test/return-fixtures';
 import { OrderReturns } from './OrderReturns';
 
+jest.mock('next/navigation', () => ({
+  redirect: jest.fn(() => {
+    throw new Error('NEXT_REDIRECT');
+  }),
+}));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
@@ -40,7 +49,7 @@ jest.mock('@/server/env', () => ({
 
 const order = {
   ...COMPLETED_ORDER,
-  economicTransactionId: 'TXN_PRIVATE',
+  economicTransactionId: 'TXN-1',
   economicSettlementId: 'STL_' + 'B'.repeat(26),
 };
 const resolvedAt = '2026-10-12T08:00:00.000Z';
@@ -83,15 +92,31 @@ function reversal(request: ReturnRequest, grossMinor: string) {
 const gateway = jest.mocked(callGateway);
 const evidence = new Map<string, unknown>();
 const orderPath = `/v1/orders/${order.id}`;
+const settlementPath = `/v1/settlements/${order.economicSettlementId}`;
+const transactionPath = `/v1/transactions/${order.economicTransactionId}`;
+const creditLink = 'مشاهدهٔ اعتبار در تسویه';
 const shipmentPath = (id: string): string => `/v1/return-shipments?returnRequestId=${id}&limit=50`;
-const reversalPath = (id: string): string =>
-  `/v1/settlements/${order.economicSettlementId}/returns/${id}`;
+const reversalPath = (id: string): string => `${settlementPath}/returns/${id}`;
 
 beforeEach(() => {
   jest.mocked(provincePageEnabled).mockReturnValue(true);
   evidence.clear();
   evidence.set(orderPath, order);
+  evidence.set(settlementPath, {
+    id: order.economicSettlementId,
+    transactionId: order.economicTransactionId,
+    journalId: 'JRN-1',
+    payerOrganizationId: BUYER,
+    payeeOrganizationId: SUPPLIER,
+    currency: 'IRR',
+    grossAmountMinor: order.totalAmountMinor,
+    commissionAmountMinor: '0',
+    netAmountMinor: order.totalAmountMinor,
+    settledAt: '2026-10-03T09:00:00.000Z',
+  });
+  evidence.set(transactionPath, new GatewayRequestError(403, 'private-reason'));
   for (const request of [first, second]) {
+    evidence.set(`/v1/returns/${request.id}`, request);
     evidence.set(shipmentPath(request.id), { items: [shipment(request)], nextCursor: null });
     evidence.set(reversalPath(request.id), reversal(request, request === first ? '150' : '50'));
   }
@@ -142,10 +167,15 @@ async function visit({
   );
   const { container } = render(panel);
   for (const contents of [serialized, container.innerHTML]) {
-    expect(contents).not.toMatch(
+    expect(contents.replaceAll(`/settlements/${order.economicSettlementId}?`, '')).not.toMatch(
       /STL_|TXN_|RSP_|private-reason|grossMinor|receivedValueMinor|inspectionNote/,
     );
+    expect(contents).not.toContain(order.economicTransactionId);
   }
+  expectReads(token, organizationId);
+}
+
+function expectReads(token: string, organizationId: string): void {
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
@@ -166,6 +196,7 @@ function rowFor(request: ReturnRequest): HTMLElement {
 }
 
 function expectHidden(): void {
+  expect(document.querySelector('a[href^="/settlements/"]')).toBeNull();
   expect(screen.queryByText(/مجموع اعتبار|ریال/)).not.toBeInTheDocument();
   expect(screen.getByRole('list', { name: 'درخواست‌های بازگشت این سفارش' })).toBeVisible();
 }
@@ -179,8 +210,118 @@ it('shows verified 150 + 50 IRR once in the buyer wallet with the simulation not
   expect(rowFor(first)).toHaveTextContent('مبلغ اعتبار ۱۵۰ ریال');
   expect(rowFor(second)).toHaveTextContent('مبلغ اعتبار ۵۰ ریال');
   expect(rowFor(REQUESTED)).not.toHaveTextContent(/بازپرداخت|ریال/);
-  expect(screen.getAllByRole('link')).toHaveLength(3);
+  expect(screen.getAllByRole('link', { name: creditLink })).toHaveLength(2);
+  expect(screen.getAllByRole('link')).toHaveLength(5);
   expect(gateway).toHaveBeenCalledTimes(5);
+});
+
+function destination(request: ReturnRequest): Record<string, string> {
+  const link = within(rowFor(request)).getByRole<HTMLAnchorElement>('link', { name: creditLink });
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const url = new URL(link.href);
+  expect(url.pathname).toBe(`/settlements/${order.economicSettlementId}`);
+  expect(url.hash).toBe('#return-refund');
+  expect([...url.searchParams.keys()].sort()).toEqual(['ctx', 'lookup', 'returnId']);
+  const query = Object.fromEntries(url.searchParams);
+  expect(query.returnId).toBe(request.id);
+  const body = query.lookup?.split('.')[0] ?? '';
+  expect(JSON.parse(Buffer.from(body, 'base64url').toString())).toEqual({
+    exp: expect.any(Number),
+    returnId: request.id,
+  });
+  return query;
+}
+
+function follow(
+  query: Record<string, string | string[] | undefined>,
+  id = order.economicSettlementId,
+): Promise<React.JSX.Element> {
+  return SettlementPage({ params: Promise.resolve({ id }), searchParams: Promise.resolve(query) });
+}
+
+it('rechecks each applied return on the same settlement and shows only its own credit', async () => {
+  await visit();
+  const cases = [
+    [destination(first), first, '۱۵۰ ریال', second, '۵۰ ریال'],
+    [destination(second), second, '۵۰ ریال', first, '۱۵۰ ریال'],
+  ] as const;
+  cleanup();
+  for (const [query, request, amount, other, otherAmount] of cases) {
+    gateway.mockClear();
+    const view = render(await follow(query));
+    expect(screen.getByRole('textbox', { name: 'شناسهٔ درخواست بازگشت' })).toHaveValue(request.id);
+    expect(screen.getByText(request.id)).toBeVisible();
+    expect(screen.getByText(amount)).toBeVisible();
+    expect(screen.queryByText(otherAmount)).toBeNull();
+    expect(view.container.innerHTML).not.toContain(other.id);
+    expect(view.container.innerHTML).not.toContain('private-reason');
+    expect(gateway.mock.calls.map(([read]) => read.path)).toEqual([
+      settlementPath,
+      transactionPath,
+      `/v1/returns/${request.id}`,
+      orderPath,
+      shipmentPath(request.id),
+      reversalPath(request.id),
+    ]);
+    expectReads(accessToken(BUYER, ['ORGANIZATION_ADMIN']), BUYER);
+    view.unmount();
+  }
+});
+
+it('withholds stale credit when the reversal no longer confirms the linked return', async () => {
+  await visit();
+  const query = destination(first);
+  cleanup();
+  evidence.set(reversalPath(first.id), reversal(second, '50'));
+  render(await follow(query));
+  expect(screen.getByText(/وضعیت بازپرداخت برای این تسویه قابل تأیید نیست/)).toBeVisible();
+  expect(screen.queryByText('۱۵۰ ریال')).toBeNull();
+  expect(screen.queryByText('۵۰ ریال')).toBeNull();
+  expect(document.querySelector('a[href^="/returns/"]')).toBeNull();
+  expectReads(accessToken(BUYER, ['ORGANIZATION_ADMIN']), BUYER);
+});
+
+it('drops the entire lookup on a bare settlement URL without organization context', async () => {
+  await visit();
+  const query = destination(first);
+  cleanup();
+  gateway.mockClear();
+  const view = render(await follow({ ...query, ctx: undefined }));
+  expect(screen.getByRole('textbox', { name: 'شناسهٔ درخواست بازگشت' })).toHaveValue('');
+  expect(view.container.innerHTML).not.toContain(first.id);
+  expect(screen.queryByText('۱۵۰ ریال')).toBeNull();
+  expect(gateway.mock.calls.map(([read]) => read.path)).toEqual([settlementPath, transactionPath]);
+  expectReads(accessToken(BUYER, ['ORGANIZATION_ADMIN']), BUYER);
+});
+
+it('rejects retargeting or switching organizations before any settlement reads', async () => {
+  await visit();
+  const query = destination(first);
+  cleanup();
+  gateway.mockClear();
+  for (const change of [
+    { returnId: second.id },
+    { returnId: [first.id, second.id] },
+    { returnId: undefined },
+    { lookup: `${query.lookup}x` },
+    { lookup: undefined },
+    { ctx: 'invalid' },
+  ]) {
+    await expect(follow({ ...query, ...change })).rejects.toThrow('NEXT_REDIRECT');
+  }
+  await expect(follow(query, 'STL_' + 'C'.repeat(26))).rejects.toThrow('NEXT_REDIRECT');
+  const buyer = await currentSession();
+  if (!buyer) throw new Error('Missing buyer');
+  const supplier = {
+    ...buyer,
+    organizationId: SUPPLIER,
+    accessToken: accessToken(SUPPLIER, ['ORGANIZATION_ADMIN']),
+  };
+  jest.mocked(currentSession).mockResolvedValue(supplier);
+  await expect(follow(query)).rejects.toThrow('NEXT_REDIRECT');
+  await expect(follow({ ...query, ctx: pageContext(supplier) })).rejects.toThrow('NEXT_REDIRECT');
+  expect(gateway).not.toHaveBeenCalled();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
 it('matches mixed outcomes by request with one pair of reads per distinct return', async () => {
@@ -200,6 +341,7 @@ it('matches mixed outcomes by request with one pair of reads per distinct return
   );
   expect(rowFor(second)).toHaveTextContent('بازپرداخت در انتظار تصمیم است.');
   expect(rowFor(third)).toHaveTextContent('بازپرداخت رد شده است.');
+  expect(screen.getAllByRole('link', { name: creditLink })).toHaveLength(1);
   for (const request of [second, third]) expect(rowFor(request)).not.toHaveTextContent('ریال');
   expect(screen.getAllByRole('listitem')).toHaveLength(3);
   expect(gateway).toHaveBeenCalledTimes(7);
@@ -212,6 +354,7 @@ it('distinguishes an unlinked return from a rejection', async () => {
   });
   await visit();
   expect(rowFor(second)).toHaveTextContent('پروندهٔ بازپرداختی ثبت نشده است.');
+  expect(within(rowFor(second)).queryByRole('link', { name: creditLink })).toBeNull();
   expect(rowFor(second)).not.toHaveTextContent('ریال');
   expect(screen.getByText(/مجموع اعتبار/)).toHaveTextContent('۱۵۰ ریال');
 });

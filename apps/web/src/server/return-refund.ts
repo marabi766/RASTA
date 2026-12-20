@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { isReturnStatus, RETURN_DISPOSITIONS } from '@/lib/return-fields';
 import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
+import { webServerEnv } from './env';
 import { fetchReturnOrder, type ReturnOrder } from './orders';
+import { pageHref } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
 import {
   assessShipments,
@@ -16,6 +18,7 @@ import {
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { fetchReturnReversal, type ReturnReversal } from './settlements';
+import { signPayload } from './signed-payload';
 
 type Outcome = ReturnReversal['outcome'];
 export type ReturnRefund =
@@ -183,9 +186,30 @@ function resolvedReturns(
   return resolved;
 }
 
+export function settlementReturnPurpose(settlementId: string): string {
+  return `settlement-return/${settlementId}`;
+}
+
+function settlementReturnHref(session: WebSession, settlementId: string, returnId: string): string {
+  const lookup = signPayload(
+    session,
+    settlementReturnPurpose(settlementId),
+    { returnId },
+    webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+  );
+  return pageHref(session, `/settlements/${encodeURIComponent(settlementId)}#return-refund`, {
+    returnId,
+    lookup,
+  });
+}
+
+export type OrderReturnOutcome =
+  | Exclude<Outcome, { status: 'APPLIED' }>
+  | (Extract<Outcome, { status: 'APPLIED' }> & { readonly settlementHref: string });
+
 export interface OrderReturnCredit {
   readonly totalMinor: string | null;
-  readonly byRequest: ReadonlyMap<string, Outcome>;
+  readonly byRequest: ReadonlyMap<string, OrderReturnOutcome>;
 }
 
 /** Publish rows and sum together only after verifying the entire order. */
@@ -233,7 +257,8 @@ export async function readOrderReturnCredit(
     }
   }
 
-  const byRequest = new Map<string, Outcome>();
+  const settlementId = order.economicSettlementId;
+  const byRequest = new Map<string, OrderReturnOutcome>();
   let total = 0n;
   for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
     const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
@@ -250,9 +275,13 @@ export async function readOrderReturnCredit(
         );
         if (!refund || refund.status === 'UNVERIFIED') return null;
         // Keep the received-value ceiling private to the detail view.
-        const outcome: Outcome =
+        const outcome: OrderReturnOutcome =
           refund.status === 'APPLIED'
-            ? { status: refund.status, grossMinor: refund.grossMinor }
+            ? {
+                status: refund.status,
+                grossMinor: refund.grossMinor,
+                settlementHref: settlementReturnHref(session, settlementId, request.id),
+              }
             : { status: refund.status };
         return { id: request.id, outcome };
       }),

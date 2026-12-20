@@ -7,7 +7,11 @@ import { webServerEnv } from '@/server/env';
 import { fetchReturnOrder } from '@/server/orders';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
-import { readReturnRefund, type ReturnRefund } from '@/server/return-refund';
+import {
+  readReturnRefund,
+  settlementReturnPurpose,
+  type ReturnRefund,
+} from '@/server/return-refund';
 import {
   RETURN_ORDER_ID_PATTERN,
   assessShipments,
@@ -29,6 +33,8 @@ import { RETURN_ID_PATTERN, SettlementDetailScreen } from '../SettlementDetailSc
 export const dynamic = 'force-dynamic';
 
 const returnIdSchema = z.string().regex(RETURN_ID_PATTERN);
+// The manual form signs an empty payload. An order link pins the exact selection.
+const lookupSchema = z.object({ returnId: returnIdSchema.optional() });
 const unavailable = { status: 'UNVERIFIED' } as const;
 
 // Partial and full reversals retain the original posting and its split.
@@ -108,14 +114,15 @@ export default async function SettlementPage({
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/settlements/${id}`)}`);
 
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  if (kind === 'rejected') redirect('/settlements');
+
   // The context tag is shared across logins in one organization.
-  const purpose = `settlement-return/${id}`;
+  const purpose = settlementReturnPurpose(id);
   const submitted = query.lookup !== undefined || query.returnId !== undefined;
-  if (
-    kind === 'rejected' ||
-    (submitted && !verifyPayload(session, purpose, query.lookup, z.object({})))
-  ) {
-    redirect('/settlements');
+  if (submitted) {
+    const stamp = verifyPayload(session, purpose, query.lookup, lookupSchema);
+    if (!stamp || (stamp.returnId !== undefined && stamp.returnId !== query.returnId))
+      redirect('/settlements');
   }
 
   const result = await fetchSettlement(session, id);

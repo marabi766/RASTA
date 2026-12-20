@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 
-import { Alert, Identifier, StatusBadge } from '@/ui';
+import { Alert, ButtonLink, Identifier, StatusBadge } from '@/ui';
 import { formatJalaliDateLong, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import {
   RETURN_ORDER_NOT_COMPLETED_NOTE,
@@ -12,9 +12,8 @@ import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { readOrderReturnCredit } from '@/server/return-refund';
+import { readOrderReturnCredit, type OrderReturnOutcome } from '@/server/return-refund';
 import type { OrderReturnRequests } from '@/server/returns';
-import type { ReturnReversal } from '@/server/settlements';
 
 import type { ReturnFormLine } from '@/app/returns/ReturnCommandForm';
 import { ReturnCommands, type OfferedReturnCommand } from '@/app/returns/ReturnCommands';
@@ -89,7 +88,7 @@ function RequestsState({
   return <p className="text-sm text-content-muted">برای این سفارش درخواست بازگشتی ثبت نشده است.</p>;
 }
 
-function refundLine(outcome?: ReturnReversal['outcome']): React.JSX.Element | null {
+function refundLine(outcome?: OrderReturnOutcome): React.JSX.Element | null {
   if (!outcome) return null;
   const messages = {
     UNLINKED: 'برای این بازگشت پروندهٔ بازپرداختی ثبت نشده است.',
@@ -101,7 +100,10 @@ function refundLine(outcome?: ReturnReversal['outcome']): React.JSX.Element | nu
       {outcome.status === 'APPLIED' ? (
         <>
           بازپرداخت نمایشی به کیف پول خریدار انجام شد. مبلغ اعتبار{' '}
-          <bdi>{formatMoney(outcome.grossMinor, IRR)}</bdi> است.
+          <bdi>{formatMoney(outcome.grossMinor, IRR)}</bdi> است.{' '}
+          <ButtonLink tone="quiet" href={outcome.settlementHref} referrerPolicy="no-referrer">
+            مشاهدهٔ اعتبار در تسویه
+          </ButtonLink>
         </>
       ) : (
         messages[outcome.status]
