@@ -105,11 +105,28 @@ async function render(query: Record<string, string> = {}): Promise<string> {
   return renderToStaticMarkup(shell.props.children);
 }
 
+const refundHeading = 'بازپرداخت‌های ناتمام این صفحه';
+
+function expectRefundCounts(html: string, provider: string, ledger: string, release: string): void {
+  expect(html).toContain(refundHeading);
+  expect(html).toContain('فقط مربوط به ردیف‌های همین صفحه است و کل سوابق کیف پول را پوشش نمی‌دهد');
+  const summary = html.split(refundHeading)[1]?.split('</dl>')[0] ?? '';
+  const counts = Array.from(
+    summary.matchAll(/<dt>([^<]+)<\/dt><dd[^>]*>([^<]+)<\/dd>/g),
+    ([, label, value]) => [label, value],
+  );
+  expect(counts).toEqual([
+    ['در انتظار نتیجهٔ قطعی از ارائه‌دهنده', provider],
+    ['در انتظار ثبت سند برگشت در دفتر کل', ledger],
+    ['در انتظار آزادسازی مبلغ مسدودشده', release],
+  ]);
+}
+
 it('refreshes the same simulated payment without claiming completion before the ledger reversal', async () => {
   const complete = 'بازپرداخت تکمیل شد';
   for (const [failureReason, label] of [
     ['REFUND_UNKNOWN', 'نتیجهٔ بازپرداخت هنوز مشخص نیست'],
-    ['REFUNDED_NOT_REVERSED', 'ثبت سند برگشت'],
+    ['REFUNDED_NOT_REVERSED', 'بازپرداخت تأیید شد، در انتظار ثبت سند برگشت'],
     [null, complete],
   ] as const) {
     items = [
@@ -155,6 +172,7 @@ it('pages from the last visible row and drops the stale cursor and rows on organ
   jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
   const rejected = await render(query);
   expect(rejected).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+  expect(rejected).not.toContain(refundHeading);
   expect(rejected).not.toContain('PAY-A');
   items = [{ ...payment, id: 'PAY-B', organizationId: 'ORG-B', walletId: 'WLT-B' }];
   const switched = await render(query);
@@ -248,6 +266,21 @@ function historySearches(): string[] {
     .map(({ url }) => url.search);
 }
 
+it('shows zero counts for completed refunds and ordinary payments, and no summary on an empty page', async () => {
+  items = [
+    payment,
+    { ...pending, id: 'PAY-OPEN' },
+    { ...payment, id: 'PAY-DONE', status: 'REFUNDED', refundedAt: createdAt },
+  ];
+  const html = await render();
+  expectRefundCounts(html, '۰', '۰', '۰');
+  expect(html).toContain('بازپرداخت تکمیل شد');
+  items = [];
+  const empty = await render();
+  expect(empty).toContain('درخواستی برای نمایش وجود ندارد');
+  expect(empty).not.toContain(refundHeading);
+});
+
 it('requests only open payments and unfinished refunds, then restores all history on clear', async () => {
   const open = [
     { ...pending, id: 'PAY-NEW' },
@@ -270,8 +303,14 @@ it('requests only open payments and unfinished refunds, then restores all histor
     });
   const ctx = pageContext(session());
   const all = await render();
+  expectRefundCounts(all, '۲', '۱', '۱');
+  expect(all).toContain('درخواست بازپرداخت در حال بررسی است');
+  expect(all).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+  expect(all).toContain('بازپرداخت تکمیل شد');
+  expect(all).not.toMatch(/PRIVATE_CODE|private-reference|CAPTURED_|REFUND_|REFUNDED/);
   expect(all).toContain(`href="/wallet?unresolved=true&amp;ctx=${ctx}#payment-history"`);
   const filtered = await render({ ctx, unresolved: 'true' });
+  expectRefundCounts(filtered, '۲', '۱', '۱');
   expect(filtered).toContain('href="/wallet#payment-history"');
   expect(filtered).toContain('نمایش همهٔ سوابق');
   for (const { id } of open) expect(filtered).toContain(id);
@@ -291,12 +330,17 @@ it('requests only open payments and unfinished refunds, then restores all histor
 it('keeps the filtered cursor on older pages and refresh, resetting it on newest or tenant switch', async () => {
   const ctx = pageContext(session());
   const query = { ctx, unresolved: 'true', paymentCursor: 'PAY-9' };
-  items = Array.from({ length: 11 }, (_, i) => ({ ...refund, id: `PAY-${i}` }));
+  items = [
+    ...Array.from({ length: 10 }, (_, i) => ({ ...refund, id: `PAY-${i}` })),
+    { ...refund, id: 'PAY-10', failureReason: 'REFUND_DECLINED_RELEASE_PENDING' },
+  ];
   const first = await render({ ctx, unresolved: 'true', cursor: 'TXN-OTHER' });
+  expectRefundCounts(first, '۱۰', '۰', '۰');
   expect(first).toContain(`unresolved=true&amp;paymentCursor=PAY-9&amp;ctx=${ctx}#payment-history`);
   expect(first).not.toContain('PAY-10');
   items = items.slice(-1);
   const older = await render(query);
+  expectRefundCounts(older, '۰', '۰', '۱');
   expect(older).toContain('PAY-10');
   expect(older).toContain('name="unresolved" value="true"');
   expect(older).toContain('name="paymentCursor" value="PAY-9"');
@@ -305,6 +349,7 @@ it('keeps the filtered cursor on older pages and refresh, resetting it on newest
   jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
   items = [{ ...payment, id: 'PAY-B', organizationId: 'ORG-B', walletId: 'WLT-B' }];
   const switched = await render(query);
+  expectRefundCounts(switched, '۰', '۰', '۰');
   expect(switched).toContain('PAY-B');
   expect(switched).not.toMatch(/PAY-9|PAY-10|name="unresolved"/);
   expect(historySearches()).toEqual([
@@ -332,6 +377,7 @@ it('restarts once within the same filter when the cursor leaves the list', async
   });
   expect(historySearches()).toEqual([`${filteredSearch}&cursor=PAY-OLD`, filteredSearch]);
   expect(html).toContain('صفحهٔ اول دوباره بارگذاری شد');
+  expectRefundCounts(html, '۱', '۰', '۰');
   expect(html).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
   expect(html).toContain('name="unresolved" value="true"');
   expect(html).not.toMatch(/PAY-OLD|paymentCursor|validation failed|cursor is not/);
