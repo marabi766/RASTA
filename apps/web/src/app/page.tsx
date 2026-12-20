@@ -12,6 +12,8 @@ import {
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
+import { tokenPerson } from '@/server/realm-roles';
+import { PURCHASE_HISTORY, rewardsEnabled } from '@/server/rewards';
 import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
@@ -48,11 +50,16 @@ const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SELLER_LOW_STOCK = 'seller-low-stock';
 const PUBLISHED_INVITATIONS = 'published-invitations';
+const PURCHASE_REWARDS = 'purchase-rewards';
+// Mirror the private rewardOwner check in server/rewards for link visibility only.
+const REWARD_READERS = new Set([
+  'SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER',
+]);
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
-  '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
+  PURCHASE_REWARDS, '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
 
@@ -78,6 +85,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
   [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
   [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
+  [PURCHASE_REWARDS]: 'مشاهدهٔ امتیازهای شما به تفکیک خرید در این سازمان',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
@@ -163,6 +171,18 @@ export default async function HomePage() {
     queues.set(PUBLISHED_INVITATIONS, {
       href: pageHref(session, AGGREGATIONS, { view: 'supplier', status: 'PUBLISHED' }),
       label: 'دعوت‌نامه‌های استعلام منتشرشده',
+    });
+  }
+  if (
+    actingOrganization &&
+    rewardsEnabled() &&
+    !roles.includes('AUDITOR') &&
+    roles.some(role => REWARD_READERS.has(role)) &&
+    tokenPerson(session.accessToken)?.actorId
+  ) {
+    queues.set(PURCHASE_REWARDS, {
+      href: pageHref(session, '/rewards#recent-grants', { history: PURCHASE_HISTORY }),
+      label: 'پاداش خریدهای تکمیل‌شده',
     });
   }
   // Filtered queues must not displace the full RFQ lists or other shortcuts.
