@@ -278,7 +278,7 @@ type ReviewProps = {
   source?: RenewalSource | undefined;
   renewalHref?: string | undefined;
   newSale: Quote | undefined;
-  salePolicies?: readonly ActivePolicy[] | undefined;
+  overlapCandidates?: readonly ActivePolicy[] | undefined;
   samples: Labels;
   requireSelection: boolean;
 };
@@ -1012,13 +1012,13 @@ function CurrentOfferComparison({
   );
 }
 
-function SalePolicyOverlaps({
+function PolicyOverlaps({
   period,
   policies,
   simulated,
 }: {
   period: Quote['window'];
-  policies: ReviewProps['salePolicies'];
+  policies: ReviewProps['overlapCandidates'];
   simulated: boolean;
 }): ReactElement | null {
   const start = Date.parse(period.validFrom);
@@ -1100,7 +1100,7 @@ function OfferTerms({
   source,
   quote,
   eligibleSamples,
-  salePolicies,
+  overlapCandidates,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
@@ -1109,7 +1109,7 @@ function OfferTerms({
   source: RenewalSource | undefined;
   quote: Quote | undefined;
   eligibleSamples: readonly (keyof Labels)[];
-  salePolicies: ReviewProps['salePolicies'];
+  overlapCandidates: ReviewProps['overlapCandidates'];
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
   const comparable =
@@ -1170,8 +1170,8 @@ function OfferTerms({
       {simulated && renewal && source && (
         <RenewalReceiptComparison source={source} receipt={state} />
       )}
-      {!renewal && (
-        <SalePolicyOverlaps period={state.window} policies={salePolicies} simulated={simulated} />
+      {(!renewal || !simulated) && (
+        <PolicyOverlaps period={state.window} policies={overlapCandidates} simulated={simulated} />
       )}
       {!shifted && available.length > 0 && (
         <>
@@ -1292,7 +1292,7 @@ type HistoryProps = {
   renewalHref?: string | undefined;
   samples: Labels;
   newSale?: Quote | undefined;
-  salePolicies?: ReviewProps['salePolicies'];
+  overlapCandidates?: ReviewProps['overlapCandidates'];
 };
 
 export function HistoryReceipt(props: HistoryProps): ReactElement | null {
@@ -1316,7 +1316,7 @@ function ReceiptHistory({
   source,
   samples,
   newSale,
-  salePolicies,
+  overlapCandidates,
   references,
 }: HistoryProps & { references: string[] }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
@@ -1423,7 +1423,7 @@ function ReceiptHistory({
                   renewalHref={renewalHref}
                   source={source}
                   quote={renewal ? undefined : newSale}
-                  salePolicies={salePolicies}
+                  overlapCandidates={overlapCandidates}
                 />
                 <ReceiptCeilings
                   renewal={renewal}
@@ -1560,7 +1560,7 @@ function OfferReview({
   renewalHref,
   source,
   newSale,
-  salePolicies,
+  overlapCandidates,
   samples,
   requireSelection,
   picked,
@@ -1802,7 +1802,7 @@ function OfferReview({
             source={reviewed || restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
             eligibleSamples={renewal ? choices : SAMPLES}
-            salePolicies={salePolicies}
+            overlapCandidates={overlapCandidates}
           />
         ) : null}
         {!pending && reopened && (
