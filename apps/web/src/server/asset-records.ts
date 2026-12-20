@@ -604,6 +604,7 @@ type ReviewedTerms = {
 export type InsuranceSimulationResult =
   | ReviewFailure
   | ({ kind: 'SIMULATED' } & ReviewedTerms)
+  | { kind: 'STATUS_TERMS_CHANGED'; confirmation: string }
   | { kind: 'UNVERIFIED'; confirmation: string }
   | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
 
@@ -721,8 +722,12 @@ export async function confirmInsuranceSimulation(
     offer.status !== 'AVAILABLE' ||
     (renewal && !ownershipBinding) ||
     termsDigest(quotes.data, sample, renewal) !== terms
-  )
-    return { kind: 'CHANGED' };
+  ) {
+    // A changed quote cannot establish the outcome of an earlier dispatch.
+    return operation === 'CONFIRM'
+      ? { kind: 'CHANGED' }
+      : { kind: 'STATUS_TERMS_CHANGED', confirmation: token };
+  }
 
   const reviewed = { sample, window: quotes.data.window, offer };
   const result = await writeThroughGateway(session, {

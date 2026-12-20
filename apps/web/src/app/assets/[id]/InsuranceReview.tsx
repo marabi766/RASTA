@@ -159,6 +159,8 @@ function RenewalComparison({
 
 function reviewMessage(state: InsuranceReviewState): string | null {
   switch (state.kind) {
+    case 'STATUS_TERMS_CHANGED':
+      return 'شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست. بعداً وضعیت همان درخواست را دوباره بررسی کنید.';
     case 'UNVERIFIED':
       return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
     case 'RETRY':
@@ -239,10 +241,11 @@ function OfferReview({
     choices.includes(state.sample) &&
     (!chooseOffer || state.sample === selected);
   const checking =
-    state.kind === 'UNVERIFIED' || (state.kind === 'RETRY' && !state.retryConfirmation);
+    state.kind === 'STATUS_TERMS_CHANGED' ||
+    state.kind === 'UNVERIFIED' ||
+    (state.kind === 'RETRY' && !state.retryConfirmation);
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
-  const confirmation =
-    (reviewed || state.kind === 'RETRY' || state.kind === 'UNVERIFIED') && state.confirmation;
+  const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
