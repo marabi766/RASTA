@@ -14,6 +14,7 @@ import {
   AppShell,
   ButtonLink,
   EmptyState,
+  ErrorState,
   Identifier,
   IsolatedText,
   NoAccessState,
@@ -67,6 +68,35 @@ import { QuotationForm } from './QuotationForm';
 export const dynamic = 'force-dynamic';
 const COMPARE_PRICES = 'compare';
 const COMPARE_ANSWERS = 'finalists';
+const RETRYABLE_READ_STATUSES = new Set([408, 429]);
+
+function RfqReadFailure({
+  failure,
+  description,
+  staleContext = false,
+}: {
+  failure: Extract<ReadResult<unknown>, { correlationId: string }>;
+  description: string;
+  staleContext?: boolean;
+}): React.JSX.Element {
+  // Refresh repeats the audited reads. Never offer it for a rejected context,
+  // a denied request or inconsistent data (including a still-sealed review).
+  if (
+    !staleContext &&
+    failure.kind === 'UNAVAILABLE' &&
+    (RETRYABLE_READ_STATUSES.has(failure.status) || (failure.status >= 500 && failure.status < 600))
+  ) {
+    return <ProcurementReadError description={description} correlationId={failure.correlationId} />;
+  }
+  return (
+    <ErrorState
+      className="wrap-anywhere"
+      description={description}
+      correlationId={failure.correlationId}
+    />
+  );
+}
+
 type ComparisonMode = typeof COMPARE_PRICES | typeof COMPARE_ANSWERS;
 const listStateSchema = z.object({
   status: z.enum(RFQ_STATES).optional(),
@@ -163,9 +193,10 @@ export default async function RfqPage(props: {
         ) : result.kind === 'NOT_FOUND' ? (
           <EmptyState title="استعلام یافت نشد" description="استعلام در دسترس نیست یا وجود ندارد." />
         ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
-          <ProcurementReadError
-            description="استعلام خوانده نشد. دوباره تلاش کنید."
-            correlationId={result.correlationId}
+          <RfqReadFailure
+            description="استعلام خوانده نشد."
+            failure={result}
+            staleContext={contextKind === 'rejected'}
           />
         ) : (
           <>
@@ -576,12 +607,7 @@ async function evaluationView({
 }): Promise<React.JSX.Element> {
   const result = await fetchBuyerEvaluation(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
-    return (
-      <ProcurementReadError
-        description="مشاهده ارزیابی ممکن نشد. صفحه را تازه کنید."
-        correlationId={result.correlationId}
-      />
-    );
+    return <RfqReadFailure description="مشاهده ارزیابی ممکن نشد." failure={result} />;
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
@@ -683,10 +709,7 @@ async function evaluationView({
           {quotation && quotation.kind !== 'OK' && (
             <div id="rfq-ranked-quotation">
               {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
-                <ProcurementReadError
-                  description="خواندن جزئیات پیشنهاد ممکن نشد. دوباره تلاش کنید."
-                  correlationId={quotation.correlationId}
-                />
+                <RfqReadFailure description="خواندن جزئیات پیشنهاد ممکن نشد." failure={quotation} />
               ) : (
                 <Alert tone="warning">جزئیات این پیشنهاد در دسترس نیست.</Alert>
               )}

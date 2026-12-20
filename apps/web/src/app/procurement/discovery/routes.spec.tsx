@@ -21,6 +21,7 @@ import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import * as unresolved from '@/server/unresolved-request';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
+import { ErrorState } from '@/ui';
 import DemandPage from '../demands/[id]/page';
 import DemandsPage from '../demands/page';
 import AggregationPage from './aggregations/[id]/page';
@@ -67,11 +68,17 @@ jest.mock('@/server/unresolved-request', () => ({
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+// Keep the real markup and capture the retry handler in this server-rendered suite.
+jest.mock('@/ui', () => {
+  const ui = jest.requireActual<typeof import('@/ui')>('@/ui');
+  return { ...ui, ErrorState: jest.fn(ui.ErrorState) };
+});
+const mockRefresh = jest.fn();
 jest.mock('next/navigation', () => ({
   notFound: () => {
     throw new Error('not found');
   },
-  useRouter: () => ({ refresh: jest.fn() }),
+  useRouter: () => ({ refresh: mockRefresh }),
   redirect: (url: string) => {
     throw new Error(url);
   },
@@ -2630,12 +2637,7 @@ describe('provisional buyer evaluation', () => {
       expect(gateway).toHaveBeenCalledTimes(5);
     });
 
-    it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
-      const selection = await selectSecond();
-      answer(frozen);
-      answer(matrix);
-      answer(review);
-      const html = await detail(selection);
+    function expectSecondQuotation(html: string): void {
       const panel = reviewPanel(html);
       expect(panel).toContain('رتبه نهایی</dt><dd>۱ (مشترک)</dd>');
       expect(panel).toContain('رتبه اول مشترک، ثبت دلیل الزامی است');
@@ -2650,13 +2652,15 @@ describe('provisional buyer evaluation', () => {
       expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
       expectOnlyAnswer(html, second.quotationId);
       expect(html).not.toMatch(/ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/);
+    }
+
+    function expectRankedReads(attempts: number): void {
       const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
+      const ranking = [base, base + '/evaluation'];
+      const reviewPaths = [...ranking, base + '/quotations'];
       expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-        base,
-        base + '/evaluation',
-        base,
-        base + '/evaluation',
-        base + '/quotations',
+        ...ranking,
+        ...Array.from({ length: attempts }, () => reviewPaths).flat(),
       ]);
       for (const [, init] of gateway.mock.calls) {
         expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
@@ -2666,6 +2670,16 @@ describe('provisional buyer evaluation', () => {
         expect(headers.get('x-organization-id')).toBe('ORG-A');
         expect(headers.has('idempotency-key')).toBe(false);
       }
+    }
+
+    it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      const html = await detail(selection);
+      expectSecondQuotation(html);
+      expectRankedReads(1);
     });
 
     it('replaces a tied review with a lower rank, then hides it without rereading bids', async () => {
@@ -2697,6 +2711,45 @@ describe('provisional buyer evaluation', () => {
       expect(gateway).toHaveBeenCalledTimes(10);
     });
 
+    it.each([408, 429, 503])(
+      'refreshes the same tied quotation in place after HTTP %i',
+      async (status) => {
+        const selection = await selectSecond();
+        answer(frozen);
+        answer(matrix);
+        answer(review, status);
+        const failed = await detail(selection);
+        expect(failed).toMatch(
+          /id="rfq-ranked-quotation"[\s\S]*?<button type="button"[^>]*>تلاش دوباره<\/button>/,
+        );
+        expect(failed).not.toMatch(privateData);
+        expect(failed).not.toMatch(reviewContent);
+        clearedQuery(failed);
+        expect(gateway).toHaveBeenCalledTimes(5);
+        expect(mockRefresh).not.toHaveBeenCalled();
+
+        // The App Router renders the current URL again on refresh.
+        answer(frozen);
+        answer(matrix);
+        answer({ ...review, items: [...items].reverse() });
+        let refreshed: Promise<string> | undefined;
+        mockRefresh.mockImplementationOnce(() => {
+          refreshed = detail(selection);
+        });
+        const [[error]] = jest.mocked(ErrorState).mock.calls;
+        expect(failed).toContain(error.correlationId);
+        error.onRetry!();
+        expect(mockRefresh).toHaveBeenCalledTimes(1);
+        if (!refreshed) throw new Error('Expected fresh RFQ reads');
+        const recovered = await refreshed;
+        expect(recovered).not.toContain(error.correlationId);
+        expect(recovered).not.toContain('تلاش دوباره');
+        expectSecondQuotation(recovered);
+        clearedQuery(recovered);
+        expectRankedReads(2);
+      },
+    );
+
     it.each([
       ['foreign RFQ', { ...review, rfqId: 'RFQ-2' }, 200],
       [
@@ -2712,8 +2765,10 @@ describe('provisional buyer evaluation', () => {
         200,
       ],
       ['sealed', { ...review, opened: false, count: 0, items: [] }, 200],
+      ['sealed with bid contents', { ...review, opened: false }, 200],
+      ['unauthenticated', review, 401],
       ['denied', review, 403],
-      ['unavailable', review, 503],
+      ['missing', review, 404],
     ] as const)('withholds details on %s', async (_label, payload, status) => {
       const selection = await selectSecond();
       answer(frozen);
@@ -2721,6 +2776,7 @@ describe('provisional buyer evaluation', () => {
       answer(payload, status);
       const html = await detail(selection);
       expect(html).toMatch(/جزئیات این پیشنهاد در دسترس نیست|خواندن جزئیات پیشنهاد ممکن نشد/);
+      expect(html).not.toContain('تلاش دوباره');
       expect(html).not.toMatch(privateData);
       expect(html).not.toMatch(reviewContent);
       clearedQuery(html);
@@ -2729,6 +2785,7 @@ describe('provisional buyer evaluation', () => {
 
     it.each([
       ['foreign matrix', frozen, { ...matrix, rfqId: 'RFQ-2' }, 200],
+      ['expired session', frozen, matrix, 401],
       ['denied matrix', frozen, matrix, 403],
       ['provisional ranks', opened, matrix, 200],
     ] as const)('skips the quotation read for %s', async (_label, detailRow, data, status) => {
@@ -2737,6 +2794,7 @@ describe('provisional buyer evaluation', () => {
       answer(data, status);
       const html = await detail(selection);
       expect(html).not.toContain('ranked=');
+      expect(html).not.toContain('تلاش دوباره');
       expect(html).not.toMatch(privateData);
       expect(html).not.toMatch(reviewContent);
       expect(gateway).toHaveBeenCalledTimes(4);
@@ -2791,8 +2849,14 @@ describe('provisional buyer evaluation', () => {
       await expect(detail(selection)).rejects.toThrow('not found');
       session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
       answer({ ...frozen, organizationId: 'ORG-B' });
-      expect(await detail(selection)).not.toMatch(/QOT-|ORG-C/);
+      expect(await detail(selection)).not.toMatch(/QOT-|ORG-C|تلاش دوباره/);
       expect(gateway).toHaveBeenCalledTimes(3);
+      session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+      answer(review, 503);
+      const stale = await detail(selection);
+      expect(stale).not.toMatch(/QOT-|ORG-C|تلاش دوباره/);
+      expect(stale).not.toMatch(privateData);
+      expect(gateway).toHaveBeenCalledTimes(4);
     });
   });
 
