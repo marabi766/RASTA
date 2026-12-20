@@ -105,6 +105,56 @@ function reservationLabel(matches: boolean | undefined): string {
     : 'امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد';
 }
 
+function ReservationTotals({
+  grants,
+}: {
+  grants: PurchaseGroup['grants'];
+}): React.JSX.Element | null {
+  let matched = 0;
+  let compared = 0;
+  let excess = 0;
+  let shortfall = 0;
+  for (const grant of grants) {
+    if (grant.matchesEvaluation !== true) continue;
+    matched++;
+    if (grant.reservedPoints === undefined) continue;
+    compared++;
+    const difference = grant.points - grant.reservedPoints;
+    if (difference > 0) excess += difference;
+    else shortfall -= difference;
+  }
+
+  if (!matched) return null;
+  if (!compared) {
+    return (
+      <p className="mt-3 text-sm text-content-muted">
+        مازاد و کسری امتیاز نامشخص است چون مقدار رزرو در دسترس نیست.
+      </p>
+    );
+  }
+  return (
+    <div className="mt-3 space-y-1 text-sm">
+      <p>مقایسه با رزرو برای پاداش‌های مطابق با قواعد ارزیابی اولیهٔ این خرید</p>
+      {compared < matched && (
+        <p className="font-medium">
+          جمع‌ها ناقص‌اند. مقدار رزرو فقط برای {points(compared)} از {points(matched)} پاداش مشخص
+          است.
+        </p>
+      )}
+      <dl className="flex flex-wrap gap-x-6 gap-y-1 tabular-nums">
+        <div>
+          <dt className="text-xs text-content-muted">جمع امتیاز مازاد</dt>
+          <dd>{points(excess)} امتیاز</dd>
+        </div>
+        <div>
+          <dt className="text-xs text-content-muted">جمع کسری امتیاز</dt>
+          <dd>{points(shortfall)} امتیاز</dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
 function PurchaseHistory({
   groups,
   detail,
@@ -142,6 +192,7 @@ function PurchaseHistory({
                 <strong className="tabular-nums">{points(outstandingRuleCount)}</strong>
               </p>
             )}
+            {detail && <ReservationTotals grants={grants} />}
             {unmatchedFilter && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
                 <p>

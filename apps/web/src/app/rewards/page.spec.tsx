@@ -2161,6 +2161,45 @@ it('shows outstanding rules separately from posted purchase points and omits una
   expect(unknown).not.toContain(label);
 });
 
+it('keeps excess and shortfall separate across all matched grants even when only unmatched rows are shown', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render(query);
+  expect(history).not.toMatch(/جمع امتیاز مازاد|جمع کسری امتیاز/);
+  const detail = detailToken(history);
+  const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+  const row = { ...owner, triggerEvent, grantedAt };
+  const matched = { ...row, matchesEvaluation: true, matchesReservationPoints: false };
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 1220,
+    outstandingRuleCount: 0,
+    grants: [
+      { ...matched, id: rewardId(1), points: 6, reservedPoints: 5 },
+      { ...matched, id: rewardId(2), points: 8, reservedPoints: 5 },
+      { ...matched, id: rewardId(3), points: 6, reservedPoints: 10 },
+      { ...row, id, points, matchesEvaluation: false },
+    ],
+  });
+  const full = await render({ ...query, detail });
+  const filtered = await render(purchaseFilterQuery(full));
+  expect(full.match(/اختلاف با رزرو/g)).toHaveLength(3);
+  expect(filtered).not.toContain('اختلاف با رزرو');
+  for (const html of [full, filtered]) {
+    expect(html).toContain('جمع امتیاز مازاد</dt><dd>۴ امتیاز</dd>');
+    expect(html).toContain('جمع کسری امتیاز</dt><dd>۴ امتیاز</dd>');
+    expect(html).toContain('۱٬۲۰۰ از ۱٬۲۲۰ امتیاز');
+    expectNotDisclosed(html, [
+      'جمع‌ها ناقص‌اند',
+      'private-',
+      'IRR',
+      balance.lifetimeCreditMinor,
+      id,
+    ]);
+  }
+});
+
 it('distinguishes a clipped match, a points mismatch and missing detail within matched rules', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
@@ -2186,6 +2225,8 @@ it('distinguishes a clipped match, a points mismatch and missing detail within m
   expect(page).toMatch(/۳ امتیاز.*امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد/);
   expect(page).toMatch(/۱٬۲۰۰ امتیاز.*تطبیق امتیاز با مقدار رزروشده نامشخص است/);
   expect(page).not.toContain('اختلاف با رزرو');
+  expect(page).toContain('مازاد و کسری امتیاز نامشخص است');
+  expect(page).not.toMatch(/جمع امتیاز مازاد|جمع کسری امتیاز/);
   expectNotDisclosed(page, ['private-', 'IRR', id, rewardId(1), rewardId(2), 'grants=unmatched']);
 });
 
@@ -2215,6 +2256,9 @@ it('shows posted minus frozen points only for verified grants in the current mem
   const page = await render({ ...query, detail });
   expect(page).toContain('>۱٬۲۳۴</dd>');
   expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۱۱ امتیاز/);
+  expect(page).toContain('جمع‌ها ناقص‌اند. مقدار رزرو فقط برای ۳ از ۴ پاداش مشخص است.');
+  expect(page).toContain('جمع امتیاز مازاد</dt><dd>۱ امتیاز</dd>');
+  expect(page).toContain('جمع کسری امتیاز</dt><dd>۱٬۰۰۲ امتیاز</dd>');
   const comparisons = page
     .match(/<dl\b[^>]*>.*?<\/dl>/g)
     ?.filter((list) => list.includes('اختلاف با رزرو'));
@@ -2240,7 +2284,17 @@ it('shows posted minus frozen points only for verified grants in the current mem
   gateway.mockClear();
   const replay = await render({ ...query, ctx: pageContext(switched), detail });
   expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
-  expectNotDisclosed(replay, [detail, 'اختلاف با رزرو', '۱٬۰۰۵', '۱٬۲۱۱', '۱٬۲۳۴']);
+  expectNotDisclosed(replay, [
+    detail,
+    'اختلاف با رزرو',
+    'جمع‌ها ناقص‌اند',
+    'جمع امتیاز مازاد',
+    'جمع کسری امتیاز',
+    '۱٬۰۰۲',
+    '۱٬۰۰۵',
+    '۱٬۲۱۱',
+    '۱٬۲۳۴',
+  ]);
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
 });
 
