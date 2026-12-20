@@ -359,6 +359,104 @@ it('looks up a missing reference, award and subsequent compensation while histor
   expect(view.container).not.toHaveTextContent('۲٬۰۰۱');
 });
 
+const retryDetail = { name: 'دریافت دوبارهٔ جزئیات این صدور' };
+
+async function clickDetailRetry(session: WebSession): Promise<URL> {
+  const view = render(await page(empty, session));
+  gateway.mockResolvedValueOnce(json({}, { status: 503 }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' }), {
+    target: { value: revoked.issuanceId },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  const link = await screen.findByRole('link', retryDetail);
+  if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected native detail navigation');
+  gateway.mockClear();
+  const url = new URL(link.href);
+  expect(url.origin).toBe(window.location.origin);
+  expect(url.pathname + url.hash).toBe('/rewards#issuance');
+  expect([...url.searchParams.keys()]).toEqual(['issuanceRef', 'ctx']);
+  expect(url.searchParams.get('ctx')).toBe(pageContext(session));
+  expect(url.href).not.toContain(revoked.issuanceId);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+  // jsdom cannot load documents. Intercept the uncancelled click at the browser boundary.
+  const navigate = jest.fn((event: Event) => {
+    expect(event.defaultPrevented).toBe(false);
+    event.preventDefault();
+  });
+  window.addEventListener('click', navigate, { once: true });
+  fireEvent.click(link);
+  expect(navigate).toHaveBeenCalledTimes(1);
+  expect(gateway).not.toHaveBeenCalled();
+  view.unmount();
+  return url;
+}
+
+function stubStatement(response: Response): void {
+  const reads = gateway.getMockImplementation();
+  if (!reads) throw new Error('Missing page reads');
+  gateway.mockImplementation(async (path, init) =>
+    String(path) === issuanceUrl + '/statement' ? response : reads(path, init),
+  );
+}
+
+it('navigates after a 503 to the same personal statement using only fresh reads', async () => {
+  const session = member();
+  const url = await clickDetailRetry(session);
+  stubStatement(json({ source: 'FIXTURE', statement: reversedStatement }));
+  const searchParams = Promise.resolve(Object.fromEntries(url.searchParams));
+  const detail = await RewardsPage({ searchParams });
+  const result = render(detail).getByText('امتیاز آزمایشی این صدور').closest('[role="status"]');
+  expect(result).toHaveTextContent('۲٬۰۰۱');
+  expect(result).toHaveTextContent('−۲٬۰۰۱');
+  const statements = gateway.mock.calls.filter(([, init]) => init.method !== 'GET');
+  expect(statements).toHaveLength(1);
+  for (const [path, init] of statements) {
+    expect(String(path)).toBe(issuanceUrl + '/statement');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: revoked.issuanceId }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  }
+});
+
+it('keeps a second outage navigable with a new URL even when history is down', async () => {
+  const session = member();
+  const url = await clickDetailRetry(session);
+  stubReads(gateway, session, empty, 503, json);
+  stubStatement(json({}, { status: 503 }));
+  render(
+    await RewardsPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) }),
+  );
+  const next = screen.getByRole('link', retryDetail);
+  expect(next).not.toHaveAttribute('href', url.pathname + url.search + url.hash);
+  expect(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' })).toBeEnabled();
+});
+
+it('rejects a foreign detail even when its link is retagged for the current organization', async () => {
+  const query = Object.fromEntries((await clickDetailRetry(member())).searchParams);
+  const other = member('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  stubReads(gateway, other, empty, 200, json);
+  const view = render(await RewardsPage({ searchParams: Promise.resolve(query) }));
+  const denied = 'دسترسی به سابقهٔ صدور تأیید نشد. صفحه را دوباره باز کنید.';
+  expect(screen.queryByText(denied)).toBeNull();
+  view.rerender(
+    await RewardsPage({
+      searchParams: Promise.resolve({ ...query, ctx: pageContext(other) }),
+    }),
+  );
+  expect(screen.getByText(denied)).toBeVisible();
+  expect(screen.queryByRole('link', retryDetail)).toBeNull();
+  expect(screen.queryByText('امتیاز آزمایشی این صدور')).toBeNull();
+  expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+});
+
 it('retries only the private statement without fetching history and clears it on access loss', async () => {
   const view = render(await page(fixture));
   const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });

@@ -91,6 +91,11 @@ describe('tenant scope of the rewards fixtures', () => {
   });
 });
 
+const unavailableDetail = {
+  kind: 'unavailable',
+  retryHref: expect.stringMatching(/^\/rewards\?issuanceRef=[\w-]+\.[\w-]+&ctx=[\w-]+#issuance$/),
+};
+
 function lookupForm(reference = issued.issuanceId, session = member()): FormData {
   const form = new FormData();
   form.set(CSRF_FIELD, session.csrfToken);
@@ -537,8 +542,14 @@ it('reads the same personal award on every replay and never substitutes stale po
     .mockResolvedValueOnce(
       Response.json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }),
     );
-  for (const kind of ['unavailable', 'unavailable', 'unavailable', 'missing', 'forbidden']) {
-    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind });
+  for (const expected of [
+    unavailableDetail,
+    unavailableDetail,
+    unavailableDetail,
+    { kind: 'missing' },
+    { kind: 'forbidden' },
+  ]) {
+    expect(await submitIssuanceLookup(form)).toStrictEqual(expected);
   }
   expectStatements(member(), Array<string>(9).fill(issued.issuanceId));
 });
@@ -642,7 +653,7 @@ it.each([
     const session = member();
     jest.mocked(currentSession).mockResolvedValue(session);
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...change }));
-    expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'unavailable' });
+    expect(await submitIssuanceLookup(lookupForm())).toStrictEqual(unavailableDetail);
     expectStatements(session, [issued.issuanceId]);
   },
 );

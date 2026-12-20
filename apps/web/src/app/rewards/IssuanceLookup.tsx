@@ -5,7 +5,7 @@ import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import { Button } from '@/ui/action/Button';
+import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { submitIssuanceLookup } from './actions';
 import { IssuancePoints } from './IssuancePoints';
@@ -17,7 +17,8 @@ const messages = {
   unavailable: 'دریافت امتیاز صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
 };
 
-type Result = Awaited<ReturnType<typeof submitIssuanceLookup>>;
+type Result =
+  Awaited<ReturnType<typeof submitIssuanceLookup>> | { kind: 'unavailable'; retryHref?: never };
 type RecheckTarget = { recheckRef: string; compensationPoints: string };
 
 function canRetry(result: Result | null): boolean {
@@ -31,17 +32,29 @@ export function IssuanceLookup({
   csrf,
   submission,
   historyUnavailable = false,
+  initialResult,
   row,
 }: {
   csrf: string;
   submission: string;
   historyUnavailable?: boolean;
+  initialResult?: Result | undefined;
   row?: RecheckTarget & { number: string };
 }): React.JSX.Element {
-  const [result, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(null);
+  const [result, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
+    initialResult ?? null,
+  );
   const [pending, setPending] = useState(false);
   // The protected reference rotates on success. Keep its baseline local across retries.
-  const [target, setTarget] = useState<RecheckTarget | null>(row ?? null);
+  const [target, setTarget] = useState<RecheckTarget | null>(
+    row ??
+      (initialResult?.kind === 'found'
+        ? {
+            recheckRef: initialResult.recheckRef,
+            compensationPoints: initialResult.points.compensationPoints,
+          }
+        : null),
+  );
 
   async function lookup(form?: HTMLFormElement): Promise<void> {
     if (pending) return;
@@ -99,11 +112,18 @@ export function IssuanceLookup({
         )}
       </div>
     ) : result ? (
-      <p role="alert">
-        {result.kind === 'REFUSED'
-          ? SESSION_REFUSAL_MESSAGES[result.reason]
-          : messages[result.kind]}
-      </p>
+      <>
+        <p role="alert">
+          {result.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[result.reason]
+            : messages[result.kind]}
+        </p>
+        {result.kind === 'unavailable' && result.retryHref && (
+          <ButtonLink href={result.retryHref} tone="quiet" referrerPolicy="no-referrer">
+            دریافت دوبارهٔ جزئیات این صدور
+          </ButtonLink>
+        )}
+      </>
     ) : null;
   const recheck = target && (
     <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
@@ -163,7 +183,7 @@ export function IssuanceLookup({
         <Button type="submit" disabled={pending}>
           {pending && !target
             ? 'در حال جست‌وجو…'
-            : canRetry(result) && !target
+            : canRetry(result) && result !== initialResult && !target
               ? 'تلاش دوباره'
               : 'جست‌وجوی امتیاز صدور'}
         </Button>

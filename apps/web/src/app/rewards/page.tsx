@@ -30,6 +30,7 @@ import {
   issuanceRefresh,
   isOutstandingStatus,
   isPurchaseDiscrepancy,
+  lookupIssuance,
   purchaseDiscrepancies,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
@@ -1314,6 +1315,11 @@ export default async function RewardsPage({
   const refresh = issuance && issuanceRefresh(session, issuance);
   // The statement authenticates separately. A failed history read is never proof of access.
   const historyOutage = issuance?.kind === 'UNAVAILABLE' && isHistoryOutage(issuance.status);
+  const lookupRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
+  const issuanceDetail =
+    lookupRead && params.issuanceRef !== undefined
+      ? await lookupIssuance(session, { recheckRef: params.issuanceRef })
+      : undefined;
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.rule === 'string'
@@ -1531,9 +1537,10 @@ export default async function RewardsPage({
                     summary={refresh.summary}
                   />
                 )}
-                {refresh && (issuance.kind === 'OK' || historyOutage) && (
+                {lookupRead && (
                   <IssuanceLookup
-                    key={refresh.readId}
+                    key={lookupRead.readId}
+                    initialResult={issuanceDetail}
                     historyUnavailable={historyOutage}
                     csrf={session.csrfToken}
                     submission={mintSubmissionId(session)}
