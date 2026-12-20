@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
 import { ZodError } from 'zod';
 import {
+  RastaError,
   WorkerBoundary,
   workerOperation,
   claimWhenReady,
@@ -302,12 +303,13 @@ export class MailWorker implements OnApplicationShutdown {
     notificationMailAttemptsTotal.inc({ outcome: result.outcome });
 
     if (result.outcome === 'SENT') {
+      const renderedHash = hashOf(rendered.subject, rendered.text);
       await this.settle(delivery, {
         outcome: 'SUCCESS',
         errorClass: null,
         startedAt,
         finishedAt,
-        renderedHash: hashOf(rendered.subject, rendered.text),
+        renderedHash,
         nextAttemptAt: null,
         publish: (tx) =>
           this.publisher.enqueue(tx, {
@@ -321,7 +323,7 @@ export class MailWorker implements OnApplicationShutdown {
               templateKey: delivery.templateKey,
               templateVersion: delivery.templateVersion,
               attemptNo: delivery.attemptCount + 1,
-              renderedHash: hashOf(rendered.subject, rendered.text),
+              renderedHash,
               organizationId: delivery.organizationId,
               userId: delivery.userId,
               occurredAt: finishedAt.toISOString(),
@@ -478,6 +480,40 @@ export class MailWorker implements OnApplicationShutdown {
     });
   }
 
+  /**
+   * Retry only the fenced transaction once. A rollback leaves SENDING with
+   * our token. A commit clears it, so even a lost acknowledgement cannot
+   * write a second attempt or outbox event. A subsequent fence rejection
+   * cannot distinguish that commit from takeover by another worker.
+   */
+  private async recordAccepted(
+    attempt: Parameters<NotificationRepository['settleAttempt']>[0],
+  ): Promise<'SENT'> {
+    const record = () => workerOperation(() => this.repository.settleAttempt(attempt));
+    const unconfirmed = () =>
+      RastaError.internal(
+        `Delivery ${attempt.delivery.id} accepted by SMTP; settlement UNCONFIRMED`,
+      );
+    let reported;
+    try {
+      reported = await record();
+    } catch (error) {
+      this.boundary.assertActive();
+      if (error instanceof LeaseLostError) throw error;
+      this.logger.warn(
+        `Delivery ${attempt.delivery.id} accepted by SMTP; retrying settlement only`,
+      );
+      try {
+        reported = await record();
+      } catch {
+        this.boundary.assertActive();
+        throw unconfirmed();
+      }
+    }
+    if (reported !== 'SENT') throw unconfirmed();
+    return reported;
+  }
+
   private async settle(
     delivery: SendableDelivery,
     input: {
@@ -491,7 +527,11 @@ export class MailWorker implements OnApplicationShutdown {
     },
   ): Promise<void> {
     try {
-      const reported = await this.repository.settleAttempt({ delivery, ...input });
+      const attempt = { delivery, ...input };
+      const reported =
+        input.outcome === 'SUCCESS'
+          ? await this.recordAccepted(attempt)
+          : await this.repository.settleAttempt(attempt);
 
       if (reported === 'SENT') {
         notificationDeliveriesTotal.inc({ channel: 'EMAIL', status: 'SENT' });
@@ -523,7 +563,11 @@ export class MailWorker implements OnApplicationShutdown {
         // mail server. Its attempt is not recorded, deliberately: an attempt
         // written by a worker that no longer owns the row is a second opinion
         // in an append-only table.
-        this.logger.warn(`Delivery ${delivery.id} lease was taken over before its attempt landed`);
+        this.logger.warn(
+          input.outcome === 'SUCCESS'
+            ? `Delivery ${delivery.id} accepted by SMTP; lease lost, settlement UNCONFIRMED`
+            : `Delivery ${delivery.id} lease was taken over before its attempt landed`,
+        );
         return;
       }
       throw error;
