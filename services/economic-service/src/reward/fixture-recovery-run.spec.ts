@@ -174,4 +174,57 @@ describe('bounded tenant fixture recovery', () => {
     expect(query).not.toHaveBeenCalled();
     expect(readIssuance).not.toHaveBeenCalled();
   });
+
+  it('replays both streams from a saved continuation after losing the second page response', () =>
+    runWithContext(system, async () => {
+      const fixture = await setup(backlog);
+      const { recovery } = fixture;
+      const [first, second, last] = backlog;
+      const saved = (await recovery.runTenant(start, asOf, 1))?.next;
+      expect(saved).toEqual({
+        organizationId,
+        purchases: { cursor: first.purchase.orderId, limit: 1 },
+        issuances: { cursor: first.award.issuanceId, limit: 1 },
+      });
+
+      expect(await recovery.runTenant(saved, asOf, 1)).toMatchObject({
+        stopReason: 'BUDGET_EXHAUSTED',
+        pages: [
+          {
+            purchases: [
+              { orderId: second.purchase.orderId, status: 'COMPENSATED', compensatedGrants: 1 },
+            ],
+            issuances: [
+              { issuanceId: second.award.issuanceId, status: 'SIMULATED', addedPoints: -points },
+            ],
+          },
+        ],
+      });
+
+      expect(await recovery.runTenant(saved, asOf, 2)).toEqual({
+        stopReason: 'EXHAUSTED',
+        pages: [
+          {
+            purchases: [
+              {
+                orderId: second.purchase.orderId,
+                status: 'ALREADY_COMPENSATED',
+                compensatedGrants: 0,
+              },
+            ],
+            issuances: [{ issuanceId: second.award.issuanceId, status: 'REPLAY', addedPoints: 0 }],
+          },
+          {
+            purchases: [
+              { orderId: last.purchase.orderId, status: 'COMPENSATED', compensatedGrants: 1 },
+            ],
+            issuances: [
+              { issuanceId: last.award.issuanceId, status: 'SIMULATED', addedPoints: -points },
+            ],
+          },
+        ],
+        next: null,
+      });
+      expectRecovered(fixture);
+    }));
 });
