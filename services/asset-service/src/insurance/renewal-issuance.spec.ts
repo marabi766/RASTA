@@ -1,5 +1,6 @@
+import { Logger } from '@nestjs/common';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
-import { attemptStore } from '../../test/insurance-attempt-store';
+import { attemptDelegate, attemptStore } from '../../test/insurance-attempt-store';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
@@ -11,7 +12,11 @@ import {
   NewSaleIssuanceAdapter,
 } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
-import { RenewalIssuanceAdapter } from './renewal-issuance';
+import {
+  InsuranceSimulations,
+  RenewalIssuanceAdapter,
+  simulationRequestSchema,
+} from './renewal-issuance';
 
 const actor: RequestContext = {
   requestId: 'req-test',
@@ -249,6 +254,87 @@ describe('fixture renewal issuance', () => {
     expect(lookup).not.toHaveBeenCalled();
     expect(redispatch).not.toHaveBeenCalled();
     expect(simulate).toHaveBeenCalledTimes(1);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('recovers a bound renewal across compositions only with the original fixture evidence', async () => {
+    const { insurance, acknowledgements, record, asset } = setup();
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
+    const repository = {
+      client: { idempotencyKey: attemptDelegate() },
+    } as unknown as AssetRepository;
+    const { assetId, renewalPolicyId, idempotencyKey } = command;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    const body = { receipt: 'BOUND_V1', renewalPolicyId, ownershipBinding, selection };
+    const status = { ...body, operation: 'RENEWAL_STATUS' };
+    const run = (
+      simulations: InsuranceSimulations,
+      input: unknown,
+      context: Partial<RequestContext> = {},
+    ) =>
+      runWithContext({ ...actor, ...context }, () =>
+        simulations.run(
+          assetId,
+          idempotencyKey,
+          simulationRequestSchema.parse(input),
+          'test-token',
+        ),
+      );
+    const issue = jest.spyOn(RenewalIssuanceAdapter.prototype, 'issue');
+    const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+    const read = jest.spyOn(acknowledgements, 'lookup');
+    const save = acknowledgements.recordIfAbsent.bind(acknowledgements);
+    const write = jest
+      .spyOn(acknowledgements, 'recordIfAbsent')
+      .mockImplementationOnce(async (reply) => {
+        await save(reply);
+        throw new Error('lost fixture response');
+      });
+    const initial = new InsuranceSimulations(insurance, repository, acknowledgements);
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(run(initial, { ...body, operation: 'RENEWAL_SIMULATION' })).resolves.toEqual(
+      unverified,
+    );
+    await expect(run(new InsuranceSimulations(insurance, repository), status)).resolves.toEqual(
+      unverified,
+    );
+
+    const restarted = new InsuranceSimulations(insurance, repository, acknowledgements);
+    for (const context of [{ organizationId: 'ORG-B' }, { userId: 'USR-OTHER' }]) {
+      await expect(run(restarted, status, context)).rejects.toMatchObject({ status: 404 });
+    }
+    await expect(run(restarted, status, { roles: ['DRIVER'] })).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(
+      run(restarted, {
+        ...status,
+        selection: { ...selection, offer: { ...selection.offer, premiumMinor: '1' } },
+      }),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(read).not.toHaveBeenCalled();
+
+    const original = write.mock.calls[0]![0];
+    const recovered = await run(restarted, status);
+    expect(recovered).toEqual({
+      status: 'SIMULATED',
+      reference: `SIM-${original.reference}`,
+      receiptProof: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    await expect(run(initial, status)).resolves.toEqual(recovered);
+    asset.transfers.push({ id: 'third' }, { id: 'fourth' });
+    asset.ownershipGeneration += 2;
+    await expect(run(restarted, status)).rejects.toMatchObject({ status: 404 });
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: 'RENEWAL_STATUS', status: 'SIMULATED' }),
+    );
+    expect(JSON.stringify(audit.mock.calls)).not.toContain(original.reference);
+    expect(read.mock.calls).toEqual([[original.binding]]);
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
     expect(record).not.toHaveBeenCalled();
   });
 
