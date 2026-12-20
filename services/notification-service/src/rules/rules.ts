@@ -198,7 +198,7 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 4;
+export const TEMPLATE_CATALOGUE_VERSION = 5;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
@@ -826,20 +826,28 @@ const paymentCompletedPayload = simulatedPaymentPayload.extend({
   journalId: prefixedIdSchema(ID_PREFIXES.journal),
   completedAt: z.iso.datetime(),
 });
+const COMPENSATED = 'COMPENSATED';
 const paymentFailedPayload = simulatedPaymentPayload.extend({
-  reason: z.enum([
-    'PROVIDER_DECLINED',
-    'INSUFFICIENT_FUNDS',
-    'ISSUER_TIMEOUT',
-    'NOT_PERMITTED',
-    'PROVIDER_UNAVAILABLE',
-    'UNSUPPORTED_DIRECTIVE',
-    'DECLINED',
-    'CAPTURE_DECLINED',
-    'WALLET_BALANCE_LIMIT',
-    'CAPTURE_COMPENSATED',
-    'CAPTURE_NOT_CREDITED',
-  ]),
+  reason: z
+    .enum([
+      'PROVIDER_DECLINED',
+      'INSUFFICIENT_FUNDS',
+      'ISSUER_TIMEOUT',
+      'NOT_PERMITTED',
+      'PROVIDER_UNAVAILABLE',
+      'UNSUPPORTED_DIRECTIVE',
+      'DECLINED',
+      'CAPTURE_DECLINED',
+      'WALLET_BALANCE_LIMIT',
+      'CAPTURE_COMPENSATED',
+      'CAPTURE_NOT_CREDITED',
+    ])
+    .transform((reason) => {
+      // Keep the reconciliation signal for matches(). Only a display marker
+      // may reach the inbox, never the provider's failure reason.
+      if (reason === 'CAPTURE_NOT_CREDITED') return reason;
+      return reason === 'CAPTURE_COMPENSATED' ? COMPENSATED : undefined;
+    }),
   failedAt: z.iso.datetime(),
 });
 const captureUnreconciledPayload = simulatedPaymentPayload.extend({
@@ -973,6 +981,7 @@ export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedP
   // Reconciliation has its own UNCREDITED_REFUNDED notice. Immediate
   // compensation emits CAPTURE_COMPENSATED and needs this failure warning.
   matches: ({ reason }) => reason !== 'CAPTURE_NOT_CREDITED',
+  contextAllowlist: ['reason'],
   // A failed top-up is terminal. A new attempt has its own payment intent.
   dedupeBucket: () => 'failed',
   severity: 'WARNING',
@@ -980,7 +989,13 @@ export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedP
     ...walletTemplate,
     key: 'payment.failed.in-app',
     title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
-    body: 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+    body: '{{reason}} وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+    choice: {
+      variable: 'reason',
+      labels: new Map([[COMPENSATED, 'در شبیه‌سازی، مبلغ پرداخت به پرداخت‌کننده بازگردانده شد.']]),
+      // Older pending intents and ordinary failures have no display marker.
+      labelWhenAbsent: 'برای پیگیری،',
+    },
   },
 };
 

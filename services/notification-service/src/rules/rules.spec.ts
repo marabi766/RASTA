@@ -297,19 +297,26 @@ describe('rule catalogue', () => {
     }
 
     for (const rule of RULES) {
-      const { title, body, bodyWithoutDate, dateVariable, actionPath, requiredVariables } =
+      const { title, body, bodyWithoutDate, dateVariable, choice, actionPath, requiredVariables } =
         rule.template;
       checkPlaceholders(title, requiredVariables);
       checkPlaceholders(actionPath ?? '', requiredVariables);
+      const bodyVariables = [...requiredVariables];
+      if (choice?.labelWhenAbsent !== undefined) {
+        expect(choice.labelWhenAbsent.trim()).not.toBe('');
+        expect(rule.contextAllowlist).toContain(choice.variable);
+        expect(requiredVariables).not.toContain(choice.variable);
+        bodyVariables.push(choice.variable);
+      }
       if (bodyWithoutDate && dateVariable) {
         expect(rule.contextAllowlist).toContain(dateVariable);
         expect(requiredVariables).not.toContain(dateVariable);
-        checkPlaceholders(bodyWithoutDate, requiredVariables);
-        checkPlaceholders(body, [...requiredVariables, dateVariable]);
+        checkPlaceholders(bodyWithoutDate, bodyVariables);
+        bodyVariables.push(dateVariable);
       } else {
         expect(bodyWithoutDate).toBeUndefined();
-        checkPlaceholders(body, requiredVariables);
       }
+      checkPlaceholders(body, bodyVariables);
     }
   });
 
@@ -379,7 +386,7 @@ describe('rule catalogue', () => {
   ] as const)('renders %s for organization administrators in the wallet only', (rule, title) => {
     expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN']);
     expect(rule.category).toBe('FINANCE');
-    expect(rule.contextAllowlist).toEqual([]);
+    expect(rule.contextAllowlist).toEqual(rule === PAYMENT_FAILED_RULE ? ['reason'] : []);
     expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
     expect(renderInApp(rule.template, {})).toMatchObject({
       title,
@@ -446,6 +453,49 @@ describe('rule catalogue', () => {
         providerMessage: 'PRIVATE_DIAGNOSTIC',
       },
     };
+
+    it('warns only the owning organization about a compensated simulated capture on replay', () => {
+      const payload = { ...event.payload, reason: 'CAPTURE_COMPENSATED' };
+      const compensated = { ...event, payload };
+      const original = decideIntake(
+        compensated,
+        { ...delivery, topic: 'rasta.economic.v1' },
+        rules,
+      );
+      if (original.kind !== 'INTENT') throw new Error('expected a compensation warning');
+      expect(original.rule).toBe(PAYMENT_FAILED_RULE);
+      expect(original.intent).toMatchObject({
+        organizationId: 'ORG_TEST',
+        subjectId: 'PAY_TEST',
+        severity: 'WARNING',
+      });
+      expect(original.intent.contextData).toStrictEqual({ reason: 'COMPENSATED' });
+      expect(renderInApp(original.rule.template, original.intent.contextData)).toStrictEqual({
+        title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
+        body: 'در شبیه‌سازی، مبلغ پرداخت به پرداخت‌کننده بازگردانده شد. وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+        actionPath: '/wallet',
+      });
+      for (const replay of [compensated, { ...compensated, eventId: 'EVENT_RETRY' }]) {
+        expect(decideIntake(replay, delivery, rules)).toMatchObject({
+          kind: 'INTENT',
+          intent: {
+            dedupeKey: original.intent.dedupeKey,
+            contextData: original.intent.contextData,
+          },
+        });
+      }
+      expect(() =>
+        decideIntake({ ...compensated, tenantId: 'ORG_OTHER' }, delivery, rules),
+      ).toThrow(PoisonEventError);
+    });
+
+    it('rejects unknown stored outcomes and never accepts a display marker from the producer', () => {
+      for (const reason of ['UNKNOWN', 'constructor', null, false]) {
+        expect(() => renderInApp(PAYMENT_FAILED_RULE.template, { reason })).toThrow(RenderError);
+      }
+      const payload = { ...event.payload, reason: 'COMPENSATED' };
+      expect(() => decideIntake({ ...event, payload }, delivery, rules)).toThrow(PoisonEventError);
+    });
 
     it('keeps financial and provider data out of the intent and notice', () => {
       const decision = decideIntake(event, delivery, rules);

@@ -1661,7 +1661,9 @@ describe('DispatcherConsumer.handle', () => {
             ? { resolution: 'UNCREDITED_REFUNDED' }
             : event === escalated || event === uncreditedEscalated
               ? { kind: payload.kind }
-              : {},
+              : event === compensated
+                ? { reason: 'COMPENSATED' }
+                : {},
         );
         expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
         expect(intents[2]!.dedupeKey).not.toBe(intents[0]!.dedupeKey);
