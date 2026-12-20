@@ -14,6 +14,7 @@ import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { fetchPaymentIntents } from '@/server/payment-intents';
+import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -95,6 +96,7 @@ export default async function WalletPage({
   const context = pageContext(session);
   const screen = (
     <WalletScreen
+      showReconciliation={mayReadRefundQueue(session)}
       wallet={wallet}
       holds={holds}
       transactions={transactions}
