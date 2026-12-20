@@ -30,6 +30,8 @@ const REQUIRED_AUTH_PATHS = [
   '/auth/logout/route',
 ];
 const REQUIRED_MODULE_PATHS = {
+  // Insurance is served from the shared asset dossier and its history.
+  insurance: ['/assets/page', '/assets/[id]/page', '/assets/[id]/timeline/page'],
   parts: [
     '/marketplace/page',
     '/marketplace/[productId]/page',
