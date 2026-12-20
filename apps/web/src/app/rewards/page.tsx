@@ -156,6 +156,51 @@ function PurchaseTotals({
   );
 }
 
+function RuleSubtotals({
+  rows,
+  ruleHref,
+  period,
+}: {
+  rows: readonly { ruleToken: string; grossPoints: number; grantCount: number }[];
+  ruleHref: (token: string) => string;
+  period?: 'اول' | 'دوم';
+}): React.JSX.Element | null {
+  if (!rows.length) {
+    return period ? (
+      <p className="text-sm text-content-muted">
+        در بازهٔ {period} پاداشی با این فیلترها ثبت نشده است.
+      </p>
+    ) : null;
+  }
+  const Heading = period ? 'h5' : 'h3';
+  const suffix = period ? ` در بازهٔ ${period}` : '';
+  return (
+    <>
+      <Heading className="mt-4 font-semibold">
+        امتیاز ناخالص و تعداد پاداش به تفکیک قاعده{suffix}
+      </Heading>
+      <p className="mt-1 text-sm text-content-muted">
+        شمارهٔ هر قاعده رتبهٔ آن بر اساس مجموع امتیاز در همین فهرست است.
+      </p>
+      <dl className="mt-2 divide-y divide-border">
+        {rows.map(({ grossPoints, grantCount, ruleToken }, index) => (
+          <div key={ruleToken} className="flex flex-wrap items-center justify-between gap-2 py-2">
+            <dt className="font-medium">{`قاعدهٔ ${points(index + 1)}`}</dt>
+            <dd className="flex flex-wrap items-center gap-x-4 tabular-nums">
+              <strong>{`${points(grossPoints)} امتیاز`}</strong>
+              <span className="text-content-muted">{`${points(grantCount)} پاداش`}</span>
+              <ButtonLink
+                tone="quiet"
+                href={ruleHref(ruleToken)}
+              >{`نمایش خریدهای قاعدهٔ ${points(index + 1)}${suffix}`}</ButtonLink>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </>
+  );
+}
+
 function signedPoints(value: number): string {
   const sign = value > 0 ? '+' : value < 0 ? '−' : '';
   return sign + points(Math.abs(value));
@@ -1309,17 +1354,31 @@ export default async function RewardsPage({
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
-  const purchaseFilterHref = (token?: string, difference?: typeof discrepancy): string =>
+  const purchaseFilterHref = (
+    token?: string,
+    difference?: typeof discrepancy,
+    periods = { grantedFrom, grantedThrough, ...dates },
+  ): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: PURCHASE_HISTORY,
       limit: expanded ? String(pageLimit) : undefined,
-      grantedFrom,
-      grantedThrough,
-      ...dates,
+      ...periods,
       rule: token,
       discrepancy: difference,
     });
   const ruleHref = (token?: string): string => purchaseFilterHref(token, discrepancy);
+  // Only the primary period owns the purchase list. Swap both ranges without
+  // carrying a cursor, detail or review from the previous list.
+  const swapPeriodsHref =
+    dates && grantedFrom && grantedThrough
+      ? (token?: string): string =>
+          purchaseFilterHref(token, discrepancy, {
+            grantedFrom: dates.compareFrom,
+            grantedThrough: dates.compareThrough,
+            compareFrom: grantedFrom,
+            compareThrough: grantedThrough,
+          })
+      : undefined;
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
   return (
@@ -1762,14 +1821,19 @@ export default async function RewardsPage({
                 )}
               {result.data.purchaseSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
-                  {compared && dates && grantedFrom && grantedThrough ? (
+                  {compared && dates && grantedFrom && grantedThrough && swapPeriodsHref ? (
                     <section aria-label="مقایسهٔ امتیاز خرید" className="space-y-3">
                       <h3 className="font-semibold">مقایسهٔ امتیاز خرید</h3>
                       <p className="text-sm text-content-muted">
                         امتیاز ناخالص و تعداد سفارش‌های یکتا برای هر بازه جداگانه محاسبه شده‌اند.
                         موجودی فعلی جداگانه نمایش داده می‌شود. فهرست خریدها و جزئیات آن مربوط به
-                        بازهٔ اول است.
+                        بازهٔ اول است. با انتخاب خریدهای بازهٔ دوم، جای دو بازه عوض می‌شود.
                       </p>
+                      {compared.kind === 'OK' && compared.data.purchaseSummary && (
+                        <ButtonLink tone="quiet" href={swapPeriodsHref(rule)}>
+                          جابه‌جایی بازه‌ها
+                        </ButtonLink>
+                      )}
                       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                         <div className="min-w-0 space-y-2">
                           <h4 className="font-medium">
@@ -1779,16 +1843,32 @@ export default async function RewardsPage({
                             label={totalsLabel}
                             summary={result.data.purchaseSummary}
                           />
+                          {!rule && (
+                            <RuleSubtotals
+                              rows={result.data.purchaseSummary.byRule}
+                              ruleHref={ruleHref}
+                              period="اول"
+                            />
+                          )}
                         </div>
                         <div className="min-w-0 space-y-2">
                           <h4 className="font-medium">
                             بازهٔ دوم از {periodLabel(dates.compareFrom, dates.compareThrough)}
                           </h4>
                           {compared.kind === 'OK' && compared.data.purchaseSummary ? (
-                            <PurchaseTotals
-                              label={totalsLabel}
-                              summary={compared.data.purchaseSummary}
-                            />
+                            <>
+                              <PurchaseTotals
+                                label={totalsLabel}
+                                summary={compared.data.purchaseSummary}
+                              />
+                              {!rule && (
+                                <RuleSubtotals
+                                  rows={compared.data.purchaseSummary.byRule}
+                                  ruleHref={swapPeriodsHref}
+                                  period="دوم"
+                                />
+                              )}
+                            </>
                           ) : (
                             <div role="alert">
                               <p>دریافت آمار بازهٔ دوم ممکن نشد.</p>
@@ -1811,35 +1891,8 @@ export default async function RewardsPage({
                         : 'این آمار فقط خریدهای تکمیل‌شده با امتیاز ثبت‌شده را در بر می‌گیرد.'}{' '}
                     هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
                   </p>
-                  {!rule && result.data.purchaseSummary.byRule.length > 0 && (
-                    <>
-                      <h3 className="mt-4 font-semibold">
-                        امتیاز و تعداد پاداش به تفکیک قاعده{compared && ' در بازهٔ اول'}
-                      </h3>
-                      <p className="mt-1 text-sm text-content-muted">
-                        شمارهٔ هر قاعده رتبهٔ آن بر اساس مجموع امتیاز در این فهرست است.
-                      </p>
-                      <dl className="mt-2 divide-y divide-border">
-                        {result.data.purchaseSummary.byRule.map(
-                          ({ grossPoints, grantCount, ruleToken }, index) => (
-                            <div
-                              key={index}
-                              className="flex flex-wrap items-center justify-between gap-2 py-2"
-                            >
-                              <dt className="font-medium">{`قاعدهٔ ${points(index + 1)}`}</dt>
-                              <dd className="flex flex-wrap gap-x-4 tabular-nums">
-                                <strong>{`${points(grossPoints)} امتیاز`}</strong>
-                                <span className="text-content-muted">{`${points(grantCount)} پاداش`}</span>
-                                <ButtonLink
-                                  tone="quiet"
-                                  href={ruleHref(ruleToken)}
-                                >{`نمایش خریدهای قاعدهٔ ${points(index + 1)}`}</ButtonLink>
-                              </dd>
-                            </div>
-                          ),
-                        )}
-                      </dl>
-                    </>
+                  {!compared && !rule && (
+                    <RuleSubtotals rows={result.data.purchaseSummary.byRule} ruleHref={ruleHref} />
                   )}
                 </div>
               )}
