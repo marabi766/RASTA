@@ -358,13 +358,18 @@ const frozenRuleIdPattern =
   '^[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$';
 
 // Qualify the entire order before choosing its head or aggregating grants.
-// The newest grant may match while an older sibling falls outside the frozen
-// rules. This comparison needs no point reservation, even for legacy purchases.
+// Compare each grant independently so opposite differences never cancel.
+// Only rule membership can be established without a frozen amount.
 function purchaseDiscrepancy(kind: PurchaseFilter['discrepancy']): Prisma.Sql {
   if (!kind) return Prisma.empty;
-  const points = kind === 'points';
+  const comparison = {
+    points: Prisma.sql`posted.points <> d.points`,
+    shortfall: Prisma.sql`posted.points < d.points`,
+    excess: Prisma.sql`posted.points > d.points`,
+    evaluation: undefined,
+  }[kind];
   return Prisma.sql`AND EXISTS (
-    SELECT 1 ${points ? frozenDetails : Prisma.sql`FROM reward_source_evaluation e`}
+    SELECT 1 ${comparison ? frozenDetails : Prisma.sql`FROM reward_source_evaluation e`}
     JOIN reward posted ON posted.organization_id = e.organization_id
       AND posted.user_id = e.subject_user_id AND posted.trigger_event = e.trigger_event
       AND posted.source_reference = e.source_reference
@@ -373,8 +378,8 @@ function purchaseDiscrepancy(kind: PurchaseFilter['discrepancy']): Prisma.Sql {
       AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
       AND cardinality(e.rule_ids) > 0
       ${
-        points
-          ? Prisma.sql`AND posted.rule_id = d.rule_id AND d.points > 0 AND posted.points > 0 AND posted.points <> d.points`
+        comparison
+          ? Prisma.sql`AND posted.rule_id = d.rule_id AND d.points > 0 AND posted.points > 0 AND ${comparison}`
           : Prisma.sql`AND posted.rule_id <> ALL(e.rule_ids)`
       }
       AND NOT EXISTS (

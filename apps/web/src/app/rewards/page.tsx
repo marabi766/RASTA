@@ -8,16 +8,16 @@ import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
-  EVALUATION_DISCREPANCY,
   EXPANDED_GRANT_LIMIT,
-  POINT_DISCREPANCY,
   PURCHASE_HISTORY,
+  type PurchaseDiscrepancy,
   type PurchaseGroup,
   RECENT_GRANT_LIMIT,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
   isPurchaseDiscrepancy,
+  purchaseDiscrepancies,
   readPurchaseEvaluation,
   rewardsEnabled,
 } from '@/server/rewards';
@@ -53,6 +53,36 @@ const activity = {
 };
 const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
+const discrepancyLabels = {
+  points: {
+    show: 'فقط خریدهای دارای مغایرت امتیاز',
+    clear: 'حذف فیلتر مغایرت امتیاز',
+    total: 'امتیاز خریدهای دارای مغایرت',
+    description:
+      'فقط خریدهایی نمایش داده می‌شوند که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش با مقدار رزروشده تفاوت دارد.',
+  },
+  shortfall: {
+    show: 'فقط خریدهای دارای کسری امتیاز',
+    clear: 'حذف فیلتر کسری امتیاز',
+    total: 'امتیاز خریدهای دارای کسری امتیاز',
+    description:
+      'در هر خرید، امتیاز ثبت‌شدهٔ دست‌کم یک پاداش کمتر از مقدار رزروشده برای همان پاداش است.',
+  },
+  excess: {
+    show: 'فقط خریدهای دارای مازاد امتیاز',
+    clear: 'حذف فیلتر مازاد امتیاز',
+    total: 'امتیاز خریدهای دارای مازاد امتیاز',
+    description:
+      'در هر خرید، امتیاز ثبت‌شدهٔ دست‌کم یک پاداش بیشتر از مقدار رزروشده برای همان پاداش است.',
+  },
+  evaluation: {
+    show: 'فقط خریدهای دارای پاداش خارج از قواعد ارزیابی',
+    clear: 'حذف فیلتر پاداش خارج از ارزیابی',
+    total: 'امتیاز خریدهای دارای پاداش خارج از ارزیابی',
+    description:
+      'در هر خرید دست‌کم یک پاداش خارج از قواعد ارزیابی اولیه ثبت شده است. خریدهایی که وضعیت تطبیق آن‌ها نامشخص است نمایش داده نمی‌شوند.',
+  },
+} satisfies Record<PurchaseDiscrepancy, Record<'show' | 'clear' | 'total' | 'description', string>>;
 const grantFilterLabels = {
   unmatched: 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه',
   excess: 'فقط پاداش‌های دارای مازاد امتیاز',
@@ -523,8 +553,6 @@ export default async function RewardsPage({
   const purchases = params.history === PURCHASE_HISTORY;
   const discrepancy =
     purchases && isPurchaseDiscrepancy(params.discrepancy) ? params.discrepancy : undefined;
-  const outsideEvaluation = discrepancy === EVALUATION_DISCREPANCY;
-  const differentPoints = discrepancy === POINT_DISCREPANCY;
   const pageLimit =
     typeof params.limit === 'string' &&
     (params.limit === String(EXPANDED_GRANT_LIMIT) ||
@@ -750,28 +778,15 @@ export default async function RewardsPage({
                   </fieldset>
                   <div className="flex flex-wrap gap-2">
                     <Button type="submit">اعمال بازه</Button>
-                    <ButtonLink
-                      tone="quiet"
-                      href={purchaseFilterHref(
-                        rule,
-                        differentPoints ? undefined : POINT_DISCREPANCY,
-                      )}
-                    >
-                      {differentPoints
-                        ? 'حذف فیلتر مغایرت امتیاز'
-                        : 'فقط خریدهای دارای مغایرت امتیاز'}
-                    </ButtonLink>
-                    <ButtonLink
-                      tone="quiet"
-                      href={purchaseFilterHref(
-                        rule,
-                        outsideEvaluation ? undefined : EVALUATION_DISCREPANCY,
-                      )}
-                    >
-                      {outsideEvaluation
-                        ? 'حذف فیلتر پاداش خارج از ارزیابی'
-                        : 'فقط خریدهای دارای پاداش خارج از قواعد ارزیابی'}
-                    </ButtonLink>
+                    {purchaseDiscrepancies.map((kind) => (
+                      <ButtonLink
+                        key={kind}
+                        tone="quiet"
+                        href={purchaseFilterHref(rule, discrepancy === kind ? undefined : kind)}
+                      >
+                        {discrepancyLabels[kind][discrepancy === kind ? 'clear' : 'show']}
+                      </ButtonLink>
+                    ))}
                     {(grantedFrom || grantedThrough) && (
                       <ButtonLink tone="quiet" href={clearDatesHref}>
                         پاک کردن بازه
@@ -780,9 +795,9 @@ export default async function RewardsPage({
                   </div>
                   {discrepancy && (
                     <p className="text-sm text-content-muted">
-                      {outsideEvaluation
-                        ? 'در هر خرید دست‌کم یک پاداش خارج از قواعد ارزیابی اولیه ثبت شده است. خریدهایی که وضعیت تطبیق آن‌ها نامشخص است نمایش داده نمی‌شوند.'
-                        : 'فقط خریدهایی نمایش داده می‌شوند که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش با مقدار رزروشده تفاوت دارد.'}{' '}
+                      {discrepancyLabels[discrepancy].description}{' '}
+                      {(discrepancy === 'shortfall' || discrepancy === 'excess') &&
+                        'خریدی که هم کسری و هم مازاد دارد در هر دو فهرست دیده می‌شود. '}
                       جمع امتیاز هر خرید همهٔ پاداش‌های آن را در بازه و قاعدهٔ انتخابی در بر
                       می‌گیرد.
                     </p>
@@ -927,13 +942,11 @@ export default async function RewardsPage({
                   <dl className="grid gap-4 sm:grid-cols-2">
                     <div>
                       <dt className="text-sm text-content-muted">
-                        {outsideEvaluation
-                          ? 'امتیاز خریدهای دارای پاداش خارج از ارزیابی'
-                          : differentPoints
-                            ? 'امتیاز خریدهای دارای مغایرت'
-                            : rule
-                              ? 'امتیاز خرید از قاعدهٔ انتخابی'
-                              : 'کل امتیازهای کسب‌شده از خرید'}
+                        {discrepancy
+                          ? discrepancyLabels[discrepancy].total
+                          : rule
+                            ? 'امتیاز خرید از قاعدهٔ انتخابی'
+                            : 'کل امتیازهای کسب‌شده از خرید'}
                       </dt>
                       <dd className="mt-1 text-xl font-bold tabular-nums">
                         {points(result.data.purchaseSummary.grossPoints)}

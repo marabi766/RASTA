@@ -38,10 +38,15 @@ const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED'])
 export const PURCHASE_HISTORY = 'purchases';
 export const POINT_DISCREPANCY = 'points';
 export const EVALUATION_DISCREPANCY = 'evaluation';
-export function isPurchaseDiscrepancy(
-  value: unknown,
-): value is typeof POINT_DISCREPANCY | typeof EVALUATION_DISCREPANCY {
-  return value === POINT_DISCREPANCY || value === EVALUATION_DISCREPANCY;
+export const purchaseDiscrepancies = [
+  POINT_DISCREPANCY,
+  'shortfall',
+  'excess',
+  EVALUATION_DISCREPANCY,
+] as const;
+export type PurchaseDiscrepancy = (typeof purchaseDiscrepancies)[number];
+export function isPurchaseDiscrepancy(value: unknown): value is PurchaseDiscrepancy {
+  return purchaseDiscrepancies.some((kind) => kind === value);
 }
 
 const purchaseTrigger = 'ORDER_COMPLETED';

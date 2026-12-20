@@ -229,7 +229,7 @@ export const listRewardRulesQuerySchema = z
 export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 
 const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
-export const purchaseDiscrepancies = ['points', 'evaluation'] as const;
+export const purchaseDiscrepancies = ['points', 'shortfall', 'excess', 'evaluation'] as const;
 
 export const myRewardsQuerySchema = z
   .object({

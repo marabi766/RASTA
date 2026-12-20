@@ -1680,9 +1680,15 @@ describe('reward module selection', () => {
       expect(tx.reward.findMany).not.toHaveBeenCalled();
     });
 
-    it.each(['points', 'evaluation'])(
+    const discrepancyCases = [
+      ['points', '<>'],
+      ['shortfall', '<'],
+      ['excess', '>'],
+      ['evaluation', ''],
+    ];
+    it.each(discrepancyCases)(
       'checks owned %s discrepancies for heads and totals',
-      async (discrepancy) => {
+      async (discrepancy, operator) => {
         harness = await start(profile('rewards'));
         const { api, tx } = harness;
         const read = () => api('driver').get(root + '/me');
@@ -1732,10 +1738,13 @@ describe('reward module selection', () => {
           expect(sql.sql).toContain('f.rule_id IS NULL');
           expect(sql.sql).toContain('posted.organization_id = e.organization_id');
           expect(sql.sql).toContain('posted.user_id = e.subject_user_id');
-          if (discrepancy === 'points') {
+          if (operator) {
+            expect(sql.sql).toContain('d.organization_id = e.organization_id');
+            expect(sql.sql).toContain('d.source_reference = e.source_reference');
             expect(sql.sql).toContain('d.rule_id = ANY(e.rule_ids)');
             expect(sql.sql).toContain('posted.rule_id = d.rule_id');
-            expect(sql.sql).toContain('posted.points <> d.points');
+            expect(sql.sql).toContain('d.points > 0 AND posted.points > 0');
+            expect(sql.sql).toContain(`posted.points ${operator} d.points`);
           } else {
             expect(sql.sql).toContain('posted.rule_id <> ALL(e.rule_ids)');
             expect(sql.sql).not.toContain('reward_purchase_reservation_detail');

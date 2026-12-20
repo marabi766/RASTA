@@ -426,9 +426,13 @@ it('counts every purchase grant but each member order once across cursor pages',
       expect(await asActor(member, () => rewards.myPurchase(next))).toEqual(complete);
       const differences = { discrepancy: 'points' } as const;
       // Even an evaluated purchase has no proven difference without frozen amounts.
-      expect(
-        await asActor(member, () => rewards.myRewards(1, undefined, triggerEvent, differences)),
-      ).toMatchObject({ rewards: [], purchaseSummary: { grossPoints: 0, orderCount: 0 } });
+      for (const discrepancy of ['points', 'shortfall', 'excess'] as const) {
+        expect(
+          await asActor(member, () =>
+            rewards.myRewards(1, undefined, triggerEvent, { discrepancy }),
+          ),
+        ).toMatchObject({ rewards: [], purchaseSummary: { grossPoints: 0, orderCount: 0 } });
+      }
 
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
       const outsideRule = await createRule(member, 3);
@@ -437,6 +441,8 @@ it('counts every purchase grant but each member order once across cursor pages',
         asActor(member, () =>
           prisma.transaction(async (tx) => {
             const matchingOrder = order();
+            const shortOrder = order();
+            const incompleteOrder = order();
             const pendingOrder = order();
             const pendingAt = new Date('2026-01-16T00:00:00Z');
             const malformedOrder = order();
@@ -456,6 +462,8 @@ it('counts every purchase grant but each member order once across cursor pages',
             // Same order key as the member, but different owners of the evidence.
             for (const [actor, sourceReference, ruleIds] of [
               [member, matchingOrder, [localRule, nextRule]],
+              [member, shortOrder, [localRule]],
+              [member, incompleteOrder, [localRule, nextRule, foreignRule]],
               [member, pendingOrder, [nextRule, localRule, nextRule]],
               [member, unknownOrder, []],
               [member, malformedOrder, [localRule, '\u00a0']],
@@ -485,6 +493,9 @@ it('counts every purchase grant but each member order once across cursor pages',
               VALUES
                 (${org.a}, ${triggerEvent}, ${matchingOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${matchingOrder}, ${nextRule}, 5, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${shortOrder}, ${localRule}, 7, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${incompleteOrder}, ${nextRule}, 5, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${incompleteOrder}, ${foreignRule}, 1, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${pendingOrder}, ${nextRule}, 15, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${peerRule}, 1, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${localRule}, 1, '2026-01'),
@@ -623,6 +634,45 @@ it('counts every purchase grant but each member order once across cursor pages',
             });
             expect(narrowed.rewards.map((row) => row.id)).toEqual([next]);
             expect(narrowed.purchaseSummary).toMatchObject({ grossPoints: 5, orderCount: 1 });
+
+            // The owned grant lacks detail. Only another member and another tenant
+            // have grants matching these frozen amounts, one below and one above.
+            for (const [actor, ruleId] of [
+              [member, localRule],
+              [peer, nextRule],
+              [foreign, foreignRule],
+            ] as const) {
+              await asActor(actor, () =>
+                tx.reward.create({ data: { ...extraGrant(incompleteOrder), ...actor, ruleId } }),
+              );
+            }
+            // The two grants offset exactly against the frozen 5 and 15 points.
+            const above = { ...extraGrant(pendingOrder), ruleId: localRule, points: 7 };
+            const below = { ...extraGrant(pendingOrder), ruleId: nextRule, points: 13 };
+            const short = { ...extraGrant(shortOrder), ruleId: localRule, points: 4 };
+            await tx.reward.createMany({
+              data: [
+                { ...above, grantedAt: new Date(end.getTime() + 2000) },
+                { ...below, grantedAt: new Date(end.getTime() + 1000) },
+                { ...short, grantedAt: new Date(end.getTime() + 3000) },
+              ],
+            });
+            for (const [discrepancy, firstIds, lastIds, grossPoints] of [
+              ['shortfall', [short.id], [above.id, below.id], 24],
+              ['excess', [above.id, below.id], [next, other, oldest.id], 41],
+            ] as const) {
+              const readPage = (cursor?: string) =>
+                history.myRewards(1, cursor, triggerEvent, { discrepancy });
+              const firstPage = await readPage();
+              expect(firstPage.rewards.map(({ id }) => id)).toEqual(firstIds);
+              expect(firstPage.nextCursor).toBe(firstIds[0]);
+              expect(firstPage.purchaseSummary).toMatchObject({ grossPoints, orderCount: 2 });
+              const lastPage = await readPage(firstPage.nextCursor);
+              expect(lastPage.rewards.map(({ id }) => id)).toEqual(lastIds);
+              expect(lastPage.nextCursor).toBeUndefined();
+              expect(lastPage.purchaseSummary).toEqual(firstPage.purchaseSummary);
+              expect(lastPage.balance?.totalPoints).toBe(77);
+            }
             throw rollback;
           }),
         ),
