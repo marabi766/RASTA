@@ -180,13 +180,21 @@ function harness(failure?: Failure) {
     ...callbacks,
     prepare: async () => ({
       lockRfq: async () => true,
-      lockRoundAndVerify: async () => ({ round, selection, opened }),
+      lockRoundAndVerify: async () => ({
+        round,
+        selection,
+        opened,
+        evaluatedAt: new Date(opened.receivedAt),
+        standingAsOf: opened.receivedAt,
+        qualifiedIds: [selection.quotationId],
+      }),
     }),
     record: async (tx, _scope, transition) => {
       (tx as ExtendedPrismaClient & { draft: Draft }).draft.status = transition.status;
       history.push(transition.step.decision);
       return 1;
     },
+    issue: jest.fn(),
     enqueueAudit: createEnqueueDecisionAudit(env),
     store: {
       async execute(_endpoint, _request, _body, _status, work) {

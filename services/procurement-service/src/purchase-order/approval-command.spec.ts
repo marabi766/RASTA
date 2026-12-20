@@ -16,6 +16,8 @@ import { IdempotencyStore, idempotentRequest } from '../shared/idempotency';
 import { ApprovalCommand } from './approval-command';
 import { createEnqueueDecisionAudit } from './approval-decision-audit';
 
+import { createIssuePurchaseOrder } from './issue-purchase-order';
+
 type Decide = Awaited<ReturnType<typeof prepareApprovalDecision>>;
 type Round = Parameters<Decide>[0];
 const env = {
@@ -123,7 +125,8 @@ class Harness {
   chosen = selection;
   time = now;
   liveRoles: string[] = [step.role];
-  failure?: 'allocation' | 'insert' | 'receipt';
+  failure?: 'allocation' | 'insert' | 'receipt' | 'award' | 'event';
+  readonly persist = jest.fn();
   readonly allocate = jest.fn();
   affected = 1;
   readonly refused = jest.fn().mockResolvedValue(undefined);
@@ -178,7 +181,14 @@ class Harness {
         },
         lockRoundAndVerify: async (tx) => {
           this.locked.add(tx);
-          return { round: this.draft(tx).round, selection: this.chosen, opened: this.bid };
+          return {
+            round: this.draft(tx).round,
+            selection: this.chosen,
+            opened: this.bid,
+            evaluatedAt: now,
+            standingAsOf: now.toISOString(),
+            qualifiedIds: [identity.quotationId],
+          };
         },
       }),
       clock: {
@@ -204,6 +214,7 @@ class Harness {
         draft.steps.push(transition);
         return this.affected;
       },
+      issue: createIssuePurchaseOrder(env),
       enqueueAudit: (tx, audit) => enqueue(tx, { ...audit, ...auditPatch }),
       auditRefusal: this.refused,
     });
@@ -221,8 +232,17 @@ class Harness {
     const hold = jest.fn().mockResolvedValue([{ held: 1 }]);
     const tx = {
       $queryRaw: hold,
+      $executeRaw: async (_sql: TemplateStringsArray, ...values: unknown[]) => {
+        const draft = this.draft(tx);
+        expect(draft.round.status).toBe('APPROVED');
+        this.persist(...values);
+        if (this.failure === 'award') return 0;
+        draft.round = { ...draft.round, status: 'CONSUMED' };
+        return 1;
+      },
       $queryRawUnsafe: async (_sql: string, streamTopic: string, partitionKey: string) => {
         this.allocate(streamTopic, partitionKey);
+        if (partitionKey.startsWith('PO_')) return [{ allocated: 1n }];
         const draft = this.draft(tx);
         if (this.failure === 'allocation') return [];
         draft.sequence += 1;
@@ -231,6 +251,8 @@ class Harness {
       outboxMessage: {
         create: async ({ data }: { data: Audit }) => {
           this.draft(tx).audits.push(data);
+          if (this.failure === 'event' && data.eventName === 'PURCHASE_ORDER_ISSUED')
+            throw new Error('Private database detail');
           if (this.failure === 'insert') throw new Error('Private database detail');
         },
       },
@@ -374,15 +396,66 @@ describe('ApprovalCommand', () => {
     const receipt = { approvalId: pending.id, stepOrder: 1, decision: 'APPROVED' };
     expect(await h.execute({ ...grant, reason: 'دلیل\r\nمحرمانه' })).toEqual(receipt);
     await h.execute(grant, second, 'final-key', { ...target, currentStepOrder: 2 });
-    expect(h.state.round.status).toBe('APPROVED');
+    expect(h.state.round.status).toBe('CONSUMED');
     expect(await h.execute({ ...grant, reason: 'دلیل\nمحرمانه' })).toEqual(receipt);
     expect(h.state.steps).toHaveLength(2);
     expect(h.state.audits.map((row) => row.streamSeq)).toEqual([
       priorSequence + 1,
       priorSequence + 2,
+      1,
     ]);
+    expect(h.persist).toHaveBeenCalledTimes(1);
+    expect(h.persist.mock.calls[0]).toEqual(
+      expect.arrayContaining([BigInt(threshold), BigInt(opened.content.unitPriceMinor)]),
+    );
+    const issued = h.state.audits[2]!;
+    expect(issued.eventName).toBe('PURCHASE_ORDER_ISSUED');
+    expect(eventEnvelopeSchema.parse(issued.payload).payload).toStrictEqual({
+      purchaseOrderId: issued.partitionKey,
+      rfqId: identity.rfqId,
+      quotationId: identity.quotationId,
+      quantity: 3,
+      supplierOrganizationId: supplier,
+      approvalRequestId: pending.id,
+      issuedAt: now.toISOString(),
+    });
     expect(h.state.receipts.get(key)?.body).toEqual(receipt);
   });
+
+  it('serializes competing final grants and replays only the winner', async () => {
+    const h = new Harness();
+    await h.execute();
+    const final = { ...target, currentStepOrder: 2 };
+    const decide = () => h.execute(grant, second, 'final-key', final);
+    const [winner, other] = await Promise.allSettled([
+      decide(),
+      h.execute(grant, person('other'), 'other-key', final),
+    ]);
+    expect(winner).toMatchObject({ status: 'fulfilled' });
+    expect(other).toMatchObject({ status: 'rejected', reason: stale });
+    expect(await decide()).toEqual({ approvalId: pending.id, stepOrder: 2, decision: 'APPROVED' });
+    expect(h.persist).toHaveBeenCalledTimes(1);
+    expect(h.state.receipts.size).toBe(2);
+    expect(h.state.audits).toHaveLength(3);
+  });
+
+  it.each(['award', 'event', 'receipt'] as const)(
+    'rolls back final approval on %s failure',
+    async (failure) => {
+      const h = new Harness();
+      await h.execute();
+      const before = h.state;
+      h.failure = failure;
+      await expect(
+        h.execute(grant, second, 'final-key', { ...target, currentStepOrder: 2 }),
+      ).rejects.toBeDefined();
+      expect(h.persist).toHaveBeenCalledTimes(1);
+      expect(h.state).toBe(before);
+      expect(h.state.round.status).toBe('PENDING');
+      expect(h.state.audits).toHaveLength(1);
+      expect(h.state.receipts.size).toBe(1);
+    },
+  );
 
   it('binds the key to actor, command and original step', async () => {
     const h = new Harness();
@@ -414,6 +487,20 @@ describe('ApprovalCommand', () => {
     h.chosen = { ...selection, matrixDigest: 'b'.repeat(64) };
     await expect(h.execute({ decision: 'REJECT' })).rejects.toMatchObject(stale);
     expect(h.state.audits).toHaveLength(1);
+  });
+
+  it('refuses self-approval and stale terms at the final step without issuing', async () => {
+    const h = new Harness();
+    await h.execute();
+    const before = h.state;
+    const final = { ...target, currentStepOrder: 2 };
+    await expect(h.execute(grant, requester, 'self-key', final)).rejects.toMatchObject({
+      status: 403,
+    });
+    h.chosen = { ...selection, matrixDigest: 'b'.repeat(64) };
+    await expect(h.execute(grant, second, 'stale-key', final)).rejects.toMatchObject(stale);
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.state).toBe(before);
   });
 
   it.each(['price', 'matrix'])('refuses changed %s for the locked bid', async (field) => {

@@ -140,6 +140,7 @@ const rfq = {
   organizationId: buyer,
   closedAt: new Date('2031-01-02T00:00:00Z'),
   cancelledAt: null,
+  updatedAt: new Date('2031-01-04T00:00:00Z'),
   status: 'EVALUATED',
   version: 4,
   totalQuantity: 3,
@@ -186,6 +187,7 @@ const local = links.map((link) => ({
 }));
 const receipt = links[0].receipt;
 const request = {
+  evaluatedAt: null,
   ...pending,
   steps: policy.steps,
   quotationId: identity.quotationId,
@@ -264,11 +266,13 @@ class Harness {
         )
       : await work({ hold: jest.fn(), complete: this.complete }),
   }));
+  readonly issue = jest.fn();
   readonly command = new ApprovalCommand({
     ...this.deps,
     prepare: this.prepare,
     prisma: { transaction: this.transaction },
     store: { execute: this.executeStore } as unknown as ApprovalDependencies['store'],
+    issue: this.issue,
     record: this.record,
     enqueueAudit: this.enqueueAudit,
     auditRefusal: this.auditRefusal,
@@ -284,6 +288,7 @@ class Harness {
   }
   async denied(status: number, caller = context, currentStepOrder = 1): Promise<void> {
     await expect(this.execute(caller, currentStepOrder)).rejects.toMatchObject({ status });
+    expect(this.issue).not.toHaveBeenCalled();
     expect(this.record).not.toHaveBeenCalled();
     expect(this.enqueueAudit).not.toHaveBeenCalled();
     expect(this.complete).not.toHaveBeenCalled();
@@ -485,6 +490,10 @@ describe('approval decision evidence', () => {
   it.each([
     [{ asOf: opened.receivedAt }, 503],
     [{ goodsSupplyApprovedAt: null }, 422],
+    [
+      { suspensions: [{ suspensionId: 's1', suspendedAt: opened.receivedAt, reinstatedAt: null }] },
+      422,
+    ],
   ] as const)('rejects invalid supplier proof %j', async (change, status) => {
     const h = new Harness();
     h.fetchStanding.mockResolvedValue({ ...standing, ...change });
@@ -515,6 +524,43 @@ describe('approval decision evidence', () => {
     h.lockRequest.mockResolvedValue([{ ...request, currentStepOrder: 2 }]);
     await h.denied(409);
   });
+  it('rejects a competing grant after a pending observation loses the RFQ lock race', async () => {
+    const h = new Harness();
+    h.lockRequest.mockResolvedValue([
+      { ...request, status: 'CONSUMED', currentStepOrder: null, evaluatedAt: rfq.updatedAt },
+    ]);
+    h.lockRfq.mockResolvedValue({
+      ...rfq,
+      status: 'AWARDED',
+      version: rfq.version + 1,
+      updatedAt: now,
+    });
+    await h.denied(409);
+  });
+
+  it('revalidates the signed evaluation at its original time after award without reissuing', async () => {
+    const h = new Harness();
+    h.replay = true;
+    const consumed = {
+      ...request,
+      status: 'CONSUMED',
+      currentStepOrder: null,
+      evaluatedAt: rfq.updatedAt,
+    };
+    h.lookup.mockResolvedValue([consumed]);
+    h.lockRequest.mockResolvedValue([consumed]);
+    h.lockRfq.mockResolvedValue({
+      ...rfq,
+      status: 'AWARDED',
+      version: rfq.version + 1,
+      updatedAt: now,
+    });
+    await expect(h.execute()).resolves.toMatchObject({ decision: 'APPROVED' });
+    expect(frozenEvaluation).toHaveBeenCalledWith(h.tx, expect.anything(), rfq);
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.record).not.toHaveBeenCalled();
+  });
+
   it('rechecks the original step for a replay after advancement without writing again', async () => {
     const h = new Harness();
     h.replay = true;

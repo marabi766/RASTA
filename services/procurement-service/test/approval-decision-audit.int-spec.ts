@@ -140,7 +140,14 @@ function fixture(h: RfqHarness) {
         lockRfq: async () => scope.organizationId === organizationId && scope.rfqId === rfqId,
         lockRoundAndVerify: async () =>
           scope.id === target.id && scope.authorityOrganizationId === authorityOrganizationId
-            ? { round: observed, selection, opened }
+            ? {
+                round: observed,
+                selection,
+                opened,
+                evaluatedAt: new Date(opened.receivedAt),
+                standingAsOf: opened.receivedAt,
+                qualifiedIds: [selection.quotationId],
+              }
             : null,
       };
     },
@@ -157,6 +164,7 @@ function fixture(h: RfqHarness) {
       writer = tx;
       return 1;
     },
+    issue: jest.fn(),
     enqueueAudit: async (tx, audit) => {
       expect(tx).toBe(writer);
       await enqueue(tx, audit);
