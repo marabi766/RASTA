@@ -15,6 +15,7 @@ const messages = {
     'امتیاز و تاریخ‌ها را بررسی کنید. پایان باید پس از آغاز باشد. سقف و دوره را با هم وارد کنید یا هر دو را خالی بگذارید.',
   EXPIRED: 'مهلت ارسال این فرم گذشته است. پیش از ثبت دوباره، فهرست قواعد را بررسی کنید.',
   REJECTED: 'درخواست پذیرفته نشد. دسترسی و اطلاعات قاعده را بررسی کنید.',
+  IN_PROGRESS: 'درخواست در حال بررسی است. پیش از ارسال دوباره، فهرست قواعد را بررسی کنید.',
   UNCONFIRMED:
     'نتیجهٔ ثبت مشخص نیست. فقط همین درخواست را دوباره بفرستید یا فهرست قواعد را بررسی کنید.',
 };
@@ -30,8 +31,10 @@ export function RewardRuleForm({
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
   const retry = useRef<FormData | null>(null);
+  const retrying = state.kind === 'UNCONFIRMED' || state.kind === 'IN_PROGRESS';
+  const expired = state.kind === 'EXPIRED' || (state.kind === 'UNCONFIRMED' && state.expired);
   const locked =
-    state.kind === 'EXPIRED' ||
+    expired ||
     state.kind === 'REFUSED' ||
     state.kind === 'RESTRICTED' ||
     state.kind === 'UNAVAILABLE';
@@ -43,15 +46,20 @@ export function RewardRuleForm({
     sending.current = true;
     setPending(true);
     try {
-      const result = await submitRewardRule(request);
-      // A refused retry cannot settle the earlier attempt. Keep the exact key and payload.
-      if (result.kind === 'UNCONFIRMED') retry.current = request;
-      if (retry.current && result.kind !== 'CREATED' && result.kind !== 'EXPIRED') {
-        setState({ kind: 'UNCONFIRMED' });
+      const result = await submitRewardRule(state, request);
+      if (result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS') retry.current = request;
+      if (retrying && result.kind !== 'CREATED' && result.kind !== 'EXPIRED') {
+        setState({
+          ...state,
+          kind: 'UNCONFIRMED',
+          ...(result.kind === 'UNCONFIRMED' && result.expired && { expired: true }),
+        });
       } else setState(result);
     } catch {
       retry.current = request;
-      setState({ kind: 'UNCONFIRMED' });
+      // The action response itself may be lost. Keep the signed key even without a trace id.
+      if (!retrying)
+        setState({ kind: 'UNCONFIRMED', submissionId: submission.id, correlationId: '-' });
     } finally {
       sending.current = false;
       setPending(false);
@@ -67,7 +75,6 @@ export function RewardRuleForm({
         </a>
       </p>
     );
-  const retrying = state.kind === 'UNCONFIRMED';
   return (
     <form method="post" onSubmit={submit} className="space-y-4" aria-busy={pending}>
       <input type="hidden" name={CSRF_FIELD} value={csrf} />
@@ -138,7 +145,11 @@ export function RewardRuleForm({
       </fieldset>
       {state.kind !== 'IDLE' && (
         <p role="alert" className="text-sm text-danger">
-          {'reason' in state ? SESSION_REFUSAL_MESSAGES[state.reason] : messages[state.kind]}
+          {'reason' in state
+            ? SESSION_REFUSAL_MESSAGES[state.reason]
+            : expired
+              ? messages.EXPIRED
+              : messages[state.kind]}
         </p>
       )}
       <Button type="submit" disabled={pending || locked}>
