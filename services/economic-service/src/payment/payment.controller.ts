@@ -17,12 +17,13 @@ import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
-import { toPaymentIntentView, type PaymentIntentRow } from '../shared/views';
+import { toPaymentIntentView } from '../shared/views';
 import {
   listPaymentsQuerySchema,
   refundPaymentSchema,
   type ListPaymentsQuery,
   type PaymentIntentView,
+  type RefundJournalStatus,
   type RefundPaymentDto,
 } from './dto';
 
@@ -76,12 +77,17 @@ export class PaymentController {
       'The authoritative current state, unlike a replayed top-up response, which is the ' +
       'historical one (docs/06 § 6.8). A CAPTURED intent whose refund has not finished says ' +
       'so in `failureReason`: `REFUND_REQUESTED`, `REFUND_UNKNOWN`, `REFUNDED_NOT_REVERSED` ' +
-      'or `REFUND_DECLINED_RELEASE_PENDING` (ADR-064).',
+      'or `REFUND_DECLINED_RELEASE_PENDING` (ADR-064). For REFUNDED intents, `refundJournal` ' +
+      'is POSTED only for a verified matching reversal, otherwise UNVERIFIED. It is null for other states.',
   })
-  async get(@Param('id') id: string) {
+  async get(@Param('id') id: string): Promise<
+    PaymentIntentView & {
+      refundJournal: RefundJournalStatus;
+    }
+  > {
     assertNotAuditor();
-    const row = await this.payments.get(id);
-    return toPaymentIntentView(row as PaymentIntentRow);
+    const { intent, refundJournal } = await this.payments.get(id);
+    return { ...toPaymentIntentView(intent), refundJournal };
   }
 
   @Post(':id/refund')

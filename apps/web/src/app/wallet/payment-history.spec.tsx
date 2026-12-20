@@ -70,6 +70,8 @@ const topUp = {
 };
 const creditPosted = 'افزایش موجودی کیف پول بابت این پرداخت ثبت شد.';
 const creditUnknown = 'ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.';
+const reversalPosted = 'سند برگشت این پرداخت در دفتر کل ثبت شد.';
+const reversalUnknown = 'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.';
 
 function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebSession {
   return {
@@ -264,6 +266,7 @@ it.each(['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN'])(
         capturedAt: null,
         refundedAt: null,
         originalCredit: null,
+        refundJournal: null,
       },
     });
     expect(await fetchPaymentIntents(session('ORG-A', [role]), wallet)).toEqual({
@@ -361,7 +364,13 @@ it('returns only the credit verdict alongside the selected payment display field
   expect(creditReads()).toEqual([]);
   expect(await fetchPaymentIntent(session(), wallet, payment.id)).toEqual({
     kind: 'OK',
-    data: { ...row, capturedAt: createdAt, refundedAt: null, originalCredit: 'POSTED' },
+    data: {
+      ...row,
+      capturedAt: createdAt,
+      refundedAt: null,
+      originalCredit: 'POSTED',
+      refundJournal: null,
+    },
   });
   expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
   expectReadOnlyRequests();
@@ -419,6 +428,39 @@ it.each([401, 403, 404, 503])(
   },
 );
 
+it.each([undefined, null, 'UNVERIFIED', 'JRN-PRIVATE', { status: 'POSTED' }])(
+  'keeps missing or invalid reversal evidence unverified %#',
+  async (refundJournal) => {
+    const row = {
+      ...reconciled,
+      capturedAt: createdAt,
+      refundJournal,
+      reversalJournalId: 'JRN-PRIVATE',
+    };
+    items = [row];
+    detailResponse = () => Response.json(row);
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(html).toContain(creditPosted);
+    expect(html).toContain(reversalUnknown);
+    expect(html).not.toContain(reversalPosted);
+    expect(html).not.toMatch(/JRN-PRIVATE|TXN-A|بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت/);
+    expectReadOnlyRequests();
+  },
+);
+
+it('withholds reversal confirmation when the original credit belongs to another tenant', async () => {
+  items = [];
+  detailResponse = () =>
+    Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
+  transactionResponse = () => Response.json({ ...topUp, organizationId: 'ORG-B' });
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  expect(html).toContain(creditUnknown);
+  expect(html).toContain(reversalUnknown);
+  expect(html).not.toContain(reversalPosted);
+  expect(html).not.toMatch(/ORG-B|TXN-A|بازپرداخت تکمیل شد/);
+  expectReadOnlyRequests();
+});
+
 it('reopens the same payment after fixture reconciliation removes it from pending refunds', async () => {
   const query = {
     ctx: pageContext(session()),
@@ -431,18 +473,23 @@ it('reopens the same payment after fixture reconciliation removes it from pendin
   };
   const capture = `زمان تأیید پرداخت ${formatJalaliDateTime(awaitingReversal.capturedAt)}`;
   items = [awaitingReversal];
-  detailResponse = () => Response.json(awaitingReversal);
+  detailResponse = () => Response.json({ ...awaitingReversal, refundJournal: 'POSTED' });
   const capturedUtc = '2026-10-10T09:30:00.000Z';
   transactionResponse = () =>
     Response.json({ ...topUp, occurredAt: capturedUtc, settledAt: capturedUtc });
   const before = await render(query);
+  expect(before).not.toContain(reversalPosted);
+  expect(before).not.toContain(reversalUnknown);
   expect(before).toContain('در انتظار ثبت سند برگشت در دفتر کل');
   expect(before).toContain(capture);
   expect(before).not.toMatch(/زمان تکمیل بازپرداخت|بازپرداخت تکمیل شد/);
 
   items = [];
-  detailResponse = () => Response.json(reconciled);
+  detailResponse = () =>
+    Response.json({ ...reconciled, refundJournal: 'POSTED', reversalJournalId: 'JRN-PRIVATE' });
   const after = await render(query);
+  expect(after).toContain(reversalPosted);
+  expect(after).not.toMatch(/JRN-PRIVATE|POSTED/);
   expect(after).toContain(capture);
   expect(after).toContain('بازپرداخت تکمیل شد');
   expect(after).toContain(`زمان تکمیل بازپرداخت ${formatJalaliDateTime(reconciled.refundedAt)}`);

@@ -58,6 +58,7 @@ const intent = z
     status: z.enum(['CREATED', 'AUTHORIZED', 'CAPTURED', 'FAILED', 'REFUNDED']),
     failureReason: z.string().nullable(),
     refundedAt: utcInstant.nullable(),
+    refundJournal: z.enum(['POSTED', 'UNVERIFIED']).catch('UNVERIFIED'),
     failedAt: utcInstant.nullable().optional(),
   })
   .refine(
@@ -96,6 +97,7 @@ export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'pro
 export type PaymentDetail = PaymentRow &
   Pick<Payment, 'capturedAt' | 'refundedAt'> & {
     readonly originalCredit: 'POSTED' | 'UNVERIFIED' | null;
+    readonly refundJournal: 'POSTED' | 'UNVERIFIED' | null;
   };
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
@@ -195,13 +197,16 @@ export async function fetchPaymentIntent(
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const { capturedAt, refundedAt } = parsed.data;
+    const credit = await originalCredit(session, parsed.data);
+    const refundJournal = credit === 'POSTED' ? parsed.data.refundJournal : 'UNVERIFIED';
     return {
       kind: 'OK',
       data: {
         ...displayRow(parsed.data),
         capturedAt,
         refundedAt,
-        originalCredit: await originalCredit(session, parsed.data),
+        originalCredit: credit,
+        refundJournal: parsed.data.progress === 'REFUNDED' ? refundJournal : null,
       },
     };
   } catch (error) {

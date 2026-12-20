@@ -91,6 +91,7 @@ function fixture(
     });
   const execute = jest.spyOn(payments, route);
   return {
+    detail: () => runWithContext(context, () => new PaymentController(payments, store).get(id)),
     list: (query: unknown) =>
       runWithContext(context, () =>
         new PaymentController(payments, store).list(listPaymentsQuerySchema.parse(query)),
@@ -252,6 +253,10 @@ const intent = {
   transactionId: topUp.transactionId,
   status: 'REFUNDED',
   failureReason: null,
+  createdAt: new Date('2026-01-01T10:00:00Z'),
+  authorizedAt: null,
+  capturedAt: new Date('2026-01-01T10:01:00Z'),
+  failedAt: null,
   refundedAt: new Date(refundedAt),
   requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument: null }),
 };
@@ -317,6 +322,74 @@ function retained(route: (typeof routes)[number], instrument?: string) {
     clearingCredit,
   };
 }
+
+describe('refund evidence on the owner detail', () => {
+  it('rechecks the linked posting without a claim, write, reason or journal identifiers', async () => {
+    const f = retained('refund');
+    const detail = await f.detail();
+    expect(detail).toMatchObject({ status: 'REFUNDED', refundJournal: 'POSTED' });
+    expect(detail).not.toHaveProperty('journalId');
+    expect(detail).not.toHaveProperty('reversalJournalId');
+    expect(JSON.stringify(detail)).not.toContain('sample refund');
+    expect(f.wallet.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: walletId, organizationId },
+      }),
+    );
+    f.journal.findMany.mockResolvedValue([f.capture]);
+    await expect(f.detail()).resolves.toMatchObject({ refundJournal: 'UNVERIFIED' });
+    expect(f.writeTransaction).not.toHaveBeenCalled();
+    expect(f.claim).not.toHaveBeenCalled();
+  });
+
+  it('rejects a foreign intent before reading financial evidence', async () => {
+    const f = retained('refund');
+    f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, ...foreign });
+    await expect(f.detail()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(f.wallet.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('does not verify a pending provider refund', async () => {
+    const f = retained('refund');
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...f.row,
+      status: 'CAPTURED',
+      failureReason: 'REFUNDED_NOT_REVERSED',
+      refundedAt: null,
+    });
+    await expect(f.detail()).resolves.toMatchObject({ refundJournal: null });
+    expect(f.wallet.findUnique).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (f: ReturnType<typeof retained>) => void]>([
+    ['missing wallet', (f) => f.wallet.findUnique.mockResolvedValue(null)],
+    [
+      'foreign wallet',
+      (f) =>
+        f.wallet.findUnique.mockResolvedValue({
+          id: walletId,
+          ...foreign,
+          currency,
+          ledgerAccountId,
+        }),
+    ],
+    ['missing transaction', (f) => f.transaction.findFirst.mockResolvedValue(null)],
+    [
+      'impossible chronology',
+      (f) =>
+        f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, refundedAt: f.row.createdAt }),
+    ],
+    [
+      'wrong provider reference',
+      (f) =>
+        f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, providerReference: 'mock_other' }),
+    ],
+  ])('does not attest a refund with %s', async (_, change) => {
+    const f = retained('refund');
+    change(f);
+    await expect(f.detail()).resolves.toMatchObject({ refundJournal: 'UNVERIFIED' });
+  });
+});
 
 it('checks the durable creator even when a retained top-up claim permits replay', async () => {
   const f = retained('topUp');
@@ -546,6 +619,9 @@ describe.each(routes)('%s retained payment', (route) => {
     const f = retained(route);
     change(f);
     await f.rejected();
+    if (route === 'refund') {
+      await expect(f.detail()).resolves.toMatchObject({ refundJournal: 'UNVERIFIED' });
+    }
   });
 
   it.each(['transaction', 'journal'] as const)('requires the matching %s', async (name) => {

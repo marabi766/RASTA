@@ -68,6 +68,8 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   );
 }
 
+const reportedRefund = 'بازپرداخت در سامانه گزارش شده است';
+
 function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -105,16 +107,23 @@ function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): J
           </p>
           <p>زمان درخواست {formatJalaliDateTime(row.createdAt)}</p>
           {row.capturedAt && <p>زمان تأیید پرداخت {formatJalaliDateTime(row.capturedAt)}</p>}
-          {row.progress === 'REFUNDED' && row.refundedAt && (
+          {row.refundJournal === 'POSTED' && row.refundedAt && (
             <p>زمان تکمیل بازپرداخت {formatJalaliDateTime(row.refundedAt)}</p>
+          )}
+          {row.refundJournal === 'UNVERIFIED' && row.refundedAt && (
+            <p>زمان اعلام‌شده برای بازپرداخت {formatJalaliDateTime(row.refundedAt)}</p>
           )}
           <p>مبلغ {formatMoney(row.amountMinor)}</p>
           <p role="status" className="font-semibold">
-            {labels[row.progress]}
+            {row.refundJournal === 'UNVERIFIED' ? reportedRefund : labels[row.progress]}
           </p>
           {row.originalCredit === 'POSTED' && <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>}
           {row.originalCredit === 'UNVERIFIED' && (
             <Alert>ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.</Alert>
+          )}
+          {row.refundJournal === 'POSTED' && <p>سند برگشت این پرداخت در دفتر کل ثبت شد.</p>}
+          {row.refundJournal === 'UNVERIFIED' && (
+            <Alert tone="warning">ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.</Alert>
           )}
         </div>
       );
@@ -169,7 +178,14 @@ function Rows({
                   </td>
                   <td className="p-3">{formatJalaliDateTime(row.createdAt)}</td>
                   <td className="p-3">{formatMoney(row.amountMinor)}</td>
-                  <td className="p-3">{labels[row.progress]}</td>
+                  <td className="p-3">
+                    {row.progress === 'REFUNDED' &&
+                    selected?.id === row.id &&
+                    selected.result.kind === 'OK' &&
+                    selected.result.data.refundJournal !== 'POSTED'
+                      ? reportedRefund
+                      : labels[row.progress]}
+                  </td>
                   <td className="p-3">
                     <ButtonLink
                       tone="secondary"

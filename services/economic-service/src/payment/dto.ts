@@ -132,6 +132,8 @@ export type ListEscalatedReconciliationsQuery = z.infer<
   typeof listEscalatedReconciliationsQuerySchema
 >;
 
+export type RefundJournalStatus = 'POSTED' | 'UNVERIFIED' | null;
+
 export interface PaymentIntentView {
   id: string;
   organizationId: string;
