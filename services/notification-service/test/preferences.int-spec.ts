@@ -24,6 +24,7 @@ import {
   orderFundsHolds,
 } from './order-fulfilled';
 import { returnDecisions } from './return-decisions';
+import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
 
 /**
@@ -100,6 +101,7 @@ describe('preferences decide who is told', () => {
     ...orderDisputes,
     ...disputeResolutions,
     ...returnDecisions,
+    { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     {
       scenario: 'physical return resolution',
       ruleKey: 'return.resolved',
