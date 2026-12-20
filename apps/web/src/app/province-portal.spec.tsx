@@ -821,7 +821,8 @@ describe('personal purchase reward history', () => {
     const gateway = jest.mocked(callGateway);
     const owner = { organizationId: actor.organizationId, userId: person.rasta_uid };
     const triggerEvent = 'ORDER_COMPLETED';
-    const historyPath = `/v1/rewards/me?triggerEvent=${triggerEvent}`;
+    const purchaseQuery = `triggerEvent=${triggerEvent}&includeReservedPoints=true`;
+    const historyPath = `/v1/rewards/me?${purchaseQuery}`;
     const history = {
       balance: null,
       rewards: [],
@@ -832,8 +833,8 @@ describe('personal purchase reward history', () => {
       }],
     };
     gateway.mockResolvedValueOnce({ data: history, correlationId: 'home-history' });
-    const probes = ['points', 'evaluation'].map(filter =>
-      `/v1/rewards/me?limit=1&triggerEvent=${triggerEvent}&discrepancy=${filter}`,
+    const probes = ['points', 'shortfall', 'evaluation'].map(filter =>
+      `/v1/rewards/me?limit=1&${purchaseQuery}&discrepancy=${filter}`,
     );
     probes.forEach(() => gateway.mockResolvedValueOnce({
       data: { ...history, outstandingPurchases: [] }, correlationId: 'home-discrepancy',
