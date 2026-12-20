@@ -9,11 +9,14 @@ import {
   returnStatusLabel,
 } from '@/lib/return-fields';
 import type { Binding } from '@/lib/unresolved-order';
+import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
 import type { ReadResult } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { readOrderReturnCredit, type OrderReturnOutcome } from '@/server/return-refund';
-import type { OrderReturnRequests } from '@/server/returns';
+import { canReadReturns, returnCallerOf, type OrderReturnRequests } from '@/server/returns';
+import { moduleEnabled, provincePageEnabled } from '@/server/province';
+import { rolesGuardAdmits } from '@/server/roles-guard';
 
 import type { ReturnFormLine } from '@/app/returns/ReturnCommandForm';
 import { ReturnCommands, type OfferedReturnCommand } from '@/app/returns/ReturnCommands';
@@ -49,6 +52,7 @@ export interface OrderReturnsProps {
   readonly binding: Binding;
   readonly sessionMaxAgeSeconds: number;
   readonly pageHref: string;
+  readonly readHref?: string;
 }
 
 export function OrderReturns(
@@ -58,23 +62,38 @@ export function OrderReturns(
   if (requests?.kind === 'OK' && requests.data.items.length > 0) {
     return orderWithLinks(props, requests.data);
   }
-  return (
-    <OrderReturnsPanel {...props}>
-      {requests ? <RequestsState requests={requests} /> : null}
-    </OrderReturnsPanel>
-  );
+  return <OrderReturnsPanel {...props} />;
 }
 
 function RequestsState({
   requests,
-}: {
-  requests: ReadResult<OrderReturnRequests>;
-}): React.JSX.Element {
-  if (requests.kind === 'UNAVAILABLE' || requests.kind === 'MALFORMED') {
+  readHref,
+}: Pick<OrderReturnsProps, 'requests' | 'readHref'>): React.JSX.Element | null {
+  if (!requests) return null;
+  if (
+    requests.kind === 'UNAVAILABLE' ||
+    requests.kind === 'MALFORMED' ||
+    (requests.kind === 'OK' && !requests.data.complete)
+  ) {
     return (
       <Alert tone="warning">
-        درخواست‌های بازگشت این سفارش اکنون خوانده نشد؛ کمی بعد دوباره ببینید. کد پیگیری:{' '}
-        {requests.correlationId}
+        <div dir="rtl" className="flex flex-col items-start gap-2">
+          <p>
+            {requests.kind === 'OK' ? (
+              'فهرست درخواست‌های بازگشت این سفارش کامل نیست.'
+            ) : (
+              <>
+                درخواست‌های بازگشت این سفارش اکنون خوانده نشد. کد پیگیری:{' '}
+                <bdi>{requests.correlationId}</bdi>
+              </>
+            )}
+          </p>
+          {readHref && (
+            <ButtonLink href={readHref} tone="quiet" referrerPolicy="no-referrer">
+              بررسی دوبارهٔ درخواست‌های بازگشت
+            </ButtonLink>
+          )}
+        </div>
       </Alert>
     );
   }
@@ -85,6 +104,7 @@ function RequestsState({
       </p>
     );
   }
+  if (requests.data.items.length) return null;
   return <p className="text-sm text-content-muted">برای این سفارش درخواست بازگشتی ثبت نشده است.</p>;
 }
 
@@ -121,9 +141,35 @@ async function orderWithLinks(
   if (!session) redirect('/returns');
   const context = pageContext(session);
   const credit = await readOrderReturnCredit(session, props.orderId, requests);
+  // The reader also returns null when no credit check is available to this viewer.
+  const caller = returnCallerOf(session);
+  const retryCredit =
+    !credit &&
+    props.readHref &&
+    requests.complete &&
+    requests.items.some((request) => request.status === 'RESOLVED') &&
+    caller.organizationId &&
+    requests.items.every(
+      (request) =>
+        request.orderId === props.orderId && request.buyerOrganizationId === caller.organizationId,
+    ) &&
+    canReadReturns(caller.roles) &&
+    rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES) &&
+    moduleEnabled('parts') &&
+    provincePageEnabled('/settlements');
   const items = new Map(requests.items.map((request) => [request.id, request]));
   return (
     <OrderReturnsPanel {...props}>
+      {retryCredit && props.readHref && (
+        <Alert tone="warning">
+          <div dir="rtl" className="flex flex-col items-start gap-2">
+            <p>اعتبار بازگشت‌های این سفارش قابل تأیید نیست.</p>
+            <ButtonLink href={props.readHref} tone="quiet" referrerPolicy="no-referrer">
+              بررسی دوبارهٔ اعتبار بازگشت‌ها
+            </ButtonLink>
+          </div>
+        </Alert>
+      )}
       {credit?.summary ? (
         <Alert tone="info">
           <div dir="rtl" className="flex flex-col gap-3">
@@ -179,6 +225,8 @@ async function orderWithLinks(
 
 function OrderReturnsPanel({
   orderId,
+  requests,
+  readHref,
   children,
   offered,
   lines,
@@ -191,6 +239,7 @@ function OrderReturnsPanel({
 }: React.PropsWithChildren<OrderReturnsProps>): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
+      <RequestsState requests={requests} readHref={readHref} />
       {children}
       {notCompleted ? (
         <p className="text-sm text-content-muted">{RETURN_ORDER_NOT_COMPLETED_NOTE}</p>

@@ -101,6 +101,7 @@ export default async function OrderPage({
       // before the form is offered (PR 336 review 1, finding 3).
       const remainingKnown = available.every((line) => line.available !== null);
       const offerable = mayRequest && remainingKnown;
+      const orderPath = `/orders/${encodeURIComponent(order.id)}`;
       returns = {
         requests,
         remainingUnknown: mayRequest && !remainingKnown,
@@ -132,7 +133,9 @@ export default async function OrderPage({
         notCompleted: side === 'BUYER' && order.status !== RETURNABLE_ORDER_STATUS,
         binding: submissionBinding(session),
         sessionMaxAgeSeconds: webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
-        pageHref: `/orders/${encodeURIComponent(order.id)}`,
+        pageHref: orderPath,
+        // A fresh GET carries only this party's queue, never a confirmation or submission.
+        readHref: pageHref(session, orderPath, { role: side, ...queue }),
       };
     }
   }

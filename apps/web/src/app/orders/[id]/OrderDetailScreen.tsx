@@ -694,7 +694,14 @@ export function OrderDetailScreen({
               </div>
             </>
           ) : (
-            <p>وضعیت تراکنش قابل تأیید نیست.</p>
+            <div dir="rtl" className="flex flex-col items-start gap-2">
+              <p>وضعیت تراکنش قابل تأیید نیست.</p>
+              {returns?.readHref && (
+                <ButtonLink href={returns.readHref} tone="quiet" referrerPolicy="no-referrer">
+                  بررسی دوبارهٔ تراکنش
+                </ButtonLink>
+              )}
+            </div>
           )}
         </Section>
       )}

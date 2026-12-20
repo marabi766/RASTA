@@ -78,11 +78,24 @@ const transaction = {
 };
 
 const gateway = jest.mocked(callGateway);
+const settlementPath = `/v1/settlements/${order.economicSettlementId}`;
+
+function expectTransactionReads(organizationId: string): void {
+  for (const path of [`/v1/transactions/${transaction.id}`, settlementPath]) {
+    const reads = gateway.mock.calls.filter(([read]) => read.path === path);
+    expect(reads.map(([read]) => read.method ?? 'GET')).toEqual(['GET']);
+    expect(reads.map(([read]) => credentialHeaders(read.credential)['x-organization-id'])).toEqual([
+      organizationId,
+    ]);
+  }
+}
+
 const heading = 'وضعیت تراکنش';
 const unavailable = 'وضعیت تراکنش قابل تأیید نیست.';
 const finance = () => screen.getByRole('region', { name: heading });
 const coverageLabel = 'پوشش مبلغ تراکنش با اعتبار بازگشت کالا';
 const transactionLink = 'مشاهدهٔ جزئیات تراکنش و راهنمای اعتراض';
+const retryTransaction = 'بررسی دوبارهٔ تراکنش';
 
 function sessionFor(organizationId: string, roles = ['ORGANIZATION_ADMIN']): WebSession {
   const accessToken = roles.includes('SYSTEM_ADMIN')
@@ -109,7 +122,9 @@ async function visit({
   current = order,
   linked = {},
   record = {},
+  query,
 }: {
+  query?: Record<string, string>;
   organizationId?: string;
   roles?: string[];
   enabled?: boolean;
@@ -143,33 +158,60 @@ async function visit({
       if (record instanceof GatewayRequestError) throw record;
       return { data: { ...transaction, ...record }, correlationId };
     }
+    if (path === settlementPath) {
+      return {
+        data: {
+          id: order.economicSettlementId,
+          transactionId: transaction.id,
+          journalId: 'JRN-1',
+          payerOrganizationId: BUYER,
+          payeeOrganizationId: SUPPLIER,
+          currency: order.currency,
+          grossAmountMinor: order.totalAmountMinor,
+          commissionAmountMinor: '0',
+          netAmountMinor: order.totalAmountMinor,
+          settledAt: at,
+        },
+        correlationId,
+      };
+    }
     throw new Error('unexpected gateway read');
   });
   const page = await OrderPage({
     params: Promise.resolve({ id: order.id }),
-    searchParams: Promise.resolve({
-      [CONTEXT_PARAM]: context,
-      transactionId: 'TXN_00000000000000000000000002',
-    }),
+    searchParams: Promise.resolve(
+      query ?? {
+        [CONTEXT_PARAM]: context,
+        transactionId: 'TXN_00000000000000000000000002',
+      },
+    ),
   });
   const { children } = page.props as { children: ReactNode };
   const view = render(<>{children}</>);
   const href = `/transactions/${transaction.id}?${CONTEXT_PARAM}=${context}`;
   if (verified) {
+    expect(screen.queryByRole('link', { name: retryTransaction })).toBeNull();
     const link = within(finance()).getByRole('link', { name: transactionLink });
     expect(link).toHaveAttribute('href', href);
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   } else {
     expect(view.container.querySelector('a[href^="/transactions/"]')).toBeNull();
     const panel = screen.queryByRole('region', { name: heading });
-    if (panel) expect(within(panel).queryByRole('link')).toBeNull();
+    if (panel) {
+      const retry = within(panel).getByRole('link', { name: retryTransaction });
+      expect(within(panel).getAllByRole('link')).toEqual([retry]);
+      expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+      if (!query)
+        expect(retry).toHaveAttribute('href', `/orders/${order.id}?role=BUYER&ctx=${context}`);
+    }
   }
   for (const contents of [JSON.stringify(children), view.container.innerHTML]) {
     expect(verified ? contents.replaceAll(href, '') : contents).not.toMatch(
       /TXN_|STL_|private-reason|private-status/,
     );
   }
-  for (const [{ credential, method }] of gateway.mock.calls) {
+  for (const [{ credential, method, path }] of gateway.mock.calls) {
+    expect(path).not.toMatch(/^\/v1\/settlements\//);
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
       authorization: `Bearer ${session.accessToken}`,
@@ -179,6 +221,43 @@ async function visit({
   expect(callGatewayWrite).not.toHaveBeenCalled();
   return view;
 }
+
+it('rechecks a failed transaction in the same queue and only links a matching read', async () => {
+  const queue = {
+    role: 'BUYER',
+    status: 'COMPLETED',
+    cursor: 'ORD_PREV',
+    [CONTEXT_PARAM]: pageContext(sessionFor(BUYER)),
+  };
+  const failed = await visit({
+    record: new GatewayRequestError(503, 'private-reason'),
+    query: {
+      ...queue,
+      flash: 'private-reason',
+      transactionId: 'TXN_OTHER',
+      lookup: 'private-reason',
+    },
+  });
+  const retry = within(finance()).getByRole<HTMLAnchorElement>('link', { name: retryTransaction });
+  const url = new URL(retry.href);
+  expect(retry).toHaveAttribute('href', `/orders/${order.id}?${new URLSearchParams(queue)}`);
+  const query = Object.fromEntries(url.searchParams);
+  failed.unmount();
+
+  const stale = await visit({ organizationId: SUPPLIER, query });
+  expect(gateway).not.toHaveBeenCalled();
+  expect(stale.container).toHaveTextContent('این پیوند برای سازمان فعلی معتبر نیست');
+  stale.unmount();
+
+  const mismatch = await visit({ query, record: { sourceReference: 'another-order' } });
+  expect(finance()).toHaveTextContent(unavailable);
+  mismatch.unmount();
+  await visit({ query, verified: true });
+  expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+    'href',
+    `/orders?${url.searchParams}`,
+  );
+});
 
 it.each([
   ['PARTIALLY_REVERSED', 'برگشت‌خورده جزئی', 'بخشی از تراکنش'],
@@ -216,8 +295,7 @@ async function followBuyerDisputeLink(
   });
   const { children } = page.props as { children: ReactNode };
   view.rerender(<>{children}</>);
-  const reads = gateway.mock.calls.filter(([r]) => r.path === `/v1/transactions/${transaction.id}`);
-  expect(reads.map(([r]) => credentialHeaders(r.credential)['x-organization-id'])).toEqual([BUYER]);
+  expectTransactionReads(BUYER);
   expect(screen.getByText(transaction.id)).toBeVisible();
   expect(screen.getByText('برگشت‌خورده جزئی')).toBeVisible();
   const dispute = within(screen.getByRole('region', { name: 'اعتراض' }));
@@ -285,10 +363,7 @@ it('rejects the buyer link before reading after a switch to the authorized suppl
   // The supplier is a party and can still use the bare link from its own wallet.
   const bare = await TransactionPage({ params, searchParams: Promise.resolve({}) });
   view.rerender(<>{(bare.props as { children: ReactNode }).children}</>);
-  const reads = gateway.mock.calls.filter(([r]) => r.path === `/v1/transactions/${transaction.id}`);
-  expect(reads.map(([r]) => credentialHeaders(r.credential)['x-organization-id'])).toEqual([
-    SUPPLIER,
-  ]);
+  expectTransactionReads(SUPPLIER);
   expect(screen.getByText(transaction.id)).toBeVisible();
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
