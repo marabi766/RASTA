@@ -1022,19 +1022,21 @@ export function AssetRecords({
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
-  // The saved window is known only after a status check in the browser.
-  // Pass visible active records without premiums, verification or recovery keys.
-  const salePolicies =
-    historyRecovery && quoteLinks && policies?.kind === 'OK'
+  // The reviewed or recovered window may differ from the comparison. Exclude
+  // the renewal source by ID before dropping IDs and financial details.
+  const overlapCandidates =
+    (historyRecovery || (renewal && review && validComparison)) &&
+    quoteLinks &&
+    policies?.kind === 'OK'
       ? policies.data
-          .filter((policy) => policy.status === 'ACTIVE')
+          .filter((policy) => policy.status === 'ACTIVE' && policy.id !== renewal?.id)
           .map(({ coverage, validFrom, validTo, insurerName, policyNumber, historyAnchor }) => ({
             coverage,
             start: Date.parse(validFrom),
             end: Date.parse(validTo),
             insurerName,
             policyNumber,
-            href: policyRecordHref(quoteLinks, historyAnchor),
+            href: renewal ? undefined : policyRecordHref(quoteLinks, historyAnchor),
           }))
       : undefined;
   const baseline =
@@ -1071,7 +1073,7 @@ export function AssetRecords({
               recoveryKey={review.recoveryKey}
               review={{ ...historyRecovery, renewalPolicyId: null }}
               newSale={newSale}
-              salePolicies={salePolicies}
+              overlapCandidates={overlapCandidates}
               samples={samples}
             />
           )}
@@ -1191,7 +1193,7 @@ export function AssetRecords({
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
               newSale={newSale}
-              salePolicies={salePolicies}
+              overlapCandidates={overlapCandidates}
               source={renewal ? renewalSource(renewal) : undefined}
               renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
               review={review}

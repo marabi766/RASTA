@@ -120,7 +120,7 @@ const overlapHref = '/assets/AST-TEST?policyFocus=policy-other&ctx=org-a#policy-
 const receiptProps = {
   ...choiceProps,
   renewalHref,
-  salePolicies: [
+  overlapCandidates: [
     {
       coverage: coverageWindow.coverage,
       start: Date.parse(coverageWindow.validFrom),
@@ -852,19 +852,19 @@ const freshSecond = {
   recoveryReference: 'status-b',
 } as const;
 
-describe('new-sale coverage before confirmation', () => {
+describe('coverage before confirmation', () => {
   const overlaps = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده' };
   const incomplete = /اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد/;
-  const policy = receiptProps.salePolicies[0]!;
-  type Policies = React.ComponentProps<typeof InsuranceReview>['salePolicies'];
+  const policy = receiptProps.overlapCandidates[0]!;
+  type Policies = React.ComponentProps<typeof InsuranceReview>['overlapCandidates'];
 
-  function page(salePolicies: Policies, recoveryKey = 'buyer-org-a'): React.ReactElement {
+  function page(overlapCandidates: Policies, recoveryKey = 'buyer-org-a'): React.ReactElement {
     return (
       <InsuranceReview
         {...choiceProps}
         requireSelection
         review={{ ...review, renewalPolicyId: null, recoveryKey }}
-        salePolicies={salePolicies}
+        overlapCandidates={overlapCandidates}
       />
     );
   }
@@ -880,6 +880,112 @@ describe('new-sale coverage before confirmation', () => {
     expect(reviewCall(0)[3].get(BASELINE_FIELD)).toBe(review.tokens.sampleB);
     expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
   }
+
+  describe('renewal', () => {
+    const source = {
+      ...preview.current,
+      id: 'INS_01J00000000000000000000000',
+      status: 'ACTIVE' as const,
+      daysUntilExpiry: 1,
+      renewalEligible: true,
+      insurerName: 'بیمه‌گر فعلی',
+      policyNumber: 'test-shared-number',
+    };
+    const competitor = {
+      ...source,
+      ...coverageWindow,
+      id: 'INS_01J00000000000000000000001',
+      insurerName: 'بیمه‌گر دیگر',
+      renewalEligible: false,
+    };
+    type PoliciesRead = React.ComponentProps<typeof AssetRecords>['policies'];
+
+    function renewalPage(policies: PoliciesRead): React.ReactElement {
+      return (
+        <AssetRecords
+          now={new Date('2027-01-10T08:00:00Z')}
+          inspections={{ kind: 'OK', data: [] }}
+          policies={policies}
+          renewal={source}
+          quoteLinks={{ assetId: review.assetId, context: 'org-a', requireSelection: true }}
+          quotes={{
+            kind: 'OK',
+            data: { source: 'FIXTURE', window: coverageWindow, offers: preview.offers },
+            review: { ...review, renewalPolicyId: source.id, preview, recoveryKey: 'buyer-org-a' },
+          }}
+        />
+      );
+    }
+
+    it('excludes the source by ID while showing a same-number competitor in the reviewed window', async () => {
+      const period = { ...coverageWindow, validFrom: '2027-01-10T00:00:00Z' };
+      const other = { ...competitor, validFrom: source.validFrom, validTo: source.validTo };
+      render(renewalPage({ kind: 'OK', data: [{ ...source }, other] }));
+      await reviewSecondOffer(period);
+      expect(reviewCall(0)[1]).toBe(source.id);
+      expect(screen.getByText('دورهٔ پیشنهاد با بیمه‌نامهٔ فعلی هم‌پوشانی دارد.')).toBeVisible();
+      const list = within(screen.getByRole('list', overlaps));
+      expect(list.getAllByRole('listitem')).toHaveLength(1);
+      expect(list.getByText(other.insurerName)).toBeVisible();
+      expect(list.getByText(other.policyNumber)).toBeVisible();
+      expect(list.getByText(formatJalaliDateTime(period.validFrom))).toBeVisible();
+      expect(list.getByText(formatJalaliDateTime(other.validTo))).toBeVisible();
+      expect(list.queryByRole('link')).toBeNull();
+      expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
+      expect(screen.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeVisible();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    });
+
+    it('ignores touching dates, unrelated coverage and inactive competitors', async () => {
+      render(
+        renewalPage({
+          kind: 'OK',
+          data: [
+            source,
+            { ...competitor, validFrom: source.validFrom, validTo: coverageWindow.validFrom },
+            {
+              ...competitor,
+              id: 'INS-AFTER',
+              validFrom: coverageWindow.validTo,
+              validTo: '2029-01-11T00:00:00Z',
+            },
+            { ...competitor, id: 'INS-BODY', coverage: 'BODY' },
+            { ...competitor, id: 'INS-CANCELLED', status: 'CANCELLED' },
+            { ...competitor, id: 'INS-EXPIRED', status: 'EXPIRED' },
+          ],
+        }),
+      );
+      await reviewSecondOffer();
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.queryByText(incomplete)).toBeNull();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    });
+
+    it('keeps verified intervals alongside incomplete evidence and drops stale matches', async () => {
+      const view = render(
+        renewalPage({
+          kind: 'OK',
+          data: [
+            source,
+            competitor,
+            { ...competitor, id: 'INS-EMPTY', validTo: competitor.validFrom },
+          ],
+        }),
+      );
+      await reviewSecondOffer();
+      expect(screen.getByText(incomplete)).toBeVisible();
+      expect(within(screen.getByRole('list', overlaps)).getAllByRole('listitem')).toHaveLength(1);
+      view.rerender(renewalPage({ kind: 'FORBIDDEN' }));
+      expect(screen.getByText(incomplete)).toBeVisible();
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.queryByText(competitor.insurerName)).toBeNull();
+      view.rerender(renewalPage({ kind: 'OK', data: [source] }));
+      expect(screen.queryByText(incomplete)).toBeNull();
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    });
+  });
 
   it('clips visible conflicts to the reviewed window and clears them on offer or scope changes', async () => {
     const validFrom = '2027-02-11T00:00:00Z';
