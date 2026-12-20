@@ -542,6 +542,7 @@ describe('completed-purchase rewards shortcut', () => {
   const actor = { rasta_uid: 'USR-sample-reader' };
   const selector = '[aria-labelledby="home-shortcuts"] a[href^="/rewards"]';
   const evaluations = `${selector}[href$="#outstanding-purchases"]`;
+  const purchaseDetail = `${selector}[href*="detail="]`;
   const discrepancies = `${selector}[href*="discrepancy=points"]`;
   const discrepancyFilter = { history: 'purchases', discrepancy: 'points' };
   const discrepancyPath = '/v1/rewards/me?limit=1&triggerEvent=ORDER_COMPLETED&discrepancy=points';
@@ -573,9 +574,11 @@ describe('completed-purchase rewards shortcut', () => {
       byRule: [{ ruleGrantId: grant.id, grossPoints: grant.points, grantCount: 1 }],
     },
   };
+  const matched = { ...pending, matchedGrantId: grant.id };
   function answerPurchases(
     outstandingPurchases: unknown[],
-    { points = empty, evaluation = empty, nextOutstandingCursor }: {
+    { history = empty, points = empty, evaluation = empty, nextOutstandingCursor }: {
+      history?: typeof empty | typeof posted;
       points?: unknown;
       evaluation?: unknown;
       nextOutstandingCursor?: string;
@@ -584,7 +587,7 @@ describe('completed-purchase rewards shortcut', () => {
     gateway.mockImplementation(async ({ path }) => {
       const data = path === discrepancyPath ? points
         : path === evaluationPath || path === filteredHistoryPath ? evaluation
-        : { ...empty, outstandingPurchases, ...(nextOutstandingCursor && { nextOutstandingCursor }) };
+        : { ...history, outstandingPurchases, ...(nextOutstandingCursor && { nextOutstandingCursor }) };
       if (data instanceof GatewayRequestError) throw data;
       return { data, correlationId: 'sample-history' };
     });
@@ -677,6 +680,53 @@ describe('completed-purchase rewards shortcut', () => {
     },
   );
 
+  it('opens the newest outstanding purchase with a linked grant and keeps the full queue', async () => {
+    mockToken.current = tokenFor(['DRIVER'], actor);
+    const older = { ...grant, id: 'RWD_' + '2'.repeat(26), sourceReference: 'private-older-order' };
+    const totalPoints = grant.points + older.points;
+    answerPurchases([
+      { ...pending, evaluatedAt: '2026-12-01T10:30:00.000Z', evaluationRef: 'a'.repeat(64) },
+      matched,
+      { ...pending, evaluatedAt: '2026-12-01T09:00:00.000Z', matchedGrantId: older.id },
+    ], {
+      history: {
+        balance: { ...posted.balance, totalPoints },
+        rewards: [older, grant],
+        purchaseSummary: {
+          ...purchase, grossPoints: totalPoints, orderCount: 2,
+          byRule: [{ ruleGrantId: older.id, grossPoints: totalPoints, grantCount: 2 }],
+        },
+      },
+    });
+    const home = await renderHome();
+    expect(home.container.querySelector(evaluations)).not.toBeNull();
+    expect(home.container.querySelectorAll(purchaseDetail)).toHaveLength(1);
+    const link = home.container.querySelector<HTMLAnchorElement>(purchaseDetail)!;
+    expect(link.hash).toBe('#recent-grants');
+    expect(home.container.innerHTML).not.toMatch(/RWD_|private-|recheck/);
+    expect(home.container.textContent).not.toMatch(/۱٬۲۳۴|1234|۲٬۴۶۸|2468/);
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    expect(params).toEqual({ history: 'purchases', detail: expect.any(String), ctx: expect.any(String) });
+    home.unmount();
+
+    gateway.mockResolvedValueOnce({
+      data: {
+        organizationId: purchase.organizationId, userId: purchase.userId, totalPoints,
+        grossPoints: grant.points, outstandingRuleCount: matched.outstandingRuleCount,
+        grants: [{ ...purchase, id: grant.id, points: grant.points, grantedAt: grant.grantedAt }],
+      },
+      correlationId: 'sample-detail',
+    });
+    const page = await RewardsPage({ searchParams: Promise.resolve(params) });
+    const { children } = page.props as { children: React.ReactNode };
+    const detail = render(<>{children}</>);
+    expect(gateway.mock.calls.map(([request]) => request.path)).toContain(
+      `/v1/rewards/me/purchase?grantId=${grant.id}&includeReservedPoints=true`,
+    );
+    expect(detail.container.textContent).toContain('جمع ناخالص امتیازهای این خرید');
+    expect(detail.container.textContent).toContain('۱٬۲۳۴');
+  });
+
   it('signals a paged result without disclosing references, counting rules or promising points', async () => {
     mockToken.current = tokenFor(['DRIVER'], actor);
     const rows = Array.from({ length: 5 }, (_, i) => ({
@@ -686,6 +736,7 @@ describe('completed-purchase rewards shortcut', () => {
     answerPurchases(rows, { nextOutstandingCursor: cursor });
     const { container } = await renderHome();
     const link = container.querySelector(evaluations)!;
+    expect(container.querySelector(purchaseDetail)).toBeNull();
     expect(link.getAttribute('aria-label')).toBe('ارزیابی‌های خرید با امتیاز ثبت‌نشده');
     expect(link.textContent).toContain('دریافت امتیاز قطعی نیست');
     expect(link.textContent).not.toMatch(/[0-9۰-۹]/);
@@ -756,10 +807,11 @@ describe('completed-purchase rewards shortcut', () => {
   it.each([{ organizationId: 'ORG-DEH-0002' }, { userId: 'USR-sample-other' }])(
     'withholds the entire signal for mixed ownership %#', async mismatch => {
       mockToken.current = tokenFor(['OPERATOR'], actor);
-      answerPurchases([pending, { ...pending, ...mismatch }]);
+      answerPurchases([matched, { ...pending, ...mismatch }], { history: posted });
       const { container } = await renderHome();
       expect(gateway).toHaveBeenCalledTimes(3);
       expect(container.querySelector(evaluations)).toBeNull();
+      expect(container.querySelector(purchaseDetail)).toBeNull();
       expect(container.innerHTML).not.toMatch(/ORG-DEH-0002|USR-sample-other/);
     },
   );
@@ -792,6 +844,11 @@ describe('completed-purchase rewards shortcut', () => {
 
   it('hides the shortcut when rewards are disabled', async () => {
     mockToken.current = tokenFor(['OPERATOR'], actor);
+    answerPurchases([matched], { history: posted });
+    const enabled = await renderHome();
+    expect(enabled.container.querySelector(purchaseDetail)).not.toBeNull();
+    enabled.unmount();
+    gateway.mockClear();
     mockRewardsEnabled = false;
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(gateway).not.toHaveBeenCalled();
@@ -817,8 +874,10 @@ describe('completed-purchase rewards shortcut', () => {
       org_ids: ['ORG-DEH-0001', 'ORG-DEH-0002'],
       org_roles: ['ORG-DEH-0001:DRIVER', 'ORG-DEH-0002:SUPPLIER'],
     });
-    answerPurchases([pending], { points: posted, evaluation: posted });
+    answerPurchases([matched], { history: posted, points: posted, evaluation: posted });
     const first = await renderHome();
+    const detail = first.container.querySelector<HTMLAnchorElement>(purchaseDetail)!;
+    const detailParams = Object.fromEntries(new URL(detail.href).searchParams);
     const link = first.container.querySelector<HTMLAnchorElement>(evaluations)!;
     const params = Object.fromEntries(new URL(link.href).searchParams);
     const difference = first.container.querySelector<HTMLAnchorElement>(discrepancies)!;
@@ -838,6 +897,9 @@ describe('completed-purchase rewards shortcut', () => {
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(gateway.mock.calls.map(([request]) => request.credential.organizationId))
       .toEqual(['ORG-DEH-0001', 'ORG-DEH-0001', 'ORG-DEH-0001']);
+    expect(await pageParamsWithContext((await currentSession())!, detailParams)).toEqual({
+      kind: 'rejected', params: {},
+    });
     expect(await pageParamsWithContext((await currentSession())!, outsideParams)).toEqual({
       kind: 'rejected', params: {},
     });
