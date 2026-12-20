@@ -5,7 +5,13 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
-import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import {
+  PAYMENT_REFUND_UNRECONCILED_RULE as pending,
+  PAYMENT_REFUND_FAILED_RULE as declined,
+  PAYMENT_REFUNDED_RULE as refunded,
+  rulesForProfile,
+  type ActiveRules,
+} from '../rules/rules';
 import { requireVisible } from './notification.visibility';
 import type { InAppState } from './notification.dto';
 import type { NotificationCursor } from './notification.cursor';
@@ -100,14 +106,69 @@ export class InAppRepository {
     }
   }
 
-  async listPage(input: ListPageInput): Promise<{ rows: InboxRow[]; hasMore: boolean }> {
+  private verifiedActor(expected: NotificationActor): NotificationActor {
     const actor = resolveActor();
-    if (
-      actor.organizationId !== input.actor.organizationId ||
-      actor.userId !== input.actor.userId
-    ) {
+    if (actor.organizationId !== expected.organizationId || actor.userId !== expected.userId) {
       throw RastaError.notFound('Notification');
     }
+    return actor;
+  }
+
+  // SENT is committed with the recipient's in-app row. Reading or dismissing
+  // that row must never revive an older warning. A decline can precede another
+  // attempt, so compare source positions, falling back to strictly later
+  // occurrence time only for unsequenced events (ADR-064 § 9).
+  private activeRefundFilter(): Prisma.Sql {
+    return Prisma.sql`AND (
+      rule_key <> ${pending.ruleKey} OR subject_type <> ${pending.subjectType}
+      OR NOT EXISTS (
+        SELECT 1
+        FROM notification_intent warning
+        JOIN notification_intent outcome
+          ON outcome.organization_id = warning.organization_id
+         AND outcome.source_topic = warning.source_topic
+         AND outcome.source_partition_key = warning.source_partition_key
+         AND outcome.subject_type = warning.subject_type
+         AND outcome.subject_id = warning.subject_id
+        JOIN notification_delivery delivery
+          ON delivery.organization_id = outcome.organization_id
+         AND delivery.intent_id = outcome.id
+        WHERE warning.organization_id = in_app_notification.organization_id
+          AND warning.id = in_app_notification.intent_id
+          AND warning.rule_key = in_app_notification.rule_key
+          AND warning.subject_type = in_app_notification.subject_type
+          AND warning.subject_id = in_app_notification.subject_id
+          AND warning.source_partition_key = warning.subject_id
+          AND warning.source_topic = ${pending.topic}
+          AND warning.source_event_name = ${pending.eventName}
+          AND warning.status = 'DISPATCHED' AND outcome.status = 'DISPATCHED'
+          AND ((outcome.rule_key = ${refunded.ruleKey} AND outcome.source_event_name = ${refunded.eventName})
+            OR (outcome.rule_key = ${declined.ruleKey} AND outcome.source_event_name = ${declined.eventName}))
+          AND delivery.user_id = in_app_notification.user_id
+          AND delivery.channel = 'IN_APP' AND delivery.status = 'SENT'
+          AND (outcome.source_stream_seq > warning.source_stream_seq
+            OR ((outcome.source_stream_seq IS NULL OR warning.source_stream_seq IS NULL)
+              AND outcome.occurred_at > warning.occurred_at))
+      )
+    )`;
+  }
+
+  private inboxScope(
+    actor: NotificationActor,
+    now: Date,
+    keys: string[],
+    state?: InAppState,
+  ): Prisma.Sql {
+    const active = state !== 'DISMISSED' && keys.includes(pending.ruleKey);
+    return Prisma.sql`organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
+        AND expires_at > ${now.toISOString()}::timestamptz
+        AND rule_key IN (${Prisma.join(keys)})
+        AND ${this.stateFilter(state)}
+        ${active ? this.activeRefundFilter() : Prisma.empty}`;
+  }
+
+  async listPage(input: ListPageInput): Promise<{ rows: InboxRow[]; hasMore: boolean }> {
+    const actor = this.verifiedActor(input.actor);
     const keys =
       input.ruleKey === undefined
         ? this.activeRuleKeys
@@ -131,10 +192,7 @@ export class InAppRepository {
              expires_at AS "expiresAt", created_at AS "createdAt",
              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"
       FROM in_app_notification
-      WHERE organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
-        AND expires_at > ${input.now.toISOString()}::timestamptz
-        AND rule_key IN (${Prisma.join(keys)})
-        AND ${this.stateFilter(input.state)}
+      WHERE ${this.inboxScope(actor, input.now, keys, input.state)}
         ${boundary}
       ORDER BY created_at DESC, id COLLATE "C" DESC
       LIMIT ${input.limit + 1}
@@ -145,16 +203,18 @@ export class InAppRepository {
   /**
    * The unread count, bounded by `cap`.
    *
-   * `take: cap` on a select of ids rather than `count(*)`, so the query stops
+   * `LIMIT` on a select of ids rather than `count(*)`, so the query stops
    * at the cap instead of scanning every unread row a busy account holds
    * (ADR-054 § 4). The partial index `ix_in_app_unread` is exactly this scan.
    */
   async unreadCount(actor: NotificationActor, cap: number, now: Date): Promise<number> {
-    const rows = await this.prisma.client.inAppNotification.findMany({
-      where: { ...this.owned(actor, now), readAt: null, dismissedAt: null },
-      select: { id: true },
-      take: cap,
-    });
+    const owner = this.verifiedActor(actor);
+    if (!this.activeRuleKeys.length) return 0;
+    const rows = await this.prisma.client.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT id FROM in_app_notification
+      WHERE ${this.inboxScope(owner, now, this.activeRuleKeys, 'UNREAD')}
+      LIMIT ${cap}
+    `);
     return rows.length;
   }
 
