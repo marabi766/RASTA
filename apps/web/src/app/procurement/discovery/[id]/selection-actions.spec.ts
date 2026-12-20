@@ -8,7 +8,11 @@ import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { requestRfqApproval, reviewRfqApproval } from '@/server/rfq-approval-request';
 import { isBoundSubmissionId } from '@/server/submission';
-import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
+import {
+  submitRfqApprovalReceiptLookup,
+  submitRfqApprovalPreview,
+  submitRfqApprovalRequest,
+} from './selection-actions';
 
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
@@ -303,6 +307,11 @@ describe('frozen purchase approval request', () => {
     const input = await confirmed();
     expect(await submitRfqApprovalRequest(input)).toEqual(unavailable);
     jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
     expect(await submitRfqApprovalRequest(input)).toEqual({
       kind: 'REFUSED',
       reason: 'NO_SESSION',
@@ -334,6 +343,58 @@ describe('frozen purchase approval request', () => {
     expect(init?.body).toBe(gateway.mock.calls[3]?.[1]?.body);
   });
 
+  it.each(['  ا\u0653ماده\r\nتحویل  ', ''])(
+    'recovers a lost 202 using only the original keyed selection (case %#)',
+    async (text) => {
+      const input = await confirmed(text);
+      frozen();
+      answer(terms);
+      post.mockResolvedValueOnce(new Response('{"approvalId":', { status: 202 }));
+      expect(await requestRfqApproval(buyer, input, post)).toEqual({ kind: 'UNKNOWN_OUTCOME' });
+      gateway.mockClear();
+      answer({ approvalId });
+      expect(await submitRfqApprovalReceiptLookup(input)).toEqual({
+        kind: 'SUBMITTED',
+        approvalId,
+      });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const [url, init] = gateway.mock.calls[0] ?? [];
+      expect(String(url)).toBe(root + '/purchase-order/receipt');
+      const original = post.mock.calls[0]?.[1];
+      expect(init).toMatchObject({
+        method: 'POST',
+        redirect: 'manual',
+        cache: 'no-store',
+        body: original?.body,
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+      const key = headers.get('idempotency-key');
+      expect(isBoundSubmissionId(key, buyer)).toBe(true);
+      expect(key).toBe(new Headers(original?.headers).get('idempotency-key'));
+    },
+  );
+
+  it.each([
+    [404, { code: 'NOT_FOUND' }],
+    [403, { code: 'FORBIDDEN' }],
+    [200, { approvalId, ...terms }],
+    [200, { approvalId: 'invalid' }],
+    [202, { approvalId }],
+    [503, { message: 'private' }],
+    [0, null],
+  ] as const)('leaves a missing or untrusted receipt uncertain (case %#)', async (status, body) => {
+    const input = await confirmed();
+    if (status) answer(body, status);
+    else gateway.mockRejectedValueOnce(new Error('private'));
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual({ kind: 'UNKNOWN_OUTCOME' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(String(gateway.mock.calls[0]?.[0])).toBe(root + '/purchase-order/receipt');
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('keeps one key across a replay of the same proof and omits an empty reason', async () => {
     const input = await confirmed('');
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -363,10 +424,12 @@ describe('frozen purchase approval request', () => {
     ['justification', 'ویرایش'],
     ['amountMinor', '1'],
     ['submissionId', 'other'],
+    ['quotationId', second.quotationId],
   ])('refuses changed or injected %s without any reads or writes', async (name, value) => {
     const input = await confirmed();
     input.set(name, name === 'quotationTag' ? rankedQuotationTag(rfq, value) : value);
     expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     expect(gateway).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
   });
@@ -375,6 +438,7 @@ describe('frozen purchase approval request', () => {
     const input = await confirmed();
     input.append(name, String(input.get(name)));
     expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     expect(gateway).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
   });
@@ -398,6 +462,8 @@ describe('frozen purchase approval request', () => {
       },
     ]) {
       expect(await requestRfqApproval({ ...buyer, ...change }, input, post)).toEqual(unavailable);
+      jest.mocked(currentSession).mockResolvedValueOnce({ ...buyer, ...change });
+      expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     }
     expect(gateway).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
@@ -409,6 +475,7 @@ describe('frozen purchase approval request', () => {
     const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + sixMinutes);
     try {
       expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+      expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
       expect(gateway).not.toHaveBeenCalled();
       expect(post).not.toHaveBeenCalled();
     } finally {

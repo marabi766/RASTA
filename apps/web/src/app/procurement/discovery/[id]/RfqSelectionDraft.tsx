@@ -9,7 +9,11 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { ApprovalRequestState, ApprovalReview } from '@/server/rfq-approval-request';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount } from '../../ProcurementFacts';
-import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
+import {
+  submitRfqApprovalReceiptLookup,
+  submitRfqApprovalPreview,
+  submitRfqApprovalRequest,
+} from './selection-actions';
 
 // Match procurement selection's canonical text and visible-content test (ADR-070 §6).
 const MAX_JUSTIFICATION_LENGTH = 2000;
@@ -103,6 +107,71 @@ function previewForm(): FormData | null {
   return form;
 }
 
+function ReceiptCheck({ form }: { form: FormData }): React.JSX.Element {
+  const [status, setStatus] = useState<'IDLE' | 'CHECKING' | 'MISSING' | { approvalId: string }>(
+    'IDLE',
+  );
+  const checking = useRef(false);
+
+  function samePage(): boolean {
+    const page = previewForm();
+    return (
+      !!page &&
+      page.get('rfqId') === form.get('rfqId') &&
+      page.get(CSRF_FIELD) === form.get(CSRF_FIELD)
+    );
+  }
+
+  async function recover(): Promise<void> {
+    if (checking.current || typeof status === 'object') return;
+    if (!samePage()) {
+      setStatus('MISSING');
+      return;
+    }
+    checking.current = true;
+    setStatus('CHECKING');
+    try {
+      const result = await submitRfqApprovalReceiptLookup(form);
+      if (result.kind === 'SUBMITTED' && samePage()) {
+        setStatus(result);
+        return;
+      }
+    } catch {
+      // A lookup failure leaves the original submission unresolved.
+    } finally {
+      checking.current = false;
+    }
+    setStatus('MISSING');
+  }
+
+  if (typeof status === 'object')
+    return (
+      <p role="status">
+        رسید ثبت درخواست <Identifier>{status.approvalId}</Identifier> دریافت شد. این رسید فقط ثبت
+        درخواست را نشان می‌دهد و به معنی تأیید خرید یا صدور سفارش نیست.
+      </p>
+    );
+  return (
+    <div className="flex flex-col gap-3">
+      <Alert tone="warning">
+        نتیجه ارسال مشخص نیست. تا روشن شدن وضعیت درخواست، دوباره ارسال نکنید.
+      </Alert>
+      <Button type="button" disabled={status === 'CHECKING'} onClick={() => void recover()}>
+        بررسی رسید درخواست
+      </Button>
+      <p role="status">
+        {status === 'CHECKING' && 'در حال بررسی رسید…'}
+        {status === 'MISSING' && 'رسید در دسترس نیست. نتیجه ارسال همچنان نامشخص است.'}
+      </p>
+    </div>
+  );
+}
+
+type Submission =
+  | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' }>
+  | { kind: 'SENDING' }
+  | { kind: 'UNKNOWN_OUTCOME'; form: FormData };
+
 // Editing the reason unmounts this panel, including any pending reply.
 function ApprovalPreview({
   context,
@@ -117,7 +186,7 @@ function ApprovalPreview({
   const [state, setState] = useState<ApprovalReview | { kind: 'LOADING' } | null>(null);
   const confirmationId = useId();
   const [confirmed, setConfirmed] = useState(false);
-  const [request, setRequest] = useState<ApprovalRequestState | { kind: 'SENDING' } | null>(null);
+  const [request, setRequest] = useState<Submission | null>(null);
   const sending = useRef(false);
   const pending = state?.kind === 'LOADING';
 
@@ -164,13 +233,13 @@ function ApprovalPreview({
     setRequest({ kind: 'SENDING' });
     try {
       const result = await submitRfqApprovalRequest(form);
-      setRequest(result);
+      setRequest(result.kind === 'UNKNOWN_OUTCOME' ? { ...result, form } : result);
       if (result.kind === 'REFUSED' || result.kind === 'UNAVAILABLE') {
         sending.current = false;
         setLocked(false);
       }
     } catch {
-      setRequest({ kind: 'UNKNOWN_OUTCOME' });
+      setRequest({ kind: 'UNKNOWN_OUTCOME', form });
     }
   }
 
@@ -182,12 +251,7 @@ function ApprovalPreview({
         نشده است.
       </p>
     );
-  if (request?.kind === 'UNKNOWN_OUTCOME')
-    return (
-      <Alert tone="warning">
-        نتیجه ارسال مشخص نیست. تا روشن شدن وضعیت درخواست، دوباره ارسال نکنید.
-      </Alert>
-    );
+  if (request?.kind === 'UNKNOWN_OUTCOME') return <ReceiptCheck form={request.form} />;
 
   return (
     <div className="flex flex-col gap-3">

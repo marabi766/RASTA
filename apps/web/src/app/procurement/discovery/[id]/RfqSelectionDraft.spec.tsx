@@ -3,9 +3,14 @@ import { formatMoney } from '@/lib/format';
 import { TopBar } from '@/ui';
 
 import { RfqSelectionDraft } from './RfqSelectionDraft';
-import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
+import {
+  submitRfqApprovalReceiptLookup,
+  submitRfqApprovalPreview,
+  submitRfqApprovalRequest,
+} from './selection-actions';
 
 jest.mock('./selection-actions', () => ({
+  submitRfqApprovalReceiptLookup: jest.fn(),
   submitRfqApprovalPreview: jest.fn(),
   submitRfqApprovalRequest: jest.fn(),
 }));
@@ -82,6 +87,7 @@ it.each([{ context: 'tenant-B' }, { quotationTag: 'ranked-B' }, { version: 5 }])
 describe('buyer approval preview', () => {
   const request = jest.mocked(submitRfqApprovalPreview);
   const submit = jest.mocked(submitRfqApprovalRequest);
+  const recover = jest.mocked(submitRfqApprovalReceiptLookup);
   const data = {
     rfqId: 'RFQ-1',
     rfqVersion: 4,
@@ -119,6 +125,7 @@ describe('buyer approval preview', () => {
     window.history.replaceState(null, '', '/');
     request.mockReset();
     submit.mockReset();
+    recover.mockReset();
   });
 
   it('only sends reviewed fields on demand and shows exact frozen terms in policy order', async () => {
@@ -223,7 +230,7 @@ describe('buyer approval preview', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('does not offer a fresh submission or leak errors after losing the response', async () => {
+  it('checks only the frozen submission after a lost reply and reports registration alone', async () => {
     const send = await reviewTerms();
     submit.mockRejectedValueOnce(new Error('private'));
     fireEvent.click(send);
@@ -231,6 +238,70 @@ describe('buyer approval preview', () => {
     expect(screen.queryByText(/private|در انتظار تأیید/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'پیش‌نمایش مراحل تأیید' })).not.toBeInTheDocument();
     expect(editor()).toBeDisabled();
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    const button = screen.getByRole('button', { name: 'بررسی رسید درخواست' });
+    expect(recover).not.toHaveBeenCalled();
+    recover.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
+    fireEvent.click(button);
+    expect(await screen.findByText(/نتیجه ارسال همچنان نامشخص است/)).toBeInTheDocument();
+    expect(editor()).toBeDisabled();
+    const approvalId = 'POA_01J00000000000000000000000';
+    let finish!: () => void;
+    recover.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ kind: 'SUBMITTED', approvalId });
+      }),
+    );
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    expect(screen.getByText(approvalId)).toBeInTheDocument();
+    expect(screen.getByText(/به معنی تأیید خرید یا صدور سفارش نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(/در انتظار تأیید|تأیید شد|صادر شد|نتیجه ارسال مشخص نیست/)).toBeNull();
+    expect(document.body.textContent).not.toContain(formatMoney(data.amountMinor));
+    expect(document.body.textContent).not.toContain(formatMoney(data.unitPriceMinor));
+    expect(button).not.toBeInTheDocument();
+    expect(editor()).toBeDisabled();
+    expect(recover).toHaveBeenCalledTimes(2);
+    for (const [form] of recover.mock.calls) expect(form).toBe(submit.mock.calls[0]?.[0]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a late receipt if the RFQ changes during lookup', async () => {
+    const send = await reviewTerms();
+    submit.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
+    fireEvent.click(send);
+    const button = await screen.findByRole('button', { name: 'بررسی رسید درخواست' });
+    const approvalId = 'POA_01J00000000000000000000000';
+    recover.mockResolvedValueOnce({ kind: 'SUBMITTED', approvalId });
+    fireEvent.click(button);
+    window.history.replaceState(null, '', '/procurement/discovery/RFQ-2');
+    expect(await screen.findByText(/نتیجه ارسال همچنان نامشخص است/)).toBeInTheDocument();
+    expect(screen.queryByText(approvalId)).toBeNull();
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays locked on receipt refusal or failure and blocks lookup after navigation', async () => {
+    const send = await reviewTerms();
+    submit.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
+    fireEvent.click(send);
+    const button = await screen.findByRole('button', { name: 'بررسی رسید درخواست' });
+    recover
+      .mockRejectedValueOnce(new Error('private'))
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => fireEvent.click(button));
+      expect(screen.getByText(/نتیجه ارسال همچنان نامشخص است/)).toBeInTheDocument();
+      expect(screen.queryByText(/private/)).toBeNull();
+      expect(editor()).toBeDisabled();
+    }
+    window.history.replaceState(null, '', '/procurement/discovery/RFQ-2');
+    fireEvent.click(button);
+    expect(recover).toHaveBeenCalledTimes(2);
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
