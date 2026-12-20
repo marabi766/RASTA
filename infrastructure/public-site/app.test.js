@@ -120,3 +120,19 @@ test('a conflict keeps edits and requires explicit new intent before rotating th
   expect(keys()[2]).not.toBe(keys()[0]);
   expect(form.out.textContent).toContain('ثبت شد');
 });
+
+test('company identifiers stay separate from managed prose and are readable without scripts', () => {
+  document.documentElement.innerHTML = page;
+  const section = document.querySelector('#story');
+  section.querySelector('#about').textContent = 'ویرایش معرفی شرکت';
+  const register = section.querySelector('dl.company-register');
+  expect([...register.querySelectorAll('dt')].map((el) => el.textContent)).toEqual([
+    'شناسهٔ ملی',
+    'شمارهٔ ثبت',
+  ]);
+  expect([...register.querySelectorAll('dd bdi[dir="ltr"]')].map((el) => el.textContent)).toEqual([
+    '۱۴۰۱۵۹۹۵۲۳۹',
+    '۲۷۳۸۲',
+  ]);
+  expect(register.querySelector('a, address, object, iframe, img')).toBeNull();
+});
