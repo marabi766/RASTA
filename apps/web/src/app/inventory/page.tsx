@@ -4,6 +4,7 @@ import {
   Alert,
   AppShell,
   ButtonLink,
+  ErrorState,
   Identifier,
   IsolatedText,
   PageHeader,
@@ -33,6 +34,7 @@ import {
   fetchWarehouse,
   fetchWarehouses,
   shipmentFilter,
+  type ReadResult,
 } from '@/server/inventory';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -131,6 +133,8 @@ export default async function InventoryPage({
   );
 }
 
+const HTTP_SERVER_ERROR_MIN = 500;
+
 async function prepareShipment(
   session: WebSession,
   params: PageParams,
@@ -157,10 +161,33 @@ async function prepareShipment(
     </p>
   );
   const chosen = params.warehouse;
+  const originFailure = (
+    result: Exclude<ReadResult<unknown>, { kind: 'OK' }>,
+    retryHref: string,
+  ): React.JSX.Element => {
+    if (result.kind !== 'UNAVAILABLE' || result.status < HTTP_SERVER_ERROR_MIN) return unavailable;
+    return (
+      <div dir="rtl" className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description={
+            chosen
+              ? 'اطلاعات انبار مبدأ خوانده نشد. کمی بعد دوباره تلاش کنید.'
+              : 'فهرست انبارهای مبدأ خوانده نشد. کمی بعد دوباره تلاش کنید.'
+          }
+          correlationId={result.correlationId}
+        />
+        <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+          {chosen ? 'تلاش دوباره برای خواندن انبار مبدأ' : 'تلاش دوباره برای خواندن فهرست انبارها'}
+        </ButtonLink>
+      </div>
+    );
+  };
   if (chosen === undefined) {
-    const warehouses = await fetchWarehouses(session, one(params.wcursor));
-    if (warehouses.kind !== 'OK' || warehouses.data.items.some(({ id }) => !isWarehouseId(id)))
-      return unavailable;
+    const cursor = one(params.wcursor);
+    const warehouses = await fetchWarehouses(session, cursor);
+    if (warehouses.kind !== 'OK') return originFailure(warehouses, href(undefined, cursor));
+    if (warehouses.data.items.some(({ id }) => !isWarehouseId(id))) return unavailable;
     const { items, nextCursor } = warehouses.data;
     return (
       <Section title="انتخاب انبار مبدأ" headingId="shipment-origin">
@@ -186,7 +213,7 @@ async function prepareShipment(
 
   if (typeof chosen !== 'string' || !isWarehouseId(chosen)) return unavailable;
   const warehouse = await fetchWarehouse(session, chosen);
-  if (warehouse.kind !== 'OK') return unavailable;
+  if (warehouse.kind !== 'OK') return originFailure(warehouse, href(chosen));
 
   const preview = await shipmentStockPreview(session, chosen, order.lines);
   const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
