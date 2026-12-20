@@ -62,28 +62,52 @@ type RequestRow = Pick<
   'id' | 'terms' | 'policy' | 'requester' | 'status' | 'currentStepOrder'
 > & {
   steps: Round['policy']['steps'];
-  evaluatedAt: Date | null;
   quotationId: string;
   receipt: string;
   contentCommitment: string;
 };
 
+// PostgreSQL resolves every joined relation before evaluating predicates. Only
+// a consumed round needs the order's copy of the signed evaluation timestamp.
+async function readConsumedEvaluation(
+  db: Tx,
+  scope: Scope,
+  terms: RequestRow['terms'],
+): Promise<Date> {
+  const rows = await db
+    .$queryRaw(
+      Prisma.sql`
+      SELECT po.evaluated_at AS "evaluatedAt"
+      FROM purchase_order po
+      WHERE po.organization_id = ${scope.organizationId} AND po.rfq_id = ${scope.rfqId}
+        AND po.approval_request_id = ${scope.id} AND po.quotation_id = ${terms.quotationId}
+        AND po.supplier_organization_id = ${terms.supplierOrganizationId}
+        AND po.amount_minor::text = ${terms.amountMinor}`,
+    )
+    .catch(() => {
+      throw RastaError.internal('Could not read consumed purchase order');
+    });
+  const result = z.tuple([z.object({ evaluatedAt: z.date() })]).safeParse(rows);
+  if (!result.success) throw RastaError.notFound(RESOURCE);
+  return result.data[0].evaluatedAt;
+}
+
 // A replay still needs the original ordinal after advancement. ApprovalCommand
 // requires the current pending step for a new decision.
-async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<RequestRow> {
+async function readRequest(
+  db: Tx,
+  scope: Scope,
+  lock: boolean,
+): Promise<RequestRow & { evaluatedAt: Date | null }> {
   const { organizationId, rfqId, id, currentStepOrder, authorityOrganizationId, roles } = scope;
   const rows = await db
     .$queryRaw<RequestRow[]>(
       Prisma.sql`
-    SELECT r.id, r.status, po.evaluated_at AS "evaluatedAt", r.current_step_order AS "currentStepOrder", r.requester,
+    SELECT r.id, r.status, r.current_step_order AS "currentStepOrder", r.requester,
            r.terms, r.steps, r.policy_snapshot AS policy, r.quotation_id AS "quotationId",
            q.content_commitment AS "contentCommitment", c.receipt
     FROM purchase_order_approval_request r
     JOIN rfq f ON f.organization_id = r.organization_id AND f.id = r.rfq_id
-    LEFT JOIN purchase_order po ON po.organization_id = r.organization_id AND po.rfq_id = r.rfq_id
-      AND po.approval_request_id = r.id AND po.quotation_id = r.quotation_id
-      AND po.supplier_organization_id = r.terms->>'supplierOrganizationId'
-      AND po.amount_minor::text = r.terms->>'amountMinor'
     JOIN quotation q ON q.organization_id = r.organization_id AND q.rfq_id = r.rfq_id
       AND q.id = r.quotation_id AND q.status = 'SUBMITTED' AND q.withdrawn_at IS NULL
       AND q.supplier_organization_id = r.terms->>'supplierOrganizationId'
@@ -92,9 +116,9 @@ async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<Request
       AND c.quotation_id = q.id AND c.revision = q.revision AND c.content_commitment = q.content_commitment
     CROSS JOIN LATERAL jsonb_array_elements(r.steps) AS s(item)
     WHERE r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}
-      AND ((r.status <> 'CONSUMED' AND f.status = 'EVALUATED' AND po.id IS NULL
+      AND ((r.status <> 'CONSUMED' AND f.status = 'EVALUATED'
             AND to_jsonb(f.version) = r.terms->'rfqVersion')
-        OR (r.status = 'CONSUMED' AND f.status = 'AWARDED' AND po.id IS NOT NULL
+        OR (r.status = 'CONSUMED' AND f.status = 'AWARDED'
             AND to_jsonb(f.version - 1) = r.terms->'rfqVersion'))
       AND s.item->'stepOrder' = to_jsonb(${currentStepOrder}::int)
       AND s.item->>'authorityOrganizationId' = ${authorityOrganizationId}
@@ -124,7 +148,11 @@ async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<Request
     )
   )
     throw RastaError.notFound(RESOURCE);
-  return row;
+  return {
+    ...row,
+    evaluatedAt:
+      row.status === 'CONSUMED' ? await readConsumedEvaluation(db, scope, row.terms) : null,
+  };
 }
 
 const identity = z.string().regex(/\S/u);
@@ -146,6 +174,8 @@ async function readPrevious(
   steps: RequestRow['steps'],
 ): Promise<Round['previous']> {
   const { organizationId, rfqId, id, currentStepOrder } = scope;
+  const expected = steps.filter((step) => step.stepOrder < currentStepOrder);
+  if (expected.length === 0) return [];
   const rows = await tx
     .$queryRaw(
       Prisma.sql`
@@ -160,7 +190,6 @@ async function readPrevious(
       throw RastaError.internal('Could not read purchase order approval history');
     });
   const history = previousApprovals.safeParse(rows);
-  const expected = steps.filter((step) => step.stepOrder < currentStepOrder);
   if (
     !history.success ||
     history.data.length !== expected.length ||
