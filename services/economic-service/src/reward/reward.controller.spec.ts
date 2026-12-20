@@ -494,6 +494,9 @@ describe('reward module selection', () => {
       await admin.get(root + '/me'),
       await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
       await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
+      await admin
+        .post(root + '/me/purchase/reversals')
+        .send({ grantIds: ['RWD_' + '0'.repeat(26)] }),
       await admin.get(root + '/me/participation'),
       await admin.get(root + '/me/recognition'),
       await admin.get(root + '/rules'),
@@ -921,6 +924,7 @@ describe('reward module selection', () => {
     };
     const grantId = purchase.id;
     const lookupPath = purchasePath + '/lookup';
+    const reversalsPath = purchasePath + '/reversals';
     const orderId = 'ORD_' + '1'.repeat(26);
 
     it('resolves only the exact owned purchase to an opaque grant without reading money', async () => {
@@ -1103,6 +1107,152 @@ describe('reward module selection', () => {
       cases: ['APPLIED', 'REJECTED'],
       fullyReversed: true,
     };
+
+    it('replays five ordered reversal results in one read snapshot per request', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue, run } = harness;
+      const grants = [4, 1, 5, 3, 2].map((n) => ({
+        ...pointsGrant,
+        id: rewardId(n),
+        sourceReference: 'ORD_' + String(n).repeat(26),
+      }));
+      const grantIds = grants.map(({ id }) => id);
+      tx.reward.findMany.mockResolvedValue([...grants].reverse());
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue(
+        grants.map(({ sourceReference, ruleId }) => ({
+          ...frozenSource,
+          sourceReference,
+          ruleIds: [ruleId],
+        })),
+      );
+      const items = [
+        { grantId: rewardId(4), reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true } },
+        { grantId: rewardId(1), reversal: { status: 'APPLIED', hasPendingCase: false } },
+        { grantId: rewardId(5) },
+        { grantId: rewardId(3), reversal: { status: 'REJECTED', hasPendingCase: false } },
+        { grantId: rewardId(2), reversal: { status: 'PENDING', hasPendingCase: true } },
+      ];
+      for (const attempt of [1, 2]) {
+        tx.$queryRaw.mockClear();
+        for (const evidence of [
+          [partial],
+          [full],
+          [pending, full],
+          [{ ...pending, cases: ['REJECTED'] }],
+          [pending],
+        ]) {
+          tx.$queryRaw.mockResolvedValueOnce(evidence);
+        }
+        const response = await api('driver').post(reversalsPath).send({ grantIds }).expect(200);
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        expect(response.body).toStrictEqual({ ...owner, items });
+        expect(db.$transaction).toHaveBeenCalledTimes(attempt);
+        expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+          isolationLevel: 'RepeatableRead',
+        });
+        expect(tx.reward.findMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: { ...owner, triggerEvent: purchase.triggerEvent, id: { in: grantIds } },
+          }),
+        );
+        expect(tx.rewardSourceEvaluation.findMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: {
+              ...frozenSource,
+              sourceReference: { in: grants.map((row) => row.sourceReference).reverse() },
+            },
+          }),
+        );
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(grants.length);
+        grants.forEach(({ id, sourceReference }, index) => {
+          expect(tx.$queryRaw.mock.calls[index]?.[0].values).toEqual(
+            expect.arrayContaining([owner.organizationId, owner.userId, sourceReference, id]),
+          );
+        });
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('gives foreign, unknown and unfrozen IDs the same response without probing settlement', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const read = () =>
+        api('driver')
+          .post(reversalsPath)
+          .send({ grantIds: [grantId] })
+          .expect(200);
+      const missing = { ...owner, items: [{ grantId }] };
+      for (const rows of [
+        [],
+        [{ ...pointsGrant, organizationId: tenantB }],
+        [{ ...pointsGrant, userId: 'peer' }],
+      ]) {
+        tx.reward.findMany.mockResolvedValueOnce(rows);
+        expect((await read()).body).toStrictEqual(missing);
+      }
+      expect(tx.rewardSourceEvaluation.findMany).not.toHaveBeenCalled();
+      tx.reward.findMany.mockResolvedValue([pointsGrant]);
+      const evaluation = { ...frozenSource, sourceReference: orderId, ruleIds: [purchase.ruleId] };
+      for (const mismatch of [
+        { organizationId: tenantB },
+        { subjectUserId: 'peer' },
+        { origin: 'BACKFILL' },
+        { outcome: 'NO_RULE' },
+        { sourceReference: 'ORD_other' },
+        { ruleIds: [purchase.ruleId, 'bad id'] },
+      ]) {
+        tx.rewardSourceEvaluation.findMany.mockResolvedValueOnce([{ ...evaluation, ...mismatch }]);
+        expect((await read()).body).toStrictEqual(missing);
+      }
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+
+      const sibling = { ...pointsGrant, id: rewardId(3), ruleId: 'legacy' };
+      tx.reward.findMany.mockResolvedValue([pointsGrant, sibling]);
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue([evaluation]);
+      tx.$queryRaw.mockResolvedValue([partial]);
+      const mixed = await api('driver')
+        .post(reversalsPath)
+        .send({ grantIds: [sibling.id, grantId, rewardId(4)] })
+        .expect(200);
+      expect(mixed.body.items).toStrictEqual([
+        { grantId: sibling.id },
+        { grantId, reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true } },
+        { grantId: rewardId(4) },
+      ]);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks caller, role, tenant and distinct batch limits before opening a snapshot', async () => {
+      harness = await start(profile('rewards'));
+      const { app, api, db } = harness;
+      const body = { grantIds: [grantId] };
+      await request(app.getHttpServer()).post(reversalsPath).send(body).expect(401);
+      for (const actor of ['auditor', 'supplier', 'no-id']) {
+        await api(actor).post(reversalsPath).send(body).expect(403);
+      }
+      await api('driver')
+        .post(reversalsPath)
+        .set('x-organization-id', tenantB)
+        .send(body)
+        .expect(403);
+      await api('driver').post(reversalsPath).query({ userId: 'peer' }).send(body).expect(400);
+      for (const invalid of [
+        {},
+        { grantIds: [] },
+        { grantIds: [grantId, grantId] },
+        { grantIds: [grantId, orderId] },
+        { grantIds: [1, 2, 3, 4, 5, 6].map(rewardId) },
+        { ...body, organizationId: tenantB },
+      ]) {
+        await api('driver').post(reversalsPath).send(invalid).expect(400);
+      }
+      expect(db.$transaction).not.toHaveBeenCalled();
+      for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+        await api(actor).post(reversalsPath).send(body).expect(200);
+      }
+    });
 
     it('shows only verified reversal status for the exact frozen buyer grant on order lookup', async () => {
       harness = await start(profile('rewards'));
