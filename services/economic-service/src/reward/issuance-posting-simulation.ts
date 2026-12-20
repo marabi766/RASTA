@@ -53,7 +53,7 @@ const reconciliationPage = historyScope.extend({
 });
 
 type ReconciliationItem = { issuanceId: string } & Awaited<
-  ReturnType<IssuanceReversalSimulation['simulate']>
+  ReturnType<IssuanceReversalSimulation['reconcile']>
 >;
 interface ReconciliationResult {
   readonly items: readonly ReconciliationItem[];
@@ -137,8 +137,8 @@ export class IssuancePostingFixtureStore {
     return reversal?.balance(scope) ? reversal : null;
   }
 
-  /** One owner-backed REVOKE attempt per award. ISSUED and invalid evidence both
-   * refuse reversal. Retry the same page after an outage, including any successes. */
+  /** One owner read per award. ACTIVE confirms the frozen award still stands.
+   * Retry the same page after an outage, including any successes. */
   async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
     if (!page || !this.canAccess(page.organizationId) || !(asOf instanceof Date)) return null;
@@ -164,7 +164,7 @@ export class IssuancePostingFixtureStore {
       const scope = { organizationId, beneficiaryUserId, issuanceId };
       const reversal = this.reversal(scope);
       if (!reversal) return null;
-      const result = await reversal.simulate({ ...scope, action: 'REVOKE' }, cutoff);
+      const result = await reversal.reconcile(scope, cutoff);
       if (!this.canAccess(organizationId)) return null;
       items.push({ issuanceId, ...result });
     }
