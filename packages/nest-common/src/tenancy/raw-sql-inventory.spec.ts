@@ -453,6 +453,25 @@ describe('ADR-070 demand, RFQ and sealed quotation SQL', () => {
   const quote = 'quotation/quotation.repository.ts';
   const opening = 'quotation/opening.ts';
 
+  it.each<[string, number]>([
+    ['demand/aggregation-read.spec.ts', 10],
+    ['quotation/quotation-window.spec.ts', 11],
+    ['rfq/opening.service.spec.ts', 2],
+    ['rfq/rfq-enabled.guard.spec.ts', 2],
+  ])('does not authorize executing mock references in %s', (name, count) => {
+    const file = procurement + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(count);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    const calls = sites(source.replace(/\.\$(?:queryRaw|executeRaw)\b/g, '$&(sql)'), file);
+    expect(calls).toHaveLength(count);
+    expect(unclassified(calls, inventory)).toEqual(calls);
+  });
+
   it.each([demand, sweep, rfq, quote, opening])('reviews only live calls in %s', (name) => {
     const file = procurement + name;
     const actual = sites(readFileSync(join(root, file), 'utf8'), file);

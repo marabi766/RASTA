@@ -4536,6 +4536,76 @@
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
   },
   {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 882,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock returns a held claim for the demand submission fixture. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 908,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock simulates the open window selection and claim lock. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 963,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock call history isolates open window locks for assertions. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 1666,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns fixture rows for window and demand locks. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 1711,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock returns a held claim for withdrawal. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2022,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock call history selects the demand lock to check its bound arguments. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2033,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock call history locates the withdrawal lock invocation. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2034,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock invocation order checks the demand lock precedes the reread. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2093,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns a held claim for cancellation. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2391,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock returns a held claim for successive submission windows. No database access."
+  },
+  {
     "file": "services/procurement-service/src/demand/demand.repository.ts",
     "line": 43,
     "hash": "5d2345b1a8053a57f8d489c40306e3ea8f5e0ea43b2491cd440cc4614f92650b",
@@ -4739,6 +4809,83 @@
     "decision": "has bound organization predicate"
   },
   {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 180,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock write spy is included in the no-effects assertions. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 526,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock assertion checks inconsistent receipt blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 559,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock invocation order checks the write lock precedes the receipt read. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 627,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion checks RFQ mismatch blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 634,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock assertion checks an out-of-window command skips the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 651,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock simulates refusal by the quotation write guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 653,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock assertion checks one guard attempt on refusal. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 697,
+    "hash": "c33c102a9baa1e2d32168e976d9f96a72d5529272638d6f85dca85e6c9505883",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock assertion checks inconsistent quotation reread stops further writes. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 912,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock assertion checks a mismatched locked quotation blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 920,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock assertion checks receipt rollback blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 927,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock assertion checks submission before issuance blocks the guard. No database access."
+  },
+  {
     "file": "services/procurement-service/src/quotation/quotation.repository.ts",
     "line": 90,
     "hash": "199538e53fce5af3530819edaaa2d13c89a8efe1198210520f2faf88dc97dfee",
@@ -4779,6 +4926,34 @@
     "hash": "e2bf218d5c6baa98e6a6ea867a6f80c946d36007be1997ddd01456b658950625",
     "occurrence": 0,
     "decision": "platform-wide: transaction-scoped advisory lock keyed by the RFQ id the caller already share-locked through its own invitation; reads and returns no row"
+  },
+  {
+    "file": "services/procurement-service/src/rfq/opening.service.spec.ts",
+    "line": 456,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock resets the opening lock spy and supplies invalid lock rows. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/opening.service.spec.ts",
+    "line": 463,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion checks only the initial lock was attempted. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/rfq-enabled.guard.spec.ts",
+    "line": 1635,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock supplies inconsistent invitation rows to test rejection. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/rfq-enabled.guard.spec.ts",
+    "line": 1690,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock supplies the next page of supplier invitations. No database access."
   },
   {
     "file": "services/procurement-service/src/rfq/rfq.repository.ts",
