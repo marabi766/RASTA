@@ -6,9 +6,10 @@ import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { PLATFORM_ROLES } from '@/lib/transaction-dispute-fields';
 import { fetchDemoMode, type DemoMode } from './demo-mode';
 import { webServerEnv } from './env';
-import { callGateway, GatewayRequestError } from './gateway';
+import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
 import { utcInstant } from './instant';
 import type { PageParamsResult } from './page-context';
+import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
@@ -31,6 +32,12 @@ const requeueTicket = z.object({
 const reviewFlag = z.enum(['true', 'false']).optional();
 const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
+const REJECT_PURPOSE = 'wallet-refund-reject';
+const rejectionTicket = requeueTicket.extend({
+  mode: z.literal('SIMULATED'),
+  awaitingReview: z.boolean(),
+  paymentIntentId: paymentId,
+});
 const TASK_PREFIX = 'PRT_';
 const PROPOSAL_PREFIX = 'PRR_';
 // Older tasks used the payment identifier as the suffix.
@@ -107,6 +114,7 @@ type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: strin
 export type RefundDetail = {
   paymentIntentId: string;
   requeuedAt: string[];
+  rejection: { resolutionId: string; baseline: string; submissionId: string } | null;
   requeue: {
     id: string;
     kind: Escalation['kind'];
@@ -136,16 +144,51 @@ function snapshot({ id, paymentIntentId, kind, attempts, escalatedAt }: Escalati
     .digest('base64url');
 }
 
+type Proposal = z.infer<typeof proposal>;
+
+function resolverId(session: WebSession): string | null {
+  const person = tokenPerson(session.accessToken);
+  return person?.platformUser && person.actorId?.trim() ? person.actorId : null;
+}
+
+// Bind the receipt to all immutable fields without putting the proposal,
+// provider evidence, identities or free text in a browser-readable ticket.
+function proposalBaseline(session: WebSession, entry: Proposal): string {
+  return requestDigest(session, REJECT_PURPOSE, {
+    ...entry,
+    status: 'PENDING_APPROVAL',
+    decidedAt: null,
+    decidedBy: null,
+    decisionReason: null,
+  });
+}
+
+function rejectionKey(session: WebSession, entry: Proposal, actorId: string): string {
+  return requestDigest(session, REJECT_PURPOSE, {
+    organizationId: actingOrganizationId(session),
+    actorId,
+    paymentIntentId: entry.paymentIntentId,
+    resolutionId: entry.id,
+  });
+}
+
+function readReconciliation(
+  session: WebSession,
+  paymentIntentId: string,
+): Promise<GatewayResponse<unknown>> {
+  return callGateway<unknown>({
+    baseUrl: webServerEnv().API_GATEWAY_URL,
+    path: `/v1/payment-intents/${encodeURIComponent(paymentIntentId)}/reconciliation`,
+    method: 'GET',
+    credential: tenantCredential(session),
+  });
+}
+
 async function readDetail(
   session: WebSession,
   row: Escalation,
 ): Promise<{ kind: 'OK'; detail: RefundDetail } | Exclude<RefundQueue, { kind: 'OK' }>> {
-  const response = await callGateway<unknown>({
-    baseUrl: webServerEnv().API_GATEWAY_URL,
-    path: `/v1/payment-intents/${encodeURIComponent(row.paymentIntentId)}/reconciliation`,
-    method: 'GET',
-    credential: tenantCredential(session),
-  });
+  const response = await readReconciliation(session, row.paymentIntentId);
   const parsed = reconciliation.safeParse(response.data);
   const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
   if (!parsed.success) return malformed;
@@ -183,25 +226,42 @@ async function readDetail(
 
   // Proposals belong to the current escalation only.
   const proposals: RefundDetail['proposals'] = [];
+  let pending: Proposal | undefined;
   const seen = new Set<string>();
   for (const entry of resolutions) {
     if (entry.paymentIntentId !== paymentIntentId || seen.has(entry.id)) return malformed;
     seen.add(entry.id);
-    if (entry.taskId !== row.id || Date.parse(entry.proposedAt) < since) continue;
+    if (entry.taskId !== row.id) continue;
+    if (Date.parse(entry.proposedAt) < since) {
+      if (entry.status === 'PENDING_APPROVAL') return malformed;
+      continue;
+    }
     const { status, proposedAt, decidedAt } = entry;
     // Approval closes the task. Never present a mixed read as an open case.
     if (status === 'APPROVED') return { kind: 'STALE' };
     if (
       status === 'PENDING_APPROVAL'
-        ? decidedAt !== null || entry.decidedBy !== null || !entry.fourEyes || proposals.length > 0
+        ? decidedAt !== null ||
+          entry.decidedBy !== null ||
+          entry.decisionReason !== null ||
+          !entry.proposedBy.trim() ||
+          !entry.fourEyes ||
+          proposals.length > 0
         : !decidedAt || !entry.decidedBy || Date.parse(decidedAt) < Date.parse(proposedAt)
     )
       return malformed;
+    if (status === 'PENDING_APPROVAL') pending = entry;
     proposals.push({ status, proposedAt, decidedAt });
   }
-  const pending = resolutions.some(
-    (entry) => entry.taskId === task.id && entry.status === 'PENDING_APPROVAL',
-  );
+  const actorId = resolverId(session);
+  const rejection =
+    pending && actorId && pending.proposedBy !== actorId
+      ? {
+          resolutionId: pending.id,
+          baseline: proposalBaseline(session, pending),
+          submissionId: rejectionKey(session, pending, actorId),
+        }
+      : null;
   // A refresh or a second tab must not give the same operator a new key for
   // this escalation. Economic binds the key to the actor, target and reason.
   const requeue = pending
@@ -219,7 +279,7 @@ async function readDetail(
         }),
         baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals, requeuedAt }),
       };
-  return { kind: 'OK', detail: { paymentIntentId, proposals, requeuedAt, requeue } };
+  return { kind: 'OK', detail: { paymentIntentId, proposals, requeuedAt, requeue, rejection } };
 }
 
 export function mayReadRefundQueue(session: WebSession): boolean {
@@ -312,23 +372,40 @@ export async function fetchRefundQueue(
   }
 }
 
-export function requeueOffer(
+export function reconciliationOffer(
   session: WebSession,
   page: PageParamsResult,
   result: RefundQueue,
   mode: DemoMode,
-): { ticket: string; submissionId: string } | null {
+): { operation: 'reject' | 'requeue'; ticket: string; submissionId: string } | null {
   const { selection, cursor, awaitingReview } = page.params;
-  if (
-    result.kind !== 'OK' ||
-    !result.detail?.requeue ||
-    mode === 'UNKNOWN' ||
-    typeof selection !== 'string' ||
-    awaitingReview === 'true'
-  )
+  if (result.kind !== 'OK' || !result.detail || mode === 'UNKNOWN' || typeof selection !== 'string')
     return null;
+  if (result.detail.rejection && mode === 'SIMULATED') {
+    const { baseline, submissionId } = result.detail.rejection;
+    return {
+      operation: 'reject',
+      submissionId,
+      ticket: signPayload(
+        session,
+        REJECT_PURPOSE,
+        {
+          selection,
+          cursor: cursor ?? null,
+          awaitingReview: awaitingReview === 'true',
+          paymentIntentId: result.detail.paymentIntentId,
+          mode,
+          baseline,
+          submissionId,
+        },
+        LINK_TTL_SECONDS,
+      ),
+    };
+  }
+  if (!result.detail.requeue || awaitingReview === 'true') return null;
   const { submissionId, baseline } = result.detail.requeue;
   return {
+    operation: 'requeue',
     submissionId,
     ticket: signPayload(
       session,
@@ -339,7 +416,7 @@ export function requeueOffer(
   };
 }
 
-export type RequeueState =
+export type ReconciliationState =
   | { kind: 'IDLE' | 'CONFIRMED' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
   | UnconfirmedWriteState;
@@ -349,7 +426,7 @@ export async function requeueRefund(
   ticket: FormDataEntryValue | null,
   submissionId: FormDataEntryValue | null,
   reason: string,
-): Promise<RequeueState> {
+): Promise<ReconciliationState> {
   if (!mayReadRefundQueue(session)) return { kind: 'REFUSED', reason: 'ACCESS' };
   const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
   if (!signed || signed.submissionId !== submissionId) return { kind: 'STALE' };
@@ -382,8 +459,88 @@ export async function requeueRefund(
         task.resolution === null &&
         task.resolvedBy === null,
     );
+  return sendCommand(session, paymentIntentId, 'requeue', submissionId, reason, receipt);
+}
+
+export async function rejectRefundProposal(
+  session: WebSession,
+  ticket: FormDataEntryValue | null,
+  submissionId: FormDataEntryValue | null,
+  reason: string,
+  retry: boolean,
+): Promise<ReconciliationState> {
+  const actorId = resolverId(session);
+  if (!mayReadRefundQueue(session) || !actorId) return { kind: 'REFUSED', reason: 'ACCESS' };
+  const signed = verifyPayload(session, REJECT_PURPOSE, ticket, rejectionTicket);
+  if (
+    !signed ||
+    signed.submissionId !== submissionId ||
+    (await fetchDemoMode(session)) !== signed.mode
+  )
+    return { kind: 'STALE' };
+
+  const result = await fetchRefundQueue(session, {
+    kind: 'valid',
+    params: {
+      selection: signed.selection,
+      cursor: signed.cursor ?? undefined,
+      awaitingReview: signed.awaitingReview ? 'true' : undefined,
+    },
+  });
+  if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
+  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
+
+  const receipt = proposal.refine(
+    (entry) =>
+      entry.status === 'REJECTED' &&
+      entry.decidedBy === actorId &&
+      entry.decisionReason === reason &&
+      entry.decidedAt !== null &&
+      Date.parse(entry.decidedAt) >= Date.parse(entry.proposedAt) &&
+      rejectionKey(session, entry, actorId) === submissionId &&
+      proposalBaseline(session, entry) === signed.baseline,
+  );
+  const target = result.kind === 'OK' ? result.detail?.rejection : null;
+  if (!target || target.baseline !== signed.baseline || target.submissionId !== submissionId) {
+    if (!retry) return { kind: 'STALE' };
+    // A committed rejection disappears from awaitingReview. A retry may
+    // reconcile against economic's history, never write to a stale target.
+    try {
+      const response = await readReconciliation(session, signed.paymentIntentId);
+      const history = reconciliation.safeParse(response.data);
+      if (history.success && history.data.paymentIntentId === signed.paymentIntentId) {
+        const matches = history.data.resolutions.filter(
+          (entry) => rejectionKey(session, entry, actorId) === submissionId,
+        );
+        if (matches.length === 1 && receipt.safeParse(matches[0]).success)
+          return { kind: 'CONFIRMED' };
+      }
+    } catch (error) {
+      if (!(error instanceof GatewayRequestError)) throw error;
+      return { kind: 'UNAVAILABLE' };
+    }
+    return { kind: 'STALE' };
+  }
+  return sendCommand(
+    session,
+    signed.paymentIntentId,
+    `resolutions/${encodeURIComponent(target.resolutionId)}/reject`,
+    submissionId,
+    reason,
+    receipt,
+  );
+}
+
+async function sendCommand(
+  session: WebSession,
+  paymentIntentId: string,
+  command: 'requeue' | `resolutions/${string}/reject`,
+  submissionId: string,
+  reason: string,
+  receipt: z.ZodTypeAny,
+): Promise<ReconciliationState> {
   const answer = await writeThroughGateway(session, {
-    path: `/v1/payment-intents/${encodeURIComponent(paymentIntentId)}/reconciliation/requeue`,
+    path: `/v1/payment-intents/${encodeURIComponent(paymentIntentId)}/reconciliation/${command}`,
     submissionId,
     body: { reason },
     schema: receipt,

@@ -11,7 +11,7 @@ import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import {
   fetchRefundQueue,
-  requeueOffer,
+  reconciliationOffer,
   type RefundDetail,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
@@ -30,7 +30,7 @@ import {
   TableScroll,
   TopBar,
 } from '@/ui';
-import { RequeueForm } from './RequeueForm';
+import { ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
@@ -42,13 +42,13 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
 }
 
 function ReconciliationHistory({
-  requeue,
+  action,
   detail,
   awaitingReview,
 }: {
   detail: RefundDetail;
   awaitingReview: boolean;
-  requeue: JSX.Element | null;
+  action: JSX.Element | null;
 }): JSX.Element {
   return (
     <Section
@@ -107,13 +107,13 @@ function ReconciliationHistory({
           </>
         )}
       </div>
-      {requeue}
+      {action}
     </Section>
   );
 }
 
 function Queue({
-  requeue,
+  action,
   result,
   mode,
   context,
@@ -125,7 +125,7 @@ function Queue({
   context: string;
   cursor: string | undefined;
   awaitingReview: boolean;
-  requeue: JSX.Element | null;
+  action: JSX.Element | null;
 }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -157,7 +157,7 @@ function Queue({
           )}
           {result.detail && (
             <ReconciliationHistory
-              requeue={requeue}
+              action={action}
               detail={result.detail}
               awaitingReview={awaitingReview}
             />
@@ -237,7 +237,7 @@ export default async function ReconciliationPage({
   const page = await pageParamsWithContext(session, searchParams);
   const result = await fetchRefundQueue(session, page);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
-  const offer = requeueOffer(session, page, result, mode);
+  const offer = reconciliationOffer(session, page, result, mode);
   const context = pageContext(session);
   const awaitingReview = page.params.awaitingReview === 'true';
 
@@ -291,8 +291,10 @@ export default async function ReconciliationPage({
         </form>
       )}
       <Queue
-        requeue={
-          offer && <RequeueForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+        action={
+          offer && (
+            <ReconciliationForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+          )
         }
         result={result}
         mode={mode}
