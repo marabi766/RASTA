@@ -1,0 +1,276 @@
+import { render, screen } from '@testing-library/react';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import { fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
+import type { RfqDetail } from '@/server/rfqs';
+import type { WebSession } from '@/server/session';
+import { rfqProfile } from '@/test/procurement/profiles';
+import { actingAccessToken } from '@/test/session-token';
+import RfqPage from './page';
+
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual('next/navigation'),
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+
+const buyer: WebSession = {
+  subject: 'test',
+  username: 'buyer',
+  organizationId: 'ORG-A',
+  accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+  accessTokenExpiresAt: 2000000000,
+  refreshToken: 'test-refresh',
+  csrfToken: 'test-csrf',
+  issuedAt: 1900000000,
+};
+const rfq: RfqDetail = {
+  id: 'RFQ_01J00000000000000000000000',
+  version: 4,
+  status: 'EVALUATED',
+  organizationId: 'ORG-A',
+  aggregationId: 'AGG-1',
+  productId: 'part',
+  totalQuantity: 3,
+  procurementNature: 'INQUIRY',
+  issuedAt: '2026-12-10T08:00:00.000Z',
+  quotationClosingAt: '2026-12-15T08:00:00.000Z',
+  closedAt: '2026-12-15T08:00:00.000Z',
+  cancelledAt: null,
+  buyerFields: false,
+  criteria: [
+    {
+      code: 'QUALITY',
+      label: 'کیفیت',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE',
+      maxScore: 10,
+    },
+  ],
+};
+const step = {
+  stepOrder: 2,
+  authorityOrganizationId: 'ORG-D',
+  role: 'ORGANIZATION_ADMIN',
+  label: 'تأیید مدیر',
+};
+const read = jest.mocked(callGateway);
+const write = jest.mocked(callGatewayWrite);
+const root = '/v1/rfqs/' + rfq.id;
+beforeEach(() => {
+  Object.assign(process.env, {
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+    WEB_SESSION_SECRET: 'synthetic-test-session-key-for-preview-only',
+    RASTA_PROVINCE_PROFILE: rfqProfile,
+    WEB_PROCUREMENT_DEMAND_ROLES: 'ORGANIZATION_ADMIN,PROCUREMENT_USER',
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'ORGANIZATION_ADMIN',
+  });
+  read.mockReset();
+  write.mockReset();
+  jest.mocked(currentSession).mockResolvedValue(buyer);
+  window.history.replaceState(null, '', '/procurement/discovery/' + rfq.id);
+});
+function reply(data: unknown): void {
+  read.mockResolvedValueOnce({ data, correlationId: 'COR-test' });
+}
+
+const endpoint = root + '/purchase-order-approvals';
+const later = { ...step, stepOrder: 4, label: 'بررسی نهایی', role: 'PROCUREMENT_USER' };
+const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later] };
+const empty = 'درخواستی در انتظار تأیید نیست.';
+const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
+
+function query(session = buyer): Record<string, string> {
+  return { ctx: pageContext(session), side: 'BUYER', approvals: '1' };
+}
+
+function page(
+  params: Record<string, string | string[] | undefined> = query(),
+): Promise<React.JSX.Element> {
+  return RfqPage({
+    params: Promise.resolve({ id: rfq.id }),
+    searchParams: Promise.resolve(params),
+  });
+}
+
+afterEach(() => {
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('opens a context-bound panel for a buyer reader without reading bids or renumbering steps', async () => {
+  reply(rfq);
+  const view = render(await page({}));
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
+  const link = screen.getByRole('link', { name: 'مشاهده مراحل تأیید' });
+  const url = new URL(link.getAttribute('href') ?? '', window.location.href);
+  expect(Object.fromEntries(url.searchParams)).toEqual(query());
+  reply(rfq);
+  reply({ items: [pending] });
+  view.rerender(await page(Object.fromEntries(url.searchParams)));
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root, endpoint]);
+  expect(read.mock.calls[2]?.[0].credential).toMatchObject({
+    organizationId: buyer.organizationId,
+    accessToken: buyer.accessToken,
+  });
+  const current = screen.getByText(step.label).closest('li');
+  expect(current).toHaveAttribute('aria-current', 'step');
+  expect(current).toHaveTextContent('مرحله ۲');
+  expect(current).toHaveTextContent('در انتظار بررسی');
+  expect(current).toHaveTextContent('مدیر سازمان در سازمان ORG-D');
+  const next = screen.getByText(later.label).closest('li');
+  expect(next).toHaveTextContent('مرحله ۴');
+  expect(next).toHaveTextContent('در نوبت');
+  expect(next).not.toHaveAttribute('aria-current');
+  expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
+  expect(screen.getByText(/از این فهرست نمی‌توان/)).toBeInTheDocument();
+});
+
+it('shows each pending request independently', async () => {
+  reply(rfq);
+  reply({ items: [pending, { ...pending, currentStepOrder: 4, steps: [later] }] });
+  render(await page());
+  expect(screen.getAllByText('در انتظار بررسی')).toHaveLength(2);
+  expect(screen.getByRole('heading', { name: 'درخواست ۲' })).toBeInTheDocument();
+});
+
+it('renders an empty pending list without inferring an outcome', async () => {
+  reply(rfq);
+  reply({ items: [] });
+  render(await page());
+  expect(screen.getByText(empty)).toBeInTheDocument();
+  expect(screen.queryByText('در انتظار بررسی')).toBeNull();
+  expect(document.body).not.toHaveTextContent(/تأیید شد|صادر شد/);
+});
+
+it.each([
+  ['empty chain', { steps: [] }],
+  ['missing current', { currentStepOrder: 1 }],
+  ['current after first', { currentStepOrder: 4 }],
+  ['duplicate', { steps: [step, step] }],
+  ['reversed', { currentStepOrder: 4, steps: [later, step] }],
+  ['illegal order', { steps: [step, { ...later, stepOrder: 21 }] }],
+  ['unknown role', { steps: [{ ...step, role: 'UNKNOWN' }] }],
+  ['invisible direction override', { steps: [{ ...step, label: 'نام\u202e' }] }],
+  ['unexpected outcome', { status: 'APPROVED' }],
+  ['supplier data', { supplierOrganizationId: 'ORG-SUPPLIER', quotationId: 'QOT_PRIVATE' }],
+  ['price data', { steps: [{ ...step, amountMinor: '9007199254740993' }] }],
+] as const)('rejects the entire response for %s', async (_reason, overrides) => {
+  reply(rfq);
+  reply({ items: [pending, { ...pending, ...overrides }] });
+  render(await page());
+  expect(screen.getByText(unavailable)).toBeInTheDocument();
+  expect(document.body).not.toHaveTextContent(/ORG-SUPPLIER|9007199254740993|QOT_PRIVATE/);
+  expect(screen.queryByText(step.label)).toBeNull();
+  expect(screen.queryByText(empty)).toBeNull();
+});
+
+it.each([403, 404, 503])('keeps status failure %i distinct from an empty list', async (status) => {
+  reply(rfq);
+  read.mockRejectedValueOnce(new GatewayRequestError(status, 'COR-test'));
+  render(await page());
+  expect(
+    screen.getByText(
+      status === 503 ? unavailable : 'دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.',
+    ),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(empty)).toBeNull();
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint]);
+});
+
+it('discards the open panel on organization switch and binds fresh reads to the new tenant', async () => {
+  reply(rfq);
+  reply({ items: [pending] });
+  const view = render(await page());
+  expect(screen.getByText(step.label)).toBeInTheDocument();
+  const other = {
+    ...buyer,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+  };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const otherDetail = { ...rfq, organizationId: 'ORG-B' };
+  reply(otherDetail);
+  view.rerender(await page(query(buyer)));
+  expect(screen.queryByText(step.label)).toBeNull();
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint, root]);
+  reply(otherDetail);
+  reply({ items: [] });
+  view.rerender(await page(query(other)));
+  expect(screen.getByText(empty)).toBeInTheDocument();
+  expect(
+    read.mock.calls
+      .filter(([request]) => request.path === endpoint)
+      .map(([request]) => request.credential.organizationId),
+  ).toEqual(['ORG-A', 'ORG-B']);
+});
+
+it.each([
+  { review: '1' },
+  { evaluation: 'compare' },
+  { ranked: 'QOT_PRIVATE' },
+  { assess: '1' },
+  { ctx: 'stale' },
+  { approvals: ['1', '1'] },
+])('avoids combined or stale disclosures %p', async (extra) => {
+  reply(rfq);
+  render(await page({ ...query(), ...extra }));
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
+});
+
+it('keeps a supplier from opening approval progress or fetching a bid through this panel', async () => {
+  const supplier = {
+    ...buyer,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['SUPPLIER'], { rasta_uid: 'USR-supplier' }),
+  };
+  jest.mocked(currentSession).mockResolvedValue(supplier);
+  reply(rfq);
+  render(await page({ ...query(supplier), side: 'SUPPLIER' }));
+  expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'بازگشت به دعوت‌های تأمین‌کننده' })).toBeInTheDocument();
+  expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
+});
+
+it.each(['SUPPLIER', 'UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
+  'blocks mixed %s access before the gateway',
+  async (role) => {
+    const global = role === 'SYSTEM_ADMIN';
+    const session = {
+      ...buyer,
+      accessToken: actingAccessToken(
+        'ORG-A',
+        global ? ['PROCUREMENT_USER'] : ['PROCUREMENT_USER', role],
+        {
+          rasta_uid: 'USR-test',
+          realm_access: { roles: global ? [role] : [] },
+        },
+      ),
+    };
+    expect(await fetchRfqApprovalStatus(session, rfq)).toEqual({ kind: 'FORBIDDEN' });
+    expect(read).not.toHaveBeenCalled();
+  },
+);
+
+it('refuses foreign, premature and unlinked reads before the gateway', async () => {
+  expect(await fetchRfqApprovalStatus(buyer, { ...rfq, organizationId: 'ORG-B' })).toEqual({
+    kind: 'FORBIDDEN',
+  });
+  expect(await fetchRfqApprovalStatus(buyer, { ...rfq, status: 'EVALUATING' })).toEqual({
+    kind: 'FORBIDDEN',
+  });
+  const unlinked = { ...buyer, accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER']) };
+  expect(await fetchRfqApprovalStatus(unlinked, rfq)).toEqual({ kind: 'FORBIDDEN' });
+  expect(read).not.toHaveBeenCalled();
+});

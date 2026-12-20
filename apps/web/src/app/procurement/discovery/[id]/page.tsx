@@ -25,10 +25,12 @@ import {
 } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
 import { ProcurementReadError } from '../../ProcurementReadError';
+import { roleLabel } from '@/lib/organization-fields';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import type { ReadResult } from '@/server/assets';
+import { canReadRfqApprovalStatus, fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
 import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import {
@@ -73,6 +75,7 @@ const listStateSchema = z.object({
 type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
+    | { approvals: '1' }
     | { evaluation: '1'; ranked?: string }
     | { evaluation: ComparisonMode },
 ) => string;
@@ -150,7 +153,10 @@ export default async function RfqPage(props: {
             <RfqDetails
               rfq={result.data}
               quotation={
-                contextKind !== 'rejected' && side === 'SUPPLIER' && canAccessQuotation(session)
+                contextKind !== 'rejected' &&
+                query.approvals === undefined &&
+                side === 'SUPPLIER' &&
+                canAccessQuotation(session)
                   ? await readQuotation(session, result.data)
                   : undefined
               }
@@ -165,6 +171,7 @@ export default async function RfqPage(props: {
                 description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
               >
                 {query.review === '1' &&
+                query.approvals === undefined &&
                 query.evaluation === undefined &&
                 query.ranked === undefined ? (
                   await buyerQuotations({
@@ -194,6 +201,7 @@ export default async function RfqPage(props: {
                 description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
               >
                 {query.side === 'BUYER' &&
+                query.approvals === undefined &&
                 (query.evaluation === '1' ||
                   ((query.evaluation === COMPARE_PRICES || query.evaluation === COMPARE_ANSWERS) &&
                     query.ranked === undefined &&
@@ -220,10 +228,75 @@ export default async function RfqPage(props: {
                 )}
               </Section>
             )}
+            {side === 'BUYER' && canReadRfqApprovalStatus(session, result.data) && (
+              <Section
+                headingId="rfq-approvals"
+                title="پیگیری تأیید سفارش خرید"
+                description="فقط درخواست‌های در انتظار بررسی نمایش داده می‌شوند. از این فهرست نمی‌توان تأیید نهایی یا صدور سفارش خرید را نتیجه گرفت."
+              >
+                {query.side === 'BUYER' &&
+                query.approvals === '1' &&
+                query.review === undefined &&
+                query.assess === undefined &&
+                query.evaluation === undefined &&
+                query.ranked === undefined ? (
+                  await approvalProgress(session, result.data)
+                ) : (
+                  <ButtonLink href={buyerPanelHref({ approvals: '1' }) + '#rfq-approvals'}>
+                    مشاهده مراحل تأیید
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
           </>
         )}
       </div>
     </AppShell>
+  );
+}
+
+async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<React.JSX.Element> {
+  const result = await fetchRfqApprovalStatus(session, rfq);
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="مراحل تأیید خوانده نشد. دوباره تلاش کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.</Alert>;
+  if (!result.data.items.length) return <p>درخواستی در انتظار تأیید نیست.</p>;
+  return (
+    <div dir="rtl" className="space-y-4">
+      {result.data.items.map(({ currentStepOrder, steps }, index) => (
+        <div key={index}>
+          <h3 className="font-semibold">درخواست {formatCount(index + 1)}</h3>
+          <ol className="space-y-3">
+            {steps.map((step) => {
+              const current = step.stepOrder === currentStepOrder;
+              return (
+                <li
+                  key={step.stepOrder}
+                  value={step.stepOrder}
+                  aria-current={current ? 'step' : undefined}
+                  className="border-t pt-2 wrap-anywhere"
+                >
+                  <p className="font-medium">
+                    مرحله {formatCount(step.stepOrder)} — <IsolatedText>{step.label}</IsolatedText>
+                  </p>
+                  <p>
+                    {roleLabel(step.role)} در سازمان{' '}
+                    <Identifier>{step.authorityOrganizationId}</Identifier>
+                  </p>
+                  {current ? <strong>در انتظار بررسی</strong> : <span>در نوبت</span>}
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      ))}
+    </div>
   );
 }
 
