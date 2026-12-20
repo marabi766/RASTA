@@ -1,5 +1,7 @@
 import { ulid } from 'ulid';
+import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
+import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
 const delivery = Object.freeze({ topic: 'rasta.insurance.v1', partition: 0 });
@@ -103,6 +105,79 @@ describe('intake decision', () => {
     if (first.kind !== 'INTENT' || second.kind !== 'INTENT') throw new Error('expected intents');
     expect(first.intent.sourceEventId).not.toBe(second.intent.sourceEventId);
     expect(first.intent.dedupeKey).toBe(second.intent.dedupeKey);
+  });
+
+  describe('payment reconciliation resolution', () => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const paymentDelivery = { topic: 'rasta.economic.v1', partition: 0 };
+    const paymentIntentId = 'PAY_TEST_1';
+    const payload = {
+      organizationId: 'ORG_A',
+      paymentIntentId,
+      simulated: true,
+      kind: 'REFUND',
+      marker: 'REFUND_UNKNOWN',
+      providerRefund: 'NOT_FOUND',
+      resolution: 'REFUND_NOT_REACHED',
+      resolvedAt: '2026-09-17T06:00:00.000Z',
+    };
+    const source = envelope({
+      eventName: 'PAYMENT_RECONCILIATION_RESOLVED',
+      producer: 'economic-service',
+      aggregateType: 'PaymentIntent',
+      aggregateId: paymentIntentId,
+      streamKey: paymentIntentId,
+      streamSeq: 42,
+      payload,
+    });
+
+    it('shares a dedupe key and source topic across original and retry deliveries', () => {
+      const original = decideIntake(source, paymentDelivery, rules);
+      const retry = decideIntake(source, { topic: 'rasta.economic.v1.retry', partition: 1 }, rules);
+      if (original.kind !== 'INTENT' || retry.kind !== 'INTENT')
+        throw new Error('expected intents');
+
+      expect(retry.intent.dedupeKey).toBe(original.intent.dedupeKey);
+      expect(retry.intent.sourceTopic).toBe(paymentDelivery.topic);
+    });
+
+    it('gives distinct stream sequences separate dedupe keys for the same payment and resolution', () => {
+      const first = decideIntake(source, paymentDelivery, rules);
+      const next = decideIntake(
+        { ...source, eventId: ulid(), streamSeq: 43 },
+        paymentDelivery,
+        rules,
+      );
+      if (first.kind !== 'INTENT' || next.kind !== 'INTENT') throw new Error('expected intents');
+
+      expect(first.intent.sourceStreamSeq).toBe(42n);
+      expect(next.intent.sourceStreamSeq).toBe(43n);
+      expect(next.intent.dedupeKey).not.toBe(first.intent.dedupeKey);
+    });
+
+    it('keeps only the resolution in notification context', () => {
+      const decision = decideIntake(source, paymentDelivery, rules);
+      if (decision.kind !== 'INTENT') throw new Error('expected an intent');
+
+      expect(decision.intent.organizationId).toBe('ORG_A');
+      expect(decision.intent.contextData).toStrictEqual({ resolution: 'REFUND_NOT_REACHED' });
+    });
+
+    it('ignores a resolution with nothing to reconcile', () => {
+      const noOp = {
+        ...source,
+        payload: {
+          ...payload,
+          marker: null,
+          providerRefund: null,
+          resolution: 'NOTHING_TO_RECONCILE',
+        },
+      };
+
+      expect(decideIntake(noOp, paymentDelivery, rules)).toEqual({ kind: 'IGNORED' });
+    });
   });
 
   it('gives a new band a new dedupe key', () => {
