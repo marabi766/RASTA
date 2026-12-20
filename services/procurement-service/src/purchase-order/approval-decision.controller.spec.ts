@@ -18,7 +18,7 @@ import { AppModule } from '../app.module';
 import type { ProcurementEnv } from '../config/env';
 import { WORKFLOW, type PolicySnapshot } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { completedTargetToken, IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import {
   APPROVAL_DEPENDENCIES,
@@ -115,6 +115,8 @@ type Replay = { hash: string; status: number; body: unknown; targetId: string | 
 
 const { id } = target;
 const path = '/v1/purchase-order-approvals/' + id + '/decision';
+const receiptPath = path + '/receipt';
+const endpoint = 'POST /v1/purchase-order-approvals/{id}/decision';
 const role = step.role;
 const reason = 'توضیح خصوصی';
 
@@ -123,7 +125,6 @@ describe('ApprovalDecisionController (HTTP)', () => {
   let round: Round;
   let liveRoles: string[];
   const receipts = new Map<string, Replay>();
-  const tx = { $queryRaw: async () => [{ held: 1 }] } as unknown as ExtendedPrismaClient;
   const store = new IdempotencyStore({ client: {} } as PrismaService, env, {
     now: async () => now,
   });
@@ -144,6 +145,16 @@ describe('ApprovalDecisionController (HTTP)', () => {
       return 1;
     },
   );
+  const expiresAt = new Date(now.getTime() + 60_000);
+  const findFirst = jest.fn(async ({ where }: { where: { key: string } }) => {
+    const row = receipts.get(where.key);
+    return row ? { requestHash: row.hash, responseBody: row.body, expiresAt } : null;
+  });
+  const databaseNow = jest.fn(async () => now);
+  const tx = {
+    $queryRaw: async () => [{ held: 1 }],
+    idempotencyKey: { findFirst },
+  } as unknown as ExtendedPrismaClient;
   const deps: ApprovalDependencies = {
     env,
     access,
@@ -154,8 +165,10 @@ describe('ApprovalDecisionController (HTTP)', () => {
         asOf: now.toISOString(),
       }),
     },
-    prisma: { transaction: (work) => work(tx) },
-    clock: { now: async () => now },
+    prisma: {
+      transaction: (work) => work(tx),
+    },
+    clock: { now: databaseNow },
     prepare: async () => ({
       lockRfq: async () => true,
       lockRoundAndVerify: async () => ({ round, selection, opened }),
@@ -169,6 +182,8 @@ describe('ApprovalDecisionController (HTTP)', () => {
       .post(route)
       .set('Authorization', 'Bearer ' + token)
       .set('Idempotency-Key', key);
+
+  const recover = (token: string = role): request.Test => post(token, receiptPath);
 
   beforeAll(async () => {
     jest.spyOn(store, 'claim').mockImplementation(async (_endpoint, id, body, hasher) => {
@@ -248,6 +263,154 @@ describe('ApprovalDecisionController (HTTP)', () => {
     expect(audit).not.toHaveBeenCalled();
     expect(receipts.size).toBe(0);
   }
+
+  describe('lost decision reply', () => {
+    afterEach(() => {
+      expect(store.claim).not.toHaveBeenCalled();
+      expect(store.storeResponse).not.toHaveBeenCalled();
+      expect(store.release).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      expect(audit).not.toHaveBeenCalled();
+    });
+
+    async function loseReply(decision = 'GRANT'): Promise<void> {
+      await post().send({ decision, reason }).expect(200);
+      jest.clearAllMocks();
+    }
+
+    it.each([
+      ['GRANT', 'APPROVED', 2],
+      ['REJECT', 'REJECTED', null],
+    ] as const)(
+      'recovers only the original %s after advancement',
+      async (decision, result, next) => {
+        await loseReply(decision);
+        expect(round.currentStepOrder).toBe(next);
+        const advanced = round;
+        const receipt = { approvalId: id, stepOrder: 1, decision: result };
+        await recover()
+          .send({ decision, reason })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, receipt);
+        await recover().send({ decision, reason }).expect(200, receipt);
+        expect(resolve).toHaveBeenCalledWith({
+          id,
+          authorityOrganizationId: authority,
+          roles: [role],
+          key,
+          actor: { userId: 'USR-APPROVER', issuer: 'test', subject: 'approver' },
+        });
+        expect(findFirst).toHaveBeenCalledWith({
+          where: {
+            organizationId: authority,
+            endpoint,
+            key,
+            state: 'COMPLETED',
+            responseStatus: 200,
+            claimToken: completedTargetToken(authority, endpoint, key, id),
+            expiresAt: { gt: now },
+          },
+          select: { requestHash: true, responseBody: true, expiresAt: true },
+        });
+        expect(round).toBe(advanced);
+        expect(refused).not.toHaveBeenCalled();
+      },
+    );
+
+    it('does not claim an unknown key or disclose a different actor or body', async () => {
+      await loseReply();
+      const original = { ...grant, reason };
+      const replies = [
+        await recover().set('Idempotency-Key', 'sample-unknown').send(original).expect(404),
+        await recover('peer').send(original).expect(404),
+        await recover()
+          .send({ ...grant, reason: 'دیگر' })
+          .expect(404),
+        await recover().send({ decision: 'REJECT', reason }).expect(404),
+      ];
+      expectNotDisclosed(
+        [replies.map((reply) => reply.body), refused.mock.calls],
+        [key, reason, buyer, threshold, 'APPROVED'],
+      );
+      expect(refused.mock.calls).toEqual(replies.map(() => [id, 'NOT_FOUND']));
+      expect(receipts.size).toBe(1);
+    });
+
+    it('rechecks live membership, signed organization and role even if the resolver returns a target', async () => {
+      await loseReply();
+      const body = { ...grant, reason };
+      for (const token of ['foreign', 'DRIVER', 'SUPPLIER', 'SYSTEM_ADMIN']) {
+        resolve.mockResolvedValueOnce(target);
+        await recover(token).send(body).expect(404);
+      }
+      liveRoles = ['DRIVER'];
+      const denied = await recover().send(body).expect(404);
+      expectNotDisclosed(
+        [denied.body, refused.mock.calls],
+        [key, reason, buyer, threshold, 'APPROVED'],
+      );
+      expect(refused).toHaveBeenCalledTimes(5);
+    });
+
+    it('refuses newly conflicting evidence at the original ordinal', async () => {
+      await loseReply();
+      round = { ...round, selectorConflict: true };
+      await recover()
+        .send({ ...grant, reason })
+        .expect(403);
+      expect(refused).toHaveBeenCalledWith(id, 'FORBIDDEN');
+    });
+
+    it('rechecks retention and the caller deadline after waiting for authorization', async () => {
+      await loseReply();
+      const body = { ...grant, reason };
+      databaseNow
+        .mockResolvedValueOnce(now)
+        .mockResolvedValueOnce(now)
+        .mockResolvedValueOnce(expiresAt);
+      await recover().send(body).expect(404);
+      databaseNow
+        .mockResolvedValueOnce(now)
+        .mockResolvedValueOnce(now)
+        .mockResolvedValueOnce(new Date(now.getTime() + 1));
+      const closed = await recover()
+        .set('Idempotency-Replay-Deadline', String(now.getTime()))
+        .send(body)
+        .expect(409);
+      expect(closed.body.code).toBe('REPLAY_WINDOW_CLOSED');
+    });
+
+    it('fails closed on unreadable or malformed stored receipts', async () => {
+      await loseReply();
+      const body = { ...grant, reason };
+      findFirst.mockRejectedValueOnce(new Error([reason, key, buyer, threshold].join(' ')));
+      const failure = await recover().send(body).expect(500);
+      const original = receipts.get(key);
+      if (!original) throw new Error('Missing test receipt');
+      receipts.set(key, {
+        ...original,
+        body: { approvalId: id, stepOrder: 1, decision: 'APPROVED', reason },
+      });
+      const invalid = await recover().send(body).expect(500);
+      expectNotDisclosed(
+        [failure.body, invalid.body, refused.mock.calls],
+        [key, reason, buyer, threshold, 'APPROVED'],
+      );
+    });
+
+    it('guards the route and rejects caller-supplied scope before receipt access', async () => {
+      await request(app.getHttpServer()).post(receiptPath).send(grant).expect(401);
+      await recover('unlinked').send(grant).expect(403);
+      await recover().unset('Idempotency-Key').send(grant).expect(400);
+      await recover().query({ organizationId: buyer }).send(grant).expect(400);
+      await recover()
+        .send({ ...grant, currentStepOrder: 2 })
+        .expect(400);
+      profile.modules = ['procurement'];
+      await recover().send(grant).expect(403);
+      expect(findFirst).not.toHaveBeenCalled();
+    });
+  });
 
   it('stays out of the production module', () => {
     expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(ApprovalDecisionController);
