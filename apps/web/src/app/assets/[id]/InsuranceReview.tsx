@@ -294,6 +294,7 @@ type Comparison = {
   deductible: bigint | null | undefined;
   active: boolean;
   matches: (keyof Labels)[];
+  excesses: { id: keyof Labels; premium: bigint; deductible: bigint }[];
 };
 
 // Blank is unbounded. Invalid input must never silently relax a ceiling.
@@ -307,22 +308,32 @@ function ceiling(raw: string): bigint | undefined | null {
   return parsed.success ? BigInt(parsed.data) : null;
 }
 
+function ceilingExcess(amount: string, limit: bigint | undefined): bigint {
+  if (limit === undefined) return 0n;
+  const difference = BigInt(amount) - limit;
+  return difference > 0n ? difference : 0n;
+}
+
 function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): Comparison {
   const premium = ceiling(limits.premium);
   const deductible = ceiling(limits.deductible);
   const active = premium !== undefined || deductible !== undefined;
-  const matches = SAMPLES.filter((id) => {
-    const offer = offers?.[id];
-    return (
-      offer?.status === 'AVAILABLE' &&
-      premium !== null &&
-      deductible !== null &&
-      (premium === undefined || BigInt(offer.premiumMinor) <= premium) &&
-      (deductible === undefined || BigInt(offer.deductibleMinor) <= deductible)
-    );
-  });
-  return { premium, deductible, active, matches };
+  const matches: Comparison['matches'] = [];
+  const excesses: Comparison['excesses'] = [];
+  if (premium !== null && deductible !== null) {
+    for (const id of SAMPLES) {
+      const offer = offers?.[id];
+      if (offer?.status !== 'AVAILABLE') continue;
+      const premiumExcess = ceilingExcess(offer.premiumMinor, premium);
+      const deductibleExcess = ceilingExcess(offer.deductibleMinor, deductible);
+      if (premiumExcess === 0n && deductibleExcess === 0n) matches.push(id);
+      else excesses.push({ id, premium: premiumExcess, deductible: deductibleExcess });
+    }
+  }
+  return { premium, deductible, active, matches, excesses };
 }
+
+const EXCESS_CAPTION = 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد';
 
 function OfferCeilings({
   limits,
@@ -337,7 +348,7 @@ function OfferCeilings({
   onChange: (limits: Limits) => void;
   disabled?: boolean;
 }): ReactElement {
-  const { active, matches, premium, deductible } = comparison;
+  const { active, matches, premium, deductible, excesses } = comparison;
   return (
     <fieldset dir="rtl" disabled={disabled} className="flex min-w-0 flex-col gap-2 text-sm">
       <legend className="mb-1 font-medium">سقف‌های اختیاری برای مقایسهٔ پیشنهادها</legend>
@@ -370,13 +381,48 @@ function OfferCeilings({
           </Field>
         ))}
       </div>
-      <div aria-live="polite">
+      <div aria-live="polite" aria-atomic="true">
         {active &&
           premium !== null &&
           deductible !== null &&
           (matches.length
             ? `پیشنهادهای مطابق با سقف‌ها متعلق به ${matches.map((id) => samples[id]).join(' و ')} است.`
             : 'هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده مطابقت ندارد.')}
+        {!matches.length && excesses.length > 0 && (
+          <TableScroll label={EXCESS_CAPTION}>
+            <table className="w-full text-start text-sm">
+              <caption className="pt-2 text-start font-medium">{EXCESS_CAPTION}</caption>
+              <thead>
+                <tr>
+                  <th scope="col" className="p-2 text-start">
+                    بیمه‌گر
+                  </th>
+                  <th scope="col" className="p-2 text-start">
+                    مازاد حق بیمه
+                  </th>
+                  <th scope="col" className="p-2 text-start">
+                    مازاد فرانشیز
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {excesses.map((row) => (
+                  <tr key={row.id} className="border-t border-border">
+                    <th scope="row" className="p-2 text-start font-medium">
+                      {samples[row.id]}
+                    </th>
+                    <td className="p-2">
+                      {premium === undefined ? 'بدون سقف' : formatMoney(row.premium)}
+                    </td>
+                    <td className="p-2">
+                      {deductible === undefined ? 'بدون سقف' : formatMoney(row.deductible)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
+        )}
       </div>
     </fieldset>
   );
