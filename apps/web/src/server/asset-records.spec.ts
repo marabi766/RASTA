@@ -1111,15 +1111,15 @@ describe('reading', () => {
 
       async function confirmationForm(
         sample: keyof typeof both.offers = 'sampleB',
-      ): Promise<FormData> {
+      ): Promise<FormData & { recoveryReference: string }> {
         const baseline = await selection(false, sample);
         const reviewed = await withFetch(answering(both).impl, () => submit(baseline));
-        if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+        if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation || !reviewed.recoveryReference)
           throw new Error('Missing new-sale confirmation');
         const form = new FormData();
         form.set(CSRF_FIELD, manager.csrfToken);
         form.set(SUBMISSION_FIELD, reviewed.confirmation);
-        return form;
+        return Object.assign(form, { recoveryReference: reviewed.recoveryReference });
       }
 
       it('rechecks a fresh purchase with overlap using only scoped quote reads', async () => {
@@ -1171,6 +1171,7 @@ describe('reading', () => {
             expect(urls).toHaveLength(1);
             expect(await submit(form)).toEqual({
               kind: 'REVIEWED',
+              recoveryReference: expect.any(String),
               confirmation: expect.any(String),
               sample: 'sampleB',
               window: both.window,
@@ -1189,6 +1190,7 @@ describe('reading', () => {
             assetId: ASSET,
             renewalPolicyId: null,
             csrfToken: manager.csrfToken,
+            recoveryKey: expect.any(String),
             tokens: { sampleA: expect.any(String) },
           });
           expect((await fetchInsuranceQuotes(SESSION, ASSET))?.review).toBeUndefined();
@@ -1201,6 +1203,7 @@ describe('reading', () => {
             assetId: ASSET,
             renewalPolicyId: renewal.id,
             csrfToken: manager.csrfToken,
+            recoveryKey: expect.any(String),
             tokens: { sampleA: expect.any(String) },
             preview: {
               current: {
@@ -1470,6 +1473,7 @@ describe('reading', () => {
           async () => {
             const expected = {
               kind: 'REVIEWED',
+              recoveryReference: expect.any(String),
               confirmation: expect.any(String),
               sample: 'sampleB',
               window: comparison.window,
@@ -1531,7 +1535,7 @@ describe('reading', () => {
 
         const binding = 'A'.repeat(43);
         const boundRenewal = { ...renewing, ownershipBinding: binding };
-        async function renewalConfirmation(): Promise<FormData> {
+        async function renewalConfirmation(): Promise<FormData & { recoveryReference: string }> {
           const page = await withFetch(answering(boundRenewal).impl, () =>
             fetchInsuranceQuotes(manager, ASSET, renewal),
           );
@@ -1548,7 +1552,7 @@ describe('reading', () => {
               ).impl(url, init),
             () => submit(form, ASSET, renewal.id),
           );
-          if (result.kind !== 'REVIEWED' || !result.confirmation)
+          if (result.kind !== 'REVIEWED' || !result.confirmation || !result.recoveryReference)
             throw new Error('Missing confirmation');
           for (const token of [baseline, result.confirmation]) {
             const payload = Buffer.from(token.split('.')[0]!, 'base64url').toString();
@@ -1557,8 +1561,52 @@ describe('reading', () => {
           }
           form.delete(BASELINE_FIELD);
           form.set(SUBMISSION_FIELD, result.confirmation);
-          return form;
+          return Object.assign(form, { recoveryReference: result.recoveryReference });
         }
+
+        it.each([
+          [null, NEW_SALE_STATUS_FIELD],
+          [renewal.id, RENEWAL_STATUS_FIELD],
+        ] as const)(
+          'rejects expired, altered or out-of-scope recovery before I/O (policy %s)',
+          async (policy, field) => {
+            const form = await (policy ? renewalConfirmation() : confirmationForm());
+            const reference = form.recoveryReference;
+            expect(reference).not.toContain(String(form.get(SUBMISSION_FIELD)));
+            const gateway = answering(both);
+            const denied = { kind: 'UNAVAILABLE' };
+            await withFetch(gateway.impl, async () => {
+              form.set(SUBMISSION_FIELD, reference);
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+              form.delete(SUBMISSION_FIELD);
+              form.set(field, reference + 'xx');
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+              form.set(field, reference);
+              expect(await submit(form, 'AST_01J00000000000000000000001', policy)).toEqual(denied);
+              expect(await submit(form, ASSET, otherPolicy)).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+              const nextLogin = { ...manager, csrfToken: 'x'.repeat(manager.csrfToken.length) };
+              form.set(CSRF_FIELD, nextLogin.csrfToken);
+              expect(await submit(form, ASSET, policy)).toEqual({
+                kind: 'REFUSED',
+                reason: 'CSRF',
+              });
+              jest.mocked(currentSession).mockResolvedValueOnce(nextLogin);
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+              form.set(CSRF_FIELD, manager.csrfToken);
+              jest.setSystemTime(new Date('2030-01-01T00:00:00Z'));
+              expect(await submit(form, ASSET, policy)).toEqual(denied);
+            });
+            expect(gateway.urls).toEqual([]);
+          },
+        );
 
         it.each([
           ['new sale repricing', null, both, repriced, NEW_SALE_STATUS_FIELD],
@@ -1651,14 +1699,17 @@ describe('reading', () => {
               ).impl(url, init);
             },
             async () => {
-              const retry = { kind: 'RETRY', confirmation };
-              expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
-              form.set(RENEWAL_STATUS_FIELD, confirmation);
+              expect(await submit(form, ASSET, renewal.id)).toEqual({
+                kind: 'RETRY',
+                confirmation,
+              });
+              const retry = { kind: 'RETRY', confirmation: form.recoveryReference };
+              form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
               expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
               form.delete(SUBMISSION_FIELD);
               expect(await submit(form, ASSET, renewal.id)).toEqual({
                 kind: 'UNVERIFIED',
-                confirmation,
+                confirmation: form.recoveryReference,
               });
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
@@ -1942,13 +1993,16 @@ describe('reading', () => {
               ).impl(url, init);
             },
             async () => {
-              const retry = { kind: 'RETRY', confirmation };
-              expect(await submit(form)).toEqual(retry);
-              form.set(NEW_SALE_STATUS_FIELD, String(confirmation));
+              expect(await submit(form)).toEqual({ kind: 'RETRY', confirmation });
+              const retry = { kind: 'RETRY', confirmation: form.recoveryReference };
+              form.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
               expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
               form.delete(SUBMISSION_FIELD);
               form.set('premiumMinor', '1');
-              expect(await submit(form)).toEqual({ kind: 'UNVERIFIED', confirmation });
+              expect(await submit(form)).toEqual({
+                kind: 'UNVERIFIED',
+                confirmation: form.recoveryReference,
+              });
               expect(await submit(form)).toEqual(retry);
               expect(await submit(form)).toEqual({
                 kind: 'SIMULATED',

@@ -1,6 +1,13 @@
 'use client';
 
-import { useActionState, useId, useReducer, type ReactElement } from 'react';
+import {
+  useActionState,
+  useId,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+} from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
@@ -157,8 +164,16 @@ function RenewalComparison({
   );
 }
 
-function reviewMessage(state: InsuranceReviewState): string | null {
+type LocalState =
+  | (InsuranceReviewState & { recoveryReference?: string })
+  | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' };
+
+function reviewMessage(state: LocalState): string | null {
   switch (state.kind) {
+    case 'STORAGE_FAILED':
+      return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید.';
+    case 'RECOVERY_FAILED':
+      return 'شناسهٔ پیگیری معتبر نیست یا مهلت پیگیری پایان یافته است. نتیجهٔ شبیه‌سازی قبلی مشخص نیست.';
     case 'STATUS_TERMS_CHANGED':
       return 'شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست. بعداً وضعیت همان درخواست را دوباره بررسی کنید.';
     case 'UNVERIFIED':
@@ -192,7 +207,20 @@ type ReviewProps = {
 
 type Selection = { picked: keyof Labels | undefined; revision: number };
 
+const subscribe = (): (() => void) => () => {};
+
 export function InsuranceReview(props: ReviewProps): ReactElement {
+  // Don't offer a fresh submission before the tab's pending status is known.
+  const hydrated = useSyncExternalStore(
+    subscribe,
+    () => true,
+    () => false,
+  );
+  if (props.review.recoveryKey && !hydrated) return <p dir="rtl">در حال بررسی درخواست قبلی…</p>;
+  return <ScopedReview key={props.review.recoveryKey} {...props} />;
+}
+
+function ScopedReview(props: ReviewProps): ReactElement {
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     ({ revision }: Selection, picked: Selection['picked']): Selection => ({
@@ -202,6 +230,63 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
     { picked: undefined, revision: 0 },
   );
   return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
+}
+
+function restore(slot: string | undefined): LocalState {
+  try {
+    const reference = slot && sessionStorage.getItem(slot);
+    return reference ? { kind: 'RETRY', confirmation: reference } : { kind: 'IDLE' };
+  } catch {
+    return { kind: 'STORAGE_FAILED' };
+  }
+}
+
+async function submitWithRecovery(
+  review: InsuranceReviewForm,
+  slot: string | undefined,
+  previous: LocalState,
+  form: FormData,
+): Promise<LocalState> {
+  const submit = () =>
+    submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
+  if (!slot || form.has(BASELINE_FIELD)) return submit();
+  const sending = form.has(SUBMISSION_FIELD);
+  const reference = sending
+    ? 'recoveryReference' in previous && previous.recoveryReference
+    : form.get(review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD);
+  if (!reference || typeof reference !== 'string') return { kind: 'STORAGE_FAILED' };
+  if (sending) {
+    const existing = restore(slot);
+    if (existing.kind !== 'IDLE') return existing;
+    try {
+      // Persist before dispatch, including when navigation interrupts the action itself.
+      sessionStorage.setItem(slot, reference);
+    } catch {
+      return { kind: 'STORAGE_FAILED' };
+    }
+  }
+  let result: InsuranceReviewState;
+  try {
+    result = await submit();
+  } catch {
+    return { kind: 'RETRY', confirmation: reference };
+  }
+  if (result.kind === 'REFUSED') return result;
+  if (
+    result.kind === 'UNVERIFIED' ||
+    result.kind === 'STATUS_TERMS_CHANGED' ||
+    (result.kind === 'RETRY' && !result.retryConfirmation)
+  )
+    return { ...result, confirmation: reference };
+  try {
+    if (sessionStorage.getItem(slot) === reference) sessionStorage.removeItem(slot);
+  } catch {
+    // A surviving reference can only repeat a status check.
+  }
+  if (!sending && result.kind === 'UNAVAILABLE' && !result.comparisonHref)
+    return { kind: 'RECOVERY_FAILED' };
+  if (result.kind === 'RETRY') return { ...result, recoveryReference: reference };
+  return result;
 }
 
 // Restore focus after a switch or discard. Direct offers have a review button instead of a radio.
@@ -221,9 +306,11 @@ function OfferReview({
   Selection & {
     select: (id: Selection['picked']) => void;
   }): ReactElement {
+  const slot = review.recoveryKey && `rasta:insurance:${review.recoveryKey}`;
+  const [initial] = useState(() => restore(slot));
   const [state, action, pending] = useActionState(
-    submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
-    { kind: 'IDLE' },
+    submitWithRecovery.bind(null, review, slot),
+    initial,
   );
   const message = reviewMessage(state);
   const { preview } = review;
@@ -231,7 +318,9 @@ function OfferReview({
   const choices = SAMPLES.filter(
     (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
   );
-  const selected = picked ?? (requireSelection ? undefined : choices[0]);
+  const selected =
+    picked ??
+    (state.kind === 'SIMULATED' ? state.sample : requireSelection ? undefined : choices[0]);
   const chooseOffer = renewal || requireSelection;
   const showRadios = chooseOffer && (choices.length > 1 || requireSelection);
   const focusOffer = revision > 0 ? (picked ?? choices[0]) : undefined;
