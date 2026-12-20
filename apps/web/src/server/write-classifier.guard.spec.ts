@@ -57,6 +57,8 @@ import {
 
 const GATEWAY = 'src/server/gateway.ts';
 const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
+const REACT_DOM = 'pkg:react-dom';
+const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
 const NEXT_CACHE = 'pkg:next/cache';
 const RFQ_DECISION = 'src/server/rfq-approver-decision.ts';
 const JOSE = 'pkg:jose';
@@ -124,6 +126,9 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
       '@date-fns/tz',
     ].map((specifier) => [`pkg:${specifier}`, NO_NETWORK]),
   ),
+  [REACT_DOM]: {
+    [PURCHASE_LOOKUP]: 'reads pending state from the enclosing form only',
+  },
   [NEXT_CACHE]: {
     [ACTIVITY_ACTIONS]:
       'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
@@ -153,7 +158,7 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
     'src/server/asset-records.ts': 'local quote schemas',
   },
   'pkg:@rasta/contracts/dist/common/procurement-profile': {
-    'src/server/rfq-discovery-policy.ts': 'local province profile parser',
+    'src/server/province.ts': 'local province profile parser',
   },
   [JOSE]: {
     'src/server/asset-records.ts': 'local EncryptJWT and jwtDecrypt for insurance forms',
@@ -222,7 +227,15 @@ function findingsIn(graph: Graph): string[] {
         const allowed = PACKAGES[edge.to];
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
-        else if (edge.to === JOSE && id === RFQ_DECISION) {
+        else if (edge.to === REACT_DOM) {
+          if (
+            edge.how !== 'import' ||
+            edge.whole ||
+            edge.names.length !== 1 ||
+            edge.names[0]?.imported !== 'useFormStatus'
+          )
+            findings.push(`${at} reaches an unreviewed react-dom capability`);
+        } else if (edge.to === JOSE && id === RFQ_DECISION) {
           // Other jose exports can fetch remote keys. Check the original name before aliasing.
           if (
             edge.how !== 'import' ||
@@ -416,6 +429,7 @@ const PROBES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   'an unrelated module importing the RFQ proof helpers': {
     'a.ts': "import { EncryptJWT, jwtDecrypt } from 'jose';",
   },
+  'an unreviewed react-dom importer': { 'a.ts': "import { useFormStatus } from 'react-dom';" },
   'an unreviewed cache importer': { 'a.ts': "import { revalidatePath } from 'next/cache';" },
   'an unreviewed image importer': { 'a.ts': "import Image from 'next/image';" },
   'an unreviewed filesystem importer': { 'a.ts': "import { existsSync } from 'node:fs';" },
@@ -661,6 +675,14 @@ describe('the guard, on each way a write could bypass the writer', () => {
     "import { revalidatePath as refresh } from 'next/cache'; export { refresh };",
   ];
   virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
+  const domEscapes = [
+    "import { prefetchDNS as useFormStatus } from 'react-dom';",
+    "import { useFormStatus, preload } from 'react-dom';",
+    "import * as dom from 'react-dom';",
+    "export { useFormStatus } from 'react-dom';",
+    "import('react-dom');",
+  ];
+  virtual.set(join(WEB_ROOT, PURCHASE_LOOKUP), domEscapes.join('\n'));
   const proofEscapes = [
     "import { EncryptJWT, jwtDecrypt, createRemoteJWKSet as keys } from 'jose';",
     "import { createRemoteJWKSet as jwtDecrypt } from 'jose';",
@@ -686,6 +708,13 @@ describe('the guard, on each way a write could bypass the writer', () => {
   it.each(cacheEscapes)('refuses broader cache access in the activity action: %s', (source) => {
     const line = cacheEscapes.indexOf(source) + 1;
     expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
+  });
+
+  it.each(domEscapes)('refuses broader react-dom access in purchase lookup: %s', (source) => {
+    const line = domEscapes.indexOf(source) + 1;
+    expect(findings).toContain(
+      `${PURCHASE_LOOKUP}:${line} reaches an unreviewed react-dom capability`,
+    );
   });
 
   it.each(proofEscapes)('refuses broader jose access in RFQ decisions: %s', (source) => {

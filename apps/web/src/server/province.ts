@@ -7,6 +7,13 @@ import {
   type ProvinceService,
 } from '@rasta/config';
 
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
+
+// RFQ discovery must reject invalid or absent opt-in without enabling defaults.
+export function procurementSelection() {
+  return parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
+}
+
 // Next may load separate server bundles for middleware, instrumentation and actions.
 // Each validates the same deployment setting before its first use.
 let profile: ProvinceProfile | undefined;
