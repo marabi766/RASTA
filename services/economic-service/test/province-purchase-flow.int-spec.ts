@@ -81,6 +81,44 @@ const event = {
   actor: { type: 'USER', id: 'USR-OTHER' },
   payload,
 };
+const journalId = 'JRN_00000000000000000000000001';
+const settled = {
+  ...event,
+  producer: SERVICE_NAME,
+  eventId: 'test-settlement',
+  eventName: 'SETTLEMENT_COMPLETED',
+  aggregateType: 'Settlement',
+  aggregateId: settlementId,
+  payload: {
+    settlementId,
+    transactionId,
+    organizationId,
+    payerOrganizationId: organizationId,
+    payeeOrganizationId: supplier,
+    journalId,
+    grossAmountMinor: '100',
+    commissionAmountMinor: '1',
+    netAmountMinor: '99',
+    currency: 'IRR',
+    settledAt: completedAt,
+  },
+};
+const applied = {
+  ...settled,
+  eventId: 'test-applied',
+  eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+  aggregateType: 'SettlementReversal',
+  aggregateId: reversalId,
+  payload: { reversalId, status: 'APPLIED' },
+};
+const target = { reversalId, orderId, settlementId, status: 'APPLIED' };
+const reversedBeforePosting = {
+  status: 'REVERSED',
+  cases: ['APPLIED'],
+  fullyReversed: true,
+  grants: [],
+  evaluation: null,
+};
 const rule = {
   id: ruleId,
   organizationId,
@@ -138,6 +176,11 @@ function purchaseFixture() {
     returnClear: true,
   }));
   const query = jest.fn();
+  const resolveSettlement = jest.fn(async (tenant: string, id: string) =>
+    tenant === settlement.organizationId && id === settlement.id
+      ? { ...scope, settlementId: id, journalId, settledAt: completedAt }
+      : null,
+  );
   const commits: FrozenPurchase[] = [];
   const faults = { evaluation: {}, detail: {} };
   const provider = purchasePostingFixtureProvider(() => {
@@ -157,6 +200,7 @@ function purchaseFixture() {
             .mockResolvedValueOnce([frozen ? { ...rule, id: null, evaluated: true } : rule]),
         };
         const result = await work(tx as unknown as ExtendedPrismaClient);
+        expect(writes).toHaveBeenCalledTimes(3);
         const [balance, evaluation, details] = writes.mock.calls;
         expect(balance[0].join('')).toContain('INSERT INTO reward_balance');
         expect(evaluation[0].join('')).toContain('INSERT INTO reward_source_evaluation');
@@ -202,6 +246,7 @@ function purchaseFixture() {
         marketplace: { order },
         profile: { provinceId: 'test', modules: ['parts', 'rewards'] },
       },
+      resolveSettlement,
       readDelivery: async () => ({ event: { ...event, payload: claim }, asOf: at }),
       async readFrozen(key) {
         if (
@@ -228,7 +273,7 @@ function purchaseFixture() {
       reversalDb: { $queryRaw: query },
     };
   });
-  return { provider, query, claim, settlement, order, faults, commits };
+  return { provider, query, claim, settlement, order, faults, commits, resolveSettlement };
 }
 
 // Append the optional provider to this application only. Keep the actual controllers,
@@ -305,6 +350,7 @@ describe('provincial purchase statement through AppModule', () => {
     const { app } = harness;
     expect(app.get(RewardService).moduleEnabled).toBe(true);
     expect(app.get(RewardService).grantsAvailable).toBe(false);
+    expect(() => app.get(PurchasePostingSimulation)).toThrow();
     await post(app).send({ orderId }).expect(403);
   });
 
@@ -380,6 +426,83 @@ describe('provincial purchase statement through AppModule', () => {
     expect(commits).toHaveLength(1);
   });
 
+  it('rejects forged deliveries and rechecks owner evidence before accepting a replay', async () => {
+    const { provider, resolveSettlement, settlement, order, commits, query } = purchaseFixture();
+    harness = await start(provider);
+    const { app } = harness;
+    const simulation = app.get(PurchasePostingSimulation);
+    expect(await simulation.deliver(settled)).toBeNull();
+    await runWithContext(system, async () => {
+      for (const invalid of [
+        { ...settled, tenantId: foreign },
+        { ...settled, producer: event.producer },
+        { ...settled, aggregateId: orderId },
+        { ...settled, payload: { ...settled.payload, organizationId: foreign } },
+        { ...applied, eventVersion: 2 },
+        { ...applied, aggregateId: settlementId },
+        { ...applied, payload: { ...applied.payload, userId } },
+        { ...applied, payload: { reversalId, status: 'OPEN' } },
+      ])
+        expect(await simulation.deliver(invalid)).toBeNull();
+      expect(resolveSettlement).not.toHaveBeenCalled();
+      expect(query).not.toHaveBeenCalled();
+      for (const mismatch of [
+        { journalId: 'JRN_00000000000000000000000002' },
+        { settledAt: '2026-03-02T00:00:00.000Z' },
+        { payeeOrganizationId: foreign },
+        { commissionAmountMinor: '2', netAmountMinor: '98' },
+        { grossAmountMinor: '110', netAmountMinor: '109' },
+      ]) {
+        expect(
+          await simulation.deliver({ ...settled, payload: { ...settled.payload, ...mismatch } }),
+        ).toBeNull();
+      }
+      expect(order).not.toHaveBeenCalled();
+      expect(
+        await simulation.deliver({
+          ...settled,
+          payload: { ...settled.payload, transactionId: 'TXN_00000000000000000000000002' },
+        }),
+      ).toBeNull();
+      expect(commits).toHaveLength(0);
+      // An unconfirmed reversal must not suppress a later verified award.
+      query.mockResolvedValueOnce([{ ...target, status: 'PROPOSED' }]);
+      expect(await simulation.deliver(applied)).toBeNull();
+      query
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([{ ...reversedBeforePosting, cases: ['APPLIED', 'OPEN'] }]);
+      expect(await simulation.deliver(applied)).toBeNull();
+      expect(query).toHaveBeenCalledTimes(3);
+      expect(await simulation.deliver(settled)).toEqual({ addedPoints: points });
+      settlement.netAmountMinor = 98n;
+      expect(await simulation.deliver(settled)).toBeNull();
+      expect(commits).toHaveLength(1);
+    });
+  });
+
+  it('retains a verified reversal before settlement and exposes no award on either replay', async () => {
+    const { provider, query, commits } = purchaseFixture();
+    harness = await start(provider);
+    const { app } = harness;
+    const simulation = app.get(PurchasePostingSimulation);
+    await runWithContext(system, async () => {
+      for (let delivery = 0; delivery < 2; delivery++) {
+        query.mockResolvedValueOnce([target]).mockResolvedValueOnce([reversedBeforePosting]);
+        expect(await simulation.deliver(applied)).toEqual({ compensatedGrants: 0 });
+        // Even stale clear snapshots from both owners must not resurrect the grant.
+        expect(await simulation.deliver(settled)).toEqual({ addedPoints: 0 });
+        expect(simulation.postedPoints(scope, ruleId)).toBeUndefined();
+        expect(simulation.reversal({ ...scope, settlementId })).toBeNull();
+      }
+    });
+    expect(commits).toHaveLength(1);
+    expect(query).toHaveBeenCalledTimes(4);
+    await post(app)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', statement: null });
+  });
+
   it('offsets only verified grants once and keeps the statement private across replay', async () => {
     const { provider, query, order, commits } = purchaseFixture();
     harness = await start(provider);
@@ -388,14 +511,14 @@ describe('provincial purchase statement through AppModule', () => {
     const purchase = { ...scope, settlementId };
     const otherTenant = { ...system, organizationId: foreign };
     await runWithContext(otherTenant, async () => {
-      expect(await simulation.simulate(scope)).toBeNull();
-      expect(await simulation.compensate(organizationId, reversalId)).toBeNull();
+      expect(await simulation.deliver(settled)).toBeNull();
+      expect(await simulation.deliver(applied)).toBeNull();
     });
     expect(query).not.toHaveBeenCalled();
     expect(order).not.toHaveBeenCalled();
     const grants = await runWithContext(system, async () => {
-      expect(await simulation.simulate(scope)).toBe(points);
-      expect(await simulation.simulate(scope)).toBe(0);
+      expect(await simulation.deliver(settled)).toEqual({ addedPoints: points });
+      expect(await simulation.deliver(settled)).toEqual({ addedPoints: 0 });
       return simulation.reversal(purchase)?.postedGrants(purchase);
     });
     expect(order).toHaveBeenCalledWith(organizationId, orderId);
@@ -450,7 +573,6 @@ describe('provincial purchase statement through AppModule', () => {
       await isolated.close();
     }
 
-    const target = { reversalId, orderId, settlementId, status: 'APPLIED' };
     const caseScope = expect.objectContaining({
       values: expect.arrayContaining([organizationId, reversalId]),
     });
@@ -483,10 +605,8 @@ describe('provincial purchase statement through AppModule', () => {
             },
           },
         ]);
-      const result = await runWithContext(system, () =>
-        simulation.compensate(organizationId, reversalId),
-      );
-      expect(result).toBe(added);
+      const result = await runWithContext(system, () => simulation.deliver(applied));
+      expect(result).toEqual(added === null ? null : { compensatedGrants: added });
       // Both case resolution and grant verification must run again on replay.
       expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
         caseScope,
@@ -499,7 +619,7 @@ describe('provincial purchase statement through AppModule', () => {
 
     // Even a late duplicate with stale SETTLED evidence cannot reopen the award.
     await runWithContext(system, async () => {
-      expect(await simulation.simulate(scope)).toBe(0);
+      expect(await simulation.deliver(settled)).toEqual({ addedPoints: 0 });
       expect(simulation.reversal(purchase)?.postedGrants(purchase)).toEqual(grants);
     });
     expect(commits).toHaveLength(1);
