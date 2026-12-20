@@ -1,19 +1,144 @@
 import { randomUUID } from 'node:crypto';
-import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
+import { eventEnvelopeSchema, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { runWithContext } from '@rasta/nest-common';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import type { ProcurementEnv } from '../src/config/env';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import {
   recordApprovalRequest,
   type ApprovalReceipt,
   type ApprovalRequestAudit,
   type ApprovalRequestPreview,
+  type EnqueueRequestAudit,
 } from '../src/purchase-order/approval-request';
+import { createEnqueueRequestAudit } from '../src/purchase-order/approval-request-audit';
 import { rfqViewSchema } from '../src/rfq/dto';
+import { ENV } from '../src/tokens';
 import { actor as token, key } from './api-helpers';
 import { newOrganizationId } from './helpers';
 import { barrier, startRfqApi, waitForLockWaiter, type RfqHarness } from './rfq-helpers';
+
+const AUDIT_EVENT = 'PURCHASE_ORDER_APPROVAL_ACTION';
+
+function selector(organizationId: string) {
+  return {
+    authType: 'USER' as const,
+    organizationId,
+    organizationIds: [organizationId],
+    roles: ['ORGANIZATION_ADMIN'],
+    requestId: randomUUID(),
+    correlationId: randomUUID(),
+    startedAt: 0,
+    userId: 'USR_SELECTOR',
+    platformUserId: true,
+    issuer: 'issuer',
+    subject: 'selector',
+  };
+}
+
+describe('approval audit adapter', () => {
+  function fixture(
+    identity: {
+      userId?: string;
+      platformUserId?: boolean;
+      requestId?: string;
+      correlationId?: string;
+    } = {},
+  ) {
+    const actor = { ...selector(newOrganizationId()), ...identity };
+    const audit: ApprovalRequestAudit = {
+      action: 'REQUESTED',
+      organizationId: actor.organizationId,
+      rfqId: 'RFQ_' + ulid(),
+      approvalId: 'POA_' + ulid(),
+      actorId: actor.userId,
+      requestedAt: '2026-01-01T00:00:00.000Z',
+      requestId: actor.requestId,
+      correlationId: actor.correlationId,
+    };
+    const allocate = jest.fn().mockResolvedValue([{ allocated: 7n }]);
+    const create = jest
+      .fn<Promise<void>, [{ data: { payload: unknown } }]>()
+      .mockResolvedValue(undefined);
+    const tx = {
+      $queryRawUnsafe: allocate,
+      outboxMessage: { create },
+    } as unknown as Parameters<EnqueueRequestAudit>[0];
+    const enqueue = createEnqueueRequestAudit({ SERVICE_VERSION: '1.0.0' });
+    return {
+      audit,
+      allocate,
+      create,
+      write: (input: ApprovalRequestAudit) => runWithContext(actor, () => enqueue(tx, input)),
+    };
+  }
+
+  it('sequences only the verified request evidence on the RFQ stream', async () => {
+    const { audit, allocate, create, write } = fixture();
+    await write(audit);
+    expect(allocate).toHaveBeenCalledWith(expect.any(String), 'rasta.procurement.v1', audit.rfqId);
+    expect(create).toHaveBeenCalledTimes(1);
+    const envelope = eventEnvelopeSchema.parse(create.mock.calls[0]?.[0].data.payload);
+    expect(envelope).toMatchObject({
+      eventName: AUDIT_EVENT,
+      streamSeq: 7,
+      streamKey: audit.rfqId,
+    });
+    expect(envelope.payload).toStrictEqual(audit);
+  });
+
+  it.each([
+    { organizationId: newOrganizationId() },
+    { actorId: 'USR_' + ulid() },
+    { requestId: randomUUID() },
+    { correlationId: randomUUID() },
+    { amountMinor: '123' },
+    { supplierOrganizationId: newOrganizationId() },
+    { justification: 'confidential' },
+    { approvalId: 'invalid' },
+  ])('refuses mismatched or unapproved fields before allocating a sequence (%#)', async (patch) => {
+    const { audit, allocate, create, write } = fixture();
+    await expect(write({ ...audit, ...patch })).rejects.toMatchObject({
+      status: 500,
+      message: 'Invalid purchase order approval evidence',
+    });
+    expect(allocate).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('requires a verified platform identity even if the actor field matches', async () => {
+    const { audit, allocate, create, write } = fixture({ platformUserId: false });
+    await expect(write(audit)).rejects.toMatchObject({ status: 403 });
+    expect(allocate).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('does not enqueue without a stream position', async () => {
+    const { audit, allocate, create, write } = fixture({
+      userId: 'USR_' + ulid(),
+      requestId: ulid(),
+      correlationId: ulid(),
+    });
+    allocate.mockRejectedValueOnce(new Error('private database details'));
+    await expect(write(audit)).rejects.toMatchObject({
+      status: 500,
+      message: 'Could not enqueue purchase order approval audit',
+    });
+    expect(allocate).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('propagates a sanitized write failure to the transaction owner', async () => {
+    const { audit, create, write } = fixture();
+    create.mockRejectedValueOnce(new Error('private database details'));
+    await expect(write(audit)).rejects.toMatchObject({
+      status: 500,
+      message: 'Could not enqueue purchase order approval audit',
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+});
 
 // Disposable migrated PostgreSQL. Give each case fresh tenants and retain guarded history.
 // This exercises the internal writer. Selection and policy evaluation supply the preview in production.
@@ -58,19 +183,7 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     const { quotationId, revision, supplierOrganizationId } = await quote(
       body.invitedSupplierOrganizationIds[0]!,
     );
-    const actor = {
-      authType: 'USER' as const,
-      organizationId,
-      organizationIds: [organizationId],
-      roles: ['ORGANIZATION_ADMIN'],
-      requestId: randomUUID(),
-      correlationId: randomUUID(),
-      startedAt: 0,
-      userId: 'USR_SELECTOR',
-      platformUserId: true,
-      issuer: 'issuer',
-      subject: 'selector',
-    };
+    const actor = selector(organizationId);
     const step = {
       authorityOrganizationId: organizationId,
       role: 'ORGANIZATION_ADMIN' as const,
@@ -106,7 +219,12 @@ describe('opening a purchase order approval under the RFQ lock', () => {
       },
       steps,
     };
-    const audit = jest.fn<Promise<void>, [ApprovalRequestAudit]>().mockResolvedValue(undefined);
+    const enqueue = createEnqueueRequestAudit(h.api.app.get<ProcurementEnv>(ENV));
+    const where = { organizationId, eventName: AUDIT_EVENT, partitionKey: rfqId };
+    const outbox = () => h.api.prisma.client.outboxMessage.findMany({ where });
+    const afterEnqueue = jest
+      .fn<Promise<void>, [ApprovalRequestAudit]>()
+      .mockResolvedValue(undefined);
     function submit(
       input = preview,
       replay?: Parameters<typeof recordApprovalRequest>[3],
@@ -125,10 +243,14 @@ describe('opening a purchase order approval under the RFQ lock', () => {
               async enqueueAudit(writer, event): Promise<void> {
                 expect(writer).toBe(tx);
                 const pending = await writer.$queryRaw`
-                  SELECT id FROM purchase_order_approval_request
+                  SELECT id, requested_at FROM purchase_order_approval_request
                   WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND status='PENDING'`;
-                expect(pending).toEqual([{ id: event.approvalId }]);
-                await audit(event);
+                expect(pending).toEqual([
+                  { id: event.approvalId, requested_at: new Date(event.requestedAt) },
+                ]);
+                await enqueue(writer, event);
+                expect(await writer.outboxMessage.count({ where })).toBe(1);
+                await afterEnqueue(event);
               },
             },
             replay,
@@ -160,13 +282,13 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     }
 
     const secondQuote = () => quote(body.invitedSupplierOrganizationIds[1]!);
-    return { submit, state, preview, actor, audit, secondQuote, copyRequest };
+    return { submit, state, outbox, preview, actor, afterEnqueue, secondQuote, copyRequest };
   }
 
   it('serializes competing submissions and replays one price-free receipt', async () => {
-    const { submit, state, preview, actor, audit } = await fixture();
+    const { submit, state, outbox, preview, actor, afterEnqueue } = await fixture();
     const inserted = barrier();
-    audit.mockImplementationOnce(async () => {
+    afterEnqueue.mockImplementationOnce(async () => {
       inserted.arrive();
       await waitForLockWaiter(h.api, /SELECT id FROM rfq WHERE organization_id=.*FOR UPDATE/i);
     });
@@ -175,7 +297,15 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     expect(receipt).toEqual({ approvalId: expect.stringMatching(/^POA_[0-9A-HJKMNP-TV-Z]{26}$/) });
     expect(retries).toEqual([receipt, receipt]);
     await expect(
-      submit(preview, { stored: receipt, targetId: receipt.approvalId }),
+      submit(
+        preview,
+        { stored: receipt, targetId: receipt.approvalId },
+        {
+          ...actor,
+          requestId: randomUUID(),
+          correlationId: randomUUID(),
+        },
+      ),
     ).resolves.toEqual(receipt);
     expect(await state()).toEqual([
       {
@@ -187,8 +317,31 @@ describe('opening a purchase order approval under the RFQ lock', () => {
         steps: preview.steps,
       },
     ]);
-    expect(audit).toHaveBeenCalledTimes(1);
-    expect(audit).toHaveBeenCalledWith({
+    expect(afterEnqueue).toHaveBeenCalledTimes(1);
+    const [row, ...others] = await outbox();
+    expect(others).toHaveLength(0);
+    const envelope = eventEnvelopeSchema.parse(row?.payload);
+    expect(envelope).toMatchObject({
+      eventName: AUDIT_EVENT,
+      producer: 'procurement-service',
+      tenantId: actor.organizationId,
+      actor: { type: 'USER', id: actor.userId },
+      correlationId: actor.correlationId,
+      aggregateType: 'PurchaseOrderApprovalRequest',
+      aggregateId: receipt.approvalId,
+      streamKey: preview.terms.rfqId,
+      streamSeq: expect.any(Number),
+    });
+    expect(row).toMatchObject({
+      topic: 'rasta.procurement.v1',
+      aggregateId: receipt.approvalId,
+      correlationId: actor.correlationId,
+      partitionKey: preview.terms.rfqId,
+      streamSeq: BigInt(envelope.streamSeq!),
+      createdAt: new Date(envelope.occurredAt),
+      publishedAt: null,
+    });
+    expect(envelope.payload).toStrictEqual({
       ...receipt,
       action: 'REQUESTED',
       organizationId: actor.organizationId,
@@ -196,8 +349,9 @@ describe('opening a purchase order approval under the RFQ lock', () => {
       actorId: actor.userId,
       requestId: actor.requestId,
       correlationId: actor.correlationId,
-      requestedAt: expect.any(String),
+      requestedAt: envelope.occurredAt,
     });
+    expect(afterEnqueue).toHaveBeenCalledWith(envelope.payload);
   });
 
   it('blocks a second live row even for a different quotation and a fresh request ID', async () => {
@@ -208,7 +362,7 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     const terms = { ...f.preview.terms, quotationId, supplierOrganizationId };
     await expect(f.copyRequest(approvalId, terms)).rejects.toThrow(/Code: `23505`/);
     expect(await f.state()).toEqual(original);
-    expect(f.audit).toHaveBeenCalledTimes(1);
+    expect(f.afterEnqueue).toHaveBeenCalledTimes(1);
   });
 
   it('protects the frozen selection, policy, authorities and requester from runtime writes', async () => {
@@ -244,7 +398,7 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     `).rejects.toThrow(protectedRow);
     expect(await f.state()).toEqual(original);
     await expect(f.submit()).resolves.toEqual({ approvalId });
-    expect(f.audit).toHaveBeenCalledTimes(1);
+    expect(f.afterEnqueue).toHaveBeenCalledTimes(1);
   });
 
   it('rejects another RFQ’s quotation within the same buyer organization', async () => {
@@ -260,10 +414,14 @@ describe('opening a purchase order approval under the RFQ lock', () => {
       message: 'Could not store purchase order approval',
     });
     expect(await b.state()).toEqual([]);
-    expect(b.audit).not.toHaveBeenCalled();
+    expect(b.afterEnqueue).not.toHaveBeenCalled();
     const receipt = await b.submit();
     expect(await b.state()).toEqual([expect.objectContaining({ id: receipt.approvalId })]);
     expect(await a.state()).toEqual(original);
+    expect(await a.outbox()).toEqual([expect.objectContaining({ aggregateId: first.approvalId })]);
+    expect(await b.outbox()).toEqual([
+      expect.objectContaining({ aggregateId: receipt.approvalId }),
+    ]);
   });
 
   it('refuses another requester in the same tenant even with the original receipt', async () => {
@@ -273,19 +431,23 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     const replay = { stored, targetId: stored.approvalId };
     await expect(f.submit(f.preview, replay, other)).rejects.toMatchObject({ status: 409 });
     await expect(f.submit(f.preview, replay)).resolves.toStrictEqual(stored);
-    expect(f.audit).toHaveBeenCalledTimes(1);
+    expect(f.afterEnqueue).toHaveBeenCalledTimes(1);
   });
 
-  it('rolls back the pending insert on audit failure, allowing a clean retry', async () => {
+  it('rolls back both inserts when enqueue fails after writing the audit, allowing a clean retry', async () => {
     const f = await fixture();
-    f.audit.mockRejectedValueOnce(new Error('audit failed'));
+    f.afterEnqueue.mockRejectedValueOnce(new Error('audit failed'));
     await expect(f.submit()).rejects.toThrow('audit failed');
     expect(await f.state()).toEqual([]);
+    expect(await f.outbox()).toEqual([]);
     const receipt = await f.submit();
+    expect(await f.outbox()).toEqual([
+      expect.objectContaining({ aggregateId: receipt.approvalId }),
+    ]);
     expect(await f.state()).toEqual([
       expect.objectContaining({ id: receipt.approvalId, status: 'PENDING' }),
     ]);
-    expect(f.audit).toHaveBeenCalledTimes(2);
+    expect(f.afterEnqueue).toHaveBeenCalledTimes(2);
   });
 
   it('refuses foreign previews, foreign replays and a changed policy without another audit', async () => {
@@ -308,7 +470,8 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     const replay = { stored: first, targetId: first.approvalId };
     await expect(b.submit(b.preview, replay)).rejects.toMatchObject({ status: 409 });
     expect(await b.state()).toEqual([]);
-    expect(b.audit).not.toHaveBeenCalled();
+    expect(b.afterEnqueue).not.toHaveBeenCalled();
+    expect(await b.outbox()).toEqual([]);
     const second = await b.submit();
     expect(second).not.toEqual(first);
     await expect(b.submit(b.preview, replay)).rejects.toMatchObject({ status: 409 });
@@ -317,7 +480,9 @@ describe('opening a purchase order approval under the RFQ lock', () => {
     ).rejects.toMatchObject({ status: 409 });
     expect(await a.state()).toEqual(original);
     expect(await b.state()).toEqual([expect.objectContaining({ id: second.approvalId })]);
-    expect(a.audit).toHaveBeenCalledTimes(1);
-    expect(b.audit).toHaveBeenCalledTimes(1);
+    expect(await a.outbox()).toEqual([expect.objectContaining({ aggregateId: first.approvalId })]);
+    expect(await b.outbox()).toEqual([expect.objectContaining({ aggregateId: second.approvalId })]);
+    expect(a.afterEnqueue).toHaveBeenCalledTimes(1);
+    expect(b.afterEnqueue).toHaveBeenCalledTimes(1);
   });
 });
