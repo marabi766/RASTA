@@ -377,6 +377,80 @@ describe('seller offers from warehouse stock', () => {
 describe('the stock of the chosen warehouse', () => {
   const query = { context: TEST_CONTEXT, warehouse: WAREHOUSE_ID };
 
+  it('counts current-page rows with unavailable, available and reserved stock independently', () => {
+    const fullyReserved = {
+      ...ITEM,
+      id: 'SKI_2',
+      productId: 'PRD_2',
+      onHandQuantity: 9,
+      reservedQuantity: 9,
+      availableQuantity: 0,
+    };
+    const depleted = {
+      ...ITEM,
+      id: 'SKI_3',
+      productId: 'PRD_3',
+      onHandQuantity: 0,
+      reservedQuantity: 0,
+      availableQuantity: 0,
+    };
+    const anotherDepleted = {
+      ...depleted,
+      id: 'SKI_4',
+      productId: 'PRD_4',
+    };
+
+    render(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE])}
+        selection={selection(
+          OK_WAREHOUSE,
+          stock([ITEM, fullyReserved, depleted, anotherDepleted], 'SKI_NEXT'),
+        )}
+        query={query}
+      />,
+    );
+
+    expect(screen.getByText('شمار ردیف‌های موجودی در این صفحه')).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی قابل‌استفاده: ۳')).toBeInTheDocument();
+    expect(screen.getByText('دارای موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
+    expect(screen.getByText('دارای رزرو: ۲')).toBeInTheDocument();
+  });
+
+  it('shows zero row counts on an empty stock page', () => {
+    render(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE])}
+        selection={selection(OK_WAREHOUSE, stock([]))}
+        query={query}
+      />,
+    );
+
+    expect(screen.getByText('بدون موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
+    expect(screen.getByText('دارای موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
+    expect(screen.getByText('دارای رزرو: ۰')).toBeInTheDocument();
+  });
+
+  it('counts the filtered stock page for the selected warehouse', () => {
+    const otherWarehouse = { ...WAREHOUSE, id: 'WHS_OTHER', name: 'شمالی' };
+
+    render(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE, otherWarehouse])}
+        selection={selection(
+          { kind: 'OK', data: otherWarehouse },
+          stock([{ ...ITEM, warehouseId: otherWarehouse.id }]),
+        )}
+        query={{ ...query, warehouse: otherWarehouse.id, productId: ITEM.productId }}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { name: 'موجودی انبار شمالی' })).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
+    expect(screen.getByText('دارای موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
+    expect(screen.getByText('دارای رزرو: ۱')).toBeInTheDocument();
+  });
+
   it('shows on hand, reserved and available per item as Persian digits', () => {
     render(
       <InventoryScreen

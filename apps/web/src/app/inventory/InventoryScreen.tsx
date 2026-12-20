@@ -376,6 +376,24 @@ function StockSection({
           />
         </div>
       ) : null}
+      {items ? (
+        <div dir="rtl" className="mb-4 text-sm">
+          <p className="font-medium">شمار ردیف‌های موجودی در این صفحه</p>
+          <ul className="mt-1 flex flex-wrap gap-x-6 gap-y-1">
+            <li>
+              بدون موجودی قابل‌استفاده:{' '}
+              {formatQuantity(items.filter((item) => item.availableQuantity === 0).length)}
+            </li>
+            <li>
+              دارای موجودی قابل‌استفاده:{' '}
+              {formatQuantity(items.filter((item) => item.availableQuantity > 0).length)}
+            </li>
+            <li>
+              دارای رزرو: {formatQuantity(items.filter((item) => item.reservedQuantity > 0).length)}
+            </li>
+          </ul>
+        </div>
+      ) : null}
       <StockBody stock={stock} query={query} canManageOffers={canManageOffers} />
     </Section>
   );
