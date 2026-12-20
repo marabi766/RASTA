@@ -12,6 +12,7 @@ import { DemandRepository } from './demand/demand.repository';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import { PurchaseOrderController } from './purchase-order/purchase-order.controller';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository } from './rfq/rfq.repository';
 import { DatabaseClock } from './shared/clock';
@@ -179,6 +180,9 @@ async function runProfile(
     .useValue(rfq.repository)
     .compile();
   expect(ref.get(ENV)).toBe(env);
+  // ADR-070 §6: neither the static nor the profile-specific controller list may
+  // expose buyer approvals until storage and audit are wired.
+  expect(() => ref.get(PurchaseOrderController)).toThrow(/could not find/i);
   const app = ref.get(AppModule);
   const windowStart = jest.spyOn(ref.get(AggregationWindowSweeper), 'start');
   const start = jest.spyOn(ref.get(RfqCloseSweeper), 'start');

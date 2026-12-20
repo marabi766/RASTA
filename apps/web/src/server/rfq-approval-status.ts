@@ -5,6 +5,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tokenPerson } from './realm-roles';
+import { rfqApprovalStatusRegistered } from './rfq-capability';
 import { canReadEvaluation, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { tenantCredential } from './session-organization';
@@ -39,6 +40,7 @@ const approvals = z.strictObject({ items: z.array(pending) });
 
 export function canReadRfqApprovalStatus(session: WebSession, rfq: RfqDetail): boolean {
   return (
+    rfqApprovalStatusRegistered() &&
     rfq.status === 'EVALUATED' &&
     canReadEvaluation(session, rfq) &&
     !!tokenPerson(session.accessToken)?.platformUser
