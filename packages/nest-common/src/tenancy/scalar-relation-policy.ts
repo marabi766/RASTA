@@ -99,10 +99,21 @@ const PROTECTED_BY_COMPOSITE_FK = new Set(
 `),
 );
 
+// ADR-052 private replays. Each owning relation includes organizationId
+// on both sides of the composite key, enforced again by classifyOwner.
+const SUPPLIER_PROVENANCE = new Set(
+  listed(`
+  PerformanceScorePrivateSnapshot.snapshot PerformanceScorePrivateSnapshot.supplier
+  PerformanceScoreSourceOutcome.snapshot PerformanceScoreSourceOutcome.outcome
+`),
+);
+
 export function scalarRelationPolicy(
   family: ScalarFkFamily | undefined,
   relation: string,
 ): ScalarRelationPolicy {
+  if (family === 'supplier' && SUPPLIER_PROVENANCE.has(relation))
+    return 'PROTECTED_BY_COMPOSITE_FK';
   if (family === 'marketplace') {
     if (Object.hasOwn(CROSS_PARTY_REVIEWED, relation)) return 'CROSS_PARTY_REVIEWED';
     if (SAME_TENANT.has(relation)) return 'SAME_TENANT';
