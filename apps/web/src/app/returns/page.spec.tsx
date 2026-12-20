@@ -281,14 +281,18 @@ describe('resolved return to payer settlement', () => {
   it('rechecks the same simulated partial credit on navigation and refresh', async () => {
     const url = await openLink();
     for (let visit = 0; visit < 2; visit += 1) {
-      respond(settlement, request, order, shipments, reversal);
+      // The independent transaction lookup has no usable record. The refund
+      // still needs all four pieces of evidence on each visit.
+      respond(settlement, null, request, order, shipments, reversal);
       show(await follow(url));
       expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+      expect(screen.getByText('جزئیات تراکنش در دسترس نیست.')).toBeInTheDocument();
       expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
       expect(screen.getByText(credit)).toBeInTheDocument();
       expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     }
     const path = `/v1/settlements/${settlement.id}`;
+    const transactionPath = `/v1/transactions/${settlement.transactionId}`;
     const evidence = [
       `/v1/returns/${RETURN_ID}`,
       `/v1/orders/${ORDER_ID}`,
@@ -298,8 +302,10 @@ describe('resolved return to payer settlement', () => {
     expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
       ...evidence,
       path,
+      transactionPath,
       ...evidence,
       path,
+      transactionPath,
       ...evidence,
     ]);
     for (const [{ credential }] of gateway.mock.calls) {
