@@ -224,6 +224,112 @@ describe('preferences decide who is told', () => {
     }
   });
 
+  it('delivers one private simulated wallet notice to the opted-in organization admin on replay', async () => {
+    const organizationId = organization();
+    const foreign = organization();
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const admin = newUserId();
+    const muted = newUserId();
+    current.recipients.answers.set(organizationId, [
+      { userId: admin, role: 'ORGANIZATION_ADMIN' },
+      { userId: muted, role: 'ORGANIZATION_ADMIN' },
+    ]);
+    current.recipients.answers.set(foreign, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    const finance = { organizationId, scope: 'CATEGORY', scopeKey: 'FINANCE' } as const;
+    await storePreference({ ...finance, userId: muted, enabled: false });
+    for (const userId of [admin, muted]) {
+      await storePreference({ ...finance, userId, channel: 'EMAIL', enabled: true });
+    }
+
+    const payload = {
+      organizationId,
+      paymentIntentId: 'PAY_' + ulid(),
+      walletId: 'WAL_' + ulid(),
+      transactionId: 'TXN_' + ulid(),
+      journalId: 'JRN_' + ulid(),
+      amountMinor: '92001234',
+      currency: 'IRR',
+      provider: 'PRIVATE_PROVIDER',
+      simulated: true,
+      completedAt: '2026-09-17T06:00:00.000Z',
+    };
+    const event: EventEnvelope = {
+      eventId: ulid(),
+      eventName: 'PAYMENT_COMPLETED',
+      eventVersion: 1,
+      occurredAt: payload.completedAt,
+      producer: 'economic-service',
+      producerVersion: '0.1.0',
+      tenantId: organizationId,
+      correlationId: 'COR_' + ulid(),
+      aggregateType: 'PaymentIntent',
+      aggregateId: payload.paymentIntentId,
+      streamKey: payload.transactionId,
+      streamSeq: 1,
+      payload,
+    };
+    const topic = SOURCE_TOPICS.economic;
+    await expect(deliver(current, { ...event, tenantId: foreign }, topic)).rejects.toMatchObject({
+      reason: 'TENANT_MISMATCH',
+    });
+    await expect(
+      deliver(current, { ...event, payload: { ...payload, simulated: false } }, topic),
+    ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+    await deliver(current, event, topic);
+    await current.worker.tick();
+    for (const replay of [event, { ...event, eventId: ulid() }]) {
+      await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+    }
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({ organizationId, roles: ['ORGANIZATION_ADMIN'] }),
+    ]);
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.intents[0]?.contextData).toEqual({});
+    expect(rows.inApp).toMatchObject([
+      {
+        userId: admin,
+        ruleKey: 'payment.completed',
+        title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد',
+        body: 'برای مشاهدهٔ جزئیات، گردش کیف پول سازمان را بررسی کنید.',
+        actionPath: '/wallet',
+      },
+    ]);
+    const stored = JSON.stringify(rows.inApp);
+    for (const value of [
+      payload.paymentIntentId,
+      payload.transactionId,
+      payload.journalId,
+      payload.walletId,
+      payload.amountMinor,
+      payload.currency,
+      payload.provider,
+    ]) {
+      expect(stored).not.toContain(value);
+    }
+    expect(rows.deliveries.find(({ userId }) => userId === muted)).toMatchObject({
+      status: 'SUPPRESSED',
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+      attemptCount: 0,
+    });
+    expect(rows.emailDeliveries).toHaveLength(2);
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'NO_EMAIL_TEMPLATE',
+        attemptCount: 0,
+      });
+    }
+    const excluded = await rowsFor(w.prisma, foreign);
+    expect(excluded.intents).toHaveLength(0);
+    expect(excluded.inApp).toHaveLength(0);
+  });
+
   /** One notification for one organization, from event to dispatched rows. */
   async function notify(organizationId: string, recipients: readonly string[]): Promise<void> {
     w.recipients.answers.set(

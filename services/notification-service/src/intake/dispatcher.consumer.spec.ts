@@ -1338,6 +1338,118 @@ describe('DispatcherConsumer.handle', () => {
     const retry = { ...economic, topic: economic.topic + '.retry' };
     const { capture, pending, declined, refunded, resolved, escalated, uncreditedEscalated } =
       refundEvents('ORG_A', 'PAY_1');
+
+    describe('completed simulated top-up', () => {
+      const payload = {
+        organizationId: 'ORG_A',
+        paymentIntentId: 'PAY_' + ulid(),
+        transactionId: 'TXN_' + ulid(),
+        journalId: 'JRN_' + ulid(),
+        walletId: 'WAL_' + ulid(),
+        amountMinor: '92001234',
+        currency: 'IRR',
+        provider: 'PRIVATE_PROVIDER',
+        simulated: true,
+        completedAt: '2026-09-17T06:00:00.000Z',
+      };
+      const event = envelope({
+        eventName: 'PAYMENT_COMPLETED',
+        producer: 'economic-service',
+        aggregateType: 'PaymentIntent',
+        aggregateId: payload.paymentIntentId,
+        streamKey: payload.transactionId,
+        streamSeq: 1,
+        payload,
+      });
+      const sensitive = [
+        payload.paymentIntentId,
+        payload.transactionId,
+        payload.journalId,
+        payload.walletId,
+        payload.amountMinor,
+        payload.currency,
+        payload.provider,
+      ];
+
+      it('deduplicates privately by tenant and intent, retaining the ledger stream for ordering', async () => {
+        const { consumer, ingest, logger } = setup();
+        await consumer.handle(event, economic);
+        await consumer.handle({ ...event, eventId: ulid() }, retry);
+        const another = 'PAY_' + ulid();
+        await consumer.handle(
+          {
+            ...event,
+            eventId: ulid(),
+            aggregateId: another,
+            payload: { ...payload, paymentIntentId: another },
+          },
+          economic,
+        );
+        await consumer.handle(
+          {
+            ...event,
+            eventId: ulid(),
+            tenantId: 'ORG_B',
+            payload: { ...payload, organizationId: 'ORG_B' },
+          },
+          economic,
+        );
+        const intents = ingest.mock.calls.map(([intent]) => intent);
+        expect(intents).toHaveLength(4);
+        expect(intents[0]).toMatchObject({
+          ruleKey: 'payment.completed',
+          organizationId: 'ORG_A',
+          sourcePartitionKey: payload.transactionId,
+          contextData: {},
+        });
+        expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
+        for (const other of intents.slice(2)) {
+          expect(other.dedupeKey).not.toBe(intents[0]!.dedupeKey);
+          expect(other.subjectId).not.toBe(intents[0]!.subjectId);
+        }
+        expectNotDisclosed([intents.map((i) => i.subjectId), logger.lines], sensitive, {
+          input: payload,
+        });
+      });
+
+      it('refuses mismatched sources, tenants and incomplete or unsimulated evidence before ingest', async () => {
+        const { consumer, ingest, logger } = setup();
+        await expect(
+          consumer.handle({ ...event, tenantId: 'ORG_B' }, economic),
+        ).rejects.toMatchObject({
+          reason: 'TENANT_MISMATCH',
+        });
+        const { streamKey: _key, ...withoutStream } = event;
+        await expect(consumer.handle(withoutStream, economic)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+        await expect(consumer.handle(event, expiryDelivery)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+        for (const patch of [
+          { producer: 'marketplace-service' },
+          { eventVersion: 2 },
+          { aggregateType: 'Wallet' },
+          { aggregateId: 'PAY_' + ulid() },
+          { streamKey: payload.paymentIntentId },
+          { streamKey: 'TXN_' + ulid() },
+          { payload: { ...payload, simulated: false } },
+          { payload: { ...payload, simulated: undefined } },
+          { payload: { ...payload, transactionId: undefined } },
+          { payload: { ...payload, journalId: undefined } },
+          { payload: { ...payload, journalId: payload.transactionId } },
+          { payload: { ...payload, transactionId: 'TXN_invalid' }, streamKey: 'TXN_invalid' },
+          { payload: { ...payload, completedAt: 'invalid' } },
+        ]) {
+          await expect(consumer.handle({ ...event, ...patch }, economic)).rejects.toMatchObject({
+            reason: 'PAYLOAD_INVALID',
+          });
+        }
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, sensitive, { input: payload });
+      });
+    });
+
     it('skips dedicated refund outcomes and no-op reconciliations', async () => {
       const { consumer, ingest } = setup();
       for (const variant of [
