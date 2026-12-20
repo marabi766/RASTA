@@ -747,9 +747,9 @@ describe('invited supplier quotation', () => {
       gateway.mockClear();
       session.mockResolvedValue(mixed);
       answer(rfq);
-      expect(await submitQuotation(first, form)).toEqual(first);
+      expect(await submitQuotation(first, form)).toEqual({ ...first, refusal: 'STALE_FORM' });
       expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
-      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'STALE_FORM' });
       expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
     },
   );
@@ -771,7 +771,7 @@ describe('invited supplier quotation', () => {
     expect(await submitQuotation(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
     const input = reference(form);
     session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
-    expect(await checkQuotationReceipt(input)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await checkQuotationReceipt(input)).toEqual({ kind: 'REFUSED', reason: 'STALE_FORM' });
     expect(gateway).toHaveBeenCalledTimes(2);
 
     for (const [kind, receipt] of [
@@ -807,17 +807,29 @@ describe('invited supplier quotation', () => {
     answer(quote);
     const input = reference(protectedFields(await detail()));
     const unavailable = { kind: 'UNAVAILABLE' };
-    for (const change of [{ csrfToken: 'bad' }, { baseline: 'bad' }, { note: privateText }]) {
-      expect(await checkQuotationReceipt({ ...input, ...change })).toEqual(unavailable);
+    const stale = { kind: 'REFUSED', reason: 'STALE_FORM' };
+    expect(await checkQuotationReceipt({ ...input, note: privateText })).toEqual(unavailable);
+    for (const change of [{ csrfToken: 'bad' }, { baseline: 'bad' }]) {
+      expect(await checkQuotationReceipt({ ...input, ...change })).toEqual(stale);
     }
     for (const denied of [null, mixed, { ...supplier, subject: 'another' }]) {
       session.mockResolvedValueOnce(denied);
-      expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+      expect(await checkQuotationReceipt(input)).toEqual(
+        denied ? stale : { kind: 'REFUSED', reason: 'NO_SESSION' },
+      );
     }
     expect(gateway).not.toHaveBeenCalled();
     answer({ detail: privateText }, 403);
-    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    expect(await checkQuotationReceipt(input)).toEqual(stale);
     expect(gateway).toHaveBeenCalledTimes(1);
+    for (const [status, reason] of [
+      [401, 'NO_SESSION'],
+      [403, 'STALE_FORM'],
+    ] as const) {
+      answer(rfq);
+      answer({ detail: privateText }, status);
+      expect(await checkQuotationReceipt(input)).toEqual({ kind: 'REFUSED', reason });
+    }
     answer(rfq);
     gateway.mockResolvedValueOnce(Response.json(quote));
     expect(await checkQuotationReceipt(input)).toEqual(unavailable);
@@ -841,7 +853,7 @@ describe('invited supplier quotation', () => {
     emptyReceipt();
     expect(await checkQuotationReceipt(reference(form))).toEqual({ kind: 'ABSENT' });
     jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
-    expect(await submitQuotation(lost, form)).toEqual(lost);
+    expect(await submitQuotation(lost, form)).toEqual({ ...lost, refusal: 'WINDOW_CLOSED' });
     answer(closed);
     answer(quote);
     expect(await checkQuotationReceipt(reference(form))).toEqual({
@@ -1043,8 +1055,9 @@ describe('invited supplier quotation', () => {
     answer({ ...rfq, invitedSupplierOrganizationIds: ['ORG-C'] });
     answer({ ...rfq, totalQuantity: 2 });
     answer(closed);
-    for (let i = 0; i < 4; i++)
+    for (let i = 0; i < 3; i++)
       expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'WINDOW_CLOSED' });
     expect(gateway).toHaveBeenCalledTimes(4);
     for (const [url] of gateway.mock.calls) expect(String(url)).not.toContain('/mine');
   });
@@ -1056,13 +1069,63 @@ describe('invited supplier quotation', () => {
       jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
       return Response.json(rfq);
     });
-    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
-    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'WINDOW_CLOSED' });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'WINDOW_CLOSED' });
     expect(gateway).toHaveBeenCalledTimes(1);
     answer(rfq);
     emptyReceipt();
     expect(await detail()).not.toContain('answer.QUALITY');
   });
+
+  it.each([
+    [401, 'NO_SESSION'],
+    [403, 'STALE_FORM'],
+  ] as const)(
+    'distinguishes a denied preflight from an unverified %i write response',
+    async (status, reason) => {
+      const form = await draft();
+      answer({ detail: privateText }, status);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason });
+      answer({ detail: privateText }, status);
+      expect(await checkQuotationReceipt(reference(form))).toEqual({ kind: 'REFUSED', reason });
+      expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+      answer(rfq);
+      answer({ detail: privateText }, status);
+      const uncertain = await submitQuotation(null, form);
+      expect(uncertain).toMatchObject({ kind: 'UNCONFIRMED', seal: expect.any(String) });
+      expectNotDisclosed([uncertain], [privateText, unit, String(form.get('unitPriceMinor'))]);
+    },
+  );
+
+  it.each([
+    [401, 'TOKEN_EXPIRED', 'NO_SESSION'],
+    [403, 'FORBIDDEN', 'STALE_FORM'],
+    [409, 'REPLAY_WINDOW_CLOSED', 'WINDOW_CLOSED'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'WINDOW_CLOSED'],
+  ] as const)(
+    'reports proven %i %s without disclosing quotation values',
+    async (status, code, reason) => {
+      const form = await draft();
+      answer(rfq);
+      answer(
+        {
+          code,
+          message: privateText,
+          correlationId: 'corr-1',
+          ...(status === 422
+            ? {
+                details: [
+                  { path: 'quotation', code: 'QUOTATION_WINDOW_CLOSED', message: privateText },
+                ],
+              }
+            : {}),
+        },
+        status,
+      );
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason });
+      expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT']);
+    },
+  );
 
   it('does not dispatch under changed authority, CSRF, organization or tampered tokens', async () => {
     const form = await draft();
@@ -1076,14 +1139,14 @@ describe('invited supplier quotation', () => {
       { ...supplier, organizationId: null },
     ]) {
       session.mockResolvedValueOnce(viewer);
-      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'STALE_FORM' });
     }
     for (const name of [CSRF_FIELD, BASELINE_FIELD]) {
       const original = String(form.get(name));
       form.append(name, original);
-      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'STALE_FORM' });
       form.set(name, original + 'x');
-      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'STALE_FORM' });
       form.set(name, original);
     }
     expect(gateway).not.toHaveBeenCalled();
@@ -1221,10 +1284,30 @@ describe('invited supplier quotation', () => {
       expect(first.kind).toBe('UNCONFIRMED');
       if (first.kind !== 'UNCONFIRMED') throw new Error('expected unresolved');
       session.mockResolvedValueOnce(null);
-      expect(await submitQuotation(first, form)).toEqual(first);
+      const expired = await submitQuotation(first, form);
+      expect(expired).toEqual({ ...first, refusal: 'NO_SESSION' });
+      if (expired.kind !== 'UNCONFIRMED') throw new Error('Expected held request');
+      session.mockResolvedValueOnce(null);
+      expect(await checkQuotationReceipt(expired, reference(form))).toEqual({
+        ...first,
+        check: { kind: 'REFUSED', reason: 'NO_SESSION' },
+      });
       session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
-      expect(await submitQuotation(first, form)).toEqual(first);
+      const changed = await submitQuotation(expired, form);
+      expect(changed).toEqual({ ...first, refusal: 'STALE_FORM' });
+      if (changed.kind !== 'UNCONFIRMED') throw new Error('Expected held request');
+      session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
+      expect(await checkQuotationReceipt(changed, reference(form))).toEqual({
+        ...first,
+        check: { kind: 'REFUSED', reason: 'STALE_FORM' },
+      });
       expect(gateway).toHaveBeenCalledTimes(2);
+      answer(rfq);
+      answer(quote);
+      expect(await checkQuotationReceipt(changed, reference(form))).toEqual({
+        ...first,
+        check: { kind: 'UPDATED', receipt: quote },
+      });
       for (const invalid of [
         { ...quote, revision: 2, content: privateText },
         quote,
@@ -1236,16 +1319,28 @@ describe('invited supplier quotation', () => {
       }
       answer(rfq);
       answer({ ...quote, revision: 2 });
-      const result = await submitQuotation(first, form);
+      const result = await submitQuotation(changed, form);
       expect(result.kind).toBe('CONFIRMED');
-      const sends = gateway.mock.calls.filter(([url]) => String(url) === path);
-      expect(sends).toHaveLength(5);
-      expect(
-        new Set(sends.map(([, init]) => new Headers(init?.headers).get('idempotency-key'))).size,
-      ).toBe(1);
+      const mine = gateway.mock.calls.filter(([url]) => String(url) === path);
+      expect(mine.map(([, init]) => init?.method)).toEqual([
+        'PUT',
+        'GET',
+        'PUT',
+        'PUT',
+        'PUT',
+        'PUT',
+      ]);
+      const sends = mine.filter(([, init]) => init?.method === 'PUT');
+      for (const header of ['idempotency-key', 'idempotency-replay-deadline']) {
+        const values = sends.map(([, init]) => new Headers(init?.headers).get(header));
+        expect(values[0]).toBeTruthy();
+        expect(new Set(values).size).toBe(1);
+      }
       expect(new Set(sends.map(([, init]) => String(init?.body))).size).toBe(1);
       const visible = JSON.stringify([
         first,
+        expired,
+        changed,
         result,
         gateway.mock.calls.map(([url]) => String(url)),
         logs.map((log) => log.mock.calls),

@@ -210,17 +210,89 @@ it('holds the original request in memory after transport loss, then clears the d
   expect(screen.queryByRole('button')).toBeNull();
 });
 
-it('keeps a lost send unresolved on refusal and blocks changed terms even without a server response', async () => {
-  submit
-    .mockRejectedValueOnce(new Error('lost'))
-    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+function sendPrivateDraft(): void {
   show();
   fireEvent.change(screen.getByLabelText(/قیمت واحد/), { target: { value: '۳۲' } });
   fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
   fireEvent.click(reviewDraft().getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }));
+}
+
+function expectPrivateDraftHidden(): void {
+  expect(document.body.innerHTML).not.toContain('synthetic');
+  expect(document.body.innerHTML).not.toContain('۳۲');
+  expect(document.body.innerHTML).not.toContain('۹۶ ریال');
+  expect(screen.queryByLabelText(/قیمت واحد/)).toBeNull();
+}
+
+it.each([
+  ['NO_SESSION', /نشست شما پایان یافته/],
+  ['NO_ORGANIZATION', /همان سازمان تأمین‌کننده/],
+  ['SESSION_UNAVAILABLE', /بررسی نشست شما موقتاً/],
+  ['STALE_FORM', /اعتبار فرم پایان یافته/],
+  ['WINDOW_CLOSED', /مهلت ارسال این درخواست پایان یافته/],
+] as const)('protects the sealed draft on first refusal %s', async (reason, message) => {
+  submit.mockResolvedValueOnce({ kind: 'REFUSED', reason });
+  sendPrivateDraft();
+  expect(await screen.findByText(message)).toBeVisible();
+  expectPrivateDraftHidden();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the original seal across denied checks and never retries after closing', async () => {
+  const held = { kind: 'UNCONFIRMED', correlationId: 'COR-TEST', seal: 'f'.repeat(64) } as const;
+  submit
+    .mockResolvedValueOnce(held)
+    .mockResolvedValueOnce({ ...held, refusal: 'NO_SESSION' })
+    .mockResolvedValueOnce({ ...held, refusal: 'WINDOW_CLOSED' });
+  check
+    .mockResolvedValueOnce({ ...held, check: { kind: 'REFUSED', reason: 'STALE_FORM' } })
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'ABSENT' })
+    .mockResolvedValueOnce({ kind: 'UPDATED', receipt });
+  sendPrivateDraft();
+  const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
+  const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  fireEvent.click(retry);
+  expect(await screen.findByText(/نشست شما پایان یافته/)).toBeVisible();
+  expect(retry).toBeDisabled();
+  fireEvent.click(inspect);
+  expect(await screen.findByText(/اعتبار فرم پایان یافته/)).toBeVisible();
+  expectPrivateDraftHidden();
+  fireEvent.click(inspect);
+  await screen.findByText(/بررسی رسید ممکن نشد/);
+  expect(retry).toBeDisabled();
+  fireEvent.click(inspect);
+  await screen.findByText(/هنوز رسیدی دیده نشد/);
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(retry).toBeEnabled();
+  fireEvent.click(retry);
+  await screen.findByText(/مهلت ارسال این درخواست پایان یافته/);
+  expect(submit.mock.calls[2][0]).toEqual(held);
+  expect(submit.mock.calls[2][1]).toBe(submit.mock.calls[0][1]);
+  fireEvent.click(inspect);
+  await screen.findByText(receipt.receipt);
+  expect(screen.getByText(/نتیجه ارسال مشخص نیست/)).toBeVisible();
+  expect(retry).toBeDisabled();
+  fireEvent.submit(retry.closest('form')!);
+  expect(submit).toHaveBeenCalledTimes(3);
+  expectPrivateDraftHidden();
+});
+
+it('keeps a lost send unresolved on refusal and blocks changed terms even without a server response', async () => {
+  submit
+    .mockRejectedValueOnce(new Error('lost'))
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  sendPrivateDraft();
   const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
   fireEvent.click(retry);
-  await screen.findByRole('button', { name: 'تکرار همان درخواست' });
+  expect(await screen.findByText(/نشست شما پایان یافته/)).toBeVisible();
+  expectPrivateDraftHidden();
+  expect(retry).toBeDisabled();
+  check.mockResolvedValueOnce({ kind: 'ABSENT' });
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }));
+  await screen.findByText(/هنوز رسیدی دیده نشد/);
+  expect(retry).toBeEnabled();
   expect(submit).toHaveBeenCalledTimes(2);
   const post = submit.mock.calls[0][1];
   expect(submit.mock.calls[1][1]).toBe(post);

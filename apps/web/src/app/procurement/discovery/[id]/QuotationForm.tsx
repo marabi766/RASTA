@@ -4,8 +4,12 @@ import { MAX_AMOUNT_MINOR, plainText } from '@rasta/contracts';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { formatMoney, toLatinDigits } from '@/lib/format';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
-import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { QuotationFields, QuotationReceipt, ReceiptCheck } from '@/server/rfq-quotation';
+import type {
+  QuotationFields,
+  QuotationReceipt,
+  QuotationRefusal,
+  ReceiptCheck,
+} from '@/server/rfq-quotation';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
 import {
@@ -13,6 +17,14 @@ import {
   submitQuotation,
   type QuotationActionResult,
 } from './quotation-actions';
+
+const refusalMessages: Record<QuotationRefusal, string> = {
+  NO_SESSION: 'نشست شما پایان یافته است. دوباره وارد شوید.',
+  NO_ORGANIZATION: 'برای ادامه با همان سازمان تأمین‌کننده وارد شوید.',
+  SESSION_UNAVAILABLE: 'بررسی نشست شما موقتاً ممکن نیست. کمی بعد دوباره تلاش کنید.',
+  STALE_FORM: 'نشست، سازمان یا دسترسی شما تغییر کرده یا اعتبار فرم پایان یافته است.',
+  WINDOW_CLOSED: 'مهلت ارسال این درخواست پایان یافته است.',
+};
 
 function Receipt({
   value,
@@ -141,7 +153,10 @@ export function QuotationForm({
   const busy = useRef(false);
   const [check, setCheck] = useState<ReceiptCheck | 'CHECKING' | null>(null);
   const checking = check === 'CHECKING';
-  const [retryBlocked, setRetryBlocked] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const [closed, setClosed] = useState(false);
+  const [refusal, setRefusal] = useState<QuotationRefusal | null>(null);
+  const retryBlocked = changed || closed || refusal !== null;
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
   const held = useRef<{ post: FormData; entries: [string, FormDataEntryValue][] } | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
@@ -179,7 +194,10 @@ export function QuotationForm({
         csrfToken: fields.get(CSRF_FIELD),
         baseline: fields.get(BASELINE_FIELD),
       });
-      setCheck(result.kind === 'UNCONFIRMED' ? result.check : result);
+      const latest = result.kind === 'UNCONFIRMED' ? result.check : result;
+      if (latest.kind === 'REFUSED') setRefusal(latest.reason);
+      else if (latest.kind !== 'UNAVAILABLE') setRefusal(null);
+      setCheck(latest);
     } catch {
       setCheck({ kind: 'UNAVAILABLE' });
     } finally {
@@ -199,7 +217,7 @@ export function QuotationForm({
           ([key, value], i) => entries[i][0] !== key || entries[i][1] !== value,
         ))
     ) {
-      setRetryBlocked(true);
+      setChanged(true);
       return;
     }
     busy.current = true;
@@ -210,6 +228,14 @@ export function QuotationForm({
       // original call and keep uncertainty through every refusal or failed retry.
       const result = await submitQuotation(retry && failure.seal ? failure : null, post);
       if (retry && result.kind !== 'CONFIRMED') {
+        const reason =
+          result.kind === 'REFUSED'
+            ? result.reason
+            : result.kind === 'UNCONFIRMED'
+              ? result.refusal
+              : undefined;
+        if (reason === 'WINDOW_CLOSED') setClosed(true);
+        else if (reason) setRefusal(reason);
         if (!failure.seal && result.kind === 'UNCONFIRMED' && result.seal)
           setFailure({ ...failure, seal: result.seal });
         return;
@@ -231,6 +257,16 @@ export function QuotationForm({
       busy.current = false;
       setPending(false);
     }
+  }
+
+  if (failure?.kind === 'REFUSED') {
+    return (
+      <div dir="rtl">
+        <Alert tone="danger">
+          {refusalMessages[failure.reason]} صفحه را دوباره باز کنید و آخرین رسید را بررسی کنید.
+        </Alert>
+      </div>
+    );
   }
 
   return (
@@ -368,9 +404,6 @@ export function QuotationForm({
               )}
             </fieldset>
           )}
-          {failure?.kind === 'REFUSED' && (
-            <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[failure.reason]}</Alert>
-          )}
           {failure?.kind === 'INVALID' && (
             <Alert tone="danger">
               نسخه، قیمت واحد، مبلغ کل و طول پاسخ‌ها را بررسی کنید. پاسخ به همه معیارها الزامی است.
@@ -393,9 +426,15 @@ export function QuotationForm({
                 تازه‌سازی صفحه پیش‌نویس پاک می‌شود. فقط پیش از پایان مهلت می‌توانید همان درخواست را
                 تکرار کنید.
               </Alert>
-              {retryBlocked && (
+              {changed && (
                 <Alert tone="danger">
                   اطلاعات درخواست تغییر کرده است. ارسال دوباره متوقف شد. آخرین رسید را بررسی کنید.
+                </Alert>
+              )}
+              {closed && <Alert tone="danger">{refusalMessages.WINDOW_CLOSED}</Alert>}
+              {refusal && (
+                <Alert tone="danger">
+                  {refusalMessages[refusal]} با همان حساب و سازمان، آخرین رسید را بررسی کنید.
                 </Alert>
               )}
               <Button type="button" disabled={pending || checking} onClick={inspectReceipt}>
@@ -404,6 +443,7 @@ export function QuotationForm({
               <div aria-live="polite">
                 {check &&
                   !checking &&
+                  check.kind !== 'REFUSED' &&
                   ('receipt' in check ? (
                     <Receipt value={check.receipt} checked={check.kind} />
                   ) : check.kind === 'ABSENT' ? (
