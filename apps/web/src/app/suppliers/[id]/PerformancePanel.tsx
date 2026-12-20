@@ -1,0 +1,108 @@
+import { Section } from '@/ui';
+import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import type { ReadResult, SupplierDetail, SupplierPerformance } from '@/server/suppliers';
+
+const labels = {
+  QUALITY: 'کیفیت',
+  ON_TIME: 'تحویل به‌موقع',
+  CUSTOMER_SATISFACTION: 'رضایت مشتری',
+  DISPUTE_ABSENCE: 'نبود اختلاف',
+  CANCELLATION_ABSENCE: 'نبود لغو سفارش',
+};
+const missing = {
+  NO_ACTIVE_FORMULA: 'هنوز فرمول امتیازدهی فعال نشده است.',
+  INCOMPATIBLE_FORMULA: 'فرمول امتیازدهی نیاز به بررسی دارد.',
+  INCOMPATIBLE_EVIDENCE: 'سوابق سفارش‌ها برای محاسبهٔ امتیاز سازگار نیستند.',
+  INSUFFICIENT_DATA: 'تعداد سفارش‌های واجد شرایط برای محاسبهٔ امتیاز کافی نیست.',
+  INSUFFICIENT_COVERAGE: 'اطلاعات موجود برای ارزیابی شاخص‌های لازم کافی نیست.',
+};
+
+function amount(value: string | number) {
+  return toPersianDigits(String(value).replace('.', '٫'));
+}
+function percent(value: number) {
+  return amount(String(value / 100)) + '٪';
+}
+
+export function PerformancePanel({
+  supplier,
+  result,
+}: {
+  supplier: SupplierDetail;
+  result: ReadResult<SupplierPerformance> | undefined;
+}) {
+  const record =
+    result?.kind === 'OK' &&
+    result.data.supplierId === supplier.id &&
+    result.data.organizationId === supplier.organizationId
+      ? result.data
+      : undefined;
+  const title = 'عملکرد تأمین‌کننده';
+  if (record?.status !== 'MEASURED') {
+    const message = record
+      ? missing[record.reason]
+      : result?.kind === 'MALFORMED' || result?.kind === 'UNAVAILABLE'
+        ? 'دریافت امتیاز ممکن نشد. کمی بعد دوباره تلاش کنید.'
+        : 'نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.';
+    return (
+      <Section headingId="supplier-performance" title={title}>
+        <p className="text-sm text-content-muted">{message}</p>
+      </Section>
+    );
+  }
+  return (
+    <Section
+      headingId="supplier-performance"
+      title={title}
+      description="گزارش خصوصی سازمان شما بر پایهٔ سفارش‌های ثبت‌شده در دورهٔ ارزیابی"
+    >
+      <div className="grid gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+        <div className="rounded-xl border border-border bg-surface-sunken p-4">
+          <p className="text-sm text-content-muted">امتیاز کل از ۱۰۰</p>
+          <strong className="block py-2 text-4xl tabular-nums">
+            <bdi dir="ltr">{amount(record.score)}</bdi>
+          </strong>
+          <p className="text-sm leading-7">{amount(record.eligibleSampleCount)} سفارش واجد شرایط</p>
+          <p className="text-sm leading-7">پوشش شاخص‌ها {percent(record.coverageBp)}</p>
+          <p className="mt-3 text-sm text-content-muted">
+            از {formatJalaliDateLong(record.windowStart)} تا{' '}
+            {formatJalaliDateLong(record.windowEnd)}
+          </p>
+        </div>
+        <ul className="min-w-0 space-y-4">
+          {record.components.map((part) => (
+            <li key={part.component} className="space-y-1">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+                <span className="font-medium">{labels[part.component]}</span>
+                {part.componentScoreCentis === null ? (
+                  <span className="text-content-muted">بدون داده</span>
+                ) : (
+                  <bdi dir="ltr" className="font-semibold tabular-nums">
+                    {amount((part.componentScoreCentis / 100).toFixed(2))}
+                  </bdi>
+                )}
+              </div>
+              {part.componentScoreCentis !== null && part.effectiveWeightBp !== null ? (
+                <>
+                  <progress
+                    className="block h-2 w-full overflow-hidden rounded-full accent-emerald-600"
+                    aria-label={labels[part.component]}
+                    max={100}
+                    value={part.componentScoreCentis / 100}
+                  />
+                  <p className="text-xs text-content-muted">
+                    {amount(part.sampleCount)} نمونه · وزن مؤثر {percent(part.effectiveWeightBp)}
+                  </p>
+                </>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      </div>
+      <p className="mt-4 text-xs text-content-muted">
+        نسخهٔ فرمول {amount(record.formulaVersion)} · محاسبه در{' '}
+        {formatJalaliDateLong(record.calculatedAt)}
+      </p>
+    </Section>
+  );
+}

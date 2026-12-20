@@ -58,6 +58,7 @@ import {
 const GATEWAY = 'src/server/gateway.ts';
 const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
 const REACT_DOM = 'pkg:react-dom';
+const POLICY_LOOKUP = 'src/app/assets/[id]/AssetRecordsPolicyLookup.tsx';
 const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
 const NEXT_CACHE = 'pkg:next/cache';
 const RFQ_DECISION = 'src/server/rfq-approver-decision.ts';
@@ -127,6 +128,7 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
     ].map((specifier) => [`pkg:${specifier}`, NO_NETWORK]),
   ),
   [REACT_DOM]: {
+    [POLICY_LOOKUP]: 'mounts the existing receipt in the selected row only',
     [PURCHASE_LOOKUP]: 'reads pending state from the enclosing form only',
   },
   [NEXT_CACHE]: {
@@ -232,7 +234,7 @@ function findingsIn(graph: Graph): string[] {
             edge.how !== 'import' ||
             edge.whole ||
             edge.names.length !== 1 ||
-            edge.names[0]?.imported !== 'useFormStatus'
+            edge.names[0]?.imported !== (id === POLICY_LOOKUP ? 'createPortal' : 'useFormStatus')
           )
             findings.push(`${at} reaches an unreviewed react-dom capability`);
         } else if (edge.to === JOSE && id === RFQ_DECISION) {
@@ -682,6 +684,15 @@ describe('the guard, on each way a write could bypass the writer', () => {
     "export { useFormStatus } from 'react-dom';",
     "import('react-dom');",
   ];
+  const portalEscapes = [
+    "import { preload as createPortal } from 'react-dom';",
+    "import { createPortal, preload } from 'react-dom';",
+    "import { useFormStatus } from 'react-dom';",
+    "import * as dom from 'react-dom';",
+    "export { createPortal } from 'react-dom';",
+    "import('react-dom');",
+  ];
+  virtual.set(join(WEB_ROOT, POLICY_LOOKUP), portalEscapes.join('\n'));
   virtual.set(join(WEB_ROOT, PURCHASE_LOOKUP), domEscapes.join('\n'));
   const proofEscapes = [
     "import { EncryptJWT, jwtDecrypt, createRemoteJWKSet as keys } from 'jose';",
@@ -708,6 +719,13 @@ describe('the guard, on each way a write could bypass the writer', () => {
   it.each(cacheEscapes)('refuses broader cache access in the activity action: %s', (source) => {
     const line = cacheEscapes.indexOf(source) + 1;
     expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
+  });
+
+  it.each(portalEscapes)('rejects broader react-dom access in policy receipts: %s', (source) => {
+    const line = portalEscapes.indexOf(source) + 1;
+    expect(findings).toContain(
+      `${POLICY_LOOKUP}:${line} reaches an unreviewed react-dom capability`,
+    );
   });
 
   it.each(domEscapes)('refuses broader react-dom access in purchase lookup: %s', (source) => {

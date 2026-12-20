@@ -135,8 +135,15 @@ describe('reading suppliers', () => {
 
   it('encodes the id into the detail path', async () => {
     const { impl, urls } = answering(SUPPLIER_DETAIL);
-    await withFetch(impl, () => fetchSupplier(SESSION, '../x?y'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/suppliers/..%2Fx%3Fy');
+    await withFetch(impl, () => fetchSupplier(SESSION, 'a/x?y'));
+    expect(urls).toEqual(['http://gateway.test:3000/v1/suppliers/a%2Fx%3Fy']);
+  });
+
+  it('blocks a decoded parent segment before sending the credential', async () => {
+    const { impl, urls } = answering(SUPPLIER_DETAIL);
+    const result = await withFetch(impl, () => fetchSupplier(SESSION, '../x?y'));
+    expect(result).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it('never lets an actor id into what the screen receives, and keeps evidence as the API returns it', async () => {

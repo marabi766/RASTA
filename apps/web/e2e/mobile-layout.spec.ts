@@ -154,6 +154,19 @@ for (const width of PHONES) {
       expect(browserErrors.get(page)).toEqual([]);
     });
 
+    if (services.has('supplier')) {
+      test('owner can read the private supplier performance on a phone', async ({ page }) => {
+        const response = await page.goto('/suppliers/SUP_01J9ZK4W8Q2M6R1T5V7X3C0004');
+        expect(response?.status()).toBe(200);
+        const panel = page.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+        await expect(panel.getByText('۹۲٫۴۰', { exact: true })).toHaveCount(2);
+        await expect(panel.getByText('بدون داده')).toBeVisible();
+        await expect(panel.getByRole('progressbar')).toHaveAttribute('value', '92.4');
+        const size = await pageOverflow(page);
+        expect(Math.max(size.body, size.html)).toBeLessThanOrEqual(size.innerWidth);
+      });
+    }
+
     for (const { name, path, rows, wide, enabled, itemLink } of PAGES) {
       if (!enabled) {
         test(`${name}: disabled route returns a private 404`, async ({ page }) => {

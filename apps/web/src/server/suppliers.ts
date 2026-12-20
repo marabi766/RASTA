@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
+import { canActAsSupplier, supplierActor } from './supplier-commands';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -203,4 +204,96 @@ export function fetchSupplier(
   supplierId: string,
 ): Promise<ReadResult<SupplierDetail>> {
   return read(session, `/v1/suppliers/${encodeURIComponent(supplierId)}`, supplierDetailSchema);
+}
+
+const bp = z.int().min(0).max(10_000);
+const component = z.strictObject({
+  component: z.enum([
+    'QUALITY',
+    'ON_TIME',
+    'CUSTOMER_SATISFACTION',
+    'DISPUTE_ABSENCE',
+    'CANCELLATION_ABSENCE',
+  ]),
+  configuredWeightBp: bp.min(1),
+  effectiveWeightBp: bp.nullable(),
+  componentScoreCentis: bp.nullable(),
+  sampleCount: z.int().nonnegative(),
+});
+const performanceIdentity = { supplierId: z.string().min(1), organizationId: z.string().min(1) };
+const performanceSummary = z
+  .discriminatedUnion('status', [
+    z.strictObject({
+      ...performanceIdentity,
+      status: z.literal('UNAVAILABLE'),
+      reason: z.enum([
+        'NO_ACTIVE_FORMULA',
+        'INCOMPATIBLE_FORMULA',
+        'INCOMPATIBLE_EVIDENCE',
+        'INSUFFICIENT_DATA',
+        'INSUFFICIENT_COVERAGE',
+      ]),
+    }),
+    z.strictObject({
+      ...performanceIdentity,
+      status: z.literal('MEASURED'),
+      score: z.string().regex(/^(?:(?:0|[1-9][0-9]?)\.[0-9]{2}|100\.00)$/),
+      formulaVersion: z.int().positive(),
+      windowStart: utcInstant,
+      windowEnd: utcInstant,
+      calculatedAt: utcInstant,
+      eligibleSampleCount: z.int().positive(),
+      coverageBp: bp.min(1),
+      components: z.array(component).min(1).max(5),
+    }),
+  ])
+  .refine((row) => {
+    if (row.status === 'UNAVAILABLE') return true;
+    const parts = row.components;
+    if (
+      Date.parse(row.windowStart) >= Date.parse(row.windowEnd) ||
+      Date.parse(row.windowEnd) > Date.parse(row.calculatedAt) ||
+      new Set(parts.map((x) => x.component)).size !== parts.length ||
+      parts.reduce((sum, x) => sum + x.configuredWeightBp, 0) !== 10000
+    )
+      return false;
+    const covered = parts
+      .filter((x) => x.sampleCount > 0)
+      .reduce((sum, x) => sum + x.configuredWeightBp, 0);
+    return (
+      covered === row.coverageBp &&
+      parts.every((x) =>
+        x.sampleCount === 0
+          ? x.componentScoreCentis === null && x.effectiveWeightBp === null
+          : x.componentScoreCentis !== null &&
+            x.effectiveWeightBp === Math.round((x.configuredWeightBp * 10000) / covered),
+      )
+    );
+  });
+
+export type SupplierPerformance = z.infer<typeof performanceSummary>;
+
+/** The directory and the private score have different audiences. Never request
+ * a preview solely on the basis of a platform role or a directory match. */
+export async function fetchOwnPerformance(
+  session: WebSession,
+  requestedId: string,
+  record: ReadResult<SupplierDetail>,
+): Promise<ReadResult<SupplierPerformance> | undefined> {
+  if (
+    record.kind !== 'OK' ||
+    record.data.id !== requestedId ||
+    !/^[A-Za-z0-9_-]+$/.test(requestedId)
+  )
+    return;
+  const actor = supplierActor(session);
+  const org = record.data.organizationId;
+  if (!actor || !org || !canActAsSupplier(actor, org)) return;
+  return read(
+    session,
+    '/v1/suppliers/' + encodeURIComponent(requestedId) + '/performance',
+    performanceSummary.refine(
+      (row) => row.supplierId === requestedId && row.organizationId === org,
+    ),
+  );
 }
