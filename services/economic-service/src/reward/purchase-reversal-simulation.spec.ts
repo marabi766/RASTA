@@ -48,6 +48,38 @@ function fixture() {
 }
 
 describe('purchase reversal simulation', () => {
+  it('rechecks discovered cases, pending siblings and frozen buyer evidence on every retry', () =>
+    runWithContext(principal, async () => {
+      const { db, simulation } = fixture();
+      const discovery = [{ reversalId: first }, { reversalId: sibling }];
+      for (const change of [
+        { cases: ['APPLIED', 'OPEN'] },
+        { cases: ['APPLIED', 'PROPOSED'] },
+        { status: 'PARTIALLY_REVERSED', fullyReversed: false },
+        { evaluation: { ...full.evaluation, userId: 'USR-TEST-OTHER' } },
+        { grants: [postedA, { ...postedB, userId: 'USR-TEST-OTHER' }] },
+        { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: 10 }] } },
+      ]) {
+        db.$queryRaw
+          .mockResolvedValueOnce(discovery)
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([{ ...full, ...change }]);
+        await expect(simulation.reconcile(scope)).resolves.toBeNull();
+        expect(simulation.balance(scope)).toEqual(opening);
+      }
+      db.$queryRaw
+        .mockResolvedValueOnce(discovery)
+        .mockResolvedValueOnce([{ ...target, orderId: `ORD_${'9'.repeat(26)}` }]);
+      await expect(simulation.reconcile(scope)).resolves.toBeNull();
+      expect(simulation.balance(scope)).toEqual(opening);
+      db.$queryRaw
+        .mockResolvedValueOnce(discovery)
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([full]);
+      await expect(simulation.reconcile(scope)).resolves.toBe(2);
+      expect(simulation.balance(scope)).toEqual(closing);
+    }));
+
   it.each([
     [first, sibling],
     [sibling, first],
@@ -189,6 +221,7 @@ describe('purchase reversal simulation', () => {
       expect(PurchaseReversalSimulation.seed(db, scope, [a])).toBeNull();
       expect(simulation.balance(scope)).toBeNull();
       expect(simulation.statement(scope)).toBeNull();
+      await expect(simulation.reconcile(scope)).resolves.toBeNull();
       await expect(simulation.simulate(scope, first)).resolves.toBeNull();
     };
     await (caller ? runWithContext(caller, check) : check());
@@ -206,6 +239,7 @@ describe('purchase reversal simulation', () => {
         const other = { ...scope, ...change };
         expect(simulation.balance(other)).toBeNull();
         expect(simulation.statement(other)).toBeNull();
+        await expect(simulation.reconcile(other)).resolves.toBeNull();
         await expect(simulation.simulate(other, first)).resolves.toBeNull();
       }
       expect(db.$queryRaw).not.toHaveBeenCalled();

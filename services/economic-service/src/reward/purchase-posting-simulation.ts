@@ -25,6 +25,19 @@ const scopeSchema = z.strictObject({
 });
 type Scope = z.infer<typeof scopeSchema>;
 
+const reconciliationPage = scopeSchema.omit({ orderId: true }).extend({
+  cursor: scopeSchema.shape.orderId.optional(),
+  limit: z.number().int().min(1).max(100).prefault(25),
+});
+type ReconciliationResult = {
+  items: { orderId: string; compensatedGrants: number | null }[];
+  nextCursor?: string;
+};
+
+function buyerKey(organizationId: string, userId: string): string {
+  return JSON.stringify([organizationId, userId]);
+}
+
 function authorizedScope(scope: Scope): Scope | null {
   const parsed = scopeSchema.safeParse(scope);
   return parsed.success && canAccessPurchaseReservation(parsed.data.organizationId)
@@ -128,6 +141,7 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
 export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
   private readonly reversedSettlements = new Set<string>();
+  private readonly postedIdsByBuyer = new Map<string, string[]>();
 
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
@@ -138,6 +152,7 @@ export class PurchasePostingFixtureStore {
       settlementId: string;
       rules: Rules;
       posted: boolean;
+      position: number | undefined;
       reversal: PurchaseReversalSimulation | null;
     }
   >();
@@ -159,6 +174,41 @@ export class PurchasePostingFixtureStore {
     const { organizationId, userId, orderId, settlementId } = parsed.data;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
     return order?.userId === userId && order.settlementId === settlementId ? order.reversal : null;
+  }
+
+  /** SYSTEM only. Page through this buyer's postings in insertion order. A null
+   * count means no confirmed offset. Retry the same page after reader failure. */
+  async reconcile(input: unknown): Promise<ReconciliationResult | null> {
+    const page = reconciliationPage.safeParse(input).data;
+    if (!page || !this.reversalDb || !canAccessPurchaseReservation(page.organizationId))
+      return null;
+    const { organizationId, userId, cursor, limit } = page;
+    const ids = this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? [];
+    let start = 0;
+    if (cursor !== undefined) {
+      const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
+      if (previous?.userId !== userId || previous.position === undefined) return null;
+      start = previous.position + 1;
+    }
+
+    // Freeze the page before any reads. Concurrent postings cannot extend it.
+    const batch = ids.slice(start, start + limit);
+    const hasMore = start + batch.length < ids.length;
+    const items: ReconciliationResult['items'] = [];
+    for (const orderId of batch) {
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (order?.userId !== userId || !order.reversal) return null;
+      const compensatedGrants = await order.reversal.reconcile({
+        organizationId,
+        userId,
+        orderId,
+        settlementId: order.settlementId,
+      });
+      if (!canAccessPurchaseReservation(organizationId)) return null;
+      items.push({ orderId, compensatedGrants });
+    }
+    const last = batch.at(-1);
+    return hasMore && last ? { items, nextCursor: last } : { items };
   }
 
   /** Resolve the posting without accepting buyer or settlement claims from delivery. */
@@ -275,7 +325,15 @@ export class PurchasePostingFixtureStore {
       if (!reversal) return null;
     }
     // Remember reversal-first delivery so stale clearance cannot reopen it.
-    this.orders.set(key, { userId, settlementId, rules, posted, reversal });
+    let position: number | undefined;
+    if (reversal) {
+      const buyer = buyerKey(organizationId, userId);
+      const ids = this.postedIdsByBuyer.get(buyer) ?? [];
+      position = ids.length;
+      ids.push(orderId);
+      this.postedIdsByBuyer.set(buyer, ids);
+    }
+    this.orders.set(key, { userId, settlementId, rules, posted, reversal, position });
     if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
   }
@@ -308,6 +366,10 @@ export class PurchasePostingSimulation {
   /** SYSTEM only. Newly offset grant count, zero on verified replay, null if unresolved. */
   compensate(organizationId: string, reversalId: string): Promise<number | null> {
     return this.store.compensate(organizationId, reversalId);
+  }
+
+  reconcile(input: unknown): Promise<ReconciliationResult | null> {
+    return this.store.reconcile(input);
   }
 
   /** Only a seeded posting has grant identities to reconcile. */
