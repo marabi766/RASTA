@@ -56,3 +56,32 @@ it('checks a lost requeue response without resubmitting the command, even after 
     });
   }
 });
+
+it('shows the confirmed requeue result and removes submission and receipt lookup controls', async () => {
+  const reason = 'بررسی دوبارهٔ تراکنش';
+  const submit = jest.mocked(submitRequeue);
+  submit.mockResolvedValueOnce({ kind: 'CONFIRMED' });
+  render(
+    <ReconciliationForm
+      operation="requeue"
+      csrfToken="form-token"
+      ticket="original-ticket"
+      submissionId="original-submission"
+    />,
+  );
+
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button', { name: 'بازگرداندن به صف بررسی' }));
+
+  const result = await screen.findByRole('status');
+  expect(result.textContent).toContain('درخواست بررسی دوباره ثبت شد.');
+  expect(result.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
+  expect(screen.queryByRole('form')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('link')).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit.mock.calls[0]?.[1].has('checkRequeue')).toBe(false);
+});
