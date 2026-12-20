@@ -119,6 +119,142 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
+describe('economic purchase rewards', () => {
+  const reward = 'services/economic-service/src/reward/';
+  const bound = 'has bound organization predicate';
+  const insert = /^platform-wide: INSERT binds /;
+  it.each<[string, (string | RegExp)[]]>([
+    ['participation.service.ts', [bound, bound]],
+    ['purchase-reservation.repository.ts', [insert, insert, bound]],
+    ['purchase-reservation.ts', [insert, bound, bound]],
+    ['purchase-reversal-impact.ts', [bound]],
+    ['purchase-reversal.ts', [bound, bound, bound, bound, bound, bound, bound]],
+    ['purchase-settlement.ts', [bound]],
+    ['purchase-snapshot.ts', [bound]],
+    [
+      'reward.service.ts',
+      [
+        bound,
+        bound,
+        bound,
+        bound,
+        bound,
+        /^platform-wide: creates the reward balance /,
+        bound,
+        bound,
+        bound,
+        /^platform-wide: obtains the database clock /,
+      ],
+    ],
+  ])('matches only live calls and their reviewed scopes in %s', (name, decisions) => {
+    const file = reward + name;
+    const actual = sites(readFileSync(join(root, file), 'utf8'), file);
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(actual.map(key));
+    expect(reviewed).toHaveLength(decisions.length);
+    decisions.forEach((decision, index) => {
+      const row = reviewed[index]!;
+      if (typeof decision === 'string') expect(row.decision).toBe(decision);
+      else expect(row.decision).toMatch(decision);
+    });
+    expect(unclassified(actual, reviewed)).toEqual([]);
+  });
+
+  it.each<[string, string, string]>([
+    ['participation.service.ts', 'subject_user_id = ${userId}', 'TRUE'],
+    [
+      'purchase-reservation.repository.ts',
+      'ON CONFLICT (organization_id, trigger_event',
+      'ON CONFLICT (trigger_event',
+    ],
+    ['purchase-reservation.repository.ts', 'SELECT ${organizationId},', 'SELECT ${userId},'],
+    ['purchase-reservation.ts', 'VALUES (${organizationId},', 'VALUES (${userId},'],
+    ['purchase-reservation.ts', 'AND s.organization_id = ${tenant}', ''],
+    ['purchase-reservation.ts', 'FOR UPDATE OF t, s', ''],
+    ['purchase-reservation.ts', 'AND user_id = ${userId}', ''],
+    ['purchase-reversal.ts', 'AND g.user_id = ${userId}', ''],
+    ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
+    ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
+    ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
+    [
+      'reward.service.ts',
+      'AND (organization_id = ${organizationId} OR organization_id IS NULL)',
+      '',
+    ],
+  ])('rejects changing %s at %s', (name, guard, replacement) => {
+    const file = reward + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const mutated = source.replace(guard, replacement);
+    expect(mutated).not.toBe(source);
+    expect(unclassified(sites(mutated, file), inventory)).toHaveLength(1);
+  });
+
+  // Call hashes stop at interpolations. Pin the reviewed SQL builders and local
+  // fragments separately so changing a join or binding also requires review.
+  it.each<[string, Record<string, string>]>([
+    [
+      'purchase-reversal.ts',
+      {
+        'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
+        appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
+        hasPendingSibling: '4ba16b8f55f938a7f4164904c1cf3e3107b918b2937ceb9c39169a0cf6fad6ea',
+        settledOrApplied: '191cbefff57dd5a886d55278c6c6349940adc650577b9bad8eed8ff338afe908',
+        'purchaseEvaluation()': '2ab79b674c00d88dd398e941c63fc739dc1fcecc1b30630abf13ab30d097e76e',
+        'frozenRule()': 'e3e962d93fd00fe3fcb3752a24a4f4982f38348fa56b9aff736391db6c0bf9ca',
+        'purchaseGrant()': '1d29a40ea72d6c34e22ca6e78c9a829447ac0627f92fd94343dfc41e98a8ceae',
+        'purchaseGrantRule()': '64b8332df95bcea4839e6b6d15333b5e29da21b27e5b81380bbbb508f4b0c8eb',
+        'hasPostedPurchaseGrant()':
+          'cced23ca962f80e56e5aa583d713cb942dea8550165829b2d0418b8105585922',
+        'grantOutsideFrozenSet()':
+          '5dc02797d09338519868ef9b675eb3843e0378f6b09ac046f6b9711f3e6eb092',
+        reservationDetailKey: 'ae5bbfa34cb770ae9bb49325a7983bd695b8dca574508c39cad0be7b5115de00',
+        'verifiedFrozenRulePurchases()':
+          'a52849ad58af7bbb19b2f7c05d9398d5495d9bc548b6d13c7bda576940a66fb5',
+        'frozenRuleIssue()': '6064464cd29272b3cd96e0d07958073148f1d0f0b852eda29158dc58c9757357',
+        'verifiedPurchases()': '1d1b37a458422b6e5795a7aebca6895581dc51148c9e0ed00fb840bb7bd2e707',
+      },
+    ],
+    [
+      'purchase-reversal-impact.ts',
+      {
+        purchases: 'c7d32bebdab3bd4e399a6eb861a66d1d6fd433a04dc4a672498d9834f33fde6b',
+      },
+    ],
+    [
+      'reward.service.ts',
+      {
+        frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
+        'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
+        'outstandingEvaluations()':
+          'ba3a93cf35bf98e1b34708ff9005ebb4c3be43e25eb1853c90d83cce46a78cf6',
+        posted: '5d07cb104b32f2f5b9b45ecf8243a4763305d2b3e329a9d93aa86689602b9359',
+        'purchaseDiscrepancy()': '1ceee4c52b8f33deeeeb5476f7e25414be65a42fa914595221482fc64d904511',
+        'purchaseScope()': '1bef223237b5d1277c2b3a6ac0114cb8274194356486ae6076e3559470b8d0f8',
+      },
+    ],
+  ])('keeps the reviewed SQL fragments in %s', (name, reviewed) => {
+    const file = reward + name;
+    const parsed = ts.createSourceFile(
+      file,
+      readFileSync(join(root, file), 'utf8'),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const actual: Record<string, string> = {};
+    function visit(node: ts.Node): void {
+      if ((ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) && node.name) {
+        const label = node.name.getText(parsed) + (ts.isFunctionDeclaration(node) ? '()' : '');
+        if (Object.hasOwn(reviewed, label)) {
+          expect(actual).not.toHaveProperty(label);
+          actual[label] = createHash('sha256').update(node.getText(parsed)).digest('hex');
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(parsed);
+    expect(actual).toEqual(reviewed);
+  });
+});
 describe('ADR-070 approver inbox', () => {
   const file = 'services/procurement-service/src/purchase-order/approver-inbox.ts';
   const source = readFileSync(join(root, file), 'utf8');
