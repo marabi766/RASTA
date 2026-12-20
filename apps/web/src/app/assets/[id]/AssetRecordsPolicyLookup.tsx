@@ -7,7 +7,6 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useEffectEvent,
   useRef,
   useState,
   useSyncExternalStore,
@@ -329,16 +328,76 @@ interface Interval {
   readonly until: number;
 }
 
-function missingPeriods(day: Interval, periods: readonly Interval[]): Interval[] {
+function missingPeriods(range: Interval, periods: readonly Interval[]): Interval[] {
   const gaps: Interval[] = [];
-  let cursor = day.from;
-  // Periods are clipped to the day. Nested or touching records cannot reopen a gap.
+  let cursor = range.from;
+  // Periods are clipped to the range. Nested or touching records cannot reopen a gap.
   for (const { from, until } of [...periods].sort((a, b) => a.from - b.from)) {
     if (cursor < from) gaps.push({ from: cursor, until: from });
     cursor = Math.max(cursor, until);
   }
-  if (cursor < day.until) gaps.push({ from: cursor, until: day.until });
+  if (cursor < range.until) gaps.push({ from: cursor, until: range.until });
   return gaps;
+}
+
+// Each endpoint is a Tehran calendar boundary. Historical days can be shorter or longer than 24h.
+function tehranMidnight(day: string, offset: 0 | 1): number {
+  const date = new Date(day);
+  return new TZDate(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate() + offset,
+    0,
+    0,
+    0,
+    DISPLAY_TIME_ZONE,
+  ).getTime();
+}
+
+function HistoryDateField({
+  label,
+  error,
+  reset,
+  focusOnReset = false,
+  onDay,
+}: {
+  label: string;
+  error: string | undefined;
+  reset: number;
+  focusOnReset?: boolean;
+  onDay: (value: string | null) => void;
+}): ReactNode {
+  const field = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const canonical = field.current?.querySelector<HTMLInputElement>('input[type="hidden"]');
+    if (!canonical) return;
+    if (reset && focusOnReset)
+      field.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
+    // Calendar selection updates the canonical value without a text change event.
+    const observer = new MutationObserver(() => {
+      if (canonical.value) onDay(canonical.value);
+    });
+    observer.observe(canonical, { attributeFilter: ['value'] });
+    return () => observer.disconnect();
+  }, [reset, focusOnReset, onDay]);
+
+  return (
+    <div ref={field} className="min-w-0">
+      <Field label={label} error={error}>
+        {(control) => (
+          <JalaliDateInput
+            key={reset}
+            {...control}
+            type="date"
+            className={controlClassName}
+            onChange={({ currentTarget: { value } }) =>
+              onDay(value.trim() ? canonicalDateInput(value, false) : '')
+            }
+          />
+        )}
+      </Field>
+    </div>
+  );
 }
 
 function HistoryByDate({
@@ -348,91 +407,81 @@ function HistoryByDate({
   history: readonly PolicyItem[];
   onReveal: (anchor: string | undefined) => void;
 }): ReactNode {
-  const field = useRef<HTMLDivElement>(null);
   const [reset, setReset] = useState(0);
-  const [day, setDay] = useState<string | null>('');
+  const [first, setFirst] = useState<string | null>('');
+  const [last, setLast] = useState<string | null>('');
   const [coverage, setCoverage] = useState('');
-  const applyCalendarDay = useEffectEvent((value: string): void => {
-    if (value && value !== day) setDay(value);
-  });
-
-  useEffect(() => {
-    const canonical = field.current?.querySelector<HTMLInputElement>('input[type="hidden"]');
-    if (!canonical) return;
-    if (reset) field.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
-    // Calendar selection updates the canonical value without a text change event.
-    const observer = new MutationObserver(() => applyCalendarDay(canonical.value));
-    observer.observe(canonical, { attributeFilter: ['value'] });
-    return () => observer.disconnect();
-  }, [reset]);
-
-  // Construct both local midnights independently, including days with offset changes.
-  const midnight = (offset: number): number => {
-    if (!day) return NaN;
-    const date = new Date(day);
-    return new TZDate(
-      date.getUTCFullYear(),
-      date.getUTCMonth(),
-      date.getUTCDate() + offset,
-      0,
-      0,
-      0,
-      DISPLAY_TIME_ZONE,
-    ).getTime();
-  };
-  const start = midnight(0);
-  const end = midnight(1);
-  const matches = day
+  // A blank end preserves single-day lookup. An invalid edit must never fall back to one day.
+  const finalDay = last === '' ? first : last;
+  const reversed = Boolean(first && finalDay && finalDay < first);
+  const range =
+    first && finalDay && !reversed
+      ? { from: tehranMidnight(first, 0), until: tehranMidnight(finalDay, 1) }
+      : null;
+  const singleDay = first === finalDay;
+  const matches = range
     ? history.flatMap((policy) => {
         if (coverage && policy.coverage !== coverage) return [];
-        const from = Math.max(start, Date.parse(policy.validFrom));
-        const until = Math.min(end, Date.parse(policy.validTo));
+        const from = Math.max(range.from, Date.parse(policy.validFrom));
+        const until = Math.min(range.until, Date.parse(policy.validTo));
         return from < until ? [{ policy, from, until }] : [];
       })
     : [];
-  const gaps = day && coverage ? missingPeriods({ from: start, until: end }, matches) : null;
+  const gaps = range && coverage ? missingPeriods(range, matches) : null;
+  const invalidDate = 'تاریخ شمسی معتبر وارد کنید.';
   return (
     <fieldset
       dir="rtl"
       className="min-w-0 space-y-3 rounded-lg border border-border p-3 text-sm text-content"
     >
       <legend className="px-1 font-medium">جست‌وجو در سوابق بیمه بر اساس تاریخ</legend>
-      <div className="flex flex-wrap items-start gap-2">
-        <div ref={field} className="min-w-0 flex-1">
-          <Field
-            label="تاریخ شمسی به وقت تهران"
-            hint="دوره‌های قابل مشاهده در این روز مستقل از فیلترهای فهرست بررسی می‌شوند. برای دیدن فاصله‌های زمانی، پس از ورود تاریخ نوع پوشش را انتخاب کنید."
-            error={day === null ? 'تاریخ شمسی معتبر وارد کنید.' : undefined}
-          >
-            {(control) => (
-              <JalaliDateInput
-                key={reset}
-                {...control}
-                type="date"
-                className={controlClassName}
-                onChange={({ currentTarget: { value } }) =>
-                  setDay(value.trim() ? canonicalDateInput(value, false) : '')
-                }
-              />
-            )}
-          </Field>
-        </div>
-        {day !== '' && (
-          <Button
-            type="button"
-            tone="secondary"
-            onClick={() => {
-              setDay('');
-              setCoverage('');
-              setReset((value) => value + 1);
-            }}
-          >
-            پاک کردن تاریخ
-          </Button>
-        )}
+      <p className="text-content-muted">
+        برای بررسی یک روز، فقط تاریخ آغاز را وارد کنید. بازه شامل روز پایان هم می‌شود. برای دیدن
+        فاصله‌های زمانی در سوابق، نوع پوشش را انتخاب کنید.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <HistoryDateField
+          label="تاریخ آغاز شمسی به وقت تهران"
+          error={
+            first === null
+              ? invalidDate
+              : first === '' && last
+                ? 'تاریخ آغاز را وارد کنید.'
+                : undefined
+          }
+          reset={reset}
+          focusOnReset
+          onDay={setFirst}
+        />
+        <HistoryDateField
+          label="تاریخ پایان شمسی به وقت تهران (اختیاری)"
+          error={
+            last === null
+              ? invalidDate
+              : reversed
+                ? 'تاریخ پایان نباید پیش از تاریخ آغاز باشد.'
+                : undefined
+          }
+          reset={reset}
+          onDay={setLast}
+        />
       </div>
-      {day && (
-        <Field label="نوع پوشش در روز انتخابی">
+      {(first !== '' || last !== '') && (
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => {
+            setFirst('');
+            setLast('');
+            setCoverage('');
+            setReset((value) => value + 1);
+          }}
+        >
+          پاک کردن تاریخ
+        </Button>
+      )}
+      {range && (
+        <Field label="نوع پوشش در بازهٔ انتخابی">
           {(control) => (
             <select
               {...control}
@@ -453,15 +502,20 @@ function HistoryByDate({
         </Field>
       )}
       <p aria-live="polite">
-        {day &&
-          (matches.length
-            ? `برای ${formatJalaliDateLong(start)}، ${fa(matches.length)} دوره در سوابق قابل مشاهده پیدا شد.`
-            : `برای ${formatJalaliDateLong(start)} دوره‌ای در سوابق قابل مشاهده پیدا نشد.`)}
+        {range && (
+          <>
+            {singleDay ? 'برای' : 'از'} {formatJalaliDateLong(range.from)}
+            {!singleDay && ` تا ${formatJalaliDateLong(range.until - 1)}`}
+            {matches.length
+              ? `، ${fa(matches.length)} دوره در سوابق قابل مشاهده پیدا شد.`
+              : ' دوره‌ای در سوابق قابل مشاهده پیدا نشد.'}
+          </>
+        )}
       </p>
-      {day && (
+      {range && (
         <p className="text-content-muted">
-          این جست‌وجو فقط بر اساس تاریخ‌های ثبت‌شده است و پوشش بیمه یا استعلام زنده از بیمه‌گر را
-          تأیید نمی‌کند.
+          فیلترهای فهرست در این جست‌وجو اثری ندارند. این جست‌وجو فقط بر اساس تاریخ‌های ثبت‌شده است و
+          پوشش بیمه یا استعلام زنده از بیمه‌گر را تأیید نمی‌کند.
         </p>
       )}
       {gaps && (
@@ -482,7 +536,10 @@ function HistoryByDate({
               </ul>
             </>
           ) : (
-            <p>در سوابق قابل مشاهدهٔ {policyCoverageLabel(coverage)} برای این روز فاصله‌ای نیست.</p>
+            <p>
+              در سوابق قابل مشاهدهٔ {policyCoverageLabel(coverage)} برای این{' '}
+              {singleDay ? 'روز' : 'بازه'} فاصله‌ای نیست.
+            </p>
           )}
         </section>
       )}
