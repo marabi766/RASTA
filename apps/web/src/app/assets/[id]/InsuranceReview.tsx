@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState, useId, useState, type ReactElement } from 'react';
+import { useActionState, useId, useReducer, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
@@ -188,15 +188,24 @@ type ReviewProps = {
   requireSelection: boolean;
 };
 
+type Selection = { picked: keyof Labels | undefined; revision: number };
+
 export function InsuranceReview(props: ReviewProps): ReactElement {
-  const [picked, select] = useState<keyof Labels>();
-  // Discard the action result on every switch, even when returning to the original offer.
-  return <OfferReview key={picked} {...props} picked={picked} select={select} />;
+  // Remount the action even when discarding a default offer with no explicit selection.
+  const [selection, select] = useReducer(
+    ({ revision }: Selection, picked: Selection['picked']): Selection => ({
+      picked,
+      revision: revision + 1,
+    }),
+    { picked: undefined, revision: 0 },
+  );
+  return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
 }
 
-// Keep arrow-key navigation on the chosen radio across the remount. Skip the initial default.
-function focusPickedRadio(input: HTMLInputElement | null): void {
-  input?.focus({ preventScroll: true });
+// Restore focus after a switch or discard. Direct offers have a review button instead of a radio.
+function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): void {
+  const target = control instanceof HTMLFormElement ? control.querySelector('button') : control;
+  target?.focus({ preventScroll: true });
 }
 
 function OfferReview({
@@ -204,11 +213,12 @@ function OfferReview({
   samples,
   requireSelection,
   picked,
+  revision,
   select,
-}: ReviewProps & {
-  picked: keyof Labels | undefined;
-  select: (id: keyof Labels) => void;
-}): ReactElement {
+}: ReviewProps &
+  Selection & {
+    select: (id: Selection['picked']) => void;
+  }): ReactElement {
   const [state, action, pending] = useActionState(
     submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
     { kind: 'IDLE' },
@@ -221,6 +231,8 @@ function OfferReview({
   );
   const selected = picked ?? (requireSelection ? undefined : choices[0]);
   const chooseOffer = renewal || requireSelection;
+  const showRadios = chooseOffer && (choices.length > 1 || requireSelection);
+  const focusOffer = revision > 0 ? (picked ?? choices[0]) : undefined;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   const simulated =
     state.kind === 'SIMULATED' &&
@@ -245,7 +257,7 @@ function OfferReview({
       </p>
       {chooseOffer && !message ? (
         <>
-          {(choices.length > 1 || requireSelection) && (
+          {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
               <legend className="mb-2 text-sm">
                 {renewal ? 'پیشنهاد تمدید را انتخاب کنید' : 'پیشنهاد بیمه را انتخاب کنید'}
@@ -257,7 +269,7 @@ function OfferReview({
                     type="radio"
                     name={groupId}
                     aria-label={samples[id]}
-                    ref={picked === id ? focusPickedRadio : null}
+                    ref={focusOffer === id ? focusOfferControl : null}
                     checked={selected === id}
                     onChange={() => select(id)}
                   />
@@ -274,7 +286,11 @@ function OfferReview({
       <div className="grid gap-3 sm:grid-cols-2">
         {choices.map((id) =>
           !message && !simulated && (!chooseOffer || id === selected) ? (
-            <form key={id} action={action}>
+            <form
+              key={id}
+              action={action}
+              ref={!showRadios && focusOffer === id ? focusOfferControl : null}
+            >
               <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
               <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
               <Button type="submit" className="w-full" disabled={pending}>
@@ -342,6 +358,16 @@ function OfferReview({
                     : 'تأیید شبیه‌سازی پیشنهاد'}
             </Button>
           </form>
+        )}
+        {!pending && reviewed && (
+          <Button
+            type="button"
+            tone="secondary"
+            className="mt-2 w-full"
+            onClick={() => select(undefined)}
+          >
+            کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد
+          </Button>
         )}
       </div>
     </div>
