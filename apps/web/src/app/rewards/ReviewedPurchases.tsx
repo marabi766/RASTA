@@ -1,10 +1,12 @@
 'use client';
 
 import { useState } from 'react';
+import { ContextField } from '@/app/ContextField';
 import { Button } from '@/ui';
 
 export function ReviewedPurchases({
   heading,
+  context,
   refreshFields,
   pageSummary,
   options,
@@ -12,6 +14,7 @@ export function ReviewedPurchases({
   children,
 }: {
   heading: React.ReactNode;
+  context: string;
   refreshFields: React.ReactNode;
   pageSummary: string;
   options: { label: string; indices: number[]; summary: string }[];
@@ -32,6 +35,7 @@ export function ReviewedPurchases({
             action="/rewards#recent-grants"
             className="flex flex-wrap items-center gap-2"
           >
+            <ContextField context={context} />
             {refreshFields}
             <Button type="submit" tone="secondary" className="min-h-11">
               بررسی دوبارهٔ همین خریدها
