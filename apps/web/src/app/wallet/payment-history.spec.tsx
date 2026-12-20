@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
-import { formatMoney } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchPaymentIntent, fetchPaymentIntents } from '@/server/payment-intents';
@@ -213,7 +213,14 @@ it.each(['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN'])(
     detailResponse = () => Response.json(items[0]);
     expect(await fetchPaymentIntent(session('ORG-A', [role]), wallet, payment.id)).toEqual({
       kind: 'OK',
-      data: { id: payment.id, amountMinor: payment.amountMinor, createdAt, progress: 'FAILED' },
+      data: {
+        id: payment.id,
+        amountMinor: payment.amountMinor,
+        createdAt,
+        progress: 'FAILED',
+        capturedAt: null,
+        refundedAt: null,
+      },
     });
     expect(await fetchPaymentIntents(session('ORG-A', [role]), wallet)).toEqual({
       kind: 'OK',
@@ -275,6 +282,17 @@ it.each([
 
 const pending = { ...payment, status: 'CREATED', capturedAt: null, transactionId: null };
 const refund = { ...payment, failureReason: 'REFUND_UNKNOWN' };
+const awaitingReversal = {
+  ...payment,
+  capturedAt: '2026-10-10T13:00:00.000+03:30',
+  failureReason: 'REFUNDED_NOT_REVERSED',
+};
+const reconciled = {
+  ...awaitingReversal,
+  status: 'REFUNDED',
+  failureReason: null,
+  refundedAt: '2026-10-10T10:00:00.000Z',
+};
 const filteredSearch = '?limit=11&unresolved=true';
 const refundSearch = '?limit=11&pendingRefund=true';
 
@@ -283,6 +301,51 @@ function detailReads(): string[] {
     .filter(({ url }) => url.pathname.startsWith('/v1/payment-intents/'))
     .map(({ url }) => url.pathname + url.search);
 }
+
+it('reopens the same payment after fixture reconciliation removes it from pending refunds', async () => {
+  const query = { ctx: pageContext(session()), pendingRefund: 'true', paymentId: payment.id };
+  const capture = `زمان افزایش موجودی ${formatJalaliDateTime(awaitingReversal.capturedAt)}`;
+  items = [awaitingReversal];
+  detailResponse = () => Response.json(awaitingReversal);
+  const before = await render(query);
+  expect(before).toContain('در انتظار ثبت سند برگشت در دفتر کل');
+  expect(before).toContain(capture);
+  expect(before).not.toMatch(/زمان تکمیل بازپرداخت|بازپرداخت تکمیل شد/);
+
+  items = [];
+  detailResponse = () => Response.json(reconciled);
+  const after = await render(query);
+  expect(after).toContain(capture);
+  expect(after).toContain('بازپرداخت تکمیل شد');
+  expect(after).toContain(`زمان تکمیل بازپرداخت ${formatJalaliDateTime(reconciled.refundedAt)}`);
+  expect(after).not.toContain('در انتظار ثبت سند برگشت');
+  for (const html of [before, after]) {
+    expect(html).toContain(formatMoney(payment.amountMinor));
+    expect(html).not.toMatch(/REFUNDED|private-reference|TXN-A|method="post"/i);
+  }
+  expect(historySearches()).toEqual([refundSearch, refundSearch]);
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expectReadOnlyRequests();
+});
+
+it.each([
+  { ...payment, capturedAt: '2026-10-10T12:29:59.999+03:30' },
+  { ...reconciled, refundedAt: '2026-10-10T09:29:59.999Z' },
+  { ...reconciled, capturedAt: '2026-10-10T10:00:00.0001Z' },
+  { ...reconciled, refundedAt: 'PRIVATE_TIMESTAMP' },
+  { ...reconciled, failedAt: createdAt },
+  { ...awaitingReversal, refundedAt: reconciled.refundedAt },
+  { ...reconciled, failureReason: 'PRIVATE_CODE' },
+])('withholds inconsistent payment timestamps and failure text %#', async (invalid) => {
+  items = [];
+  detailResponse = () => Response.json(invalid);
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+  expect(html).not.toMatch(/زمان افزایش موجودی|زمان تکمیل بازپرداخت|بازپرداخت تکمیل شد|PRIVATE_/);
+  expect(html).not.toContain(formatMoney(payment.amountMinor));
+  items = [invalid];
+  expect(await fetchPaymentIntents(session(), wallet)).toMatchObject({ kind: 'MALFORMED' });
+});
 
 it('reopens a pending payment and refreshes its outcome after it leaves the filtered page', async () => {
   const ctx = pageContext(session());
@@ -305,6 +368,7 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   const selected = { ...query, paymentId: payment.id };
   const opened = await render(selected);
   expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(opened).not.toMatch(/زمان افزایش موجودی|زمان تکمیل بازپرداخت/);
   expect(opened).not.toMatch(/موجودی افزایش یافت|CAPTURED_|private-reference|method="post"/i);
   expect(opened).toContain(`href="${list}&amp;ctx=${ctx}#payment-history"`);
   const refresh = Object.fromEntries(
@@ -315,6 +379,8 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   detailResponse = () => Response.json(payment);
   const outcome = await render(refresh);
   expect(outcome).toContain('موجودی افزایش یافت');
+  expect(outcome).toContain(`زمان افزایش موجودی ${formatJalaliDateTime(payment.capturedAt)}`);
+  expect(outcome).not.toContain('زمان تکمیل بازپرداخت');
   expect(outcome).toContain(formatMoney(payment.amountMinor));
   expect(outcome).not.toMatch(/private-reference|TXN-A|method="post"/i);
   expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
@@ -336,10 +402,13 @@ it('retains the selection through unavailable history and detail reads without r
     expect(html).toContain('name="paymentId" value="PAY-A"');
     expect(html).toContain('name="paymentCursor" value="PAY-OLD"');
     expect(html).not.toMatch(/PRIVATE_CODE|موجودی افزایش یافت|method="post"/i);
+    expect(html).not.toMatch(/زمان افزایش موجودی|زمان تکمیل بازپرداخت/);
   }
   detailResponse = () => Response.json(refund);
   const retry = await render(query);
   expect(retry).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+  expect(retry).toContain('زمان افزایش موجودی');
+  expect(retry).not.toContain('زمان تکمیل بازپرداخت');
   expect(retry).not.toMatch(/موجودی افزایش یافت|بازپرداخت تکمیل شد|REFUND_UNKNOWN/);
   expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
   expectReadOnlyRequests();
@@ -368,10 +437,14 @@ it.each([
 
 it.each([401, 403, 404])('withholds denied or missing payment detail (%i)', async (status) => {
   items = [];
-  detailResponse = () => Response.json(payment, { status });
+  detailResponse = () =>
+    Response.json({ ...reconciled, failureReason: 'PRIVATE_CODE' }, { status });
   const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
   expect(html).toContain('اطلاعات این پرداخت در دسترس نیست');
   expect(html).not.toMatch(/PAY-A|private-reference|موجودی افزایش یافت/);
+  expect(html).not.toMatch(
+    /PRIVATE_CODE|زمان افزایش موجودی|زمان تکمیل بازپرداخت|بازپرداخت تکمیل شد/,
+  );
   expect(html).not.toContain(formatMoney(payment.amountMinor));
 });
 
