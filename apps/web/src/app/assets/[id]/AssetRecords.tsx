@@ -37,7 +37,7 @@ import {
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
 import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
-import { InsuranceReview, RenewalLink } from './InsuranceReview';
+import { InsuranceReview, RenewalLink, RenewalReceipt } from './InsuranceReview';
 
 /**
  * The machine's insurance policies and technical inspections on `/assets/[id]`
@@ -339,7 +339,7 @@ function PolicyList({
   now,
   quoteLinks,
   showRenewalDetails,
-  resumePending,
+  recovery,
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
@@ -347,7 +347,7 @@ function PolicyList({
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
   showRenewalDetails: boolean;
-  resumePending: boolean;
+  recovery: { assetId: string; csrfToken: string } | undefined;
   rejectedRenewalId: string | undefined;
 }): ReactNode {
   if (policies.length === 0) {
@@ -364,8 +364,7 @@ function PolicyList({
     policy,
     mismatch: policy.verification?.result === 'MISMATCH',
     unavailable: policy.verification?.result === 'UNAVAILABLE',
-    link:
-      policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now, resumePending),
+    link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now, !!recovery),
   }));
   // Keep history intact. DOM order in the ready view also sets keyboard and reading order.
   const ready = rows
@@ -481,6 +480,15 @@ function PolicyList({
             ) : null}
           </dl>
           {simulationLink}
+          {view === 'history' && link && recovery && policy.renewalRecoveryKey && (
+            <RenewalReceipt
+              key={policy.renewalRecoveryKey}
+              recoveryKey={policy.renewalRecoveryKey}
+              review={{ ...recovery, renewalPolicyId: policy.id }}
+              policyNumber={policy.policyNumber}
+              samples={samples}
+            />
+          )}
         </li>
       );
       return {
@@ -847,10 +855,10 @@ export function AssetRecords({
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
-              resumePending={
-                renewal === undefined &&
-                !!review?.recoveryKey &&
-                (validComparison || !!recoveryOnly)
+              recovery={
+                renewal === undefined && review?.recoveryKey && (validComparison || recoveryOnly)
+                  ? { assetId: review.assetId, csrfToken: review.csrfToken }
+                  : undefined
               }
               rejectedRenewalId={rejectedRenewalId}
             />

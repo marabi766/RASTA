@@ -2381,6 +2381,157 @@ describe('fixture comparison', () => {
     }
   });
 
+  describe('saved renewal receipts in policy history', () => {
+    const first = { ...renewal, renewalRecoveryKey: 'scope-a' };
+    const second = {
+      ...renewal,
+      id: 'INS_01J00000000000000000000001',
+      policyNumber: 'POL-1405-78',
+      renewalRecoveryKey: 'scope-b',
+    };
+    const review = {
+      assetId: quoteLinks.assetId,
+      csrfToken: 'csrf',
+      tokens: {},
+      renewalPolicyId: null,
+      recoveryKey: 'new-sale',
+    };
+    const home = {
+      ...renewalProps,
+      renewal: undefined,
+      policies: ok([first, second]),
+      quotes: { ...ok(comparison), review },
+    };
+    const action = jest.mocked(submitInsuranceReview);
+    const slot = 'rasta:insurance:scope-a';
+    const saved = slot + ':receipt';
+    const otherSaved = 'rasta:insurance:scope-b:receipt';
+    const receipt = /نمایش رسید شبیه‌سازی تمدید/;
+    const row = (item: InsurancePolicySummary) =>
+      within(
+        screen
+          .getByTestId('policy-list')
+          .querySelector<HTMLElement>(`[data-policy-number="${item.policyNumber}"]`)!,
+      );
+    const open = (item: InsurancePolicySummary) =>
+      fireEvent.click(row(item).getByRole('button', { name: receipt }));
+
+    beforeEach(() => {
+      action.mockReset();
+      sessionStorage.setItem(saved, 'opaque-a');
+      sessionStorage.setItem(otherSaved, 'opaque-b');
+    });
+    afterEach(() => {
+      sessionStorage.clear();
+      action.mockReset();
+    });
+
+    it('reopens each policy after reload with only its verified fixture terms and status field', async () => {
+      action
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' })
+        .mockResolvedValueOnce({
+          kind: 'SIMULATED',
+          sample: 'sampleB',
+          window: bothAvailable.window,
+          offer: bothAvailable.offers.sampleB,
+        })
+        .mockResolvedValueOnce({
+          kind: 'SIMULATED',
+          sample: 'sampleA',
+          window: comparison.window,
+          offer: comparison.offers.sampleA,
+        });
+      render(<AssetRecords {...home} />).unmount();
+      const page = render(<AssetRecords {...home} />);
+      expect(screen.getAllByRole('button', { name: receipt })).toHaveLength(2);
+      expect(action).not.toHaveBeenCalled();
+      expect(page.container.innerHTML).not.toContain('opaque-');
+      open(second);
+      expect(await row(second).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+      open(second);
+      expect(await row(second).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ ب')).toBeVisible();
+      expect(row(first).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      open(first);
+      expect(await row(first).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ الف')).toBeVisible();
+      for (const [item, offer] of [
+        [first, comparison.offers.sampleA],
+        [second, bothAvailable.offers.sampleB],
+      ] as const) {
+        expect(
+          row(item).getByText(`حق بیمهٔ نمونه ${formatMoney(offer.premiumMinor)}`),
+        ).toBeVisible();
+        expect(
+          row(item).getByText(`فرانشیز نمونه ${formatMoney(offer.deductibleMinor)}`),
+        ).toBeVisible();
+        expect(
+          row(item).getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+        ).toBeVisible();
+        expect(row(item).queryByRole('button', { name: /تأیید شبیه‌سازی/ })).toBeNull();
+      }
+      expect(
+        action.mock.calls.map(([asset, id, previous, form]) => [
+          asset,
+          id,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        [second, second, first].map((item) => [
+          review.assetId,
+          item.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, item === first ? 'opaque-a' : 'opaque-b'],
+        ]),
+      );
+      page.rerender(
+        <AssetRecords
+          {...home}
+          quotes={{ ...ok(comparison), review: { ...review, assetId: 'other' } }}
+        />,
+      );
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(screen.queryByRole('button', { name: receipt })).toBeNull();
+    });
+
+    it('gives pending recovery precedence and skips ineligible policies', () => {
+      sessionStorage.setItem(slot, 'pending');
+      const page = render(<AssetRecords {...home} />);
+      expect(row(first).getByRole('link', { name: /پیگیری وضعیت/ })).toBeVisible();
+      expect(row(first).queryByRole('button', { name: receipt })).toBeNull();
+      expect(row(second).getByRole('button', { name: receipt })).toBeVisible();
+      page.rerender(
+        <AssetRecords {...home} policies={ok([first, { ...second, renewalEligible: false }])} />,
+      );
+      expect(screen.queryByRole('button', { name: receipt })).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+    });
+
+    it.each(['tampered', 'opaque-b'])(
+      'discards only the rejected reference %s',
+      async (reference) => {
+        sessionStorage.setItem(saved, reference);
+        action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+        const page = render(<AssetRecords {...home} />);
+        open(first);
+        expect(await row(first).findByText(/رسید در دسترس نیست/)).toBeVisible();
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(action.mock.calls[0]?.[1]).toBe(first.id);
+        expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, reference],
+        ]);
+        expect(sessionStorage.getItem(saved)).toBeNull();
+        expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+        expect(page.container.innerHTML).not.toContain(reference);
+        expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+        expect(row(second).getByRole('button', { name: receipt })).toBeVisible();
+      },
+    );
+  });
+
   it('resumes a lost renewal acknowledgement from its default dossier by status only', async () => {
     const asset = 'AST_01J00000000000000000000000';
     const otherAsset = 'AST_01J00000000000000000000001';
@@ -2485,6 +2636,8 @@ describe('fixture comparison', () => {
       pinned.unmount();
       render(<AssetRecords {...home} />);
       expect(screen.queryByRole('link', { name: resume })).toBeNull();
+      expect(screen.getByRole('button', { name: /نمایش رسید شبیه‌سازی تمدید/ })).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(3);
     } finally {
       jest.useRealTimers();
       sessionStorage.clear();

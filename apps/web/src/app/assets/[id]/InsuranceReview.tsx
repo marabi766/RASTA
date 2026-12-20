@@ -299,8 +299,10 @@ export function RenewalLink({
   );
 }
 
+type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
+
 async function reopenReceipt(
-  review: InsuranceReviewForm,
+  review: ReceiptScope,
   slot: string,
   reference: string,
 ): Promise<LocalState> {
@@ -333,6 +335,97 @@ async function reopenReceipt(
     // A surviving reference still requires server verification.
   }
   return { kind: 'RECEIPT_UNAVAILABLE' };
+}
+
+const RECEIPT_RETRY_MESSAGE = 'تأیید رسید فعلاً ممکن نیست. کمی بعد دوباره بررسی کنید.';
+const RECEIPT_UNAVAILABLE_MESSAGE = 'رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است.';
+
+function OfferTerms({
+  state,
+  samples,
+  renewal,
+}: {
+  state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
+  samples: Labels;
+  renewal: boolean;
+}): ReactElement {
+  const simulated = state.kind === 'SIMULATED';
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
+      <h4 className="font-bold">
+        {simulated ? 'رسید شبیه‌سازی' : 'شرایط آزمایشی'} {samples[state.sample]}
+      </h4>
+      {simulated && (
+        <Alert tone="info">
+          هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
+          {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
+        </Alert>
+      )}
+      <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
+      <p>
+        از <Identifier>{formatJalaliDateTime(state.window.validFrom)}</Identifier> تا{' '}
+        <Identifier>{formatJalaliDateTime(state.window.validTo)}</Identifier> به وقت تهران
+      </p>
+      <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
+      <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
+    </div>
+  );
+}
+
+export function RenewalReceipt({
+  review,
+  recoveryKey,
+  policyNumber,
+  samples,
+}: {
+  review: ReceiptScope & { renewalPolicyId: string };
+  recoveryKey: string;
+  policyNumber: string;
+  samples: Labels;
+}): ReactElement | null {
+  const slot = recoverySlot(recoveryKey);
+  function savedReference(): string | undefined {
+    const saved = restore(slot);
+    return saved.kind === 'SAVED_RECEIPT' ? saved.reference : undefined;
+  }
+  const reference = useSyncExternalStore(subscribeToPageShow, savedReference, () => undefined);
+  const [lookup, action, pending] = useActionState(async () => {
+    // A newer pending request takes precedence even if storage changed after render.
+    if (!reference || savedReference() !== reference) return null;
+    return { reference, result: await reopenReceipt(review, slot, reference) };
+  }, null);
+
+  if (
+    lookup?.result.kind === 'RECEIPT_UNAVAILABLE' &&
+    (!reference || lookup.reference === reference)
+  )
+    return <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>;
+  if (!reference) return null;
+  const result = lookup?.reference === reference ? lookup.result : undefined;
+  return (
+    <div dir="rtl" aria-live="polite" className="flex flex-col gap-2">
+      {result?.kind === 'SIMULATED' ? (
+        <OfferTerms state={result} samples={samples} renewal />
+      ) : (
+        <form action={action} className="flex flex-col items-start gap-2">
+          <Button
+            type="submit"
+            tone="secondary"
+            disabled={pending}
+            aria-label={`نمایش رسید شبیه‌سازی تمدید برای بیمه‌نامهٔ ${policyNumber}`}
+          >
+            {pending ? 'در حال بررسی رسید…' : 'نمایش رسید شبیه‌سازی تمدید'}
+          </Button>
+          {!pending && result?.kind === 'RECEIPT_RETRY' && (
+            <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
+          )}
+          {!pending && result?.kind === 'REFUSED' && (
+            <Alert tone="info">{reviewMessage(result)}</Alert>
+          )}
+        </form>
+      )}
+    </div>
+  );
 }
 
 async function submitWithRecovery(
@@ -473,7 +566,7 @@ function OfferReview({
       {canReopen && (
         <form action={action} className="flex flex-col gap-2">
           {state.kind === 'RECEIPT_RETRY' && !pending && (
-            <Alert tone="info">تأیید رسید فعلاً ممکن نیست. کمی بعد دوباره بررسی کنید.</Alert>
+            <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
           )}
           <Button type="submit" tone="secondary" disabled={pending}>
             نمایش آخرین رسید شبیه‌سازی در این زبانه
@@ -481,7 +574,7 @@ function OfferReview({
         </form>
       )}
       {state.kind === 'RECEIPT_UNAVAILABLE' && (
-        <Alert tone="info">رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است.</Alert>
+        <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>
       )}
       {!restored && choices.length > 0 && (
         <p className="text-sm text-content-muted">
@@ -571,24 +664,7 @@ function OfferReview({
             )}
           </div>
         ) : reviewed || simulated ? (
-          <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
-            <h4 className="font-bold">
-              {simulated ? 'رسید شبیه‌سازی' : 'شرایط آزمایشی'} {samples[state.sample]}
-            </h4>
-            {simulated && (
-              <Alert tone="info">
-                هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
-                {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
-              </Alert>
-            )}
-            <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
-            <p>
-              از <Identifier>{formatJalaliDateTime(state.window.validFrom)}</Identifier> تا{' '}
-              <Identifier>{formatJalaliDateTime(state.window.validTo)}</Identifier> به وقت تهران
-            </p>
-            <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
-            <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
-          </div>
+          <OfferTerms state={state} samples={samples} renewal={renewal} />
         ) : null}
         {!pending && confirmation && (
           <form action={action} className="mt-3 flex flex-col gap-2">
