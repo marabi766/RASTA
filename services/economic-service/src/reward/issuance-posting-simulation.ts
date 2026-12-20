@@ -1,0 +1,88 @@
+import { z } from 'zod';
+import { previewIssuancePoints } from './issuance-preview';
+
+type Dependencies = Parameters<typeof previewIssuancePoints>[1];
+type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
+type SimulationResult =
+  | { status: 'REFUSED'; reason: Extract<Preview, { eligible: false }>['reason'] }
+  | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number; frozenPoints: number };
+
+// Copy the terms used after the owner lookup. Preserve all remaining fields
+// for the preview's strict schemas, including any disallowed extra fields.
+const fixtureSchema = z.strictObject({
+  rule: z.looseObject({
+    kind: z.string(),
+    points: z.number(),
+    periodCap: z.number(),
+    periodType: z.string(),
+  }),
+  usage: z.looseObject({ usedPoints: z.number() }),
+});
+
+interface Period {
+  readonly opening: number;
+  readonly remaining: number;
+}
+
+interface Award {
+  readonly bucket: string;
+  readonly points: number;
+}
+
+const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
+const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
+
+/**
+ * One isolated fixture run. Usage is the opening snapshot, never a caller's
+ * running total. No persistence, events, credit or authority to post (ADR-033).
+ * The injected owner double must model the authenticated tenant lookup (ADR-061).
+ */
+export class IssuancePostingSimulation {
+  private readonly awards = new Map<string, Award>();
+  private readonly ruleTerms = new Map<string, string>();
+  private readonly periods = new Map<string, Period>();
+
+  constructor(private readonly owner: Pick<Dependencies, 'profile' | 'readIssuance'>) {}
+
+  async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
+    const terms = fixtureSchema.safeParse(fixture).data;
+    if (!terms) return exhausted;
+    const preview = await previewIssuancePoints(
+      input,
+      {
+        ...terms,
+        profile: this.owner.profile,
+        readIssuance: (tenant, issuance) => this.owner.readIssuance(tenant, issuance),
+      },
+      asOf,
+    );
+    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
+
+    // No await or external calls from the first state read through the award.
+    const { organizationId, issuanceId } = preview.replayIdentity;
+    const { ruleId, beneficiaryUserId, periodKey } = preview;
+    const issuanceKey = JSON.stringify([organizationId, issuanceId]);
+    const ruleKey = JSON.stringify([organizationId, ruleId]);
+    const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
+    const { kind, points, periodType, periodCap } = terms.rule;
+    const signature = JSON.stringify([kind, points, periodType, periodCap]);
+    const pinned = this.ruleTerms.get(ruleKey);
+    if (pinned !== undefined && pinned !== signature) return conflict;
+
+    const opening = terms.usage.usedPoints;
+    const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
+    if (period.opening !== opening) return conflict;
+    const prior = this.awards.get(issuanceKey);
+    if (prior) {
+      if (prior.bucket !== bucket) return conflict;
+      return { status: 'REPLAY', addedPoints: 0, frozenPoints: prior.points };
+    }
+
+    const frozenPoints = Math.min(preview.points, period.remaining);
+    if (frozenPoints <= 0) return exhausted;
+    this.ruleTerms.set(ruleKey, signature);
+    this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
+    this.awards.set(issuanceKey, { bucket, points: frozenPoints });
+    return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
+  }
+}
