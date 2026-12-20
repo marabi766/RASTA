@@ -391,6 +391,24 @@ function StockSection({
             <li>
               دارای رزرو: {formatQuantity(items.filter((item) => item.reservedQuantity > 0).length)}
             </li>
+            <li>
+              بدون موجودی فیزیکی:{' '}
+              {formatQuantity(
+                items.filter((item) => item.availableQuantity === 0 && item.onHandQuantity === 0)
+                  .length,
+              )}
+            </li>
+            <li>
+              تمام موجودی رزروشده:{' '}
+              {formatQuantity(
+                items.filter(
+                  (item) =>
+                    item.availableQuantity === 0 &&
+                    item.onHandQuantity > 0 &&
+                    item.reservedQuantity === item.onHandQuantity,
+                ).length,
+              )}
+            </li>
           </ul>
         </div>
       ) : null}
