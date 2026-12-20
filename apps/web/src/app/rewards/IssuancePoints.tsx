@@ -1,30 +1,40 @@
 import { groupDigits, toPersianDigits } from '@/lib/format';
 import type { IssuanceHistory } from '@/server/rewards';
 
-export function IssuancePoints({
-  values,
-}: {
-  values: IssuanceHistory['summary'] | IssuanceHistory['history'][number];
-}): React.JSX.Element {
-  const compensation = String(values.compensationPoints);
+export function IssuancePoints(
+  props:
+    | { values: IssuanceHistory['summary'] | IssuanceHistory['history'][number] }
+    | { originalPoints: number },
+): React.JSX.Element {
+  const original = 'values' in props ? props.values.originalPoints : props.originalPoints;
+  const compensation = 'values' in props ? String(props.values.compensationPoints) : null;
+  const unavailable = 'در دسترس نیست';
   return (
     <dl className="grid gap-3 tabular-nums sm:grid-cols-3">
       <div>
         <dt className="text-sm text-content-muted">امتیاز اولیه</dt>
-        <dd>{toPersianDigits(groupDigits(String(values.originalPoints)))}</dd>
+        <dd>{toPersianDigits(groupDigits(String(original)))}</dd>
       </div>
       <div>
         <dt className="text-sm text-content-muted">اصلاح بابت ابطال</dt>
         <dd>
-          <bdi dir="ltr">
-            {compensation === '0' ? '۰' : '−' + toPersianDigits(groupDigits(compensation.slice(1)))}
-          </bdi>
+          {compensation === null ? (
+            unavailable
+          ) : (
+            <bdi dir="ltr">
+              {compensation === '0'
+                ? '۰'
+                : '−' + toPersianDigits(groupDigits(compensation.slice(1)))}
+            </bdi>
+          )}
         </dd>
       </div>
       <div>
         <dt className="text-sm text-content-muted">امتیاز باقی‌مانده</dt>
         <dd className="font-bold">
-          {toPersianDigits(groupDigits(String(values.remainingPoints)))}
+          {'values' in props
+            ? toPersianDigits(groupDigits(String(props.values.remainingPoints)))
+            : unavailable}
         </dd>
       </div>
     </dl>

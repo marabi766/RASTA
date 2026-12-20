@@ -324,13 +324,34 @@ const issuanceStatement = z
       : compensationPoints === '-' + originalPoints && remainingPoints === '0';
   });
 
+const originalPosting = z.strictObject({
+  issuanceId: issuanceReference,
+  originalPoints: z.int().positive().max(maxGrantPoints),
+});
+
+// The summary verifies the original postings only. It cannot establish a balance.
+const originalOnlyIssuance = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    history: z.array(originalPosting).nonempty(),
+    summary: z.strictObject({ originalPoints: z.string() }),
+  })
+  .refine(({ history, summary }) => {
+    const seen = new Set<string>();
+    let original = 0n;
+    for (const { issuanceId, originalPoints } of history) {
+      if (seen.has(issuanceId)) return false;
+      seen.add(issuanceId);
+      original += BigInt(originalPoints);
+    }
+    return summary.originalPoints === original.toString();
+  });
+
 const issuanceHistory = z
   .strictObject({
     source: z.literal('FIXTURE'),
     history: z.array(
-      z.strictObject({
-        issuanceId: issuanceReference,
-        originalPoints: z.int().positive().max(maxGrantPoints),
+      originalPosting.extend({
         compensationPoints: z.int().nonpositive(),
         remainingPoints: z.int().nonnegative(),
       }),
@@ -368,6 +389,16 @@ type IssuanceResponse = z.infer<typeof issuanceHistory>;
 export interface IssuanceHistory {
   summary: IssuanceResponse['summary'];
   history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & { recheckRef: string })[];
+}
+
+const personalIssuance = z.union([issuanceHistory, originalOnlyIssuance]);
+type IssuanceRead =
+  | ReadResult<IssuanceHistory>
+  | { readonly kind: 'ORIGINAL_ONLY'; readonly history: readonly { originalPoints: number }[] };
+
+function isFullIssuance(data: z.infer<typeof personalIssuance>): data is IssuanceResponse {
+  // Both strict schemas require a summary, including for an empty full history.
+  return Object.hasOwn(data.summary, 'compensationPoints');
 }
 
 function issuanceActor(session: WebSession): string | null {
@@ -451,13 +482,17 @@ export async function lookupIssuance(
   };
 }
 
-export async function fetchMyIssuance(
-  session: WebSession,
-): Promise<ReadResult<IssuanceHistory> | null> {
+export async function fetchMyIssuance(session: WebSession): Promise<IssuanceRead | null> {
   const actor = issuanceActor(session);
   if (!actor) return null;
-  const result = await readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
+  const result = await readFromGateway(session, '/v1/rewards/me/issuance', personalIssuance);
   if (result.kind !== 'OK') return result;
+  if (!isFullIssuance(result.data)) {
+    return {
+      kind: 'ORIGINAL_ONLY',
+      history: result.data.history.map(({ originalPoints }) => ({ originalPoints })),
+    };
+  }
   // Bind before filtering. Equal points and display positions cannot identify an issuance.
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
@@ -474,8 +509,9 @@ export async function fetchMyIssuance(
 // if the same person later recovers access. Token rotation within a login is fine.
 export function issuanceRefresh(
   session: WebSession,
-  result: ReadResult<IssuanceHistory>,
+  result: IssuanceRead,
 ): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
+  if (result.kind === 'ORIGINAL_ONLY') return null;
   const owner = rewardOwner(session);
   if (!owner || !moduleEnabled('insurance') || personalReadDenied(result)) return null;
 
