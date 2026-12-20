@@ -1,20 +1,33 @@
 import { createHash } from 'node:crypto';
 import { ID_PREFIXES, seedIdSchema, ULID_REGEX } from '@rasta/contracts';
 import { z } from 'zod';
+import type { SessionRefusal } from '@/lib/session-refusal';
+import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { PLATFORM_ROLES } from '@/lib/transaction-dispute-fields';
+import { fetchDemoMode, type DemoMode } from './demo-mode';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import type { PageParamsResult } from './page-context';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
-import { sessionAuthority, tenantCredential } from './session-organization';
+import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
+import { requestDigest } from './unresolved-request';
+import { writeThroughGateway } from './write';
 
 const PAGE_SIZE = 10;
 const CURSOR_PURPOSE = 'wallet-refund-escalations';
 const LINK_TTL_SECONDS = 15 * 60;
 const SELECTION_PURPOSE = 'wallet-refund-detail';
+const REQUEUE_PURPOSE = 'wallet-refund-requeue';
+const requeueTicket = z.object({
+  selection: z.string(),
+  cursor: z.string().nullable(),
+  mode: z.enum(['REAL', 'SIMULATED']),
+  baseline: z.string(),
+  submissionId: z.string(),
+});
 const reviewFlag = z.enum(['true', 'false']).optional();
 const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
@@ -93,6 +106,14 @@ type Escalation = z.infer<typeof escalation>;
 type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
 export type RefundDetail = {
   paymentIntentId: string;
+  requeue: {
+    id: string;
+    kind: Escalation['kind'];
+    createdAt: string;
+    escalatedAt: string;
+    submissionId: string;
+    baseline: string;
+  } | null;
   proposals: {
     status: 'PENDING_APPROVAL' | 'REJECTED';
     proposedAt: string;
@@ -163,7 +184,27 @@ async function readDetail(
       return malformed;
     proposals.push({ status, proposedAt, decidedAt });
   }
-  return { kind: 'OK', detail: { paymentIntentId, proposals } };
+  const pending = resolutions.some(
+    (entry) => entry.taskId === task.id && entry.status === 'PENDING_APPROVAL',
+  );
+  // A refresh or a second tab must not give the same operator a new key for
+  // this escalation. Economic binds the key to the actor, target and reason.
+  const requeue = pending
+    ? null
+    : {
+        id: task.id,
+        kind: task.kind,
+        createdAt: task.createdAt,
+        escalatedAt: task.escalatedAt,
+        submissionId: requestDigest(session, REQUEUE_PURPOSE, {
+          organizationId: actingOrganizationId(session),
+          paymentIntentId,
+          taskId: task.id,
+          since,
+        }),
+        baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals }),
+      };
+  return { kind: 'OK', detail: { paymentIntentId, proposals, requeue } };
 }
 
 export function mayReadRefundQueue(session: WebSession): boolean {
@@ -253,5 +294,99 @@ export async function fetchRefundQueue(
     if (error.status === 404 && selection) return { kind: 'STALE' };
     if (error.status === 400 && query.has('cursor')) return { kind: 'STALE' };
     return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+  }
+}
+
+export function requeueOffer(
+  session: WebSession,
+  page: PageParamsResult,
+  result: RefundQueue,
+  mode: DemoMode,
+): { ticket: string; submissionId: string } | null {
+  const { selection, cursor, awaitingReview } = page.params;
+  if (
+    result.kind !== 'OK' ||
+    !result.detail?.requeue ||
+    mode === 'UNKNOWN' ||
+    typeof selection !== 'string' ||
+    awaitingReview === 'true'
+  )
+    return null;
+  const { submissionId, baseline } = result.detail.requeue;
+  return {
+    submissionId,
+    ticket: signPayload(
+      session,
+      REQUEUE_PURPOSE,
+      { selection, cursor: cursor ?? null, mode, baseline, submissionId },
+      LINK_TTL_SECONDS,
+    ),
+  };
+}
+
+export type RequeueState =
+  | { kind: 'IDLE' | 'CONFIRMED' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
+  | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
+  | UnconfirmedWriteState;
+
+export async function requeueRefund(
+  session: WebSession,
+  ticket: FormDataEntryValue | null,
+  submissionId: FormDataEntryValue | null,
+  reason: string,
+): Promise<RequeueState> {
+  if (!mayReadRefundQueue(session)) return { kind: 'REFUSED', reason: 'ACCESS' };
+  const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
+  if (!signed || signed.submissionId !== submissionId) return { kind: 'STALE' };
+  if ((await fetchDemoMode(session)) !== signed.mode) return { kind: 'STALE' };
+  // Re-read both the original queue page and this exact escalation. Neither
+  // a posted payment ID nor a link from the review queue is a write target.
+  const result = await fetchRefundQueue(session, {
+    kind: 'valid',
+    params: { selection: signed.selection, cursor: signed.cursor ?? undefined },
+  });
+  if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
+  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
+  if (result.kind !== 'OK' || !result.detail?.requeue) return { kind: 'STALE' };
+  const { paymentIntentId, requeue } = result.detail;
+  if (requeue.baseline !== signed.baseline || requeue.submissionId !== submissionId)
+    return { kind: 'STALE' };
+
+  const receipt = reconciliation.shape.task
+    .unwrap()
+    .refine(
+      (task) =>
+        task.id === requeue.id &&
+        task.kind === requeue.kind &&
+        task.createdAt === requeue.createdAt &&
+        task.escalatedAt === requeue.escalatedAt &&
+        task.status === 'PENDING' &&
+        task.attempts === 0 &&
+        task.lastOutcome === 'REQUEUED' &&
+        task.doneAt === null &&
+        task.resolution === null &&
+        task.resolvedBy === null,
+    );
+  const answer = await writeThroughGateway(session, {
+    path: `/v1/payment-intents/${encodeURIComponent(paymentIntentId)}/reconciliation/requeue`,
+    submissionId,
+    body: { reason },
+    schema: receipt,
+    mapping: { paths: {}, byCode: { INVALID_STATE_TRANSITION: 'وضعیت درخواست تغییر کرده است.' } },
+  });
+  switch (answer.kind) {
+    case 'CREATED':
+      return { kind: 'CONFIRMED' };
+    case 'FORBIDDEN':
+      return { kind: 'REFUSED', reason: 'ACCESS' };
+    case 'NOT_FOUND':
+      return { kind: 'STALE' };
+    case 'INVALID':
+      return { kind: 'CONFLICT' };
+    case 'UNAVAILABLE':
+      return { kind: 'UNAVAILABLE' };
+    case 'IN_PROGRESS':
+    case 'UNKNOWN_OUTCOME':
+      return { kind: 'UNCONFIRMED', correlationId: answer.correlationId, submissionId };
   }
 }
