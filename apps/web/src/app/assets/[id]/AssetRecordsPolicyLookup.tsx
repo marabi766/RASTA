@@ -3,7 +3,9 @@
 import { TZDate } from '@date-fns/tz';
 import {
   Fragment,
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useEffectEvent,
   useRef,
@@ -53,6 +55,7 @@ export interface PolicyCard {
 }
 
 interface PolicyItem extends PolicyCard {
+  readonly blockers: readonly { id: string; start: number; end: number }[];
   readonly historyAnchor: string | undefined;
   readonly mismatch: boolean;
   readonly unavailable: boolean;
@@ -121,6 +124,7 @@ function comparePeriods(first: PolicyItem, second: PolicyItem): ReactNode {
 }
 
 function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyItem }): ReactNode {
+  const overlap = first.blockers.find(({ id }) => id === second.id);
   const row = (label: string, value: (policy: PolicyItem) => ReactNode): ReactNode => (
     <tr className="border-t border-border">
       <th scope="row">{label}</th>
@@ -171,6 +175,16 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
               </span>
             </td>
           </tr>
+          {overlap && (
+            <tr className="border-t border-border">
+              <th scope="row">هم‌پوشانی تمدید پیشنهادی بیمه‌نامهٔ اول با بیمه‌نامهٔ دوم</th>
+              <td colSpan={2}>
+                از {comparisonTime(new Date(overlap.start).toISOString())} تا پیش از{' '}
+                {comparisonTime(new Date(overlap.end).toISOString())} به وقت تهران
+                <span className="block">تمدید در دسترس نیست.</span>
+              </td>
+            </tr>
+          )}
           {row('وضعیت بر اساس سوابق', (p) => p.status)}
           {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
           {money('حق بیمه', 'premium')}
@@ -184,16 +198,73 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
   );
 }
 
-function HistoryComparison({ history }: { history: readonly PolicyItem[] }): ReactNode {
-  const [firstId, setFirstId] = useState('');
-  const [secondId, setSecondId] = useState('');
+interface BlockerComparison {
+  readonly byId: ReadonlyMap<string, PolicyItem>;
+  readonly open: (source: PolicyItem, blocker: PolicyItem) => void;
+}
+
+const BlockerContext = createContext<BlockerComparison | null>(null);
+const COMPARE_RECORDS = 'مقایسهٔ دو بیمه‌نامهٔ ثبت‌شده';
+
+export function CompareBlocker({
+  sourceId,
+  blockerId,
+}: {
+  sourceId: string;
+  blockerId: string;
+}): ReactNode {
+  const comparison = useContext(BlockerContext);
+  const source = comparison?.byId.get(sourceId);
+  const blocker = comparison?.byId.get(blockerId);
+  if (
+    !comparison ||
+    !source ||
+    !blocker ||
+    source === blocker ||
+    source.coverage !== blocker.coverage ||
+    !source.blockers.some(({ id }) => id === blockerId)
+  )
+    return null;
+  return (
+    <Button
+      type="button"
+      className="self-start"
+      tone="secondary"
+      aria-label={`${COMPARE_RECORDS} — ${withoutBidiControls(source.number)} و ${withoutBidiControls(blocker.number)} با آغاز ${comparisonDateTime(blocker.validFrom)}`}
+      onClick={() => comparison.open(source, blocker)}
+    >
+      {COMPARE_RECORDS}
+    </Button>
+  );
+}
+
+function useHistoryComparison(history: readonly PolicyItem[]): {
+  controls: ReactNode;
+  blockers: BlockerComparison | null;
+} {
+  const field = useRef<HTMLFieldSetElement>(null);
+  const scope = JSON.stringify(history.map((p) => [p.id, selectionKey(p), p.coverage, p.blockers]));
+  const [selection, select] = useState({ scope, firstId: '', secondId: '' });
+  if (selection.scope !== scope) select({ scope, firstId: '', secondId: '' });
+  const { firstId, secondId } = selection;
   const counts = new Map<string, number>();
   for (const { coverage } of history) counts.set(coverage, (counts.get(coverage) ?? 0) + 1);
   const choices = history.filter(
     ({ coverage }) =>
       POLICY_COVERAGES.some((known) => known === coverage) && (counts.get(coverage) ?? 0) >= 2,
   );
-  if (!choices.length) return null;
+  const keys = new Set(history.map(selectionKey));
+  if (!choices.length || keys.has('') || keys.size !== history.length)
+    return { controls: null, blockers: null };
+
+  const blockers: BlockerComparison = {
+    byId: new Map(choices.map((p) => [p.id, p])),
+    open(source, blocker) {
+      select({ scope, firstId: selectionKey(source), secondId: selectionKey(blocker) });
+      field.current?.focus({ preventScroll: true });
+      field.current?.scrollIntoView?.({ block: 'start' });
+    },
+  };
 
   // Resolve both selections against this authorized history on every render, including refreshes.
   const first = choices.find((p) => selectionKey(p) === firstId);
@@ -206,8 +277,10 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
         {policyCoverageLabel(p.coverage)} — پایان {comparisonDateTime(p.validTo)}
       </option>
     ));
-  return (
+  const controls = (
     <fieldset
+      ref={field}
+      tabIndex={-1}
       dir="rtl"
       className="min-w-0 space-y-3 rounded-lg border border-border p-3 text-sm text-content"
     >
@@ -219,10 +292,9 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
               {...control}
               className={controlClassName}
               value={first ? firstId : ''}
-              onChange={(event) => {
-                setFirstId(event.currentTarget.value);
-                setSecondId('');
-              }}
+              onChange={(event) =>
+                select({ scope, firstId: event.currentTarget.value, secondId: '' })
+              }
             >
               <option value="">انتخاب از همهٔ سوابق این دارایی</option>
               {options(choices)}
@@ -236,7 +308,7 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
               className={controlClassName}
               disabled={!first}
               value={second ? secondId : ''}
-              onChange={(event) => setSecondId(event.currentTarget.value)}
+              onChange={(event) => select({ scope, firstId, secondId: event.currentTarget.value })}
             >
               <option value="">انتخاب بیمه‌نامه با همان پوشش</option>
               {options(compatible)}
@@ -247,6 +319,7 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
       {first && second && <ComparisonTable first={first} second={second} />}
     </fieldset>
   );
+  return { controls, blockers };
 }
 
 const REVEAL_POLICY = 'نمایش در فهرست بیمه‌نامه‌ها';
@@ -527,6 +600,7 @@ export function AssetRecordsPolicyLookup({
     () => true,
     () => false,
   );
+  const comparison = useHistoryComparison(history);
   const searching = query.trim() !== '';
   const number = canonicalNumber(query);
   const matches = (row: PolicyCard): boolean =>
@@ -619,12 +693,7 @@ export function AssetRecordsPolicyLookup({
   const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
   return (
     <>
-      {hydrated && (
-        <HistoryComparison
-          key={JSON.stringify(history.map((p) => [selectionKey(p), p.coverage]))}
-          history={history}
-        />
-      )}
+      {hydrated && comparison.controls}
       {hydrated && <HistoryByDate history={history} onReveal={reveal} />}
       {lookup}
       {filters}
@@ -679,7 +748,9 @@ export function AssetRecordsPolicyLookup({
               />
             </div>
           ) : null}
-          {list}
+          <BlockerContext.Provider value={hydrated ? comparison.blockers : null}>
+            {list}
+          </BlockerContext.Provider>
         </>
       )}
     </>
