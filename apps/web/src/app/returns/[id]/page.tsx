@@ -7,7 +7,7 @@ import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { fetchReturnOrder } from '@/server/orders';
-import { pageHref, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
 import { readReturnRefund } from '@/server/return-refund';
 import { mintReturnSubmission } from '@/server/return-replay';
@@ -29,6 +29,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedReturnCommand } from '../ReturnCommands';
+import { returnDetailHref } from '../ReturnsScreen';
 import { ReturnDetailScreen } from './ReturnDetailScreen';
 
 /**
@@ -113,6 +114,10 @@ export default async function ReturnPage({
     result.kind === 'OK'
       ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments)
       : null;
+  const refundRefreshHref =
+    refund?.status === 'PENDING' || refund?.status === 'UNVERIFIED'
+      ? returnDetailHref(id, pageContext(session))
+      : null;
 
   // readReturnRefund verifies the payer, settlement and return together. Mirror
   // the settlement lookup form so its page rechecks the evidence on every visit.
@@ -173,6 +178,7 @@ export default async function ReturnPage({
           orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
+          refundRefreshHref={refundRefreshHref}
           settlementHref={settlementHref}
           shipments={shipments}
           cancelNotInPortal={result.kind === 'OK' && cancelNotInPortal(caller, result.data)}

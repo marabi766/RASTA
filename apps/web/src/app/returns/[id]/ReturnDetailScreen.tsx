@@ -47,6 +47,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
+  readonly refundRefreshHref?: string | null;
   readonly settlementHref?: string | null;
   readonly orderLinks: { readonly order: string; readonly returns: string } | null;
   readonly result: ReadResult<ReturnRequest>;
@@ -290,9 +291,11 @@ function Goods({
 
 function RefundNotice({
   refund,
+  refreshHref,
   settlementHref,
 }: {
   refund: ReturnRefund;
+  refreshHref: string | null;
   settlementHref: string | null;
 }): React.JSX.Element {
   const messages = {
@@ -307,11 +310,18 @@ function RefundNotice({
       tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
       className="mt-3"
       actions={
-        refund.status !== 'UNVERIFIED' && settlementHref ? (
-          <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
-            مشاهدهٔ تسویهٔ این سفارش
-          </ButtonLink>
-        ) : null
+        <>
+          {refreshHref ? (
+            <ButtonLink href={refreshHref} tone="secondary" referrerPolicy="no-referrer">
+              بررسی دوبارهٔ وضعیت بازپرداخت
+            </ButtonLink>
+          ) : null}
+          {refund.status !== 'UNVERIFIED' && settlementHref ? (
+            <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
+              مشاهدهٔ تسویهٔ این سفارش
+            </ButtonLink>
+          ) : null}
+        </>
       }
     >
       {refund.status === 'APPLIED' ? (
@@ -335,6 +345,7 @@ function RefundNotice({
 
 export function ReturnDetailScreen({
   refund,
+  refundRefreshHref = null,
   settlementHref = null,
   orderLinks,
   result,
@@ -405,7 +416,11 @@ export function ReturnDetailScreen({
           صفحه ممکن نیست.
         </p>
         {request.status === 'RESOLVED' && refund ? (
-          <RefundNotice refund={refund} settlementHref={settlementHref} />
+          <RefundNotice
+            refund={refund}
+            refreshHref={refundRefreshHref}
+            settlementHref={settlementHref}
+          />
         ) : null}
         <div className="mt-4">
           <History request={request} />
