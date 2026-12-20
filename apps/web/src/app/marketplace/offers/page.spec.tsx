@@ -8,6 +8,7 @@ import { pageContext } from '@/server/page-context';
 import { submitSellerOffer } from './actions';
 import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import SellerOffersPage from './page';
@@ -804,6 +805,75 @@ it('follows the rendered link past 100 and resets it when the active organizatio
   expect(switched.html).not.toMatch(/OFR_|صفحهٔ نخست|صفحهٔ بعد/);
   expect(String(requests.mock.calls[4]?.[0])).toBe('http://gateway.test/v1/offers');
   expect(new Headers(requests.mock.calls[4]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
+});
+
+describe('saved offer lookup', () => {
+  const retryLabel = 'جست‌وجوی دوبارهٔ پیشنهاد ذخیره‌شده';
+  const target = { offerId: draft.id, productId: draft.productId };
+  const cursor = 'OFR_3';
+  const lifetime = 60;
+
+  function continuation(active: WebSession): { focus: string; resume: string } {
+    return {
+      focus: signPayload(active, 'seller-offer-link', { ...target, filters: {} }, lifetime),
+      resume: signPayload(active, 'seller-offer-link-cursor', { ...target, cursor }, lifetime),
+    };
+  }
+
+  it.each([true, false])(
+    'retries a 503 with GET only and opens the exact editor (resumed %s)',
+    async (resumed) => {
+      const { focus, resume } = continuation(session);
+      const query = boundQuery(session, resumed ? { focus, resume } : { focus });
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503))
+        .mockResolvedValueOnce(response({ items: [published, draft], nextCursor: null }))
+        .mockResolvedValueOnce(response({ simulated: true }));
+
+      const failed = await renderPage(session, { ...query, cursor: 'OFR_9', offerQ: published.id });
+      expect(failed.html).toContain('data-error-code="UPSTREAM_503"');
+      expect(failed.html).not.toMatch(/PRIVATE_DETAIL|OFR_|۹٬۰۰۷|ویرایش پیشنهاد|name="baseline"/);
+      expect(calls).toHaveBeenCalledTimes(1);
+      const retry = linkParams(failed.html, retryLabel);
+      expect(retry).toEqual(query);
+
+      const { html } = await renderPage(session, retry);
+      expect(html).toContain(draft.id);
+      expect(html.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
+      expect(html).toContain('name="baseline"');
+      expect(html).toContain(`name="csrf" value="${session.csrfToken}"`);
+      expect(html).not.toMatch(/OFR_PUBLIC|درخواست شما ثبت شد/);
+      expect(html).not.toContain(retryLabel);
+      const path = `http://gateway.test/v1/offers?q=${draft.id}&productId=${draft.productId}`;
+      const lookup = resumed ? `${path}&cursor=${cursor}` : path;
+      expect(calls.mock.calls.slice(0, 2).map(([url]) => String(url))).toEqual([lookup, lookup]);
+      expect(calls).toHaveBeenCalledTimes(3);
+      for (const [, init] of calls.mock.calls) {
+        expect(init?.method).toBe('GET');
+        expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+      }
+    },
+  );
+
+  it('discloses no offer or retry for foreign, invalid or unbound continuations', async () => {
+    const other = { ...session, organizationId: 'ORG_B' };
+    const { focus, resume } = continuation(session);
+    for (const query of [
+      boundQuery(other, { focus, resume }),
+      { focus, resume },
+      boundQuery(session, { focus, resume: continuation(other).resume }),
+      boundQuery(session, { focus, resume: resume + 'x' }),
+      boundQuery(session, { focus, resume: [resume, resume] }),
+      boundQuery(session, { resume }),
+    ]) {
+      const { html } = await renderPage(session, query);
+      expect(html).toContain('دسترسی ندارید');
+      expect(html).not.toMatch(/OFR_|PRD_|۹٬۰۰۷|ویرایش پیشنهاد|name="baseline"/);
+      expect(html).not.toContain(retryLabel);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 it('offers a restart for an unknown or foreign cursor without showing the upstream error', async () => {
