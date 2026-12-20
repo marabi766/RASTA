@@ -477,8 +477,11 @@ const windowRecord = {
   status: 'OPEN',
   version: 4,
 };
-const aggregation = () =>
-  AggregationPage({ params: Promise.resolve({ id: windowRecord.id }) }).then(renderToStaticMarkup);
+const aggregation = (query: Query = {}) =>
+  AggregationPage({
+    params: Promise.resolve({ id: windowRecord.id }),
+    searchParams: Promise.resolve(query),
+  }).then(renderToStaticMarkup);
 
 const issued = {
   ...windowRecord,
@@ -512,7 +515,7 @@ it('pages the signed OPEN queue through the gateway before applying the page lim
     return Response.json({ items, nextCursor: matches.length > limit ? items.at(-1)?.id : null });
   });
   const ids = (html: string): string[] =>
-    [...html.matchAll(/href="\/procurement\/discovery\/aggregations\/(AGG-[A-Z0-9]+)"/g)].map(
+    [...html.matchAll(/href="\/procurement\/discovery\/aggregations\/(AGG-[A-Z0-9]+)\?/g)].map(
       (match) => match[1]!,
     );
   const first = await list(query);
@@ -525,6 +528,10 @@ it('pages the signed OPEN queue through the gateway before applying the page lim
   expect(params).toEqual({ ...query, cursor: 'AGG-11' });
   const last = await list(params);
   expect(ids(last)).toEqual(['AGG-10']);
+  expect(linkQuery(first, '/procurement/discovery/aggregations/AGG-30')).toEqual({
+    status: 'OPEN',
+    ctx: query.ctx,
+  });
   expect(last).not.toContain('صفحه بعد');
   expect(linkQuery(last, next.pathname)).toEqual(query);
   expect(first + last).not.toContain(issued.rfqId);
@@ -589,6 +596,133 @@ const demand = {
   note: null,
   version: 1,
 };
+
+it.each(['OPEN', undefined])(
+  'returns to aggregation page two after paging member demands (status %s)',
+  async (status) => {
+    const ctx = pageContext(buyer);
+    const path = '/procurement/discovery';
+    const windowPath = path + '/aggregations/' + windowRecord.id;
+    const filter = status ? { status } : {};
+    const listCursor = 'AGG-2+&cursor=other#test';
+    const queue = { view: 'aggregations', ...filter, ctx };
+    answer({ items: [{ ...windowRecord, id: 'AGG-2' }], nextCursor: listCursor });
+    const firstList = await list(queue);
+    const href = firstList.match(/href="([^"]*\bcursor=[^"]*)"/)?.[1];
+    expect(href).toBeDefined();
+    const origin = Object.fromEntries(
+      new URL(href!.replaceAll('&amp;', '&'), 'http://web.test').searchParams,
+    );
+    expect(origin).toEqual({ ...queue, cursor: listCursor });
+    const row = { ...demand, id: 'DMD-2', productId: windowRecord.productId, note: 'private-note' };
+    const page = { items: [windowRecord], nextCursor: null };
+    answer(page);
+    const selected = linkQuery(await list(origin), windowPath);
+    expect(selected).toEqual({ ctx, ...filter, listCursor });
+
+    answer(windowRecord);
+    const html = await aggregation({
+      ...selected,
+      returnTo: '//foreign.test',
+      note: 'private-note',
+    });
+    expect(html).not.toMatch(/foreign\.test|private-note|sealed-marker/);
+    expect(linkQuery(html, path)).toEqual(origin);
+    const start = linkQuery(html, windowPath);
+    expect(start).toEqual({ ...selected, contributions: '1' });
+
+    answer(windowRecord);
+    answer({ items: [row], nextCursor: row.id });
+    const first = await aggregation(start);
+    expect(first).toContain(row.id);
+    const next = linkQuery(first, windowPath);
+    expect(next).toEqual({ ...start, cursor: row.id });
+    answer(windowRecord);
+    answer({ items: [{ ...row, id: 'DMD-1' }], nextCursor: null });
+    const second = await aggregation(next);
+    expect(second).toContain('DMD-1');
+    expect(first + second).not.toMatch(/private-note|sealed-marker/);
+    expect(linkQuery(second, windowPath)).toEqual(start);
+    const back = linkQuery(second, path);
+    expect(back).toEqual(origin);
+    answer(page);
+    expect(linkQuery(await list(back), windowPath)).toEqual(selected);
+    const queueUrl =
+      'http://gateway.test:3000/v1/aggregations?limit=20' + (status ? '&status=OPEN' : '');
+    const pageUrl = queueUrl + '&cursor=' + encodeURIComponent(listCursor);
+    const windowUrl = 'http://gateway.test:3000/v1/aggregations/AGG-1';
+    const members = 'http://gateway.test:3000/v1/demand-requests?limit=20&aggregationId=AGG-1';
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      queueUrl,
+      pageUrl,
+      windowUrl,
+      windowUrl,
+      members,
+      windowUrl,
+      members + '&cursor=DMD-2',
+      pageUrl,
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(new Headers(init.headers).get('x-organization-id')).toBe(buyer.organizationId);
+    }
+  },
+);
+
+it('discards untagged list and member state on a bare window read', async () => {
+  answer(windowRecord);
+  const html = await aggregation({
+    status: 'OPEN',
+    listCursor: 'AGG-2',
+    contributions: '1',
+    cursor: 'DMD-2',
+  });
+  expect(linkQuery(html, '/procurement/discovery')).toEqual({
+    view: 'aggregations',
+    ctx: pageContext(buyer),
+  });
+  expect(html).not.toMatch(/AGG-2|DMD-2/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { ctx: '' },
+  { ctx: 'malformed' },
+  { status: 'PUBLISHED' },
+  { status: ['OPEN', 'OPEN'] },
+  { listCursor: ['one', 'two'] },
+  { listCursor: '   ' },
+  { listCursor: 'x'.repeat(513) },
+  { cursor: ['one', 'two'] },
+  { contributions: ['1', '1'] },
+  { contributions: undefined, cursor: 'DMD-1' },
+])('rejects invalid window navigation (%#) before any buyer read', async (invalid) => {
+  await expect(
+    aggregation({
+      ctx: pageContext(buyer),
+      status: 'OPEN',
+      listCursor: 'AGG-2',
+      contributions: '1',
+      ...invalid,
+    }),
+  ).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('rejects a saved member page after an organization or role switch before reading buyer data', async () => {
+  const saved = {
+    ctx: pageContext(buyer),
+    status: 'OPEN',
+    listCursor: 'AGG-2',
+    contributions: '1',
+    cursor: 'DMD-2',
+  };
+  for (const actor of [member('ORG-B', 'PROCUREMENT_USER'), member('ORG-A', 'SUPPLIER')]) {
+    session.mockResolvedValueOnce(actor);
+    await expect(aggregation(saved)).rejects.toThrow('not found');
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 const renderDemand = (productId: string): Promise<string> => {
   answer(demand);
   answer({
