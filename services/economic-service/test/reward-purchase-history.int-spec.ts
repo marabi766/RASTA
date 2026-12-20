@@ -344,6 +344,7 @@ it('counts every purchase grant but each member order once across cursor pages',
           { id: before, matchesEvaluation: false },
         ],
       });
+      expect(mixed.grants[1]).not.toHaveProperty('matchesReservationPoints');
       for (const privateId of [peerId, peerRule, localRule, hiddenRule, sharedOrder])
         expect(JSON.stringify(mixed)).not.toContain(privateId);
     } finally {
@@ -354,7 +355,7 @@ it('counts every purchase grant but each member order once across cursor pages',
 
     const detail = () => asActor(member, () => rewards.myPurchase(other));
     expect(await detail()).not.toHaveProperty('outstandingRuleCount');
-    const nextRule = await createRule(member, 5);
+    const nextRule = await createRule(member, 15);
     const source = {
       organizationId: member.organizationId,
       triggerEvent,
@@ -395,6 +396,39 @@ it('counts every purchase grant but each member order once across cursor pages',
       });
       expect(complete).toMatchObject({ grossPoints: 18, totalPoints: 77, outstandingRuleCount: 0 });
       expect(await asActor(member, () => rewards.myPurchase(next))).toEqual(complete);
+
+      // Detail is immutable. Bind the read to the fixture transaction and roll it back.
+      const rollback = new Error('rollback purchase detail fixture');
+      await expect(
+        asActor(member, () =>
+          prisma.transaction(async (tx) => {
+            await tx.$executeRaw`
+              INSERT INTO reward_purchase_reservation_detail
+                (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+              VALUES
+                (${org.a}, ${triggerEvent}, ${otherOrder}, ${localRule}, 7, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${otherOrder}, ${nextRule}, 5, '2026-01')
+            `;
+            const scoped = new Proxy(prisma, {
+              get(target, key, receiver): unknown {
+                if (key !== 'client') return Reflect.get(target, key, receiver);
+                return {
+                  $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+                };
+              },
+            });
+            const posted = await wire(scoped).rewards.myPurchase(other);
+            expect(posted).toEqual({
+              ...complete,
+              grants: complete.grants.map((grant) => ({
+                ...grant,
+                matchesReservationPoints: grant.id === next,
+              })),
+            });
+            throw rollback;
+          }),
+        ),
+      ).rejects.toBe(rollback);
     } finally {
       await asActor(member, () =>
         prisma.client.rewardSourceEvaluation.deleteMany({ where: source }),

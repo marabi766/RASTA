@@ -836,6 +836,7 @@ describe('reward module selection', () => {
       const { api, db, tx, enqueue } = harness;
       const read = () => api('driver').get(purchasePath).query({ grantId }).expect(200);
       const second = { ...purchase, id: rewardId(3), ruleId: 'RWR_private', points: 5 };
+      tx.$queryRaw.mockResolvedValue([]);
       tx.reward.findFirst.mockResolvedValue(purchase);
       tx.reward.findMany.mockResolvedValue([purchase]);
       tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
@@ -904,6 +905,60 @@ describe('reward module selection', () => {
       expect(enqueue).not.toHaveBeenCalled();
     });
 
+    it('compares clipped points per rule without changing posted totals or guessing legacy amounts', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const read = () => api('driver').get(purchasePath).query({ grantId });
+      const clipped = { ...purchase, id: rewardId(3), ruleId: 'RWR_private', points: 5 };
+      const reserved = { ...owner, ruleId: clipped.ruleId, points: 5 };
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.reward.findMany.mockResolvedValue([clipped, purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, totalPoints: 28 });
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        ruleIds: [purchase.ruleId, clipped.ruleId],
+      });
+      const row = {
+        ...owner,
+        id: grantId,
+        triggerEvent: purchase.triggerEvent,
+        matchesEvaluation: true,
+        points: 3,
+        grantedAt: at.toISOString(),
+      };
+      const match = { ...row, id: clipped.id, points: 5, matchesReservationPoints: true };
+      const detail = { ...owner, totalPoints: 28, grossPoints: 8, outstandingRuleCount: 0 };
+      tx.$queryRaw.mockResolvedValueOnce([reserved]);
+      expect((await read().expect(200)).body).toEqual({ ...detail, grants: [match, row] });
+      expect(tx.$queryRaw.mock.calls[0]?.[0].values).toEqual([
+        owner.organizationId,
+        owner.userId,
+        purchase.triggerEvent,
+        purchase.sourceReference,
+      ]);
+      for (const points of [2, 4]) {
+        tx.$queryRaw.mockResolvedValueOnce([
+          { ...owner, ruleId: purchase.ruleId, points },
+          reserved,
+        ]);
+        expect((await read().expect(200)).body).toEqual({
+          ...detail,
+          grants: [match, { ...row, matchesReservationPoints: false }],
+        });
+      }
+      for (const invalid of [
+        [{ ...reserved, organizationId: tenantB }],
+        [{ ...reserved, userId: 'USR_peer' }],
+        [{ ...reserved, ruleId: 'RWR_outside' }],
+        [{ ...reserved, points: 0 }],
+        [reserved, reserved],
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce(invalid);
+        await read().expect(403);
+      }
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
     it('omits the count unless the frozen evaluation belongs to this member and purchase', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;
@@ -935,6 +990,7 @@ describe('reward module selection', () => {
         });
         expect((await read()).body).toEqual(absent);
       }
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
     });
 
     it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {

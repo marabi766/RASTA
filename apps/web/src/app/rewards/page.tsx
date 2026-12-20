@@ -61,6 +61,13 @@ function evaluationLabel(matches: boolean | undefined): string {
   return matches ? 'مطابق با قواعد ارزیابی اولیه' : 'خارج از قواعد ارزیابی اولیه';
 }
 
+function reservationLabel(matches: boolean | undefined): string {
+  if (matches === undefined) return 'تطبیق امتیاز با مقدار رزروشده نامشخص است';
+  return matches
+    ? 'امتیاز ثبت‌شده با مقدار رزروشده برابر است'
+    : 'امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد';
+}
+
 function PurchaseHistory({
   groups,
   detail,
@@ -116,7 +123,16 @@ function PurchaseHistory({
             )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
               {(unmatchedFilter?.active ? unmatchedFilter.grants : grants).map(
-                ({ points: value, grantedAt, ruleToken, matchesEvaluation }, component) => (
+                (
+                  {
+                    points: value,
+                    grantedAt,
+                    ruleToken,
+                    matchesEvaluation,
+                    matchesReservationPoints,
+                  },
+                  component,
+                ) => (
                   <li
                     key={component}
                     className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
@@ -129,6 +145,17 @@ function PurchaseHistory({
                       {detail && (
                         <p className="text-xs text-content-muted">
                           {evaluationLabel(matchesEvaluation)}
+                        </p>
+                      )}
+                      {detail && matchesEvaluation && (
+                        <p
+                          className={
+                            matchesReservationPoints === false
+                              ? 'text-xs font-medium'
+                              : 'text-xs text-content-muted'
+                          }
+                        >
+                          {reservationLabel(matchesReservationPoints)}
                         </p>
                       )}
                     </div>

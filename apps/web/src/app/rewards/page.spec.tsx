@@ -1599,6 +1599,33 @@ it('shows outstanding rules separately from posted purchase points and omits una
   expect(unknown).not.toContain(label);
 });
 
+it('distinguishes a clipped match, a points mismatch and missing detail within matched rules', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, points, grantedAt, matchesEvaluation: true };
+  answer({
+    ...owner,
+    totalPoints: 1234,
+    grossPoints: 1208,
+    outstandingRuleCount: 0,
+    grants: [
+      { ...row, id: rewardId(1), points: 5, matchesReservationPoints: true },
+      { ...row, id: rewardId(2), points: 3, matchesReservationPoints: false },
+      row,
+    ],
+  });
+  const page = await render({ ...query, detail });
+  expect(page).toContain('>۱٬۲۳۴</dd>');
+  expect(page).toContain('۱٬۲۰۸ امتیاز');
+  expect(page.match(/مطابق با قواعد ارزیابی اولیه/g)).toHaveLength(3);
+  expect(page).toMatch(/۵ امتیاز.*امتیاز ثبت‌شده با مقدار رزروشده برابر است/);
+  expect(page).toMatch(/۳ امتیاز.*امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد/);
+  expect(page).toMatch(/۱٬۲۰۰ امتیاز.*تطبیق امتیاز با مقدار رزروشده نامشخص است/);
+  expectNotDisclosed(page, ['private-', 'IRR', id, rewardId(1), rewardId(2), 'grants=unmatched']);
+});
+
 it('rejects invalid purchase links, mismatched owners, missing anchors and inexact totals', async () => {
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
@@ -1641,6 +1668,11 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     { grants: [{ ...row, matchesEvaluation: true, userId: 'USR-B' }] },
     { grants: [{ ...row, matchesEvaluation: 'false' }] },
     { grants: [{ ...row, matchesEvaluation: null }] },
+    { grants: [{ ...row, matchesReservationPoints: true }] },
+    { grants: [{ ...row, matchesEvaluation: false, matchesReservationPoints: false }] },
+    { grants: [{ ...row, matchesEvaluation: true, matchesReservationPoints: 'false' }] },
+    { grants: [{ ...row, matchesEvaluation: true, matchesReservationPoints: null }] },
+    { grants: [{ ...row, matchesEvaluation: true, reservedPoints: 1200 }] },
     { grants: [{ ...row, matchesEvaluation: true }], outstandingRuleCount: undefined },
     { grants: [{ ...row, matchesEvaluation: false }], outstandingRuleCount: 0 },
     {
