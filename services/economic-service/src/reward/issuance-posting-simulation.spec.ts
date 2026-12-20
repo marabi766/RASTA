@@ -388,6 +388,73 @@ describe('tenant issuance reconciliation', () => {
       });
     }));
 
+  it('pins the tenant cutoff across owner reads and offsets a future revocation once on retry', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, simulation, readIssuance, recreate } = setup();
+      await expect(simulate()).resolves.toStrictEqual(first);
+      readIssuance.mockResolvedValueOnce({ ...issued, ...sibling });
+      await expect(
+        simulate(sibling, { rule, usage: { ...usage, beneficiaryUserId: otherUser } }),
+      ).resolves.toStrictEqual(first);
+
+      const cutoff = new Date(asOf);
+      const future = { ...revoked, ...sibling, revokedAt: '2026-04-03T00:00:00Z' };
+      let release!: (value: unknown) => void;
+      readIssuance
+        .mockClear()
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        )
+        .mockImplementation(async (_, id) => (id === issuanceId ? revoked : future));
+      const pending = simulation.reconcileTenant(page, cutoff);
+      expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
+      cutoff.setTime(Date.parse(future.revokedAt));
+      release(revoked);
+
+      const offset = { status: 'SIMULATED', addedPoints: -50 };
+      const duplicate = { status: 'REPLAY', addedPoints: 0 };
+      await expect(pending).resolves.toStrictEqual({
+        items: [
+          { issuanceId, ...offset },
+          { issuanceId: sibling.issuanceId, ...refused },
+        ],
+      });
+      expect(simulation.reversal(sibling)?.balance(sibling)).toStrictEqual({
+        netPoints: 50,
+        offsets: [],
+      });
+
+      const retry = () => recreate().reconcileTenant(page, cutoff);
+      await expect(retry()).resolves.toStrictEqual({
+        items: [
+          { issuanceId, ...duplicate },
+          { issuanceId: sibling.issuanceId, ...offset },
+        ],
+      });
+      await expect(retry()).resolves.toStrictEqual({
+        items: [
+          { issuanceId, ...duplicate },
+          { issuanceId: sibling.issuanceId, ...duplicate },
+        ],
+      });
+      const reads = [
+        [organizationId, issuanceId],
+        [organizationId, sibling.issuanceId],
+      ];
+      expect(readIssuance.mock.calls).toStrictEqual([...reads, ...reads, ...reads]);
+      for (const [award, revokedAt] of [
+        [request, revoked.revokedAt],
+        [sibling, future.revokedAt],
+      ] as const) {
+        expect(simulation.reversal(award)?.balance(award)).toStrictEqual({
+          netPoints: 0,
+          offsets: [{ issuanceId: award.issuanceId, ruleId: rule.ruleId, revokedAt, points: -50 }],
+        });
+      }
+    }));
+
   it('snapshots the page before a concurrent posting and shares the beneficiary offset', () =>
     runWithContext(principal(), async () => {
       const { simulate, simulation, readIssuance, recreate } = setup();
