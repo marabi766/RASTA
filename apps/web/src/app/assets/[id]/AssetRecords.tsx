@@ -909,9 +909,14 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
   if (evidence.kind !== 'OK') {
     return <Alert tone="warning">وضعیت مدارک نامشخص است. صفحه را دوباره بارگذاری کنید.</Alert>;
   }
-  const { attached, removed } = evidence.data;
+  const { coveragePeriod, attached, removed } = evidence.data;
   return (
     <>
+      <p>
+        دورهٔ اعتبار بیمه‌نامه در زمان حادثه: از{' '}
+        <CoverageTime instant={Date.parse(coveragePeriod.validFrom)} /> تا{' '}
+        <CoverageTime instant={Date.parse(coveragePeriod.validTo)} /> به وقت تهران
+      </p>
       {attached + removed === 0 ? (
         <Alert tone="warning">
           در سازمان فعلی مدرکی برای این پرونده دیده نمی‌شود. مدارک لازم را از مسئول پرونده بپرسید.
