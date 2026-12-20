@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
-import { issued, member, reversedStatement, revoked } from './issuance.fixtures';
+import { issued, issuedStatement, member, reversedStatement, revoked } from './issuance.fixtures';
 import { IssuanceLookup } from './IssuanceLookup';
 
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
@@ -80,15 +80,57 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(writeThroughGateway).toHaveBeenCalledTimes(3);
 });
 
-it('clears points during rechecks, retries without retyping and drops the target on denial', async () => {
+const award = { originalPoints: '2001', compensationPoints: '0', remainingPoints: '2001' };
+const match = (statement: typeof award) => ({
+  kind: 'CREATED' as const,
+  correlationId: 'test',
+  data: { source: 'FIXTURE', statement },
+});
+const changed = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.';
+const unchanged = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.';
+
+it('compares consecutive successful offsets only until the member enters another reference', async () => {
   const session = member();
   jest.mocked(currentSession).mockResolvedValue(session);
-  const award = { originalPoints: '2001', compensationPoints: '0', remainingPoints: '2001' };
-  const match = (statement: typeof award) => ({
-    kind: 'CREATED' as const,
-    correlationId: 'test',
-    data: { source: 'FIXTURE', statement },
-  });
+  jest
+    .mocked(writeThroughGateway)
+    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(reversedStatement))
+    .mockResolvedValueOnce(match(issuedStatement));
+  render(<IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />);
+  const input = screen.getByRole('textbox');
+  const submit = screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' });
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(submit);
+  expect(await screen.findByRole('status')).not.toHaveTextContent('آخرین بررسی موفق');
+  const recheck = screen.getByRole('button', { name: /بررسی دوباره/ });
+  fireEvent.click(recheck);
+  expect(await screen.findByRole('status')).toHaveTextContent(unchanged);
+  fireEvent.click(recheck);
+  const result = await screen.findByRole('status');
+  expect(result).toHaveTextContent(changed);
+  expect(result).toHaveTextContent('−۲٬۰۰۱');
+  expect(result).not.toHaveTextContent(unchanged);
+
+  fireEvent.change(input, { target: { value: issued.issuanceId } });
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
+  fireEvent.click(submit);
+  const fresh = await screen.findByRole('status');
+  expect(fresh).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
+  expect(fresh).not.toHaveTextContent(/آخرین بررسی موفق|۲٬۰۰۱/);
+  expect(jest.mocked(writeThroughGateway).mock.calls.map(([, request]) => request.body)).toEqual([
+    { issuanceId: revoked.issuanceId },
+    { issuanceId: revoked.issuanceId },
+    { issuanceId: revoked.issuanceId },
+    { issuanceId: issued.issuanceId },
+  ]);
+});
+
+it('compares against the last success after an outage and drops the comparison on denial', async () => {
+  const session = member();
+  jest.mocked(currentSession).mockResolvedValue(session);
   jest
     .mocked(writeThroughGateway)
     .mockResolvedValueOnce(match(award))
@@ -109,10 +151,11 @@ it('clears points during rechecks, retries without retyping and drops the target
   expect(recheck).toBeDisabled();
   expect(screen.queryByRole('status')).toBeNull();
   expect(await screen.findByRole('alert')).toHaveTextContent('دریافت امتیاز صدور ممکن نشد');
-  expect(view.container.innerHTML).not.toContain('۲٬۰۰۱');
-  for (let read = 0; read < 2; read++) {
+  expect(view.container.innerHTML).not.toMatch(/۲٬۰۰۱|آخرین بررسی موفق/);
+  for (const comparison of [changed, unchanged]) {
     fireEvent.click(recheck);
     const result = await screen.findByRole('status');
+    expect(result).toHaveTextContent(comparison);
     expect(
       within(result)
         .getAllByRole('definition')
@@ -124,6 +167,7 @@ it('clears points during rechecks, retries without retyping and drops the target
   fireEvent.click(recheck);
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(screen.queryByRole('status')).toBeNull();
+  expect(view.container.innerHTML).not.toMatch(/۲٬۰۰۱|آخرین بررسی موفق|private-revoked|recheckRef/);
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
   expect(writeThroughGateway).toHaveBeenCalledTimes(5);
 });

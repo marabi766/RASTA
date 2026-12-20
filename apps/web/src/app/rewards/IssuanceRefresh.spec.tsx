@@ -239,10 +239,14 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   fireEvent.click(checkThird);
   expect(checkThird).toBeDisabled();
   expect(await within(last).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
+  expect(within(last).getByRole('status')).toHaveTextContent(
+    'از آخرین بررسی موفق تغییری نکرده است',
+  );
   fireEvent.click(checkThird);
   expect(within(last).queryByRole('status')).toBeNull();
   const latest = await within(last).findByRole('status');
   expect(latest).toHaveTextContent('نتیجهٔ بررسی دوبارهٔ صدور ۳');
+  expect(latest).toHaveTextContent('از آخرین بررسی موفق تغییر کرده است');
   expect(latest).toHaveTextContent('به‌روزرسانی سابقهٔ صدور');
   expect(within(first).queryByRole('status')).toBeNull();
   const statements = Array.from(section.querySelectorAll('dl'), (list) =>
@@ -257,6 +261,9 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   ]);
   fireEvent.click(within(first).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۱' }));
   expect(await within(first).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
+  expect(within(first).getByRole('status')).toHaveTextContent(
+    'از آخرین بررسی موفق تغییری نکرده است',
+  );
   expect(latest).toBeVisible();
   expect(mockRefresh).not.toHaveBeenCalled();
   expect(gateway.mock.calls).toHaveLength(3);
