@@ -19,19 +19,42 @@ import {
   insuranceQuoteResponseSchema,
 } from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
-import { FixtureNewSaleProvider } from './new-sale-issuance';
+import { FixtureNewSaleProvider, InMemoryFixtureAcknowledgements } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
-import { simulationResponseSchema } from './renewal-issuance';
+import { simulationResponseSchema, type SimulationRequest } from './renewal-issuance';
 
 const assetId = 'AST_01J00000000000000000000000';
 const path = `/v1/assets/${assetId}/insurance-simulations`;
 const key = 'sample-simulation-key';
 const now = new Date('2028-02-28T15:00:00Z');
 const window = fixtureSaleWindow(now);
-const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA } as const;
 const enabled = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
   '{"provinceId":"sample","modules":["insurance"]}',
 );
+
+function expectedProof(token: string, reference: string, body: SimulationRequest): string {
+  const { sample, window, offer } = body.selection;
+  return createHmac('sha256', token)
+    .update(
+      JSON.stringify([
+        'rasta:insurance-simulation:v1',
+        'org-a',
+        assetId,
+        key,
+        reference,
+        sample,
+        window.coverage,
+        window.validFrom,
+        window.validTo,
+        offer.currency,
+        offer.premiumMinor,
+        offer.deductibleMinor,
+        ...('ownershipBinding' in body ? [body.renewalPolicyId, body.ownershipBinding] : []),
+      ]),
+    )
+    .digest('base64url');
+}
 
 describe('POST insurance-simulations', () => {
   let app: INestApplication;
@@ -53,7 +76,7 @@ describe('POST insurance-simulations', () => {
     transaction,
     enqueueEvent: publish,
   } as unknown as AssetRepository;
-  const recordReply = FixtureNewSaleProvider.prototype.simulate;
+  const { simulate: recordReply, lookup: readReply } = FixtureNewSaleProvider.prototype;
   const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
   const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
   const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
@@ -111,6 +134,8 @@ describe('POST insurance-simulations', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    simulate.mockReset().mockImplementation(recordReply);
+    lookup.mockReset().mockImplementation(readReply);
     jest.useFakeTimers({
       now,
       doNotFake: [
@@ -146,6 +171,95 @@ describe('POST insurance-simulations', () => {
   afterAll(async () => {
     jest.restoreAllMocks();
     await app.close();
+  });
+
+  async function checkStatusRecovery(body: SimulationRequest, token: string): Promise<void> {
+    const recordPolicy = jest.spyOn(insurance, 'recordPolicy');
+    const shared = new InMemoryFixtureAcknowledgements('FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE');
+    const acknowledge = jest.spyOn(shared, 'recordIfAbsent');
+    // Both HTTP paths construct their own provider. Route only provider I/O
+    // through the same fixture so the real adapters still own every retry.
+    const provider = new FixtureNewSaleProvider(shared, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    simulate.mockImplementation(recordReply.bind(provider));
+    lookup.mockImplementation(readReply.bind(provider));
+
+    const renewal = 'ownershipBinding' in body;
+    const operation = renewal ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
+    const status = { ...body, operation };
+    const caller = (): request.Test => post().set('Authorization', `Bearer ${token}`);
+    const uncertain = { status: 'UNVERIFIED' };
+    await caller().send(body).expect(200, uncertain);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+    const [original] = acknowledge.mock.calls[0]!;
+    const reference = `SIM-${original.reference}`;
+    const receiptProof = expectedProof(token, reference, body);
+    expect(simulate.mock.calls).toEqual([[original.binding]]);
+    expect(lookup).not.toHaveBeenCalled();
+
+    async function denyForeignAccess(): Promise<void> {
+      const denied = [
+        await post().send(status).expect(401),
+        await caller().set('test-role', 'DRIVER').send(status).expect(403),
+        await caller().set('test-org', 'org-b').send(status).expect(404),
+        await caller()
+          .set('test-user', 'another')
+          .send(status)
+          .expect(renewal ? 404 : 409),
+      ];
+      for (const response of denied) {
+        expect(response.text).not.toContain(original.reference);
+        expect(response.text).not.toContain(receiptProof);
+        if (renewal) expect(response.text).not.toContain(body.ownershipBinding);
+      }
+    }
+
+    await denyForeignAccess();
+    expect(lookup).not.toHaveBeenCalled();
+    await caller().send(status).expect(200, uncertain);
+    expect(lookup.mock.calls).toEqual([[original.binding]]);
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ operation, status: 'UNVERIFIED', userId: 'user-sample' }),
+    );
+    expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    expect(attempts.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ responseBody: { status: 'TIMED_OUT' } }),
+      }),
+    );
+
+    const receipt = { status: 'SIMULATED', reference, receiptProof };
+    await caller().send(status).expect('Cache-Control', 'private, no-store').expect(200, receipt);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    await denyForeignAccess();
+    await caller().send(status).expect(200, receipt);
+    expect(lookup.mock.calls).toEqual([[original.binding], [original.binding]]);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+    expect(recordPolicy).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+    expect(attempts.updateMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ responseBody: { status: 'SIMULATED', reference } }),
+      }),
+    );
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation,
+        status: 'SIMULATED',
+        organizationId: 'org-a',
+        userId: 'user-sample',
+      }),
+    );
+    const logs = JSON.stringify(audit.mock.calls);
+    expect(logs).not.toContain(original.reference);
+    expect(logs).not.toContain(receiptProof);
+    expect(logs).not.toContain(token);
+    if (renewal) expect(logs).not.toContain(body.ownershipBinding);
+  }
+
+  it('recovers one bound new-sale receipt only by status after disconnect and a lookup outage', async () => {
+    await checkStatusRecovery({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
   });
 
   describe('bound renewal', () => {
@@ -187,9 +301,13 @@ describe('POST insurance-simulations', () => {
       );
       const response = await request(app.getHttpServer())
         .get(quotePath)
+        .set('Authorization', `Bearer ${token}`)
         .query({ renewalPolicyId, bindOwnership: 'true' })
         .expect(200);
       const quote = insuranceQuoteResponseSchema.parse(response.body);
+      if (!quote.ownershipBinding || quote.offers.sampleA.status !== 'AVAILABLE') {
+        throw new Error('Missing bound renewal offer');
+      }
       expect(quote.ownershipBinding).toMatch(/^[\w-]{43}$/);
       expect(response.body).not.toHaveProperty('ownershipGeneration');
       expect(response.text).not.toContain('private-transfer');
@@ -210,40 +328,22 @@ describe('POST insurance-simulations', () => {
         renewalPolicyId,
         ownershipBinding: quote.ownershipBinding,
         selection: { ...selection, window: quote.window, offer: quote.offers.sampleA },
-      };
+      } as const;
     }
+
+    it('recovers one bound renewal receipt only by status after disconnect and a lookup outage', async () => {
+      await checkStatusRecovery(await review(), token);
+    });
 
     it('rechecks the scoped quote and returns one bound receipt on retry and status', async () => {
       const body = await review();
       insurance = service(enabled);
-      const { window, offer, sample } = body.selection;
-      if (offer.status !== 'AVAILABLE') throw new Error('Missing fixture');
       const result = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
       if (result.status !== 'SIMULATED') throw new Error('Missing receipt');
-      const proof = createHmac('sha256', token)
-        .update(
-          JSON.stringify([
-            'rasta:insurance-simulation:v1',
-            'org-a',
-            assetId,
-            key,
-            result.reference,
-            sample,
-            window.coverage,
-            window.validFrom,
-            window.validTo,
-            offer.currency,
-            offer.premiumMinor,
-            offer.deductibleMinor,
-            renewalPolicyId,
-            body.ownershipBinding,
-          ]),
-        )
-        .digest('base64url');
       expect(result).toEqual({
         status: 'SIMULATED',
         reference: result.reference,
-        receiptProof: proof,
+        receiptProof: expectedProof(token, result.reference, body),
       });
       await submit().send(body).expect(200, result);
       await submit()
@@ -399,25 +499,10 @@ describe('POST insurance-simulations', () => {
       expect(simulate).not.toHaveBeenCalled();
       const result = simulationResponseSchema.parse((await submit()).body);
       if (result.status !== 'SIMULATED') throw new Error('Missing fixture result');
-      const proof = createHmac('sha256', token)
-        .update(
-          JSON.stringify([
-            'rasta:insurance-simulation:v1',
-            'org-a',
-            assetId,
-            key,
-            result.reference,
-            sample,
-            window.coverage,
-            window.validFrom,
-            window.validTo,
-            offer.currency,
-            offer.premiumMinor,
-            offer.deductibleMinor,
-          ]),
-        )
-        .digest('base64url');
-      expect(result).toHaveProperty('receiptProof', proof);
+      expect(result).toHaveProperty(
+        'receiptProof',
+        expectedProof(token, result.reference, { selection: reviewed }),
+      );
       expect((await submit()).body).toEqual(result);
       await post()
         .send({ selection: reviewed })
