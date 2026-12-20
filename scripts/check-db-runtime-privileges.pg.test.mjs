@@ -254,6 +254,11 @@ test('a table the migrator creates later reaches the runtime role as DML', () =>
   assert.deepEqual(findings(), []);
 });
 
+function addMigration(dir, name, sql) {
+  mkdirSync(join(dir, 'migrations', name));
+  writeFileSync(join(dir, 'migrations', name, 'migration.sql'), sql);
+}
+
 /** A Prisma project in a temporary directory: `migrations` maps name → SQL. */
 function prismaProject(migrations) {
   const dir = mkdtempSync(join(tmpdir(), 'd045-prisma-'));
@@ -264,8 +269,7 @@ function prismaProject(migrations) {
   mkdirSync(join(dir, 'migrations'));
   writeFileSync(join(dir, 'migrations', 'migration_lock.toml'), 'provider = "postgresql"\n');
   for (const [name, sql] of Object.entries(migrations)) {
-    mkdirSync(join(dir, 'migrations', name));
-    writeFileSync(join(dir, 'migrations', name, 'migration.sql'), sql);
+    addMigration(dir, name, sql);
   }
   return dir;
 }
@@ -1523,6 +1527,99 @@ const DIGEST_BY_TRIGGER = eligibilityClockSql`
   SELECT status FROM demand_aggregation WHERE id = 'AGG-D138';
   ROLLBACK;`;
 
+const PURCHASE_DETAIL = '20261217170000_purchase_reward_reservation_detail';
+
+// Probe the original package before any later migration can mask a missing
+// constraint or grant. Roll back the trial details because down refuses real awards.
+function checkPurchaseDetailPackage({ run, runtime, migrator, deploy, down }) {
+  const parents = () =>
+    run(
+      `SELECT to_jsonb(e) FROM reward_source_evaluation e
+       WHERE organization_id IN ('ORG-A', 'ORG-B') ORDER BY organization_id, source_reference`,
+      runtime,
+    );
+  run(
+    `INSERT INTO reward_source_evaluation
+       (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+     VALUES
+       ('ORG-A', 'ORDER_COMPLETED', 'SHARED', 'EVENT', 'EVT-1', 'EVALUATED', ARRAY['RULE-1']),
+       ('ORG-B', 'ORDER_COMPLETED', 'SHARED', 'EVENT', 'EVT-2', 'EVALUATED', ARRAY['RULE-1']),
+       ('ORG-A', 'ORDER_COMPLETED', 'A-ONLY', 'EVENT', 'EVT-3', 'EVALUATED', ARRAY['RULE-1'])`,
+    runtime,
+  );
+  const before = parents();
+  assert.equal(before.split('\n').length, 3);
+  const state = () =>
+    run(
+      `SELECT to_regclass('public.reward_purchase_reservation_detail') IS NOT NULL,
+              to_regprocedure('public.preserve_purchase_reward_detail()') IS NOT NULL,
+              count(*), count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL)
+       FROM _prisma_migrations WHERE migration_name = '${PURCHASE_DETAIL}'`,
+      migrator,
+    );
+  const insert = `INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key) VALUES`;
+  const applyAndCheck = () => {
+    deploy();
+    assert.equal(state(), 't|t|1|1');
+    assert.equal(parents(), before);
+    assert.equal(
+      run(
+        `BEGIN;
+         SELECT current_user;
+         ${insert}
+           ('ORG-A', 'ORDER_COMPLETED', 'SHARED', 'RULE-1', 5, '2026-03'),
+           ('ORG-B', 'ORDER_COMPLETED', 'SHARED', 'RULE-1', 7, '2026-03');
+         DO $$
+         DECLARE failed_constraint text;
+         BEGIN
+           BEGIN
+             ${insert} ('ORG-A', 'ORDER_COMPLETED', 'SHARED', 'RULE-1', 9, '2026-03');
+             RAISE EXCEPTION 'duplicate reservation accepted';
+           EXCEPTION WHEN unique_violation THEN
+             GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+             IF failed_constraint IS DISTINCT FROM 'reward_purchase_reservation_detail_pkey' THEN
+               RAISE;
+             END IF;
+           END;
+           BEGIN
+             ${insert} ('ORG-B', 'ORDER_COMPLETED', 'A-ONLY', 'RULE-1', 5, '2026-03');
+             RAISE EXCEPTION 'foreign evaluation accepted';
+           EXCEPTION WHEN foreign_key_violation THEN
+             GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+             IF failed_constraint IS DISTINCT FROM 'fk_purchase_detail_evaluation' THEN
+               RAISE;
+             END IF;
+           END;
+           BEGIN
+             UPDATE reward_purchase_reservation_detail SET points = 9
+             WHERE organization_id = 'ORG-A' AND source_reference = 'SHARED';
+             RAISE EXCEPTION 'runtime changed recorded points';
+           EXCEPTION WHEN SQLSTATE '23001' THEN NULL;
+           END;
+           BEGIN
+             DELETE FROM reward_purchase_reservation_detail
+             WHERE organization_id = 'ORG-B' AND source_reference = 'SHARED';
+             RAISE EXCEPTION 'runtime removed recorded points';
+           EXCEPTION WHEN SQLSTATE '23001' THEN NULL;
+           END;
+         END $$;
+         SELECT organization_id, points FROM reward_purchase_reservation_detail
+         WHERE organization_id IN ('ORG-A', 'ORG-B') ORDER BY organization_id;
+         ROLLBACK;`,
+        runtime,
+      ),
+      `${runtime}\nORG-A|5\nORG-B|7`,
+    );
+  };
+  assert.equal(state(), 'f|f|0|0');
+  applyAndCheck();
+  run(`BEGIN;\n${down}\nCOMMIT;`, migrator);
+  assert.equal(state(), 'f|f|0|0');
+  assert.equal(parents(), before);
+  applyAndCheck();
+}
+
 // Original migrations are already applied on a damaged cluster. Exercise the
 // declared repair list with real service signatures and real runtime logins —
 // on a PID-scoped role pair (#421 r1 F6): the service's own migrations, through
@@ -1530,7 +1627,7 @@ const DIGEST_BY_TRIGGER = eligibilityClockSql`
 // a copy of lib/. The real rasta_<svc> roles are never touched, and the test
 // proves it.
 for (const service of ['economic', 'procurement']) {
-  test(`${service}: old splitter damage is detected and repaired; healthy and damaged EXECUTE ACLs converge; a missing helper refuses only once its migration is recorded`, () => {
+  test(`${service}: old splitter damage is detected and repaired; healthy and damaged EXECUTE ACLs converge; a missing helper refuses only once its migration is recorded`, async (t) => {
     const svc = `d825${service[0]}${process.pid}`;
     const runtime = `rasta_${svc}`;
     const migrator = `${runtime}_migrator`;
@@ -1565,25 +1662,18 @@ for (const service of ['economic', 'procurement']) {
         assert.match(result.stderr, refusal);
       }
     };
+    const migrationDir = join(ROOT, 'services', `${service}-service`, 'prisma', 'migrations');
+    const names = readdirSync(migrationDir).filter((name) => /^\d/.test(name));
+    const sql = (name) =>
+      readFileSync(join(migrationDir, name, 'migration.sql'), 'utf8').replace(
+        new RegExp(`\\brasta_${service}\\b`, 'g'),
+        runtime,
+      );
     const project = prismaProject(
       Object.fromEntries(
-        readdirSync(join(ROOT, 'services', `${service}-service`, 'prisma', 'migrations'))
-          .filter((name) => /^\d/.test(name))
-          .map((name) => [
-            name,
-            readFileSync(
-              join(
-                ROOT,
-                'services',
-                `${service}-service`,
-                'prisma',
-                'migrations',
-                name,
-                'migration.sql',
-              ),
-              'utf8',
-            ).replace(new RegExp(`\\brasta_${service}\\b`, 'g'), runtime),
-          ]),
+        names
+          .filter((name) => service !== 'economic' || name < PURCHASE_DETAIL)
+          .map((name) => [name, sql(name)]),
       ),
     );
     const prisma = (...args) =>
@@ -1603,8 +1693,31 @@ for (const service of ['economic', 'procurement']) {
       ok(`CREATE DATABASE ${db} TEMPLATE template0 OWNER ${runtime}`, { database: 'postgres' });
       // Bootstrap: before any migration, no helper and nothing recorded — skipped.
       repair();
-      const deployed = prisma('migrate', 'deploy');
-      assert.equal(deployed.status, 0, deployed.stdout + deployed.stderr);
+      const deploy = () => {
+        const deployed = prisma('migrate', 'deploy');
+        assert.equal(deployed.status, 0, deployed.stdout + deployed.stderr);
+      };
+      deploy();
+      if (service === 'economic') {
+        await t.test(
+          'purchase reservation apply, down and reapply preserve evaluations and runtime access',
+          () => {
+            addMigration(project, PURCHASE_DETAIL, sql(PURCHASE_DETAIL));
+            checkPurchaseDetailPackage({
+              run,
+              runtime,
+              migrator,
+              deploy,
+              down: readFileSync(join(migrationDir, PURCHASE_DETAIL, 'down.sql'), 'utf8'),
+            });
+          },
+        );
+        // Finish the full chain, including the dependent compensation table.
+        for (const name of names.filter((name) => name > PURCHASE_DETAIL)) {
+          addMigration(project, name, sql(name));
+        }
+        deploy();
+      }
       assert.equal(inspect(), '');
       const healthy = acl();
       repair();
