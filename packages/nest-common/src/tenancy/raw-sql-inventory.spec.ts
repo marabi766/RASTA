@@ -119,6 +119,119 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
+describe('marketplace and inventory SQL', () => {
+  const market = 'services/marketplace-service/src/';
+  const stock = 'services/inventory-service/src/';
+  const order = market + 'order/order.repository.ts';
+  const catalogue = market + 'offer/catalogue.service.ts';
+  const returns = market + 'returns/return.repository.ts';
+  const items = stock + 'stock/stock.repository.ts';
+  const reservations = stock + 'reservation/reservation.repository.ts';
+  const lockOwner = '"organization_id" = ${organizationId} AND "id" = ${id}';
+
+  it.each<[string, string, number]>([
+    [order, 'o.id = ANY(${ordered}::text[])', 1],
+    [order, 'FOR UPDATE OF o', 1],
+    [order, 'FOR SHARE OF p', 1],
+    [order, 'organization_id = ${supplierOrganizationId}', 2],
+    [order, 'id = ${line.offerId}', 2],
+    [order, 'available_quantity >= ${line.quantity}', 1],
+    [order, 'id = ${orderId} ${buyerScope}', 1],
+    [returns, 'id = ${id} ${scope}', 1],
+    [catalogue, '${matching} AND ${attainable}', 1],
+    [catalogue, 'o.organization_id = ANY(${[...eligible]}::text[])', 1],
+    [catalogue, "id = ${productId} AND status = 'ACTIVE' FOR SHARE", 1],
+    [catalogue, 'id = ${offerId} ${scope} FOR UPDATE', 1],
+    [items, lockOwner, 1],
+    [items, '${mode}', 1],
+    [items, '${input.item.organizationId}, ${input.item.warehouseId}', 1],
+    [reservations, lockOwner, 1],
+    [reservations, 'FOR UPDATE', 2],
+    [reservations, '${input.organizationId}, ${input.warehouseId}, ${input.stockItemId}', 1],
+    [
+      stock + 'shipment/shipment.repository.ts',
+      '${input.organizationId}, ${input.shipmentId}, ${input.sequence}',
+      1,
+    ],
+    [stock + 'warehouse/warehouse.repository.ts', '${input.organizationId}, ${input.name}', 1],
+  ])('requires fresh review in %s when replacing %s', (file, guard, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const original = sites(source, file);
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(original.map(key));
+    const changed = sites(source.replaceAll(guard, 'TRUE'), file);
+    expect(changed).toHaveLength(original.length);
+    expect(unclassified(changed, reviewed)).toHaveLength(count);
+  });
+
+  // Interpolated Prisma fragments are defined outside the hashed raw call.
+  it.each<[string, string]>([
+    [
+      items,
+      'const mode = options.skipLocked ? Prisma.sql`FOR UPDATE SKIP LOCKED` : Prisma.sql`FOR UPDATE`',
+    ],
+    [
+      order,
+      'const buyerScope = buyerOrganizationId === undefined ? Prisma.empty : Prisma.sql`AND organization_id = ${buyerOrganizationId}`',
+    ],
+    [
+      returns,
+      "if (typeof tenant === 'string') scope = Prisma.sql`AND organization_id = ${tenant}`",
+    ],
+    [
+      returns,
+      'else if (tenant) scope = Prisma.sql`AND supplier_organization_id = ${tenant.supplierOrganizationId}`',
+    ],
+    [catalogue, 'const owner = hasPlatformScope() ? undefined : getOrganizationId()'],
+    [
+      catalogue,
+      'const scope = owner === undefined ? Prisma.empty : Prisma.sql`AND organization_id = ${owner}`',
+    ],
+    [catalogue, "WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'"],
+    [
+      catalogue,
+      "const attainable = Prisma.sql`p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}",
+    ],
+  ])('retains the reviewed fragment in %s for %s', (file, fragment) => {
+    expect(readFileSync(join(root, file), 'utf8').replace(/\s+/g, ' ')).toContain(fragment);
+  });
+});
+describe('marketplace and inventory Jest references', () => {
+  const market = 'services/marketplace-service/src/';
+  const stock = 'services/inventory-service/src/';
+  const commands = stock + 'shared/command-authorization.spec.ts';
+
+  it.each<[string, RegExp, number]>([
+    [commands, /p\.tx\.\$queryRaw\b/g, 4],
+    [commands, /p\.tx\.\$queryRawUnsafe\b/g, 2],
+    [stock + 'stock/stock.repository.spec.ts', /tx\.\$queryRaw\b/g, 1],
+    [market + 'order/order.controller.spec.ts', /h\.tx\.\$executeRaw\b/g, 3],
+    [market + 'offer/catalogue.audit.spec.ts', /h\.tx\.\$queryRaw\b/g, 15],
+  ])('does not authorize executing %s mock %s', (file, method, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    const changed = sites(source.replace(method, '$&(sql)'), file);
+    expect(unclassified(changed, reviewed)).toHaveLength(count);
+  });
+
+  it('limits each search binding to the catalogue mock and rejects aliases', () => {
+    const file = market + 'offer/catalogue.search.spec.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    expect(reviewed).toHaveLength(9);
+    expect(source).toContain('const $queryRaw = jest.fn()');
+    const changed = source.replace(
+      /(const \{[^}]*?)\$queryRaw(?=[^}]*\}\s*=\s*catalogue\()/g,
+      '$1$queryRaw: execute',
+    );
+    expect(unclassified(sites(changed, file), reviewed)).toHaveLength(reviewed.length);
+  });
+});
 describe('asset insurance', () => {
   const insurance = 'services/asset-service/src/insurance/';
 
