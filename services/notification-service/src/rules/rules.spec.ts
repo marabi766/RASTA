@@ -6,6 +6,7 @@ import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
 import {
   INSPECTION_EXPIRING_RULE,
+  INSURANCE_EXPIRED_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_CANCELLED_RULE,
@@ -63,6 +64,7 @@ function declaredKeys(rule: NotificationRule): string[] {
 
 const RULES = [
   INSURANCE_EXPIRING_RULE,
+  INSURANCE_EXPIRED_RULE,
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_CANCELLED_RULE,
@@ -147,6 +149,7 @@ describe('rule catalogue', () => {
   it('indexes each supported event and rule key once', () => {
     expect([...RULES_BY_EVENT.keys()].sort()).toEqual([
       'INSPECTION_EXPIRING',
+      'INSURANCE_EXPIRED',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
       'ORDER_CANCELLED',
@@ -197,7 +200,10 @@ describe('rule catalogue', () => {
     { modules: ['procurement', 'rfq'], events: financeEvents },
     { modules: ['rewards'], events: financeEvents },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
-    { modules: ['insurance'], events: ['INSURANCE_EXPIRING', 'INSPECTION_EXPIRING'] },
+    {
+      modules: ['insurance'],
+      events: ['INSURANCE_EXPIRING', 'INSURANCE_EXPIRED', 'INSPECTION_EXPIRING'],
+    },
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
@@ -281,6 +287,28 @@ describe('rule catalogue', () => {
       renderInApp(template, { orderId: 'ORD_1', promisedDeliveryAt: 'bad-date' }),
     ).toThrow(RenderError);
     expect(() => renderInApp(template, {})).toThrow(RenderError);
+  });
+
+  it.each([
+    ['THIRD_PARTY', 'شخص ثالث'],
+    ['COMPREHENSIVE', 'بدنه'],
+    ['PASSENGER_ACCIDENT', 'حوادث سرنشین'],
+    ['LIABILITY', 'مسئولیت'],
+  ])('reports expired %s coverage in-app without confirming renewal', (coverage, label) => {
+    const rule = INSURANCE_EXPIRED_RULE;
+    expect(rule.recipientRoles).toEqual(['FLEET_MANAGER', 'ORGANIZATION_ADMIN']);
+    expect(rule.category).toBe('EXPIRY');
+    expect(rule.mandatoryChannels).toEqual([]);
+    expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+    const notice = renderInApp(rule.template, {
+      assetId: 'AST-SEED-1',
+      coverage,
+      validTo: '2026-10-17T06:00:00.000Z',
+    });
+    expect(notice.title).toBe('پوشش بیمهٔ ' + label + ' منقضی شد');
+    expect(notice.body).toContain('دستگاه AST-SEED-1 در تاریخ 1405/07/25 به پایان رسید');
+    expect(notice.body).toContain('این اعلان تمدید بیمه‌نامه را تأیید نمی‌کند');
+    expect(notice.actionPath).toBe('/assets/AST-SEED-1');
   });
 
   it('renders each rule from a payload its producer would send', () => {
@@ -425,6 +453,11 @@ describe('the producers still declare the fields the catalogue reads', () => {
   it('INSURANCE_EXPIRING', () => {
     const upstream = fieldsOf(assetEvents, 'insuranceExpiringPayload');
     for (const key of declaredKeys(INSURANCE_EXPIRING_RULE)) expect(upstream).toContain(key);
+  });
+
+  it('INSURANCE_EXPIRED', () => {
+    const upstream = fieldsOf(assetEvents, 'insuranceExpiredPayload');
+    for (const key of declaredKeys(INSURANCE_EXPIRED_RULE)) expect(upstream).toContain(key);
   });
 
   it('INSPECTION_EXPIRING', () => {

@@ -127,6 +127,21 @@ const insuranceExpiringPayload = z
   })
   .passthrough();
 
+const coverageLabels = {
+  THIRD_PARTY: 'شخص ثالث',
+  COMPREHENSIVE: 'بدنه',
+  PASSENGER_ACCIDENT: 'حوادث سرنشین',
+  LIABILITY: 'مسئولیت',
+};
+
+const insuranceExpiredPayload = z.object({
+  assetId: assetIdSchema,
+  organizationId: organizationIdSchema,
+  policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
+  coverage: z.enum(Object.keys(coverageLabels)),
+  validTo: recordedDateSchema,
+});
+
 const inspectionExpiringPayload = z
   .object({
     assetId: assetIdSchema,
@@ -172,7 +187,7 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 3;
+export const TEMPLATE_CATALOGUE_VERSION = 4;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
@@ -181,6 +196,17 @@ const insuranceExpiringTemplate: InAppTemplate = {
   body: 'تاریخ انقضای ثبت‌شده برای بیمه‌نامهٔ دستگاه {{assetId}} نزد {{insurerName}}، {{validTo}} است.',
   requiredVariables: ['assetId', 'insurerName', 'validTo'],
   dateVariable: 'validTo',
+  actionPath: '/assets/{{assetId}}',
+};
+
+const insuranceExpiredTemplate: InAppTemplate = {
+  key: 'insurance.expired.in-app',
+  version: TEMPLATE_CATALOGUE_VERSION,
+  title: 'پوشش بیمهٔ {{coverage}} منقضی شد',
+  body: 'اعتبار این بیمه‌نامه برای دستگاه {{assetId}} در تاریخ {{validTo}} به پایان رسید. این اعلان تمدید بیمه‌نامه را تأیید نمی‌کند. وضعیت بیمه را در پروندهٔ دستگاه بررسی کنید.',
+  requiredVariables: ['assetId', 'coverage', 'validTo'],
+  dateVariable: 'validTo',
+  choice: { variable: 'coverage', labels: new Map(Object.entries(coverageLabels)) },
   actionPath: '/assets/{{assetId}}',
 };
 
@@ -224,6 +250,26 @@ export const INSURANCE_EXPIRING_RULE: NotificationRule<z.infer<typeof insuranceE
   mandatoryChannels: [],
   recipientRoles: ASSET_WARNING_RECIPIENTS,
   template: insuranceExpiringTemplate,
+};
+
+export const INSURANCE_EXPIRED_RULE: NotificationRule<z.infer<typeof insuranceExpiredPayload>> = {
+  ruleKey: 'insurance.expired',
+  eventName: 'INSURANCE_EXPIRED',
+  eventVersion: 1,
+  subjectProducer: 'asset-service',
+  topic: SOURCE_TOPICS.insurance,
+  payloadSchema: insuranceExpiredPayload,
+  organizationId: (payload) => payload.organizationId,
+  subjectType: 'InsurancePolicy',
+  subjectId: (payload) => payload.policyId,
+  dedupeBucket: () => 'expired',
+  contextAllowlist: ['assetId', 'coverage', 'validTo'],
+  severity: 'WARNING',
+  classification: 'ROUTINE',
+  category: 'EXPIRY',
+  mandatoryChannels: [],
+  recipientRoles: ASSET_WARNING_RECIPIENTS,
+  template: insuranceExpiredTemplate,
 };
 
 export const INSPECTION_EXPIRING_RULE: NotificationRule<z.infer<typeof inspectionExpiringPayload>> =
@@ -923,6 +969,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   NotificationRule
 >([
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
+  [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [
@@ -969,7 +1016,9 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         event === INSPECTION_EXPIRING_RULE.eventName ||
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
         (financeEnabled && rule.category === 'FINANCE') ||
-        (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
+        ((event === INSURANCE_EXPIRING_RULE.eventName ||
+          event === INSURANCE_EXPIRED_RULE.eventName) &&
+          profile.modules.includes('insurance')),
     ),
   );
 }
