@@ -12,7 +12,7 @@ import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId } from '@/server/submission';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
-import { submitDecision, submitDecisionReceipt, submitReview } from './actions';
+import { submitDecision, submitDecisionReceipt, submitNextMatch, submitReview } from './actions';
 import ApprovalsPage from './page';
 
 jest.mock('@/server/credential-fetch', () => {
@@ -148,7 +148,7 @@ async function firstPage(): Promise<Record<string, string>> {
   return Object.fromEntries(url.searchParams);
 }
 function withheld(html: string): void {
-  expect(html).not.toContain('جست‌وجو در گام‌های همین صفحه');
+  expect(html).not.toContain('role="search"');
   for (const value of [
     terms.justification,
     terms.matrixDigest,
@@ -811,5 +811,132 @@ describe('explicit review after detail refresh', () => {
         });
       }
     });
+  });
+});
+
+describe('explicit next match', () => {
+  const inbox = '/procurement/discovery/approvals?';
+  function search(href: string): FormData {
+    const form = new FormData();
+    form.set('csrf', actor().csrfToken);
+    form.set('href', href);
+    form.set('buyer', 'G-TARGET');
+    form.set('rfq', 'RFQ_77');
+    return form;
+  }
+  function queuePage(buyer: string): void {
+    const row = { ...last, terms: { ...terms, organizationId: buyer } };
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        items: [row],
+        nextCursor: { ...nextCursor, organizationId: buyer },
+      }),
+    );
+  }
+
+  it('skips nonmatches, stops at the first matching page and discloses only matching summaries', async () => {
+    const href = inbox + new URLSearchParams(await firstPage());
+    queuePage('ORG-HIDDEN');
+    const rfqId = 'RFQ_' + '7'.repeat(26);
+    const target = { ...last, terms: { ...terms, rfqId, organizationId: 'ORG-TARGET' } };
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        items: [
+          { ...last, terms: { ...terms, rfqId, organizationId: 'ORG-OTHER' } },
+          target,
+          { ...last, terms: { ...terms, organizationId: 'ORG-TARGET-B' } },
+        ],
+        nextCursor: { ...nextCursor, organizationId: 'ORG-TARGET-B' },
+      }),
+    );
+    const result = await submitNextMatch(search(href));
+    expect(result).toEqual({
+      kind: 'FOUND',
+      matches: [
+        {
+          buyerId: 'ORG-TARGET',
+          approvalId: last.approvalId,
+          rfqId,
+          refreshHref: expect.stringContaining('?refresh='),
+        },
+      ],
+      nextHref: expect.stringContaining('?cursor='),
+    });
+    if (result.kind !== 'FOUND') throw new Error('missing match');
+    const refresh = result.matches[0]!.refreshHref;
+    expect(
+      [refresh, result.nextHref, ...gateway.mock.calls.map(([url]) => String(url))].join(' '),
+    ).not.toMatch(/G-TARGET|RFQ_|QOT_|ORG-SUPPLIER/);
+    expect(gateway).toHaveBeenCalledTimes(3);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init.method).toBe('GET');
+      expect(new Headers(init.headers).get('x-organization-id')).toBe(authority);
+    }
+    gateway.mockResolvedValueOnce(Response.json(target));
+    const detail = Object.fromEntries(new URL(refresh, 'http://localhost').searchParams);
+    expect(await render(detail)).toContain(formatMoney(terms.amountMinor));
+  });
+
+  it('bounds each click, retries the failed position and distinguishes exhaustion', async () => {
+    const href = inbox + new URLSearchParams(await firstPage());
+    for (const buyer of ['ORG-C', 'ORG-D', 'ORG-E']) queuePage(buyer);
+    const more = await submitNextMatch(search(href));
+    expect(more.kind).toBe('MORE');
+    expect(gateway).toHaveBeenCalledTimes(4);
+    if (more.kind !== 'MORE') throw new Error('missing continuation');
+    queuePage('ORG-F');
+    gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const retry = await submitNextMatch(search(more.nextHref));
+    expect(retry.kind).toBe('UNAVAILABLE');
+    if (retry.kind !== 'UNAVAILABLE') throw new Error('missing retry');
+    gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    expect(await submitNextMatch(search(retry.nextHref))).toEqual({ kind: 'END' });
+    expect(gateway).toHaveBeenCalledTimes(7);
+    expect(String(gateway.mock.calls[5][0])).toContain('organizationId=ORG-F');
+    expect(String(gateway.mock.calls[6][0])).toBe(String(gateway.mock.calls[5][0]));
+  });
+
+  it('rejects an expired position even after the session is refreshed', async () => {
+    const href = inbox + new URLSearchParams(await firstPage());
+    const afterExpiry = (actor().accessTokenExpiresAt + 1) * 1000;
+    jest.useFakeTimers({ now: afterExpiry });
+    try {
+      session.mockResolvedValue(actor());
+      expect(await submitNextMatch(search(href))).toEqual({ kind: 'EXPIRED' });
+      expectOnlyReads(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('refuses unscoped, altered, ambiguous and unauthorized searches before dispatch', async () => {
+    const params = await firstPage();
+    const href = inbox + new URLSearchParams(params);
+    for (const invalid of [
+      href + '&cursor=x',
+      href.replace('cursor=', 'refresh='),
+      inbox + 'cursor=' + params.cursor,
+    ]) {
+      expect(await submitNextMatch(search(invalid))).toEqual({ kind: 'EXPIRED' });
+    }
+    const form = search(href);
+    form.set('csrf', 'wrong');
+    expect(await submitNextMatch(form)).toEqual({ kind: 'EXPIRED' });
+    const duplicate = search(href);
+    duplicate.append('buyer', 'OTHER');
+    expect(await submitNextMatch(duplicate)).toEqual({ kind: 'INVALID' });
+    const empty = search(href);
+    empty.set('buyer', '');
+    empty.set('rfq', '');
+    expect(await submitNextMatch(empty)).toEqual({ kind: 'INVALID' });
+    session.mockResolvedValue(actor('ORG-B'));
+    expect(await submitNextMatch(search(href))).toEqual({ kind: 'EXPIRED' });
+    session.mockResolvedValue({ ...actor(), subject: 'other' });
+    expect(await submitNextMatch(search(href))).toEqual({ kind: 'EXPIRED' });
+    session.mockResolvedValue(actor(authority, { org_roles: ['ORG-A:AUDITOR'] }));
+    expect(await submitNextMatch(search(href))).toEqual({ kind: 'EXPIRED' });
+    session.mockResolvedValue(null);
+    expect(await submitNextMatch(search(href))).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expectOnlyReads(0);
   });
 });
