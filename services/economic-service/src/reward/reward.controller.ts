@@ -209,6 +209,12 @@ export class RewardController {
           description:
             'Only for an owned evaluation with no posted grant. NO_RULE means no rule applied. EVALUATED does not imply earned points.',
         },
+        outstandingRuleCount: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Distinct frozen rules for EVALUATED purchases with no posted grant. Omitted if the frozen list is empty or invalid.',
+        },
       },
     },
   })

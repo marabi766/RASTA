@@ -53,7 +53,11 @@ interface RewardStanding {
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 export type PurchaseLookup = RewardOwner &
-  ({ grantId: string } | { grantId: null; evaluation?: 'NO_RULE' | 'EVALUATED' });
+  (
+    | { grantId: string }
+    | { grantId: null; evaluation?: 'NO_RULE' }
+    | { grantId: null; evaluation: 'EVALUATED'; outstandingRuleCount?: number }
+  );
 const purchaseIdentity = {
   id: true,
   organizationId: true,
@@ -62,17 +66,23 @@ const purchaseIdentity = {
   sourceReference: true,
 } as const;
 
-const evaluationIdentity = {
+const purchaseEvaluation = {
   organizationId: true,
   subjectUserId: true,
   triggerEvent: true,
   sourceReference: true,
   origin: true,
   outcome: true,
+  ruleIds: true,
 } as const;
 
+function frozenPurchaseRules(ruleIds: readonly string[]): Set<string> | undefined {
+  if (!ruleIds.length || ruleIds.some((id) => !id || /\s/u.test(id))) return undefined;
+  return new Set(ruleIds);
+}
+
 function matchesPurchaseEvaluation(
-  row: Prisma.RewardSourceEvaluationGetPayload<{ select: typeof evaluationIdentity }>,
+  row: Prisma.RewardSourceEvaluationGetPayload<{ select: typeof purchaseEvaluation }>,
   scope: RewardOwner,
   orderId: string,
 ): boolean {
@@ -1170,7 +1180,7 @@ export class RewardService {
 
         const evaluation = await tx.rewardSourceEvaluation.findFirst({
           where: { ...source, subjectUserId: scope.userId, origin: 'EVENT' },
-          select: evaluationIdentity,
+          select: purchaseEvaluation,
         });
         if (
           !evaluation ||
@@ -1178,7 +1188,14 @@ export class RewardService {
           (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED')
         )
           return missing;
-        return { ...missing, evaluation: evaluation.outcome };
+        if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
+        // No grant in this snapshot, so every distinct frozen rule is outstanding.
+        const rules = frozenPurchaseRules(evaluation.ruleIds);
+        return {
+          ...missing,
+          evaluation: 'EVALUATED',
+          ...(rules && { outstandingRuleCount: rules.size }),
+        };
       },
       { isolationLevel: 'RepeatableRead' },
     );
@@ -1246,19 +1263,18 @@ export class RewardService {
             origin: 'EVENT',
             outcome: 'EVALUATED',
           },
-          select: { ...evaluationIdentity, ruleIds: true },
+          select: purchaseEvaluation,
         });
         if (
           !evaluation ||
           !matchesPurchaseEvaluation(evaluation, scope, anchor.sourceReference) ||
-          evaluation.outcome !== 'EVALUATED' ||
-          !evaluation.ruleIds.length ||
-          evaluation.ruleIds.some((id) => !id || /\s/u.test(id))
+          evaluation.outcome !== 'EVALUATED'
         )
           return detail;
 
         // Legacy grants outside the frozen set cannot satisfy a different rule.
-        const outstanding = new Set(evaluation.ruleIds);
+        const outstanding = frozenPurchaseRules(evaluation.ruleIds);
+        if (!outstanding) return detail;
         for (const row of rows) outstanding.delete(row.ruleId);
         return { ...detail, outstandingRuleCount: outstanding.size };
       },
