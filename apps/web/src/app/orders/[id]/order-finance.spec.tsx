@@ -5,12 +5,22 @@ import TransactionPage from '@/app/transactions/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { readOrderFinance } from '@/server/order-finance';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
-import { BUYER, COMPLETED_ORDER, STRANGER, SUPPLIER } from '@/test/return-fixtures';
+import {
+  AUTHORIZED,
+  BUYER,
+  COMPLETED_ORDER,
+  INSPECTED_SHIPMENT,
+  LINE_A,
+  STRANGER,
+  SUPPLIER,
+} from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
+import { ReturnCreditCoverage } from './OrderDetailScreen';
 import OrderPage from './page';
 
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
@@ -410,4 +420,170 @@ it('denies the order itself to an auditor even alongside the administrator role'
   await visit({ roles: ['ORGANIZATION_ADMIN', 'AUDITOR'] });
   expect(screen.queryByRole('heading', { name: heading })).toBeNull();
   expect(gateway.mock.calls.some(([r]) => /^\/v1\/(orders|transactions)/.test(r.path))).toBe(false);
+});
+
+describe('buyer reversal coverage', () => {
+  const resolvedAt = '2026-10-12T08:00:00.000Z';
+  const first = {
+    ...AUTHORIZED,
+    id: 'RET_' + 'A'.repeat(26),
+    status: 'RESOLVED',
+    resolvedAt,
+    returnShipmentId: INSPECTED_SHIPMENT.id,
+  };
+  const second = {
+    ...first,
+    id: 'RET_' + 'B'.repeat(26),
+    returnShipmentId: 'RSP_' + 'B'.repeat(26),
+  };
+  const half = '26700000';
+  const total = '53400000';
+  const current = {
+    ...order,
+    totalAmountMinor: total,
+    lines: order.lines
+      .filter((line) => line.id === LINE_A)
+      .map((line) => ({
+        ...line,
+        quantity: 6,
+        lineTotalMinor: total,
+      })),
+  };
+  const partial = 'بخشی از مبلغ اولیهٔ سفارش';
+  const full = 'کل مبلغ اولیهٔ سفارش';
+  const mismatch = 'هم‌خوان نیست';
+  const unknown = 'اطلاعات کافی';
+  const applied = { status: 'APPLIED', grossMinor: half };
+
+  async function compare(
+    status: string,
+    {
+      items = [first, second],
+      complete = true,
+      settlements = true,
+      last = {},
+    }: {
+      items?: (typeof first)[];
+      complete?: boolean;
+      settlements?: boolean;
+      last?: Record<string, unknown> | GatewayRequestError;
+    } = {},
+  ): Promise<string[]> {
+    const session = sessionFor(BUYER);
+    jest
+      .mocked(provincePageEnabled)
+      .mockImplementation((path) => path !== '/settlements' || settlements);
+    gateway.mockReset().mockImplementation(async ({ path }) => {
+      const correlationId = 'test-read';
+      if (path === `/v1/orders/${order.id}`) return { data: current, correlationId };
+      if (path === `/v1/transactions/${transaction.id}`)
+        return {
+          data: { ...transaction, status, grossAmountMinor: total, netAmountMinor: total },
+          correlationId,
+        };
+      for (const request of [first, second]) {
+        if (path === `/v1/return-shipments?returnRequestId=${request.id}&limit=50`) {
+          const shipment = {
+            ...INSPECTED_SHIPMENT,
+            id: request.returnShipmentId,
+            returnRequestId: request.id,
+            status: 'RESOLVED',
+            resolvedAt,
+            dispositions: [{ orderLineId: LINE_A, disposition: 'RESTOCK', quantity: 3 }],
+          };
+          return { data: { items: [shipment], nextCursor: null }, correlationId };
+        }
+        if (path === `/v1/settlements/${order.economicSettlementId}/returns/${request.id}`) {
+          if (request === second && last instanceof GatewayRequestError) throw last;
+          return {
+            data: {
+              orderId: order.id,
+              returnRequestId: request.id,
+              transactionId: transaction.id,
+              settlementId: order.economicSettlementId,
+              payerOrganizationId: BUYER,
+              payeeOrganizationId: SUPPLIER,
+              currency: 'IRR',
+              simulated: true,
+              grossAmountMinor: total,
+              outcome: applied,
+              ...(request === second ? last : {}),
+            },
+            correlationId,
+          };
+        }
+      }
+      throw new Error('unexpected gateway read');
+    });
+    const verified = await readOrderFinance(session, current);
+    if (verified?.kind !== 'VERIFIED') throw new Error('expected verified transaction');
+    const view = render(
+      await ReturnCreditCoverage({ finance: verified, requests: { items, complete } }),
+    );
+    expect(view.container.querySelector('[dir="rtl"]')).toBeVisible();
+    expect(view.container.textContent).not.toMatch(/[0-9۰-۹]|ریال|تومان|private|ORG-|STL_|TXN_/);
+    expect(view.container.querySelector('a,button,form')).toBeNull();
+    for (const [{ credential, method }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': BUYER,
+      });
+    }
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    return gateway.mock.calls.map(([r]) => r.path);
+  }
+
+  it.each([
+    ['PARTIALLY_REVERSED', '26699999', partial],
+    ['REVERSED', half, full],
+    ['REVERSED', '26699999', mismatch],
+    ['PARTIALLY_REVERSED', half, mismatch],
+    ['SETTLED', half, mismatch],
+  ])(
+    'compares %s with the sum through the last rial (%s)',
+    async (status, grossMinor, expected) => {
+      await compare(status, { last: { outcome: { ...applied, grossMinor } } });
+      expect(screen.getByText(expected, { exact: false })).toBeVisible();
+    },
+  );
+
+  it('counts an overlapping page once, even if counting twice would cover the whole order', async () => {
+    const paths = await compare('PARTIALLY_REVERSED', { items: [first, { ...first }] });
+    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(1);
+    expect(screen.getByText(partial, { exact: false })).toBeVisible();
+  });
+
+  it.each(['PENDING', 'REJECTED', 'UNLINKED'])('excludes a verified %s outcome', async (status) => {
+    await compare('PARTIALLY_REVERSED', { last: { outcome: { status } } });
+    expect(screen.getByText(partial, { exact: false })).toBeVisible();
+  });
+
+  it.each([
+    new GatewayRequestError(404, 'private-reason'),
+    { transactionId: 'TXN_OTHER' },
+    { settlementId: 'STL_OTHER' },
+    { payerOrganizationId: STRANGER },
+    { payeeOrganizationId: STRANGER },
+    { outcome: { ...applied, grossMinor: '26700001' } },
+  ])('withholds both conclusions when the last credit cannot be verified (%#)', async (last) => {
+    await compare('REVERSED', { last });
+    expect(screen.getByText(unknown, { exact: false })).toBeVisible();
+    expect(screen.queryByText(mismatch, { exact: false })).toBeNull();
+  });
+
+  it.each([
+    { complete: false },
+    { items: [] },
+    { settlements: false },
+    { items: [first, { ...first, version: first.version + 1 }] },
+    { items: [first, { ...second, returnShipmentId: first.returnShipmentId }] },
+    { items: [first, { ...second, buyerOrganizationId: STRANGER }] },
+    { items: [first, { ...second, supplierOrganizationId: STRANGER }] },
+    { items: [first, second, { ...first, id: 'RET_OTHER', returnShipmentId: 'RSP_OTHER' }] },
+  ])('rejects unusable lists or access before following any return (%#)', async (options) => {
+    const paths = await compare('REVERSED', options);
+    expect(paths).toHaveLength(2);
+    expect(screen.getByText(unknown, { exact: false })).toBeVisible();
+  });
 });
