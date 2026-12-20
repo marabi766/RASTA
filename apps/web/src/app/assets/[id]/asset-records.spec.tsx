@@ -1,5 +1,5 @@
 import tailwind from '@tailwindcss/postcss';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import postcss from 'postcss';
 
@@ -15,12 +15,19 @@ import { actingAccessToken } from '@/test/session-token';
 
 import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import { HistoryDateField } from './AssetRecordsPolicyLookup';
-import { submitInsuranceReview } from './insurance-actions';
+import {
+  submitInsuranceReview,
+  submitPolicyVerification,
+  type VerificationState,
+} from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
-jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
+jest.mock('./insurance-actions', () => ({
+  submitInsuranceReview: jest.fn(),
+  submitPolicyVerification: jest.fn(),
+}));
 jest.mock('@/server/assets', () => ({ readFromGateway: jest.fn() }));
 jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
 jest.mock('@/server/env', () => ({
@@ -124,6 +131,99 @@ describe('the policies', () => {
     const list = within(screen.getByTestId('policy-list'));
     expect(list.getByText(`مغایرت با نمونه در ${label}`)).toBeVisible();
     expect(list.getByText('تأیید نشده است')).toBeVisible();
+  });
+
+  describe('refreshing an unavailable fixture', () => {
+    const refresh = { assetId: 'AST-A', policyId: 'INS_1', token: 'view', csrfToken: 'csrf' };
+    const row = policy({
+      verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' },
+      verificationRefresh: refresh,
+    });
+    const props = {
+      policies: ok([row]),
+      inspections: ok([]),
+      now: NOW,
+      quoteLinks: { assetId: refresh.assetId, context: 'pinned' },
+    };
+    const button = () => screen.queryByRole('button', { name: 'بررسی دوبارهٔ نمونه' });
+    const action = jest.mocked(submitPolicyVerification);
+    afterEach(() => action.mockReset());
+
+    it.each([
+      ['MATCH', 'با نمونه مطابقت دارند', '۰'],
+      ['MISMATCH', 'مغایرت با نمونه در نوع پوشش', '۱'],
+    ] as const)(
+      'updates filters and card for %s without changing recorded or live status',
+      async (result, message, count) => {
+        action.mockResolvedValueOnce({ kind: 'CHECKED', result, message });
+        render(<AssetRecords {...props} />);
+        expect(button()).toHaveAttribute('type', 'button');
+        fireEvent.click(button()!);
+        const list = within(screen.getByTestId('policy-list'));
+        expect(await list.findByText(message)).toBeInTheDocument();
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(action).toHaveBeenCalledWith(
+          refresh.assetId,
+          row.id,
+          refresh.token,
+          expect.any(FormData),
+        );
+        expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+          [CSRF_FIELD, refresh.csrfToken],
+        ]);
+        expect(list.getByText('معتبر')).toBeInTheDocument();
+        expect(list.getByText('تأیید نشده است')).toBeInTheDocument();
+        expect(list.getByRole('listitem')).toHaveAttribute('data-unavailable', 'false');
+        expect(
+          screen.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۰)' }),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByRole('radio', { name: 'مغایرت با نمونه (' + count + ')' }),
+        ).toBeInTheDocument();
+        expect(button()).toBeNull();
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      },
+    );
+
+    it('drops a late reply on asset change and hides stale or forbidden controls', async () => {
+      let resolve!: (value: VerificationState) => void;
+      action.mockReturnValueOnce(
+        new Promise((done) => {
+          resolve = done;
+        }),
+      );
+      const { rerender } = render(<AssetRecords {...props} />);
+      fireEvent.click(button()!);
+      expect(button()).toBeDisabled();
+      const quoteLinks = { ...props.quoteLinks, assetId: 'AST-B' };
+      rerender(<AssetRecords {...props} quoteLinks={quoteLinks} />);
+      expect(button()).toBeNull();
+      const other = {
+        ...row,
+        verificationRefresh: { ...refresh, assetId: quoteLinks.assetId, token: 'second' },
+      };
+      rerender(<AssetRecords {...props} quoteLinks={quoteLinks} policies={ok([other])} />);
+      await act(async () => resolve({ kind: 'CHECKED', result: 'MATCH', message: 'stale' }));
+      expect(screen.queryByText('stale')).toBeNull();
+      expect(button()).toBeEnabled();
+      rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+      expect(button()).toBeNull();
+    });
+
+    it('keeps failure retryable without implying successful verification', async () => {
+      action
+        .mockRejectedValueOnce(new Error('private'))
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      render(<AssetRecords {...props} />);
+      for (const attempt of [1, 2]) {
+        fireEvent.click(button()!);
+        expect(await screen.findByText(/بررسی دوبارهٔ نمونه ممکن نشد/)).toBeInTheDocument();
+        expect(button()).toBeEnabled();
+        expect(action).toHaveBeenCalledTimes(attempt);
+        expect(screen.getByText('تأیید نشده است')).toBeInTheDocument();
+        expect(screen.queryByText('private')).toBeNull();
+      }
+    });
   });
 
   it('names only differing recorded fields and keeps foreign evidence out of the dossier', () => {
