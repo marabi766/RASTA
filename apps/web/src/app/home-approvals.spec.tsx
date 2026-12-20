@@ -23,7 +23,15 @@ jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
   fetchCurrentUser: async () => ({
     kind: 'USER',
-    user: { id: 'USR-TEST', username: 'test', status: 'ACTIVE', memberships: [] },
+    user: {
+      id: 'USR-TEST',
+      username: 'test',
+      status: 'ACTIVE',
+      memberships: ['ORG-A', 'ORG-B'].map((organizationId) => ({
+        organizationId,
+        status: 'ACTIVE',
+      })),
+    },
   }),
 }));
 jest.mock('./PortalSidebar', () => ({ PortalSidebar: () => null, visiblePortalNavigation: () => [] }));

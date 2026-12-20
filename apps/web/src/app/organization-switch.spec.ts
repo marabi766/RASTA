@@ -224,7 +224,24 @@ describe.each([
     ['previous profile', { status: 200, body: previous }, 'سازمان فعال'],
     ['unavailable profile', { status: 503 }, 'سازمان فعال'],
   ])('renders only B’s identity or its safe fallback with a %s', async (_case, response, label) => {
-    answer = (request) => (request === profilePath ? response : { status: 404 });
+    answer = (request) => {
+      if (request === '/v1/users/me') {
+        return {
+          status: 200,
+          body: {
+            id: inB.subject,
+            username: inB.username,
+            status: 'ACTIVE',
+            activeOrganizationId: A,
+            memberships: [
+              { organizationId: A, organizationName: previous.name, status: 'ACTIVE' },
+              { organizationId: B, status: 'ACTIVE' },
+            ],
+          },
+        };
+      }
+      return request === profilePath ? response : { status: 404 };
+    };
     const tree = await run(path, params);
     expect(tree.key).toBe(`organization:${B}`);
 

@@ -117,7 +117,7 @@ function makeUser(overrides: Partial<CurrentUser> = {}): CurrentUser {
     activeOrganizationId: 'ORG-DEH-0001',
     memberships: [
       {
-        organizationId: 'ORG-DEH-0001',
+        organizationId: mockToken.organizationId ?? 'ORG-DEH-0001',
         organizationName: 'دهیاری نمونه یک',
         roles: Object.keys(ROLE_LABELS),
         status: 'ACTIVE',
@@ -381,6 +381,7 @@ describe('buyer return credit follow-up', () => {
     const params = Object.fromEntries(new URL(link.href).searchParams);
     home.unmount();
     mockToken.organizationId = STRANGER;
+    user = makeUser();
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({ kind: 'rejected', params: {} });
     await ReturnsPage({ searchParams: Promise.resolve(params) });
@@ -479,6 +480,7 @@ describe('supplier return queue', () => {
     const params = Object.fromEntries(new URL(link.href).searchParams);
     home.unmount();
     mockToken.organizationId = BUYER;
+    user = makeUser();
     gateway.mockResolvedValueOnce(emptyReturns);
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
@@ -948,6 +950,7 @@ describe('completed-purchase rewards shortcut', () => {
     });
     first.unmount();
     mockToken.organizationId = 'ORG-DEH-0002';
+    user = makeUser();
     expect((await renderHome()).container.querySelector(selector)).toBeNull();
     expect(gateway.mock.calls.map(([request]) => request.credential.organizationId))
       .toEqual(['ORG-DEH-0001', 'ORG-DEH-0001', 'ORG-DEH-0001', 'ORG-DEH-0001']);

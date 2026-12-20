@@ -25,10 +25,18 @@ jest.mock('@/server/gateway', () => ({
 }));
 jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
-  fetchCurrentUser: async () => ({
+  fetchCurrentUser: jest.fn(async () => ({
     kind: 'USER',
-    user: { id: 'U1', username: 'test', status: 'ACTIVE', memberships: [] },
-  }),
+    user: {
+      id: 'U1',
+      username: 'test',
+      status: 'ACTIVE',
+      memberships: ['ORG-A', 'ORG-B'].map((organizationId) => ({
+        organizationId,
+        status: 'ACTIVE',
+      })),
+    },
+  })),
 }));
 jest.mock('@/server/organizations', () => ({
   fetchOrganization: mockReadOrganization,
@@ -165,6 +173,7 @@ async function portal(
   const hrefs = entries.map(({ href }) => href).filter(journey);
   expect(hrefs.map((href) => href.split('&ctx=')[0]).sort()).toEqual([...expected].sort());
   expect(links('nav a').sort()).toEqual([...hrefs].sort());
+  expect(links('[aria-labelledby="organization-actions"] a').sort()).toEqual([...hrefs].sort());
   // Registration belongs in navigation and search, outside the curated home shortcuts.
   expect(links('[aria-labelledby="home-shortcuts"] a')).toEqual(
     expected
@@ -1196,3 +1205,72 @@ it('drops stale links, counts, records, tabs and cursors when switching organiza
   expect(await params(a)).toEqual({});
   history.replaceState(null, '', '/');
 });
+
+it('offers help when only personal links remain available', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const { home } = await portal(session(['AUDITOR', 'PROCUREMENT_USER']), []);
+  expect(home.querySelector('#organization-actions')).toBeNull();
+  expect(home.textContent).toContain('در این سازمان کاری برای شما در دسترس نیست');
+  expect(home.querySelector('a[href="/help"]')).not.toBeNull();
+});
+
+it.each(['removed', 'suspended', 'unavailable', 'malformed'])(
+  'drops previous navigation and stops tenant reads when the pinned membership is %s',
+  async (condition) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['parts'],
+    });
+    const [actor] = switchingSessions();
+    await portal(actor, selling);
+    const { fetchCurrentUser } = await import('@/server/identity');
+    const { callGateway } = await import('@/server/gateway');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { default: HomePage } = await import('./page');
+    jest.clearAllMocks();
+    const identity = jest.mocked(fetchCurrentUser);
+    if (condition === 'unavailable') {
+      identity.mockResolvedValueOnce({ kind: 'UNAVAILABLE', status: 503, correlationId: 'test' });
+    } else if (condition === 'malformed') {
+      identity.mockResolvedValueOnce({ kind: 'MALFORMED', correlationId: 'test' });
+    } else {
+      const other = {
+        organizationId: 'ORG-B',
+        organizationName: 'private-name',
+        roles: ['PROCUREMENT_USER'],
+        status: 'ACTIVE',
+      };
+      identity.mockResolvedValueOnce({
+        kind: 'USER',
+        user: {
+          id: actor.subject,
+          username: 'private-user',
+          firstName: '',
+          lastName: '',
+          status: 'ACTIVE',
+          activeOrganizationId: other.organizationId,
+          effectiveRoles: other.roles,
+          grantableRoles: [],
+          memberships:
+            condition === 'removed'
+              ? [other]
+              : [other, { ...other, organizationId: 'ORG-A', status: 'SUSPENDED' }],
+        },
+      });
+    }
+    const home = document.createElement('div');
+    home.innerHTML = renderToStaticMarkup(await HomePage());
+    expect(home.querySelector('nav, #organization-actions, #home-shortcuts, #roles, a')).toBeNull();
+    expect(home.innerHTML).not.toContain('private-');
+    expect(home.querySelector('form[action="/"][method="get"]')).not.toBeNull();
+    expect(
+      home.querySelector<HTMLInputElement>(
+        'form[action="/auth/logout"][method="post"] input[name="csrf"]',
+      )?.value,
+    ).toBe(actor.csrfToken);
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(mockReadOrganization).not.toHaveBeenCalled();
+    expect(mockReadProjects).not.toHaveBeenCalled();
+    expect(mockReadWarehouses).not.toHaveBeenCalled();
+  },
+);

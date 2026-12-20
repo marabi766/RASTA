@@ -20,15 +20,20 @@ import {
   portalNavAppearance,
 } from './nav';
 
-export function visiblePortalNavigation(session: WebSession): readonly PortalItem[] {
+export function visiblePortalNavigation(
+  session: WebSession,
+  scope: 'all' | 'organization' = 'all',
+): readonly PortalItem[] {
   const items = portalNavForSession(session);
   const hasOrganization = actingOrganizationId(session) !== null;
+  const organizationOnly = scope === 'organization';
+  if (organizationOnly && !hasOrganization) return [];
   const isSystemAdmin = globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN');
   const roles = sessionRoles(session) ?? [];
   const isAuditor = roles.includes('AUDITOR');
   const canUseMarketplace = roles.includes('PROCUREMENT_USER') || hasSellerRole(roles);
   const scopedItems = items.filter(({ href }) => {
-    if (href === '/') return true;
+    if (href === '/') return !organizationOnly;
     if (isAuditor) return false;
     if (!hasOrganization) return href === '/organizations' && isSystemAdmin;
     if (href === SELLER_NEW_PRODUCT) return canRegisterProduct(session);
@@ -42,13 +47,20 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
     !roles.includes('AUDITOR') &&
     (isSystemAdmin || (hasOrganization && roles.includes('UNION_ADMIN')));
 
+  if (provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) && canReadFleetInsights(session)) {
+    scopedItems.push(FLEET_INSIGHTS_NAV_ITEM);
+  }
+  // For a platform administrator the work report is platform-wide.
+  if (isSystemAdmin && !organizationOnly) {
+    scopedItems.push(PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM);
+  }
+  if (canReadWorkReport && !(organizationOnly && isSystemAdmin)) {
+    scopedItems.push(WORK_REPORT_NAV_ITEM);
+  }
+  if (organizationOnly) return scopedItems;
+
   return [
     ...scopedItems,
-    ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) && canReadFleetInsights(session)
-      ? [FLEET_INSIGHTS_NAV_ITEM]
-      : []),
-    ...(isSystemAdmin ? [PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM] : []),
-    ...(canReadWorkReport ? [WORK_REPORT_NAV_ITEM] : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
     { href: '/my-forms', label: 'فرم‌های من' },
     PORTAL_HELP_NAV_ITEM,
