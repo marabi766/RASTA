@@ -1,4 +1,7 @@
 import { TRANSACTION_TEXT_BOUNDS } from '@rasta/contracts';
+
+import { CONTEXT_PARAM } from '@/lib/page-context';
+
 /**
  * The shape of the two dispute commands on `/transactions/[id]`: their names,
  * field names, the limits they mirror, the roles and states they are offered
@@ -144,7 +147,7 @@ export function disputedThroughOrder(transaction: {
   readonly transactionType: string;
   readonly sourceType: string | null;
   readonly sourceReference: string | null;
-}): { readonly href: string; readonly orderId: string | null } | null {
+}): { readonly orderId: string | null } | null {
   if (transaction.transactionType !== ORDER_DISPUTED_TRANSACTION_TYPE) return null;
   const orderId =
     transaction.sourceType === 'ORDER' &&
@@ -152,7 +155,14 @@ export function disputedThroughOrder(transaction: {
     transaction.sourceReference.trim() !== ''
       ? transaction.sourceReference
       : null;
-  return { href: orderId ? `/orders/${encodeURIComponent(orderId)}` : '/orders', orderId };
+  return { orderId };
+}
+
+export function disputeOrderHref(context: string, orderId: string | null): string {
+  const path = orderId ? `/orders/${encodeURIComponent(orderId)}` : '/orders';
+  // Both parties can read the order. Bind even a bare path, which contextHref leaves untagged.
+  const query = new URLSearchParams({ [CONTEXT_PARAM]: context });
+  return `${path}?${query.toString()}`;
 }
 
 /**

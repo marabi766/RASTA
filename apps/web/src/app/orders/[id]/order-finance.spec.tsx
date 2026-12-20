@@ -188,7 +188,9 @@ it.each([
   },
 );
 
-it('follows a partial reversal to the matching transaction and its order-only dispute workflow', async () => {
+async function followBuyerDisputeLink(
+  organizationId: string,
+): Promise<{ view: RenderResult; children: ReactNode }> {
   const view = await visit({ verified: true, record: { status: 'PARTIALLY_REVERSED' } });
   const link = within(finance()).getByRole<HTMLAnchorElement>('link', { name: transactionLink });
   const target = new URL(link.href);
@@ -204,12 +206,42 @@ it('follows a partial reversal to the matching transaction and its order-only di
   expect(screen.getByText(transaction.id)).toBeVisible();
   expect(screen.getByText('برگشت‌خورده جزئی')).toBeVisible();
   const dispute = within(screen.getByRole('region', { name: 'اعتراض' }));
-  expect(dispute.getByRole('link', { name: 'رفتن به صفحهٔ سفارش' })).toHaveAttribute(
-    'href',
-    `/orders/${order.id}`,
-  );
+  const back = dispute.getByRole<HTMLAnchorElement>('link', { name: 'رفتن به صفحهٔ سفارش' });
   expect(view.container.querySelector('form')).toBeNull();
   expect(callGatewayWrite).not.toHaveBeenCalled();
+  const orderUrl = new URL(back.href);
+  expect(orderUrl.pathname).toBe(`/orders/${order.id}`);
+  expect(orderUrl.searchParams.get(CONTEXT_PARAM)).toBe(pageContext(sessionFor(BUYER)));
+
+  jest.mocked(currentSession).mockResolvedValue(sessionFor(organizationId));
+  gateway.mockClear();
+  const orderPage = await OrderPage({
+    params: Promise.resolve({ id: orderUrl.pathname.slice('/orders/'.length) }),
+    searchParams: Promise.resolve(Object.fromEntries(orderUrl.searchParams)),
+  });
+  const { children: orderChildren } = orderPage.props as { children: ReactNode };
+  view.rerender(<>{orderChildren}</>);
+  return { view, children: orderChildren };
+}
+
+it('lets the buyer follow a partial reversal back to its order and verified finance panel', async () => {
+  await followBuyerDisputeLink(BUYER);
+  expect(screen.getByText(order.id)).toBeVisible();
+  expect(within(finance()).getByText('برگشت‌خورده جزئی')).toBeVisible();
+  for (const [{ credential }] of gateway.mock.calls) {
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
+  }
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('rejects the dispute link after switching to the supplier before any order, finance or return read', async () => {
+  const { view, children } = await followBuyerDisputeLink(SUPPLIER);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(JSON.stringify(children)).not.toContain(order.id);
+  expect(screen.queryByRole('region', { name: heading })).toBeNull();
+  expect(view.container.querySelector('form')).toBeNull();
 });
 
 it('rejects the buyer link before reading after a switch to the authorized supplier', async () => {

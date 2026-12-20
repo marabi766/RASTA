@@ -22,6 +22,7 @@ import {
 } from '@/lib/labels';
 import {
   disputedThroughOrder,
+  disputeOrderHref,
   disputeTargetOf,
   type DisputeCommand,
   type DisputeTarget,
@@ -202,7 +203,11 @@ export function TransactionDetailScreen({
               می‌شود؛ آنجا نتیجه و مسئولیت هم ثبت می‌شود.
             </p>
             <p>
-              <Link href={throughOrder.href} className="underline">
+              <Link
+                href={disputeOrderHref(context, throughOrder.orderId)}
+                referrerPolicy="no-referrer"
+                className="underline"
+              >
                 {throughOrder.orderId ? 'رفتن به صفحهٔ سفارش' : 'رفتن به فهرست سفارش‌ها'}
               </Link>
               {throughOrder.orderId ? null : (
