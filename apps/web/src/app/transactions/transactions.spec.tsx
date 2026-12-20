@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { EMPTY_DISPUTE_FORM, type DisputeCommand } from '@/lib/transaction-dispute-fields';
 import type { ReadResult, Transaction } from '@/server/transactions';
 import { TEST_CONTEXT } from '@/test/page-context';
@@ -598,11 +599,19 @@ describe('a marketplace order’s transaction (Q-138)', () => {
     expect(queryByRole('form')).toBeNull();
     expect(container.querySelector('textarea')).toBeNull();
     expect(container.textContent).toContain('فقط از صفحهٔ همان سفارش');
+    const link = getByRole('link', { name: 'رفتن به صفحهٔ سفارش' });
+    expect(link).toHaveAttribute('href', `/orders/ORD_42?${CONTEXT_PARAM}=${TEST_CONTEXT}`);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    await expectAccessible(container);
+  });
+
+  it('keeps query and fragment characters in the source inside the order path segment', () => {
+    const sourceReference = 'ORD_42/?ctx=other#command-CONFIRM';
+    const { getByRole } = renderScreen(ok({ ...ORDER_TX, sourceReference }));
     expect(getByRole('link', { name: 'رفتن به صفحهٔ سفارش' })).toHaveAttribute(
       'href',
-      '/orders/ORD_42',
+      `/orders/${encodeURIComponent(sourceReference)}?${CONTEXT_PARAM}=${TEST_CONTEXT}`,
     );
-    await expectAccessible(container);
   });
 
   it('a disputed order transaction: no resolution here either — the order’s is the operator path', async () => {
@@ -624,10 +633,9 @@ describe('a marketplace order’s transaction (Q-138)', () => {
     const { container, getByRole } = renderScreen(
       ok({ ...ORDER_TX, sourceType: null, sourceReference: null }),
     );
-    expect(getByRole('link', { name: 'رفتن به فهرست سفارش‌ها' })).toHaveAttribute(
-      'href',
-      '/orders',
-    );
+    const link = getByRole('link', { name: 'رفتن به فهرست سفارش‌ها' });
+    expect(link).toHaveAttribute('href', `/orders?${CONTEXT_PARAM}=${TEST_CONTEXT}`);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
     expect(container.textContent).toContain('شناسهٔ سفارش در اطلاعات این تراکنش نیامده است');
     await expectAccessible(container);
   });
