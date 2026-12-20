@@ -1,0 +1,89 @@
+#dashboard #cms-insights {
+  margin-block-start: 22px;
+  padding: 14px clamp(10px, 2vw, 22px);
+  background: #fff;
+  color: #103c3b;
+  border: 1px solid #dfeae5;
+  border-radius: 18px;
+  font-size: 0.9375rem;
+  overflow-wrap: anywhere;
+}
+
+#cms-insights table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+#cms-insights caption,
+#cms-insights th:first-child {
+  text-align: start;
+}
+
+#cms-insights h2 {
+  margin: 0 0 4px;
+  font-size: 1.125rem;
+}
+
+#cms-insights thead th {
+  color: #466561;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+#cms-insights thead th:first-child {
+  width: 42%;
+}
+
+#cms-insights tbody tr {
+  border-block-start: 1px solid #dfeae5;
+}
+
+#cms-insights td {
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+
+#cms-insights button {
+  max-width: 100%;
+  min-height: 44px;
+  padding: 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #006452;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+#cms-insights button:hover {
+  background: #ddf6ee;
+}
+
+#cms-insights button:focus-visible {
+  outline: 3px solid #125a9e;
+  outline-offset: 1px;
+}
+
+#cms-insights p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  background: #edf8f2;
+  border-radius: 10px;
+  font-size: 0.875rem;
+}
+
+#cms-insights p span {
+  margin-inline-end: auto;
+}
+
+@media (max-width: 480px) {
+  #cms-insights p span {
+    flex-basis: 100%;
+  }
+}

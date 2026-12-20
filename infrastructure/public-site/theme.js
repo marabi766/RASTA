@@ -6,7 +6,6 @@
   if (root.hasAttribute(attribute)) return;
 
   const key = 'rasta.public.theme';
-  const system = window.matchMedia?.('(prefers-color-scheme: dark)');
   const valid = (value) => value === 'light' || value === 'dark';
   let preference;
   let button;
@@ -19,7 +18,7 @@
   }
 
   function apply() {
-    const theme = preference || (system?.matches ? 'dark' : 'light');
+    const theme = preference || 'dark';
     root.setAttribute(attribute, theme);
     if (!button) return;
     const dark = theme === 'dark';
@@ -72,9 +71,6 @@
       }
     });
 
-    system?.addEventListener?.('change', () => {
-      if (!preference) apply();
-    });
     apply();
     menuButton.before(button);
   }

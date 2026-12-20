@@ -166,7 +166,8 @@
       q('#guides').hidden = false;
       for (const a of articles) {
         const b = el('button', '', 'story');
-        b.append(image(a.image), el('strong', a.title), el('span', 'مطالعهٔ مطلب ←'));
+        if (Number.isSafeInteger(a.id) && a.id > 0) b.dataset.guideId = String(a.id);
+        b.append(image(a.image), el('strong', a.title), el('span', 'مطالعهٔ مطلب'));
         b.onclick = () => {
           open(a.title);
           body.append(image(a.image));
@@ -199,7 +200,7 @@
             el('span', f.group + (f.restricted ? ' · اختصاصی' : '')),
             el('strong', f.title),
             el('small', fa(f.fields.length) + ' پرسش'),
-            el('b', 'تکمیل فرم ←'),
+            el('b', 'تکمیل فرم'),
           );
           b.onclick = () => viewForm(f);
           list.append(b);

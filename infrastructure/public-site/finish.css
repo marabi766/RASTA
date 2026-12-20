@@ -1,0 +1,90 @@
+@font-face {
+  font-family: RastaHeading;
+  src: local('Anjoman-ExtraBold'), local('Anjoman ExtraBold'), local('Anjoman-ExtraBold@mimvid');
+  font-weight: 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: RastaSub;
+  src: local('YekanBakh-VF'), local('Yekan Bakh'), local('YekanBakh@mimvid');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: RastaUI;
+  src: local('Vazir-Regular-UI'), local('Vazir Regular UI');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: RastaUI;
+  src: local('Vazir-Medium-UI'), local('Vazir Medium UI');
+  font-weight: 500;
+  font-display: swap;
+}
+#home h1,
+.mark,
+body h2,
+body h3,
+#library .story strong,
+#service-hub h2,
+#service-hub h3,
+.formrow strong,
+body summary {
+  font-family: RastaHeading, V, sans-serif;
+  font-weight: 800;
+  letter-spacing: normal;
+}
+#headline,
+body .key,
+#description,
+body h4,
+#service-hub p,
+.formrow > span,
+.story span {
+  font-family: RastaSub, V, sans-serif;
+  letter-spacing: normal;
+}
+#headline {
+  font-weight: 800;
+  line-height: 1.65;
+}
+#description {
+  font-weight: 500;
+}
+body input,
+body textarea,
+body select,
+.library-tools input[type='search'],
+.library-tools select,
+#service-hub input,
+#groups,
+#reader select {
+  font-family: RastaUI, V, sans-serif;
+}
+body #groups,
+body #reader select,
+body .library-tools select,
+body[data-rasta-theme] select,
+html[data-rasta-theme] body :is(#groups, #reader select, .library-tools select) {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-inline: 17px 46px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 18 18'%3E%3Cpath d='M4 7l5 5 5-5' fill='none' stroke='%23256159' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: left 15px center;
+  background-size: 18px;
+}
+html[data-rasta-theme='dark'] body :is(#groups, #reader select, .library-tools select) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 18 18'%3E%3Cpath d='M4 7l5 5 5-5' fill='none' stroke='%23afe4d9' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+@media (forced-colors: active) {
+  html[data-rasta-theme] body :is(#groups, #reader select, .library-tools select) {
+    appearance: auto;
+    background-image: none;
+    padding-inline: 10px;
+  }
+}
+#home .art {
+  background-image: url('/site/scene.svg?v=road2');
+}
