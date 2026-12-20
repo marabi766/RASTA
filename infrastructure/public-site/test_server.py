@@ -177,11 +177,42 @@ class InquiryIsolationTest(SiteTestCase):
                             body=b'' if data is None else json.dumps(data).encode())
 
     def publish_form(self, owner=HOST):
-        form = {'title': 'Feedback', 'published': True, 'host': IP_HOST if owner == HOST else HOST,
+        form = {'access':{'mode':'public'},'title': 'Feedback', 'published': True, 'host': IP_HOST if owner == HOST else HOST,
                 'fields': [{'key': 'note', 'type': 'text', 'label': 'Note', 'required': True}]}
         reply = self.api(owner, 'manage-forms', form)
         self.assertEqual(reply.status, 200)
         return dict(form, id=json.load(reply)['id'])
+
+    def test_audience_is_checked_on_listing_and_again_on_submission(self):
+        form = self.publish_form()
+        reply = {'formId':form['id'], 'answers':{'note':'Feedback'}, 'roles':['DRIVER']}
+        directory = {'items':[{'id':'one','name':'One'}, {'id':'two','name':'Two'}]}
+        with patch.object(server,'membership',return_value=directory):
+            key = json.load(self.api(HOST,'audiences',{'name':'Operators','orgs':['one']}))['id']
+        acl = {'mode':'restricted','roles':['DRIVER'],'groups':[key]}
+        form['access'] = acl
+        self.assertEqual(self.api(HOST,'manage-forms',form).status,200)
+        self.assertEqual(self.api(IP_HOST,'manage-forms',form).status,400)
+        for visitor in ({}, {'id':'u','org':'two','roles':['DRIVER']},
+                         {'id':'u','org':'one','roles':['FLEET_MANAGER']}):
+            with patch.object(server,'membership',return_value=visitor):
+                self.assertEqual(json.load(self.api(HOST,'forms'))['forms'],[])
+                self.assertEqual(self.api(HOST,'answers',reply).status,404)
+        good = {'id':'u','org':'one','roles':['DRIVER']}
+        with patch.object(server,'membership',return_value=good):
+            visible, = json.load(self.api(HOST,'forms'))['forms']
+            self.assertNotIn('access',visible)
+            self.assertEqual(self.api(HOST,'answers',reply).status,201)
+        with patch.object(server,'membership',return_value=directory):
+            self.assertEqual(self.api(HOST,'audiences',{'id':key,'name':'Operators','orgs':['two']}).status,200)
+        with patch.object(server,'membership',return_value=good):
+            self.assertEqual(self.api(HOST,'answers',reply).status,404)
+
+    def test_empty_or_invalid_form_restrictions_fail_closed(self):
+        form = self.publish_form()
+        for acl in (None, {}, {'mode':'restricted'}, {'mode':'public','roles':['DRIVER']},
+                    {'mode':'restricted','roles':['OTHER']}, {'mode':'restricted','groups':[999]}):
+            self.assertEqual(self.api(HOST,'manage-forms',dict(form,access=acl)).status,400)
 
     def test_form_visibility_submission_review_and_withdrawal_are_host_bound(self):
         form = self.publish_form()

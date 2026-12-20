@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import os
+import socket
 import sqlite3
 import base64
 import hashlib
@@ -49,7 +50,13 @@ def connect():
 
 def init():
     with closing(connect()) as db:
+        # Keep legacy unscoped groups private until an owner is assigned.
+        columns = {r[1] for r in db.execute('PRAGMA table_info(audiences)')}
+        if columns and 'host' not in columns:
+            db.execute("ALTER TABLE audiences ADD COLUMN host TEXT NOT NULL DEFAULT ''")
+            db.commit()
         db.executescript("""
+        CREATE TABLE IF NOT EXISTS audiences(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL,name TEXT NOT NULL, orgs TEXT NOT NULL, UNIQUE(host,name));
         CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, created INTEGER NOT NULL,
           name TEXT NOT NULL, phone TEXT NOT NULL, organization TEXT, message TEXT,
           status TEXT NOT NULL DEFAULT 'new');
@@ -94,7 +101,7 @@ CMS_PATHS = {
 }
 ADMIN_PATHS = {
     '/site/upload',
-    '/site/summary','/site/manage', '/site/requests', '/site/status', '/site/manage-forms',
+    '/site/audiences','/site/summary','/site/manage', '/site/requests', '/site/status', '/site/manage-forms',
     '/site/manage-articles', '/site/answer-status',
 }
 CHOICES = ('select', 'radio', 'checkbox')
@@ -168,6 +175,63 @@ def document_key(host, kind):
     # Only use a validated host and a server-defined kind. Unbound legacy
     # documents must never make their responses visible on either portal.
     return f'{host}/{kind}'
+
+
+ROLES = dict(SYSTEM_ADMIN="مدیر سامانه", UNION_ADMIN="مدیر اتحادیه", ORGANIZATION_ADMIN="مدیر سازمان",
+             FLEET_MANAGER="مدیر ناوگان", DRIVER="راننده", OPERATOR="متصدی عملیات", PROCUREMENT_USER="کاربر تدارکات",
+             SUPPLIER="تأمین‌کننده", WORKSHOP="تعمیرگاه", CONTRACTOR="پیمانکار", AUDITOR="حسابرس")
+
+
+class MembershipConnection(HTTPConnection):
+    def connect(self):
+        self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect('/run/rasta-audience/check.sock')
+
+
+def membership(cookie,directory=False):
+    found=re.findall(r'(?:^|; *)rasta_session=([^;\s]+)',cookie)
+    if len(found)!=1:
+        return {}
+    try:
+        with closing(MembershipConnection('localhost',timeout=12 if directory else 6)) as client:
+            client.request('GET','/directory' if directory else '/check',headers={'Cookie':found[0]})
+            return json.loads(client.getresponse().read(2000000))
+    except (OSError,ValueError,HTTPException):
+        return {}
+
+
+def policy(data,db,host):
+    acl=data.get('access')
+    if not isinstance(acl,dict) or acl.get('mode') not in ('public','restricted'):
+        raise ValueError
+    groups=acl.get('groups',[])
+    roles=acl.get('roles',[])
+    if not isinstance(groups,list) or not isinstance(roles,list) or len(groups)>200 or len(roles)>len(ROLES):
+        raise ValueError
+    if any(not isinstance(r,str) or r not in ROLES for r in roles):
+        raise ValueError
+    if any(not db.execute('SELECT 1 FROM audiences WHERE id=? AND host=?',(identifier(i),host)).fetchone() for i in groups):
+        raise ValueError
+    if bool(roles or groups)!=(acl['mode']=='restricted'):
+        raise ValueError
+    return dict(mode=acl['mode'],groups=sorted(set(groups)),roles=sorted(set(roles)))
+
+
+def permits(form,who,db,host):
+    acl=form.get('access',{'mode':'public'})
+    if acl['mode']=='public':
+        return True
+    if not who.get('id') or not who.get('roles') or acl['mode']!='restricted':
+        return False
+    roles=acl['roles']
+    groups=acl['groups']
+    if roles and not set(roles).intersection(who['roles']):
+        return False
+    if not groups:
+        return bool(roles)
+    return bool(who.get('org')) and any(who['org'] in json.loads(row['orgs']) for row in
+        db.execute('SELECT orgs FROM audiences WHERE host=? AND id IN ('+','.join('?'*len(groups))+')',[host,*groups]))
 
 
 def cms_document(host, kind, data):
@@ -304,7 +368,7 @@ class Site(BaseHTTPRequestHandler):
                 return False
             page = body.decode()
             return ('NEXT_HTTP_ERROR_FALLBACK;' not in page
-                    and 'NEXT_REDIRECT' not in page and 'data-workspace-page-header' in page
+                    and 'NEXT_REDIRECT' not in page and ('data-workspace-page-header' in page or 'href="/platform/organizations"' in page)
                     and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
 
     def send(self,data,code=200,mime='application/json; charset=utf-8'):
@@ -379,7 +443,31 @@ class Site(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(length))
             if not isinstance(data,dict):
                 raise ValueError
+        cookie=self.headers.get('Cookie','')
+        who=membership(cookie) if (path=='/site/forms' or (write and path=='/site/answers')) else {}
         with closing(connect()) as db:
+            if path=='/site/audiences':
+                orgs=membership(cookie,True).get('items')
+                if not orgs:
+                    return self.error(503,'فهرست سازمان‌ها در دسترس نیست. لطفاً دوباره وارد شوید.')
+                if write:
+                    name=required(data,'name',100)
+                    selected=data.get('orgs')
+                    if not isinstance(selected,list) or not selected or not set(selected).issubset({i['id'] for i in orgs}):
+                        raise ValueError
+                    value=json.dumps(sorted(set(selected)))
+                    try:
+                        if data.get('id') is None:
+                            key=db.execute('INSERT INTO audiences(host,name,orgs) VALUES (?,?,?)',(host,name,value)).lastrowid
+                        else:
+                            key=identifier(data['id'])
+                            if not db.execute('UPDATE audiences SET name=?,orgs=? WHERE id=? AND host=?',(name,value,key,host)).rowcount:
+                                raise ValueError
+                        db.commit()
+                    except sqlite3.IntegrityError:
+                        return self.error(409,'نام گروه تکراری است.')
+                    return self.send({'id':key,'ok':True})
+                return self.send({'roles':ROLES,'organizations':orgs,'groups':[dict(id=r['id'],name=r['name'],orgs=json.loads(r['orgs'])) for r in db.execute('SELECT * FROM audiences WHERE host=? ORDER BY name',(host,))]})
             forms = document_key(host, 'forms')
             if path=='/site/summary' and not write:
                 counts = db.execute("""
@@ -399,10 +487,18 @@ class Site(BaseHTTPRequestHandler):
                 if not write:
                     rows = db.execute('SELECT id,data FROM documents WHERE kind=? AND (? OR published=1) ORDER BY id DESC',
                                       (scoped_kind,management))
-                    return self.send({kind:[dict(json.loads(r['data']),id=r['id']) for r in rows]})
+                    docs=[dict(json.loads(r['data']),id=r['id']) for r in rows]
+                    if not management and kind=='forms':
+                        docs=[f for f in docs if permits(f,who,db,host)]
+                        for f in docs:
+                            f['restricted']=f.pop('access',{}).get('mode')=='restricted'
+                        return self.send({kind:docs,**({'signedIn':True} if who.get('id') else {})})
+                    return self.send({kind:docs})
                 if not management:
                     return self.error(405,'روش درخواست مجاز نیست.')
                 doc = cms_document(host,kind,data)
+                if kind=='forms':
+                    doc['access']=policy(data,db,host)
                 saved = json.dumps(doc, ensure_ascii=False)
                 key = data.get('id')
                 if key is None:
@@ -423,6 +519,8 @@ class Site(BaseHTTPRequestHandler):
                 if not row:
                     return self.error(404,'فرم مورد نظر در دسترس نیست.')
                 form = dict(json.loads(row['data']),id=form_id)
+                if not permits(form,who,db,host):
+                    return self.error(404,'فرم مورد نظر در دسترس نیست.')
                 answers = validate_answers(form,data.get('answers'))
                 now = int(time.time())
                 if not allow_submission(db,self.headers.get('X-Real-IP',self.client_address[0]),now):

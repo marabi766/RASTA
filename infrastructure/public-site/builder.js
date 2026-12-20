@@ -191,7 +191,7 @@
       list.append(
         node(
           'p',
-          'گروه مخاطب برای دسته‌بندی است. همهٔ بازدیدکنندگان می‌توانند فرم منتشرشده را ببینند و تکمیل کنند.',
+          'هنگام ویرایش هر فرم، دسترسی عمومی یا محدود را تعیین کنید. عنوان دسته‌بندی صرفاً برای جست‌وجو است.',
           'b-muted',
         ),
       );
@@ -231,6 +231,10 @@
               x.published ? 'b-live' : 'b-muted',
             );
           box.append(wrap('b-row', title, flag));
+          if (!article)
+            box.append(
+              node('strong', x.access?.mode === 'restricted' ? 'دسترسی محدود · ' : 'عمومی · '),
+            );
           if (article) box.append(wrap('b-thumb', imageFor(x), node('span', x.body.slice(0, 105))));
           else box.append(node('small', x.group + ' · ' + num(x.fields.length) + ' فیلد'));
           tools.append(
@@ -318,7 +322,173 @@
     dialog.showModal();
     dialog.scrollTop = 0;
   }
+  function audiencePanel(obj, controls) {
+    const box = node('section', '', 'access-panel'),
+      zone = node('div'),
+      choicesBox = node('div'),
+      info = node('p', 'در حال دریافت فهرست دسترسی‌ها…');
+    const acl = obj.access ?? { mode: 'public', roles: [], groups: [] };
+    obj.access = acl;
+    let ready = false;
+    const mode = choices(
+      { public: 'عمومی — همهٔ بازدیدکنندگان', restricted: 'محدود — اعضای مجاز سامانه' },
+      acl.mode,
+      (value) => {
+        acl.mode = value;
+        zone.hidden = value === 'public';
+      },
+      'نوع دسترسی',
+    );
+    zone.hidden = acl.mode === 'public';
+    box.append(node('h3', 'دسترسی به مشاهده و تکمیل فرم'), mode, zone);
+    zone.append(
+      node(
+        'p',
+        'در هر بخش انتخاب یک مورد کافی است. اگر گروه و نقش را هم‌زمان انتخاب کنید، کاربر باید در یکی از گروه‌ها عضو باشد و یکی از نقش‌ها را در همان سازمان داشته باشد.',
+      ),
+      info,
+      choicesBox,
+    );
+    controls.append(box);
+    function render(data) {
+      const rows = wrap('access-columns');
+      for (const [field, title, values] of [
+        ['groups', 'گروه‌های سازمانی', data.groups],
+        ['roles', 'نقش‌های مجاز', Object.entries(data.roles).map(([id, name]) => ({ id, name }))],
+      ]) {
+        const pane = node('div');
+        pane.append(node('strong', title));
+        for (const item of values) {
+          const c = node('input');
+          c.type = 'checkbox';
+          c.checked = acl[field].includes(item.id);
+          c.value = item.id;
+          c.dataset.field = field;
+          c.onchange = () => {
+            acl[field] = c.checked
+              ? [...acl[field], item.id]
+              : acl[field].filter((v) => v !== item.id);
+          };
+          const l = node('label', '', 'acl-check');
+          l.append(c, document.createTextNode(item.name));
+          if (item.orgs)
+            pane.append(
+              wrap(
+                'acl-line',
+                l,
+                btn('ویرایش', () => groupEditor(item)),
+              ),
+            );
+          else pane.append(l);
+        }
+        if (field === 'groups')
+          pane.append(btn('＋ گروه جدید', () => groupEditor({ name: '', orgs: [] })));
+        rows.append(pane);
+      }
+      choicesBox.replaceChildren(rows);
+      info.hidden = true;
+      ready = true;
+      function groupEditor(item) {
+        const name = node('input'),
+          filter = node('input'),
+          list = node('div', '', 'acl-list'),
+          count = node('p'),
+          err = node('p');
+        name.placeholder = 'نام گروه';
+        name.setAttribute('aria-label', name.placeholder);
+        name.maxLength = 100;
+        name.value = item.name;
+        filter.placeholder = 'جست‌وجوی سازمان';
+        filter.setAttribute('aria-label', filter.placeholder);
+        const selected = new Set(item.orgs);
+        const update = () => (count.textContent = num(selected.size) + ' سازمان انتخاب شده است.');
+        const draw = () => {
+          list.replaceChildren();
+          for (const org of data.organizations.filter((o) =>
+            o.name.includes(filter.value.trim()),
+          )) {
+            const l = node('label', '', 'acl-check'),
+              c = node('input');
+            c.type = 'checkbox';
+            c.value = org.id;
+            c.checked = selected.has(org.id);
+            c.onchange = () => {
+              if (c.checked) selected.add(org.id);
+              else selected.delete(org.id);
+              update();
+            };
+            l.append(c, document.createTextNode(org.name));
+            list.append(l);
+          }
+          update();
+        };
+        filter.oninput = draw;
+        draw();
+        const saveGroup = btn(
+          'ذخیرهٔ گروه',
+          async () => {
+            if (!name.value.trim() || !selected.size) {
+              err.textContent = 'نام گروه و دست‌کم یک سازمان را انتخاب کنید.';
+              return;
+            }
+            if (
+              item.id &&
+              !confirm('تغییر اعضای این گروه بر همهٔ فرم‌های مرتبط اثر می‌گذارد. ادامه می‌دهید؟')
+            )
+              return;
+            saveGroup.disabled = true;
+            try {
+              const r = await api('audiences', {
+                id: item.id,
+                name: name.value.trim(),
+                orgs: [...selected],
+              });
+              if (!item.id) acl.groups.push(r.id);
+              dirty = true;
+              dialog.close();
+              await load();
+            } catch (e) {
+              err.textContent = e.message;
+              saveGroup.disabled = false;
+            }
+          },
+          'publish',
+        );
+        dialog.replaceChildren(
+          wrap(
+            'b-row',
+            node('h3', item.id ? 'ویرایش گروه' : 'گروه جدید'),
+            btn('انصراف', () => dialog.close()),
+          ),
+          name,
+          filter,
+          list,
+          count,
+          err,
+          saveGroup,
+        );
+        dialog.showModal();
+      }
+    }
+    async function load() {
+      ready = false;
+      info.hidden = false;
+      try {
+        render(await api('audiences'));
+      } catch (e) {
+        info.textContent = e.message;
+      }
+    }
+    load();
+    return () => {
+      if (acl.mode === 'public') return { mode: 'public', groups: [], roles: [] };
+      if (!ready || (!acl.groups.length && !acl.roles.length)) return null;
+      return acl;
+    };
+  }
+
   function editor(obj) {
+    let getAccess;
     version++;
     notify('');
     dirty = !obj.id;
@@ -396,8 +566,9 @@
         input(obj, 'body', 'متن مطلب', 20000, 12),
       );
     } else {
+      getAccess = audiencePanel(obj, controls);
       controls.append(
-        input(obj, 'group', 'گروه مخاطب (دسته‌بندی عمومی)', 100),
+        input(obj, 'group', 'عنوان دسته‌بندی فرم', 100),
         input(obj, 'description', 'توضیحات (اختیاری)', 1500, 3, false),
         node('h3', 'فیلدها'),
         fields,
@@ -494,6 +665,9 @@
       if (!form.reportValidity() || saving) return;
       const data = { ...obj, published };
       if (!article) {
+        data.access = getAccess();
+        if (!data.access)
+          return notify('برای دسترسی محدود، دست‌کم یک گروه یا نقش را انتخاب کنید.', true);
         if (!obj.fields.length) return notify('حداقل یک پرسش اضافه کنید.', true);
         data.fields = obj.fields.map((f) => ({ ...f, options: multiple(f.type) ? f.options : [] }));
         for (const f of data.fields)

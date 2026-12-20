@@ -183,3 +183,43 @@
     height: 58px;
   }
 }
+
+.access-panel {
+  padding: 20px;
+  margin-block: 16px;
+  border: 1px solid #c2ded3;
+  background: #f2faf6;
+  border-radius: 16px;
+}
+.access-panel select {
+  width: 100%;
+  margin-top: 12px;
+}
+.access-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 18px;
+}
+.builder .acl-check,
+.acl-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 450;
+  cursor: pointer;
+  padding: 5px 0;
+}
+.builder .acl-check input {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: #006451;
+}
+.acl-list {
+  max-height: 40vh;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid #ccded8;
+  border-radius: 12px;
+}

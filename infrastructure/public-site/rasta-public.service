@@ -1,9 +1,11 @@
 [Unit]
 Description=Rasta public website and contact manager
-After=network.target
+Wants=rasta-audience.service
+After=network.target rasta-audience.service
 
 [Service]
 DynamicUser=yes
+SupplementaryGroups=rasta-audience
 StateDirectory=rasta-public
 StateDirectoryMode=0700
 WorkingDirectory=/opt/rasta-public

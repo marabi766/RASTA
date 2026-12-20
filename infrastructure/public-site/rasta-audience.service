@@ -1,0 +1,23 @@
+[Unit]
+Description=Rasta form audience identity adapter
+After=network.target
+[Service]
+DynamicUser=yes
+User=rasta-form-check
+Group=rasta-audience
+RuntimeDirectory=rasta-audience
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/rasta/releases/rasta-qa-view-20261216-b/apps/web
+EnvironmentFile=/etc/rasta/apps/web.env
+ExecStart=/usr/local/bin/node /opt/rasta-public/audience.cjs
+Restart=on-failure
+UMask=0007
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=230M
+[Install]
+WantedBy=multi-user.target

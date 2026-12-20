@@ -148,17 +148,26 @@
     })
     .catch(() => (q('#guides').hidden = true));
   api('forms')
-    .then(({ forms }) => {
+    .then(({ forms, signedIn }) => {
       const groups = q('#groups'),
         list = q('#formlist');
       const requested = new URLSearchParams(location.search).get('form');
+      if (!signedIn) {
+        const login = el('a', 'ورود برای مشاهدهٔ فرم‌های اختصاصی', 'text');
+        login.href =
+          '/auth/login?returnTo=' +
+          encodeURIComponent(
+            '/site/' + (/^[0-9]+$/.test(requested || '') ? '?form=' + requested : '') + '#forms',
+          );
+        list.after(login);
+      }
       const chosen = forms.find((f) => String(f.id) === requested);
       function render() {
         list.replaceChildren();
         for (const f of forms.filter((f) => !groups.value || groups.value === f.group)) {
           const b = el('button', '', 'formrow');
           b.append(
-            el('span', f.group),
+            el('span', f.group + (f.restricted ? ' · اختصاصی' : '')),
             el('strong', f.title),
             el('small', fa(f.fields.length) + ' پرسش'),
             el('b', 'تکمیل فرم ←'),
@@ -168,11 +177,13 @@
         }
         if (!forms.length) list.append(el('p', 'در حال حاضر فرمی برای تکمیل منتشر نشده است.'));
       }
-      for (const g of new Set(forms.map((f) => f.group))) groups.add(new Option(g, g));
+      for (const g of new Set(forms.map((f) => f.group).filter(Boolean)))
+        groups.add(new Option(g, g));
       groups.onchange = render;
       render();
       if (chosen) viewForm(chosen);
-      else if (requested) list.prepend(el('p', 'فرم درخواستی در دسترس نیست.'));
+      else if (requested)
+        list.prepend(el('p', 'فرم درخواستی در دسترس نیست یا مجوز مشاهدهٔ آن را ندارید.'));
     })
     .catch(
       () =>
