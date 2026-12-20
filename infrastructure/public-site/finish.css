@@ -88,3 +88,20 @@ html[data-rasta-theme='dark'] body :is(#groups, #reader select, .library-tools s
 #home .art {
   background-image: url('/site/scene.svg?v=road2');
 }
+
+/* Let the landscape dissolve into the page behind the services. */
+#home.hero::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  inset: auto 0 -1px;
+  height: clamp(100px, 17vh, 190px);
+  background: linear-gradient(to bottom, transparent, var(--page, #fdfef9) 94%);
+  mask-image: linear-gradient(to bottom, transparent, #000 65%);
+}
+@media (max-width: 820px) {
+  #home.hero::after {
+    height: clamp(76px, 20vw, 130px);
+  }
+}
