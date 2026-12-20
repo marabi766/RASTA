@@ -7,11 +7,26 @@ import { openingId } from '../rfq/opening.dto';
 import { approvalPreviewSchema } from './approval-preview';
 import type { requestBuyerApproval } from './selection-command';
 
-const statusSchema = z.strictObject({
-  status: z.literal('PENDING'),
-  currentStepOrder: z.int().positive(),
-  steps: approvalPreviewSchema.shape.steps,
-});
+// Policy thresholds can leave gaps in the original ordinals (ADR-070 §6).
+const MAX_STEPS = 20;
+const stepOrder = z.int().positive().max(MAX_STEPS);
+const steps = z
+  .array(approvalPreviewSchema.shape.steps.element.extend({ stepOrder }))
+  .min(1)
+  .max(MAX_STEPS)
+  .refine((chain) => chain.every((step, i) => step.stepOrder > (chain[i - 1]?.stepOrder ?? 0)));
+const statusSchema = z.union([
+  z
+    .strictObject({ status: z.literal('PENDING'), currentStepOrder: stepOrder, steps })
+    .refine(({ currentStepOrder, steps: chain }) =>
+      chain.some((item) => item.stepOrder === currentStepOrder),
+    ),
+  z.strictObject({
+    status: z.enum(['APPROVED', 'REJECTED']),
+    currentStepOrder: z.literal(null),
+    steps,
+  }),
+]);
 
 export const approvalStatusesSchema = z.strictObject({ items: z.array(statusSchema) });
 export type ApprovalStatuses = z.infer<typeof approvalStatusesSchema>;
@@ -75,17 +90,8 @@ async function readStatuses(
   if (!rows.length) throw hidden();
   if (rows.length === 1 && emptyJoin.safeParse(rows[0]).success) return { items: [] };
 
-  // The current writer stores only pending requests at the first applicable step.
   const result = approvalStatusesSchema.safeParse({ items: rows });
-  if (
-    !result.success ||
-    result.data.items.some(
-      ({ currentStepOrder, steps }) =>
-        currentStepOrder !== steps[0]?.stepOrder ||
-        steps.some((step, index) => step.stepOrder <= (steps[index - 1]?.stepOrder ?? 0)),
-    )
-  )
-    throw RastaError.internal('Invalid purchase order approval status');
+  if (!result.success) throw RastaError.internal('Invalid purchase order approval status');
   return result.data;
 }
 
