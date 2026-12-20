@@ -4,15 +4,17 @@ import {
   createContext,
   useCallback,
   useContext,
+  useId,
   useRef,
   useState,
   type ComponentProps,
   type ReactNode,
 } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
-import { toPersianDigits } from '@/lib/format';
+import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import { policyCoverageLabel } from '@/lib/labels';
 import type { InsurancePolicySummary } from '@/server/asset-records';
-import { Button } from '@/ui';
+import { Button, Identifier, IsolatedText } from '@/ui';
 import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import {
   submitPolicyVerification,
@@ -25,11 +27,113 @@ type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
 type State = VerificationState | { kind: 'PENDING' };
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
 type Row = Lookup['history'][number] & { refresh: Refresh | undefined };
+type Choice = { row: Row; refresh: Refresh; pending: boolean };
+const fa = (count: number): string => toPersianDigits(String(count));
 
 const Verification = createContext<{
   states: ReadonlyMap<string, State>;
   check: (targets: readonly Refresh[]) => Promise<void>;
 } | null>(null);
+
+function VerificationBatch({
+  choices,
+  check,
+}: {
+  choices: readonly Choice[];
+  check: (targets: readonly Refresh[]) => Promise<void>;
+}): ReactNode {
+  const pickerId = useId();
+  // Once picked explicitly, never expand a retry to all rows as the list shrinks.
+  const [picked, setPicked] = useState<readonly string[] | null>(null);
+  const manual = picked !== null || choices.length > MAX_VERIFICATION_SELECTIONS;
+  const selected = manual
+    ? choices.filter(({ refresh }) => picked?.includes(refresh.token))
+    : choices;
+  // Forget hidden, replaced and resolved tokens. Keep pending selections for partial retries.
+  const tokens = selected.map(({ refresh }) => refresh.token);
+  if (picked && picked.length !== tokens.length) setPicked(tokens);
+  if (choices.length < (manual ? 1 : 2)) return null;
+
+  const available = choices.filter(({ pending }) => !pending);
+  const targets = selected.filter(({ pending }) => !pending).map(({ refresh }) => refresh);
+  const submit = (
+    <Button
+      type="button"
+      tone="secondary"
+      disabled={!targets.length || (!manual && targets.length !== choices.length)}
+      onClick={() => void check(targets)}
+    >
+      بررسی گروهی نمونه‌های خارج از دسترس ({fa(targets.length)})
+    </Button>
+  );
+  if (!manual) return <div dir="rtl">{submit}</div>;
+  const first = available.slice(0, MAX_VERIFICATION_SELECTIONS);
+  return (
+    <fieldset dir="rtl" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
+      <legend className="font-medium">انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده</legend>
+      <p className="text-sm text-content-muted">
+        در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} نمونه را بررسی کنید. با تغییر فیلتر، فقط
+        انتخاب‌های قابل مشاهده باقی می‌مانند.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={!first.length}
+          onClick={() => setPicked(first.map(({ refresh }) => refresh.token))}
+        >
+          انتخاب {fa(first.length)} مورد اولِ آمادهٔ بررسی
+        </Button>
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={!tokens.length}
+          onClick={() => setPicked([])}
+        >
+          پاک کردن انتخاب‌ها
+        </Button>
+      </div>
+      <div className="max-h-64 overflow-y-auto">
+        {choices.map(({ row, refresh: { token }, pending }, index) => {
+          const checked = tokens.includes(token);
+          const inputId = `${pickerId}-${index}`;
+          return (
+            <label
+              key={row.id}
+              htmlFor={inputId}
+              className="flex min-h-11 items-center gap-2 p-1 text-sm"
+            >
+              <input
+                id={inputId}
+                aria-labelledby={`${inputId}-label`}
+                type="checkbox"
+                checked={checked}
+                disabled={pending || (!checked && tokens.length >= MAX_VERIFICATION_SELECTIONS)}
+                onChange={() =>
+                  setPicked(
+                    checked ? tokens.filter((value) => value !== token) : [...tokens, token],
+                  )
+                }
+              />
+              <span id={`${inputId}-label`} className="min-w-0 break-words">
+                {fa(index + 1)}. <Identifier>{row.number}</Identifier> —{' '}
+                <IsolatedText>{row.insurer}</IsolatedText> — {policyCoverageLabel(row.coverage)} تا{' '}
+                {formatJalaliDateLong(row.validTo)}
+                {pending && ' (در حال بررسی نمونه…)'}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span aria-live="polite" className="text-sm">
+          {fa(tokens.length)} از {fa(MAX_VERIFICATION_SELECTIONS)} مورد انتخاب شده است
+        </span>
+        {submit}
+      </div>
+    </fieldset>
+  );
+}
 
 // The history and renewal views render separate copies of the same card.
 // Index by the signed view token so a late reply cannot update another selection.
@@ -48,7 +152,12 @@ export function VerificationList({
   const pending = useRef(new Set<string>());
   async function check(targets: readonly Refresh[]): Promise<void> {
     const first = targets[0];
-    if (!first || targets.some(({ token }) => pending.current.has(token))) return;
+    if (
+      !first ||
+      targets.length > MAX_VERIFICATION_SELECTIONS ||
+      targets.some(({ token }) => pending.current.has(token))
+    )
+      return;
     for (const { token } of targets) pending.current.add(token);
     const update = (stateFor: (id: string) => State): void =>
       setStates((previous) => {
@@ -99,33 +208,19 @@ export function VerificationList({
         }
       : row;
   });
-  const eligible = new Map<string, Refresh>();
+  const eligible = new Map<string, Choice>();
   for (const row of rows) {
-    if (row.unavailable && row.refresh) eligible.set(row.id, row.refresh);
+    if (!row.unavailable || !row.refresh) continue;
+    const state = states.get(row.refresh.token);
+    if (state?.kind !== 'REFUSED')
+      eligible.set(row.id, { row, refresh: row.refresh, pending: state?.kind === 'PENDING' });
   }
-  const renderVerification: Lookup['renderVerification'] = (visible) => {
-    const targets = visible.flatMap(({ id }) => eligible.get(id) ?? []);
-    if (targets.length < 2) return null;
-    if (targets.length > MAX_VERIFICATION_SELECTIONS)
-      return (
-        <p dir="rtl" className="text-sm text-content-muted">
-          برای بررسی گروهی، تعداد نمونه‌های خارج از دسترس را با جست‌وجو به{' '}
-          {toPersianDigits(String(MAX_VERIFICATION_SELECTIONS))} یا کمتر برسانید.
-        </p>
-      );
-    return (
-      <div dir="rtl">
-        <Button
-          type="button"
-          tone="secondary"
-          disabled={targets.some(({ token }) => states.get(token)?.kind === 'PENDING')}
-          onClick={() => void check(targets)}
-        >
-          بررسی گروهی نمونه‌های خارج از دسترس ({toPersianDigits(String(targets.length))})
-        </Button>
-      </div>
-    );
-  };
+  const renderVerification: Lookup['renderVerification'] = (visible) => (
+    <VerificationBatch
+      choices={visible.flatMap(({ id }) => eligible.get(id) ?? [])}
+      check={check}
+    />
+  );
   return (
     <Verification.Provider value={{ states, check }}>
       <AssetRecordsPolicyLookup
@@ -176,7 +271,7 @@ export function FixtureStatus({
               ? state.message
               : 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.'}
       </span>
-      {context && !resolved && (
+      {context && !resolved && state?.kind !== 'REFUSED' && (
         <Button
           type="button"
           tone="secondary"
