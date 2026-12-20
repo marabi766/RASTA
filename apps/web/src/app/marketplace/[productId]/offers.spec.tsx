@@ -256,6 +256,7 @@ async function readPage(
 function retryUrl(view: ReturnType<typeof render>): URL {
   const retry = view.getByRole('link', { name: /تلاش دوباره/ });
   if (!(retry instanceof HTMLAnchorElement)) throw new Error('Expected a retry anchor');
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
   return new URL(retry.href);
 }
 
@@ -342,15 +343,26 @@ describe('reading the offers page', () => {
     },
   );
 
-  it('pins even an unsorted retry to the original organization before any reads', async () => {
+  it.each([
+    { name: 'unfiltered', filters: null },
+    { name: 'sorted', filters: { sort: 'PRICE_DESC' } },
+    { name: 'quantity-only', filters: { quantity: '7' } },
+    { name: 'sorted with quantity', filters: { sort: 'LEAD_TIME_ASC', quantity: '5' } },
+  ])('rejects a stale $name retry before any reads or orders', async ({ filters }) => {
+    const buyer = buyerSession();
     mockReads({ read: 'product', status: 503 });
-    const failed = await readPage(buyerSession(), PRODUCT.id, {});
-    const params = Object.fromEntries(retryUrl(failed).searchParams);
+    const failed = await readPage(buyer, PRODUCT.id, filters ? boundQuery(buyer, filters) : {});
+    const url = retryUrl(failed);
+    expect(url.pathname).toBe('/marketplace/' + PRODUCT.id);
+    const params = Object.fromEntries(url.searchParams);
+    expect(params).toEqual(boundQuery(buyer, filters ?? { from: 'offers' }));
     failed.unmount();
     jest.mocked(callGateway).mockClear();
     const switched = await readPage(buyerSession('ORG-OTHER'), PRODUCT.id, params);
     expect(switched.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
+    expect(switched.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
     expect(callGateway).not.toHaveBeenCalled();
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
