@@ -98,6 +98,7 @@ export const TOPIC_CONSUMERS = Object.freeze({
   'notification-service': Object.freeze({
     groups: Object.freeze(['notification-service.dispatcher'] as const),
     subscribes: Object.freeze([
+      'rasta.economic.v1',
       'rasta.insurance.v1',
       'rasta.maintenance.v1',
       'rasta.marketplace.v1',

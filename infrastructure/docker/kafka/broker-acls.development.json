@@ -1350,6 +1350,20 @@
     {
       "principal": "notification-service",
       "resourceType": "TOPIC",
+      "resourceName": "rasta.economic.v1.retry",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.economic.v1",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
       "resourceName": "rasta.insurance.v1.retry",
       "patternType": "LITERAL",
       "operation": "READ"

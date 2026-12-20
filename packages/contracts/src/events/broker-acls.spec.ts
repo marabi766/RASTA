@@ -66,10 +66,15 @@ describe.each(PROFILES)('brokerAcls(%s)', (profile) => {
     }
   });
 
-  it('grants notification-service read-only access to marketplace and its retry twin', () => {
+  it('grants notification-service read-only access to marketplace, economic and their retries', () => {
     const topics = where(acls, { principal: 'notification-service', resourceType: 'TOPIC' });
     for (const acl of topics) expect(acl.patternType).toBe('LITERAL');
-    for (const resourceName of ['rasta.marketplace.v1', 'rasta.marketplace.v1.retry']) {
+    for (const resourceName of [
+      'rasta.marketplace.v1',
+      'rasta.marketplace.v1.retry',
+      'rasta.economic.v1',
+      'rasta.economic.v1.retry',
+    ]) {
       expect(where(topics, { resourceName }).map((acl) => acl.operation)).toEqual(['READ']);
     }
     expect(
