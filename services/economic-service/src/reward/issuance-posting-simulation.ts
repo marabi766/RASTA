@@ -1,4 +1,5 @@
 import type { FactoryProvider } from '@nestjs/common';
+import { RastaError, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { invalidCursor } from '../shared/cursor';
@@ -50,6 +51,7 @@ interface Award {
 }
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
+export const issuanceStatementRequest = issuanceReversalScope.pick({ issuanceId: true });
 export const issuanceHistoryDefaultLimit = 25;
 export const issuanceHistoryMaxLimit = 100;
 const pageSize = z.number().int().min(1).max(issuanceHistoryMaxLimit);
@@ -92,6 +94,8 @@ interface IssuanceSummary {
   readonly compensationPoints: bigint;
   readonly remainingPoints: bigint;
 }
+
+export type PersonalIssuanceStatement = Record<keyof IssuanceSummary, string>;
 
 interface IssuanceHistoryPage {
   readonly history: readonly IssuanceHistoryEntry[];
@@ -210,6 +214,28 @@ export class IssuancePostingFixtureStore {
     }
     const last = batch.at(-1);
     return hasMore && last ? { items, nextCursor: last } : { items };
+  }
+
+  /** Look up only the caller's frozen award. No history scan or owner request. */
+  myStatement(issuanceId: string): PersonalIssuanceStatement | null {
+    const caller = tryGetContext();
+    if (caller?.authType !== 'USER') throw RastaError.forbidden();
+    const scope = issuanceReversalScope.safeParse({
+      organizationId: caller.organizationId,
+      beneficiaryUserId: caller.userId,
+      issuanceId,
+    }).data;
+    if (!scope || !canReadIssuanceHistory(this.owner, scope)) throw RastaError.forbidden();
+
+    const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
+    if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
+    const offset = award.reversal.compensationPoints(scope);
+    if (offset === null) throw RastaError.forbidden();
+    return {
+      originalPoints: award.frozenPoints.toString(),
+      compensationPoints: offset.toString(),
+      remainingPoints: (award.frozenPoints + offset).toString(),
+    };
   }
 
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
@@ -405,6 +431,10 @@ export class IssuancePostingSimulation {
 
   reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     return this.store.reconcileTenant(input, asOf);
+  }
+
+  myStatement(issuanceId: string): PersonalIssuanceStatement | null {
+    return this.store.myStatement(issuanceId);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {

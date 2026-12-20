@@ -33,6 +33,8 @@ import {
   issuanceHistoryMaxLimit,
   issuanceHistoryRequest,
   IssuancePostingSimulation,
+  issuanceStatementRequest,
+  type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
@@ -109,7 +111,12 @@ const issuanceQuery = issuanceHistoryRequest.extend({
     .pipe(issuanceHistoryRequest.shape.limit.unwrap())
     .optional(),
 });
-const purchaseStatementQuery = z.strictObject({});
+const statementQuery = z.strictObject({});
+const issuancePointFields = {
+  originalPoints: { type: 'string', pattern: '^[0-9]+$' },
+  compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
+  remainingPoints: { type: 'string', pattern: '^[0-9]+$' },
+};
 const purchasePointFields = {
   originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
@@ -120,7 +127,7 @@ interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
   nextCursor?: string;
-  summary: Record<'originalPoints' | 'compensationPoints' | 'remainingPoints', string>;
+  summary: PersonalIssuanceStatement;
 }
 
 const purchaseReversalSchema = {
@@ -198,6 +205,64 @@ export class RewardController {
 
   // ---- The caller's own standing -------------------------------------------
 
+  private issuanceFixture(): IssuancePostingSimulation {
+    this.assertAccess();
+    if (
+      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance') ||
+      !(this.issuance instanceof IssuancePostingSimulation)
+    )
+      throw RastaError.forbidden();
+    return this.issuance;
+  }
+
+  @Post('me/issuance/statement')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated points for one insurance issuance',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied fixture. Returns decimal strings with a signed revocation offset, or a null statement for missing or unowned awards. No spendable credit.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['issuanceId'],
+      properties: {
+        issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'statement'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        statement: {
+          type: 'object',
+          nullable: true,
+          additionalProperties: false,
+          required: Object.keys(issuancePointFields),
+          properties: issuancePointFields,
+        },
+      },
+    },
+  })
+  myIssuanceStatement(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; statement: PersonalIssuanceStatement | null } {
+    return { source: 'FIXTURE', statement: this.issuanceFixture().myStatement(body.issuanceId) };
+  }
+
   @Get('me/issuance')
   @Roles(...issuanceReaderRoles)
   @RequirePlatformUserId()
@@ -249,29 +314,18 @@ export class RewardController {
           type: 'object',
           additionalProperties: false,
           required: ['originalPoints', 'compensationPoints', 'remainingPoints'],
-          properties: {
-            originalPoints: { type: 'string', pattern: '^[0-9]+$' },
-            compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
-            remainingPoints: { type: 'string', pattern: '^[0-9]+$' },
-          },
+          properties: issuancePointFields,
         },
       },
     },
   })
   myIssuance(@Query(zodPipe(issuanceQuery)) query: z.infer<typeof issuanceQuery>): IssuanceView {
-    this.assertAccess();
+    const fixture = this.issuanceFixture();
     const { authType, organizationId, userId } = getContext();
-    if (
-      authType !== 'USER' ||
-      !organizationId ||
-      !userId ||
-      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance') ||
-      !(this.issuance instanceof IssuancePostingSimulation)
-    )
-      throw RastaError.forbidden();
+    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
 
     const scope = { organizationId, beneficiaryUserId: userId };
-    const page = this.issuance.historyPage(scope, query);
+    const page = fixture.historyPage(scope, query);
     if (!page) throw RastaError.forbidden();
     const { history, summary, nextCursor } = page;
     return {
@@ -451,7 +505,7 @@ export class RewardController {
   })
   myPurchaseHistory(
     @Body(zodPipe(purchaseHistoryRequest)) body: z.infer<typeof purchaseHistoryRequest>,
-    @Query(zodPipe(purchaseStatementQuery)) _query: z.infer<typeof purchaseStatementQuery>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE' } & PersonalPurchaseHistory {
     return { source: 'FIXTURE', ...this.purchaseStatements().myHistory(body) };
   }
@@ -494,7 +548,7 @@ export class RewardController {
   })
   myPurchaseStatement(
     @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
-    @Query(zodPipe(purchaseStatementQuery)) _query: z.infer<typeof purchaseStatementQuery>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
     return { source: 'FIXTURE', statement: this.purchaseStatements().myStatement(body.orderId) };
   }
