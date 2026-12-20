@@ -284,7 +284,13 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('warns the buyer that settlement failed and the funds are still held', async () => {
+    const settlementNotice = {
+      title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
+      body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
+      actionPath: '/orders/' + settlement.aggregateId,
+    };
+
+    it('reports an unconfirmed attempt when the settlement reply is lost', async () => {
       const { consumer, ingest, logger } = setup();
       await consumer.handle(settlement, marketplace);
       const intent = ingest.mock.calls[0]![0];
@@ -297,17 +303,52 @@ describe('DispatcherConsumer.handle', () => {
         severity: 'WARNING',
       });
       expect(intent.contextData).toEqual({ orderId: settlement.aggregateId });
+      expect(ORDER_SETTLEMENT_FAILED_RULE.recipientRoles).toEqual([
+        'ORGANIZATION_ADMIN',
+        'PROCUREMENT_USER',
+      ]);
       expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
       const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject({
-        title: 'تسویه سفارش قطعات ناموفق بود',
-        body: 'وجه سفارش همچنان در حالت رزرو است. برای بررسی وضعیت، جزئیات سفارش را ببینید.',
-        actionPath: '/orders/' + settlement.aggregateId,
-      });
+      expect(notice).toMatchObject(settlementNotice);
       expectNotDisclosed(
         [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
         ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
         { input: settlement.payload },
+      );
+    });
+
+    it('keeps the warning about the earlier attempt when a retry completes before rendering', async () => {
+      const { consumer, ingest, logger } = setup();
+      const completedAt = '2026-09-17T06:01:00.000Z';
+      const completed = {
+        ...settlement,
+        eventId: ulid(),
+        eventName: 'ORDER_COMPLETED',
+        occurredAt: completedAt,
+        streamSeq: 2,
+        payload: {
+          orderId: settlement.aggregateId,
+          buyerOrganizationId: buyer,
+          supplierOrganizationId: supplier,
+          totalAmountMinor: '918273645',
+          commissionAmountMinor: '12123456',
+          netAmountMinor: '906150189',
+          currency: 'IRR',
+          settlementId: 'SET_' + ulid(),
+          completedAt,
+        },
+      };
+      await consumer.handle(settlement, marketplace);
+      await expect(consumer.handle(completed, marketplace)).resolves.toBe('SKIPPED');
+      expect(ingest).toHaveBeenCalledTimes(1);
+      const [intent] = ingest.mock.calls[0]!;
+      expect(intent.ruleKey).toBe('order.settlement-failed');
+      const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject(settlementNotice);
+      expectNotDisclosed(
+        [notice, logger.lines],
+        [supplier, completed.payload.settlementId, '918273645', '12123456', '906150189', 'IRR'],
+        { input: completed.payload },
       );
     });
 

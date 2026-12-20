@@ -169,7 +169,7 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 2;
+export const TEMPLATE_CATALOGUE_VERSION = 3;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
@@ -416,8 +416,9 @@ export const ORDER_SETTLEMENT_FAILED_RULE: NotificationRule<z.infer<typeof order
   template: {
     ...orderTemplate,
     key: 'order.settlement-failed.in-app',
-    title: 'تسویه سفارش قطعات ناموفق بود',
-    body: 'وجه سفارش همچنان در حالت رزرو است. برای بررسی وضعیت، جزئیات سفارش را ببینید.',
+    // Settlement may have committed before the reply was lost, or a retry may already have succeeded.
+    title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
+    body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
   },
 };
 
