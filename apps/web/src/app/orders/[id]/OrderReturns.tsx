@@ -14,6 +14,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { readOrderReturnCredit } from '@/server/return-refund';
 import type { OrderReturnRequests } from '@/server/returns';
+import type { ReturnReversal } from '@/server/settlements';
 
 import type { ReturnFormLine } from '@/app/returns/ReturnCommandForm';
 import { ReturnCommands, type OfferedReturnCommand } from '@/app/returns/ReturnCommands';
@@ -88,6 +89,27 @@ function RequestsState({
   return <p className="text-sm text-content-muted">برای این سفارش درخواست بازگشتی ثبت نشده است.</p>;
 }
 
+function refundLine(outcome?: ReturnReversal['outcome']): React.JSX.Element | null {
+  if (!outcome) return null;
+  const messages = {
+    UNLINKED: 'برای این بازگشت پروندهٔ بازپرداختی ثبت نشده است.',
+    PENDING: 'بازپرداخت در انتظار تصمیم است.',
+    REJECTED: 'بازپرداخت رد شده است.',
+  };
+  return (
+    <p dir="rtl" className="basis-full text-content-muted">
+      {outcome.status === 'APPLIED' ? (
+        <>
+          بازپرداخت نمایشی به کیف پول خریدار انجام شد. مبلغ اعتبار{' '}
+          <bdi>{formatMoney(outcome.grossMinor, IRR)}</bdi> است.
+        </>
+      ) : (
+        messages[outcome.status]
+      )}
+    </p>
+  );
+}
+
 async function orderWithLinks(
   props: OrderReturnsProps,
   requests: OrderReturnRequests,
@@ -100,12 +122,12 @@ async function orderWithLinks(
   const items = new Map(requests.items.map((request) => [request.id, request]));
   return (
     <OrderReturnsPanel {...props}>
-      {credit !== null ? (
+      {credit?.totalMinor ? (
         <Alert tone="info">
           <p dir="rtl">
             مجموع اعتبار بازگشت‌های این سفارش در کیف پول خریدار{' '}
-            <bdi>{formatMoney(credit, IRR)}</bdi> است. تسویه نمایشی است و هیچ انتقال بانکی واقعی
-            انجام نشده است.
+            <bdi>{formatMoney(credit.totalMinor, IRR)}</bdi> است. تسویه نمایشی است و هیچ انتقال
+            بانکی واقعی انجام نشده است.
           </p>
         </Alert>
       ) : null}
@@ -123,6 +145,7 @@ async function orderWithLinks(
               {formatJalaliDateLong(request.requestedAt)}
             </span>
             <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
+            {refundLine(credit?.byRequest.get(request.id))}
           </li>
         ))}
       </ul>

@@ -52,6 +52,7 @@ const first = {
   returnShipmentId: INSPECTED_SHIPMENT.id,
 };
 const second = { ...first, id: 'RET_' + 'B'.repeat(26), returnShipmentId: 'RSP_' + 'B'.repeat(26) };
+const third = { ...first, id: 'RET_' + 'C'.repeat(26), returnShipmentId: 'RSP_' + 'C'.repeat(26) };
 
 function shipment(request: typeof first) {
   return {
@@ -141,7 +142,9 @@ async function visit({
   );
   const { container } = render(panel);
   for (const contents of [serialized, container.innerHTML]) {
-    expect(contents).not.toMatch(/STL_|TXN_|RSP_|private-reason|grossMinor|inspectionNote/);
+    expect(contents).not.toMatch(
+      /STL_|TXN_|RSP_|private-reason|grossMinor|receivedValueMinor|inspectionNote/,
+    );
   }
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
@@ -151,6 +154,15 @@ async function visit({
     });
   }
   expect(callGatewayWrite).not.toHaveBeenCalled();
+}
+
+function rowFor(request: ReturnRequest): HTMLElement {
+  const row = screen
+    .getAllByRole('link')
+    .find((link) => link.getAttribute('href')?.startsWith(`/returns/${request.id}?`))
+    ?.closest('li');
+  if (!row) throw new Error('Missing return row');
+  return row;
 }
 
 function expectHidden(): void {
@@ -164,13 +176,43 @@ it('shows verified 150 + 50 IRR once in the buyer wallet with the simulation not
   expect(summary).toHaveAttribute('dir', 'rtl');
   expect(summary).toHaveTextContent('کیف پول خریدار ۲۰۰ ریال');
   expect(summary).toHaveTextContent('تسویه نمایشی است و هیچ انتقال بانکی واقعی انجام نشده است');
+  expect(rowFor(first)).toHaveTextContent('مبلغ اعتبار ۱۵۰ ریال');
+  expect(rowFor(second)).toHaveTextContent('مبلغ اعتبار ۵۰ ریال');
+  expect(rowFor(REQUESTED)).not.toHaveTextContent(/بازپرداخت|ریال/);
   expect(screen.getAllByRole('link')).toHaveLength(3);
   expect(gateway).toHaveBeenCalledTimes(5);
 });
 
-it.each(['UNLINKED', 'PENDING', 'REJECTED'])('excludes a verified %s outcome', async (status) => {
-  evidence.set(reversalPath(second.id), { ...reversal(second, '50'), outcome: { status } });
+it('matches mixed outcomes by request with one pair of reads per distinct return', async () => {
+  evidence.set(shipmentPath(third.id), { items: [shipment(third)], nextCursor: null });
+  evidence.set(reversalPath(third.id), {
+    ...reversal(third, '50'),
+    outcome: { status: 'REJECTED' },
+  });
+  evidence.set(reversalPath(second.id), {
+    ...reversal(second, '50'),
+    outcome: { status: 'PENDING' },
+  });
+  await visit({ items: [second, first, third, { ...first }] });
+  expect(screen.getByText(/مجموع اعتبار/)).toHaveTextContent('۱۵۰ ریال');
+  expect(rowFor(first)).toHaveTextContent(
+    'بازپرداخت نمایشی به کیف پول خریدار انجام شد. مبلغ اعتبار ۱۵۰ ریال',
+  );
+  expect(rowFor(second)).toHaveTextContent('بازپرداخت در انتظار تصمیم است.');
+  expect(rowFor(third)).toHaveTextContent('بازپرداخت رد شده است.');
+  for (const request of [second, third]) expect(rowFor(request)).not.toHaveTextContent('ریال');
+  expect(screen.getAllByRole('listitem')).toHaveLength(3);
+  expect(gateway).toHaveBeenCalledTimes(7);
+});
+
+it('distinguishes an unlinked return from a rejection', async () => {
+  evidence.set(reversalPath(second.id), {
+    ...reversal(second, '50'),
+    outcome: { status: 'UNLINKED' },
+  });
   await visit();
+  expect(rowFor(second)).toHaveTextContent('پروندهٔ بازپرداختی ثبت نشده است.');
+  expect(rowFor(second)).not.toHaveTextContent('ریال');
   expect(screen.getByText(/مجموع اعتبار/)).toHaveTextContent('۱۵۰ ریال');
 });
 
@@ -180,6 +222,7 @@ it('does not imply a wallet credit when none was applied', async () => {
     outcome: { status: 'PENDING' },
   });
   await visit({ items: [first] });
+  expect(rowFor(first)).toHaveTextContent('بازپرداخت در انتظار تصمیم است.');
   expectHidden();
 });
 
@@ -191,6 +234,7 @@ it.each([
 ] as const)('makes no financial reads for a %s', async (_label, organizationId, roles) => {
   await visit({ organizationId, roles: [...roles] });
   expectHidden();
+  expect(screen.queryByText(/بازپرداخت/)).not.toBeInTheDocument();
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -241,6 +285,11 @@ it.each([
   ],
   ['replayed credit', reversalPath(second.id), reversal(first, '150')],
   [
+    'amount on a pending decision',
+    reversalPath(second.id),
+    { ...reversal(second, '50'), outcome: { status: 'PENDING', grossMinor: '50' } },
+  ],
+  [
     'wrong transaction',
     reversalPath(second.id),
     { ...reversal(second, '50'), transactionId: 'other' },
@@ -262,4 +311,5 @@ it.each([
   evidence.set(path, data);
   await visit();
   expectHidden();
+  expect(screen.queryByText(/بازپرداخت/)).not.toBeInTheDocument();
 });

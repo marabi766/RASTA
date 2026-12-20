@@ -183,12 +183,17 @@ function resolvedReturns(
   return resolved;
 }
 
-/** Only verified APPLIED outcomes contribute. Any unknown outcome hides the entire sum. */
+export interface OrderReturnCredit {
+  readonly totalMinor: string | null;
+  readonly byRequest: ReadonlyMap<string, Outcome>;
+}
+
+/** Publish rows and sum together only after verifying the entire order. */
 export async function readOrderReturnCredit(
   session: WebSession,
   orderId: string,
   requests: OrderReturnRequests,
-): Promise<string | null> {
+): Promise<OrderReturnCredit | null> {
   if (!requests.complete || !requests.items.some((request) => request.status === 'RESOLVED'))
     return null;
   const caller = returnCallerOf(session);
@@ -228,6 +233,7 @@ export async function readOrderReturnCredit(
     }
   }
 
+  const byRequest = new Map<string, Outcome>();
   let total = 0n;
   for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
     const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
@@ -235,19 +241,28 @@ export async function readOrderReturnCredit(
       batch.map(async (request) => {
         const listed = await fetchReturnShipments(session, request.id, SHIPMENT_PAGES_PER_RETURN);
         if (listed.kind !== 'OK' || listed.data.items.length !== 1) return null;
-        return readReturnRefund(
+        const refund = await readReturnRefund(
           session,
           request.id,
           request,
           order,
           assessShipments(request, listed),
         );
+        if (!refund || refund.status === 'UNVERIFIED') return null;
+        // Keep the received-value ceiling private to the detail view.
+        const outcome: Outcome =
+          refund.status === 'APPLIED'
+            ? { status: refund.status, grossMinor: refund.grossMinor }
+            : { status: refund.status };
+        return { id: request.id, outcome };
       }),
     );
     for (const refund of refunds) {
-      if (!refund || refund.status === 'UNVERIFIED') return null;
-      if (refund.status === 'APPLIED') total += BigInt(refund.grossMinor);
+      if (!refund) return null;
+      byRequest.set(refund.id, refund.outcome);
+      if (refund.outcome.status === 'APPLIED') total += BigInt(refund.outcome.grossMinor);
     }
   }
-  return total > 0n && total <= BigInt(order.totalAmountMinor) ? total.toString() : null;
+  if (total > BigInt(order.totalAmountMinor)) return null;
+  return { byRequest, totalMinor: total > 0n ? total.toString() : null };
 }
