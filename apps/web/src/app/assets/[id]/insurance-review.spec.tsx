@@ -1085,6 +1085,21 @@ describe('coverage before confirmation', () => {
     expect(screen.queryByText(incomplete)).toBeNull();
   });
 
+  it('keeps the selected overlap comparison complete when another coverage has an invalid period', async () => {
+    const otherPolicy = { ...policy, coverage: 'BODY', policyNumber: 'test-body' } as const;
+    const view = render(page([{ ...otherPolicy, start: NaN }, policy]));
+    await reviewSecondOffer();
+    expect(screen.queryByText(incomplete)).toBeNull();
+    expect(within(screen.getByRole('list', overlaps)).getByText(policy.policyNumber)).toBeVisible();
+    expect(screen.queryByText(otherPolicy.policyNumber)).toBeNull();
+
+    view.rerender(page([policy, { ...otherPolicy, end: NaN }]));
+    expect(screen.queryByText(incomplete)).toBeNull();
+    expect(within(screen.getByRole('list', overlaps)).getByText(policy.policyNumber)).toBeVisible();
+    expect(screen.queryByText(otherPolicy.policyNumber)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
   it('distinguishes missing and partial records from an empty scoped list', async () => {
     const view = render(page(undefined));
     await reviewSecondOffer();
