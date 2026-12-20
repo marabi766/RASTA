@@ -1,12 +1,37 @@
-import { randomUUID } from 'node:crypto';
+import { fork, type ChildProcess } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+// eslint-disable-next-line internal/transport -- inbound loopback listener only. All credentialed requests use guardedFetch.
+import { createServer } from 'node:http';
+import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 
-import { ERROR_CODES, ID_PREFIXES, apiErrorSchema, prefixedIdSchema } from '@rasta/contracts';
+import {
+  ERROR_CODES,
+  ID_PREFIXES,
+  amountMinorSchema,
+  apiErrorSchema,
+  prefixedIdSchema,
+  seedIdSchema,
+} from '@rasta/contracts';
 import { guardedFetch } from '@rasta/testing';
 import { z } from 'zod';
 
 import { formatMoney, groupDigits, IRR, toPersianDigits } from '../src/lib/format';
 import { withContext } from '../src/lib/page-context';
 import { tokenPerson } from '../src/server/realm-roles';
+import type { Transaction } from '../src/server/transactions';
+import {
+  AUTHORIZED,
+  BUYER,
+  COMPLETED_ORDER,
+  INSPECTED_SHIPMENT,
+  LINE_A,
+  RETURN_ID,
+  STRANGER as fixtureSupplier,
+} from '../src/test/return-fixtures';
 import { expect, test, type APIRequestContext, type Browser, type Page } from './expect';
 import {
   purchaseMinor,
@@ -17,6 +42,8 @@ import {
   seedPurchase,
   type Purchase,
 } from './fixtures/credited-return';
+import { settlement, settlementPath, transactionPath } from './fixtures/settlement-return';
+import { isFixtureSession, signIn } from './fixtures/settlement-session';
 import { installLiveSession, type LiveSession } from './live-session';
 
 const recentOrder = 'ORD_01JE2ERETVRNS0000000000001';
@@ -587,17 +614,30 @@ async function creditedFixture(
   return outcome.grossMinor;
 }
 
+const coverageLabel = 'پوشش مبلغ تراکنش با اعتبار بازگشت کالا';
+
 async function reopenCreditedOrder(
   buyerPage: Page,
   supplierPage: Page,
-  paid: Purchase,
+  paid: Pick<Purchase, 'orderId' | 'settlementId'>,
   creditedId: string,
-  pendingId?: string,
+  {
+    pendingId,
+    origin = '',
+    gross = purchaseMinor,
+    credit = refundMinor,
+  }: {
+    pendingId?: string;
+    origin?: string;
+    gross?: string;
+    credit?: string;
+  } = {},
 ): Promise<void> {
   const summaryLabel = 'خلاصهٔ اعتبار بازگشت‌های سفارش';
-  const remaining = BigInt(purchaseMinor) - BigInt(refundMinor);
+  const outside = (BigInt(gross) - BigInt(credit)).toString();
   for (const page of [buyerPage, supplierPage]) {
-    await page.goto(`/orders/${paid.orderId}`);
+    await page.goto(`${origin}/orders/${paid.orderId}`);
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
     const panel = page.getByRole('region', { name: 'بازگشت کالا', exact: true });
     const list = panel.getByRole('list', { name: 'درخواست‌های بازگشت این سفارش' });
     const rows = list.getByRole('listitem');
@@ -613,15 +653,29 @@ async function reopenCreditedOrder(
     }
 
     const summary = page.getByLabel(summaryLabel, { exact: true });
+    const coverage = page.getByLabel(coverageLabel, { exact: true });
+    const finance = page.getByRole('region', { name: 'وضعیت تراکنش' });
+    await expect(page.locator('body')).not.toContainText(/برگشت[\s‌-]*نخورده/);
     if (page === supplierPage) {
       await expect(summary).toHaveCount(0);
-      await expect(page.getByRole('region', { name: 'وضعیت تراکنش' })).toHaveCount(0);
+      await expect(coverage).toHaveCount(0);
+      await expect(finance).toHaveCount(0);
       await expect(page.locator(`a[href^="/settlements/${paid.settlementId}?"]`)).toHaveCount(0);
       await expect(panel.locator('a[href^="/settlements/"]')).toHaveCount(0);
       await expect(panel).not.toContainText(/ریال|بازپرداخت|اعتبار|کیف پول خریدار|ماندهٔ سفارش/);
       continue;
     }
 
+    await expect(coverage).toBeVisible();
+    await expect(coverage.locator('dt')).toHaveText([
+      'مجموع اعتبار بازگشت ثبت‌شده در کیف پول خریدار',
+      'مبلغ ناخالص سفارش خارج از پوشش اعتبارهای بازگشت کالا',
+    ]);
+    await expect(coverage.locator('dd')).toHaveText(
+      [credit, outside].map((value) => formatMoney(value, IRR)),
+    );
+    await expect(finance).toContainText('سایر اصلاحات تراکنش در این محاسبه لحاظ نشده‌اند.');
+    await expect(finance).toContainText('هیچ انتقال بانکی واقعی انجام نشده است.');
     await expect(summary).toBeVisible();
     await expect(summary.locator('dt')).toHaveText([
       'مبلغ اولیهٔ سفارش',
@@ -629,7 +683,7 @@ async function reopenCreditedOrder(
       'ماندهٔ سفارش پس از کسر اعتبار بازگشت',
     ]);
     await expect(summary.locator('dd')).toHaveText(
-      [purchaseMinor, refundMinor, remaining.toString()].map((value) => formatMoney(value, IRR)),
+      [gross, credit, outside].map((value) => formatMoney(value, IRR)),
     );
     await expect(panel.locator('a[href^="/settlements/"]')).toHaveCount(1);
     const creditLink = credited.getByRole('link', { name: 'مشاهدهٔ اعتبار در تسویه' });
@@ -643,12 +697,36 @@ async function reopenCreditedOrder(
       returnIds: [creditedId],
     });
     await expect(credited.getByText(/مبلغ اعتبار/).locator('bdi')).toHaveText(
-      formatMoney(refundMinor, IRR),
+      formatMoney(credit, IRR),
     );
     if (pendingId) {
       await expect(panel).toContainText('درخواست‌های در انتظار تصمیم در این محاسبه نمی‌آیند.');
     }
   }
+}
+
+const walletBalances = z
+  .object({
+    id: seedIdSchema(ID_PREFIXES.wallet),
+    organizationId: z.string(),
+    currency: z.literal(IRR.code),
+    ledgerBalanceMinor: amountMinorSchema,
+    pendingBalanceMinor: amountMinorSchema,
+    availableBalanceMinor: amountMinorSchema,
+  })
+  .refine(
+    (wallet) =>
+      BigInt(wallet.ledgerBalanceMinor) ===
+      BigInt(wallet.pendingBalanceMinor) + BigInt(wallet.availableBalanceMinor),
+    { when: ({ issues }) => issues.length === 0 },
+  );
+
+function walletSnapshot(session: LiveSession): Promise<z.infer<typeof walletBalances>> {
+  return fixtureApi(
+    session,
+    '/v1/wallets/me?currency=IRR',
+    walletBalances.refine((wallet) => wallet.organizationId === session.organizationId),
+  );
 }
 
 async function exerciseReturn({
@@ -695,10 +773,19 @@ async function exerciseReturn({
     const { id, replayApplication } = await resolveFirst(buyer, supplier, paid, posted);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await noRefund(buyer, supplier, paid, id);
+    const before = await walletSnapshot(buyer);
     seedPartialReversal(paid, id);
     const applied = verifySingleRefund(paid, id);
+    const wallets = () => Promise.all([walletSnapshot(buyer), walletSnapshot(supplier)]);
+    const credited = await wallets();
+    expect(
+      credited[0].id === before.id &&
+        BigInt(credited[0].ledgerBalanceMinor) - BigInt(before.ledgerBalanceMinor) ===
+          BigInt(refundMinor),
+    ).toBe(true);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await replayApplication();
+    expect(isDeepStrictEqual(await wallets(), credited)).toBe(true);
     expect(verifySingleRefund(paid, id)).toEqual(applied);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     const fixture = await creditedFixture(page, buyer, supplier, paid, id);
@@ -752,7 +839,8 @@ async function exerciseReturn({
     );
     await expect(page.getByText(/برای این بازگشت به کیف پول خریدار برگشت/)).toHaveCount(0);
     expect(await creditedFixture(page, buyer, supplier, paid, id)).toEqual(fixture);
-    await reopenCreditedOrder(page, supplierPage, paid, id, returnRequestId);
+    await reopenCreditedOrder(page, supplierPage, paid, id, { pendingId: returnRequestId });
+    expect(isDeepStrictEqual(await wallets(), credited)).toBe(true);
     expect(await history(buyer, paid)).toStrictEqual(posted);
     await lookup(page, buyer, orderId);
     await expectPurchaseDetail(page, paid, posted);
@@ -764,3 +852,198 @@ async function exerciseReturn({
     await other.close();
   }
 }
+
+// A read-only historical snapshot. The transaction knows both corrections,
+// while the return endpoint can attest only to this request's own credit.
+const gross = '1000';
+const corrections = { RETURN_REQUEST: '200', MANUAL: '300' } as const;
+const mixedOrder = { orderId: COMPLETED_ORDER.id, settlementId: settlement.id };
+const evidencePath = `${settlementPath}/returns/${RETURN_ID}`;
+
+function mixedRead(path: string, buyer: boolean, linked: boolean): unknown {
+  const resolved = { status: 'RESOLVED', resolvedAt: '2026-10-12T08:00:00.000Z' };
+  const quantity = 2;
+  const order = {
+    ...COMPLETED_ORDER,
+    supplierOrganizationId: fixtureSupplier,
+    totalAmountMinor: gross,
+    lines: [{ ...COMPLETED_ORDER.lines[0], unitPriceMinor: '100', lineTotalMinor: gross }],
+    economicTransactionId: settlement.transactionId,
+    economicSettlementId: settlement.id,
+  };
+  if (path === `/v1/orders/${order.id}`) return order;
+  if (path === `/v1/returns?role=${buyer ? 'BUYER' : 'SUPPLIER'}&limit=100&orderId=${order.id}`) {
+    const request = {
+      ...AUTHORIZED,
+      ...resolved,
+      supplierOrganizationId: fixtureSupplier,
+      reason: 'دو کیسه آسیب دیده است.',
+      returnShipmentId: INSPECTED_SHIPMENT.id,
+      lines: [{ ...AUTHORIZED.lines[0], quantity }],
+    };
+    return { items: [request], nextCursor: null };
+  }
+  if (!buyer) return undefined;
+  if (path === `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`) {
+    const shipment = {
+      ...INSPECTED_SHIPMENT,
+      ...resolved,
+      organizationId: fixtureSupplier,
+      inspectionNote: 'آسیب دو کیسه تأیید شد.',
+      lines: [
+        { ...INSPECTED_SHIPMENT.lines[0], expectedQuantity: quantity, receivedQuantity: quantity },
+      ],
+      dispositions: [{ orderLineId: LINE_A, disposition: 'RESTOCK', quantity }],
+    };
+    return { items: [shipment], nextCursor: null };
+  }
+  if (path === transactionPath) {
+    const reversed = BigInt(corrections.RETURN_REQUEST) + BigInt(corrections.MANUAL);
+    return {
+      id: settlement.transactionId,
+      organizationId: BUYER,
+      counterpartyOrganizationId: fixtureSupplier,
+      transactionType: 'MARKETPLACE_ORDER',
+      businessLine: 'PARTS',
+      status: reversed === BigInt(gross) ? 'REVERSED' : 'PARTIALLY_REVERSED',
+      currency: IRR.code,
+      grossAmountMinor: gross,
+      commissionAmountMinor: '0',
+      netAmountMinor: gross,
+      sourceType: 'ORDER',
+      sourceReference: order.id,
+      occurredAt: order.createdAt,
+      createdAt: order.createdAt,
+      disputedAt: null,
+      disputeId: null,
+      disputeReason: null,
+      resolvedDisputeId: null,
+      disputeResolvedAt: null,
+      disputeResolution: null,
+      failureReason: null,
+      settledAt: settlement.settledAt,
+      settlement: { id: settlement.id, settledAt: settlement.settledAt },
+    } satisfies Transaction;
+  }
+  if (path === evidencePath) {
+    return {
+      ...mixedOrder,
+      orderId: linked ? order.id : recentOrder,
+      transactionId: settlement.transactionId,
+      payerOrganizationId: BUYER,
+      payeeOrganizationId: fixtureSupplier,
+      currency: IRR.code,
+      grossAmountMinor: gross,
+      returnRequestId: RETURN_ID,
+      simulated: true,
+      outcome: { status: 'APPLIED', grossMinor: corrections.RETURN_REQUEST },
+    };
+  }
+  return undefined;
+}
+
+test('mixed reversals keep verified return coverage private on reopen and evidence replay', async ({
+  page,
+  browser,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Chromium fixture journey');
+  const secret = randomBytes(32).toString('hex');
+  const other = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
+  let linked = true;
+  let evidenceReads = 0;
+  let supplierFinanceReads = 0;
+  let rejected = 0;
+  const api = createServer((req, res) => {
+    const org = req.headers['x-organization-id'];
+    const path = req.url ?? '';
+    let data: unknown;
+    if (req.method !== 'GET' || !isFixtureSession(org, req.headers.authorization)) {
+      rejected++;
+    } else {
+      if (org === fixtureSupplier && /^\/v1\/(transactions|settlements|rewards)\b/.test(path))
+        supplierFinanceReads++;
+      if (org === BUYER && path === evidencePath) evidenceReads++;
+      data = mixedRead(path, org === BUYER, linked);
+    }
+    res
+      .writeHead(data ? 200 : 404, { 'content-type': 'application/json' })
+      .end(JSON.stringify(data ?? { code: 'NOT_FOUND' }));
+  });
+  let portal: ChildProcess | undefined;
+  try {
+    api.listen(0, '127.0.0.1');
+    await once(api, 'listening');
+    const address = api.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address');
+    const url = `http://127.0.0.1:${address.port}`;
+    portal = fork(resolve(__dirname, 'fixtures/settlement-portal.mjs'), [], {
+      cwd: resolve(__dirname, '..'),
+      execArgv: [],
+      stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'],
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        NEXT_TELEMETRY_DISABLED: '1',
+        WEB_COOKIE_SECURE: 'false',
+        WEB_REDIS_URL: 'redis://127.0.0.1:1',
+        WEB_SESSION_SECRET: secret,
+        OIDC_CLIENT_ID: 'rasta-web',
+        OIDC_ISSUER_URL: url,
+        API_GATEWAY_URL: url,
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'settlement-fixture',
+          modules: ['procurement', 'rfq', 'inventory', 'parts', 'return-shipments'],
+        }),
+      },
+    });
+    const output = portal.stdio[3];
+    if (!(output instanceof Readable)) throw new Error('Missing fixture channel');
+    const channel = createInterface({ input: output });
+    const [origin] = await Promise.race([
+      once(channel, 'line'),
+      once(portal, 'exit').then(() => {
+        throw new Error('Fixture stopped during startup');
+      }),
+    ]);
+    channel.close();
+    if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))
+      throw new Error('Invalid portal origin');
+    await signIn(page.context(), origin, secret, BUYER);
+    await signIn(other, origin, secret, fixtureSupplier);
+    const supplier = await other.newPage();
+    const reopen = async (): Promise<void> => {
+      const previous = evidenceReads;
+      await reopenCreditedOrder(page, supplier, mixedOrder, RETURN_ID, {
+        origin,
+        gross,
+        credit: corrections.RETURN_REQUEST,
+      });
+      expect(evidenceReads).toBeGreaterThan(previous);
+      await expect(page.locator('body')).not.toContainText(/۳۰۰ ریال|۵۰۰ ریال/);
+      await expect(supplier.locator('body')).not.toContainText(
+        /۲۰۰ ریال|۳۰۰ ریال|۵۰۰ ریال|۸۰۰ ریال/,
+      );
+    };
+    await reopen();
+    // A cross-order response must invalidate the previous credit before replay.
+    const beforeMismatch = evidenceReads;
+    linked = false;
+    await page.reload();
+    await expect(page.getByText(/اطلاعات کافی برای تطبیق وضعیت تراکنش/)).toBeVisible();
+    expect(evidenceReads).toBeGreaterThan(beforeMismatch);
+    await expect(page.getByLabel(coverageLabel)).toHaveCount(0);
+    await expect(page.getByLabel('خلاصهٔ اعتبار بازگشت‌های سفارش')).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'مشاهدهٔ اعتبار در تسویه' })).toHaveCount(0);
+    await expect(page.locator('body')).not.toContainText(/۲۰۰ ریال|۸۰۰ ریال/);
+    linked = true;
+    await reopen();
+    expect(supplierFinanceReads).toBe(0);
+    expect(rejected).toBe(0);
+  } finally {
+    if (portal?.connected) portal.disconnect();
+    api.close();
+    api.closeAllConnections();
+    await other.close();
+  }
+});
