@@ -84,6 +84,7 @@ const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
+const evaluatedRfqs = `${buyer}&status=EVALUATED`;
 const supplier = '/procurement/discovery?view=supplier';
 const publishedInvitations = `${supplier}&status=PUBLISHED`;
 const publishedQueue = `[aria-labelledby="home-shortcuts"] a[href^="${publishedInvitations}&"]`;
@@ -156,6 +157,7 @@ async function portal(
       .filter((path) => path !== registration)
       .flatMap((path) => {
         const href = hrefs.find((entry) => entry.split('&ctx=')[0] === path);
+        if (path === buyer) return [href, href?.replace(buyer, evaluatedRfqs)];
         return path === supplier ? [href, href?.replace(supplier, publishedInvitations)] : [href];
       }),
   );
