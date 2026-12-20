@@ -5,10 +5,15 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
-import { fetchRefundQueue, type RefundQueue } from '@/server/refund-reconciliation';
+import {
+  fetchRefundQueue,
+  type RefundDetail,
+  type RefundQueue,
+} from '@/server/refund-reconciliation';
 import { actingScope } from '@/server/session-organization';
 import {
   AppShell,
@@ -19,14 +24,69 @@ import {
   Identifier,
   NoAccessState,
   PageHeader,
+  Section,
+  StatusBadge,
   TableScroll,
   TopBar,
 } from '@/ui';
 
 export const dynamic = 'force-dynamic';
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
+const PATH = '/wallet/reconciliation';
+const DETAIL_HEADING = 'refund-detail';
 
-function Queue({ result, mode }: { result: RefundQueue; mode: DemoMode }): JSX.Element {
+function LocalTime({ instant }: { instant: string }): JSX.Element {
+  return <time dateTime={instant}>{formatJalaliDateTime(instant)}</time>;
+}
+
+function ProposalHistory({ detail }: { detail: RefundDetail }): JSX.Element {
+  return (
+    <Section
+      headingId={DETAIL_HEADING}
+      title={
+        <>
+          سابقهٔ پیشنهادها برای پرداخت <Identifier>{detail.paymentIntentId}</Identifier>
+        </>
+      }
+      description="فقط پیشنهادهای این نوبت ارجاع نمایش داده می‌شوند."
+    >
+      {detail.proposals.length === 0 ? (
+        <p>برای این نوبت ارجاع پیشنهادی ثبت نشده است.</p>
+      ) : (
+        <ol className="divide-y divide-border text-sm">
+          {detail.proposals.map(({ status, proposedAt, decidedAt }, index) => (
+            <li key={index} className="flex flex-wrap items-center gap-3 py-3">
+              <StatusBadge
+                status={status}
+                label={status === 'PENDING_APPROVAL' ? 'در انتظار تأیید' : 'پیشنهاد رد شده'}
+              />
+              <span>
+                زمان پیشنهاد <LocalTime instant={proposedAt} />
+              </span>
+              {decidedAt && (
+                <span>
+                  زمان تصمیم <LocalTime instant={decidedAt} />
+                </span>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+    </Section>
+  );
+}
+
+function Queue({
+  result,
+  mode,
+  context,
+  cursor,
+}: {
+  result: RefundQueue;
+  mode: DemoMode;
+  context: string;
+  cursor: string | undefined;
+}): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -55,6 +115,7 @@ function Queue({ result, mode }: { result: RefundQueue; mode: DemoMode }): JSX.E
               وضعیت شبیه‌سازی پرداخت مشخص نیست.
             </p>
           )}
+          {result.detail && <ProposalHistory detail={result.detail} />}
           {result.items.length === 0 ? (
             <EmptyState title="در این صفحه موردی برای رسیدگی وجود ندارد" />
           ) : (
@@ -62,13 +123,17 @@ function Queue({ result, mode }: { result: RefundQueue; mode: DemoMode }): JSX.E
               <table dir="rtl" className="w-full text-start text-sm">
                 <thead>
                   <tr>
-                    {['شناسهٔ پرداخت', 'نوع بازپرداخت', 'تعداد تلاش‌ها', 'زمان ارجاع'].map(
-                      (title) => (
-                        <th scope="col" className="p-3 text-start" key={title}>
-                          {title}
-                        </th>
-                      ),
-                    )}
+                    {[
+                      'شناسهٔ پرداخت',
+                      'نوع بازپرداخت',
+                      'تعداد تلاش‌ها',
+                      'زمان ارجاع',
+                      'رسیدگی',
+                    ].map((title) => (
+                      <th scope="col" className="p-3 text-start" key={title}>
+                        {title}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
@@ -84,9 +149,19 @@ function Queue({ result, mode }: { result: RefundQueue; mode: DemoMode }): JSX.E
                       </td>
                       <td className="p-3">{toPersianDigits(String(row.attempts))}</td>
                       <td className="p-3">
-                        <time dateTime={row.escalatedAt}>
-                          {formatJalaliDateTime(row.escalatedAt)}
-                        </time>
+                        <LocalTime instant={row.escalatedAt} />
+                      </td>
+                      <td className="p-3">
+                        <ButtonLink
+                          tone="secondary"
+                          href={contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
+                            cursor,
+                            selection: row.selection,
+                          })}
+                          aria-label={`مشاهدهٔ جزئیات بازپرداخت ${row.paymentIntentId}`}
+                        >
+                          مشاهدهٔ جزئیات
+                        </ButtonLink>
                       </td>
                     </tr>
                   ))}
@@ -109,6 +184,7 @@ export default async function ReconciliationPage({
   const page = await pageParamsWithContext(session, searchParams);
   const result = await fetchRefundQueue(session, page);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
+  const context = pageContext(session);
 
   return (
     <AppShell
@@ -130,10 +206,15 @@ export default async function ReconciliationPage({
           </ButtonLink>
         }
       />
-      <Queue result={result} mode={mode} />
+      <Queue
+        result={result}
+        mode={mode}
+        context={context}
+        cursor={typeof page.params.cursor === 'string' ? page.params.cursor : undefined}
+      />
       {result.kind !== 'FORBIDDEN' && (
-        <form method="get" action="/wallet/reconciliation" className="flex flex-wrap gap-3">
-          <ContextField context={pageContext(session)} />
+        <form method="get" action={PATH} className="flex flex-wrap gap-3">
+          <ContextField context={context} />
           <Button type="submit" tone="secondary">
             تازه‌سازی از ابتدای صف
           </Button>
