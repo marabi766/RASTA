@@ -60,11 +60,13 @@ function PurchaseHistory({
   detail,
   ruleFiltered,
   detailHref,
+  ruleHref,
 }: {
   groups: PurchaseGroup[];
   detail: boolean;
   ruleFiltered: boolean;
   detailHref: (token: string) => string;
+  ruleHref: (token: string) => string;
 }): React.JSX.Element {
   return (
     <>
@@ -89,7 +91,7 @@ function PurchaseHistory({
               </p>
             )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
-              {grants.map(({ points: value, grantedAt }, component) => (
+              {grants.map(({ points: value, grantedAt, ruleToken }, component) => (
                 <li
                   key={component}
                   className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
@@ -98,6 +100,15 @@ function PurchaseHistory({
                     {formatJalaliDateTime(grantedAt)}
                   </time>
                   <span className="tabular-nums">{points(value)} امتیاز</span>
+                  {detail && ruleToken && (
+                    <ButtonLink
+                      tone="quiet"
+                      href={ruleHref(ruleToken)}
+                      aria-label={`خریدهای مشمول همین قاعده برای پاداش ${points(component + 1)}`}
+                    >
+                      خریدهای مشمول همین قاعده
+                    </ButtonLink>
+                  )}
                 </li>
               ))}
             </ul>
@@ -605,6 +616,7 @@ export default async function RewardsPage({
                   detail={detail}
                   ruleFiltered={!!rule}
                   detailHref={(token) => historyHref(expanded, returnCursor, token)}
+                  ruleHref={ruleHref}
                 />
               ) : (
                 <ol className="divide-y divide-border">
