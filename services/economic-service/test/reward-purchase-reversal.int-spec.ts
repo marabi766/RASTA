@@ -77,6 +77,7 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE reward_purchase_reservation_detail ON COMMIT DROP AS TABLE public.reward_purchase_reservation_detail WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_balance ON COMMIT DROP AS TABLE public.reward_balance WITH NO DATA`;
   await tx.$executeRaw`
@@ -193,11 +194,16 @@ function breakdown(
   );
 }
 
+const noReservationIssues = {
+  reservationPointMismatchCount: 0,
+  missingReservationDetailCount: 0,
+};
 const globalRule = {
   ruleId: 'global',
   matchedGrossPoints: 3n,
   frozenMatchedGrossPoints: 0n,
   unattributedGrossPoints: 3n,
+  ...noReservationIssues,
   outstandingFrozenGrantCount: 0,
 };
 const localRule = {
@@ -205,13 +211,10 @@ const localRule = {
   matchedGrossPoints: 5n,
   frozenMatchedGrossPoints: 0n,
   unattributedGrossPoints: 5n,
+  ...noReservationIssues,
   outstandingFrozenGrantCount: 0,
 };
 const legacyRules = [globalRule, localRule];
-const evaluatedRules = [
-  globalRule,
-  { ...localRule, frozenMatchedGrossPoints: 5n, unattributedGrossPoints: 0n },
-];
 
 function balances(tx: Tx, organizationId: string): Promise<unknown[]> {
   return tx.$queryRaw`
@@ -297,7 +300,19 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
-  it('tracks the frozen subject across partial and full reversals and late posting', async () => {
+  it.each([
+    { label: 'matching', points: 5, issues: noReservationIssues },
+    {
+      label: 'mismatched',
+      points: 6,
+      issues: { reservationPointMismatchCount: 1, missingReservationDetailCount: 0 },
+    },
+    {
+      label: 'legacy',
+      points: null,
+      issues: { reservationPointMismatchCount: 0, missingReservationDetailCount: 1 },
+    },
+  ])('replays $label reservations across partial, full and late posting', async (scenario) => {
     await check('PARTIALLY_REVERSED', async (tx) => {
       await applied(tx, gross - 1n, 1n);
       const otherGrant = id('RWD');
@@ -318,6 +333,23 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                (${buyer}, 'USAGE_RECORDED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
                 ARRAY['usage'], 'other-trigger')
       `;
+      // Neither a different tenant, order or trigger nor an unfrozen rule supplies evidence.
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${foreign}, 'ORDER_COMPLETED', ${order}, 'local', 5, '2026-01'),
+               (${buyer}, 'ORDER_COMPLETED', ${id('ORD')}, 'local', 5, '2026-01'),
+               (${buyer}, 'USAGE_RECORDED', ${order}, 'local', 5, '2026-01')
+      `;
+      if (scenario.points !== null) {
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward_purchase_reservation_detail
+            (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+          VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'local', ${scenario.points}, '2026-01'),
+                 (${buyer}, 'ORDER_COMPLETED', ${order}, 'waiting', 4, '2026-01'),
+                 (${buyer}, 'ORDER_COMPLETED', ${order}, 'global', 9, '2026-01')
+        `;
+      }
       await tx.$executeRaw`
         INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
           points, monetised, credit_amount_minor, journal_id, currency, user_id)
@@ -325,6 +357,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                ('wrong-order', ${buyer}, 'waiting', 'ORDER_COMPLETED', ${id('ORD')}, 7, false, 0, NULL, 'IRR', 'member-a'),
                (${otherGrant}, ${buyer}, 'waiting', 'ORDER_COMPLETED', ${order}, 7, false, 0, NULL, 'IRR', 'member-b')
       `;
+      const evaluatedRules = [
+        globalRule,
+        {
+          ...localRule,
+          frozenMatchedGrossPoints: 5n,
+          unattributedGrossPoints: 0n,
+          ...scenario.issues,
+        },
+      ];
       const review = {
         status: 'APPLIED',
         hasPendingCase: false,
@@ -332,6 +373,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         frozenMatchedGrossPoints: 5n,
         unattributedGrossPoints: 10n,
         affectedMemberCount: 2,
+        ...scenario.issues,
         outstandingFrozenGrantCount: 1,
       };
       const byRule = {
@@ -343,12 +385,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             matchedGrossPoints: 7n,
             frozenMatchedGrossPoints: 0n,
             unattributedGrossPoints: 7n,
+            ...noReservationIssues,
             outstandingFrozenGrantCount: 1,
           },
         ],
       };
       const partial = { ...byRule, status: 'PARTIALLY_APPLIED' };
       const beforePartial = await writes(tx);
+      await expect(summary(tx)).resolves.toStrictEqual({ ...review, status: partial.status });
+      await expect(breakdown(tx, foreign)).resolves.toBeNull();
       await expect(breakdown(tx)).resolves.toStrictEqual(partial);
       await expect(breakdown(tx)).resolves.toStrictEqual(partial);
       expect(await writes(tx)).toBe(beforePartial);
@@ -395,6 +440,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         ...review,
         matchedGrossPoints: 19n,
         frozenMatchedGrossPoints: 9n,
+        missingReservationDetailCount: scenario.points === null ? 2 : 0,
         outstandingFrozenGrantCount: 0,
       };
       await expect(summary(tx)).resolves.toStrictEqual(afterPosting);
@@ -407,6 +453,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             matchedGrossPoints: 11n,
             frozenMatchedGrossPoints: 4n,
             unattributedGrossPoints: 7n,
+            ...noReservationIssues,
+            missingReservationDetailCount: scenario.points === null ? 1 : 0,
             outstandingFrozenGrantCount: 0,
           },
         ],
@@ -542,6 +590,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         frozenMatchedGrossPoints: 0n,
         unattributedGrossPoints: 0n,
         affectedMemberCount: 0,
+        ...noReservationIssues,
         outstandingFrozenGrantCount: 0,
       };
       await expect(summary(tx)).resolves.toStrictEqual(review);
@@ -565,6 +614,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         frozenMatchedGrossPoints: 0n,
         unattributedGrossPoints: 15n,
         affectedMemberCount: 2,
+        ...noReservationIssues,
         outstandingFrozenGrantCount: 0,
       });
       await expect(impact(tx)).resolves.toStrictEqual({
@@ -588,6 +638,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         frozenMatchedGrossPoints: 0n,
         unattributedGrossPoints: 8n,
         affectedMemberCount: 1,
+        ...noReservationIssues,
         outstandingFrozenGrantCount: 0,
       };
       await expect(summary(tx)).resolves.toStrictEqual(review);
@@ -628,6 +679,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         frozenMatchedGrossPoints: 0n,
         unattributedGrossPoints: 15n,
         affectedMemberCount: 2,
+        ...noReservationIssues,
         outstandingFrozenGrantCount: 0,
       };
       await expect(summary(tx)).resolves.toStrictEqual(review);
@@ -837,6 +889,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           frozenMatchedGrossPoints: 0n,
           unattributedGrossPoints: 8n,
           affectedMemberCount: 1,
+          ...noReservationIssues,
           outstandingFrozenGrantCount: 0,
         };
         await expect(worklist(tx)).resolves.toStrictEqual({

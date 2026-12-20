@@ -11,7 +11,10 @@ type PurchaseReview =
   { status: 'PENDING' | 'APPLIED'; rewardIds: string[] } | { status: 'REJECTED'; rewardIds: [] };
 
 type Grant = { id: string; userId?: string; ruleId?: string; points?: number };
-type Evaluation = { userId: string; ruleIds: string[] };
+type Evaluation = {
+  userId: string;
+  rules: { ruleId: string; reservedPoints: number | null }[];
+};
 export type PurchaseReversalStatus = 'PENDING' | 'PARTIALLY_APPLIED' | 'APPLIED' | 'REJECTED';
 type Snapshot = {
   status: PurchaseReversalStatus;
@@ -272,8 +275,12 @@ async function readPurchaseReversalSnapshot(
                AND g.journal_id IS NULL AND g.currency = t.currency
            ) AS grants,
            CASE WHEN ${includeMembers} THEN (
-             SELECT jsonb_build_object('userId', e.subject_user_id, 'ruleIds', ARRAY(
-               SELECT rule.id FROM reward_rule rule
+             SELECT jsonb_build_object('userId', e.subject_user_id, 'rules', ARRAY(
+               SELECT jsonb_build_object('ruleId', rule.id, 'reservedPoints', d.points)
+                 FROM reward_rule rule
+                 LEFT JOIN reward_purchase_reservation_detail d
+                   ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+                  AND d.source_reference = e.source_reference AND d.rule_id = rule.id
                 WHERE rule.id = ANY(e.rule_ids)
                   AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
                   AND rule.trigger_event = e.trigger_event
