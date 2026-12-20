@@ -1,6 +1,9 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
-import { readPurchaseReversal } from '../src/reward/purchase-reversal';
+import {
+  readPurchaseReversal,
+  readPurchaseReversalWorklist,
+} from '../src/reward/purchase-reversal';
 import {
   readPurchaseReversalImpact,
   readPurchaseReversalRuleBreakdown,
@@ -80,18 +83,7 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
     VALUES (${buyer}, 'member-a', 101, 42), (${buyer}, 'member-b', 32, 0),
            (${foreign}, 'member-a', 87, 11)
   `;
-  await tx.$executeRaw`
-    INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
-      source_reference, transaction_type, business_line, status, gross_amount_minor,
-      commission_amount_minor, net_amount_minor, currency)
-    VALUES (${transaction}, ${buyer}, ${supplier}, 'ORDER', ${order}, 'MARKETPLACE_ORDER', 'PARTS',
-            ${status}::"TransactionStatus", ${gross}, 1, ${gross - 1n}, 'IRR')
-  `;
-  await tx.$executeRaw`
-    INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
-      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${settlement}, ${buyer}, ${transaction}, ${buyer}, ${supplier}, ${gross}, 1, ${gross - 1n}, 'IRR')
-  `;
+  await seedPurchase(tx, status, buyer, order, transaction, settlement);
   // Matching only one side of the link, or both in another tenant, cannot create a case.
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
@@ -126,6 +118,38 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
            ('amount', ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 1, false, 1, NULL, 'IRR'),
            ('money', ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 1, true, 0, NULL, 'IRR')
   `;
+}
+
+async function seedPurchase(
+  tx: Tx,
+  status: TransactionStatus,
+  owner: string,
+  orderId: string,
+  transactionId: string,
+  settlementId: string,
+): Promise<void> {
+  await tx.$executeRaw`
+    INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
+      source_reference, transaction_type, business_line, status, gross_amount_minor,
+      commission_amount_minor, net_amount_minor, currency)
+    VALUES (${transactionId}, ${owner}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
+            ${status}::"TransactionStatus", ${gross}, 1, ${gross - 1n}, 'IRR')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
+      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${gross}, 1, ${gross - 1n}, 'IRR')
+  `;
+}
+
+function worklist(
+  tx: Tx,
+  organizationId = buyer,
+  query: Parameters<typeof readPurchaseReversalWorklist>[2] = {},
+): ReturnType<typeof readPurchaseReversalWorklist> {
+  return runWithContext(reviewer(organizationId), () =>
+    readPurchaseReversalWorklist(tx, organizationId, query),
+  );
 }
 
 function reviewer(organizationId: string): ReturnType<typeof createSystemContext> {
@@ -506,6 +530,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       `;
       await expect(impact(tx)).resolves.toBeNull();
       await expect(breakdown(tx)).resolves.toBeNull();
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN')
+      `;
+      await expect(worklist(tx)).resolves.toStrictEqual({ items: [] });
     });
   });
 
@@ -567,6 +596,73 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     },
   );
 
+  it('pages distinct pending settlements across resolution without leaking a foreign order match', async () => {
+    await check('SETTLED', async (tx) => {
+      const first = `STL_${'1'.repeat(26)}`;
+      const other = `STL_${'2'.repeat(26)}`;
+      const last = `STL_${'3'.repeat(26)}`;
+      const firstTx = id('TXN');
+      const otherTx = id('TXN');
+      const lastTx = id('TXN');
+      const firstOrder = id('ORD');
+      const lastOrder = id('ORD');
+      await seedPurchase(tx, 'SETTLED', buyer, lastOrder, lastTx, last);
+      await seedPurchase(tx, 'SETTLED', foreign, firstOrder, otherTx, other);
+      await seedPurchase(tx, 'SETTLED', buyer, firstOrder, firstTx, first);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${lastTx}, ${last}, 'PROPOSED'),
+               (${foreign}, ${otherTx}, ${other}, 'OPEN'),
+               (${buyer}, ${firstTx}, ${first}, 'OPEN'),
+               (${buyer}, ${firstTx}, ${first}, 'OPEN')
+      `;
+      const head = { orderId: firstOrder, settlementId: first, status: 'PENDING' };
+      const tail = { orderId: lastOrder, settlementId: last, status: 'PENDING' };
+      const page = { items: [head], nextCursor: first };
+      const before = await writes(tx);
+      await expect(worklist(tx, buyer, { limit: 1 })).resolves.toStrictEqual(page);
+      await expect(worklist(tx, buyer, { limit: 1 })).resolves.toStrictEqual(page);
+      await expect(worklist(tx)).resolves.toStrictEqual({ items: [head, tail] });
+      await expect(worklist(tx, foreign)).resolves.toStrictEqual({
+        items: [{ orderId: firstOrder, settlementId: other, status: 'PENDING' }],
+      });
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`
+        UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+        WHERE organization_id = ${buyer} AND transaction_id = ${firstTx} AND settlement_id = ${first}
+      `;
+      const after = await writes(tx);
+      await expect(worklist(tx, buyer, { limit: 1, cursor: first })).resolves.toStrictEqual({
+        items: [tail],
+      });
+      await expect(worklist(tx)).resolves.toStrictEqual({ items: [tail] });
+      await expect(worklist(tx, buyer, { cursor: last })).resolves.toStrictEqual({ items: [] });
+      expect(await writes(tx)).toBe(after);
+    });
+  });
+
+  it('lists a fully applied settlement only with a pending sibling and valid journals', async () => {
+    await check('REVERSED', async (tx) => {
+      await applied(tx, gross, 1n);
+      await expect(worklist(tx)).resolves.toStrictEqual({ items: [] });
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN')
+      `;
+      const before = await writes(tx);
+      await expect(worklist(tx)).resolves.toStrictEqual({
+        items: [{ orderId: order, settlementId: settlement, status: 'APPLIED' }],
+      });
+      expect(await writes(tx)).toBe(before);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal SELECT * FROM pg_temp.settlement_reversal
+        WHERE organization_id = ${buyer} AND status = 'APPLIED'
+      `;
+      await expect(worklist(tx)).resolves.toStrictEqual({ items: [] });
+    });
+  });
+
   it('keeps partial totals on replay while a proposal is pending and after rejection', async () => {
     await check('PARTIALLY_REVERSED', async (tx) => {
       await applied(tx, gross - 1n, 1n);
@@ -584,6 +680,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           affectedMemberCount: 1,
           outstandingFrozenGrantCount: 0,
         };
+        await expect(worklist(tx)).resolves.toStrictEqual({
+          items: hasPendingCase
+            ? [{ orderId: order, settlementId: settlement, status: 'PARTIALLY_APPLIED' }]
+            : [],
+        });
         await expect(summary(tx)).resolves.toStrictEqual(review);
         await expect(summary(tx, foreign)).resolves.toBeNull();
         await expect(summary(tx)).resolves.toStrictEqual(review);
