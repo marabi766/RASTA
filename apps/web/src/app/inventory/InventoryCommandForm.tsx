@@ -102,6 +102,11 @@ import { ownValue } from '@/lib/own-key';
  * still be sent.
  */
 
+export interface ShipmentOrder {
+  readonly orderReference: string;
+  readonly consigneeOrganizationId: string;
+}
+
 /** A stock item the adjustment form offers. */
 export interface AdjustableItem {
   readonly id: string;
@@ -121,6 +126,7 @@ export interface InventoryCommandFormProps {
   readonly sessionMaxAgeSeconds: number;
   /** The stock items an adjustment may name; adjustments only. */
   readonly items?: readonly AdjustableItem[];
+  readonly shipmentOrder?: ShipmentOrder;
   /** The page that shows the outcome — reloaded to see whether the command took. */
   readonly pageHref: string;
   readonly initial?: InventoryFormState;
@@ -213,6 +219,7 @@ function InventoryCommandFormBody({
   binding,
   sessionMaxAgeSeconds,
   items = [],
+  shipmentOrder,
   pageHref,
   initial = IDLE_INVENTORY_FORM,
   heldBy = null,
@@ -325,6 +332,7 @@ function InventoryCommandFormBody({
       <CommandFields
         command={command}
         items={items}
+        shipmentOrder={shipmentOrder}
         values={invalid ? state.values : null}
         fieldErrors={invalid ? state.fieldErrors : {}}
       />
@@ -343,11 +351,13 @@ type Errors = Partial<Record<string, string>>;
 function CommandFields({
   command,
   items,
+  shipmentOrder,
   values,
   fieldErrors,
 }: {
   command: InventoryCommand;
   items: readonly AdjustableItem[];
+  shipmentOrder?: ShipmentOrder;
   values: InventoryFormValues | null;
   fieldErrors: Errors;
 }) {
@@ -506,7 +516,9 @@ function CommandFields({
         </>
       );
     case 'CREATE_SHIPMENT':
-      return <ShipmentFields values={values} fieldErrors={fieldErrors} />;
+      return (
+        <ShipmentFields shipmentOrder={shipmentOrder} values={values} fieldErrors={fieldErrors} />
+      );
     case 'DISPATCH_SHIPMENT':
     case 'DELIVER_SHIPMENT':
       return null;
@@ -547,9 +559,11 @@ function initialLegCount(values: InventoryFormValues | null): number {
 }
 
 function ShipmentFields({
+  shipmentOrder,
   values,
   fieldErrors,
 }: {
+  shipmentOrder?: ShipmentOrder;
   values: InventoryFormValues | null;
   fieldErrors: Errors;
 }) {
@@ -559,7 +573,11 @@ function ShipmentFields({
     <>
       <Field
         label="سازمان گیرنده"
-        hint="شناسه سازمان، به شکل ORG_ و ۲۶ نویسه. گیرنده می‌تواند محموله را ببیند، نه جابه‌جا کند."
+        hint={
+          shipmentOrder
+            ? 'گیرنده همان خریدار سفارش است.'
+            : 'شناسه سازمان، به شکل ORG_ و ۲۶ نویسه. گیرنده می‌تواند محموله را ببیند، نه جابه‌جا کند.'
+        }
         error={fieldErrors[CONSIGNEE_FIELD]}
         required
       >
@@ -569,14 +587,19 @@ function ShipmentFields({
             name={CONSIGNEE_FIELD}
             autoComplete="off"
             dir="ltr"
-            defaultValue={typed(CONSIGNEE_FIELD)}
+            readOnly={!!shipmentOrder}
+            defaultValue={shipmentOrder?.consigneeOrganizationId ?? typed(CONSIGNEE_FIELD)}
             className={controlClassName}
           />
         )}
       </Field>
       <Field
         label="مرجع سفارش"
-        hint="اختیاری: ORD_ یا PO_ و ۲۶ نویسه."
+        hint={
+          shipmentOrder
+            ? 'شمارهٔ سفارش تأییدشده قابل تغییر نیست.'
+            : 'اختیاری: ORD_ یا PO_ و ۲۶ نویسه.'
+        }
         error={fieldErrors[ORDER_FIELD]}
       >
         {(control) => (
@@ -585,7 +608,8 @@ function ShipmentFields({
             name={ORDER_FIELD}
             autoComplete="off"
             dir="ltr"
-            defaultValue={typed(ORDER_FIELD)}
+            readOnly={!!shipmentOrder}
+            defaultValue={shipmentOrder?.orderReference ?? typed(ORDER_FIELD)}
             className={controlClassName}
           />
         )}

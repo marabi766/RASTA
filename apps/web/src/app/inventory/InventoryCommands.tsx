@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 
+import { Alert, ButtonLink } from '@/ui';
 import type { InventoryCommand, InventoryScope } from '@/lib/inventory-commands';
 import type { Binding } from '@/lib/unresolved-order';
 import {
@@ -11,9 +12,15 @@ import {
   type InventorySubmission,
 } from '@/lib/unresolved-inventory';
 
-import { InventoryCommandForm, unconfirmedFrom, type AdjustableItem } from './InventoryCommandForm';
+import {
+  InventoryCommandForm,
+  unconfirmedFrom,
+  type AdjustableItem,
+  type ShipmentOrder,
+} from './InventoryCommandForm';
 
 export interface OfferedInventoryCommand {
+  readonly shipmentOrder?: ShipmentOrder & { readonly warehouseHref: string };
   readonly command: InventoryCommand;
   readonly submission: InventorySubmission;
 }
@@ -119,6 +126,26 @@ export function InventoryCommands({
     restored.entry.command === command;
   const drawnHere = offered.some(({ command, submission }) => holds(command, submission.id));
   if (restored && !drawnHere) {
+    // The slot belongs to the warehouse. Never put another order's retry under this buyer.
+    const prepared = offered[0]?.shipmentOrder;
+    const { body, command } = restored.entry;
+    if (
+      prepared &&
+      (command !== 'CREATE_SHIPMENT' ||
+        !body ||
+        !('orderReference' in body) ||
+        body.orderReference !== prepared.orderReference ||
+        body.consigneeOrganizationId !== prepared.consigneeOrganizationId)
+    ) {
+      return (
+        <Alert tone="warning">
+          نتیجهٔ درخواست قبلی این انبار مشخص نیست. ابتدا آن را در صفحهٔ انبار بررسی کنید.
+          <ButtonLink tone="quiet" href={prepared.warehouseHref} referrerPolicy="no-referrer">
+            بررسی درخواست قبلی انبار
+          </ButtonLink>
+        </Alert>
+      );
+    }
     return (
       <div className="flex flex-col gap-4">
         <InventoryCommandForm
@@ -142,7 +169,7 @@ export function InventoryCommands({
   }
   return (
     <div className="flex flex-col gap-4">
-      {offered.map(({ command, submission }) => (
+      {offered.map(({ command, submission, shipmentOrder }) => (
         <InventoryCommandForm
           // A form is one submission: a page drawn again (a link to another
           // warehouse, another page of a list) brings fresh ids and stamps, and
@@ -156,6 +183,7 @@ export function InventoryCommands({
           binding={binding}
           sessionMaxAgeSeconds={sessionMaxAgeSeconds}
           items={items}
+          shipmentOrder={shipmentOrder}
           pageHref={pageHref}
           heldBy={restored?.entry.submissionId ?? null}
           // The form that sent it, if still mounted, keeps its own state; one

@@ -1,6 +1,15 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, PageHeader, TopBar } from '@/ui';
+import {
+  Alert,
+  AppShell,
+  ButtonLink,
+  Identifier,
+  IsolatedText,
+  PageHeader,
+  Section,
+  TopBar,
+} from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { contextHref } from '@/lib/page-context';
 import {
@@ -12,7 +21,7 @@ import { isWarehouseId } from '@/lib/inventory-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { mintInventorySubmission } from '@/server/inventory-replay';
+import { mintInventoryStamp, mintInventorySubmission } from '@/server/inventory-replay';
 import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
 import type { WebSession } from '@/server/session';
 import {
@@ -22,11 +31,12 @@ import {
   fetchWarehouse,
   fetchWarehouses,
 } from '@/server/inventory';
-import { submissionBinding } from '@/server/submission';
+import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
-import type { OfferedInventoryCommand } from './InventoryCommands';
+import { readShipmentOrder, shipmentOrderTag } from '@/app/orders/[id]/OrderDetailScreen';
+import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
 import {
   InventoryScreen,
   type InventoryQuery,
@@ -34,7 +44,7 @@ import {
   type InventoryWriteView,
 } from './InventoryScreen';
 import { actingScope } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParams, type PageParams } from '@/server/page-context';
 
 /**
  * The `/inventory` route — انبار (docs/16 § ۱۶٫۶): warehouses, stock, the
@@ -43,7 +53,7 @@ import { pageContext, pageParams } from '@/server/page-context';
  * token roles the service would accept (`mayOperateInventory`, a copy of its
  * check — UX only; the service decides again on every request).
  *
- * **No role check here**, as on every portal route: inventory-service decides
+ * The overview leaves read authorization to inventory-service, which decides
  * who may read (configured roles; the oversight role and the platform
  * administrator are always refused) and a refusal is rendered as an outcome
  * (`docs/16` § ۱۶٫۱۱).
@@ -64,7 +74,134 @@ export default async function InventoryPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/inventory');
 
-  const params = await pageParams(session, searchParams);
+  const query = await searchParams;
+  const params = await pageParams(session, query);
+  // A stale preparation link must not fall through to unrelated inventory forms.
+  // Read only the presence of the route selector before context validation.
+  const preparing = query.shipmentOrder !== undefined;
+  const content = preparing
+    ? await prepareShipment(session, params)
+    : await inventoryOverview(session, params);
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
+    >
+      <PageHeader
+        title={preparing ? 'آماده‌سازی محموله' : 'انبار'}
+        description={
+          preparing
+            ? 'ایجاد محموله به‌تنهایی وضعیت سفارش یا موجودی انبار را تغییر نمی‌دهد.'
+            : 'انبارهای این سازمان و موجودی هر کالا: موجود، رزروشده و قابل‌استفاده.'
+        }
+      />
+      <div className="mt-4">{content}</div>
+    </AppShell>
+  );
+}
+
+async function prepareShipment(
+  session: WebSession,
+  params: PageParams,
+): Promise<React.JSX.Element> {
+  const unavailable = (
+    <Alert tone="warning">
+      آماده‌سازی محموله ممکن نیست. دسترسی و وضعیت سفارش و انبار را دوباره بررسی کنید.
+    </Alert>
+  );
+  const order = await readShipmentOrder(session, params.shipmentOrder);
+  const { shipmentContext } = params;
+  if (!order || shipmentContext !== shipmentOrderTag(order)) return unavailable;
+  const href = (warehouse?: string, wcursor?: string): string =>
+    pageHref(session, '/inventory', {
+      shipmentOrder: order.id,
+      shipmentContext,
+      warehouse,
+      wcursor,
+    });
+  const summary = (
+    <p className="text-sm">
+      سفارش <Identifier>{order.id}</Identifier> برای خریدار{' '}
+      <Identifier>{order.buyerOrganizationId}</Identifier>
+    </p>
+  );
+  const chosen = params.warehouse;
+  if (chosen === undefined) {
+    const warehouses = await fetchWarehouses(session, one(params.wcursor));
+    if (warehouses.kind !== 'OK' || warehouses.data.items.some(({ id }) => !isWarehouseId(id)))
+      return unavailable;
+    const { items, nextCursor } = warehouses.data;
+    return (
+      <Section title="انتخاب انبار مبدأ" headingId="shipment-origin">
+        {summary}
+        {items.length === 0 && <p>انباری برای انتخاب یافت نشد.</p>}
+        <ul className="mt-3 divide-y divide-border">
+          {items.map(({ id, name }) => (
+            <li key={id} className="py-2">
+              <ButtonLink href={href(id)} referrerPolicy="no-referrer">
+                <IsolatedText>{name}</IsolatedText> <Identifier>{id}</Identifier>
+              </ButtonLink>
+            </li>
+          ))}
+        </ul>
+        {nextCursor && (
+          <ButtonLink tone="quiet" href={href(undefined, nextCursor)} referrerPolicy="no-referrer">
+            انبارهای بعدی
+          </ButtonLink>
+        )}
+      </Section>
+    );
+  }
+
+  if (typeof chosen !== 'string' || !isWarehouseId(chosen)) return unavailable;
+  const warehouse = await fetchWarehouse(session, chosen);
+  if (warehouse.kind !== 'OK') return unavailable;
+
+  const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
+  const shipmentOrder = {
+    orderReference: order.id,
+    consigneeOrganizationId: order.buyerOrganizationId,
+    warehouseHref: pageHref(session, '/inventory', { warehouse: chosen }),
+  };
+  const id = mintSubmissionId(session);
+  const command = 'CREATE_SHIPMENT';
+  // Sign the locked fields together with the submission. Only id goes to the gateway.
+  const replay = mintInventoryStamp(
+    session,
+    { scope, command, expectedVersion: null },
+    JSON.stringify([id, shipmentOrder.orderReference, shipmentOrder.consigneeOrganizationId]),
+  );
+  return (
+    <Section title="انبار مبدأ" headingId="shipment-origin">
+      {summary}
+      <div className="my-3 flex flex-wrap items-center gap-2">
+        <IsolatedText>{warehouse.data.name}</IsolatedText> <Identifier>{chosen}</Identifier>
+        <ButtonLink tone="quiet" href={href()} referrerPolicy="no-referrer">
+          تغییر انبار
+        </ButtonLink>
+      </div>
+      <InventoryCommands
+        scope={scope}
+        offered={[{ command, submission: { id, replay }, shipmentOrder }]}
+        csrfToken={session.csrfToken}
+        binding={submissionBinding(session)}
+        sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
+        pageHref={href(chosen)}
+      />
+    </Section>
+  );
+}
+
+async function inventoryOverview(
+  session: WebSession,
+  params: PageParams,
+): Promise<React.JSX.Element> {
   const chosen = one(params.warehouse);
   const productId = params.productId;
   const invalidProduct =
@@ -100,27 +237,13 @@ export default async function InventoryPage({
   const write = writeView(session, query, selection, notice);
 
   return (
-    <AppShell
-      key={actingScope(session)}
-      topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
-      }
-      sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
-    >
-      <PageHeader
-        title="انبار"
-        description="انبارهای این سازمان و موجودی هر کالا: موجود، رزروشده و قابل‌استفاده."
-      />
-      <div className="mt-4">
-        <InventoryScreen
-          warehouses={warehouses}
-          selection={selection}
-          query={{ ...query, context: pageContext(session) }}
-          shipments={shipments}
-          write={write}
-        />
-      </div>
-    </AppShell>
+    <InventoryScreen
+      warehouses={warehouses}
+      selection={selection}
+      query={{ ...query, context: pageContext(session) }}
+      shipments={shipments}
+      write={write}
+    />
   );
 }
 
