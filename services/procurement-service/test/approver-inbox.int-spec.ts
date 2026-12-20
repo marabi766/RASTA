@@ -13,6 +13,7 @@ import {
   type ApprovalRequestPreview,
 } from '../src/purchase-order/approval-request';
 import {
+  getApproverInboxDetail,
   listApproverInbox,
   type ApproverInboxDependencies,
 } from '../src/purchase-order/approver-inbox';
@@ -125,10 +126,55 @@ function fixture() {
   };
   const list = (overrides: Partial<RequestContext> = {}, cursor?: unknown) =>
     runWithContext({ ...caller, ...overrides }, () => listApproverInbox(deps, cursor));
-  return { deps, row, list, query, findFirst, read, audit, clock };
+  const detail = (overrides: Partial<RequestContext> = {}) =>
+    runWithContext({ ...caller, ...overrides }, () => getApproverInboxDetail(deps, row.approvalId));
+  return { deps, row, list, detail, query, findFirst, read, audit, clock };
 }
 
 describe('approver inbox', () => {
+  it('rechecks the applicable step and the requester for every detail read', async () => {
+    const f = fixture();
+    const { approvalId, currentStepOrder, terms } = f.row;
+    await expect(f.detail()).resolves.toStrictEqual({ approvalId, currentStepOrder, terms });
+    await expect(f.detail({ subject: requester.subject })).rejects.toMatchObject({ status: 404 });
+    f.query.mockResolvedValueOnce([{ ...f.row, currentStepOrder: 3 }]);
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    f.query.mockResolvedValueOnce([{ ...f.row, terms: { ...terms, requester } }]);
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    expect(f.read).toHaveBeenCalledTimes(4);
+    expect(f.audit).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['signed', 'live'])(
+    'hides detail for a %s membership of a withdrawn bidder',
+    async (source) => {
+      const f = fixture();
+      if (source === 'live')
+        f.read.mockResolvedValueOnce({
+          asOf: now.toISOString(),
+          memberships: [grant, { organizationId: withdrawn, roles: [] }],
+        });
+      await expect(
+        f.detail(source === 'signed' ? { organizationIds: [authority, withdrawn] } : {}),
+      ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ code: 'FORBIDDEN' }));
+    },
+  );
+
+  it('withholds detail on identity expiry during the read, upstream failure or audit failure', async () => {
+    const f = fixture();
+    f.clock.mockResolvedValueOnce(now).mockResolvedValueOnce(new Date(now.getTime() + 30001));
+    await expect(f.detail()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    f.read.mockRejectedValueOnce(new Error(unitPriceMinor));
+    await expect(f.detail()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    f.audit.mockRejectedValueOnce(new Error(unitPriceMinor));
+    await expect(f.detail({ organizationIds: [authority, supplier] })).rejects.toMatchObject({
+      status: 500,
+    });
+    expect(f.audit).toHaveBeenCalledTimes(3);
+    expectNotDisclosed(f.audit.mock.calls, [unitPriceMinor, f.row.approvalId, supplier]);
+  });
+
   it('binds only intersecting roles and returns strictly frozen terms with exact rial strings', async () => {
     const f = fixture();
     const { approvalId, terms } = f.row;
@@ -236,6 +282,8 @@ describe('approver inbox', () => {
     const { organizationId, rfqId } = f.row.terms;
     f.deps.env.PROCUREMENT_COI_RULES.push('SELECTOR_NOT_EVALUATOR');
     await expect(f.list()).rejects.toMatchObject({ status: 404 });
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    expect(f.findFirst).toHaveBeenCalledTimes(2);
     expect(f.findFirst).toHaveBeenCalledWith({
       where: { organizationId, id: rfqId, version: 6, status: 'EVALUATED' },
     });
@@ -268,11 +316,10 @@ describe('approver inbox', () => {
     });
     await expect(f.list({}, nextCursor)).resolves.toEqual({ items: [], nextCursor: null });
     expect(f.read).toHaveBeenCalledTimes(2);
-    expect(f.query.mock.calls[1]!.slice(1, 5)).toEqual([
+    expect(f.query.mock.calls[1]!.slice(1)).toEqual([
       authority,
       [role],
-      nextCursor?.approvalId,
-      nextCursor?.organizationId,
+      expect.objectContaining({ values: [nextCursor?.approvalId, nextCursor?.organizationId, 20] }),
     ]);
   });
 });
@@ -335,7 +382,15 @@ describe('PostgreSQL approver inbox', () => {
     const deps = { ...f.deps, prisma, clock: h.clock };
     const list = (ctx: RequestContext = caller) =>
       runWithContext(ctx, () => listApproverInbox(deps));
+    const detail = (ctx: RequestContext = caller, id = approvalId) =>
+      runWithContext(ctx, () => getApproverInboxDetail(deps, id));
     f.read.mockResolvedValue({ asOf, memberships: [grant] });
+    await expect(detail()).resolves.toStrictEqual({
+      approvalId,
+      currentStepOrder: 2,
+      terms: stored.terms,
+    });
+    await expect(detail(caller, 'POA_' + ulid())).rejects.toMatchObject({ status: 404 });
     await expect(list()).resolves.toStrictEqual({
       items: [{ approvalId, currentStepOrder: 2, terms: stored.terms }],
       nextCursor: null,
@@ -343,22 +398,32 @@ describe('PostgreSQL approver inbox', () => {
     const later = { ...grant, roles: [laterRole] };
     const other = { ...grant, organizationId: newOrganizationId() };
     for (const outsider of [later, other]) {
+      const ctx = { ...caller, ...outsider, organizationIds: [outsider.organizationId] };
       f.read.mockResolvedValueOnce({ asOf, memberships: [outsider] });
-      await expect(
-        list({ ...caller, ...outsider, organizationIds: [outsider.organizationId] }),
-      ).resolves.toStrictEqual({ items: [], nextCursor: null });
+      await expect(detail(ctx)).rejects.toMatchObject({ status: 404 });
+      f.read.mockResolvedValueOnce({ asOf, memberships: [outsider] });
+      await expect(list(ctx)).resolves.toStrictEqual({ items: [], nextCursor: null });
     }
-    f.read.mockResolvedValueOnce({
+    const conflict = {
       asOf,
       memberships: [grant, { organizationId: bidder, roles: [] }],
-    });
+    };
+    f.read.mockResolvedValueOnce(conflict).mockResolvedValueOnce(conflict);
+    await expect(detail()).rejects.toMatchObject({ status: 404 });
     await expect(list()).rejects.toMatchObject({
       status: 403,
       details: [{ code: 'CONFLICT_OF_INTEREST' }],
     });
     f.read.mockRejectedValueOnce(new Error(unitPriceMinor));
     await expect(list()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
-    expect(f.audit).toHaveBeenCalledTimes(2);
+    await http(h.api.app.getHttpServer())
+      .post('/v1/rfqs/' + rfqId + '/quotations/mine/withdraw')
+      .set('authorization', 'Bearer ' + actor(bidder, ['SUPPLIER']))
+      .set('idempotency-key', key())
+      .send({ expectedRevision: revision })
+      .expect(200);
+    await expect(detail()).rejects.toMatchObject({ status: 404 });
+    expect(f.audit).toHaveBeenCalledTimes(7);
     expectNotDisclosed(f.audit.mock.calls, [
       approvalId,
       rfqId,
