@@ -11,6 +11,7 @@ import { readFromGateway, type ReadResult } from './assets';
 import { localDateFromIso } from './drivers';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
+import { pageHref } from './page-context';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
 import { open, seal, type WebSession } from './session';
@@ -434,7 +435,8 @@ function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: stri
 
 export type IssuanceLookupResult =
   | { kind: 'found'; points: z.infer<typeof issuanceStatement>; recheckRef: string }
-  | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
+  | { kind: 'unavailable'; retryHref: string }
+  | { kind: 'invalid' | 'missing' | 'forbidden' };
 
 export async function lookupIssuance(
   session: WebSession,
@@ -476,7 +478,15 @@ export async function lookupIssuance(
     mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
   });
   if (personalReadDenied(result)) return { kind: 'forbidden' };
-  if (result.kind !== 'CREATED') return { kind: 'unavailable' };
+  if (result.kind !== 'CREATED') {
+    // Reseal on each outage so another click navigates even from a failed retry.
+    return {
+      kind: 'unavailable',
+      retryHref: pageHref(session, '/rewards#issuance', {
+        issuanceRef: issuanceRecheckRef(session, actor, issuanceId),
+      }),
+    };
+  }
   const { statement } = result.data;
   if (!statement) return { kind: 'missing' };
   return {
