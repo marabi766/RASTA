@@ -363,6 +363,16 @@ const orderWithAmount = orderParties.extend({
   currency: plainText().min(3).max(8),
 });
 
+const orderFundsHeldPayload = orderWithAmount
+  .extend({
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    status: z.enum(['FUNDS_HELD', 'CANCELLING']),
+    heldAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 const orderFailurePayload = orderWithAmount
   .extend({ failedAt: z.iso.datetime() })
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
@@ -464,6 +474,33 @@ export const ORDER_CREATED_RULE: NotificationRule<z.infer<typeof orderCreatedPay
     dateVariable: 'promisedDeliveryAt',
     body: `${placementBody} تاریخ وعده‌داده‌شده برای تحویل {{promisedDeliveryAt}} است.`,
     bodyWithoutDate: placementBody,
+  },
+};
+
+export const ORDER_FUNDS_HELD_RULE: NotificationRule<z.infer<typeof orderFundsHeldPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.funds-held',
+  eventName: 'ORDER_FUNDS_HELD',
+  eventVersion: 1,
+  payloadSchema: orderFundsHeldPayload,
+  dedupeBucket: () => 'funds-held',
+  contextAllowlist: ['orderId', 'status'],
+  template: {
+    ...orderTemplate,
+    key: 'order.funds-held.in-app',
+    requiredVariables: ['orderId', 'status'],
+    title: 'رزرو وجه سفارش قطعات',
+    body: '{{status}}',
+    choice: {
+      variable: 'status',
+      labels: new Map([
+        ['FUNDS_HELD', 'وجه سفارش رزرو شد. برای پیگیری، جزئیات سفارش را ببینید.'],
+        [
+          'CANCELLING',
+          'وجه سفارش رزرو شد و لغو سفارش در جریان است. آزادسازی وجه هنوز تأیید نشده است.',
+        ],
+      ]),
+    },
   },
 };
 
@@ -881,6 +918,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
+  [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
