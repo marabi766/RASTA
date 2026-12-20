@@ -1,6 +1,7 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
 import {
+  readAppliedPurchaseReversals,
   readPurchaseReversal,
   readPurchaseReversalWorklist,
 } from '../src/reward/purchase-reversal';
@@ -152,6 +153,16 @@ function worklist(
   );
 }
 
+function applications(
+  tx: Tx,
+  organizationId = buyer,
+  query: Parameters<typeof readAppliedPurchaseReversals>[2] = {},
+): ReturnType<typeof readAppliedPurchaseReversals> {
+  return runWithContext(reviewer(organizationId), () =>
+    readAppliedPurchaseReversals(tx, organizationId, query),
+  );
+}
+
 function reviewer(organizationId: string): ReturnType<typeof createSystemContext> {
   return createSystemContext({
     organizationId,
@@ -230,16 +241,31 @@ async function seedMemberAndReplay(tx: Tx): Promise<void> {
   `;
 }
 
-async function applied(tx: Tx, amount: bigint, fee: bigint, owner = buyer): Promise<void> {
+async function applied(
+  tx: Tx,
+  amount: bigint,
+  fee: bigint,
+  {
+    organizationId = buyer,
+    transactionId = transaction,
+    settlementId = settlement,
+    journalOwner = organizationId,
+  }: {
+    organizationId?: string;
+    transactionId?: string;
+    settlementId?: string;
+    journalOwner?: string;
+  } = {},
+): Promise<void> {
   const journal = id('JRN');
   await tx.$executeRaw`
     INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
-    VALUES (${journal}, ${owner}, ${transaction}, 'SETTLEMENT_REVERSAL')
+    VALUES (${journal}, ${journalOwner}, ${transactionId}, 'SETTLEMENT_REVERSAL')
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status,
       gross_minor, commission_minor, net_minor, journal_id)
-    VALUES (${buyer}, ${transaction}, ${settlement}, 'APPLIED', ${amount}, ${fee}, ${amount - fee}, ${journal})
+    VALUES (${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED', ${amount}, ${fee}, ${amount - fee}, ${journal})
   `;
 }
 
@@ -592,6 +618,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await applied(tx, gross - 1n, 1n);
       await expect(impact(tx)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toBeNull();
+      await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
       await applied(tx, 1n, 0n);
       const before = await writes(tx);
       const review = {
@@ -692,6 +719,80 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('pages only verified applications once per settlement across partial, full and mixed cases', async () => {
+    await check('SETTLED', async (tx) => {
+      async function purchase(
+        digit: string,
+        status: TransactionStatus,
+        organizationId = buyer,
+        orderId = id('ORD'),
+      ): Promise<{
+        organizationId: string;
+        orderId: string;
+        transactionId: string;
+        settlementId: string;
+      }> {
+        const transactionId = id('TXN');
+        const settlementId = `STL_${digit.repeat(26)}`;
+        await seedPurchase(tx, status, organizationId, orderId, transactionId, settlementId);
+        return { organizationId, orderId, transactionId, settlementId };
+      }
+      const mixed = await purchase('5', 'PARTIALLY_REVERSED');
+      const full = await purchase('4', 'REVERSED');
+      const invalid = await purchase('3', 'REVERSED');
+      const partial = await purchase('1', 'PARTIALLY_REVERSED');
+      const other = await purchase('2', 'REVERSED', foreign, partial.orderId);
+      await applied(tx, 1n, 0n, partial);
+      await applied(tx, gross, 1n, other);
+      await applied(tx, gross, 1n, invalid);
+      await tx.$executeRaw`INSERT INTO pg_temp.settlement_creation_quarantine (transaction_id) VALUES (${invalid.transactionId})`;
+      await applied(tx, gross - 1n, 1n, full);
+      await applied(tx, 1n, 0n, full);
+      await applied(tx, 1n, 0n, mixed);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED'),
+               (${buyer}, ${mixed.transactionId}, ${mixed.settlementId}, 'OPEN'),
+               (${buyer}, ${mixed.transactionId}, ${mixed.settlementId}, 'PROPOSED'),
+               (${buyer}, ${mixed.transactionId}, ${mixed.settlementId}, 'REJECTED')
+      `;
+
+      const first = {
+        orderId: partial.orderId,
+        settlementId: partial.settlementId,
+        status: 'PARTIALLY_APPLIED',
+        hasPendingCase: false,
+      };
+      const second = {
+        orderId: full.orderId,
+        settlementId: full.settlementId,
+        status: 'APPLIED',
+        hasPendingCase: false,
+      };
+      const last = {
+        orderId: mixed.orderId,
+        settlementId: mixed.settlementId,
+        status: 'PARTIALLY_APPLIED',
+        hasPendingCase: true,
+      };
+      const page = { items: [first, second], nextCursor: full.settlementId };
+      const before = await writes(tx);
+      await expect(applications(tx, buyer, { limit: 2 })).resolves.toStrictEqual(page);
+      await expect(applications(tx, buyer, { limit: 2 })).resolves.toStrictEqual(page);
+      await expect(
+        applications(tx, buyer, { limit: 2, cursor: page.nextCursor }),
+      ).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, { cursor: mixed.settlementId })).resolves.toStrictEqual({
+        items: [],
+      });
+      await expect(applications(tx)).resolves.toStrictEqual({ items: [first, second, last] });
+      await expect(applications(tx, foreign)).resolves.toStrictEqual({
+        items: [{ ...second, orderId: partial.orderId, settlementId: other.settlementId }],
+      });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('lists a fully applied settlement only with a pending sibling and valid journals', async () => {
     await check('REVERSED', async (tx) => {
       await applied(tx, gross, 1n);
@@ -704,12 +805,18 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await expect(worklist(tx)).resolves.toStrictEqual({
         items: [{ orderId: order, settlementId: settlement, status: 'APPLIED' }],
       });
+      await expect(applications(tx)).resolves.toStrictEqual({
+        items: [
+          { orderId: order, settlementId: settlement, status: 'APPLIED', hasPendingCase: true },
+        ],
+      });
       expect(await writes(tx)).toBe(before);
       await tx.$executeRaw`
         INSERT INTO pg_temp.settlement_reversal SELECT * FROM pg_temp.settlement_reversal
         WHERE organization_id = ${buyer} AND status = 'APPLIED'
       `;
       await expect(worklist(tx)).resolves.toStrictEqual({ items: [] });
+      await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
     });
   });
 
@@ -736,6 +843,16 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           items: hasPendingCase
             ? [{ orderId: order, settlementId: settlement, status: 'PARTIALLY_APPLIED' }]
             : [],
+        });
+        await expect(applications(tx)).resolves.toStrictEqual({
+          items: [
+            {
+              orderId: order,
+              settlementId: settlement,
+              status: 'PARTIALLY_APPLIED',
+              hasPendingCase,
+            },
+          ],
         });
         await expect(summary(tx)).resolves.toStrictEqual(review);
         await expect(summary(tx, foreign)).resolves.toBeNull();
@@ -775,7 +892,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('refuses an applied case backed by a foreign journal', async () => {
     await check('REVERSED', async (tx) => {
-      await applied(tx, gross, 1n, foreign);
+      await applied(tx, gross, 1n, { journalOwner: foreign });
+      await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
       await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toBeNull();
     });
