@@ -85,6 +85,7 @@ const root = '/v1/rfqs/' + rfq.id;
 const reads = [root, root + '/evaluation', root + '/quotations'];
 const draft = /پیش‌نویس دلیل انتخاب/;
 const review = /بررسی پیشنهاد رتبه/;
+const filterLabel = /فقط معیارهایی را نشان بده که پاسخ‌های متفاوت دارند/;
 const ceilingLabel = /سقف بودجه برای کل مقدار درخواستی/;
 const ceilingRow = /اختلاف با سقف بودجه/;
 
@@ -109,8 +110,14 @@ function reply(data: unknown): void {
   read.mockResolvedValueOnce({ data, correlationId: 'COR-test' });
 }
 
-function frozen(items = bids, tied = false): void {
-  reply(rfq);
+function frozen(
+  items = bids,
+  tied = false,
+  responses?: readonly { quality: string; delivery: string }[],
+): void {
+  const quality = { ...rfq.criteria[0], weightBp: 5000 };
+  const delivery = { ...quality, code: 'DELIVERY', label: 'زمان تحویل' };
+  reply(responses ? { ...rfq, criteria: [quality, delivery] } : rfq);
   reply({
     rfqId: rfq.id,
     ready: true,
@@ -135,7 +142,12 @@ function frozen(items = bids, tied = false): void {
         receivedAt: '2026-12-12T08:00:00.000Z',
         content: {
           unitPriceMinor,
-          answers: [{ criterionCode: 'QUALITY', answer: answers[index] }],
+          answers: responses
+            ? [
+                { criterionCode: 'DELIVERY', answer: responses[index].delivery },
+                { criterionCode: 'QUALITY', answer: responses[index].quality },
+              ]
+            : [{ criterionCode: 'QUALITY', answer: answers[index] }],
         },
       }))
       .reverse(),
@@ -300,10 +312,62 @@ it.each([first, second])(
   },
 );
 
-it('offers both links without a picker for exactly two frozen bids', async () => {
-  frozen([first, second]);
+it('filters by the current pair only and restores all criteria when leaving pair view', async () => {
+  frozen(bids, false, [
+    { quality: 'درجه یک', delivery: 'دو روز' },
+    { quality: 'درجه یک', delivery: 'سه روز' },
+    { quality: 'درجه دو', delivery: 'دو روز' },
+  ]);
   render(await page());
-  expect(screen.getAllByRole('link', { name: review })).toHaveLength(2);
+  const right = screen.getByRole('combobox', { name: 'پیشنهاد دوم' });
+  fireEvent.change(screen.getByRole('combobox', { name: 'پیشنهاد اول' }), {
+    target: { value: first.quotationId },
+  });
+  expect(screen.queryByRole('checkbox', { name: filterLabel })).toBeNull();
+  fireEvent.change(right, { target: { value: second.quotationId } });
+  expect(cells(/QUALITY/)).toEqual(['درجه یک', 'درجه یک']);
+  fireEvent.click(screen.getByRole('checkbox', { name: filterLabel }));
+  expect(screen.queryByRole('row', { name: /QUALITY/ })).toBeNull();
+  expect(cells(/DELIVERY/)).toEqual(['دو روز', 'سه روز']);
+
+  fireEvent.change(right, { target: { value: third.quotationId } });
+  expect(cells(/QUALITY/)).toEqual(['درجه یک', 'درجه دو']);
+  expect(screen.queryByRole('row', { name: /DELIVERY/ })).toBeNull();
+  const links = screen.getAllByRole<HTMLAnchorElement>('link', { name: review });
+  expect(links.map((link) => Object.fromEntries(new URL(link.href).searchParams))).toEqual([
+    selection(first),
+    selection(third),
+  ]);
+  fireEvent.click(screen.getByRole('button', { name: 'نمایش همه پیشنهادهای رتبه‌دار' }));
+  expect(screen.queryByRole('checkbox', { name: filterLabel })).toBeNull();
+  expect(cells(/DELIVERY/)).toEqual(['دو روز', 'سه روز', 'دو روز']);
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual(reads);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('explains identical answers without hiding prices or review links for the only pair', async () => {
+  const shared = { quality: 'درجه یک', delivery: 'دو روز' };
+  frozen([first, second], true, [shared, shared]);
+  render(await page());
+  const toggle = screen.getByRole('checkbox', { name: filterLabel });
+  const links = (): (string | null)[] =>
+    screen.getAllByRole('link', { name: review }).map((link) => link.getAttribute('href'));
+  const original = links();
+  expect(original).toHaveLength(2);
+  fireEvent.click(toggle);
+  expect(screen.getByRole('status').textContent).toContain(
+    'پاسخ‌های دو پیشنهاد به همه معیارها یکسان است',
+  );
+  expect(screen.queryByRole('row', { name: /QUALITY|DELIVERY/ })).toBeNull();
+  expect(cells(/مبلغ کل برای مقدار درخواستی/)).toEqual([
+    formatMoney(first.amountMinor),
+    formatMoney(second.amountMinor),
+  ]);
+  expect(links()).toEqual(original);
+  fireEvent.click(toggle);
+  expect(screen.getByRole('status').textContent).not.toContain('یکسان است');
+  expect(cells(/QUALITY/)).toEqual([shared.quality, shared.quality]);
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual(reads);
   expect(write).not.toHaveBeenCalled();
 });
 
@@ -341,6 +405,7 @@ it('withholds the draft and preview from a buyer reader even with an issuer link
   frozen([first, second]);
   const comparison = render(await page());
   expect(screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('checkbox', { name: filterLabel }));
   fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
     target: { value: '۱۸۰' },
   });
