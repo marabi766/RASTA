@@ -83,7 +83,31 @@ describe('local reward fixture recovery', () => {
         ],
         next: null,
       });
+      expect(await recovery.reconcileTenant(second?.next, asOf)).toEqual({
+        purchases: null,
+        issuances: [{ issuanceId: rows[1].award.issuanceId, status: 'REPLAY', addedPoints: 0 }],
+        next: null,
+      });
       expect(query).not.toHaveBeenCalled();
+
+      let rescan = await recovery.reconcileTenant(start, asOf);
+      for (const [index, { purchase, award }] of rows.entries()) {
+        expect(rescan).toEqual({
+          purchases: [
+            { orderId: purchase.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+          ],
+          issuances: [{ issuanceId: award.issuanceId, status: 'REPLAY', addedPoints: 0 }],
+          next:
+            index === rows.length - 1
+              ? null
+              : {
+                  organizationId,
+                  purchases: { cursor: purchase.orderId, limit: 1 },
+                  issuances: { cursor: award.issuanceId, limit: 1 },
+                },
+        });
+        if (rescan?.next) rescan = await recovery.reconcileTenant(rescan.next, asOf);
+      }
     }));
 
   it('keeps the previous purchase cursor during an outage after issuances finish', () =>
@@ -107,6 +131,11 @@ describe('local reward fixture recovery', () => {
       });
       expect(await recovery.reconcileTenant(pending?.next, asOf)).toEqual({
         purchases: [{ orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
+        issuances: null,
+        next: null,
+      });
+      expect(await recovery.reconcileTenant(first?.next, asOf)).toEqual({
+        purchases: [{ orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 }],
         issuances: null,
         next: null,
       });
