@@ -895,6 +895,20 @@ function IssuanceDetails({
   filter: IssuanceFilter | undefined;
   href: (filter?: IssuanceFilter) => string;
 }): React.JSX.Element {
+  if (result.kind === 'ORIGINAL_ONLY')
+    return (
+      <>
+        <p>فقط امتیاز اولیهٔ هر صدور در دسترس است. وضعیت ابطال مشخص نیست.</p>
+        <ol className="divide-y divide-border">
+          {result.history.map(({ originalPoints }, index) => (
+            <li key={index} className="space-y-2 py-3">
+              <h4 className="font-medium">صدور {points(index + 1)}</h4>
+              <IssuancePoints originalPoints={originalPoints} />
+            </li>
+          ))}
+        </ol>
+      </>
+    );
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
     return <p>سابقهٔ شبیه‌سازی در دسترس نیست.</p>;
   if (result.kind !== 'OK')

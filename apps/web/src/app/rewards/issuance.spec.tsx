@@ -309,6 +309,80 @@ it.each([403, 404, 503])(
   },
 );
 
+it('keeps the confirmed issuance posting visible when offset evidence is unavailable', async () => {
+  const section = issuanceSection(
+    await render(member(), {
+      ...fixture,
+      history: [
+        {
+          issuanceId: revoked.issuanceId,
+          originalPoints: revoked.originalPoints,
+        },
+      ],
+      summary: { originalPoints: reversedStatement.originalPoints },
+    }),
+  );
+  expect(section).not.toContain('اصلاح بابت ابطال</dt><dd><bdi dir="ltr">۰</bdi>');
+  expect(section).toMatch(/صدور ۱[^<]*<\/h4>.*امتیاز اولیه<\/dt><dd>۲٬۰۰۱<\/dd>/);
+});
+
+const originalIssued = { issuanceId: issued.issuanceId, originalPoints: issued.originalPoints };
+const originalRevoked = { issuanceId: revoked.issuanceId, originalPoints: revoked.originalPoints };
+const originalOnly = {
+  source: 'FIXTURE',
+  history: [originalIssued, originalRevoked],
+  summary: { originalPoints: summary.originalPoints },
+};
+
+it.each(['retained', 'compensated'])(
+  'shows only verified postings without inferring a %s filter or enabling rechecks',
+  async (issuance) => {
+    const session = member();
+    const section = issuanceSection(
+      await render(session, originalOnly, 200, { ctx: pageContext(session), issuance }),
+    );
+    expect(section).toMatch(/صدور ۱<\/h4>.*۱۲٬۳۴۵.*صدور ۲<\/h4>.*۲٬۰۰۱/);
+    expect(section.match(/اصلاح بابت ابطال<\/dt><dd>در دسترس نیست/g)).toHaveLength(2);
+    expect(section.match(/امتیاز باقی‌مانده<\/dt><dd[^>]*>در دسترس نیست/g)).toHaveLength(2);
+    expect(section).not.toMatch(/جمع امتیاز|۱۴٬۳۴۶|باطل‌شده|فیلتر|<nav|<form|<button|<input/);
+    expect(await fetchMyIssuance(session)).toStrictEqual({
+      kind: 'ORIGINAL_ONLY',
+      history: [{ originalPoints: 12345 }, { originalPoints: 2001 }],
+    });
+  },
+);
+
+it.each([
+  { source: 'LIVE' },
+  { organizationId: 'ORG-B' },
+  { history: [], summary: { originalPoints: '0' } },
+  { history: [originalIssued, { ...originalRevoked, issuanceId: issued.issuanceId }] },
+  { history: [originalIssued, { ...originalRevoked, issuanceId: 'invalid/ref' }] },
+  { history: [originalIssued, { originalPoints: revoked.originalPoints }] },
+  { history: [originalIssued, { issuanceId: revoked.issuanceId }] },
+  { history: [{ ...originalIssued, userId: 'USR-OTHER' }, originalRevoked] },
+  { history: [issued, originalRevoked] },
+  { history: [originalIssued, revoked], summary },
+  { history: [issued, revoked] },
+  { history: [originalIssued, { ...originalRevoked, compensationPoints: 0 }] },
+  { history: [{ ...originalIssued, remainingPoints: issued.originalPoints }, originalRevoked] },
+  { summary },
+  { summary: { ...originalOnly.summary, compensationPoints: '0' } },
+  { summary: { ...originalOnly.summary, remainingPoints: summary.originalPoints } },
+  { summary: undefined },
+  { summary: { originalPoints: 14346 } },
+  { summary: { originalPoints: '014346' } },
+  { summary: { originalPoints: '14345' } },
+  ...[0, -1, 1.5, 1_000_001, '12345'].map((originalPoints) => ({
+    history: [{ ...originalIssued, originalPoints }],
+    summary: { originalPoints: String(originalPoints) },
+  })),
+])('rejects malformed or mixed original-only evidence as a whole (case %#)', async (change) => {
+  const section = issuanceSection(await render(member(), { ...originalOnly, ...change }));
+  expect(section).toContain('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد');
+  expect(section).not.toMatch(/صدور ۱|امتیاز اولیه|جمع امتیاز|<form|هنوز امتیازی/);
+});
+
 it.each([
   { source: 'LIVE' },
   { history: [issued, { ...revoked, issuanceId: issued.issuanceId }] },
