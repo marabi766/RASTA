@@ -4,10 +4,14 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type ComponentProps, type FormEvent } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { AggregationCancelFields, CancelResult } from '@/server/aggregation-cancel';
+import type {
+  AggregationCancelFields,
+  CancellationStatus,
+  CancelResult,
+} from '@/server/aggregation-cancel';
 import { Alert, Button, Field, Identifier, Section, controlClassName } from '@/ui';
 import { IssueForm } from './IssueForm';
-import { submitAggregationCancel } from './cancel-actions';
+import { submitAggregationCancel, submitAggregationCancelStatus } from './cancel-actions';
 
 type Lock = 'pending' | 'locked' | null;
 
@@ -60,6 +64,7 @@ function CancelForm({
   useEffect(() => setReady(true), []);
   const [result, setResult] = useState<CancelResult | null>(null);
   const [pending, setPending] = useState(false);
+  const [status, setStatus] = useState<CancellationStatus | 'CHECKING' | null>(null);
   const sending = useRef(false);
   const held = useRef<FormData | null>(null);
   const retry = result?.kind === 'UNCONFIRMED' ? result : null;
@@ -71,13 +76,33 @@ function CancelForm({
     return () => clearTimeout(timer);
   }, [retry]);
 
+  async function checkStatus(): Promise<void> {
+    if (!retry || sending.current || !held.current) return;
+    sending.current = true;
+    setStatus('CHECKING');
+    try {
+      const { kind } = await submitAggregationCancelStatus(fields);
+      if (kind === 'CANCELLED' || kind === 'RFQ_ISSUED') {
+        held.current = null;
+        setStatus(kind);
+      } else {
+        setStatus('UNRESOLVED');
+      }
+    } catch {
+      setStatus('UNRESOLVED');
+    } finally {
+      sending.current = false;
+    }
+  }
+
   async function send(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!ready || sending.current || waiting) return;
+    if (!ready || sending.current || waiting || (retry && !held.current)) return;
     const post = held.current ?? new FormData(event.currentTarget);
     sending.current = true;
+    setStatus(null);
     setPending(true);
-    onLockChange('pending');
+    if (!retry) onLockChange('pending');
     let response: CancelResult;
     try {
       response = await submitAggregationCancel(retry, post);
@@ -97,6 +122,17 @@ function CancelForm({
   if (result?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'RELOAD') return <Alert tone="danger">{result.message}</Alert>;
+  if (status === 'CANCELLED' || status === 'RFQ_ISSUED')
+    return (
+      <Alert tone="info">
+        <span dir="rtl">
+          {status === 'CANCELLED'
+            ? 'این خرید تجمیعی لغو شده است.'
+            : 'برای این خرید تجمیعی استعلام صادر شده است.'}{' '}
+          درخواست لغو دوباره ارسال نشد.
+        </span>
+      </Alert>
+    );
   return (
     <form
       dir="rtl"
@@ -108,8 +144,10 @@ function CancelForm({
     >
       {retry ? (
         <Alert tone="warning">
-          نتیجهٔ لغو هنوز تأیید نشده است.{' '}
-          {waiting ? 'کمی صبر کنید.' : 'فقط همین درخواست را دوباره بررسی کنید.'}
+          {status === 'UNRESOLVED'
+            ? 'وضعیت خرید تجمیعی مشخص نشد. درخواست لغو دوباره ارسال نشد.'
+            : 'نتیجهٔ لغو هنوز تأیید نشده است. می‌توانید بدون ارسال دوبارهٔ درخواست، وضعیت خرید را بررسی کنید.'}
+          {waiting && ' برای ارسال دوباره کمی صبر کنید.'}
           {retry.correlationId !== '-' && (
             <>
               {' '}
@@ -140,8 +178,17 @@ function CancelForm({
           </Field>
         </fieldset>
       )}
-      <Button tone="secondary" type="submit" disabled={!ready || pending || waiting}>
-        {pending ? 'در حال بررسی…' : retry ? 'بررسی دوباره همین درخواست' : 'لغو خرید تجمیعی'}
+      {retry && (
+        <Button type="button" disabled={pending || status === 'CHECKING'} onClick={checkStatus}>
+          {status === 'CHECKING' ? 'در حال بررسی وضعیت…' : 'بررسی وضعیت خرید تجمیعی'}
+        </Button>
+      )}
+      <Button
+        tone="secondary"
+        type="submit"
+        disabled={!ready || pending || waiting || status === 'CHECKING'}
+      >
+        {pending ? 'در حال ارسال…' : retry ? 'ارسال دوباره همین درخواست' : 'لغو خرید تجمیعی'}
       </Button>
     </form>
   );

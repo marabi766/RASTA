@@ -6,7 +6,12 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReasonSchema, demandReceiptTag } from './demand-commands';
 import { demandReplayWindowSeconds } from './demand-replay';
-import { aggregationSchema, readyAggregationSchema, type AggregationRecord } from './demands';
+import {
+  aggregationSchema,
+  fetchAggregation,
+  readyAggregationSchema,
+  type AggregationRecord,
+} from './demands';
 import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
 import { canCancelAggregation } from './rfq-discovery-policy';
@@ -135,6 +140,65 @@ export function mintAggregationCancel(
   return { csrfToken: session.csrfToken, baseline };
 }
 
+function cancellationScope(
+  session: WebSession,
+  baseline: unknown,
+): { stamp: z.infer<typeof baselineSchema>; replayDeadline: number } | null {
+  const now = Date.now();
+  const stamp = verifyPayload(session, PURPOSE, baseline, baselineSchema, now);
+  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session)) return null;
+  const replayDeadline = Math.min(
+    stamp.deadline,
+    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
+  );
+  if (now >= replayDeadline) return null;
+  return { stamp, replayDeadline };
+}
+
+function terminalAggregation(stamp: z.infer<typeof baselineSchema>, organizationId: string) {
+  const { setting } = stamp;
+  return aggregationSchema.safeExtend({
+    id: z.literal(stamp.id),
+    organizationId: z.literal(organizationId),
+    productId: z.literal(stamp.productId),
+    // Both terminal transitions preserve the READY window, including its original settings.
+    openedAt: z.literal(stamp.openedAt),
+    closesAt: z.literal(stamp.closesAt),
+    closedAt: z.literal(stamp.closedAt),
+    totalQuantity: z.literal(stamp.totalQuantity),
+    demandCount: z.literal(stamp.demandCount),
+    extensionCount: z.literal(stamp.extensionCount),
+    setting: z.strictObject({
+      windowHours: z.literal(setting.windowHours),
+      minQuantity: z.literal(setting.minQuantity),
+      shortfallPolicy: z.literal(setting.shortfallPolicy),
+      settingVersion: z.literal(setting.settingVersion),
+    }),
+    version: z.literal(stamp.version + 1),
+  });
+}
+
+export type CancellationStatus = 'CANCELLED' | 'RFQ_ISSUED' | 'UNRESOLVED';
+
+export async function readCancellationStatus(
+  session: WebSession,
+  baseline: string,
+): Promise<CancellationStatus> {
+  const issuer = cancellationIssuer(session);
+  const scope = cancellationScope(session, baseline);
+  if (!issuer || !scope) return 'UNRESOLVED';
+
+  const { stamp } = scope;
+  const result = await fetchAggregation(session, stamp.id);
+  if (result.kind !== 'OK') return 'UNRESOLVED';
+  const parsed = terminalAggregation(stamp, issuer.organizationId).safeParse(result.data);
+  if (!parsed.success) return 'UNRESOLVED';
+
+  // A different buyer may have acted. Only a signed POST receipt confirms our request.
+  const { status } = parsed.data;
+  return status === 'CANCELLED' || status === 'RFQ_ISSUED' ? status : 'UNRESOLVED';
+}
+
 export async function cancelAggregation(
   session: WebSession,
   form: FormData,
@@ -151,14 +215,9 @@ export async function cancelAggregation(
     return reload;
 
   const { organizationId, userId } = issuer;
-  const now = Date.now();
-  const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
-  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session)) return reload;
-  const replayDeadline = Math.min(
-    stamp.deadline,
-    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
-  );
-  if (now >= replayDeadline) return reload;
+  const scope = cancellationScope(session, form.get(BASELINE_FIELD));
+  if (!scope) return reload;
+  const { stamp, replayDeadline } = scope;
 
   const raw = form.get('reason');
   const reason = demandReasonSchema.safeParse(typeof raw === 'string' ? canonicalLines(raw) : null);
@@ -170,7 +229,7 @@ export async function cancelAggregation(
 
   // Procurement fences this key against {id, ...body} even if a browser omits
   // the retry digest. A fresh read here could hide an already committed receipt.
-  const { id, version, submissionId, setting } = stamp;
+  const { id, version, submissionId } = stamp;
   const body = { expectedVersion: version, reason: reason.data };
   const digest = requestDigest(session, PURPOSE, { organizationId, submissionId, id, ...body });
   if (previousDigest !== undefined && previousDigest !== digest) return reload;
@@ -179,25 +238,8 @@ export async function cancelAggregation(
     body,
     submissionId,
     replayDeadline,
-    schema: aggregationSchema
+    schema: terminalAggregation(stamp, organizationId)
       .safeExtend({
-        id: z.literal(id),
-        organizationId: z.literal(organizationId),
-        productId: z.literal(stamp.productId),
-        // Cancellation preserves the READY window, including its original settings.
-        openedAt: z.literal(stamp.openedAt),
-        closesAt: z.literal(stamp.closesAt),
-        closedAt: z.literal(stamp.closedAt),
-        totalQuantity: z.literal(stamp.totalQuantity),
-        demandCount: z.literal(stamp.demandCount),
-        extensionCount: z.literal(stamp.extensionCount),
-        setting: z.strictObject({
-          windowHours: z.literal(setting.windowHours),
-          minQuantity: z.literal(setting.minQuantity),
-          shortfallPolicy: z.literal(setting.shortfallPolicy),
-          settingVersion: z.literal(setting.settingVersion),
-        }),
-        version: z.literal(version + 1),
         status: z.literal('CANCELLED'),
         cancelReason: z.literal(body.reason),
         cancelledAt: utcInstant,
