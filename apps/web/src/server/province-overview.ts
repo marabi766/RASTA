@@ -114,8 +114,12 @@ function provincialOffice(row: z.infer<typeof organization>, provinceId: string)
   }];
 }
 
-async function loadCoverage(session: WebSession) {
+async function loadCoverage(input: WebSession) {
+  // Keep the directory, pending requests and configuration decision on one session pin.
+  const session = { ...input };
   if (!canReadPlatformOrganizations(session)) return null;
+  const authority = sessionAuthority(session);
+  if (!authority) return null;
   const rows = await collect(session, directoryPath, directoryPage);
   if (!rows) return null;
   const { provinceId } = provinceProfile();
@@ -124,10 +128,14 @@ async function loadCoverage(session: WebSession) {
     ? await collect(session, cursor => REGISTRATION_REQUESTS + pendingSearch(cursor), requestPage)
     : null;
   // Legacy location text can place an office on the board, but cannot prove a pin's province.
-  const localPin = rows.some(
-    (row) => row.id === session.organizationId && row.metadata?.provinceId === provinceId,
-  );
-  return { total: rows.length, provinceId, offices, requests, localPin };
+  const canViewConfiguration =
+    !authority.roles.includes('AUDITOR') &&
+    (authority.organizationId === null
+      ? pinnedOrganizationFor(session.accessToken) === null
+      : rows.some(
+          (row) => row.id === authority.organizationId && row.metadata?.provinceId === provinceId,
+        ));
+  return { total: rows.length, provinceId, offices, requests, canViewConfiguration };
 }
 
 interface RegistrationDay {
@@ -163,14 +171,7 @@ export async function fetchProvinceAdministration(
 ): Promise<{ board: ProvinceSnapshot | null; canViewConfiguration: boolean }> {
   const coverage = await loadCoverage(session);
   if (!coverage) return { board: null, canViewConfiguration: false };
-  const authority = sessionAuthority(session);
-  const canViewConfiguration =
-    authority !== null &&
-    !authority.roles.includes('AUDITOR') &&
-    (authority.organizationId === null
-      ? pinnedOrganizationFor(session.accessToken) === null
-      : coverage.localPin);
-  return { board: snapshot(coverage), canViewConfiguration };
+  return { board: snapshot(coverage), canViewConfiguration: coverage.canViewConfiguration };
 }
 
 function snapshot(coverage: NonNullable<Awaited<ReturnType<typeof loadCoverage>>>): ProvinceSnapshot {
