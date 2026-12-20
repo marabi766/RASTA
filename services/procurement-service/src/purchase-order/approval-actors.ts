@@ -2,6 +2,7 @@ import { amountMinorSchema } from '@rasta/contracts';
 import {
   actorIdentityUnknown,
   assertDistinctActors,
+  compareActors,
   currentActor,
   getContext,
   RastaError,
@@ -30,6 +31,9 @@ interface PendingRound {
   /** From verified evaluation evidence for this actor, including the frozen evaluator. */
   readonly selectorConflict: boolean;
 }
+
+/** Only a proven conflict with the current actor may be omitted from a list. */
+export class ApprovalActorConflict extends RastaError {}
 
 function stale(): never {
   const message = 'Purchase order approval changed';
@@ -105,36 +109,39 @@ export async function prepareApprovalActor(
       !bidderOrganizationIds.includes(round.terms.supplierOrganizationId)
     )
       stale();
-    const organizations = new Set([
-      ...organizationIds,
-      ...live.memberships.map((item) => item.organizationId),
-    ]);
-    if (
-      bidderOrganizationIds.some((id) => organizations.has(id)) ||
-      (env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR') &&
-        round.selectorConflict !== false)
-    )
-      throw new RastaError('FORBIDDEN', 'Approval is not permitted', {
-        details: [
-          { path: 'purchaseOrder', code: 'CONFLICT_OF_INTEREST', message: 'Conflict of interest' },
-        ],
-      });
-
     const actors = [round.requester];
     for (const [index, prior] of previous.entries()) {
       if (prior.decision !== 'APPROVED' || prior.stepOrder !== steps[index].stepOrder) stale();
       actors.push(prior.actor);
     }
-    actors.push(actor);
+    const separation = 'Each purchase order step requires a distinct person';
+    let sameActor = false;
     for (const [index, person] of actors.entries()) {
       if (!person) throw actorIdentityUnknown(RESOURCE);
       for (const earlier of actors.slice(0, index))
-        assertDistinctActors(
-          earlier,
-          person,
-          'Each purchase order step requires a distinct person',
-        );
+        assertDistinctActors(earlier, person, separation);
+      const comparison = compareActors(person, actor);
+      if (comparison === 'UNKNOWN') throw actorIdentityUnknown(separation);
+      if (comparison === 'SAME') sameActor = true;
     }
+    const organizations = new Set([
+      ...organizationIds,
+      ...live.memberships.map((item) => item.organizationId),
+    ]);
+    // The evaluator flag also covers missing or incomparable identity evidence.
+    const uncertainEvaluator =
+      env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR') &&
+      round.selectorConflict !== false;
+    if (uncertainEvaluator || bidderOrganizationIds.some((id) => organizations.has(id))) {
+      const Refusal = uncertainEvaluator ? RastaError : ApprovalActorConflict;
+      throw new Refusal('FORBIDDEN', 'Approval is not permitted', {
+        details: [
+          { path: 'purchaseOrder', code: 'CONFLICT_OF_INTEREST', message: 'Conflict of interest' },
+        ],
+      });
+    }
+    if (sameActor)
+      throw new ApprovalActorConflict('FORBIDDEN', `Separation of duties: ${separation}`);
     return Object.freeze({ stepOrder: step.stepOrder, actor });
   };
 }

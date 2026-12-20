@@ -19,7 +19,11 @@ import { CLOSED_VERSION } from '../rfq/opening-replay';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { CLOSED_RFQ_STATES } from '../rfq/rfq.state-machine';
 import { inspectEvaluation } from '../rfq/scoring-record';
-import { applicableApprovalSteps, prepareApprovalActor } from './approval-actors';
+import {
+  applicableApprovalSteps,
+  ApprovalActorConflict,
+  prepareApprovalActor,
+} from './approval-actors';
 import type { ApprovalDependencies } from './approval-command';
 import { approvalPreviewSchema } from './approval-preview';
 import { bindApprovalTerms } from './approval-terms';
@@ -27,6 +31,8 @@ import { selectionSchema } from './selection';
 
 const RESOURCE = 'PurchaseOrderApproval';
 const PAGE_SIZE = 20;
+// Bound evidence reads within one membership snapshot and repeatable-read transaction.
+const MAX_SCAN_PAGES = 3;
 const AMBIGUOUS_MATCH_COUNT = 2;
 const approvalId = z.string().regex(/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 const detailRequest = z.strictObject({ id: approvalId, query: z.strictObject({}) });
@@ -117,7 +123,7 @@ async function verifyRound(
   checkEvaluator: boolean,
   authorize: Awaited<ReturnType<typeof prepareApprovalActor>>,
   now: Date,
-): Promise<void> {
+): Promise<ApprovalActorConflict | undefined> {
   const { organizationId, rfqId, quotationId, terms } = round;
   if (
     terms.organizationId !== organizationId ||
@@ -185,16 +191,21 @@ async function verifyRound(
     throw RastaError.notFound(RESOURCE);
 
   // Only actor exclusion is configurable. Never open a price for a conflicted actor.
-  authorize(
-    {
-      ...round,
-      previous: [],
-      bidderOrganizationIds: bids.map((bid) => bid.supplierOrganizationId),
-      selectorConflict:
-        checkEvaluator && (!distinctFromSelector(keys, rfq, frozen) || verified.selectorConflict),
-    },
-    now,
-  );
+  try {
+    authorize(
+      {
+        ...round,
+        previous: [],
+        bidderOrganizationIds: bids.map((bid) => bid.supplierOrganizationId),
+        selectorConflict:
+          checkEvaluator && (!distinctFromSelector(keys, rfq, frozen) || verified.selectorConflict),
+      },
+      now,
+    );
+  } catch (error) {
+    if (error instanceof ApprovalActorConflict) return error;
+    throw error;
+  }
   const chain = await receiptChain(tx, rfq);
   const closed = { ...rfq, status: 'CLOSED', version: CLOSED_VERSION, updatedAt: rfq.closedAt };
   const snapshot = await openingSnapshot(tx, closed, bids, chain, keys);
@@ -226,12 +237,13 @@ async function verifyRound(
     },
   );
   if (!isDeepStrictEqual(terms, expected)) throw RastaError.notFound(RESOURCE);
+  return undefined;
 }
 
 async function readInbox(
   { access, memberships, env, prisma, clock, keys }: ApproverInboxDependencies,
   target: { cursor: Cursor | undefined } | { id: string },
-): Promise<ApprovalDetail[]> {
+): Promise<ApproverInbox & { refused: boolean }> {
   const { organizationId, roles } = getContext();
   if (!organizationId) throw RastaError.notFound(RESOURCE);
   // One identity read before the transaction for both SQL narrowing and object checks.
@@ -255,10 +267,10 @@ async function readInbox(
   if (!eligibleRoles.length) throw RastaError.notFound(RESOURCE);
 
   // IDs are buyer-scoped. Never pick an arbitrary buyer for an ambiguous detail URL.
-  const position =
+  const position = (cursor: Cursor | undefined): Prisma.Sql =>
     'id' in target
       ? Prisma.sql`AND a.id = ${target.id} LIMIT ${AMBIGUOUS_MATCH_COUNT}`
-      : Prisma.sql`AND (a.id, a.organization_id) > (${target.cursor?.approvalId ?? ''}, ${target.cursor?.organizationId ?? ''})
+      : Prisma.sql`AND (a.id, a.organization_id) > (${cursor?.approvalId ?? ''}, ${cursor?.organizationId ?? ''})
                    ORDER BY a.id, a.organization_id LIMIT ${PAGE_SIZE}`;
   return runUnscoped(
     'ADR-070 §6: signed authority and live current-step role scope cross-buyer pending requests',
@@ -267,8 +279,11 @@ async function readInbox(
         async (tx) => {
           const now = await clock.now(tx);
           assertFreshMemberships(asOf, now, env);
-          // The immutable request stores only the first applicable step as current.
-          const rows = await tx.$queryRaw<StoredRound[]>`
+          let cursor = 'cursor' in target ? target.cursor : undefined;
+          let refusal: ApprovalActorConflict | undefined;
+          for (let page = 1; ; page++) {
+            // The immutable request stores only the first applicable step as current.
+            const rows = await tx.$queryRaw<StoredRound[]>`
         SELECT a.id AS "approvalId", a.current_step_order AS "currentStepOrder",
                a.organization_id AS "organizationId", a.rfq_id AS "rfqId",
                a.quotation_id AS "quotationId", a.terms, a.policy_snapshot AS policy, a.steps, a.requester
@@ -282,36 +297,66 @@ async function readInbox(
           AND a.steps->0->'stepOrder' = to_jsonb(a.current_step_order)
           AND a.steps->0->>'authorityOrganizationId' = ${organizationId}
           AND a.steps->0->>'role' = ANY(${eligibleRoles}::text[])
-          ${position}`;
-          if ('id' in target && (rows.length !== 1 || rows[0]?.approvalId !== target.id))
-            throw RastaError.notFound(RESOURCE);
-          const items: ApprovalDetail[] = [];
-          for (const row of rows) {
-            const { approvalId, currentStepOrder, terms } = row;
-            const item = approvalDetailSchema.safeParse({ approvalId, currentStepOrder, terms });
-            if (!item.success) {
-              if ('id' in target) throw RastaError.notFound(RESOURCE);
-              throw RastaError.internal('Invalid approval inbox item');
-            }
-            const amount = BigInt(terms.unitPriceMinor) * BigInt(terms.quantity);
-            if (
-              amount > MAX_AMOUNT_MINOR ||
-              amount.toString() !== terms.amountMinor ||
-              !isDeepStrictEqual(row.steps, applicableApprovalSteps(row))
-            )
+          ${position(cursor)}`;
+            if ('id' in target && (rows.length !== 1 || rows[0]?.approvalId !== target.id))
               throw RastaError.notFound(RESOURCE);
-            await verifyRound(
-              tx,
-              keys,
-              row,
-              env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR'),
-              check,
-              now,
-            );
-            items.push(item.data);
+            const items: ApprovalDetail[] = [];
+            for (const row of rows) {
+              const { approvalId, currentStepOrder, terms } = row;
+              const item = approvalDetailSchema.safeParse({ approvalId, currentStepOrder, terms });
+              if (!item.success) {
+                if ('id' in target) throw RastaError.notFound(RESOURCE);
+                throw RastaError.internal('Invalid approval inbox item');
+              }
+              const amount = BigInt(terms.unitPriceMinor) * BigInt(terms.quantity);
+              if (
+                amount > MAX_AMOUNT_MINOR ||
+                amount.toString() !== terms.amountMinor ||
+                !isDeepStrictEqual(row.steps, applicableApprovalSteps(row))
+              )
+                throw RastaError.notFound(RESOURCE);
+              const conflict = await verifyRound(
+                tx,
+                keys,
+                row,
+                env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR'),
+                check,
+                now,
+              );
+              if (conflict) {
+                if ('id' in target) throw conflict;
+                refusal ??= conflict;
+                continue;
+              }
+              items.push(item.data);
+            }
+            assertFreshMemberships(asOf, await clock.now(tx), env);
+            const last = items.at(-1);
+            const full = rows.length === PAGE_SIZE;
+            if (last || !full || page >= MAX_SCAN_PAGES) {
+              if (!last && refusal) throw refusal;
+              // Public continuation must always identify a returned, authorized pair.
+              return {
+                items,
+                nextCursor:
+                  last && full
+                    ? { approvalId: last.approvalId, organizationId: last.terms.organizationId }
+                    : null,
+                refused: !!refusal,
+              };
+            }
+            // A full page of conflicts can only advance privately, including buyer ties.
+            const tail = rows[rows.length - 1];
+            if (
+              !tail ||
+              (cursor &&
+                (tail.approvalId < cursor.approvalId ||
+                  (tail.approvalId === cursor.approvalId &&
+                    tail.organizationId <= cursor.organizationId)))
+            )
+              throw RastaError.internal('Invalid approval inbox continuation');
+            cursor = { approvalId: tail.approvalId, organizationId: tail.organizationId };
           }
-          assertFreshMemberships(asOf, await clock.now(tx), env);
-          return items;
         },
         { isolationLevel: 'RepeatableRead' },
       ),
@@ -322,17 +367,14 @@ export async function listApproverInbox(
   deps: ApproverInboxDependencies,
   after?: unknown,
 ): Promise<ApproverInbox> {
-  return withRefusalAudit(deps, 'list', async () => {
+  const { items, nextCursor, refused } = await withRefusalAudit(deps, 'list', async () => {
     const cursor = cursorSchema.optional().safeParse(after);
     if (!cursor.success) throw RastaError.validation([]);
-    const items = await readInbox(deps, { cursor: cursor.data });
-    const last = items.at(-1);
-    const nextCursor =
-      last && items.length === PAGE_SIZE
-        ? { approvalId: last.approvalId, organizationId: last.terms.organizationId }
-        : null;
-    return { items, nextCursor };
+    return readInbox(deps, { cursor: cursor.data });
   });
+  // As for a denied read, persist one sanitized refusal outside the read transaction.
+  if (refused) await auditRefusal(deps, 'FORBIDDEN');
+  return { items, nextCursor };
 }
 
 export async function getApproverInboxDetail(
@@ -343,10 +385,30 @@ export async function getApproverInboxDetail(
   return withRefusalAudit(deps, 'detail', async () => {
     const input = detailRequest.safeParse({ id, query });
     if (!input.success) throw RastaError.validation([]);
-    const [item] = await readInbox(deps, { id: input.data.id });
+    const {
+      items: [item],
+    } = await readInbox(deps, { id: input.data.id });
     if (!item) throw RastaError.notFound(RESOURCE);
     return item;
   });
+}
+
+async function auditRefusal(
+  deps: ApproverInboxDependencies,
+  code: RastaError['code'],
+): Promise<void> {
+  const { organizationId, userId, requestId, correlationId } = getContext();
+  try {
+    await deps.auditInboxRefusal({
+      organizationId,
+      userId,
+      requestId,
+      correlationId,
+      code,
+    });
+  } catch {
+    throw RastaError.internal('Could not audit approval inbox read');
+  }
 }
 
 async function withRefusalAudit<T>(
@@ -354,23 +416,12 @@ async function withRefusalAudit<T>(
   operation: 'list' | 'detail',
   read: () => Promise<T>,
 ): Promise<T> {
-  const { organizationId, userId, requestId, correlationId } = getContext();
   try {
     return await read();
   } catch (error) {
     const failure =
       error instanceof RastaError ? error : RastaError.internal('Could not read approval inbox');
-    try {
-      await deps.auditInboxRefusal({
-        organizationId,
-        userId,
-        requestId,
-        correlationId,
-        code: failure.code,
-      });
-    } catch {
-      throw RastaError.internal('Could not audit approval inbox read');
-    }
+    await auditRefusal(deps, failure.code);
     // Keep the reason in the audit without confirming a guessed ID to the caller.
     if (
       operation === 'detail' &&

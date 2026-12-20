@@ -409,10 +409,11 @@ describe('approver inbox', () => {
   });
 
   it.each(['signed', 'live'])(
-    'denies the entire page for a %s membership of a withdrawn bidder',
+    'omits only the conflicted request for a %s membership of a withdrawn bidder',
     async (source) => {
       const f = fixture();
-      f.query.mockResolvedValue([{ ...f.row, approvalId: 'POA_' + ulid() }, f.row]);
+      const eligible = { ...f.row, approvalId: 'POA_' + '0'.repeat(26) };
+      f.query.mockResolvedValue([eligible, f.row]);
       f.bids.mockResolvedValueOnce([f.bid]);
       if (source === 'live')
         f.read.mockResolvedValueOnce({
@@ -421,7 +422,18 @@ describe('approver inbox', () => {
         });
       await expect(
         f.list(source === 'signed' ? { organizationIds: [authority, withdrawn] } : {}),
-      ).rejects.toMatchObject({ status: 403, details: [{ code: 'CONFLICT_OF_INTEREST' }] });
+      ).resolves.toStrictEqual({
+        items: [
+          {
+            approvalId: eligible.approvalId,
+            currentStepOrder: eligible.currentStepOrder,
+            terms: eligible.terms,
+          },
+        ],
+        nextCursor: null,
+      });
+      expect(f.open).toHaveBeenCalledTimes(1);
+      expect(f.audit).toHaveBeenCalledTimes(1);
       expect(f.audit).toHaveBeenCalledWith({
         organizationId: authority,
         userId: caller.userId,
@@ -431,6 +443,54 @@ describe('approver inbox', () => {
       });
     },
   );
+
+  it('does not skip unknown identity even with a confirmed bidder membership', async () => {
+    const f = fixture();
+    f.bids.mockResolvedValueOnce([f.bid]);
+    f.query.mockResolvedValueOnce([
+      { ...f.row, approvalId: 'POA_' + '0'.repeat(26) },
+      { ...f.row, requester: { ...requester, issuer: 'other' } },
+    ]);
+    await expect(f.list({ organizationIds: [authority, withdrawn] })).rejects.toMatchObject({
+      code: 'ACTOR_IDENTITY_UNKNOWN',
+    });
+    expect(f.open).toHaveBeenCalledTimes(1);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(f.audit.mock.calls, [withdrawn, unitPriceMinor, f.row.approvalId]);
+  });
+
+  it('does not skip missing evaluator identity as a bidder conflict', async () => {
+    const f = fixture();
+    f.deps.env.PROCUREMENT_COI_RULES.push('SELECTOR_NOT_EVALUATOR');
+    f.query.mockResolvedValueOnce(Array.from({ length: 20 }, () => f.row));
+    await expect(f.list({ organizationIds: [authority, withdrawn] })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(f.query).toHaveBeenCalledTimes(1);
+    expect(f.open).not.toHaveBeenCalled();
+    expect(f.audit).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds a mixed page if any amount is corrupt', async () => {
+    const f = fixture();
+    f.query.mockResolvedValueOnce([
+      {
+        ...f.row,
+        approvalId: 'POA_' + '0'.repeat(26),
+        requester: { ...requester, subject: caller.subject },
+      },
+      f.row,
+      {
+        ...f.row,
+        approvalId: 'POA_7' + 'Z'.repeat(25),
+        terms: { ...f.row.terms, amountMinor: '1' },
+      },
+    ]);
+    await expect(f.list()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(f.open).toHaveBeenCalledTimes(1);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(f.audit.mock.calls, [f.row.approvalId, unitPriceMinor]);
+  });
 
   it('withholds all items on unavailable or expiring identity, including through errors and audit', async () => {
     const f = fixture();
