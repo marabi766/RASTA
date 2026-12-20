@@ -214,9 +214,11 @@ export class PerformanceFormulaRepository {
   }
 
   /** The formula in force, or `null` before any version has been activated. */
-  async findActive(): Promise<FormulaVersionRow | null> {
+  async findActive(
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<FormulaVersionRow | null> {
     return runUnscoped(PLATFORM_WIDE, () =>
-      this.prisma.client.performanceFormulaVersion.findFirst({
+      tx.performanceFormulaVersion.findFirst({
         where: { status: 'ACTIVE' },
         include: WITH_WEIGHTS,
       }),

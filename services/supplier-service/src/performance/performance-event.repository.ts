@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { RastaError, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { assertValidPerformanceEvent, type PerformanceEventInput } from './performance-event';
@@ -143,9 +143,13 @@ export class PerformanceEventRepository {
    * The caller's tenant's facts in `[from, to)`, in ADR-052 § 10's total order
    * `(occurredAt, sourceEventId)` — half-open so no fact is in two windows.
    */
-  async listInWindow(from: Date, to: Date): Promise<PerformanceEventRow[]> {
-    return this.prisma.client.performanceEvent.findMany({
-      where: { occurredAt: { gte: from, lt: to } },
+  async listInWindow(
+    from: Date,
+    to: Date,
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<PerformanceEventRow[]> {
+    return tx.performanceEvent.findMany({
+      where: { organizationId: getOrganizationId(), occurredAt: { gte: from, lt: to } },
       orderBy: [{ occurredAt: 'asc' }, { sourceEventId: 'asc' }],
     });
   }
