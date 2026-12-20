@@ -13,9 +13,11 @@ import {
 import { DEMAND_STATUSES, type DemandStatus } from '@/lib/demand-commands';
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { demandStatusLabel } from '@/lib/labels';
-import { withContext, type InContext } from '@/lib/page-context';
+import { contextHref, type InContext } from '@/lib/page-context';
 import type { DemandListQuery, DemandPage, DemandRecord, ReadResult } from '@/server/demands';
 import { formatCount } from '../ProcurementFacts';
+
+const DEMANDS_PATH = '/procurement/demands';
 
 /**
  * The organization's demands (`/procurement/demands`), newest first. A pure
@@ -39,12 +41,14 @@ export function demandsHref(
   query: InContext<DemandListQuery>,
   changes: Partial<DemandListQuery> = {},
 ): string {
-  const merged = { ...query, ...changes };
-  const params = new URLSearchParams();
-  if (merged.status) params.set('status', merged.status);
-  if (merged.cursor) params.set('cursor', merged.cursor);
-  const text = params.toString();
-  return withContext(query.context, `/procurement/demands${text ? `?${text}` : ''}`);
+  return demandNavigationHref(DEMANDS_PATH, { ...query, ...changes });
+}
+
+function demandNavigationHref(
+  path: string,
+  { context, status, cursor }: InContext<DemandListQuery>,
+): string {
+  return status || cursor ? contextHref(context, path, { status, cursor }) : path;
 }
 
 function StatusFilter({ query }: { query: InContext<DemandListQuery> }) {
@@ -69,12 +73,18 @@ function StatusFilter({ query }: { query: InContext<DemandListQuery> }) {
   );
 }
 
-function DemandRow({ demand, context }: { demand: DemandRecord; context: string }) {
+function DemandRow({
+  demand,
+  query,
+}: {
+  demand: DemandRecord;
+  query: InContext<DemandListQuery>;
+}): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4 wrap-anywhere">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <Link
-          href={withContext(context, `/procurement/demands/${encodeURIComponent(demand.id)}`)}
+          href={demandNavigationHref(`${DEMANDS_PATH}/${encodeURIComponent(demand.id)}`, query)}
           className="font-medium underline"
         >
           نیاز <Identifier>{demand.id}</Identifier>
@@ -135,7 +145,7 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
           </p>
           <ul className="flex flex-col gap-3">
             {page.items.map((demand) => (
-              <DemandRow key={demand.id} demand={demand} context={query.context} />
+              <DemandRow key={demand.id} demand={demand} query={query} />
             ))}
           </ul>
         </>

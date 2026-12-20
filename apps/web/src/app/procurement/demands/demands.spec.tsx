@@ -9,16 +9,35 @@ import * as demandCommands from '@/lib/demand-commands';
 import * as labels from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import * as unconfirmed from '@/lib/unconfirmed-write';
-import type { AggregationRecord, DemandRecord } from '@/server/demands';
+import { currentSession } from '@/server/current-session';
+import {
+  fetchDemand,
+  fetchDemandAggregation,
+  type AggregationRecord,
+  type DemandRecord,
+} from '@/server/demands';
+import { pageContext, type PageParams } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
 import { nonStandardSpelling } from '@/test/orthography';
+import { procurementProfile } from '@/test/procurement/profiles';
+import { actingAccessToken } from '@/test/session-token';
 
 import { DemandDetailScreen } from './[id]/DemandDetailScreen';
+import DemandPage from './[id]/page';
 import { DemandForm } from './DemandForm';
 import type { DemandFormState } from './demand-form-state';
 import { DemandsScreen } from './DemandsScreen';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
 
 jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+jest.mock('@/app/PortalGlobalSearch', () => ({ PortalGlobalSearch: () => null }));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/demands', () => ({
+  fetchDemand: jest.fn(),
+  fetchDemandAggregation: jest.fn(),
+}));
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- CommonJS, shared with the .mjs checks
 const { authoredFiles } = require('../../../../../../scripts/authored-source-inventory.cjs') as {
@@ -37,6 +56,7 @@ jest.mock('./demand-actions', () => ({
 }));
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: procurementProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -140,11 +160,109 @@ describe('the list', () => {
     render(
       <DemandsScreen
         result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
-        query={{ ...QUERY, cursor: 'C9' }}
+        query={{ ...QUERY, status: 'WITHDRAWN', cursor: 'C9' }}
       />,
     );
     const filter = screen.getByRole('link', { name: labels.demandStatusLabel('SUBMITTED') });
-    expect(filter.getAttribute('href')).not.toContain('cursor=');
+    expect(filter.getAttribute('href')).toBe('/procurement/demands?status=SUBMITTED&ctx=ctx-1');
+    expect(
+      screen
+        .getByRole('link', { name: labels.demandStatusLabel('WITHDRAWN') })
+        .getAttribute('aria-current'),
+    ).toBe('page');
+    expect(screen.getByRole('link', { name: 'همه وضعیت‌ها' }).getAttribute('href')).toBe(
+      '/procurement/demands',
+    );
+  });
+});
+
+describe('returning from a grouped demand', () => {
+  const buyer: WebSession = {
+    subject: 'user-1',
+    username: 'buyer',
+    organizationId: DEMAND.organizationId,
+    accessToken: actingAccessToken(DEMAND.organizationId, ['PROCUREMENT_USER'], {
+      sub: 'user-1',
+      rasta_uid: 'USR_1',
+    }),
+    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    jest.mocked(fetchDemand).mockResolvedValue({ kind: 'OK', data: DEMAND });
+    jest.mocked(fetchDemandAggregation).mockResolvedValue({ kind: 'OK', data: AGGREGATION });
+  });
+
+  async function renderDetail(searchParams: PageParams): Promise<void> {
+    render(
+      await DemandPage({
+        params: Promise.resolve({ id: DEMAND.id }),
+        searchParams: Promise.resolve(searchParams),
+      }),
+    );
+  }
+
+  function backHref(): string | null {
+    return screen.getByRole('link', { name: 'بازگشت به فهرست نیازها' }).getAttribute('href');
+  }
+
+  it('returns to the filtered page that linked to the detail', async () => {
+    const cursor = 'second+/=&page';
+    const query = { context: pageContext(buyer), status: DEMAND.status };
+    const { rerender, unmount } = render(
+      <DemandsScreen
+        result={{ kind: 'OK', data: { items: [], nextCursor: cursor } }}
+        query={query}
+      />,
+    );
+    const nextHref = screen.getByRole('link', { name: 'صفحه بعد' }).getAttribute('href');
+    rerender(
+      <DemandsScreen
+        result={{ kind: 'OK', data: { items: [DEMAND], nextCursor: 'third-page' } }}
+        query={{ ...query, cursor }}
+      />,
+    );
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: /DMR_1/ });
+    const detailUrl = new URL(link.href);
+    expect(detailUrl.pathname).toBe('/procurement/demands/DMR_1');
+    expect(Object.fromEntries(detailUrl.searchParams)).toEqual({
+      status: 'WITHDRAWN',
+      cursor,
+      ctx: query.context,
+    });
+    unmount();
+    await renderDetail(Object.fromEntries(detailUrl.searchParams));
+    expect(backHref()).toBe(nextHref);
+  });
+
+  it.each([
+    ['unknown status and repeated cursor', { status: 'UNKNOWN', cursor: ['one', 'two'] }],
+    ['repeated status and blank cursor', { status: ['WITHDRAWN', 'SUBMITTED'], cursor: ' ' }],
+  ] satisfies [string, PageParams][])(
+    'drops %s and ignores return URLs',
+    async (_label, params) => {
+      await renderDetail({ ...params, ctx: pageContext(buyer), returnTo: 'https://example.test/' });
+      expect(backHref()).toBe('/procurement/demands');
+    },
+  );
+
+  it.each(['foreign', 'missing'])('drops navigation with a %s organization tag', async (scope) => {
+    const otherOrganization = 'ORG-OTHER';
+    const foreignContext = pageContext({
+      ...buyer,
+      organizationId: otherOrganization,
+      accessToken: actingAccessToken(otherOrganization, ['PROCUREMENT_USER']),
+    });
+    await renderDetail({
+      ctx: scope === 'foreign' ? foreignContext : undefined,
+      status: 'WITHDRAWN',
+      cursor: 'second-page',
+    });
+    expect(backHref()).toBe('/procurement/demands');
   });
 });
 
