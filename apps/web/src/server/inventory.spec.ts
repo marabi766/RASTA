@@ -335,6 +335,43 @@ describe('reading warehouses', () => {
 });
 
 describe('reading stock', () => {
+  it('finds a product beyond page one by filtering at the gateway before pagination', async () => {
+    const rows = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...STOCK_ITEM,
+        id: `SKI_${i}`,
+        productId: `PRD_${i}`,
+      })),
+      STOCK_ITEM,
+    ];
+    const urls: string[] = [];
+    const result = await withFetch(
+      async (url) => {
+        urls.push(String(url));
+        const params = new URL(String(url)).searchParams;
+        const product = params.get('productId');
+        const matching = rows.filter((row) => !product || row.productId === product);
+        return Response.json(page(matching.slice(0, Number(params.get('limit')))));
+      },
+      () => fetchStock(SESSION, WAREHOUSE_ID, 'SKI_OLD', STOCK_ITEM.productId),
+    );
+    expect(urls).toEqual([
+      `http://gateway.test:3000/v1/stock?limit=20&warehouseId=${WAREHOUSE_ID}&productId=${STOCK_ITEM.productId}`,
+    ]);
+    expect(result).toMatchObject({ kind: 'OK', data: { items: [{ id: STOCK_ITEM.id }] } });
+  });
+
+  it('rejects the entire balance response when another product is included', async () => {
+    const { impl } = answering(
+      page([STOCK_ITEM, { ...STOCK_ITEM, productId: 'PRD_OTHER' }], 'private'),
+    );
+    const result = await withFetch(impl, () =>
+      fetchStock(SESSION, WAREHOUSE_ID, undefined, STOCK_ITEM.productId),
+    );
+    expect(result.kind).toBe('MALFORMED');
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
   it('asks for one warehouse’s items, with the cursor when there is one', async () => {
     const { impl, urls } = answering(page([STOCK_ITEM], 'SKI_NEXT'));
     const result = await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID, 'SKI_PREV'));

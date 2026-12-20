@@ -305,6 +305,38 @@ describe('/inventory', () => {
     ).toBeUndefined();
   });
 
+  it('keeps the pick until a warehouse is chosen and discards an unrelated stock cursor', async () => {
+    const productId = ITEM.productId;
+    expect((await inventory({ productId })).screen.query.productId).toBe(productId);
+    expect(mockFetched).not.toContain('fetchStock');
+    const { write } = await inventory({ productId, warehouse: WAREHOUSE_ID, cursor: 'SKI_PREV' });
+    expect(mockArgs.fetchStock?.slice(1)).toEqual([WAREHOUSE_ID, undefined, productId]);
+    expect(write.pageHref).toContain(`warehouse=${WAREHOUSE_ID}&productId=${productId}&ctx=`);
+    expect(write.selectionForms.map((form) => form.command)).toEqual([
+      'RECEIVE_STOCK',
+      'ADJUST_STOCK',
+      'CREATE_SHIPMENT',
+    ]);
+  });
+
+  it('drops the product and warehouse together after an organization switch', async () => {
+    const params = inContext({ warehouse: WAREHOUSE_ID, productId: ITEM.productId });
+    mockSession.current = signedInWith(['ORGANIZATION_ADMIN'], 'ORG_OTHER');
+    const tree = await InventoryPage({ searchParams: Promise.resolve(params) });
+    expect(mockFetched).not.toContain('fetchStock');
+    expect(mockFetched).not.toContain('fetchWarehouse');
+    expect(JSON.stringify(ofType(tree, InventoryScreen)[0]!.props)).not.toContain(ITEM.productId);
+  });
+
+  it('never broadens a malformed or repeated product selection to all stock', async () => {
+    for (const productId of ['bad&cursor=x', [ITEM.productId, ITEM.productId]]) {
+      await InventoryPage({
+        searchParams: Promise.resolve({ ...inContext({ warehouse: WAREHOUSE_ID }), productId }),
+      });
+    }
+    expect(mockFetched).not.toContain('fetchStock');
+  });
+
   it('reloads the chosen warehouse after a command', async () => {
     expect((await inventory()).write.pageHref).toBe(
       `/inventory?warehouse=${WAREHOUSE_ID}&${CONTEXT_PARAM}=${pageContext(

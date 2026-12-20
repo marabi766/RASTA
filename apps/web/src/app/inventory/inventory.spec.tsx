@@ -123,6 +123,36 @@ describe('quantities', () => {
 });
 
 describe('the warehouse list', () => {
+  it('carries a pick through warehouse paging and distinguishes a missing balance from an empty warehouse', () => {
+    const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+    const query = { context: TEST_CONTEXT, productId };
+    const { rerender } = render(
+      <InventoryScreen warehouses={warehouses([WAREHOUSE], 'w2')} selection={null} query={query} />,
+    );
+    expect(screen.getByText(productId)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'انبارهای بعدی' })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, `/inventory?productId=${productId}&wcursor=w2`),
+    );
+    expect(screen.getByRole('link', { name: WAREHOUSE.name })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}`),
+    );
+    rerender(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE])}
+        selection={selection(OK_WAREHOUSE, stock([]))}
+        query={{ ...query, warehouse: WAREHOUSE_ID }}
+      />,
+    );
+    expect(screen.getByText('موجودی این محصول ثبت نشده است')).toBeInTheDocument();
+    expect(screen.queryByText('در این انبار هنوز کالایی ثبت نشده است.')).toBeNull();
+    expect(screen.getByRole('link', { name: 'حذف فیلتر محصول' })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, `/inventory?warehouse=${WAREHOUSE_ID}`),
+    );
+  });
+
   it('shows each warehouse with a link that chooses it, and its Jalali creation date', () => {
     render(
       <InventoryScreen
