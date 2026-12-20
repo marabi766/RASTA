@@ -27,7 +27,8 @@ type Review = {
 };
 
 /**
- * Internal order review from one authorized snapshot. Count only members with
+ * All three views accept an order alone only when its settlement is unambiguous
+ * in the same authorized snapshot. Count only members with
  * matched grants. Even after partial application, gross points are the original
  * grant values, with no allocation, debit or valuation of outstanding rules.
  * A pending case can coexist with an applied reversal without changing its status.
@@ -36,7 +37,7 @@ export async function readPurchaseReversalSummary(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId?: string,
 ): Promise<PurchaseReversalSummary | null> {
   const review = await readReview(db, organizationId, orderId, settlementId);
   return review && summarize(review);
@@ -57,7 +58,7 @@ export async function readPurchaseReversalRuleBreakdown(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId?: string,
 ): Promise<(PurchaseReversalSummary & { rules: RuleImpact[] }) | null> {
   const review = await readReview(db, organizationId, orderId, settlementId);
   if (!review) return null;
@@ -84,7 +85,7 @@ export async function readPurchaseReversalImpact(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId?: string,
 ): Promise<PurchaseReversalImpact | null> {
   const review = await readReview(db, organizationId, orderId, settlementId);
   return review?.impact ?? null;
@@ -94,7 +95,7 @@ async function readReview(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId?: string,
 ): Promise<Review | null> {
   const snapshot = await readPurchaseReversalGrants(db, organizationId, orderId, settlementId);
   if (!snapshot) return null;
