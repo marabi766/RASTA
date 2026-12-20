@@ -119,6 +119,13 @@ export class RewardController {
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiQuery({
+    name: 'discrepancy',
+    required: false,
+    enum: ['points'],
+    description:
+      'Purchase history only. Include orders with at least one grant differing from its frozen point reservation. Rule and date filters still narrow the grants shown and summed.',
+  })
+  @ApiQuery({
     name: 'outstandingCursor',
     required: false,
     schema: { type: 'string', pattern: '^[A-Za-z0-9_-]{32}[a-f0-9]{64}$' },

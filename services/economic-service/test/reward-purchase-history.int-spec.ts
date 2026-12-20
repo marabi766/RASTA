@@ -179,7 +179,8 @@ it('counts every purchase grant but each member order once across cursor pages',
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
     const peerRule = await createRule(peer, 101);
     const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start, peerRule);
-    const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start);
+    const foreignRule = await createRule(foreign, 103);
+    const foreignId = await seed(foreign, 103, sharedOrder, triggerEvent, start, foreignRule);
     const peerOnly = order();
     const foreignOnly = order();
     await seed(peer, 101, peerOnly);
@@ -413,16 +414,63 @@ it('counts every purchase grant but each member order once across cursor pages',
       });
       expect(complete).toMatchObject({ grossPoints: 18, totalPoints: 77, outstandingRuleCount: 0 });
       expect(await asActor(member, () => rewards.myPurchase(next))).toEqual(complete);
+      const differences = { discrepancy: 'points' } as const;
+      // Even an evaluated purchase has no proven difference without frozen amounts.
+      expect(
+        await asActor(member, () => rewards.myRewards(1, undefined, triggerEvent, differences)),
+      ).toMatchObject({ rewards: [], purchaseSummary: { grossPoints: 0, orderCount: 0 } });
 
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
       const rollback = new Error('rollback purchase detail fixture');
       await expect(
         asActor(member, () =>
           prisma.transaction(async (tx) => {
+            const matchingOrder = order();
+            await tx.reward.create({
+              data: {
+                ...member,
+                id: `RWD_${ulid()}`,
+                triggerEvent,
+                ruleId: localRule,
+                sourceReference: matchingOrder,
+                points: 7,
+                periodKey: '2026-01',
+                occurredAt: at,
+                grantedAt: new Date(end.getTime() + 1000),
+              },
+            });
+            // Same order key as the member, but different owners of the evidence.
+            for (const [actor, sourceReference, ruleIds] of [
+              [member, matchingOrder, [localRule]],
+              [peer, sharedOrder, [peerRule, localRule]],
+              [foreign, sharedOrder, [foreignRule, hiddenRule]],
+            ] as const) {
+              await asActor(actor, () =>
+                tx.rewardSourceEvaluation.create({
+                  data: {
+                    organizationId: actor.organizationId,
+                    subjectUserId: actor.userId,
+                    triggerEvent,
+                    sourceReference,
+                    ruleIds: [...ruleIds],
+                    eventId: `EVT_${ulid()}`,
+                    origin: 'EVENT',
+                    outcome: 'EVALUATED',
+                    occurredAt: at,
+                    evaluatedAt: at,
+                  },
+                }),
+              );
+            }
             await tx.$executeRaw`
               INSERT INTO reward_purchase_reservation_detail
                 (organization_id, trigger_event, source_reference, rule_id, points, period_key)
               VALUES
+                (${org.a}, ${triggerEvent}, ${matchingOrder}, ${localRule}, 7, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${sharedOrder}, ${peerRule}, 1, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${sharedOrder}, ${localRule}, 1, '2026-01'),
+                (${org.b}, ${triggerEvent}, ${sharedOrder}, ${foreignRule}, 1, '2026-01'),
+                (${org.b}, ${triggerEvent}, ${sharedOrder}, ${hiddenRule}, 1, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${nextRule}, 5, '2026-01')
             `;
@@ -434,7 +482,13 @@ it('counts every purchase grant but each member order once across cursor pages',
                 };
               },
             });
-            const posted = await wire(scoped).rewards.myPurchase(other);
+            const history = wire(scoped).rewards;
+            const filtered = await history.myRewards(1, undefined, triggerEvent, differences);
+            expect(filtered.rewards.map(({ id }) => id)).toEqual([next, other]);
+            expect(filtered.purchaseSummary).toMatchObject({ grossPoints: 18, orderCount: 1 });
+            expect(filtered.nextCursor).toBeUndefined();
+            expect(filtered).not.toHaveProperty('outstandingPurchases');
+            const posted = await history.myPurchase(next);
             expect(posted).toEqual({
               ...complete,
               grants: complete.grants.map((grant) => ({
