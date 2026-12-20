@@ -4,6 +4,7 @@ import {
   prefixedIdSchema,
   userIdSchema,
 } from '@rasta/contracts';
+import { assertRolesAdmitted, RastaError, tryGetContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
@@ -24,6 +25,21 @@ const scopeSchema = z.strictObject({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
 });
 type Scope = z.infer<typeof scopeSchema>;
+
+export const purchaseStatementRequest = scopeSchema.pick({ orderId: true });
+export const purchaseStatementRoles = [
+  'SYSTEM_ADMIN',
+  'UNION_ADMIN',
+  'ORGANIZATION_ADMIN',
+  'FLEET_MANAGER',
+  'OPERATOR',
+  'DRIVER',
+] as const;
+export type PersonalPurchaseStatement = {
+  originalPoints: string;
+  compensationPoints: string;
+  netPoints: string;
+};
 
 const reconciliationPage = scopeSchema.omit({ orderId: true }).extend({
   cursor: scopeSchema.shape.orderId.optional(),
@@ -136,6 +152,46 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
   });
 }
 
+type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulation>;
+
+// Project under the posting service's authority. Every compensation path,
+// including direct fixture deliveries and recovery, passes through this handle.
+// A personal read never acquires the service identity or the reversal handle.
+function trackPosting(
+  seed: PurchaseReversalSimulation,
+  purchase: Purchase,
+): {
+  reversal: Reversal;
+  totals: () => PersonalPurchaseStatement | null;
+} {
+  function project(): PersonalPurchaseStatement | null {
+    const snapshot = seed.statement(purchase);
+    return (
+      snapshot && {
+        originalPoints: snapshot.awardedPoints.toString(),
+        compensationPoints: snapshot.compensationPoints.toString(),
+        netPoints: snapshot.netPoints.toString(),
+      }
+    );
+  }
+  let current = project();
+  async function refresh(delivery: Promise<number | null>): Promise<number | null> {
+    const result = await delivery;
+    if (result !== null) current = project();
+    return result;
+  }
+  return {
+    reversal: Object.freeze<Reversal>({
+      postedGrants: (scope) => seed.postedGrants(scope),
+      statement: (scope) => seed.statement(scope),
+      balance: (scope) => seed.balance(scope),
+      simulate: (scope, id) => refresh(seed.simulate(scope, id)),
+      reconcile: (scope) => refresh(seed.reconcile(scope)),
+    }),
+    totals: () => current && { ...current },
+  };
+}
+
 /** In-memory lifetime of one fixture. Keep each seeded reversal and its
  * read-only evidence source together across handler replacements. */
 export class PurchasePostingFixtureStore {
@@ -153,7 +209,7 @@ export class PurchasePostingFixtureStore {
       rules: Rules;
       posted: boolean;
       position: number | undefined;
-      reversal: PurchaseReversalSimulation | null;
+      posting: ReturnType<typeof trackPosting> | null;
     }
   >();
 
@@ -167,13 +223,26 @@ export class PurchasePostingFixtureStore {
     return order?.posted && order.userId === userId ? order.rules.get(ruleId)?.points : undefined;
   }
 
+  myStatement(orderId: string): PersonalPurchaseStatement | null {
+    const caller = tryGetContext();
+    if (caller?.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
+    assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
+    const { organizationId, userId } = caller;
+    if (!scopeSchema.safeParse({ organizationId, userId, orderId }).success)
+      throw RastaError.forbidden();
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    return order && order.userId === userId ? (order.posting?.totals() ?? null) : null;
+  }
+
   /** All deliveries for a posting share its original compensation state. */
-  reversal(scope: Purchase): PurchaseReversalSimulation | null {
+  reversal(scope: Purchase): Reversal | null {
     const parsed = purchaseSchema.safeParse(scope);
     if (!parsed.success || !canAccessPurchaseReservation(parsed.data.organizationId)) return null;
     const { organizationId, userId, orderId, settlementId } = parsed.data;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-    return order?.userId === userId && order.settlementId === settlementId ? order.reversal : null;
+    return order?.userId === userId && order.settlementId === settlementId
+      ? (order.posting?.reversal ?? null)
+      : null;
   }
 
   /** SYSTEM only. Page through this buyer's postings in insertion order. A null
@@ -197,8 +266,8 @@ export class PurchasePostingFixtureStore {
     const items: ReconciliationResult['items'] = [];
     for (const orderId of batch) {
       const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-      if (order?.userId !== userId || !order.reversal) return null;
-      const compensatedGrants = await order.reversal.reconcile({
+      if (order?.userId !== userId || !order.posting) return null;
+      const compensatedGrants = await order.posting.reversal.reconcile({
         organizationId,
         userId,
         orderId,
@@ -254,9 +323,12 @@ export class PurchasePostingFixtureStore {
 
       // The first read only routes the case. Revalidate it against the frozen
       // purchase and all grants before touching shared compensation state.
-      if (!order.reversal) return null;
+      if (!order.posting) return null;
       const { userId } = order;
-      return order.reversal.simulate({ organizationId, orderId, userId, settlementId }, reversalId);
+      return order.posting.reversal.simulate(
+        { organizationId, orderId, userId, settlementId },
+        reversalId,
+      );
     } catch {
       return null;
     }
@@ -333,7 +405,8 @@ export class PurchasePostingFixtureStore {
       ids.push(orderId);
       this.postedIdsByBuyer.set(buyer, ids);
     }
-    this.orders.set(key, { userId, settlementId, rules, posted, reversal, position });
+    const posting = reversal && trackPosting(reversal, { ...authorized, settlementId });
+    this.orders.set(key, { userId, settlementId, rules, posted, posting, position });
     if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
   }
@@ -359,7 +432,11 @@ export class PurchasePostingSimulation {
     return this.store.postedPoints(scope, ruleId);
   }
 
-  reversal(scope: Purchase): PurchaseReversalSimulation | null {
+  myStatement(orderId: string): PersonalPurchaseStatement | null {
+    return this.store.myStatement(orderId);
+  }
+
+  reversal(scope: Purchase): Reversal | null {
     return this.store.reversal(scope);
   }
 

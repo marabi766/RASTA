@@ -33,6 +33,7 @@ import {
 import { IssuancePostingSimulation } from './issuance-posting-simulation';
 import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
+import { PurchasePostingSimulation } from './purchase-posting-simulation';
 import { recognise } from './recognition';
 import { RecognitionService } from './recognition.service';
 import { RewardController } from './reward.controller';
@@ -72,6 +73,7 @@ async function start(
   raw?: string,
   Service: typeof RewardService = RewardService,
   issuance?: IssuancePostingSimulation,
+  purchase?: PurchasePostingSimulation,
 ) {
   // Probe the controller's fail-closed behavior even if boot validation is bypassed.
   let selection;
@@ -106,7 +108,8 @@ async function start(
               organizationIds: [organizationId],
               organizationRoles: [organizationId + ':' + tenantRole],
             };
-      const userId = issuance || sub === 'buyer' ? 'USR-' + sub.toUpperCase() : 'USR_' + sub;
+      const userId =
+        issuance || purchase || sub === 'buyer' ? 'USR-' + sub.toUpperCase() : 'USR_' + sub;
       return {
         sub,
         rastaUserId: sub === 'no-id' ? undefined : userId,
@@ -244,6 +247,7 @@ async function start(
     controllers: [RewardController],
     providers: [
       ...(issuance ? [{ provide: IssuancePostingSimulation, useValue: issuance }] : []),
+      ...(purchase ? [{ provide: PurchasePostingSimulation, useValue: purchase }] : []),
       { provide: RewardService, useClass: Service },
       ParticipationService,
       RecognitionService,
@@ -275,7 +279,9 @@ async function start(
       },
     ],
   })
-    .useMocker((token) => (token === IssuancePostingSimulation ? undefined : {}))
+    .useMocker((token) =>
+      token === IssuancePostingSimulation || token === PurchasePostingSimulation ? undefined : {},
+    )
     .compile();
   const store = module.get(IdempotencyStore);
   const replay = jest.spyOn(store, 'replayLegacy');
@@ -305,6 +311,156 @@ async function start(
     adminMembership,
   };
 }
+
+describe('POST /v1/rewards/me/purchase/statement', () => {
+  const path = root + '/me/purchase/statement';
+  const enabled = profile('parts', 'rewards');
+  const orderId = 'ORD_00000000000000000000000001';
+  const scope = { organizationId: tenantA, userId: 'USR-BUYER', orderId };
+  const settlementId = `STL_${'1'.repeat(26)}`;
+  const ruleId = `RWR_${'1'.repeat(26)}`;
+  let harness: Awaited<ReturnType<typeof start>>;
+  let simulation: PurchasePostingSimulation;
+  let query: jest.Mock;
+
+  beforeEach(() => {
+    const source = {
+      organizationId: tenantA,
+      triggerEvent: 'ORDER_COMPLETED' as const,
+      sourceReference: orderId,
+    };
+    query = jest.fn();
+    const details = [{ ruleId, points: 5, periodKey: '2026-03' }];
+    simulation = new PurchasePostingSimulation(
+      async () => ({
+        settlementId,
+        decision: { eligible: true, source, userId: scope.userId, candidates: details },
+        evaluation: {
+          ...source,
+          origin: 'EVENT',
+          outcome: 'EVALUATED',
+          subjectUserId: scope.userId,
+          ruleIds: [ruleId],
+        },
+        details,
+      }),
+      (purchase) => ({ ...purchase, status: 'SETTLED', cases: [], fullyReversed: false }),
+      { $queryRaw: query },
+    );
+  });
+  afterEach(async () => {
+    await harness.app.close();
+  });
+
+  it('only discloses fixture totals to the buyer and gives peers and foreign tenants the same miss', async () => {
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-purchase',
+    });
+    expect(await runWithContext(principal, () => simulation.simulate(scope))).toBe(5);
+    await harness
+      .api('buyer')
+      .post(path)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+      });
+    expect(query).not.toHaveBeenCalled();
+    await runWithContext(principal, async () => {
+      const purchase = { ...scope, settlementId };
+      const grants = simulation.reversal(purchase)?.postedGrants(purchase);
+      if (!grants) throw new Error('Expected seeded grants');
+      const reversalId = `SRV_${'2'.repeat(26)}`;
+      const target = { reversalId, orderId, settlementId, status: 'APPLIED' };
+      const evidence = {
+        status: 'REVERSED',
+        cases: ['APPLIED'],
+        fullyReversed: true,
+        grants: grants.map((grant) => ({ ...grant, userId: scope.userId })),
+        evaluation: { userId: scope.userId, rules: [{ ruleId, reservedPoints: 5 }] },
+      };
+      for (const added of [1, 0]) {
+        query
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([evidence]);
+        expect(await simulation.compensate(tenantA, reversalId)).toBe(added);
+      }
+    });
+    query.mockClear();
+    await harness
+      .api('buyer')
+      .post(path)
+      .send({ orderId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+      });
+    const missing = { source: 'FIXTURE', statement: null };
+    for (const actor of [
+      'peer',
+      'other',
+      'admin',
+      'operator',
+      'manager',
+      'orgAdmin',
+      'unionAdmin',
+    ]) {
+      await harness
+        .api(actor)
+        .post(path)
+        .send({ orderId })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, missing);
+    }
+    await harness
+      .api('buyer')
+      .post(path)
+      .send({ orderId: 'ORD_00000000000000000000000002' })
+      .expect(200, missing);
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('denies access without an explicit fixture', async () => {
+    harness = await start(enabled);
+    await harness.api('buyer').post(path).send({ orderId }).expect(403);
+  });
+
+  it.each(['parts', 'rewards'])('denies access with only %s enabled', async (selected) => {
+    const read = jest.spyOn(simulation, 'myStatement');
+    harness = await start(profile(selected), RewardService, undefined, simulation);
+    await harness.api('buyer').post(path).send({ orderId }).expect(403);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('rejects unauthorized readers and client-supplied scope before any lookup', async () => {
+    const read = jest.spyOn(simulation, 'myStatement');
+    harness = await start(enabled, RewardService, undefined, simulation);
+    await request(harness.app.getHttpServer()).post(path).send({ orderId }).expect(401);
+    for (const actor of ['no-id', 'supplier', 'auditor']) {
+      await harness.api(actor).post(path).send({ orderId }).expect(403);
+    }
+    const buyer = harness.api('buyer');
+    for (const body of [
+      {},
+      { orderId: 'bad' },
+      scope,
+      { orderId, userId: scope.userId },
+      { orderId, organizationId: tenantB },
+      { orderId, settlementId: 'test' },
+    ]) {
+      await buyer.post(path).send(body).expect(400);
+    }
+    await buyer.post(path).query({ userId: scope.userId }).send({ orderId }).expect(400);
+    expect(read).not.toHaveBeenCalled();
+  });
+});
 
 describe('GET /v1/rewards/me/issuance', () => {
   const path = root + '/me/issuance';

@@ -32,6 +32,12 @@ import {
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
+import {
+  type PersonalPurchaseStatement,
+  PurchasePostingSimulation,
+  purchaseStatementRequest,
+  purchaseStatementRoles,
+} from './purchase-posting-simulation';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { purchaseReversalStatuses } from './purchase-reversal';
 import { RULE_ENDPOINT } from './rule-reservation';
@@ -89,6 +95,7 @@ import {
 } from './dto';
 
 const issuanceQuery = z.strictObject({});
+const purchaseStatementQuery = z.strictObject({});
 const purchaseReversalsQuery = z.strictObject({});
 interface IssuanceView {
   source: 'FIXTURE';
@@ -154,6 +161,9 @@ export class RewardController {
     @Optional()
     @Inject(IssuancePostingSimulation)
     private readonly issuance?: IssuancePostingSimulation,
+    @Optional()
+    @Inject(PurchasePostingSimulation)
+    private readonly purchaseFixture?: PurchasePostingSimulation,
   ) {
     this.replays = new RuleReplay(prisma);
   }
@@ -340,6 +350,59 @@ export class RewardController {
       rewards: result.rewards.map(toRewardView),
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     };
+  }
+
+  @Post('me/purchase/statement')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated purchase points for one order',
+    description:
+      'Read only. Requires parts, rewards and an explicitly supplied fixture. Points are decimal strings, with signed offsets and no spendable credit. Returns null for the statement unless the caller owns a posting with seeded grants for reversal tracking.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['orderId'],
+      properties: { orderId: { type: 'string', description: 'Order ID (ORD_…)' } },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'statement'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        statement: {
+          type: 'object',
+          nullable: true,
+          additionalProperties: false,
+          required: ['originalPoints', 'compensationPoints', 'netPoints'],
+          properties: {
+            originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
+            compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
+            netPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
+          },
+        },
+      },
+    },
+  })
+  myPurchaseStatement(
+    @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
+    @Query(zodPipe(purchaseStatementQuery)) _query: z.infer<typeof purchaseStatementQuery>,
+  ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
+    this.assertAccess();
+    if (
+      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts') ||
+      !(this.purchaseFixture instanceof PurchasePostingSimulation)
+    )
+      throw RastaError.forbidden();
+    return { source: 'FIXTURE', statement: this.purchaseFixture.myStatement(body.orderId) };
   }
 
   @Post('me/purchase/lookup')
