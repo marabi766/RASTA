@@ -855,9 +855,11 @@ function OfferTerms({
 }
 
 type SavedReceipt = Extract<InsuranceReviewState, { kind: 'SIMULATED' }>;
+type ReceiptPair = [string, string];
 type ReceiptLookup =
   | { kind: 'SINGLE'; reference: string; result: LocalState }
-  | { kind: 'PAIR'; references: [string, string]; receipts: [SavedReceipt, SavedReceipt] };
+  | { kind: 'PAIR_RETRY'; references: ReceiptPair }
+  | { kind: 'PAIR'; references: ReceiptPair; receipts: [SavedReceipt, SavedReceipt] };
 
 function SavedReceiptComparison({
   pair,
@@ -989,18 +991,27 @@ function ReceiptHistory({
   const [lookup, check, pending] = useActionState(
     async (
       _previous: unknown,
-      selection: [string, string?] | null,
+      selection: [string] | ReceiptPair | null,
     ): Promise<ReceiptLookup | null> => {
       const isActive = (): boolean => active.current;
       if (!selection || !isActive()) return null;
-      const [reference, other] = selection;
-      if (other === reference) return null;
-      // Recheck both sides. A previously displayed receipt may have expired or lost access.
+      const [reference] = selection;
+      if (selection.length === 1) {
+        const result = await reopenReceipt(review, slot, reference, isActive);
+        return { kind: 'SINGLE', reference, result };
+      }
+      const other = selection[1];
+      const saved = receiptReferences(receiptSnapshot(slot));
+      if (other === reference || !selection.every((ref) => saved.includes(ref))) return null;
+      // Only the references survive a transient failure. Never reuse either side's terms.
+      const retry = { kind: 'PAIR_RETRY', references: selection } as const;
       const result = await reopenReceipt(review, slot, reference, isActive);
-      if (!other || result.kind !== 'SIMULATED') return { kind: 'SINGLE', reference, result };
+      if (result.kind === 'RECEIPT_RETRY') return retry;
+      if (result.kind !== 'SIMULATED') return { kind: 'SINGLE', reference, result };
       const second = await reopenReceipt(review, slot, other, isActive);
+      if (second.kind === 'RECEIPT_RETRY') return retry;
       if (second.kind !== 'SIMULATED') return { kind: 'SINGLE', reference: other, result: second };
-      return { kind: 'PAIR', references: [reference, other], receipts: [result, second] };
+      return { kind: 'PAIR', references: selection, receipts: [result, second] };
     },
     null,
   );
@@ -1009,9 +1020,10 @@ function ReceiptHistory({
     single?.result.kind === 'SIMULATED' && references.includes(single.reference)
       ? single.reference
       : null;
-  const pair =
+  const comparison =
     !pending &&
-    lookup?.kind === 'PAIR' &&
+    lookup &&
+    lookup.kind !== 'SINGLE' &&
     lookup.references.every((ref) => references.includes(ref))
       ? lookup
       : null;
@@ -1021,10 +1033,26 @@ function ReceiptHistory({
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
-      {pair && (
+      {comparison?.kind === 'PAIR_RETRY' && (
+        <>
+          <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => startTransition(() => check(comparison.references))}
+          >
+            تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ{' '}
+            {comparison.references
+              .map((ref) => toPersianDigits(String(references.indexOf(ref) + 1)))
+              .join(' و ')}
+            {policyLabel}
+          </Button>
+        </>
+      )}
+      {comparison?.kind === 'PAIR' && (
         <>
           <SavedReceiptComparison
-            pair={pair}
+            pair={comparison}
             references={references}
             samples={samples}
             renewal={renewal}
@@ -1035,7 +1063,7 @@ function ReceiptHistory({
         </>
       )}
       {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
-      {references.length > 1 && !opened && !pending && !pair && (
+      {references.length > 1 && !opened && !pending && !comparison && (
         <p>برای مقایسه، ابتدا یکی از رسیدها را باز کنید.</p>
       )}
       {references.map((reference, index) => {
