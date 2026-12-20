@@ -275,6 +275,46 @@ describe('recorded times on the buyer’s order', () => {
     }
   });
 
+  it.each([dispatched.id, 'ORD_2'])('passes displayed order %s to the buyer receipt form', (id) => {
+    const order: OrderDetail = { ...dispatched, id, availableActions: ['CONFIRM_RECEIPT'] };
+    const page = OrderDetailScreen({
+      result: ok(order),
+      isBuyer: true,
+      csrfToken: CSRF,
+      mintSubmissionId: mint,
+      demoMode: 'SIMULATED',
+    });
+    render(page);
+    const displayed = summary().getByText(id);
+    expect(displayed).toBeVisible();
+    expect(screen.getByRole('form', { name: 'تأیید دریافت' })).toBeVisible();
+
+    // useActionState always returns the same URL here. Check the orderId passed
+    // to the command form before that stub can hide a misdirected receipt.
+    type Form = React.ReactElement<{ command?: string; orderId?: string }>;
+    type Actions = {
+      props: unknown;
+      type: (props: unknown) => React.ReactElement<{ children: (Form | Form[] | null)[] }>;
+    };
+    type Section = React.ReactElement<{ headingId?: string; children: Actions }>;
+    const { children } = page.props as { children: (Section | null)[] };
+    const next = children.find((section) => section?.props.headingId === 'order-next');
+    if (!next) throw new Error('Missing order actions');
+    const actions = next.props.children;
+    const commands = actions.type(actions.props);
+    const targets = commands.props.children
+      .flat()
+      .flatMap((child) =>
+        child?.props.command === 'CONFIRM_RECEIPT' ? [child.props.orderId] : [],
+      );
+    expect(targets).toEqual([displayed.textContent]);
+    const [target] = targets;
+    expect(target).not.toBe(order.trackingReference);
+    for (const line of order.lines) {
+      expect([line.id, line.productId, line.offerId]).not.toContain(target);
+    }
+  });
+
   it('keeps tracking, receipt and completion distinct as the same order progresses', () => {
     const { rerender } = renderDetail(dispatched, true);
     const dispatch = '۱۴۰۵/۰۶/۳۰ ۱۱:۳۰';
