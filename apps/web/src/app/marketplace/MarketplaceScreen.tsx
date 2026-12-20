@@ -217,8 +217,16 @@ function ProductRows({
       return a.minimum < b.minimum ? -direction : direction;
     });
   }
+  const matchingProducts = quantity === undefined ? 0 : rows.filter(({ terms }) => terms).length;
   return (
     <TableScroll label="فهرست کالا و خدمت">
+      {quantity !== undefined ? (
+        <p dir="rtl" className="mb-2 text-start text-sm text-content-muted">
+          برای تعداد درخواستی در همین صفحه، {toPersianDigits(String(matchingProducts))} محصول با
+          پیشنهاد منطبق و {toPersianDigits(String(rows.length - matchingProducts))} محصول بدون
+          پیشنهاد منطبق نمایش داده می‌شود.
+        </p>
+      ) : null}
       <table className="w-full border-collapse text-sm">
         <caption className="sr-only">فهرست کالا و خدمت</caption>
         <thead>

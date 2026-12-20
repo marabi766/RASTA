@@ -170,6 +170,48 @@ describe('ranked marketplace results', () => {
     );
   });
 
+  it('counts matches, insufficient offers, and missing offers in the visible rows', async () => {
+    const insufficient = rankedProduct(2);
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: {
+        items: [
+          PRODUCT,
+          { ...insufficient, offers: [{ ...insufficient.offers[0], availableQuantity: 14 }] },
+          { ...rankedProduct(3), offers: [] },
+        ],
+      },
+      correlationId: 'mixed-quantity',
+    });
+
+    render(await results(boundQuery(buyer, { quantity: '۱۵' })));
+
+    expect(
+      screen.getByText(/در همین صفحه، ۱ محصول با پیشنهاد منطبق و ۲ محصول بدون پیشنهاد منطبق/),
+    ).toHaveAttribute('dir', 'rtl');
+  });
+
+  it('counts only the returned window of a filtered quantity search', async () => {
+    render(await results(boundQuery(buyer, { ...filters, quantity: '۱۶' })));
+
+    expect(screen.getAllByRole('link')).toHaveLength(25);
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    expect(
+      screen.getByText(/در همین صفحه، ۰ محصول با پیشنهاد منطبق و ۲۵ محصول بدون پیشنهاد منطبق/),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps a filtered empty quantity search distinct from rows without matches', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: [] },
+      correlationId: 'empty-quantity',
+    });
+
+    render(await results(boundQuery(buyer, { ...filters, quantity: '۱۵' })));
+
+    expect(screen.getByText('چیزی با این جست‌وجو پیدا نشد')).toBeInTheDocument();
+    expect(screen.queryByText(/محصول بدون پیشنهاد منطبق/)).toBeNull();
+  });
+
   it.each(['0', '1.2', '۱۰۰۰۰۰۱', ['1', '2']].map((quantity) => ({ quantity })))(
     'withholds prices for invalid or ambiguous quantity $quantity',
     async ({ quantity }) => {
