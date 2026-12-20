@@ -37,6 +37,7 @@ interface Period {
 interface Award {
   readonly bucket: string;
   readonly beneficiaryUserId: string;
+  readonly position: number;
   readonly frozenPoints: number;
   readonly kind: Extract<Preview, { eligible: true }>['kind'];
   readonly issuedAtMs: number;
@@ -44,6 +45,25 @@ interface Award {
 }
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
+const reconciliationPage = historyScope.extend({
+  limit: z.number().int().min(1).max(100).prefault(25),
+  cursor: issuanceReversalScope.shape.issuanceId.optional(),
+});
+
+type ReconciliationItem = { issuanceId: string } & Awaited<
+  ReturnType<IssuanceReversalSimulation['simulate']>
+>;
+interface ReconciliationResult {
+  readonly items: readonly ReconciliationItem[];
+  readonly nextCursor?: string;
+}
+
+function beneficiaryKey({
+  organizationId,
+  beneficiaryUserId,
+}: z.infer<typeof historyScope>): string {
+  return JSON.stringify([organizationId, beneficiaryUserId]);
+}
 
 export interface IssuanceHistoryEntry {
   readonly issuanceId: string;
@@ -67,6 +87,7 @@ const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
  * so a replacement handler cannot switch their evidence source (ADR-061). */
 export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
+  private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
   private readonly revokedBeforeAward = new Set<string>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
@@ -89,6 +110,41 @@ export class IssuancePostingFixtureStore {
       .get(scope.organizationId)
       ?.get(scope.issuanceId)?.reversal;
     return reversal?.balance(scope) ? reversal : null;
+  }
+
+  /** One owner-backed REVOKE attempt per award. ISSUED and invalid evidence both
+   * refuse reversal. Retry the same page after an outage, including any successes. */
+  async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
+    const page = reconciliationPage.safeParse(input).data;
+    if (!page || !this.canAccess(page.organizationId) || !(asOf instanceof Date)) return null;
+    const cutoff = new Date(asOf.getTime());
+    if (!Number.isFinite(cutoff.getTime())) return null;
+
+    const { organizationId, beneficiaryUserId, cursor, limit } = page;
+    const awards = this.awardsByOrganization.get(organizationId);
+    const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(page)) ?? [];
+    let start = 0;
+    if (cursor !== undefined) {
+      const previous = awards?.get(cursor);
+      if (previous?.beneficiaryUserId !== beneficiaryUserId) return null;
+      start = previous.position + 1;
+    }
+
+    // Snapshot the bounded range before the first await. Concurrent postings
+    // cannot extend this pass, and concurrent retries share each stored reversal.
+    const batch = ids.slice(start, start + limit);
+    const hasMore = start + batch.length < ids.length;
+    const items: ReconciliationItem[] = [];
+    for (const issuanceId of batch) {
+      const scope = { organizationId, beneficiaryUserId, issuanceId };
+      const reversal = this.reversal(scope);
+      if (!reversal) return null;
+      const result = await reversal.simulate({ ...scope, action: 'REVOKE' }, cutoff);
+      if (!this.canAccess(organizationId)) return null;
+      items.push({ issuanceId, ...result });
+    }
+    const last = batch.at(-1);
+    return hasMore && last ? { items, nextCursor: last } : { items };
   }
 
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
@@ -213,7 +269,19 @@ export class IssuancePostingFixtureStore {
     if (!reversal) return conflict;
     this.ruleTerms.set(ruleKey, signature);
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
-    awards.set(issuanceId, { bucket, beneficiaryUserId, frozenPoints, kind, issuedAtMs, reversal });
+    const key = beneficiaryKey(scope);
+    const ids = this.issuanceIdsByBeneficiary.get(key) ?? [];
+    awards.set(issuanceId, {
+      bucket,
+      beneficiaryUserId,
+      position: ids.length,
+      frozenPoints,
+      kind,
+      issuedAtMs,
+      reversal,
+    });
+    ids.push(issuanceId);
+    this.issuanceIdsByBeneficiary.set(key, ids);
     this.awardsByOrganization.set(organizationId, awards);
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
   }
@@ -233,6 +301,10 @@ export class IssuancePostingSimulation {
 
   reversal(input: unknown): IssuanceReversalSimulation | null {
     return this.store.reversal(input);
+  }
+
+  reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
+    return this.store.reconcile(input, asOf);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
