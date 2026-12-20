@@ -15,6 +15,7 @@ const PAGE_SIZE = 10;
 const CURSOR_PURPOSE = 'wallet-refund-escalations';
 const LINK_TTL_SECONDS = 15 * 60;
 const SELECTION_PURPOSE = 'wallet-refund-detail';
+const reviewFlag = z.enum(['true', 'false']).optional();
 const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const TASK_PREFIX = 'PRT_';
@@ -177,15 +178,22 @@ export async function fetchRefundQueue(
   if (!mayReadRefundQueue(session)) return { kind: 'FORBIDDEN' };
   if (page.kind === 'rejected') return { kind: 'STALE' };
 
+  const flag = reviewFlag.safeParse(page.params.awaitingReview);
+  if (!flag.success) return { kind: 'STALE' };
+  const awaitingReview = flag.data === 'true';
+  // Keep existing full-queue links valid. A task may belong to both queues.
+  const scope = awaitingReview ? ':awaitingReview' : '';
+  const cursorPurpose = CURSOR_PURPOSE + scope;
   const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
+  if (awaitingReview) query.set('awaitingReview', 'true');
   const seen = new Set<string>();
   if (page.params.cursor !== undefined) {
-    const payload = verifyPayload(session, CURSOR_PURPOSE, page.params.cursor, cursorPayload);
+    const payload = verifyPayload(session, cursorPurpose, page.params.cursor, cursorPayload);
     if (!payload) return { kind: 'STALE' };
     query.set('cursor', payload.cursor);
     seen.add(payload.cursor);
   }
-  const purpose = `${SELECTION_PURPOSE}:${query.get('cursor') ?? ''}`;
+  const purpose = `${SELECTION_PURPOSE}${scope}:${query.get('cursor') ?? ''}`;
   const selection = verifyPayload(session, purpose, page.params.selection, selectionPayload);
   if (page.params.selection !== undefined && !selection) return { kind: 'STALE' };
 
@@ -217,6 +225,12 @@ export async function fetchRefundQueue(
       const result = await readDetail(session, selected);
       if (result.kind !== 'OK') return result;
       detail = result.detail;
+      // Rejection can leave the task ESCALATED between the list and detail reads.
+      if (awaitingReview) {
+        const proposals = detail.proposals.filter((entry) => entry.status === 'PENDING_APPROVAL');
+        if (!proposals.length) return { kind: 'STALE' };
+        detail = { ...detail, proposals };
+      }
     }
     return {
       kind: 'OK',
@@ -230,7 +244,7 @@ export async function fetchRefundQueue(
         selection: signPayload(session, purpose, { snapshot: snapshot(row) }, LINK_TTL_SECONDS),
       })),
       nextCursor: nextCursor
-        ? signPayload(session, CURSOR_PURPOSE, { cursor: nextCursor }, LINK_TTL_SECONDS)
+        ? signPayload(session, cursorPurpose, { cursor: nextCursor }, LINK_TTL_SECONDS)
         : null,
     };
   } catch (error) {

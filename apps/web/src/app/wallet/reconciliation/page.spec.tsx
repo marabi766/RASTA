@@ -28,6 +28,15 @@ const items = Array.from({ length: 10 }, (_, index) => ({
   escalatedAt,
 }));
 const first = { items, hasMore: true, nextCursor: items.at(-1)?.id };
+const newerPage = {
+  ...first,
+  items: items.map((item, index) => ({
+    ...item,
+    id: 'PRT_PAY-FIRST-' + index,
+    paymentIntentId: 'PAY-FIRST-' + index,
+  })),
+  nextCursor: 'PRT_PAY-FIRST-9',
+};
 const empty = { items: [], hasMore: false, nextCursor: null };
 const proposedAt = '2026-10-10T10:00:00.000Z';
 const decidedAt = '2026-10-10T10:15:00.000Z';
@@ -106,6 +115,7 @@ const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 let actor: WebSession;
 let requests: { url: URL; init: RequestInit; session: WebSession }[];
 let response: unknown;
+let reviewResponse: unknown;
 let status: number;
 let disclosure: unknown;
 let detailResponse: unknown;
@@ -116,6 +126,7 @@ beforeEach(() => {
   actor = session();
   requests = [];
   response = first;
+  reviewResponse = first;
   status = 200;
   disclosure = { simulated: true };
   detailResponse = detail();
@@ -126,7 +137,10 @@ beforeEach(() => {
     requests.push({ url, init, session: actor });
     if (url.pathname === DISCLOSURE) return Response.json(disclosure);
     if (url.pathname !== QUEUE) return Response.json(detailResponse, { status: detailStatus });
-    return Response.json(response, { status });
+    return Response.json(
+      url.searchParams.get('awaitingReview') === 'true' ? reviewResponse : response,
+      { status },
+    );
   };
 });
 
@@ -157,7 +171,10 @@ async function render(params: Record<string, string | string[]> = {}): Promise<s
   return html;
 }
 
-function selected(html: string, index = 0): { ctx: string; selection: string; cursor?: string } {
+function selected(
+  html: string,
+  index = 0,
+): { ctx: string; selection: string; cursor?: string; awaitingReview?: string } {
   const href = [...html.matchAll(/href="([^"]*selection=[^"]+)"/g)][index]?.[1];
   if (!href) throw new Error('Missing detail link');
   const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
@@ -169,17 +186,42 @@ function selected(html: string, index = 0): { ctx: string; selection: string; cu
   expect(Buffer.from(selection.split('.')[0]!, 'base64url').toString()).not.toMatch(
     /PAY-|PRT_|private-/,
   );
-  const cursor = url.searchParams.get('cursor');
-  return cursor ? { ctx, selection, cursor } : { ctx, selection };
+  return { ...Object.fromEntries(url.searchParams), ctx, selection };
 }
 
-function paging(html: string): { ctx: string; cursor: string } {
+function formParams(html: string, label: string): { ctx: string; awaitingReview?: string } {
+  const form = html.match(/<form\b[^>]*>.*?<\/form>/gs)?.find((entry) => entry.includes(label));
+  if (!form) throw new Error('Missing queue form');
+  const params = Object.fromEntries(
+    Array.from(
+      form.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]+)"/g),
+      (match) => [match[1]!, match[2]!] as const,
+    ),
+  );
+  expect(params.ctx).toBe(pageContext(actor));
+  expect(params.selection).toBeUndefined();
+  expect(params.cursor).toBeUndefined();
+  return { ...params, ctx: params.ctx! };
+}
+
+function switchScope(
+  html: string,
+  awaitingReview: boolean,
+): { ctx: string; awaitingReview: string } {
+  const params = formParams(html, 'فیلتر صف بازپرداخت‌ها');
+  expect(params).toEqual({ ctx: pageContext(actor) });
+  const control = html
+    .match(/<button [^>]*name="awaitingReview"[^>]*>/g)
+    ?.find((button) => button.includes(`value="${awaitingReview}"`));
+  expect(control).toContain('aria-pressed="false"');
+  return { ...params, awaitingReview: String(awaitingReview) };
+}
+
+function paging(html: string): { ctx: string; cursor: string; awaitingReview?: string } {
   const control = /<button [^>]*name="cursor"[^>]*>/.exec(html)?.[0];
   const cursor = control && /value="([^"]+)"/.exec(control)?.[1];
   if (!cursor) throw new Error('Missing next page control');
-  const ctx = pageContext(actor);
-  expect(html).toContain(`name="ctx" value="${ctx}"`);
-  return { ctx, cursor };
+  return { ...formParams(html, 'صفحهٔ بعد'), cursor };
 }
 
 it('reads both refund kinds and advances using only the signed task boundary', async () => {
@@ -202,6 +244,96 @@ it('reads both refund kinds and advances using only the signed task boundary', a
   expect(requests.filter(({ url }) => url.pathname === QUEUE).map(({ url }) => url.search)).toEqual(
     ['?limit=10', '?limit=10&cursor=' + first.nextCursor],
   );
+});
+
+it('uses API membership for mixed queues and drops a rejected review on refresh', async () => {
+  const all = await render();
+  expect(all).toContain('PAY-A-1');
+  reviewResponse = { ...empty, items: [items[0], items[2]] };
+  const filtered = await render(switchScope(all, true));
+  expect(filtered).toContain('PAY-A-0');
+  expect(filtered).toContain('PAY-A-2');
+  expect(filtered).not.toContain('PAY-A-1');
+  expect(requests.at(-2)?.url.search).toBe('?limit=10&awaitingReview=true');
+  const params = selected(filtered);
+  expect(params.awaitingReview).toBe('true');
+  detailResponse = {
+    ...detail(),
+    resolutions: [
+      { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
+      rejected,
+    ],
+  };
+  const open = await render(params);
+  expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  expect(open).not.toContain('پیشنهاد رد شده');
+
+  detailResponse = { ...detail(), resolutions: [rejected] };
+  const stale = await render(params);
+  expect(stale).toContain('دیگر معتبر نیست');
+  expect(stale).not.toMatch(/PAY-A|پیشنهاد رد شده/);
+  reviewResponse = { ...empty, items: [items[2]] };
+  const count = requests.length;
+  expect(await render(params)).toContain('دیگر معتبر نیست');
+  expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([QUEUE]);
+  const fresh = await render(formParams(stale, 'تازه‌سازی از ابتدای صف'));
+  expect(fresh).toContain('PAY-A-2');
+  expect(fresh).not.toMatch(/PAY-A-0|PAY-A-1/);
+  const restored = await render(switchScope(fresh, false));
+  expect(restored).toContain('PAY-A-0');
+  expect(await render(selected(restored))).toContain('پیشنهاد رد شده');
+});
+
+it('keeps the review filter across pages, detail and restart after rejection of the boundary', async () => {
+  reviewResponse = newerPage;
+  const next = paging(await render(switchScope(await render(), true)));
+  expect(next.awaitingReview).toBe('true');
+  reviewResponse = { ...empty, items: [items[0]] };
+  const params = selected(await render(next));
+  expect(params).toMatchObject(next);
+  const open = await render(params);
+  expect(requests.at(-3)?.url.search).toBe(
+    '?limit=10&awaitingReview=true&cursor=' + newerPage.nextCursor,
+  );
+  expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  expect(await render(switchScope(open, false))).not.toContain('سابقهٔ پیشنهادها');
+  expect(requests.at(-2)?.url.search).toBe('?limit=10');
+  status = 400;
+  const stale = await render(next);
+  expect(stale).toContain('دیگر معتبر نیست');
+  expect(stale).not.toMatch(/PAY-A|name="cursor"/);
+  status = 200;
+  reviewResponse = empty;
+  const fresh = await render(formParams(stale, 'تازه‌سازی از ابتدای صف'));
+  expect(fresh).toContain('در این صفحه پیشنهادی در انتظار تأیید نیست');
+  expect(requests.at(-2)?.url.search).toBe('?limit=10&awaitingReview=true');
+});
+
+it('rejects invalid flags and cross-scope or cross-tenant links before reading', async () => {
+  const all = await render();
+  const filtered = await render(switchScope(all, true));
+  const count = requests.length;
+  for (const awaitingReview of ['', '1', 'TRUE', ['true', 'false']]) {
+    expect(await render({ ctx: pageContext(actor), awaitingReview })).toContain('دیگر معتبر نیست');
+  }
+  for (const link of [paging(all), selected(all)]) {
+    expect(await render({ ...link, awaitingReview: 'true' })).toContain('دیگر معتبر نیست');
+  }
+  const links = [paging(filtered), selected(filtered)];
+  for (const link of links) {
+    expect(await render({ ...link, awaitingReview: 'false' })).toContain('دیگر معتبر نیست');
+  }
+  actor = session('ORG-B');
+  for (const link of links) {
+    for (const ctx of [link.ctx, pageContext(actor)]) {
+      const stale = await render({ ...link, ctx });
+      expect(stale).toContain('دیگر معتبر نیست');
+      expect(stale).not.toMatch(/PAY-A|name="cursor"/);
+      if (ctx === link.ctx)
+        expect(formParams(stale, 'تازه‌سازی از ابتدای صف')).toEqual({ ctx: pageContext(actor) });
+    }
+  }
+  expect(requests).toHaveLength(count);
 });
 
 it('offers a clean restart when a requeued boundary disappears and refreshes current membership', async () => {
@@ -336,15 +468,7 @@ it('rereads the credited refund and its current proposals on every open', async 
 
 it('opens an uncredited refund on its own page for a system resolver', async () => {
   actor = session('ORG-A', ['SYSTEM_ADMIN']);
-  response = {
-    ...first,
-    items: items.map((item, index) => ({
-      ...item,
-      id: 'PRT_PAY-FIRST-' + index,
-      paymentIntentId: 'PAY-FIRST-' + index,
-    })),
-    nextCursor: 'PRT_PAY-FIRST-9',
-  };
+  response = newerPage;
   const next = paging(await render());
   response = { ...empty, items: items.slice(0, 2) };
   const params = selected(await render(next), 1);
