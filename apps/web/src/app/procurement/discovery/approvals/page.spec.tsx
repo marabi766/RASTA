@@ -944,12 +944,13 @@ describe('explicit next match', () => {
     expect(await render(detail)).toContain(formatMoney(terms.amountMinor));
   });
 
-  it('bounds each click, retries the failed position and distinguishes exhaustion', async () => {
+  it('limits each click to three pages, retries the failed position and distinguishes exhaustion', async () => {
     const href = inbox + new URLSearchParams(await firstPage());
+    gateway.mockClear();
     for (const buyer of ['ORG-C', 'ORG-D', 'ORG-E']) queuePage(buyer);
     const more = await submitNextMatch(search(href));
     expect(more.kind).toBe('MORE');
-    expect(gateway).toHaveBeenCalledTimes(4);
+    expect(gateway).toHaveBeenCalledTimes(3);
     if (more.kind !== 'MORE') throw new Error('missing continuation');
     queuePage('ORG-F');
     gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
@@ -958,9 +959,35 @@ describe('explicit next match', () => {
     if (retry.kind !== 'UNAVAILABLE') throw new Error('missing retry');
     gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
     expect(await submitNextMatch(search(retry.nextHref))).toEqual({ kind: 'END' });
-    expect(gateway).toHaveBeenCalledTimes(7);
-    expect(String(gateway.mock.calls[5][0])).toContain('organizationId=ORG-F');
-    expect(String(gateway.mock.calls[6][0])).toBe(String(gateway.mock.calls[5][0]));
+    expect(gateway).toHaveBeenCalledTimes(6);
+    expect(String(gateway.mock.calls[4][0])).toContain('organizationId=ORG-F');
+    expect(String(gateway.mock.calls[5][0])).toBe(String(gateway.mock.calls[4][0]));
+  });
+
+  it('rejects repeated valid parameters and stale scope without reading the gateway', async () => {
+    const params = await firstPage();
+    gateway.mockClear();
+    for (const name of ['cursor', 'ctx']) {
+      const repeated = new URLSearchParams(params);
+      repeated.append(name, params[name]!);
+      expect(await submitNextMatch(search(inbox + repeated))).toEqual({ kind: 'EXPIRED' });
+    }
+
+    const switched = actor('ORG-B');
+    const retagged = inbox + new URLSearchParams({ ...params, ctx: pageContext(switched) });
+    expect(await submitNextMatch(search(retagged))).toEqual({ kind: 'EXPIRED' });
+    session.mockResolvedValue(switched);
+    expect(await submitNextMatch(search(retagged))).toEqual({ kind: 'EXPIRED' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects an off-path or oversized continuation before dispatch', async () => {
+    const query = new URLSearchParams(await firstPage());
+    gateway.mockClear();
+    for (const href of ['/other?' + query, inbox + query + 'x'.repeat(2048)]) {
+      expect(await submitNextMatch(search(href))).toEqual({ kind: 'INVALID' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
   });
 
   it('rejects an expired position even after the session is refreshed', async () => {
