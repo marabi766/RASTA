@@ -8,6 +8,7 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
 import { tenantCredential } from './session-organization';
+import { fetchTransaction } from './transactions';
 import type { ReadResult, Wallet } from './wallet';
 
 const PAGE_SIZE = 10;
@@ -84,6 +85,7 @@ const intent = z
       ...row,
       capturedAt,
       refundedAt,
+      transactionId,
       progress: status === 'CAPTURED' && marker.success ? marker.data : status,
     };
   });
@@ -91,7 +93,10 @@ const intent = z
 type Payment = z.infer<typeof intent>;
 type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
 export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
-export type PaymentDetail = PaymentRow & Pick<Payment, 'capturedAt' | 'refundedAt'>;
+export type PaymentDetail = PaymentRow &
+  Pick<Payment, 'capturedAt' | 'refundedAt'> & {
+    readonly originalCredit: 'POSTED' | 'UNVERIFIED' | null;
+  };
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
   readonly cursor?: string;
@@ -114,6 +119,39 @@ function belongsTo(row: Payment, wallet: PaymentWallet): boolean {
 
 function displayRow({ id, createdAt, amountMinor, progress }: Payment): PaymentRow {
   return { id, createdAt, amountMinor, progress };
+}
+
+function sameInstant(left: string, right: string): boolean {
+  return !precedes(left, right) && !precedes(right, left);
+}
+
+// ADR-064: a refund reverses the journal. The original top-up remains SETTLED.
+// Even a platform reader must prove the credit belongs to this wallet's tenant.
+async function originalCredit(
+  session: WebSession,
+  payment: Payment,
+): Promise<PaymentDetail['originalCredit']> {
+  const { transactionId, capturedAt } = payment;
+  if (!transactionId || !capturedAt) return null;
+  const result = await fetchTransaction(session, transactionId);
+  if (result.kind !== 'OK') return 'UNVERIFIED';
+  const tx = result.data;
+  return tx.organizationId === payment.organizationId &&
+    tx.counterpartyOrganizationId === null &&
+    tx.transactionType === 'WALLET_TOP_UP' &&
+    tx.businessLine === null &&
+    tx.sourceType === 'PAYMENT_INTENT' &&
+    tx.sourceReference === payment.id &&
+    tx.status === 'SETTLED' &&
+    tx.currency === payment.currency &&
+    tx.grossAmountMinor === payment.amountMinor &&
+    tx.netAmountMinor === payment.amountMinor &&
+    tx.commissionAmountMinor === '0' &&
+    tx.settledAt !== null &&
+    sameInstant(tx.settledAt, capturedAt) &&
+    sameInstant(tx.occurredAt, capturedAt)
+    ? 'POSTED'
+    : 'UNVERIFIED';
 }
 
 function readFailure(error: unknown): ReadResult<never> {
@@ -152,7 +190,15 @@ export async function fetchPaymentIntent(
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const { capturedAt, refundedAt } = parsed.data;
-    return { kind: 'OK', data: { ...displayRow(parsed.data), capturedAt, refundedAt } };
+    return {
+      kind: 'OK',
+      data: {
+        ...displayRow(parsed.data),
+        capturedAt,
+        refundedAt,
+        originalCredit: await originalCredit(session, parsed.data),
+      },
+    };
   } catch (error) {
     return readFailure(error);
   }

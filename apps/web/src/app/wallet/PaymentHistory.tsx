@@ -21,7 +21,7 @@ type Progress = PaymentPage['items'][number]['progress'];
 const labels: Record<Progress, string> = {
   CREATED: 'درخواست افزایش موجودی ثبت شد',
   AUTHORIZED: 'در انتظار تعیین نتیجهٔ پرداخت',
-  CAPTURED: 'موجودی افزایش یافت',
+  CAPTURED: 'پرداخت تأیید شد',
   FAILED: 'افزایش موجودی ناموفق بود',
   REFUND_REQUESTED: 'درخواست بازپرداخت در حال بررسی است',
   REFUND_UNKNOWN: 'نتیجهٔ بازپرداخت هنوز مشخص نیست',
@@ -98,7 +98,7 @@ function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): J
             شناسهٔ پرداخت <Identifier>{row.id}</Identifier>
           </p>
           <p>زمان درخواست {formatJalaliDateTime(row.createdAt)}</p>
-          {row.capturedAt && <p>زمان افزایش موجودی {formatJalaliDateTime(row.capturedAt)}</p>}
+          {row.capturedAt && <p>زمان تأیید پرداخت {formatJalaliDateTime(row.capturedAt)}</p>}
           {row.progress === 'REFUNDED' && row.refundedAt && (
             <p>زمان تکمیل بازپرداخت {formatJalaliDateTime(row.refundedAt)}</p>
           )}
@@ -106,6 +106,10 @@ function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): J
           <p role="status" className="font-semibold">
             {labels[row.progress]}
           </p>
+          {row.originalCredit === 'POSTED' && <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>}
+          {row.originalCredit === 'UNVERIFIED' && (
+            <Alert>ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.</Alert>
+          )}
         </div>
       );
     }
