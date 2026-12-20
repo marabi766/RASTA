@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { RETURN_LIST_SIDES, RETURN_STATUSES } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
+import { readReturnListRefunds } from '@/server/return-list-refunds';
 import {
   fetchReturns,
   returnCallerOf,
@@ -57,6 +58,10 @@ export default async function ReturnsPage({
         }
       : null;
   const result = query && (await fetchReturns(session, query));
+  const refunds =
+    query && result?.kind === 'OK'
+      ? await readReturnListRefunds(session, query.side, result.data.items)
+      : undefined;
   const caller = returnCallerOf(session);
   const actionable = new Set(
     result?.kind === 'OK'
@@ -87,6 +92,7 @@ export default async function ReturnsPage({
             result={result}
             query={{ ...query, context: pageContext(session) }}
             actionable={actionable}
+            refunds={refunds}
           />
         ) : (
           <Alert tone="warning" actions={<ButtonLink href="/returns">بازنشانی فیلترها</ButtonLink>}>

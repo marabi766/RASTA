@@ -7,6 +7,7 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
+import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
@@ -464,6 +465,141 @@ describe('resolved return to payer settlement', () => {
   function respond(...rows: unknown[]): void {
     for (const data of rows) gateway.mockResolvedValueOnce({ data, correlationId: 'fixture' });
   }
+
+  describe('buyer return list', () => {
+    function resolvedRow(index: number): typeof request {
+      return {
+        ...request,
+        id: `RET_${String(index).padStart(26, '0')}`,
+        returnShipmentId: `RSP_${String(index).padStart(26, '0')}`,
+        lines: request.lines.map((line) => ({ ...line, quantity: 1 })),
+      };
+    }
+
+    it('binds each outcome to its own row and discloses only verified simulated credit', async () => {
+      const evidence = [
+        reversal,
+        { ...reversal, outcome: { status: 'PENDING' } },
+        { ...reversal, outcome: { status: 'REJECTED' } },
+        { ...reversal, outcome: { status: 'UNLINKED' } },
+        { ...reversal, transactionId: 'other-transaction' },
+        { ...reversal, payerOrganizationId: STRANGER },
+        { ...reversal, outcome: { status: 'APPLIED', grossMinor: '8900001' } },
+      ];
+      const items = evidence.map((_, index) => resolvedRow(index));
+      const responses = new Map<string, unknown>([
+        ['/v1/returns?role=BUYER&limit=20', { items: [...items, REQUESTED] }],
+        [`/v1/orders/${ORDER_ID}`, order],
+      ]);
+      items.forEach((row, index) => {
+        responses.set(`/v1/return-shipments?returnRequestId=${row.id}&limit=50`, {
+          items: shipments.items.map((shipment) => ({
+            ...shipment,
+            id: row.returnShipmentId,
+            returnRequestId: row.id,
+            lines: shipment.lines.map((line) => ({ ...line, expectedQuantity: 1 })),
+          })),
+        });
+        responses.set(`/v1/settlements/${settlement.id}/returns/${row.id}`, {
+          ...evidence[index],
+          returnRequestId: row.id,
+        });
+      });
+      gateway.mockImplementation(async ({ path }) => ({
+        data: responses.get(path),
+        correlationId: 'fixture',
+      }));
+
+      await visit(payer, { ctx: pageContext(payer), role: 'BUYER' });
+      const rows = screen.getAllByRole('listitem');
+      expect(rows).toHaveLength(items.length + 1);
+      expect(rows[0]).toHaveTextContent(credit);
+      expect(rows[0]).toHaveTextContent('تسویهٔ نمایشی');
+      expect(rows[0]).toHaveTextContent('هیچ انتقال بانکی واقعی');
+      expect(rows[1]).toHaveTextContent('بازپرداخت در انتظار تصمیم');
+      expect(rows[2]).toHaveTextContent('بازپرداخت رد شده');
+      expect(rows[3]).toHaveTextContent('پروندهٔ بازپرداختی در تسویه ثبت نشده');
+      for (const row of rows.slice(4, -1)) {
+        expect(row).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+      }
+      expect(rows.at(-1)).not.toHaveTextContent(/بازپرداخت/);
+      for (const row of rows.slice(1)) expect(row).not.toHaveTextContent(/کیف پول|ریال|اعتبار/);
+      expect(document.body).not.toHaveTextContent(formatMoney('8900000'));
+      expect(document.body.innerHTML).not.toContain(settlement.id);
+      expect(document.body.innerHTML).not.toContain(settlement.transactionId);
+      expect(gateway.mock.calls.map(([call]) => call.path).sort()).toEqual(
+        [...responses.keys()].sort(),
+      );
+      for (const [{ credential }] of gateway.mock.calls) {
+        expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
+      }
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['supplier administrator', payee, 'SUPPLIER'],
+      ['buyer without settlement access', buyer, 'BUYER'],
+      [
+        'buyer with oversight role',
+        {
+          ...payer,
+          accessToken: actingAccessToken(BUYER, ['AUDITOR', 'ORGANIZATION_ADMIN']),
+        },
+        'BUYER',
+      ],
+    ] as const)('does not request or show financial details for %s', async (_, actor, role) => {
+      respond({ items: [request] });
+      await visit(actor, { ctx: pageContext(actor), role });
+      const row = screen.getByRole('listitem');
+      expect(row).toHaveTextContent(RETURN_ID);
+      expect(row).not.toHaveTextContent(/بازپرداخت|تسویه|کیف پول|ریال/);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(gateway.mock.calls[0]?.[0].path).toBe(
+        `/v1/returns?role=${role}&limit=${RETURNS_PER_PAGE}`,
+      );
+    });
+
+    it('keeps verified credit visible if another order read fails', async () => {
+      respond({ items: [request, { ...resolvedRow(2), orderId: second.orderId }] }, order);
+      gateway.mockRejectedValueOnce(new Error('unavailable'));
+      respond(shipments, reversal);
+      await visit(payer, {});
+      const rows = screen.getAllByRole('listitem');
+      expect(rows[0]).toHaveTextContent(credit);
+      expect(rows[1]).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+      expect(rows[1]).not.toHaveTextContent(/کیف پول|ریال/);
+    });
+
+    it('does not verify two returns claiming the same shipment', async () => {
+      respond({ items: [request, { ...request, id: second.id }] });
+      await visit(payer, {});
+      expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a foreign buyer row before reading supporting evidence', async () => {
+      respond({ items: [{ ...request, buyerOrganizationId: STRANGER }] });
+      await visit(payer, {});
+      expect(screen.queryByRole('listitem')).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not follow a shipment cursor or accept a partial page', async () => {
+      respond({ items: [request] }, order, { ...shipments, nextCursor: 'more' });
+      await visit(payer, {});
+      expect(screen.getByRole('listitem')).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+
+    it('bounds extra reads even if marketplace returns an oversized page', async () => {
+      const items = Array.from({ length: RETURNS_PER_PAGE + 1 }, (_, index) => resolvedRow(index));
+      respond({ items }, order);
+      gateway.mockResolvedValue({ data: { items: [] }, correlationId: 'fixture' });
+      await visit(payer, {});
+      expect(gateway).toHaveBeenCalledTimes(2 + RETURNS_PER_PAGE);
+      expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(items.length);
+    });
+  });
 
   async function detail(session: WebSession): Promise<void> {
     jest.mocked(currentSession).mockResolvedValue(session);

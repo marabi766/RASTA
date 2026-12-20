@@ -1,6 +1,7 @@
 import Link from 'next/link';
 
 import {
+  Alert,
   Button,
   ButtonLink,
   controlClassName,
@@ -11,7 +12,7 @@ import {
   Section,
   StatusBadge,
 } from '@/ui';
-import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import { formatJalaliDateLong, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import {
   RETURN_LIST_SIDES,
   RETURN_LIST_SIDE_LABELS,
@@ -20,6 +21,7 @@ import {
   type ReturnListSide,
 } from '@/lib/return-fields';
 import type { ReadResult } from '@/server/assets';
+import type { ListRefund } from '@/server/return-list-refunds';
 import { ContextField } from '@/app/ContextField';
 import {
   RETURN_ORDER_ID_PATTERN,
@@ -37,7 +39,7 @@ import { CONTEXT_PARAM, withContext, type InContext } from '@/lib/page-context';
  *
  * A pure function of what the server read: every state is renderable in a
  * test. Side, order, status and paging live in the URL, so a filtered list is a link
- * somebody can send. Nothing here is a refund, and nothing says one happened.
+ * somebody can send. Refund evidence is read separately for the active buyer.
  */
 
 export interface ReturnsScreenProps {
@@ -45,6 +47,7 @@ export interface ReturnsScreenProps {
   readonly query: InContext<ReturnListQuery>;
   /** The requests on which this viewer has a command to issue now (`returnCommandsFor`). */
   readonly actionable: ReadonlySet<string>;
+  readonly refunds?: ReadonlyMap<string, ListRefund>;
 }
 
 function hrefWith(query: InContext<ReturnListQuery>, changes: Partial<ReturnListQuery>): string {
@@ -157,11 +160,37 @@ export function returnDetailHref(id: string, context: string): string {
   return `/returns/${encodeURIComponent(id)}?${query.toString()}`;
 }
 
+function RefundNotice({ refund }: { refund: ListRefund }): React.JSX.Element {
+  const messages = {
+    PENDING: 'بازپرداخت در انتظار تصمیم است.',
+    REJECTED: 'بازپرداخت رد شده است.',
+    UNLINKED: 'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است.',
+    UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست.',
+  };
+  return (
+    <Alert tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-2">
+      {refund.status === 'APPLIED' ? (
+        <>
+          در تسویهٔ نمایشی، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> به کیف پول خریدار
+          برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+        </>
+      ) : (
+        messages[refund.status]
+      )}
+    </Alert>
+  );
+}
+
 function ReturnRow({
   request,
   actionable,
+  refund,
   context,
-}: InContext<{ request: ReturnRequest; actionable: boolean }>): React.JSX.Element {
+}: InContext<{
+  request: ReturnRequest;
+  actionable: boolean;
+  refund: ListRefund | undefined;
+}>): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -178,6 +207,7 @@ function ReturnRow({
         {toPersianDigits(String(units(request)))} واحد · ثبت در{' '}
         {formatJalaliDateLong(request.requestedAt)}
       </p>
+      {refund && request.status === 'RESOLVED' ? <RefundNotice refund={refund} /> : null}
       {actionable ? (
         // A cue, not the action: it is taken on the request's own page.
         <p className="mt-2 text-sm font-medium">اقدامی از سوی شما لازم است</p>
@@ -186,18 +216,24 @@ function ReturnRow({
   );
 }
 
-export function ReturnsScreen({ result, query, actionable }: ReturnsScreenProps) {
+export function ReturnsScreen(props: ReturnsScreenProps): React.JSX.Element {
+  const { query } = props;
   return (
     <div className="flex flex-col gap-4">
       <SideTabs query={query} />
       <StatusFilter query={query} />
       <OrderFilter query={query} />
-      <ReturnsBody result={result} query={query} actionable={actionable} />
+      <ReturnsBody {...props} />
     </div>
   );
 }
 
-function ReturnsBody({ result, query, actionable }: ReturnsScreenProps) {
+function ReturnsBody({
+  result,
+  query,
+  actionable,
+  refunds,
+}: ReturnsScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="درخواست‌های بازگشت این سازمان در اختیار نقش شما نیست." />;
   }
@@ -234,6 +270,7 @@ function ReturnsBody({ result, query, actionable }: ReturnsScreenProps) {
               key={request.id}
               request={request}
               actionable={actionable.has(request.id)}
+              refund={query.side === 'BUYER' ? refunds?.get(request.id) : undefined}
               context={query.context}
             />
           ))}
