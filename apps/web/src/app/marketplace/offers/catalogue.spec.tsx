@@ -207,6 +207,30 @@ it('allows a first listing by exact ID even when another product has that SKU', 
   expect(new FormData(choices[0]!.form!).getAll('productId')).toEqual([exact.id]);
 });
 
+it('selects the recovered exact product over a matching SKU without submitting an offer', async () => {
+  const search = boundQuery(seller, { q: exact.id, limit: '50' });
+  prepareSearch([skuMatch]);
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'test-request'));
+  const view = render(await sellerPage(search));
+  expect(screen.queryByRole('radio')).toBeNull();
+  const retry = offerLink('جست‌وجوی دوبارهٔ کالا و خدمت');
+  expect(retry).toEqual(search);
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+
+  prepareSearch([skuMatch]);
+  jest.mocked(callGateway).mockResolvedValueOnce(response(exact));
+  view.rerender(await sellerPage(retry));
+  expect(screen.getByRole('combobox')).toHaveValue('50');
+  const draft = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' });
+  expect(draft).toBeDisabled();
+  const recovered = screen.getByRole('radio', { name: /PAD-A/ });
+  fireEvent.click(recovered);
+  expect(recovered).toBeChecked();
+  expect(draft).toBeEnabled();
+  expect(new FormData(draft.form!).getAll('productId')).toEqual([exact.id]);
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
 it('keeps the SKU choice when the exact ID is missing', async () => {
   prepareSearch([skuMatch]);
   jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(404, 'test-request'));

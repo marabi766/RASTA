@@ -92,10 +92,9 @@ function OfferStatusSummary({
 async function newOffer(
   session: WebSession,
   { q, limit: rawLimit }: PageParams,
-  status?: string,
-  offerQ?: string,
-  productId?: string,
+  filters: SellerOfferFilters,
 ): Promise<ReactElement> {
+  const { status, offerQ, productId } = filters;
   const query = catalogueQuery.safeParse(q);
   const limit = PRODUCT_SEARCH_LIMITS.find((value) => String(value) === rawLimit);
   const invalidLimit = rawLimit !== undefined && limit === undefined;
@@ -166,7 +165,24 @@ async function newOffer(
       )}
       {result?.kind === 'FORBIDDEN' && <NoAccessState />}
       {result && result.kind !== 'OK' && result.kind !== 'FORBIDDEN' && (
-        <Alert tone="warning" title="دریافت فهرست کالا و خدمت ممکن نشد">
+        <Alert
+          tone="warning"
+          title="دریافت فهرست کالا و خدمت ممکن نشد"
+          actions={
+            result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN ? (
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers', {
+                  ...filters,
+                  q: query.data,
+                  limit: limit?.toString(),
+                })}
+                tone="secondary"
+              >
+                جست‌وجوی دوبارهٔ کالا و خدمت
+              </ButtonLink>
+            ) : undefined
+          }
+        >
           کمی بعد دوباره جست‌وجو کنید.
         </Alert>
       )}
@@ -281,7 +297,7 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {await newOffer(session, params, status, offerQ, productId)}
+          {await newOffer(session, params, filters)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
