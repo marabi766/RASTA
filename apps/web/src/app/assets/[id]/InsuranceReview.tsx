@@ -47,16 +47,18 @@ function priceDifference(original: string, fresh: string): string {
 function RepricedOffer({
   change: { sample, original, fresh },
   samples,
-  receipt = false,
+  receiptSample,
 }: {
   change: NonNullable<Extract<InsuranceReviewState, { kind: 'CHANGED' }>['repricing']>;
   samples: Labels;
-  receipt?: boolean;
+  receiptSample?: keyof Labels;
 }): ReactElement {
-  const caption = receipt
-    ? `مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ ${samples[sample]} در همان دورهٔ پوشش`
+  const caption = receiptSample
+    ? receiptSample === sample
+      ? `مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ ${samples[sample]} در همان دورهٔ پوشش`
+      : `مقایسهٔ رسید شبیه‌سازی ${samples[receiptSample]} با پیشنهاد جایگزین ${samples[sample]} در همان دورهٔ پوشش`
     : `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
-  const headings = receipt
+  const headings = receiptSample
     ? ['مورد', 'مبلغ روی رسید', 'پیشنهاد تازه', 'تفاوت']
     : ['مورد', 'مبلغ قبلی', 'مبلغ تازه', 'تفاوت'];
   const rows = [
@@ -691,10 +693,14 @@ function OfferTerms({
   salePolicies: ReviewProps['salePolicies'];
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
-  const fresh = quote?.offers[state.sample];
-  const matchingOffer =
-    simulated && fresh?.status === 'AVAILABLE' && quote?.window.coverage === state.window.coverage;
-  const samePeriod = matchingOffer && sameCoverageDates(quote.window, state.window);
+  const comparable =
+    simulated && quote?.window.coverage === state.window.coverage ? quote : undefined;
+  const available = SAMPLES.flatMap((sample) => {
+    const fresh = comparable?.offers[sample];
+    return fresh?.status === 'AVAILABLE' ? [{ sample, fresh }] : [];
+  });
+  const shifted =
+    comparable && available.length > 0 && !sameCoverageDates(comparable.window, state.window);
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
       <h4 className="font-bold">
@@ -707,10 +713,10 @@ function OfferTerms({
         </Alert>
       )}
       <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
-      {matchingOffer && !samePeriod ? (
+      {shifted ? (
         <div
           role="group"
-          aria-label={`دوره‌های پیشنهادی ${samples[state.sample]}`}
+          aria-label={`دوره‌های پیشنهادی برای مقایسه با رسید ${samples[state.sample]}`}
           className="flex flex-col gap-2"
         >
           <p>
@@ -719,11 +725,11 @@ function OfferTerms({
           </p>
           <p>
             <span className="font-medium">دورهٔ پیشنهاد تازه</span>{' '}
-            <CoveragePeriod period={quote.window} />
+            <CoveragePeriod period={comparable.window} />
           </p>
           <Alert tone="info">
-            دوره‌های پوشش متفاوت‌اند، بنابراین نمی‌توان حق بیمهٔ روی رسید را مستقیماً با حق بیمهٔ
-            پیشنهاد تازه مقایسه کرد.
+            دوره‌های پوشش متفاوت‌اند، بنابراین نمی‌توان حق بیمه و فرانشیز روی رسید را مستقیماً با
+            مبالغ پیشنهادهای تازه مقایسه کرد.
           </Alert>
         </div>
       ) : (
@@ -739,12 +745,21 @@ function OfferTerms({
       {simulated && !renewal && salePolicies && (
         <SaleReceiptOverlaps period={state.window} policies={salePolicies} />
       )}
-      {samePeriod && (
-        <RepricedOffer
-          receipt
-          samples={samples}
-          change={{ sample: state.sample, original: state.offer, fresh }}
-        />
+      {!shifted && available.length > 0 && (
+        <>
+          <p className="text-content-muted">
+            این مقایسه فقط برای بررسی مبالغ است و یکسان بودن شرایط پوشش را نشان نمی‌دهد. برای
+            شبیه‌سازی، پیشنهاد دلخواه را انتخاب و شرایط آن را دوباره بررسی کنید.
+          </p>
+          {available.map(({ sample, fresh }) => (
+            <RepricedOffer
+              key={sample}
+              receiptSample={state.sample}
+              samples={samples}
+              change={{ sample, original: state.offer, fresh }}
+            />
+          ))}
+        </>
       )}
     </div>
   );
