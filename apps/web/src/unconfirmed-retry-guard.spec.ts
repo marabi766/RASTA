@@ -14,7 +14,7 @@
  * A module that keeps its unresolved sends by a mechanism of its own is listed
  * in `OWN_MECHANISM` with the file that does it; a new module is in neither
  * list and so is held to the shared rule. The form-only notification acknowledgement
- * is exercised by exact export through its redirect and gateway request below.
+ * and purchase lookup are exercised by exact export through redirects and gateway requests.
  * Store-backed modules account for every
  * static and runtime export by name, including reconciliation exemptions.
  */
@@ -24,6 +24,8 @@ import type { SupplierBaseline } from '@/server/supplier-commands';
 import { mintCreateStamp } from '@/server/project-create-replay';
 import { mintDemandStamp } from '@/server/demand-replay';
 import { mintSubmissionId } from '@/server/submission';
+import { pageHref } from '@/server/page-context';
+import { signPayload } from '@/server/signed-payload';
 import { assetRegistrationRequest, driverCreationRequest } from '@/server/create-request';
 import { EMPTY_REGISTER_ASSET_FORM } from '@/lib/asset-form-fields';
 import { EMPTY_CREATE_DRIVER_FORM } from '@/lib/driver-fields';
@@ -67,6 +69,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  coveredActions,
   discoverServerActions,
   exportedNames,
   runtimeExports,
@@ -90,7 +93,13 @@ const DISCOVERED = discoverServerActions(REPO_ROOT, join(__dirname, '..'));
 /* eslint-disable @typescript-eslint/no-require-imports */
 const CASES = DISCOVERED.modules.flatMap((module) =>
   runtimeExports(module, require(join(REPO_ROOT, module)) as Record<string, unknown>).map(
-    ({ exported, label, value }) => ({ module, exported, label, action: value as Action }),
+    ({ key, exported, label, value }) => ({
+      module,
+      key,
+      exported,
+      label,
+      action: value as Action,
+    }),
   ),
 );
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -303,11 +312,12 @@ const IN_PROGRESS = {
 };
 
 function signedSubmission(): { session: WebSession; submissionId: string; form: FormData } {
+  const subject = 'guard-user';
   const session: WebSession = {
-    subject: 'guard-user',
+    subject,
     username: 'guard',
     organizationId: 'ORG_GUARD',
-    accessToken: actingAccessToken('ORG_GUARD'),
+    accessToken: actingAccessToken('ORG_GUARD', ['OPERATOR'], { sub: subject }),
     accessTokenExpiresAt: 2000000000,
     refreshToken: 'test-refresh',
     csrfToken: 'guard-csrf',
@@ -332,13 +342,35 @@ const ACKNOWLEDGEMENTS = CASES.filter(
   ({ module, exported }) =>
     module === 'apps/web/src/app/activity-center/actions.ts' && exported === 'markNotificationRead',
 );
+const PURCHASE_LOOKUPS = CASES.filter(
+  ({ module, exported }) =>
+    module === 'apps/web/src/app/rewards/actions.ts' && exported === 'findPurchasePoints',
+);
 const SHARED = CASES.filter(
-  (entry) => OWN_MECHANISM[entry.module] === undefined && !ACKNOWLEDGEMENTS.includes(entry),
+  (entry) =>
+    OWN_MECHANISM[entry.module] === undefined &&
+    !ACKNOWLEDGEMENTS.includes(entry) &&
+    !PURCHASE_LOOKUPS.includes(entry),
 );
 const OWN_PREVIOUS = CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] === 'PREVIOUS_STATE');
 
-it('discovers the acknowledgement and holds unclassified actions to the shared rule', () => {
+it('covers every export and holds unclassified actions to the shared rule', () => {
   expect(ACKNOWLEDGEMENTS).toHaveLength(1);
+  expect(PURCHASE_LOOKUPS).toHaveLength(1);
+  expect(SHARED).toContainEqual(
+    expect.objectContaining({
+      module: 'apps/web/src/app/rewards/rules/actions.ts',
+      exported: 'submitRewardRule',
+    }),
+  );
+  const classified = [
+    ...ACKNOWLEDGEMENTS,
+    ...PURCHASE_LOOKUPS,
+    ...SHARED,
+    ...OWN_PREVIOUS,
+    ...CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] === 'SERVER_STORE'),
+  ];
+  expect(classified.map(({ key }) => key).sort()).toEqual([...coveredActions(DISCOVERED)].sort());
   expect(CASES.length).toBeGreaterThan(30);
   // The 7 project commands and the 14 modules of PR-830 r2's follow-up table, at least.
   expect(SHARED.length).toBeGreaterThanOrEqual(35);
@@ -383,6 +415,110 @@ describe.each(ACKNOWLEDGEMENTS)('$label (form-only acknowledgement)', ({ action 
     await expect(action(form)).rejects.toThrow('NEXT_REDIRECT:/activity-center?error=state');
     expect(network).toHaveBeenCalledTimes(2);
   });
+});
+
+// A private read uses POST to keep references out of URLs. It has no previous state.
+describe.each(PURCHASE_LOOKUPS)('$label (form-only purchase lookup)', ({ action }) => {
+  const path = '/rewards#recent-grants';
+  const orderId = 'ORD_' + '1'.repeat(26);
+  const reference = { evaluationRef: 'a'.repeat(64), evaluatedAt: '2026-03-01T00:00:00.000Z' };
+  const grantId = 'RWD_' + '2'.repeat(26);
+  const linkLifetimeSeconds = 60 * 60;
+  let network: jest.SpiedFunction<typeof fetch>;
+
+  beforeEach(() => {
+    network = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected dispatch'));
+  });
+
+  function recheckToken(session: WebSession): string {
+    return signPayload(
+      session,
+      'reward-purchase-recheck',
+      { ...reference, limit: 1 },
+      linkLifetimeSeconds,
+    );
+  }
+
+  afterEach(() => {
+    storeSession = null;
+    jest.restoreAllMocks();
+  });
+
+  it.each(['orderId', 'recheck'])(
+    'redirects a valid %s to the signed purchase detail',
+    async (field) => {
+      const { session, form } = signedSubmission();
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+      const recheck = field === 'recheck';
+      form.set(field, recheck ? recheckToken(session) : orderId);
+      network.mockResolvedValueOnce(
+        Response.json({ organizationId: session.organizationId, userId: session.subject, grantId }),
+      );
+      const target = pageHref(session, path, {
+        history: 'purchases',
+        detail: signPayload(session, 'reward-purchase', { grantId }, linkLifetimeSeconds),
+        limit: recheck ? '1' : undefined,
+      });
+      await expect(action(form)).rejects.toThrow(new Error(`NEXT_REDIRECT:${target}`));
+      expect(network).toHaveBeenCalledTimes(1);
+      const [url, init] = network.mock.calls[0] ?? [];
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/lookup');
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual(recheck ? reference : { orderId });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    },
+  );
+
+  it.each([{ organizationId: 'ORG_OTHER' }, { userId: 'another-user' }])(
+    'withholds purchase detail for a mismatched owner %j',
+    async (mismatch) => {
+      const { session, form } = signedSubmission();
+      form.set('orderId', orderId);
+      network.mockResolvedValueOnce(
+        Response.json({
+          organizationId: session.organizationId,
+          userId: session.subject,
+          grantId,
+          ...mismatch,
+        }),
+      );
+      const target = pageHref(session, path, { history: 'purchases', lookup: 'unavailable' });
+      await expect(action(form)).rejects.toThrow(new Error(`NEXT_REDIRECT:${target}`));
+      expect(network).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('requires a session before dispatch', async () => {
+    const { form } = signedSubmission();
+    form.set('orderId', orderId);
+    storeSession = null;
+    await expect(action(form)).rejects.toThrow(new Error('NEXT_REDIRECT:/login?returnTo=/rewards'));
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it.each(['submission', 'csrf', 'recheck', 'ambiguous input'])(
+    'rejects invalid %s before dispatch',
+    async (field) => {
+      const { session, form } = signedSubmission();
+      const other = {
+        ...session,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['OPERATOR'], { sub: session.subject }),
+      };
+      if (field !== 'recheck') form.set('orderId', orderId);
+      if (field === 'submission') form.set('submission', mintSubmissionId(other));
+      if (field === 'csrf') form.set('csrf', 'stale');
+      if (field === 'recheck' || field === 'ambiguous input') {
+        form.set('recheck', recheckToken(field === 'recheck' ? other : session));
+      }
+      const target = pageHref(session, path, { history: 'purchases', lookup: 'stale' });
+      await expect(action(form)).rejects.toThrow(new Error(`NEXT_REDIRECT:${target}`));
+      expect(network).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe.each(SHARED)('$label (the shared rule)', ({ action }) => {
