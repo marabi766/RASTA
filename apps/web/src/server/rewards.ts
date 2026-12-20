@@ -116,8 +116,8 @@ const evaluationNotice = evaluationFields
       validOutstandingPoints(outstandingRuleCount, outstandingPoints),
   );
 
-function purchaseToken(session: WebSession, grantId: string): string {
-  return signPayload(session, purchasePurpose, { grantId }, purchaseLinkSeconds);
+function purchaseToken(session: WebSession, grantId: string, purpose: string): string {
+  return signPayload(session, purpose, { grantId }, purchaseLinkSeconds);
 }
 
 function purchaseRuleToken(session: WebSession, grantId: string): string {
@@ -164,6 +164,7 @@ interface MyRewards {
 // and preserve first appearance and grant order even for interleaved rules.
 function groupPurchases(
   session: WebSession,
+  purpose: string,
   rows: readonly { id: string; sourceReference: unknown; points: number; grantedAt: string }[],
 ): PurchaseGroup[] {
   const groups = new Map<unknown, PurchaseGroup>();
@@ -173,7 +174,7 @@ function groupPurchases(
       group = {
         subtotal: 0,
         grants: [],
-        detailToken: purchaseToken(session, id),
+        detailToken: purchaseToken(session, id, purpose),
       };
       groups.set(sourceReference, group);
     }
@@ -196,6 +197,24 @@ const recheckPage = z.object({
   outstandingStatus: outstandingStatusSchema.optional(),
   outstandingCursor: z.string().optional(),
 });
+// Bind the return page to the detail signature without copying filters or nested
+// tokens into its readable payload. Keep the original purpose for a bare lookup.
+function detailPurpose(
+  { limit, outstandingStatus, outstandingCursor }: z.infer<typeof recheckPage>,
+  filters: {
+    cursor?: string | undefined;
+    rule?: string | undefined;
+    discrepancy?: string | undefined;
+    grantedFrom?: string | undefined;
+    grantedThrough?: string | undefined;
+    compareFrom?: string | undefined;
+    compareThrough?: string | undefined;
+  } = {},
+): string {
+  const scope = JSON.stringify({ limit, outstandingStatus, outstandingCursor, ...filters });
+  return scope === '{}' ? purchasePurpose : purchasePurpose + ':' + scope;
+}
+
 const recheckLink = recheckPage.extend(evaluationLookup.shape);
 const postedRecheckLink = recheckPage.extend({ detail: z.string() });
 
@@ -274,6 +293,7 @@ export async function recheckPurchase(
     if (!continuation || continuation.outstandingStatus !== outstandingStatus)
       return { lookup: 'stale' };
   }
+  const purpose = detailPurpose(link);
   const page = {
     ...(limit !== undefined && { limit: String(limit) }),
     ...(outstandingStatus && { outstandingStatus }),
@@ -281,18 +301,21 @@ export async function recheckPurchase(
   };
   if ('detail' in link) {
     // The detail GET resolves all current grants from one owned grant. Keep its original expiry.
-    if (!verifyPayload(session, purchasePurpose, link.detail, purchaseLink))
-      return { lookup: 'stale' };
+    if (!verifyPayload(session, purpose, link.detail, purchaseLink)) return { lookup: 'stale' };
     if (!rewardOwner(session)) return { lookup: 'unavailable' };
     return { ...page, detail: link.detail };
   }
   const { evaluationRef, evaluatedAt } = link;
-  return { ...page, ...(await readPurchaseLookup(session, { evaluationRef, evaluatedAt })) };
+  return {
+    ...page,
+    ...(await readPurchaseLookup(session, { evaluationRef, evaluatedAt }, purpose)),
+  };
 }
 
 async function readPurchaseLookup(
   session: WebSession,
   body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  purpose = purchasePurpose,
 ): Promise<LookupResult> {
   const owner = rewardOwner(session);
   if (!owner) return { lookup: 'unavailable' };
@@ -310,7 +333,8 @@ async function readPurchaseLookup(
     mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
   });
   if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
-  if (reply.data.grantId !== null) return { detail: purchaseToken(session, reply.data.grantId) };
+  if (reply.data.grantId !== null)
+    return { detail: purchaseToken(session, reply.data.grantId, purpose) };
   if (!('evaluation' in reply.data)) return { lookup: 'missing' };
   // The redirect is signed but readable. Seal the total and omit all identifiers.
   const { evaluation, outstandingRuleCount, outstandingPoints } = reply.data;
@@ -364,6 +388,7 @@ export async function fetchMyRewards(
   outstandingCursor?: string | string[],
   discrepancy?: string | string[],
   outstandingStatus?: string | string[],
+  comparison?: ReturnType<typeof comparisonRange>,
 ): Promise<
   | ReadResult<MyRewards>
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
@@ -372,7 +397,7 @@ export async function fetchMyRewards(
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
   const dates = grantRange.safeParse(range);
-  if (!dates.success) return { kind: 'INVALID_RANGE' };
+  if (!dates.success) return { kind: detail === undefined ? 'INVALID_RANGE' : 'INVALID_HISTORY' };
   const { grantedFrom, grantedThrough } = dates.data;
   if ((grantedFrom || grantedThrough) && history !== PURCHASE_HISTORY)
     return { kind: 'INVALID_RANGE' };
@@ -384,7 +409,8 @@ export async function fetchMyRewards(
     purchases && typeof rule === 'string'
       ? verifyPayload(session, rulePurpose, rule, purchaseLink)
       : undefined;
-  if (rule !== undefined && !selected) return { kind: 'INVALID_HISTORY' };
+  if (rule !== undefined && (typeof rule !== 'string' || !selected))
+    return { kind: 'INVALID_HISTORY' };
   const expanded = requestedLimit !== undefined;
   if (
     expanded &&
@@ -413,12 +439,26 @@ export async function fetchMyRewards(
     : null;
   if (
     outstandingCursor !== undefined &&
-    (!continuation || continuation.outstandingStatus !== outstandingStatus)
+    (typeof outstandingCursor !== 'string' ||
+      !continuation ||
+      continuation.outstandingStatus !== outstandingStatus)
   )
     return { kind: 'INVALID_HISTORY' };
+  if (detail !== undefined && comparison === 'INVALID') return { kind: 'INVALID_HISTORY' };
+  const purpose = detailPurpose(
+    { limit: requestedLimit, outstandingStatus, outstandingCursor },
+    {
+      cursor,
+      rule,
+      discrepancy,
+      grantedFrom,
+      grantedThrough,
+      ...(comparison !== 'INVALID' && comparison),
+    },
+  );
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
   if (detail !== undefined) {
-    const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
+    const link = purchases && verifyPayload(session, purpose, detail, purchaseLink);
     if (!link) return { kind: 'INVALID_HISTORY' };
     const detailSchema = z
       .object({
@@ -794,7 +834,8 @@ export async function fetchMyRewards(
               ({ evaluatedAt, outstandingRuleCount, matchedGrantId, evaluationRef }) => {
                 const row = { evaluatedAt, outstandingRuleCount };
                 if (!matchedGrantId && !evaluationRef) return row;
-                const detailToken = matchedGrantId && purchaseToken(session, matchedGrantId);
+                const detailToken =
+                  matchedGrantId && purchaseToken(session, matchedGrantId, purpose);
                 return {
                   ...row,
                   ...(detailToken && { detailToken }),
@@ -816,7 +857,7 @@ export async function fetchMyRewards(
         : {}),
       ...(purchaseSummary
         ? {
-            purchaseGroups: groupPurchases(session, rewards),
+            purchaseGroups: groupPurchases(session, purpose, rewards),
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,
