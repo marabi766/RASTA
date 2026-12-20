@@ -337,10 +337,13 @@ describe('frozen purchase approval request', () => {
     expect(isBoundSubmissionId(headers.get('idempotency-key'), buyer)).toBe(true);
     expect(JSON.parse(String(init?.body))).toEqual({
       expectedVersion: rfq.version,
+      expectedRevision: terms.revision,
       quotationId: first.quotationId,
       justification: 'آماده\nتحویل',
     });
-    expect(init?.body).toBe(gateway.mock.calls[3]?.[1]?.body);
+    expect(JSON.parse(String(gateway.mock.calls[3]?.[1]?.body))).not.toHaveProperty(
+      'expectedRevision',
+    );
   });
 
   it.each(['  ا\u0653ماده\r\nتحویل  ', ''])(
@@ -362,6 +365,7 @@ describe('frozen purchase approval request', () => {
       const [url, init] = gateway.mock.calls[0] ?? [];
       expect(String(url)).toBe(root + '/purchase-order/receipt');
       const original = post.mock.calls[0]?.[1];
+      expect(JSON.parse(String(init?.body))).toMatchObject({ expectedRevision: terms.revision });
       expect(init).toMatchObject({
         method: 'POST',
         redirect: 'manual',
@@ -409,6 +413,7 @@ describe('frozen purchase approval request', () => {
     expect(keys).toEqual([expect.any(String), keys[0]]);
     expect(JSON.parse(String(post.mock.calls[0]?.[1]?.body))).toEqual({
       expectedVersion: rfq.version,
+      expectedRevision: terms.revision,
       quotationId: first.quotationId,
     });
   });
@@ -423,6 +428,7 @@ describe('frozen purchase approval request', () => {
     ['quotationTag', second.quotationId],
     ['justification', 'ویرایش'],
     ['amountMinor', '1'],
+    ['expectedRevision', '3'],
     ['submissionId', 'other'],
     ['quotationId', second.quotationId],
   ])('refuses changed or injected %s without any reads or writes', async (name, value) => {

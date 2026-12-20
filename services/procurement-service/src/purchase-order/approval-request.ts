@@ -8,6 +8,7 @@ import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.servi
 import type { PolicySnapshot } from '../policy/policy.state-machine';
 import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
 import { openingId } from '../rfq/opening.dto';
+import { qualificationResultSchema } from '../rfq/qualification.dto';
 import type { RfqRepository } from '../rfq/rfq.repository';
 import type { DatabaseClock } from '../shared/clock';
 import {
@@ -27,9 +28,13 @@ export interface ApprovalRequestPreview {
 export type ApprovalReceipt = Readonly<{ approvalId: string }>;
 type Replay = Readonly<{ stored: unknown; targetId: string | undefined }>;
 
+export const approvalRequestSchema = selectionSchema.extend({
+  expectedRevision: qualificationResultSchema.shape.revision,
+});
+
 const APPROVAL_ID = /^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 // The original command's namespace in requestBuyerApproval, never the lookup route.
-const APPROVAL_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order';
+export const APPROVAL_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order';
 
 interface ReceiptDependencies {
   readonly env: ProcurementEnv;
@@ -53,7 +58,7 @@ export async function recoverApprovalReceipt(
   const caller = access.assertRfqCaller();
   const { organizationId } = caller;
   const actor = currentActor({ requirePlatformUserId: true });
-  const parsed = selectionSchema.safeParse(command);
+  const parsed = approvalRequestSchema.safeParse(command);
   if (!openingId.safeParse(rfqId).success || !parsed.success) throw RastaError.validation([]);
   const rfq = await repository.findRfq(rfqId);
   if (!rfq || rfq.organizationId !== organizationId || rfq.id !== rfqId)

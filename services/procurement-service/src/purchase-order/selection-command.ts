@@ -36,6 +36,8 @@ import {
 import { ruleRefusal } from '../shared/refusal';
 import type { IdempotencyStore, IdempotentRequest } from '../shared/idempotency';
 import {
+  APPROVAL_ENDPOINT,
+  approvalRequestSchema,
   recordApprovalRequest,
   type ApprovalReceipt,
   type ApprovalRequestPreview,
@@ -57,9 +59,6 @@ type BuyerSelectionDependencies = Parameters<typeof bindLockedSelection>[1] & {
 const choiceSchema = evaluateSchema.extend({
   quotationId: qualificationResultSchema.shape.quotationId,
   justification: z.string().optional(),
-});
-const requestChoiceSchema = choiceSchema.extend({
-  expectedRevision: qualificationResultSchema.shape.revision,
 });
 
 function selectionRefusal(
@@ -155,7 +154,7 @@ async function prepareSelection(
   if (!openingId.safeParse(rfqId).success) throw RastaError.validation([]);
 
   // Snapshot input before the first wait. Report validation errors only to authorized buyers.
-  const parsed = (purpose === 'request' ? requestChoiceSchema : choiceSchema).safeParse(command);
+  const parsed = (purpose === 'request' ? approvalRequestSchema : choiceSchema).safeParse(command);
 
   // Preserve the buyer's 404 for foreign RFQs before checking command roles.
   const rfq = await repository.findRfq(rfqId);
@@ -446,8 +445,6 @@ async function withLockedRequest<T>(
   );
 }
 
-const REQUEST_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order';
-
 /** Internal opening command only. Never approve, consume a round or issue a PO. */
 export async function requestBuyerApproval(
   deps: RequestDependencies & {
@@ -461,7 +458,7 @@ export async function requestBuyerApproval(
   const selection = await prepareSelection(deps, rfqId, command, 'request');
   const actor = currentActor({ requirePlatformUserId: true });
   const { result } = await deps.store.execute<ApprovalReceipt>(
-    REQUEST_ENDPOINT,
+    APPROVAL_ENDPOINT,
     request,
     { rfqId, actor, command: selection.choice },
     HttpStatus.ACCEPTED,

@@ -28,14 +28,17 @@ import {
   type IdempotencyHeaders,
   type IdempotencyStore,
 } from '../shared/idempotency';
-import { recoverApprovalReceipt, type ApprovalReceipt } from './approval-request';
+import {
+  approvalRequestSchema,
+  recoverApprovalReceipt,
+  type ApprovalReceipt,
+} from './approval-request';
 import {
   approvalStatusesSchema,
   listBuyerApprovals,
   type ApprovalStatusDependencies,
   type ApprovalStatuses,
 } from './approval-status';
-import { selectionSchema } from './selection';
 import { requestBuyerApproval } from './selection-command';
 
 // ADR-070 §6. Keep out of the production module until storage and audit are wired.
@@ -82,11 +85,11 @@ export class PurchaseOrderController {
     summary: 'Request approval of a selected quotation',
     description: 'Returns only a pending approval receipt. No purchase order is issued.',
   })
-  @ApiBody({ schema: toJsonSchema(selectionSchema) })
+  @ApiBody({ schema: toJsonSchema(approvalRequestSchema) })
   @ApiAcceptedResponse({ schema: receiptSchema })
   requestApproval(
     @Param('id', zodPipe(openingId)) id: string,
-    @Body(zodPipe(selectionSchema)) selection: z.infer<typeof selectionSchema>,
+    @Body(zodPipe(approvalRequestSchema)) selection: z.infer<typeof approvalRequestSchema>,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ApprovalReceipt> {
     return requestBuyerApproval(this.dependencies, id, selection, idempotentRequest(headers));
@@ -102,13 +105,13 @@ export class PurchaseOrderController {
     operationId: 'recoverPurchaseOrderApprovalReceipt',
     summary: 'Recover the original requester’s submission receipt',
     description:
-      'Repeat the original key and selection. A receipt proves submission only. A missing receipt does not rule out a submission.',
+      'Repeat the original key and selection including the reviewed quotation revision. A receipt proves submission only. A missing receipt does not rule out a submission.',
   })
-  @ApiBody({ schema: toJsonSchema(selectionSchema) })
+  @ApiBody({ schema: toJsonSchema(approvalRequestSchema) })
   @ApiOkResponse({ schema: receiptSchema })
   recoverReceipt(
     @Param('id', zodPipe(openingId)) id: string,
-    @Body(zodPipe(selectionSchema)) selection: z.infer<typeof selectionSchema>,
+    @Body(zodPipe(approvalRequestSchema)) selection: z.infer<typeof approvalRequestSchema>,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ApprovalReceipt> {
     return recoverApprovalReceipt(this.dependencies, id, selection, idempotentRequest(headers));
