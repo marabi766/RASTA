@@ -1,9 +1,11 @@
+import { format as formatUrl } from 'node:url';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
 import { rfqEnabled } from '@/server/rfq-capability';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
@@ -31,12 +33,16 @@ export default async function ApprovalsPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=' + encodeURIComponent(INBOX_PATH));
   if (!sessionAuthority(session)?.organizationId) notFound();
-  const params = await searchParams;
-  const context = await pageParamsWithContext(session, params);
-  // A stripped context must not turn a detail refresh into a full inbox read.
+  const context = await pageParamsWithContext(session, searchParams);
+  // Bare visits and stripped refresh links are indistinguishable. Require the
+  // same context-only link as the home shortcut to start a new list read.
+  const inboxHref = formatUrl({
+    pathname: INBOX_PATH,
+    query: { [CONTEXT_PARAM]: pageContext(session) },
+  });
   const result = await readApproverInbox(
     session,
-    context.kind === 'bare' && 'refresh' in params ? { kind: 'rejected', params: {} } : context,
+    context.kind === 'bare' ? { kind: 'rejected', params: {} } : context,
   );
   return (
     <AppShell
@@ -63,14 +69,20 @@ export default async function ApprovalsPage({
             correlationId={result.correlationId}
           />
         )}
-        {(result.kind === 'EXPIRED' || result.kind === 'STALE') && (
+        {result.kind === 'EXPIRED' && context.kind === 'bare' && (
+          <EmptyState
+            title="برای مشاهدهٔ درخواست‌ها، کارتابل سازمان فعلی را باز کنید."
+            action={<ButtonLink href={inboxHref}>مشاهدهٔ کارتابل</ButtonLink>}
+          />
+        )}
+        {(result.kind === 'STALE' || (result.kind === 'EXPIRED' && context.kind !== 'bare')) && (
           <EmptyState
             title={
               result.kind === 'STALE'
                 ? 'گام انتخاب‌شده دیگر در دسترس نیست'
                 : 'پیوند صفحه معتبر نیست'
             }
-            action={<ButtonLink href={INBOX_PATH}>بازگشت به کارتابل</ButtonLink>}
+            action={<ButtonLink href={inboxHref}>بازگشت به کارتابل</ButtonLink>}
           />
         )}
         {result.kind === 'OK' && (
@@ -141,7 +153,7 @@ export default async function ApprovalsPage({
             ))}
             <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
               {!result.first && (
-                <ButtonLink href={INBOX_PATH} tone="secondary">
+                <ButtonLink href={inboxHref} tone="secondary">
                   صفحه اول
                 </ButtonLink>
               )}

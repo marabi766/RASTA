@@ -84,7 +84,7 @@ const last = items[19]!;
 const nextCursor = { approvalId: last.approvalId, organizationId: terms.organizationId };
 const path = '/v1/purchase-order-approvals';
 
-async function render(params: Record<string, string | string[]> = {}): Promise<string> {
+async function render(params: Record<string, string | string[]>): Promise<string> {
   const markup = renderToStaticMarkup(
     await ApprovalsPage({ searchParams: Promise.resolve(params) }),
   );
@@ -97,7 +97,7 @@ async function render(params: Record<string, string | string[]> = {}): Promise<s
 }
 async function firstPage(): Promise<Record<string, string>> {
   gateway.mockResolvedValueOnce(Response.json({ items, nextCursor }));
-  const html = await render();
+  const html = await render({ ctx: pageContext(actor()) });
   for (const value of [
     'گام ۳',
     'نسخه ۶',
@@ -147,7 +147,7 @@ function refreshParams(html: string): Record<string, string> {
 
 async function selectLast(): Promise<Record<string, string>> {
   gateway.mockResolvedValueOnce(Response.json({ items: [items[0], last], nextCursor }));
-  const html = await render();
+  const html = await render({ ctx: pageContext(actor()) });
   expect(html.match(/به‌روزرسانی این گام/g)).toHaveLength(2);
   return refreshParams(html);
 }
@@ -168,6 +168,43 @@ function expectOnlyReads(detailCount: number): void {
   }
 }
 
+function inboxParams(html: string, user: WebSession): Record<string, string> {
+  const href = html.match(/href="(\/procurement\/discovery\/approvals\?ctx=[^"]+)"/)?.[1];
+  expect(href).toBe(`/procurement/discovery/approvals?ctx=${pageContext(user)}`);
+  return Object.fromEntries(new URL(href!, 'http://localhost').searchParams);
+}
+
+it('waits for deliberate entry on a bare visit before reading the authorized list', async () => {
+  const entry = await render({});
+  withheld(entry);
+  expect(entry).toContain('مشاهدهٔ کارتابل');
+  expect(gateway).not.toHaveBeenCalled();
+
+  gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor: null }));
+  const html = await render(inboxParams(entry, actor()));
+  expect(html).toContain(last.approvalId);
+  expect(html).toContain(formatMoney(terms.amountMinor));
+  expectOnlyReads(0);
+});
+
+it('never reads detail or list for stripped or foreign refresh links', async () => {
+  const params = await selectLast();
+  gateway.mockClear();
+  const other = actor('ORG-B');
+  for (const user of [actor(), other]) {
+    session.mockResolvedValue(user);
+    const stripped = await render({ refresh: params.refresh! });
+    withheld(stripped);
+    expect(stripped).not.toContain(params.refresh);
+    inboxParams(stripped, user);
+  }
+  const foreign = await render(params);
+  withheld(foreign);
+  expect(foreign).toContain('پیوند صفحه معتبر نیست');
+  inboxParams(foreign, other);
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it('refreshes only the selected step and removes its terms when the step advances', async () => {
   const params = await selectLast();
   gateway.mockResolvedValueOnce(Response.json(last));
@@ -178,12 +215,14 @@ it('refreshes only the selected step and removes its terms when the step advance
   expect(html).toContain(terms.justification);
   expect(html).not.toContain(items[0]!.approvalId);
   expect(html).not.toContain('صفحه بعد');
+  inboxParams(html, actor());
 
   gateway.mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }));
   const advanced = await render(refreshParams(html));
   withheld(advanced);
   expect(advanced).toContain('گام انتخاب‌شده دیگر در دسترس نیست');
   expect(advanced).not.toContain('به‌روزرسانی این گام');
+  inboxParams(advanced, actor());
   expectOnlyReads(2);
 });
 
@@ -220,7 +259,6 @@ it.each([
 it('rejects mixed, tampered, unbound and replayed selections before dispatch', async () => {
   const params = await selectLast();
   const refresh = params.refresh!;
-  withheld(await render({ refresh }));
   withheld(await render({ ...params, cursor: refresh }));
   withheld(await render({ ctx: params.ctx!, cursor: refresh }));
   withheld(await render({ ...params, refresh: 'x' + refresh }));
@@ -274,6 +312,7 @@ it.each([401, 403, 404, 503])('withholds all terms on continuation failure %i', 
 it('rejects switched, rebound, modified and duplicate cursors before dispatch', async () => {
   const params = await firstPage();
   const other = actor('ORG-B');
+  withheld(await render({ cursor: params.cursor! }));
   session.mockResolvedValue(other);
   withheld(await render(params));
   withheld(await render({ ...params, ctx: pageContext(other) }));
@@ -299,7 +338,7 @@ it('blocks a continuation after losing all roles in the pinned organization', as
 it('keeps the inbox closed with procurement alone', async () => {
   process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   try {
-    await expect(render()).rejects.toThrow('not found');
+    await expect(render({})).rejects.toThrow('not found');
     expect(gateway).not.toHaveBeenCalled();
   } finally {
     process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
@@ -321,7 +360,7 @@ it.each([
   { realm_access: { roles: ['SYSTEM_ADMIN'] } },
 ])('blocks excluded or unlinked authority %#', async (extra) => {
   session.mockResolvedValue(actor(authority, extra));
-  withheld(await render());
+  withheld(await render({ ctx: pageContext(actor()) }));
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -337,16 +376,17 @@ it.each([
       nextCursor: null,
     }),
   );
-  const html = await render();
+  const html = await render({ ctx: pageContext(actor()) });
   withheld(html);
   expect(html).toContain('دریافت کارتابل ممکن نشد');
 });
 
 it('starts with an empty inbox under the newly selected tenant', async () => {
   await firstPage();
-  session.mockResolvedValue(actor('ORG-B'));
+  const other = actor('ORG-B');
+  session.mockResolvedValue(other);
   gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
-  const html = await render();
+  const html = await render({ ctx: pageContext(other) });
   withheld(html);
   expect(html).toContain('درخواستی در انتظار تأیید شما نیست');
   const [url, init] = gateway.mock.calls[1];
@@ -359,7 +399,7 @@ it('withholds inconsistent or repeated cursor positions', async () => {
   gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor: null }));
   withheld(await render(params));
   gateway.mockResolvedValueOnce(Response.json({ items: [items[0]], nextCursor }));
-  withheld(await render());
+  withheld(await render({ ctx: pageContext(actor()) }));
 });
 
 it('drops the query when redirecting to sign in', async () => {
