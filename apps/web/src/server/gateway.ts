@@ -460,15 +460,13 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     await response.body?.cancel().catch(() => undefined);
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }
-  // `204 No Content` is a success with nothing to parse, and the platform
-  // answers it wherever the result is the absence of something —
-  // `POST /v1/memberships/:id/revoke` is `@HttpCode(204)`. Calling `.json()`
-  // on an empty body throws `Unexpected end of JSON input`, which would
-  // surface as a failed write *after* the service had already succeeded: the
-  // membership revoked, the page saying it was not, and a person retrying a
-  // thing that already happened. The caller's schema then parses `undefined`,
-  // which is what actually came back.
-  if (response.status === 204 || response.headers.get('content-length') === '0') {
+  // Only 204 confirms absence on a GET (e.g. the supplier's quotation).
+  // An empty 200 must fail JSON parsing. Keep explicitly empty write replies
+  // successful so a completed operation such as revocation isn't retried.
+  if (
+    response.status === 204 ||
+    (method !== 'GET' && response.headers.get('content-length') === '0')
+  ) {
     // Heard after the deadline: as unanswered as a timeout before the headers
     // (PR #722 r2 F2) — a write it answers is unconfirmed, never applied.
     if (performance.now() >= deadlineAt) {

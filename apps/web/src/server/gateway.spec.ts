@@ -27,6 +27,10 @@ import {
   UnresolvedSessionOrganization,
 } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
+import { rfqProfile } from '@/test/procurement/profiles';
+import { taggedReceipt } from '@/test/procurement/quotation-receipt';
+import type { RfqDetail } from './rfqs';
+import type { QuotationReceipt } from './rfq-quotation';
 
 /**
  * The single seam of the FU-249 environment check: credential-fetch.ts imports
@@ -794,6 +798,102 @@ describe('a read keeps today’s outcome; a write learns the outcome is unknown 
     expect(neverSent({ cause: { code: 'ECONNRESET' } })).toBe(false);
     expect(neverSent(new DOMException('aborted', 'TimeoutError'))).toBe(false);
     expect(neverSent(undefined)).toBe(false);
+  });
+});
+
+describe('supplier quotation receipt checks through the gateway', () => {
+  const supplier = {
+    subject: 'user',
+    username: 'supplier',
+    organizationId: ORG,
+    accessToken: actingAccessToken(ORG, ['SUPPLIER']),
+    accessTokenExpiresAt: 1900000600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+  const rfq: RfqDetail = {
+    id: 'RFQ-1',
+    organizationId: 'ORG-A',
+    aggregationId: 'AGG-1',
+    productId: 'product',
+    buyerFields: false,
+    version: 1,
+    procurementNature: 'INQUIRY',
+    status: 'PUBLISHED',
+    totalQuantity: 3,
+    issuedAt: '2026-12-16T08:00:00.000Z',
+    quotationClosingAt: '2026-12-16T09:00:00.000Z',
+    closedAt: null,
+    cancelledAt: null,
+    criteria: [
+      { code: 'Q', label: 'کیفیت', weightBp: 10000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+    ],
+  };
+  const receipt: QuotationReceipt = {
+    quotationId: 'QOT-1',
+    rfqId: rfq.id,
+    status: 'SUBMITTED',
+    revision: 1,
+    receivedAt: '2026-12-16T08:01:00.000Z',
+    contentCommitment: 'a'.repeat(64),
+    receipt: 'b'.repeat(64),
+    withdrawnAt: null,
+  };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  it.each([
+    [
+      'explicitly empty 200',
+      () => new Response(null, { headers: { 'content-length': '0' } }),
+      { kind: 'UNAVAILABLE' },
+    ],
+    ['empty 200 without length', () => new Response(null), { kind: 'UNAVAILABLE' }],
+    ['204', () => new Response(null, { status: 204 }), { kind: 'ABSENT' }],
+    [
+      'authenticated 200',
+      (init?: RequestInit) => Response.json(taggedReceipt(receipt, init, rfq.organizationId)),
+      { kind: 'UPDATED', receipt },
+    ],
+  ] as const)('interprets %s on GET /quotations/mine', async (_, respond, expected) => {
+    jest.useFakeTimers({ now: Date.parse('2026-12-16T08:02:00.000Z') });
+    jest.replaceProperty(process, 'env', {
+      NODE_ENV: 'test',
+      API_GATEWAY_URL: GATEWAY,
+      OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+      OIDC_CLIENT_ID: 'rasta-web',
+      WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+      WEB_SESSION_SECRET: 'synthetic-quotation-test-session-key',
+      RASTA_PROVINCE_PROFILE: rfqProfile,
+    });
+    const transport = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(rfq))
+      .mockImplementationOnce(async (_, init) => respond(init))
+      .mockRejectedValue(new Error('Unexpected gateway call'));
+    await jest.isolateModulesAsync(async () => {
+      const { checkReceipt, mintQuotation } = await import('./rfq-quotation');
+      const fields = mintQuotation(supplier, rfq);
+      expect(fields).not.toBeNull();
+      const result = await checkReceipt(supplier, {
+        baseline: fields?.baseline,
+        csrfToken: supplier.csrfToken,
+      });
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(transport).toHaveBeenNthCalledWith(
+        2,
+        GATEWAY + '/v1/rfqs/RFQ-1/quotations/mine',
+        expect.objectContaining({
+          method: 'GET',
+          headers: expect.objectContaining({ 'x-organization-id': ORG }),
+        }),
+      );
+      expect(result).toEqual(expected);
+    });
   });
 });
 
