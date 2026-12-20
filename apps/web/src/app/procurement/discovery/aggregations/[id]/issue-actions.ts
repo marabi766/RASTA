@@ -4,19 +4,86 @@ import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import { demandReplayWindowSeconds } from '@/server/demand-replay';
+import { fetchAggregation } from '@/server/demands';
+import { utcInstant } from '@/server/instant';
+import { pageHref } from '@/server/page-context';
+import { canIssueRfq, discoveryViews } from '@/server/rfq-capability';
+import { compareRfqInstants } from '@/server/rfq-instant';
 import { issueRfq, rfqDirectoryBuyer, type IssueResult } from '@/server/rfq-issue';
-import { discoveryCursorSchema } from '@/server/rfq-links';
+import { aggregationIdSchema, discoveryCursorSchema } from '@/server/rfq-links';
+import { csrfMatches } from '@/server/session';
+import { verifyPayload } from '@/server/signed-payload';
+import { isBoundSubmissionId } from '@/server/submission';
 import { fetchSuppliers } from '@/server/suppliers';
 import { isUnresolvedState } from '@/server/unconfirmed-retry';
 
 const GOODS = 'GOODS_SUPPLY';
 const ACTIVE = 'ACTIVE';
 const pageCursor = discoveryCursorSchema.nullable();
-const lookup = z.strictObject({
+const issueScope = z.strictObject({
   csrfToken: z.string().min(1),
   baseline: z.string().min(1),
-  cursor: pageCursor,
 });
+const lookup = issueScope.extend({ cursor: pageCursor });
+
+// Match mintRfqIssue's private signed payload without requiring supplier directory access.
+const ISSUE_PURPOSE = 'rfq-issue';
+const issueStamp = z.object({
+  id: aggregationIdSchema,
+  version: z.number().int().positive(),
+  aggregationClosedAt: utcInstant,
+  productId: z.string().min(1),
+  totalQuantity: z.number().int().positive(),
+  submissionId: z.string(),
+  issuedAt: z.number().int(),
+  deadline: z.number().int(),
+});
+
+export async function checkRfqIssue(input: unknown): Promise<string | null> {
+  try {
+    const request = issueScope.safeParse(input);
+    if (!request.success) return null;
+    const session = await currentSession();
+    if (
+      !session ||
+      !csrfMatches(session.csrfToken, request.data.csrfToken) ||
+      !canIssueRfq(session) ||
+      !discoveryViews(session).includes('buyer')
+    )
+      return null;
+
+    const now = Date.now();
+    const stamp = verifyPayload(session, ISSUE_PURPOSE, request.data.baseline, issueStamp, now);
+    if (
+      !stamp ||
+      !isBoundSubmissionId(stamp.submissionId, session) ||
+      now >= Math.min(stamp.deadline, stamp.issuedAt + demandReplayWindowSeconds() * 1000)
+    )
+      return null;
+
+    // Only the direct READY → RFQ_ISSUED transition can resolve the link.
+    // Another buyer may have issued it, so this is not a receipt for our POST.
+    const result = await fetchAggregation(session, stamp.id);
+    if (result.kind !== 'OK') return null;
+    const row = result.data;
+    if (
+      row.status !== 'RFQ_ISSUED' ||
+      !row.rfqId ||
+      row.version !== stamp.version + 1 ||
+      row.productId !== stamp.productId ||
+      row.totalQuantity !== stamp.totalQuantity ||
+      !row.closedAt ||
+      compareRfqInstants(row.closedAt, stamp.aggregationClosedAt) !== 0
+    )
+      return null;
+    return pageHref(session, `/procurement/discovery/${encodeURIComponent(row.rfqId)}`, {
+      side: 'BUYER',
+    });
+  } catch {
+    return null;
+  }
+}
 
 export type RfqSupplierPage =
   | {
