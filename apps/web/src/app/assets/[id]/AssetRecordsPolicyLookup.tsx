@@ -3,6 +3,7 @@
 import { TZDate } from '@date-fns/tz';
 import {
   Fragment,
+  useCallback,
   useEffect,
   useEffectEvent,
   useRef,
@@ -248,7 +249,15 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
   );
 }
 
-function HistoryByDate({ history }: { history: readonly PolicyItem[] }): ReactNode {
+const REVEAL_POLICY = 'نمایش در فهرست بیمه‌نامه‌ها';
+
+function HistoryByDate({
+  history,
+  onReveal,
+}: {
+  history: readonly PolicyItem[];
+  onReveal: (anchor: string | undefined) => void;
+}): ReactNode {
   const field = useRef<HTMLDivElement>(null);
   const [reset, setReset] = useState(0);
   const [day, setDay] = useState<string | null>('');
@@ -350,6 +359,16 @@ function HistoryByDate({ history }: { history: readonly PolicyItem[] }): ReactNo
               <p>{p.period}</p>
               <p>وضعیت هنگام نمایش صفحه: {p.status}</p>
               <p>نتیجهٔ ثبت‌شدهٔ مقایسهٔ شبیه‌سازی‌شده: {p.verification ?? UNKNOWN}</p>
+              {p.historyAnchor && (
+                <Button
+                  type="button"
+                  tone="secondary"
+                  aria-label={`${REVEAL_POLICY} — ${withoutBidiControls(p.number)} — ${withoutBidiControls(p.insurer)}`}
+                  onClick={() => onReveal(p.historyAnchor)}
+                >
+                  {REVEAL_POLICY}
+                </Button>
+              )}
             </li>
           ))}
         </ul>
@@ -404,32 +423,39 @@ export function AssetRecordsPolicyLookup({
 }): ReactNode {
   const [query, setQuery] = useState('');
   const input = useRef<HTMLInputElement>(null);
-  const pendingAnchor = useRef<string | undefined>(undefined);
+  const historyList = useRef<HTMLUListElement>(null);
+  const [pendingAnchor, setPendingAnchor] = useState<string>();
+  const reveal = useCallback(
+    (anchor: string | undefined): void => {
+      if (!anchor || !history.some((row) => row.historyAnchor === anchor)) return;
+      const all = document.getElementById('policies-all');
+      if (all instanceof HTMLInputElement) all.checked = true;
+      setQuery('');
+      setPendingAnchor(anchor);
+    },
+    [history],
+  );
+
   // Same-page redirects can preserve both the typed number and the selected view.
   // Only reset them for a destination present in the new authorized history.
   useEffect(() => {
-    pendingAnchor.current = undefined;
     const params = new URL(window.location.href).searchParams;
     const contexts = params.getAll(CONTEXT_PARAM);
     const destinations = params.getAll('policyFocus');
     if (!context || contexts.length !== 1 || contexts[0] !== context || destinations.length !== 1)
       return;
-    const anchor = destinations[0];
-    if (!anchor || !history.some((row) => row.historyAnchor === anchor)) return;
-    pendingAnchor.current = anchor;
-    const all = document.getElementById('policies-all');
-    if (all instanceof HTMLInputElement) all.checked = true;
-    setQuery('');
-  }, [history, context]);
+    reveal(destinations[0]);
+  }, [reveal, context]);
 
   // Wait for filtered-out cards to mount. Subsequent searches remain local.
   useEffect(() => {
-    if (query || !pendingAnchor.current) return;
-    const row = document.getElementById(pendingAnchor.current);
-    pendingAnchor.current = undefined;
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView?.({ block: 'center' });
-  }, [history, context, query]);
+    if (!pendingAnchor) return;
+    setPendingAnchor(undefined);
+    const row = document.getElementById(pendingAnchor);
+    if (query || !row || row.parentElement !== historyList.current) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView?.({ block: 'center' });
+  }, [pendingAnchor, query]);
 
   const hydrated = useSyncExternalStore(
     subscribeNever,
@@ -487,6 +513,7 @@ export function AssetRecordsPolicyLookup({
   );
   const list = (
     <ul
+      ref={historyList}
       className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden peer-has-[.upcoming:checked]:hidden ${
         mismatchCount === 0
           ? 'peer-has-[.mismatch:checked]:hidden'
@@ -533,7 +560,7 @@ export function AssetRecordsPolicyLookup({
           history={history}
         />
       )}
-      {hydrated && <HistoryByDate history={history} />}
+      {hydrated && <HistoryByDate history={history} onReveal={reveal} />}
       {lookup}
       {filters}
       {rows.length > 0 && (

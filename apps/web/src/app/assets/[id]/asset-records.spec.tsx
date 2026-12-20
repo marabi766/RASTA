@@ -865,6 +865,90 @@ describe('fixture comparison', () => {
         fireEvent.change(input(), { target: { value } });
       };
 
+      const revealResult = (insurer: string): void => {
+        const result = byDate().getByText(insurer).closest('li')!;
+        fireEvent.click(
+          within(result).getByRole('button', { name: /نمایش در فهرست بیمه‌نامه‌ها/ }),
+        );
+      };
+
+      it('reveals the exact date result behind both filters and keeps renewal on its eligible card', () => {
+        const url = window.location.href;
+        const eligible = { ...sooner, historyAnchor: 'policy-sooner' };
+        const blocked = { ...later, historyAnchor: 'policy-later', renewalEligible: false };
+        const policies = ok([blocked, longer, eligible]);
+        render(<AssetRecords {...renewalProps} renewal={undefined} policies={policies} />);
+        fireEvent.click(section().getByRole('radio', { name: 'مغایرت با نمونه (۲)' }));
+        search(longer.policyNumber);
+        enterDate('۱۴۰۵/۱۰/۲۰');
+        expect(document.getElementById(eligible.historyAnchor)).toBeNull();
+        expect(byDate().getAllByText(later.policyNumber)).toHaveLength(2);
+        expect(
+          byDate().getAllByRole('button', { name: /نمایش در فهرست بیمه‌نامه‌ها/ }),
+        ).toHaveLength(2);
+        expect(
+          within(byDate().getByText(longer.policyNumber).closest('li')!).queryByRole('button'),
+        ).toBeNull();
+        expect(byDate().queryByRole('link')).toBeNull();
+        revealResult(eligible.insurerName);
+        expect(input()).toHaveValue('');
+        expect(section().getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۳)' })).toBeChecked();
+        const card = document.getElementById(eligible.historyAnchor)!;
+        expect(card).toBeVisible();
+        expect(card).toHaveFocus();
+        expect(within(card).getByRole('link')).toHaveAttribute(
+          'href',
+          `/assets/AST-TEST?renewalPolicyId=${eligible.id}&ctx=pinned#insurance-quotes`,
+        );
+
+        fireEvent.click(section().getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' }));
+        const other = document.getElementById(blocked.historyAnchor)!;
+        expect(other).not.toBeVisible();
+        revealResult(blocked.insurerName);
+        expect(other).toBeVisible();
+        expect(other).toHaveFocus();
+        expect(within(other).queryByRole('link')).toBeNull();
+        expect(window.location.href).toBe(url);
+      });
+
+      it('rebinds date results to refreshed history and resets them across tenants with reused IDs', () => {
+        const original = { ...sooner, historyAnchor: 'policy-original' };
+        const props = { ...renewalProps, renewal: undefined };
+        const { rerender } = render(<AssetRecords {...props} policies={ok([original, later])} />);
+        enterDate('۱۴۰۵/۱۰/۲۰');
+        revealResult(original.insurerName);
+        expect(document.getElementById(original.historyAnchor)).toHaveFocus();
+
+        const fresh = { ...later, historyAnchor: 'policy-fresh', renewalEligible: false };
+        rerender(<AssetRecords {...props} policies={ok([fresh])} />);
+        expect(byDate().queryByText(original.insurerName)).toBeNull();
+        expect(document.getElementById(original.historyAnchor)).toBeNull();
+        revealResult(fresh.insurerName);
+        const card = document.getElementById(fresh.historyAnchor)!;
+        expect(card).toHaveFocus();
+        expect(within(card).queryByRole('link')).toBeNull();
+
+        const other = {
+          ...fresh,
+          historyAnchor: 'policy-other-tenant',
+          insurerName: 'بیمهٔ نمونه ج',
+        };
+        rerender(
+          <AssetRecords
+            {...props}
+            quoteLinks={{ ...quoteLinks, context: 'other' }}
+            policies={ok([other])}
+          />,
+        );
+        expect(byDate().getByRole('textbox')).toHaveValue('');
+        expect(byDate().queryByRole('list')).toBeNull();
+        expect(card).not.toBeInTheDocument();
+        expect(document.getElementById(other.historyAnchor)).not.toHaveFocus();
+        enterDate('۱۴۰۵/۱۰/۲۰');
+        revealResult(other.insurerName);
+        expect(document.getElementById(other.historyAnchor)).toHaveFocus();
+      });
+
       it('looks across duplicate numbers and clears only the date, preserving both list filters', async () => {
         const url = window.location.href;
         render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
