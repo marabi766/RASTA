@@ -20,6 +20,7 @@ const order = id('ORD');
 const transaction = id('TXN');
 const settlement = id('STL');
 const gross = 9007199254740993n;
+const defaultCommission = 1n;
 const rewardIds = [id('RWD'), id('RWD')].sort();
 
 describe('purchase reversal review boundary', () => {
@@ -104,7 +105,12 @@ describe('purchase reversal review boundary', () => {
 });
 
 // Shadow only this session's relations. No production triggers or posted records are modified.
-async function seed(tx: Tx, status: TransactionStatus, purchaseGross: bigint): Promise<void> {
+async function seed(
+  tx: Tx,
+  status: TransactionStatus,
+  purchaseGross: bigint,
+  commission: bigint,
+): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
@@ -120,7 +126,7 @@ async function seed(tx: Tx, status: TransactionStatus, purchaseGross: bigint): P
     VALUES (${buyer}, 'member-a', 101, 42), (${buyer}, 'member-b', 32, 0),
            (${foreign}, 'member-a', 87, 11)
   `;
-  await seedPurchase(tx, status, buyer, order, transaction, settlement, purchaseGross);
+  await seedPurchase(tx, status, buyer, order, transaction, settlement, purchaseGross, commission);
   // Matching only one side of the link, or both in another tenant, cannot create a case.
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
@@ -165,18 +171,19 @@ async function seedPurchase(
   transactionId: string,
   settlementId: string,
   purchaseGross = gross,
+  commission = defaultCommission,
 ): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
       source_reference, transaction_type, business_line, status, gross_amount_minor,
       commission_amount_minor, net_amount_minor, currency)
     VALUES (${transactionId}, ${owner}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
-            ${status}::"TransactionStatus", ${purchaseGross}, 1, ${purchaseGross - 1n}, 'IRR')
+            ${status}::"TransactionStatus", ${purchaseGross}, ${commission}, ${purchaseGross - commission}, 'IRR')
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
       payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${purchaseGross}, 1, ${purchaseGross - 1n}, 'IRR')
+    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${purchaseGross}, ${commission}, ${purchaseGross - commission}, 'IRR')
   `;
 }
 
@@ -198,6 +205,28 @@ function applications(
   return runWithContext(reviewer(organizationId), () =>
     readAppliedPurchaseReversals(tx, organizationId, query),
   );
+}
+
+function expectedAmounts(
+  appliedGrossMinor: bigint,
+  appliedCommissionMinor: bigint,
+): {
+  appliedGrossMinor: bigint;
+  appliedNetMinor: bigint;
+  appliedCommissionMinor: bigint;
+  remainingGrossMinor: bigint;
+  remainingNetMinor: bigint;
+  remainingCommissionMinor: bigint;
+} {
+  const appliedNetMinor = appliedGrossMinor - appliedCommissionMinor;
+  return {
+    appliedGrossMinor,
+    appliedNetMinor,
+    appliedCommissionMinor,
+    remainingGrossMinor: gross - appliedGrossMinor,
+    remainingNetMinor: gross - defaultCommission - appliedNetMinor,
+    remainingCommissionMinor: defaultCommission - appliedCommissionMinor,
+  };
 }
 
 function reviewer(organizationId: string): ReturnType<typeof createSystemContext> {
@@ -331,10 +360,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     status: TransactionStatus,
     run: (tx: Tx) => Promise<void>,
     purchaseGross = gross,
+    commission = defaultCommission,
   ): Promise<void> {
     return asActor({ organizationId: buyer }, () =>
       db.$transaction(async (tx) => {
-        await seed(tx, status, purchaseGross);
+        await seed(tx, status, purchaseGross, commission);
         const buyerBefore = await balances(tx, buyer);
         const foreignBefore = await balances(tx, foreign);
         await run(tx);
@@ -399,8 +429,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             settlementId: settlement,
             status: 'PARTIALLY_APPLIED',
             hasPendingCase: false,
-            appliedGrossMinor: 5n,
-            remainingGrossMinor: gross - 5n,
+            ...expectedAmounts(5n, 1n),
           },
         ],
       };
@@ -532,8 +561,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         settlementId: settlement,
         status: partial.status,
         hasPendingCase: false,
-        appliedGrossMinor: gross - 1n,
-        remainingGrossMinor: 1n,
+        ...expectedAmounts(gross - 1n, 1n),
       };
       const beforePartial = await writes(tx);
       const mismatch = { reservationPointMismatchOnly: true };
@@ -573,8 +601,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const full = {
         ...application,
         status: 'APPLIED',
-        appliedGrossMinor: gross,
-        remainingGrossMinor: 0n,
+        ...expectedAmounts(gross, 1n),
       };
       await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [full] });
       const outstanding = {
@@ -965,14 +992,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         ruleId: string,
         organizationId = buyer,
         orderId = id('ORD'),
-      ): Promise<{
-        orderId: string;
-        settlementId: string;
-        status: 'APPLIED';
-        hasPendingCase: boolean;
-        appliedGrossMinor: bigint;
-        remainingGrossMinor: bigint;
-      }> {
+      ): Promise<NonNullable<Awaited<ReturnType<typeof applications>>>['items'][number]> {
         const transactionId = id('TXN');
         const settlementId = `STL_${digit.repeat(26)}`;
         const subject = organizationId === buyer ? 'member-a' : 'member-c';
@@ -999,8 +1019,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           settlementId,
           status: 'APPLIED',
           hasPendingCase: false,
-          appliedGrossMinor: gross,
-          remainingGrossMinor: 0n,
+          ...expectedAmounts(gross, 1n),
         };
       }
 
@@ -1100,24 +1119,21 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         settlementId: partial.settlementId,
         status: 'PARTIALLY_APPLIED',
         hasPendingCase: false,
-        appliedGrossMinor: 1n,
-        remainingGrossMinor: gross - 1n,
+        ...expectedAmounts(1n, 0n),
       };
       const second = {
         orderId: full.orderId,
         settlementId: full.settlementId,
         status: 'APPLIED',
         hasPendingCase: false,
-        appliedGrossMinor: gross,
-        remainingGrossMinor: 0n,
+        ...expectedAmounts(gross, 1n),
       };
       const last = {
         orderId: mixed.orderId,
         settlementId: mixed.settlementId,
         status: 'PARTIALLY_APPLIED',
         hasPendingCase: true,
-        appliedGrossMinor: 1n,
-        remainingGrossMinor: gross - 1n,
+        ...expectedAmounts(1n, 0n),
       };
       const page = { items: [first, second], nextCursor: full.settlementId };
       const before = await writes(tx);
@@ -1298,8 +1314,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                   settlementId: settlement,
                   hasPendingCase,
                   status: amount === gross ? 'APPLIED' : 'PARTIALLY_APPLIED',
-                  appliedGrossMinor: amount,
-                  remainingGrossMinor: gross - amount,
+                  ...expectedAmounts(amount, 1n),
                 },
               ]
             : [],
@@ -1394,7 +1409,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         );
         await expect(applications(tx)).resolves.toMatchObject({
           items: [
-            { appliedGrossMinor: appliedGross, remainingGrossMinor: purchaseGross - appliedGross },
+            {
+              appliedGrossMinor: appliedGross,
+              appliedNetMinor: cases.reduce((sum, item) => sum + item.netMinor, 0n),
+              appliedCommissionMinor: cases.reduce((sum, item) => sum + item.commissionMinor, 0n),
+              remainingGrossMinor: purchaseGross - appliedGross,
+              remainingNetMinor: 21n,
+              remainingCommissionMinor: 0n,
+            },
           ],
         });
         await expect(read(undefined, foreign)).resolves.toBeNull();
@@ -1438,17 +1460,29 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
-  it('counts only verified applied gross IRR on replay and completion without changing points', async () => {
+  it.each([
+    { component: 'net', fee: 0n },
+    { component: 'commission', fee: 2n },
+  ])('withholds matching gross when applied $component exceeds the settlement', async ({ fee }) => {
+    await check('REVERSED', async (tx) => {
+      await applied(tx, gross, fee);
+      const before = await writes(tx);
+      await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
+  it('reconciles applied and remaining IRR on partial and full replay without writes', async () => {
     await check(
       'PARTIALLY_REVERSED',
       async (tx) => {
-        await applied(tx, 20n, 0n);
-        await applied(tx, 30n, 0n);
+        await applied(tx, 20n, 2n);
+        await applied(tx, 35n, 3n);
         await applied(tx, 7n, 0n, { organizationId: foreign });
         await tx.$executeRaw`
           INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id,
             status, gross_minor, commission_minor, net_minor)
-          VALUES (${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 50, 1, 49)
+          VALUES (${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 45, 4, 41)
         `;
 
         async function verify(completed: boolean): Promise<void> {
@@ -1460,14 +1494,27 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                 settlementId: settlement,
                 status: completed ? 'APPLIED' : 'PARTIALLY_APPLIED',
                 hasPendingCase: !completed,
-                appliedGrossMinor: completed ? 100n : 50n,
-                remainingGrossMinor: completed ? 0n : 50n,
+                appliedGrossMinor: completed ? 100n : 55n,
+                appliedNetMinor: completed ? 91n : 50n,
+                appliedCommissionMinor: completed ? 9n : 5n,
+                remainingGrossMinor: completed ? 0n : 45n,
+                remainingNetMinor: completed ? 0n : 41n,
+                remainingCommissionMinor: completed ? 0n : 4n,
               },
             ],
           };
-          await expect(applications(tx)).resolves.toStrictEqual(page);
-          await expect(applications(tx)).resolves.toStrictEqual(page);
+          const result = await applications(tx);
+          expect(result).toStrictEqual(page);
+          const item = result!.items[0]!;
+          expect(item.appliedGrossMinor).toBe(item.appliedNetMinor + item.appliedCommissionMinor);
+          expect(item.remainingGrossMinor).toBe(
+            item.remainingNetMinor + item.remainingCommissionMinor,
+          );
+          await expect(applications(tx)).resolves.toStrictEqual(result);
           await expect(applications(tx, foreign)).resolves.toStrictEqual({ items: [] });
+          await runWithContext(reviewer(foreign), async () => {
+            await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toBeNull();
+          });
           await expect(summary(tx)).resolves.toMatchObject({ matchedGrossPoints: 8n });
           expect(await writes(tx)).toBe(before);
         }
@@ -1491,6 +1538,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         await verify(true);
       },
       100n,
+      9n,
     );
   });
 
@@ -1513,8 +1561,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             settlementId: settlement,
             status: 'APPLIED',
             hasPendingCase: true,
-            appliedGrossMinor: gross,
-            remainingGrossMinor: 0n,
+            ...expectedAmounts(gross, 1n),
           },
         ],
       });
@@ -1560,8 +1607,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
               settlementId: settlement,
               status: 'PARTIALLY_APPLIED',
               hasPendingCase,
-              appliedGrossMinor: gross - 1n,
-              remainingGrossMinor: 1n,
+              ...expectedAmounts(gross - 1n, 1n),
             },
           ],
         });
