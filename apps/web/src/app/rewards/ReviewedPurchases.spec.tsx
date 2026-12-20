@@ -100,6 +100,25 @@ function select(name: string, numbers: string[], summary: string): void {
   expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
 }
 
+it('separates changed pending flags from incomplete comparisons without changing gross totals', async () => {
+  render(
+    await page({
+      ...first,
+      refreshRef: 'opaque-test',
+      priorEvidence: [
+        { status: 'PENDING', hasPendingCase: true },
+        { status: 'PARTIALLY_APPLIED', hasPendingCase: false },
+        'UNAVAILABLE',
+        'MISSING',
+        { status: 'APPLIED', hasPendingCase: false },
+      ],
+    }),
+  );
+  expect(screen.getByRole('button', { name: 'بررسی دوبارهٔ همین خریدها' })).toBeVisible();
+  select('وضعیت تغییر کرده (۱)', ['۲'], '۱ خرید متمایز در فهرست فعلی، ۲۰ امتیاز ناخالص');
+  select('مقایسه ممکن نیست (۳)', ['۳', '۴', '۵'], '۳ خرید متمایز در فهرست فعلی، ۱۲۰ امتیاز ناخالص');
+});
+
 it('counts visible grants once per cohort, including overlap, unavailable evidence and empty filters', async () => {
   render(await page(first));
   const allSummary = '۶ خرید متمایز در فهرست فعلی، ۲۱۵ امتیاز ناخالص';
