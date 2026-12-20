@@ -57,6 +57,8 @@ const purchaseLinkSeconds = 60 * 60;
 const purchaseLink = z.object({ grantId: grantCursor });
 const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
 const evaluationPurpose = 'reward-purchase-evaluation';
+const recheckPurpose = 'reward-purchase-recheck';
+const evaluationRef = z.string().regex(/^[a-f0-9]{64}$/);
 const evaluationSeconds = 5 * 60;
 const evaluationNotice = z
   .object({
@@ -95,6 +97,7 @@ interface MyRewards {
     evaluatedAt: string;
     outstandingRuleCount: number;
     detailToken?: string;
+    recheckToken?: string;
   }[];
   readonly purchaseSummary?: {
     grossPoints: number;
@@ -132,6 +135,12 @@ function groupPurchases(
 // GET /me defaults to the latest 25 grants or 25 distinct purchases. Never derive the total from this window.
 export const RECENT_GRANT_LIMIT = 25;
 export const EXPANDED_GRANT_LIMIT = 100;
+// Outstanding evaluations only appear on the first unfiltered purchase page.
+const recheckLink = z.object({
+  evaluationRef,
+  evaluatedAt: z.iso.datetime({ precision: 3 }),
+  limit: z.int().min(1).max(EXPANDED_GRANT_LIMIT).optional(),
+});
 
 function rewardOwner(session: WebSession): {
   organizationId: z.ZodLiteral<string>;
@@ -164,22 +173,40 @@ export function readPurchaseEvaluation(
   return verifyPayload(session, evaluationPurpose, token, evaluationNotice) ?? undefined;
 }
 
-export async function lookupPurchase(
-  session: WebSession,
-  orderId: unknown,
-): Promise<
-  { detail: string } | { evaluation: string } | { lookup: 'invalid' | 'missing' | 'unavailable' }
-> {
-  const owner = rewardOwner(session);
-  if (!owner) return { lookup: 'unavailable' };
+type LookupResult =
+  | { detail: string }
+  | { evaluation: string }
+  | { lookup: 'invalid' | 'missing' | 'unavailable' | 'stale' };
+
+export async function lookupPurchase(session: WebSession, orderId: unknown): Promise<LookupResult> {
   const parsed = purchaseOrderId.safeParse(orderId);
   if (!parsed.success) return { lookup: 'invalid' };
-  // This read uses POST solely to keep the private order ID out of request URLs.
+  return readPurchaseLookup(session, { orderId: parsed.data });
+}
+
+export async function recheckPurchase(
+  session: WebSession,
+  token: unknown,
+): Promise<LookupResult & { limit?: string }> {
+  const link = verifyPayload(session, recheckPurpose, token, recheckLink);
+  if (!link) return { lookup: 'stale' };
+  const { limit, ...reference } = link;
+  const result = await readPurchaseLookup(session, reference);
+  return limit === undefined ? result : { ...result, limit: String(limit) };
+}
+
+async function readPurchaseLookup(
+  session: WebSession,
+  body: { orderId: string } | Omit<z.infer<typeof recheckLink>, 'limit'>,
+): Promise<LookupResult> {
+  const owner = rewardOwner(session);
+  if (!owner) return { lookup: 'unavailable' };
+  // This read uses POST solely to keep purchase references out of request URLs.
   const reply = await writeThroughGateway(session, {
     method: 'POST',
     path: '/v1/rewards/me/purchase/lookup',
     idempotency: 'NONE',
-    body: { orderId: parsed.data },
+    body,
     schema: z.union([
       z.object({ ...owner, grantId: grantCursor }).strict(),
       z.object({ ...owner, grantId: z.null() }).strict(),
@@ -361,6 +388,7 @@ export async function fetchMyRewards(
                     evaluatedAt: utcInstant,
                     outstandingRuleCount: z.number().int().positive().safe(),
                     matchedGrantId: grantCursor.nullable(),
+                    evaluationRef: evaluationRef.optional(),
                   })
                   .strict(),
               )
@@ -419,10 +447,20 @@ export async function fetchMyRewards(
       const { grossPoints, orderCount, byRule } = purchaseSummary;
       const anchors = new Set<string>();
       let previousTime = Infinity;
-      for (const { evaluatedAt, matchedGrantId } of outstandingPurchases ?? []) {
+      const references = new Set<string>();
+      for (const { evaluatedAt, matchedGrantId, evaluationRef } of outstandingPurchases ?? []) {
         const time = Date.parse(evaluatedAt);
         if (time > previousTime) return false;
         previousTime = time;
+        if (evaluationRef) {
+          if (
+            matchedGrantId ||
+            references.has(evaluationRef) ||
+            new Date(time).toISOString() !== evaluatedAt
+          )
+            return false;
+          references.add(evaluationRef);
+        }
         if (matchedGrantId === null) continue;
         if (!balance || anchors.has(matchedGrantId) || (!nextCursor && !ids.has(matchedGrantId)))
           return false;
@@ -492,10 +530,18 @@ export async function fetchMyRewards(
       ...(outstandingPurchases
         ? {
             outstandingPurchases: outstandingPurchases.map(
-              ({ evaluatedAt, outstandingRuleCount, matchedGrantId }) => ({
+              ({ evaluatedAt, outstandingRuleCount, matchedGrantId, evaluationRef }) => ({
                 evaluatedAt,
                 outstandingRuleCount,
                 ...(matchedGrantId ? { detailToken: purchaseToken(session, matchedGrantId) } : {}),
+                ...(evaluationRef && {
+                  recheckToken: signPayload(
+                    session,
+                    recheckPurpose,
+                    { evaluationRef, evaluatedAt, limit: requestedLimit },
+                    purchaseLinkSeconds,
+                  ),
+                }),
               }),
             ),
           }

@@ -555,6 +555,141 @@ describe('exact purchase lookup', () => {
     throw new Error('Expected rewards redirect');
   }
 
+  const evaluationRef = 'a'.repeat(64);
+  const history = { ...query, limit: '1' };
+
+  async function pendingForm(params: Record<string, string> = history): Promise<FormData> {
+    answer({
+      balance: null,
+      rewards: [],
+      outstandingPurchases: [{ ...pendingPurchase, evaluationRef }],
+      purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+    });
+    const html = await render(params);
+    expect(html).toContain('بررسی دوبارهٔ امتیاز این خرید');
+    expect(html).not.toMatch(/detail=|موجودی فعلی امتیازهای من/);
+    if (params.evaluation) {
+      expect(html).toContain('در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.');
+    }
+    const markup =
+      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="recheck"')) ?? '';
+    const form = new FormData();
+    for (const [, name, value] of markup.matchAll(
+      /name="(csrf|submission|recheck)" value="([^"]+)"/g,
+    )) {
+      if (name && value) form.set(name, value);
+    }
+    expect(form.has('recheck')).toBe(true);
+    gateway.mockClear();
+    return form;
+  }
+
+  it('rechecks an empty evaluation without awarding points and opens a later grant in the same history', async () => {
+    let form = await pendingForm();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      gateway.mockResolvedValueOnce(
+        Response.json({
+          ...owner,
+          grantId: null,
+          evaluation: 'EVALUATED',
+          outstandingRuleCount: 2,
+        }),
+      );
+      const url = await submit(form);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const request = gateway.mock.calls[0];
+      expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup');
+      expect(request?.[1]).toMatchObject({
+        method: 'POST',
+        body: JSON.stringify({ evaluationRef, evaluatedAt: pendingPurchase.evaluatedAt }),
+      });
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({ ...history, evaluation: expect.any(String) });
+      form = await pendingForm(params);
+    }
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: purchaseGrant.id }));
+    const url = await submit(form);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ...history,
+      detail: expect.any(String),
+    });
+    expectNotDisclosed(url.href, [evaluationRef, purchaseGrant.id, orderId]);
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: 1200,
+      grants: [
+        {
+          ...owner,
+          id: purchaseGrant.id,
+          points: 1200,
+          grantedAt: purchaseGrant.grantedAt,
+          triggerEvent: 'ORDER_COMPLETED',
+        },
+      ],
+    });
+    const page = await render(Object.fromEntries(url.searchParams));
+    expect(page).toContain('بازگشت به سابقهٔ خریدها');
+    expect(page).toContain(
+      pageHref(member(), '/rewards#recent-grants', { history: 'purchases', limit: '1' }).replaceAll(
+        '&',
+        '&amp;',
+      ),
+    );
+    expect(page).toContain('۱٬۲۰۰ امتیاز');
+    expectNotDisclosed(page, [orderId, purchaseGrant.id, evaluationRef, 'private-reversal']);
+  });
+
+  it('rejects altered, ambiguous and foreign rechecks before lookup even with fresh submission IDs', async () => {
+    const token = String((await pendingForm()).get('recheck'));
+    function recheckForm(session = member()): FormData {
+      const form = formFor(orderId, session);
+      form.delete('orderId');
+      form.set('recheck', token);
+      return form;
+    }
+    const altered = recheckForm();
+    altered.set('recheck', token + 'x');
+    const mixed = recheckForm();
+    mixed.set('orderId', orderId);
+    const duplicate = recheckForm();
+    duplicate.append('recheck', token);
+    const forged = recheckForm();
+    forged.set(CSRF_FIELD, 'forged');
+    for (const form of [altered, mixed, duplicate, forged]) {
+      expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+    }
+    const otherTenant = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(otherTenant);
+    expect((await submit(recheckForm(otherTenant))).searchParams.get('lookup')).toBe('stale');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('withholds any detail or notice for foreign or reversal-bearing recheck responses', async () => {
+    const form = await pendingForm();
+    for (const extra of [
+      { organizationId: 'ORG-B' },
+      { userId: 'USR-B' },
+      { reversalId: 'private-reversal' },
+    ]) {
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...owner, grantId: purchaseGrant.id, ...extra }),
+      );
+      expect(Object.fromEntries((await submit(form)).searchParams)).toEqual({
+        ...history,
+        lookup: 'unavailable',
+      });
+    }
+  });
+
   it('uses the rendered form to open all grants outside the current page and dates without exposing the order', async () => {
     answer({
       balance,
@@ -1368,7 +1503,7 @@ it('shows grantless evaluations without an order ID and counts only points poste
   expect(empty).toContain('۲ قاعده بدون امتیاز ثبت‌شده');
   expect(empty).toContain(pendingPurchase.evaluatedAt);
   expect(empty).toContain('برای این ارزیابی هنوز امتیازی ثبت نشده است.');
-  expect(empty).not.toMatch(/موجودی فعلی امتیازهای من|detail=|private-/);
+  expect(empty).not.toMatch(/موجودی فعلی امتیازهای من|detail=|private-|name="recheck"/);
   expect(String(gateway.mock.calls[0]?.[0])).toBe(purchasesUrl);
 
   answer({
@@ -1411,6 +1546,8 @@ it('withholds the snapshot for foreign, non-evaluated or inconsistent outstandin
     { triggerEvent: 'USAGE_RECORDED' },
     { outstandingRuleCount: 0 },
     { evaluatedAt: 'private-time' },
+    { evaluationRef: 'private-order' },
+    { evaluationRef: 'a'.repeat(64), matchedGrantId: purchaseGrant.id },
     { sourceReference: 'private-order' },
     { matchedGrantId: rewardId(1) },
     { points: 123 },

@@ -648,7 +648,7 @@ export default async function RewardsPage({
                   </p>
                   <ol className="mt-2 divide-y divide-border">
                     {result.data.outstandingPurchases.map(
-                      ({ evaluatedAt, outstandingRuleCount, detailToken }, index) => (
+                      ({ evaluatedAt, outstandingRuleCount, detailToken, recheckToken }, index) => (
                         <li
                           key={index}
                           className="flex flex-wrap items-center justify-between gap-2 py-2"
@@ -663,9 +663,29 @@ export default async function RewardsPage({
                               امتیازهای ثبت‌شدهٔ این خرید
                             </ButtonLink>
                           ) : (
-                            <span className="text-sm text-content-muted">
-                              برای این ارزیابی هنوز امتیازی ثبت نشده است.
-                            </span>
+                            <>
+                              <span className="text-sm text-content-muted">
+                                برای این ارزیابی هنوز امتیازی ثبت نشده است.
+                              </span>
+                              {recheckToken && (
+                                <form action={findPurchasePoints}>
+                                  <input
+                                    type="hidden"
+                                    name={CSRF_FIELD}
+                                    value={session.csrfToken}
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name={SUBMISSION_FIELD}
+                                    value={mintSubmissionId(session)}
+                                  />
+                                  <input type="hidden" name="recheck" value={recheckToken} />
+                                  <Button type="submit" tone="quiet">
+                                    بررسی دوبارهٔ امتیاز این خرید
+                                  </Button>
+                                </form>
+                              )}
+                            </>
                           )}
                         </li>
                       ),

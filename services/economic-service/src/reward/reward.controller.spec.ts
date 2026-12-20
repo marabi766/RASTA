@@ -199,7 +199,10 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   // Only the transaction client can combine grants and balance for standing.
   const tx = {
     ...snapshot,
-    rewardSourceEvaluation: { findFirst: jest.fn().mockResolvedValue(null) },
+    rewardSourceEvaluation: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
     reward: {
@@ -1232,6 +1235,91 @@ describe('reward module selection', () => {
       expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
     });
 
+    it('rechecks the same owned decision until a grant posts without awarding points', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const triggerEvent = purchase.triggerEvent;
+      const evaluatedAt = at.toISOString();
+      const pending = {
+        ...owner,
+        triggerEvent,
+        outcome: 'EVALUATED',
+        evaluatedAt: at,
+        outstandingRuleCount: 1,
+        matchedGrantId: null,
+        sourceReference: orderId,
+      };
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([pending]);
+      const page = await api('driver')
+        .get(root + '/me')
+        .query({ triggerEvent })
+        .expect(200);
+      const evaluationRef: string = page.body.outstandingPurchases[0].evaluationRef;
+      const input = { evaluatedAt, evaluationRef };
+      const read = () => api('driver').post(lookupPath).send(input).expect(200);
+      const decision = {
+        organizationId: owner.organizationId,
+        subjectUserId: owner.userId,
+        triggerEvent,
+        sourceReference: orderId,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        evaluatedAt: at,
+        ruleIds: ['private'],
+      };
+      const missing = { ...owner, grantId: null };
+      for (const invalid of [
+        { organizationId: tenantB },
+        { subjectUserId: 'USR_admin' },
+        { origin: 'BACKFILL' },
+        { outcome: 'NO_RULE' },
+      ]) {
+        tx.rewardSourceEvaluation.findMany.mockResolvedValueOnce([{ ...decision, ...invalid }]);
+        expect((await read()).body).toEqual(missing);
+      }
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue([
+        { ...decision, sourceReference: 'ORD_other' },
+        decision,
+      ]);
+      await api('driver')
+        .post(lookupPath)
+        .send({ ...input, orderId })
+        .expect(400);
+      await api('driver')
+        .post(lookupPath)
+        .send({ ...input, evaluationRef: '0'.repeat(64) })
+        .expect(200, missing);
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect((await read()).body).toEqual({
+          ...missing,
+          evaluation: 'EVALUATED',
+          outstandingRuleCount: 1,
+        });
+      }
+      expect(tx.rewardSourceEvaluation.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: owner.organizationId,
+            subjectUserId: owner.userId,
+            triggerEvent,
+            origin: 'EVENT',
+            outcome: 'EVALUATED',
+            evaluatedAt: at,
+          },
+        }),
+      );
+      tx.reward.findFirst.mockResolvedValueOnce({ ...purchase, sourceReference: orderId });
+      expect((await read()).body).toEqual({ ...owner, grantId });
+      expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { ...owner, triggerEvent, sourceReference: orderId } }),
+      );
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
     it('returns zero for no purchases and rejects mismatched aggregate groups before disclosure', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;
@@ -1249,6 +1337,7 @@ describe('reward module selection', () => {
         evaluatedAt: at,
         outstandingRuleCount: 2,
         matchedGrantId: null,
+        sourceReference: orderId,
       };
       tx.$queryRaw
         .mockResolvedValueOnce([])
@@ -1257,7 +1346,15 @@ describe('reward module selection', () => {
       const empty = await read().expect(200);
       expect(empty.body.balance).toBeNull();
       expect(empty.body.outstandingPurchases).toEqual([
-        { ...pending, evaluatedAt: at.toISOString() },
+        {
+          ...owner,
+          triggerEvent,
+          outcome: 'EVALUATED',
+          outstandingRuleCount: 2,
+          matchedGrantId: null,
+          evaluatedAt: at.toISOString(),
+          evaluationRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+        },
       ]);
       for (const invalid of [
         { organizationId: tenantB },
