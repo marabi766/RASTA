@@ -22,7 +22,12 @@ function points(value: string): string {
     : toPersianDigits(groupDigits(value));
 }
 
-type HistoryItem = Extract<PurchaseHistoryResult, { kind: 'page' }>['items'][number];
+type HistoryPage = Extract<PurchaseHistoryResult, { kind: 'page' }>;
+type HistoryItem = HistoryPage['items'][number];
+type HistoryState =
+  | (HistoryPage & { trail: readonly string[] })
+  | { kind: 'unavailable'; trail: readonly string[] }
+  | { kind: 'loading' | 'stale' | 'forbidden' | SessionRefusal };
 type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
 
 const fields = [
@@ -151,10 +156,7 @@ export function PurchaseHistory({
   submission: string;
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
 }): React.JSX.Element {
-  const [result, setResult] = useState<
-    PurchaseHistoryResult | { kind: SessionRefusal } | 'loading' | null
-  >(null);
-  const [retry, setRetry] = useState<string>();
+  const [result, setResult] = useState<HistoryState | null>(null);
   const [busy, setBusy] = useState(false);
 
   function historyForm(): FormData {
@@ -185,21 +187,28 @@ export function PurchaseHistory({
     }
   }
 
-  async function load(continuation?: string): Promise<void> {
-    setResult('loading');
-    setRetry(continuation);
+  // Each step holds only the opaque continuation into that page. Page one has no steps.
+  async function load(trail: readonly string[] = []): Promise<void> {
+    setResult({ kind: 'loading' });
+    const continuation = trail.at(-1);
     const form = historyForm();
     if (continuation) form.set('continuation', continuation);
+    let response: PurchaseHistoryResult;
     try {
-      setResult(await loadAction(form));
+      response = await loadAction(form);
     } catch (error) {
       unstable_rethrow(error);
-      setResult({ kind: 'unavailable' });
+      response = { kind: 'unavailable' };
     }
+    if (response.kind === 'page') setResult({ ...response, trail });
+    else if (response.kind === 'unavailable') setResult({ kind: 'unavailable', trail });
+    else setResult({ kind: response.kind });
   }
 
-  const page = result && result !== 'loading' && result.kind === 'page' ? result : null;
-  const error = result && result !== 'loading' && result.kind !== 'page' ? result.kind : null;
+  const page = result?.kind === 'page' ? result : null;
+  const next = page?.next;
+  const retry = result?.kind === 'unavailable' ? result.trail : null;
+  const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
   return (
     <section
       dir="rtl"
@@ -212,7 +221,7 @@ export function PurchaseHistory({
         موجودی پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند.
       </p>
 
-      {result === 'loading' && <p role="status">در حال دریافت سابقهٔ خرید…</p>}
+      {result?.kind === 'loading' && <p role="status">در حال دریافت سابقهٔ خرید…</p>}
       {error && <p role="alert">{messages[error]}</p>}
       {page && (
         <>
@@ -234,23 +243,34 @@ export function PurchaseHistory({
           </ol>
         </>
       )}
-      {result !== 'loading' &&
+      {result?.kind !== 'loading' &&
         (!error ||
           error === 'stale' ||
           error === 'unavailable' ||
           error === 'SESSION_UNAVAILABLE') && (
           <div className="flex flex-wrap gap-2">
-            {page?.next && (
+            {page && page.trail.length > 0 && (
+              <Button
+                type="button"
+                tone="secondary"
+                className="min-h-11"
+                disabled={busy}
+                onClick={() => void load(page.trail.slice(0, -1))}
+              >
+                صفحهٔ قبلی خریدها
+              </Button>
+            )}
+            {page && next && (
               <Button
                 type="button"
                 className="min-h-11"
                 disabled={busy}
-                onClick={() => void load(page.next)}
+                onClick={() => void load([...page.trail, next])}
               >
                 صفحهٔ بعدی خریدها
               </Button>
             )}
-            {error === 'unavailable' && (
+            {retry && (
               <Button
                 type="button"
                 className="min-h-11"
@@ -260,7 +280,7 @@ export function PurchaseHistory({
                 تلاش دوباره
               </Button>
             )}
-            {(error !== 'unavailable' || retry) && (
+            {(!retry || retry.length > 0) && (
               <Button
                 type="button"
                 tone="secondary"

@@ -38,6 +38,15 @@ const item = {
 const first = { source: 'FIXTURE', items: [item], nextCursor: orderId };
 const start = 'نمایش سابقهٔ آزمایشی خرید';
 const more = 'صفحهٔ بعدی خریدها';
+const back = 'صفحهٔ قبلی خریدها';
+const restart = 'نمایش از ابتدا';
+const secondOrder = {
+  orderId: 'ORD_' + '2'.repeat(26),
+  originalPoints: '75',
+  compensationPoints: '0',
+  netPoints: '75',
+};
+const second = { source: 'FIXTURE', items: [secondOrder], nextCursor: secondOrder.orderId };
 
 function member(organizationId = 'ORG-A', roles = ['DRIVER'], userId = 'USR-A'): WebSession {
   return {
@@ -77,6 +86,14 @@ async function showFirst(data = first): Promise<void> {
   expect(gateway).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText(start));
   await screen.findByText(more);
+}
+
+async function showSecond(): Promise<void> {
+  await showFirst();
+  expect(screen.queryByText(back)).toBeNull();
+  reply(second);
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('222222');
 }
 
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
@@ -161,8 +178,67 @@ it('shows exact personal fixture points outside the balance and retries the same
   ]);
 });
 
+it('rereads page two from page three, retries the same position and shows a new reversal', async () => {
+  await showSecond();
+  reply({ source: 'FIXTURE', items: [{ ...item, orderId: 'ORD_' + '3'.repeat(26) }] });
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('333333');
+  expect(screen.queryByText(more)).toBeNull();
+
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getByRole('button', { name: back }));
+  await screen.findByRole('alert');
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.queryByText(back)).toBeNull();
+
+  reply({ ...second, items: [{ ...secondOrder, compensationPoints: '-75', netPoints: '0' }] });
+  fireEvent.click(screen.getByText('تلاش دوباره'));
+  await screen.findByText('222222');
+  expect(screen.getAllByRole('definition').map((field) => field.textContent)).toEqual([
+    '۷۵',
+    '−۷۵',
+    '۰',
+  ]);
+  expect(screen.getByText(more)).toBeInTheDocument();
+  expect(document.body.innerHTML).not.toContain(secondOrder.orderId);
+
+  reply(first);
+  fireEvent.click(screen.getByText(back));
+  await screen.findByText('111111');
+  expect(screen.queryByText(back)).toBeNull();
+  expect(gateway.mock.calls.map(([input]) => input.body)).toEqual([
+    { limit: 5 },
+    { limit: 5, cursor: orderId },
+    { limit: 5, cursor: secondOrder.orderId },
+    { limit: 5, cursor: orderId },
+    { limit: 5, cursor: orderId },
+    { limit: 5 },
+  ]);
+  expect(session).toHaveBeenCalledTimes(6);
+});
+
+it('drops all previous positions when starting over', async () => {
+  await showSecond();
+  expect(screen.getByText(back)).toBeInTheDocument();
+  reply(first);
+  fireEvent.click(screen.getByText(restart));
+  await screen.findByText('111111');
+  expect(screen.queryByText(back)).toBeNull();
+  expect(gateway.mock.calls[2]![0].body).toEqual({ limit: 5 });
+});
+
+it('refuses to go back after a tenant switch without dispatching or retaining navigation', async () => {
+  await showSecond();
+  session.mockResolvedValue(member('ORG-B'));
+  fireEvent.click(screen.getByText(back));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
 it('clears the previous page when access is revoked without reflecting the upstream message', async () => {
-  await showFirst();
+  await showSecond();
   gateway.mockRejectedValueOnce(
     new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: orderId }),
   );
@@ -420,13 +496,16 @@ it.each([
 });
 
 it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)('clears history on %s', async (reason) => {
-  await showFirst();
+  await showSecond();
   session.mockResolvedValueOnce(null);
   jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
   fireEvent.click(screen.getByText(refresh));
   expect(await screen.findByRole('alert')).toHaveTextContent(SESSION_REFUSAL_MESSAGES[reason]);
   expect(screen.queryByText('امتیاز خالص')).toBeNull();
-  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(back)).toBeNull();
+  expect(screen.queryByText(more)).toBeNull();
+  expect(screen.queryByText('تلاش دوباره')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(2);
 });
 
 it('rechecks the fixture and current role on refresh', async () => {
