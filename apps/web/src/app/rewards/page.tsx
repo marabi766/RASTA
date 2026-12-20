@@ -4,7 +4,12 @@ import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
+import {
+  formatJalaliDateTime,
+  groupDigits,
+  jalaliOfCalendarDay,
+  toPersianDigits,
+} from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
@@ -14,6 +19,7 @@ import {
   type PurchaseDiscrepancy,
   type PurchaseGroup,
   RECENT_GRANT_LIMIT,
+  comparisonRange,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
@@ -99,6 +105,37 @@ function isGrantFilter(value: unknown): value is GrantFilter {
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
+}
+
+const summaryOrderLimit = 1;
+const millisecondsPerDay = 86_400_000;
+
+function periodLabel(from: string, through: string): string {
+  // Count inclusive calendar days, independent of changes in Tehran's UTC offset.
+  const days = (Date.parse(through) - Date.parse(from)) / millisecondsPerDay + 1;
+  const day = (value: string): string => jalaliOfCalendarDay(value) ?? toPersianDigits(value);
+  return `${day(from)} تا ${day(through)} (${points(days)} روز)`;
+}
+
+function PurchaseTotals({
+  label,
+  summary,
+}: {
+  label: string;
+  summary: { grossPoints: number; orderCount: number };
+}): React.JSX.Element {
+  return (
+    <dl className="grid gap-3 wrap-anywhere sm:grid-cols-2">
+      <div>
+        <dt className="text-sm text-content-muted">{label}</dt>
+        <dd className="mt-1 text-xl font-bold tabular-nums">{points(summary.grossPoints)}</dd>
+      </div>
+      <div>
+        <dt className="text-sm text-content-muted">تعداد سفارش‌های امتیازدار</dt>
+        <dd className="mt-1 text-xl font-bold tabular-nums">{points(summary.orderCount)}</dd>
+      </div>
+    </dl>
+  );
 }
 
 function signedPoints(value: number): string {
@@ -633,9 +670,39 @@ export default async function RewardsPage({
     fetchMyRecognition(session),
   ]);
   const rule =
-    (result.kind === 'OK' || result.kind === 'UNAVAILABLE') && typeof params.rule === 'string'
+    (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
+    typeof params.rule === 'string'
       ? params.rule
       : undefined;
+  // Invalid history can mean the rule belongs to a previous tenant. Never
+  // replay that comparison without its rule via the recovery link.
+  const comparison =
+    purchases && result.kind !== 'INVALID_HISTORY'
+      ? comparisonRange(params.compareFrom, params.compareThrough)
+      : undefined;
+  const dates = comparison === 'INVALID' ? undefined : comparison;
+  // Reuse the validated history read, including the signed rule and discrepancy.
+  // Only the all-page summary matters here. Never forward primary cursors or detail.
+  const compared =
+    result.kind === 'OK' && result.data.purchaseSummary && dates && grantedFrom && grantedThrough
+      ? await fetchMyRewards(
+          session,
+          summaryOrderLimit,
+          undefined,
+          PURCHASE_HISTORY,
+          undefined,
+          { grantedFrom: dates.compareFrom, grantedThrough: dates.compareThrough },
+          rule,
+          undefined,
+          discrepancy,
+        )
+      : undefined;
+  if (compared?.kind === 'FORBIDDEN' || compared?.kind === 'NOT_FOUND') notFound();
+  const totalsLabel = discrepancy
+    ? discrepancyLabels[discrepancy].total
+    : rule
+      ? 'امتیاز خرید از قاعدهٔ انتخابی'
+      : 'کل امتیازهای کسب‌شده از خرید';
   const clearDatesHref = pageHref(session, '/rewards#recent-grants', {
     history: PURCHASE_HISTORY,
     rule,
@@ -668,6 +735,7 @@ export default async function RewardsPage({
     limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
     grantedFrom,
     grantedThrough,
+    ...dates,
     rule,
     discrepancy,
     cursor,
@@ -697,6 +765,7 @@ export default async function RewardsPage({
       limit: expanded ? String(pageLimit) : undefined,
       grantedFrom,
       grantedThrough,
+      ...dates,
       rule: token,
       discrepancy: difference,
     });
@@ -808,37 +877,55 @@ export default async function RewardsPage({
                   {discrepancy && <input type="hidden" name="discrepancy" value={discrepancy} />}
                   {rule && <input type="hidden" name="rule" value={rule} />}
                   {expanded && <input type="hidden" name="limit" value={pageLimit} />}
-                  <fieldset className="space-y-2">
+                  <fieldset className="min-w-0 space-y-2">
                     <legend className="font-medium">تاریخ دریافت امتیاز خرید</legend>
                     <p className="text-sm text-content-muted">
-                      روز آغاز و پایان به وقت تهران در بازه حساب می‌شوند. می‌توانید یکی از تاریخ‌ها
-                      را خالی بگذارید.
+                      روز آغاز و پایان به وقت تهران در بازه حساب می‌شوند. برای مقایسه، هر چهار تاریخ
+                      را وارد کنید. برای فیلتر ساده می‌توانید یکی از تاریخ‌های بازهٔ اول را خالی
+                      بگذارید.
                     </p>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1">
-                        <Label htmlFor="grantedFrom">از تاریخ</Label>
-                        <JalaliDateInput
-                          type="date"
-                          id="grantedFrom"
-                          name="grantedFrom"
-                          defaultValue={grantedFrom}
-                          className={controlClassName}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label htmlFor="grantedThrough">تا تاریخ</Label>
-                        <JalaliDateInput
-                          type="date"
-                          id="grantedThrough"
-                          name="grantedThrough"
-                          defaultValue={grantedThrough}
-                          className={controlClassName}
-                        />
-                      </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {(
+                        [
+                          ['grantedFrom', 'آغاز بازهٔ اول', grantedFrom],
+                          ['grantedThrough', 'پایان بازهٔ اول', grantedThrough],
+                          ['compareFrom', 'آغاز بازهٔ دوم (اختیاری)', dates?.compareFrom],
+                          ['compareThrough', 'پایان بازهٔ دوم (اختیاری)', dates?.compareThrough],
+                        ] as const
+                      ).map(([name, label, value]) => (
+                        <div key={name} className="min-w-0 space-y-1">
+                          <Label htmlFor={name}>{label}</Label>
+                          <JalaliDateInput
+                            type="date"
+                            id={name}
+                            name={name}
+                            defaultValue={value}
+                            className={controlClassName}
+                          />
+                        </div>
+                      ))}
                     </div>
+                    {comparison && !compared && (
+                      <p role="alert">
+                        برای مقایسه دو بازهٔ کامل وارد کنید. پایان هر بازه باید برابر یا پس از آغاز
+                        آن باشد.
+                      </p>
+                    )}
                   </fieldset>
                   <div className="flex flex-wrap gap-2">
-                    <Button type="submit">اعمال بازه</Button>
+                    <Button type="submit">اعمال بازه یا مقایسه</Button>
+                    {comparison && (
+                      <ButtonLink
+                        tone="quiet"
+                        href={pageHref(session, '/rewards#recent-grants', {
+                          ...historyParams(expanded, returnCursor),
+                          compareFrom: undefined,
+                          compareThrough: undefined,
+                        })}
+                      >
+                        حذف مقایسه
+                      </ButtonLink>
+                    )}
                     {purchaseDiscrepancies.map((kind) => (
                       <ButtonLink
                         key={kind}
@@ -1067,26 +1154,47 @@ export default async function RewardsPage({
                 )}
               {result.data.purchaseSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
-                  <dl className="grid gap-4 sm:grid-cols-2">
-                    <div>
-                      <dt className="text-sm text-content-muted">
-                        {discrepancy
-                          ? discrepancyLabels[discrepancy].total
-                          : rule
-                            ? 'امتیاز خرید از قاعدهٔ انتخابی'
-                            : 'کل امتیازهای کسب‌شده از خرید'}
-                      </dt>
-                      <dd className="mt-1 text-xl font-bold tabular-nums">
-                        {points(result.data.purchaseSummary.grossPoints)}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-sm text-content-muted">تعداد سفارش‌های امتیازدار</dt>
-                      <dd className="mt-1 text-xl font-bold tabular-nums">
-                        {points(result.data.purchaseSummary.orderCount)}
-                      </dd>
-                    </div>
-                  </dl>
+                  {compared && dates && grantedFrom && grantedThrough ? (
+                    <section aria-label="مقایسهٔ امتیاز خرید" className="space-y-3">
+                      <h3 className="font-semibold">مقایسهٔ امتیاز خرید</h3>
+                      <p className="text-sm text-content-muted">
+                        امتیاز ناخالص و تعداد سفارش‌های یکتا برای هر بازه جداگانه محاسبه شده‌اند.
+                        موجودی فعلی جداگانه نمایش داده می‌شود. فهرست خریدها و جزئیات آن مربوط به
+                        بازهٔ اول است.
+                      </p>
+                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                        <div className="min-w-0 space-y-2">
+                          <h4 className="font-medium">
+                            بازهٔ اول از {periodLabel(grantedFrom, grantedThrough)}
+                          </h4>
+                          <PurchaseTotals
+                            label={totalsLabel}
+                            summary={result.data.purchaseSummary}
+                          />
+                        </div>
+                        <div className="min-w-0 space-y-2">
+                          <h4 className="font-medium">
+                            بازهٔ دوم از {periodLabel(dates.compareFrom, dates.compareThrough)}
+                          </h4>
+                          {compared.kind === 'OK' && compared.data.purchaseSummary ? (
+                            <PurchaseTotals
+                              label={totalsLabel}
+                              summary={compared.data.purchaseSummary}
+                            />
+                          ) : (
+                            <div role="alert">
+                              <p>دریافت آمار بازهٔ دوم ممکن نشد.</p>
+                              <ButtonLink tone="quiet" href={historyHref(expanded, returnCursor)}>
+                                تلاش دوباره
+                              </ButtonLink>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </section>
+                  ) : (
+                    <PurchaseTotals label={totalsLabel} summary={result.data.purchaseSummary} />
+                  )}
                   <p className="mt-3 text-sm text-content-muted">
                     {rule
                       ? 'این آمار فقط پاداش‌های قاعدهٔ انتخابی را با فیلترهای فعلی در همهٔ صفحه‌ها در بر می‌گیرد.'
@@ -1097,7 +1205,9 @@ export default async function RewardsPage({
                   </p>
                   {!rule && result.data.purchaseSummary.byRule.length > 0 && (
                     <>
-                      <h3 className="mt-4 font-semibold">امتیاز و تعداد پاداش به تفکیک قاعده</h3>
+                      <h3 className="mt-4 font-semibold">
+                        امتیاز و تعداد پاداش به تفکیک قاعده{compared && ' در بازهٔ اول'}
+                      </h3>
                       <p className="mt-1 text-sm text-content-muted">
                         شمارهٔ هر قاعده رتبهٔ آن بر اساس مجموع امتیاز در این فهرست است.
                       </p>
