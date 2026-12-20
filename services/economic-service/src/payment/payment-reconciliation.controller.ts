@@ -1,6 +1,16 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles } from '@rasta/nest-common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
+import { ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { Roles, zodPipe } from '@rasta/nest-common';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
@@ -8,12 +18,15 @@ import { assertNotAuditor } from '../access/access';
 import {
   PaymentReconciliationOperator,
   reconciliationReceipt,
+  type EscalatedReconciliationPage,
   type OperatorActor,
   type RequeueReceipt,
   type ReconciliationTaskView,
   type ResolutionView,
 } from './payment-reconciliation.operator';
 import {
+  listEscalatedReconciliationsQuerySchema,
+  type ListEscalatedReconciliationsQuery,
   operatorDecisionSchema,
   proposeResolutionSchema,
   type OperatorDecisionDto,
@@ -36,6 +49,40 @@ export class PaymentReconciliationController {
     private readonly operator: PaymentReconciliationOperator,
     private readonly idempotency: IdempotencyStore,
   ) {}
+
+  @Get('reconciliation/escalated')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'List escalated REFUND and UNCREDITED_REFUND tasks for this organization',
+    description:
+      'Resolvers only. Returns items ordered by escalation time then task id, both descending, ' +
+      'with hasMore and nextCursor. Each item contains id, paymentIntentId, kind, status, ' +
+      'attempts, lastOutcome and escalatedAt. Use paymentIntentId for details. Restart from the first ' +
+      'page if the cursor leaves the queue (400).',
+  })
+  @ApiResponse({ status: 200, description: 'Page of current escalations' })
+  @ApiResponse({ status: 400, description: 'Invalid query or cursor outside this queue' })
+  @ApiResponse({ status: 401, description: 'Authentication required' })
+  @ApiResponse({ status: 403, description: 'Resolver access required' })
+  @ApiResponse({ status: 500, description: 'Internal error' })
+  @ApiQuery({
+    name: 'cursor',
+    type: String,
+    required: false,
+    description: 'Last task id on the previous page',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 },
+  })
+  listEscalated(
+    @Query(zodPipe(listEscalatedReconciliationsQuerySchema))
+    query: ListEscalatedReconciliationsQuery,
+  ): Promise<EscalatedReconciliationPage> {
+    return this.operator.listEscalated(query);
+  }
 
   @Get(':id/reconciliation')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')

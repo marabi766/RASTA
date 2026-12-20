@@ -1,10 +1,11 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
-import { runUnscoped } from '@rasta/nest-common';
+import { walletBalanceLimit } from '../src/wallet/wallet.repository';
+import { WalletService } from '../src/wallet/wallet.service';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { asActor, cleanup, id } from './helpers';
 
 /**
  * The operator path over HTTP (ADR-064 § 6, step B3): the routes, their
@@ -19,7 +20,9 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   const org = apiTenant('RECON-OP');
   const other = apiTenant('RECON-OP-OTHER');
-  const creator = admin(org);
+  const queueOrg = apiTenant('RECON-QUEUE');
+  const resolver = admin(queueOrg, ['SYSTEM_ADMIN'], 'resolver');
+  const queue = '/v1/payment-intents/reconciliation/escalated';
   const refunder = admin(org, ['UNION_ADMIN']);
   const alice = admin(org, ['SYSTEM_ADMIN'], 'alice');
   const bob = admin(org, ['SYSTEM_ADMIN'], 'bob');
@@ -41,20 +44,38 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const provider = new LosingRefundProvider();
 
   beforeAll(async () => {
-    harness = await startApi({ paymentProvider: provider });
+    harness = await startApi({
+      paymentProvider: provider,
+      environment: { ECONOMIC_PAYMENT_RECONCILER_ENABLED: 'false' },
+    });
     http = harness.app.getHttpServer() as Server;
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [org, other]);
+    await cleanup(harness.prisma, [org, other, queueOrg]);
     await harness.close();
   });
 
   const as = (token: string) => `Bearer ${token}`;
   const base = (intentId: string) => `/v1/payment-intents/${intentId}/reconciliation`;
 
+  async function escalate(
+    organizationId: string,
+    paymentIntentId: string,
+    escalatedAt: Date,
+  ): Promise<void> {
+    const updated = await asActor({ organizationId }, () =>
+      harness.prisma.client.paymentReconciliationTask.updateMany({
+        where: { organizationId, paymentIntentId, status: 'PENDING' },
+        data: { status: 'ESCALATED', escalatedAt, lastOutcome: 'PROVIDER_OUTCOME_UNKNOWN' },
+      }),
+    );
+    expect(updated.count).toBe(1);
+  }
+
   /** A top-up whose refund answer was lost, its task escalated to a person. */
-  async function escalated(): Promise<string> {
+  async function escalated(organizationId = org, at = new Date()): Promise<string> {
+    const creator = admin(organizationId);
     const wallet = await request(http)
       .get('/v1/wallets/me')
       .set('authorization', as(creator))
@@ -67,21 +88,143 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       .expect(201);
     const intentId = topUp.body.paymentIntentId as string;
     provider.loseNextRefund = true;
-    await request(http)
+    const lost = await request(http)
       .post(`/v1/payment-intents/${intentId}/refund`)
-      .set('authorization', as(refunder))
+      .set('authorization', as(admin(organizationId, ['UNION_ADMIN'])))
       .set('idempotency-key', id('recon-op-refund'))
       .send({ reason: 'customer asked for it back' });
-    await runUnscoped('the suite escalates the task', () =>
-      harness.prisma.client.$executeRawUnsafe(
-        `UPDATE payment_reconciliation_task
-            SET status = 'ESCALATED', escalated_at = now(), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
-          WHERE payment_intent_id = $1 AND status = 'PENDING'`,
-        intentId,
-      ),
-    );
+    expect(lost.status).toBeGreaterThanOrEqual(500);
+    await escalate(organizationId, intentId, at);
     return intentId;
   }
+
+  async function uncredited(at: Date): Promise<string> {
+    const creator = as(admin(queueOrg));
+    const wallet = await request(http)
+      .get('/v1/wallets/me')
+      .set('authorization', creator)
+      .expect(200);
+    const credit = jest
+      .spyOn(harness.app.get(WalletService), 'credit')
+      .mockRejectedValueOnce(walletBalanceLimit(wallet.body.id));
+    try {
+      provider.loseNextRefund = true;
+      const failed = await request(http)
+        .post(`/v1/wallets/${wallet.body.id}/top-up`)
+        .set('authorization', creator)
+        .set('idempotency-key', id('recon-uncredited'))
+        .send({ amountMinor: '900' })
+        .expect(422);
+      expect(failed.body.code).toBe('BUSINESS_RULE_VIOLATION');
+    } finally {
+      credit.mockRestore();
+      provider.loseNextRefund = false;
+    }
+    const task = await asActor({ organizationId: queueOrg }, () =>
+      harness.prisma.client.paymentReconciliationTask.findFirstOrThrow({
+        where: { organizationId: queueOrg, kind: 'UNCREDITED_REFUND', status: 'PENDING' },
+      }),
+    );
+    await escalate(queueOrg, task.paymentIntentId, at);
+    return task.paymentIntentId;
+  }
+
+  it('requires a signed-in resolver, excludes auditors and rejects scope overrides and invalid paging', async () => {
+    await request(http).get(queue).expect(401);
+    for (const token of [
+      auditor(org),
+      admin(org, ['SYSTEM_ADMIN', 'AUDITOR', 'DRIVER']),
+      admin(org),
+      refunder,
+    ]) {
+      await request(http).get(queue).set('authorization', as(token)).expect(403);
+    }
+    for (const query of [{ organizationId: other }, { limit: 0 }, { limit: 101 }, { cursor: '' }]) {
+      await request(http).get(queue).set('authorization', as(alice)).query(query).expect(400);
+    }
+  });
+
+  it('pages only current tenant escalations across ties and requeue without moving holds or contacting the provider', async () => {
+    const tied = new Date('2026-10-10T12:00:00.123Z');
+    const older = new Date('2026-10-10T11:00:00.123Z');
+    const refunds = [await escalated(queueOrg, tied), await escalated(queueOrg, tied)];
+    const uncreditedId = await uncredited(older);
+    const scope = { organizationId: queueOrg };
+    const holds = () =>
+      asActor(scope, () =>
+        harness.prisma.client.walletHold.findMany({ where: scope, orderBy: { id: 'asc' } }),
+      );
+    const before = await holds();
+    expect(before).toHaveLength(2);
+    for (const reference of refunds) {
+      expect(before).toContainEqual(
+        expect.objectContaining({ reference, status: 'ACTIVE', amountMinor: 700n }),
+      );
+    }
+    const tasks = await asActor(scope, () =>
+      harness.prisma.client.paymentReconciliationTask.findMany({
+        where: scope,
+        orderBy: [{ escalatedAt: 'desc' }, { id: 'desc' }],
+      }),
+    );
+    expect(tasks).toHaveLength(3);
+    const expected = tasks.map(({ id, paymentIntentId }) => ({
+      id,
+      paymentIntentId,
+      kind: paymentIntentId === uncreditedId ? 'UNCREDITED_REFUND' : 'REFUND',
+      status: 'ESCALATED',
+      attempts: 0,
+      lastOutcome: 'PROVIDER_OUTCOME_UNKNOWN',
+      escalatedAt: (paymentIntentId === uncreditedId ? older : tied).toISOString(),
+    }));
+    const first = expected[0]!;
+    const list = (token = resolver) => request(http).get(queue).set('authorization', as(token));
+    const calls = [
+      jest.spyOn(provider, 'authorize'),
+      jest.spyOn(provider, 'capture'),
+      jest.spyOn(provider, 'refund'),
+      jest.spyOn(provider, 'getStatus'),
+      jest.spyOn(provider, 'getRefundStatus'),
+    ];
+    try {
+      await list()
+        .query({ limit: 1 })
+        .expect('Cache-Control', 'no-store')
+        .expect(200, {
+          items: [first],
+          hasMore: true,
+          nextCursor: first.id,
+        });
+      await list()
+        .query({ limit: 2, cursor: first.id })
+        .expect(200, {
+          items: expected.slice(1),
+          hasMore: false,
+          nextCursor: null,
+        });
+      await list(mallory).expect(200, { items: [], hasMore: false, nextCursor: null });
+      const foreign = await list(mallory).query({ cursor: first.id }).expect(400);
+      const unknown = await list(mallory).query({ cursor: 'PRT_UNKNOWN' }).expect(400);
+      expect(foreign.body.code).toBe('VALIDATION_FAILED');
+      expect(foreign.body.details).toEqual([expect.objectContaining({ path: 'cursor' })]);
+      expect(foreign.body.details).toEqual(unknown.body.details);
+      expect(foreign.body.message).toBe(unknown.body.message);
+      expect(JSON.stringify(foreign.body)).not.toContain(first.id);
+
+      await request(http)
+        .post(`${base(first.paymentIntentId)}/requeue`)
+        .set('authorization', as(resolver))
+        .set('idempotency-key', id('queue-requeue'))
+        .send({ reason: 'Provider records available again' })
+        .expect(200);
+      await list().expect(200, { items: expected.slice(1), hasMore: false, nextCursor: null });
+      await list().query({ cursor: first.id }).expect(400);
+      expect(await holds()).toEqual(before);
+      for (const call of calls) expect(call).not.toHaveBeenCalled();
+    } finally {
+      for (const call of calls) call.mockRestore();
+    }
+  });
 
   const proposal = {
     providerOutcome: 'DECLINED',
@@ -216,7 +359,8 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       ...(rastaUserId ? { rastaUserId } : {}),
       organizationId: org,
       organizationIds: [org],
-      roles: ['SYSTEM_ADMIN'],
+      // As in admin(), give the synthetic resolver tenant membership (ADR-060).
+      roles: ['SYSTEM_ADMIN', 'DRIVER'],
       username: `api-test-${sub}`,
     });
 
@@ -227,6 +371,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     const noUid = tokenFor('sub-carol');
 
     // Without `rasta_uid` the guard's user id is the subject: every resolver route refuses.
+    await request(http).get(queue).set('authorization', as(noUid)).expect(403);
     await request(http).get(base(intentId)).set('authorization', as(noUid)).expect(403);
     await request(http)
       .post(`${base(intentId)}/resolutions`)
