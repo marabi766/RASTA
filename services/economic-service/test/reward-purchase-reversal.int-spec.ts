@@ -5,6 +5,7 @@ import {
   readAppliedPurchaseReversals,
   readPendingPurchaseReversalCases,
   readPurchaseReversal,
+  readPurchaseReversalByGrant,
   readPurchaseReversalCase,
   readPurchaseReversalWorklist,
 } from '../src/reward/purchase-reversal';
@@ -26,6 +27,58 @@ const defaultCommission = 1n;
 const rewardIds = [id('RWD'), id('RWD')].sort();
 
 describe('purchase reversal review boundary', () => {
+  it('requires economic SYSTEM, the same tenant and an exact reward ID before reading', async () => {
+    const db = { $queryRaw: jest.fn() };
+    const principal = reviewer(buyer);
+    const read = () => readPurchaseReversalByGrant(db, buyer, rewardIds[0]!);
+    await expect(read()).resolves.toBeNull();
+    for (const caller of [
+      { ...principal, authType: 'USER' as const },
+      { ...principal, roles: [] },
+      { ...principal, callerService: 'marketplace-service' },
+      reviewer(foreign),
+    ]) {
+      await expect(runWithContext(caller, read)).resolves.toBeNull();
+    }
+    await runWithContext(principal, async () => {
+      for (const key of ['', order, 'RWD_invalid', ` ${rewardIds[0]}`]) {
+        await expect(readPurchaseReversalByGrant(db, buyer, key)).resolves.toBeNull();
+      }
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('requires the requested grant in one verified snapshot and preserves failures', async () => {
+    const grant = { id: rewardIds[0]!, userId: 'member-a', ruleId: 'global', points: 3 };
+    const evidence = {
+      status: 'PARTIALLY_REVERSED',
+      cases: ['APPLIED', 'OPEN'],
+      fullyReversed: false,
+      grants: [grant],
+      evaluation: null,
+    };
+    const db = { $queryRaw: jest.fn().mockResolvedValue([evidence]) };
+    const read = () => readPurchaseReversalByGrant(db, buyer, grant.id);
+    await runWithContext(reviewer(buyer), async () => {
+      await expect(read()).resolves.toStrictEqual({
+        status: 'PARTIALLY_APPLIED',
+        hasPendingCase: true,
+        grants: [grant],
+        evaluation: null,
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+      await expect(readPurchaseReversalByGrant(db, buyer, rewardIds[1]!)).resolves.toBeNull();
+      db.$queryRaw.mockResolvedValueOnce([evidence, evidence]);
+      await expect(read()).resolves.toBeNull();
+      db.$queryRaw.mockResolvedValueOnce([{ ...evidence, fullyReversed: true }]);
+      await expect(read()).resolves.toBeNull();
+      db.$queryRaw.mockResolvedValueOnce([{ ...evidence, status: 'SETTLED', cases: ['REJECTED'] }]);
+      await expect(read()).resolves.toBeNull();
+      db.$queryRaw.mockRejectedValueOnce(new Error('unavailable'));
+      await expect(read()).rejects.toThrow('unavailable');
+    });
+  });
+
   it.each([
     { query: { pendingCaseOnly: true }, invalid: { pendingCaseOnly: 'false' } },
     { query: { outstandingOnly: true }, invalid: { outstandingOnly: 'false' } },
@@ -256,6 +309,16 @@ function reviewer(organizationId: string): ReturnType<typeof createSystemContext
     callerService: 'economic-service',
     correlationId: 'test-reversal-impact',
   });
+}
+
+function byGrant(
+  tx: Tx,
+  grantId: string,
+  organizationId = buyer,
+): ReturnType<typeof readPurchaseReversalByGrant> {
+  return runWithContext(reviewer(organizationId), () =>
+    readPurchaseReversalByGrant(tx, organizationId, grantId),
+  );
 }
 
 function resolveCase(
@@ -931,6 +994,87 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it.each([
+    ['PARTIALLY_REVERSED', 'PARTIALLY_APPLIED'],
+    ['REVERSED', 'APPLIED'],
+  ] as const)(
+    'replays the exact grant snapshot for %s without writes',
+    async (status, expected) => {
+      await check(status, async (tx) => {
+        await applied(tx, 1n, 0n);
+        if (status === 'REVERSED') await applied(tx, gross - 1n, defaultCommission);
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward_source_evaluation
+            (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+          VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                  ARRAY['global'], 'member-a')
+        `;
+        const snapshot = {
+          status: expected,
+          hasPendingCase: false,
+          grants: [
+            { id: rewardIds[0], userId: 'member-a', ruleId: 'global', points: 3 },
+            { id: rewardIds[1], userId: 'member-a', ruleId: 'local', points: 5 },
+          ],
+          evaluation: { userId: 'member-a', rules: [{ ruleId: 'global', reservedPoints: null }] },
+        };
+        const grants = () => tx.$queryRaw`
+          SELECT * FROM pg_temp.reward WHERE organization_id = ${buyer} ORDER BY id
+        `;
+        const original = await grants();
+        const before = await writes(tx);
+        for (const grantId of rewardIds) {
+          await expect(byGrant(tx, grantId)).resolves.toStrictEqual(snapshot);
+          await expect(byGrant(tx, grantId)).resolves.toStrictEqual(snapshot);
+        }
+        expect(await grants()).toStrictEqual(original);
+        expect(await writes(tx)).toBe(before);
+      });
+    },
+  );
+
+  it('excludes unrelated and foreign grants even with a matching purchase reference', async () => {
+    await check('REVERSED', async (tx) => {
+      await applied(tx, gross, defaultCommission);
+      const remote = await seedWorklistPurchase(tx, '5', 'REVERSED', foreign, order);
+      await applied(tx, gross, defaultCommission, remote);
+      const other = id('RWD');
+      const monetised = id('RWD');
+      const outside = id('RWD');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${other}, ${buyer}, 'local', 'ORDER_COMPLETED', ${id('ORD')}, 5, false, 0, NULL, 'IRR', 'member-a'),
+               (${monetised}, ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 5, true, 0, NULL, 'IRR', 'member-a'),
+               (${outside}, ${foreign}, 'global', 'ORDER_COMPLETED', ${order}, 3, false, 0, NULL, 'IRR', 'member-b')
+      `;
+      const before = await writes(tx);
+      await expect(byGrant(tx, rewardIds[0]!)).resolves.toMatchObject({ status: 'APPLIED' });
+      await expect(byGrant(tx, outside, foreign)).resolves.toMatchObject({ status: 'APPLIED' });
+      await expect(byGrant(tx, rewardIds[0]!, foreign)).resolves.toBeNull();
+      for (const key of [other, monetised, outside, id('RWD')]) {
+        await expect(byGrant(tx, key)).resolves.toBeNull();
+      }
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
+  it('rejects an ambiguous grant ID before filtering by order or trigger', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      await applied(tx, 1n, 0n);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, trigger_event, source_reference)
+        VALUES (${rewardIds[0]}, ${buyer}, 'USAGE_RECORDED', ${id('ORD')})
+      `;
+      const before = await writes(tx);
+      await expect(byGrant(tx, rewardIds[0]!)).resolves.toBeNull();
+      await expect(byGrant(tx, rewardIds[1]!)).resolves.toMatchObject({
+        status: 'PARTIALLY_APPLIED',
+      });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('rejects ambiguous order lookup even if only one settlement has a case', async () => {
     await check('PARTIALLY_REVERSED', async (tx) => {
       await applied(tx, 1n, 0n);
@@ -942,6 +1086,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       `;
       const before = await writes(tx);
       await expect(impact(tx)).resolves.toMatchObject({ status: 'PARTIALLY_APPLIED' });
+      await expect(byGrant(tx, rewardIds[0]!)).resolves.toBeNull();
       await runWithContext(reviewer(buyer), async () => {
         await expect(readPurchaseReversalImpact(tx, buyer, order)).resolves.toBeNull();
         await expect(readPurchaseReversalSummary(tx, buyer, order)).resolves.toBeNull();
