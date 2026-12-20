@@ -1,4 +1,4 @@
-import { ID_PREFIXES, ULID_REGEX } from '@rasta/contracts';
+import { ID_PREFIXES, prefixedIdSchema, ULID_REGEX } from '@rasta/contracts';
 import { getOrganizationId, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
@@ -168,6 +168,60 @@ export async function readPurchaseReversalWorklist(
 const ulidSuffix = ULID_REGEX.source.slice(1);
 const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
+const reversalPattern = `^SRV_${ulidSuffix}`;
+const orderIdSchema = prefixedIdSchema(ID_PREFIXES.order);
+const appliedCaseQuery = worklistQuery.extend({
+  cursor: z.string().regex(new RegExp(reversalPattern)).optional(),
+});
+type AppliedCase = {
+  reversalId: string;
+  grossMinor: bigint;
+  commissionMinor: bigint;
+  netMinor: bigint;
+};
+
+/** SYSTEM only. Verify the entire settlement before seeking by case ID, so a
+ * reused journal across the page boundary invalidates every page. The left
+ * join distinguishes an exhausted page from absent or inconsistent evidence.
+ * No member, source reference, journal ID or free text leaves this read.
+ */
+export async function readAppliedPurchaseReversalCases(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+  query: z.input<typeof appliedCaseQuery> = {},
+): Promise<Page<AppliedCase> | null> {
+  if (!canReviewPurchases(organizationId)) return null;
+  if (
+    !orderIdSchema.safeParse(orderId).success ||
+    !settlementIdSchema.safeParse(settlementId).success
+  )
+    return null;
+  const parsed = appliedCaseQuery.safeParse(query);
+  if (!parsed.success) return null;
+  const { limit, cursor } = parsed.data;
+  const rows = await db.$queryRaw<(AppliedCase | { reversalId: null })[]>`
+    ${verifiedPurchases(organizationId, { orderId, settlementId, requireCaseIds: true })}
+    SELECT r.id AS "reversalId", r.gross_minor AS "grossMinor",
+           r.commission_minor AS "commissionMinor", r.net_minor AS "netMinor"
+    FROM (SELECT id, settlement_id FROM verified WHERE ${appliedCoverage}) v
+    LEFT JOIN settlement_reversal r ON r.organization_id = ${organizationId}
+     AND r.transaction_id = v.id AND r.settlement_id = v.settlement_id
+     AND r.status = 'APPLIED'
+     ${cursor ? Prisma.sql`AND r.id > ${cursor}` : Prisma.empty}
+    ORDER BY r.id ASC
+    LIMIT ${limit + 1}
+  `;
+  if (!rows.length) return null;
+  const items = rows.slice(0, limit).flatMap((row) => {
+    if (row.reversalId === null) return [];
+    const { reversalId, grossMinor, commissionMinor, netMinor } = row;
+    return [{ reversalId, grossMinor, commissionMinor, netMinor }];
+  });
+  const last = items.at(-1);
+  return rows.length > limit && last ? { items, nextCursor: last.reversalId } : { items };
+}
 
 /** Count ambiguity before filtering a detail lookup. For discovery, use a
  * semi-join so matching siblings never multiply settlements or applied sums.
@@ -176,7 +230,7 @@ const settlementPattern = `^STL_${ulidSuffix}`;
 function verifiedPurchases(
   organizationId: string,
   lookup:
-    | { orderId: string; settlementId: string | undefined }
+    | { orderId: string; settlementId: string | undefined; requireCaseIds?: boolean }
     | { cursor: string | undefined; view: 'pending' | 'applied' },
 ): Prisma.Sql {
   const detail = 'orderId' in lookup;
@@ -231,6 +285,12 @@ function verifiedPurchases(
          WHERE r.organization_id = ${organizationId}
            AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
         HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
+           ${
+             detail && lookup.requireCaseIds
+               ? Prisma.sql`AND count(*) FILTER (WHERE r.status = 'APPLIED') =
+                   count(DISTINCT r.id) FILTER (WHERE r.status = 'APPLIED' AND r.id ~ ${reversalPattern})`
+               : Prisma.empty
+           }
            AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
                  j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
                  AND r.net_minor >= 0 AND r.gross_minor = r.commission_minor::numeric + r.net_minor
