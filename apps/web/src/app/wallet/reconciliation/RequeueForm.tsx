@@ -3,21 +3,25 @@
 import { useActionState, useId, useState, type JSX } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { RequeueState } from '@/server/refund-reconciliation';
+import type { ReconciliationState } from '@/server/refund-reconciliation';
 import { Button, controlClassName, Field } from '@/ui';
-import { submitRequeue } from './actions';
+import { submitRejection, submitRequeue } from './actions';
 
-function message(state: RequeueState): string {
+function message(state: ReconciliationState, rejecting: boolean): string {
   switch (state.kind) {
     case 'IDLE':
       return '';
     case 'CONFIRMED':
+      if (rejecting)
+        return 'پیشنهاد رد شد. وجهی جابه‌جا نشد و وضعیت مسدودی تغییر نکرد. صف را تازه کنید.';
       return 'درخواست بررسی دوباره ثبت شد. این به معنی تکمیل بازپرداخت نیست. صف را تازه کنید.';
     case 'CONFLICT':
+      if (rejecting) return 'رد پیشنهاد ممکن نشد. صف را تازه کنید و وضعیت پیشنهاد را بررسی کنید.';
       return 'بازگرداندن به صف ممکن نشد. ممکن است بررسی در جریان باشد یا پیشنهادی در انتظار تأیید باشد. صف را تازه کنید.';
     case 'STALE':
       return 'وضعیت یا اعتبار انتخاب تغییر کرده است. صف را تازه کنید و جزئیات را دوباره بخوانید.';
     case 'INVALID':
+      if (rejecting) return 'دلیل را با ۳ تا ۵۰۰ نویسه بنویسید و رد پیشنهاد را تأیید کنید.';
       return 'دلیل را با ۳ تا ۵۰۰ نویسه بنویسید و بازگرداندن به صف را تأیید کنید.';
     case 'UNAVAILABLE':
       return 'بررسی درخواست ممکن نشد. کمی بعد صف را تازه کنید.';
@@ -28,25 +32,32 @@ function message(state: RequeueState): string {
         ? SESSION_REFUSAL_MESSAGES[state.reason]
         : state.reason === 'CSRF'
           ? 'اعتبار فرم پایان یافته است. صفحه را تازه کنید.'
-          : 'اجازهٔ بازگرداندن این مورد به صف را ندارید.';
+          : rejecting
+            ? 'اجازهٔ رد این پیشنهاد را ندارید.'
+            : 'اجازهٔ بازگرداندن این مورد به صف را ندارید.';
   }
 }
 
-export function RequeueForm({
+export function ReconciliationForm({
+  operation,
   csrfToken,
   ticket,
   submissionId,
 }: {
+  operation: 'reject' | 'requeue';
   csrfToken: string;
   ticket: string;
   submissionId: string;
 }): JSX.Element {
+  const rejecting = operation === 'reject';
+  const label = rejecting ? 'رد پیشنهاد' : 'بازگرداندن به صف بررسی';
+  const submit = rejecting ? submitRejection : submitRequeue;
   const confirmId = useId();
   const [reason, setReason] = useState('');
-  const [state, send, busy] = useActionState<RequeueState, FormData>(
+  const [state, send, busy] = useActionState<ReconciliationState, FormData>(
     async (previous, form) => {
       try {
-        return await submitRequeue(previous, form);
+        return await submit(previous, form);
       } catch {
         // The browser may also lose the server action's answer after dispatch.
         return previous.kind === 'UNCONFIRMED'
@@ -61,15 +72,15 @@ export function RequeueForm({
   return (
     <div dir="rtl" className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
       {state.kind !== 'IDLE' && (
-        <p role={state.kind === 'CONFIRMED' ? 'status' : 'alert'}>{message(state)}</p>
+        <p role={state.kind === 'CONFIRMED' ? 'status' : 'alert'}>{message(state, rejecting)}</p>
       )}
       {canSend && (
-        <form action={send} className="space-y-3" aria-label="بازگرداندن به صف بررسی">
+        <form action={send} className="space-y-3" aria-label={label}>
           <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
           <input type="hidden" name="ticket" value={ticket} />
           <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
           <Field
-            label="دلیل بازگرداندن به صف"
+            label={rejecting ? 'دلیل رد پیشنهاد' : 'دلیل بازگرداندن به صف'}
             required
             hint="۳ تا ۵۰۰ نویسه بنویسید. اطلاعات بانکی یا شخصی وارد نکنید."
           >
@@ -94,19 +105,16 @@ export function RequeueForm({
               aria-labelledby={confirmId + '-label'}
               type="checkbox"
               name="confirm"
-              value="requeue"
+              value={operation}
               required
               disabled={busy}
             />
-            تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده
-            شود.
+            {rejecting
+              ? 'تأیید می‌کنم که فقط این پیشنهاد رد شود. وجهی جابه‌جا نمی‌شود و وضعیت مسدودی تغییر نمی‌کند.'
+              : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
           </label>
           <Button type="submit" disabled={busy}>
-            {busy
-              ? 'در حال ارسال…'
-              : retry
-                ? 'ارسال دوبارهٔ همین درخواست'
-                : 'بازگرداندن به صف بررسی'}
+            {busy ? 'در حال ارسال…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}
           </Button>
         </form>
       )}
