@@ -124,16 +124,42 @@ it('keeps exact signed simulation totals and revoked rows separate from the rewa
     /۱۴٬۳۴۶.*−۲٬۰۰۱.*۱۲٬۳۴۵.*صدور ۱.*۱۲٬۳۴۵.*صدور ۲ \(باطل‌شده\).*۲٬۰۰۱.*−۲٬۰۰۱.*>۰</,
   );
   expect(section).not.toMatch(/۵۷|۴۳ امتیاز/);
-  expect(await fetchMyIssuance(member())).toStrictEqual({
+  const result = await fetchMyIssuance(member());
+  expect(result).toStrictEqual({
     kind: 'OK',
     data: {
       summary,
       history: [
-        { originalPoints: 12345, compensationPoints: 0, remainingPoints: 12345 },
-        { originalPoints: 2001, compensationPoints: -2001, remainingPoints: 0 },
+        {
+          originalPoints: 12345,
+          compensationPoints: 0,
+          remainingPoints: 12345,
+          recheckRef: expect.any(String),
+        },
+        {
+          originalPoints: 2001,
+          compensationPoints: -2001,
+          remainingPoints: 0,
+          recheckRef: expect.any(String),
+        },
       ],
     },
   });
+  if (result?.kind !== 'OK') throw new Error('Expected issuance history');
+  for (const { recheckRef } of result.data.history) {
+    const envelope = Buffer.from(recheckRef.split('.')[0]!, 'base64url').toString();
+    expect(JSON.parse(envelope)).toStrictEqual({
+      exp: expect.any(Number),
+      sealed: expect.any(String),
+    });
+    expectNotDisclosed(envelope, [
+      issued.issuanceId,
+      revoked.issuanceId,
+      'USR-TEST',
+      'ORG-A',
+      'originalPoints',
+    ]);
+  }
 });
 
 it('filters mixed awards locally with independent totals and original positions', async () => {
@@ -383,6 +409,12 @@ it('reads the same personal award on every replay and never substitutes stale po
 
 it('rejects a recheck with fresh form proofs for another actor, tenant, login or denied role', async () => {
   const ref = await awardReference();
+  expectStatements(member(), [issued.issuanceId]);
+  stubReads(gateway, member(), fixture, 200);
+  const history = await fetchMyIssuance(member());
+  if (history?.kind !== 'OK') throw new Error('Expected issuance history');
+  expect(gateway.mock.calls).toHaveLength(2);
+  gateway.mockClear();
   for (const session of [
     {
       ...member(),
@@ -397,11 +429,13 @@ it('rejects a recheck with fresh form proofs for another actor, tenant, login or
     member('ORG-A', ['DRIVER', 'AUDITOR']),
   ]) {
     jest.mocked(currentSession).mockResolvedValue(session);
-    expect(await submitIssuanceLookup(recheckForm(ref, session))).toStrictEqual({
-      kind: 'forbidden',
-    });
+    for (const target of [ref, history.data.history[1]!.recheckRef]) {
+      expect(await submitIssuanceLookup(recheckForm(target, session))).toStrictEqual({
+        kind: 'forbidden',
+      });
+    }
   }
-  expectStatements(member(), [issued.issuanceId]);
+  expect(gateway).not.toHaveBeenCalled();
 });
 
 it('refuses ambiguous, tampered, expired or unbound rechecks before sending credentials', async () => {

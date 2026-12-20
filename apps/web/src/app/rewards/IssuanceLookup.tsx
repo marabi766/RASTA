@@ -29,13 +29,15 @@ function canRetry(result: Result | null): boolean {
 export function IssuanceLookup({
   csrf,
   submission,
+  row,
 }: {
   csrf: string;
   submission: string;
+  row?: { number: string; recheckRef: string };
 }): React.JSX.Element {
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
-  const [recheckRef, setRecheckRef] = useState<string | null>(null);
+  const [recheckRef, setRecheckRef] = useState<string | null>(row?.recheckRef ?? null);
 
   async function lookup(form?: HTMLFormElement): Promise<void> {
     if (pending) return;
@@ -61,6 +63,43 @@ export function IssuanceLookup({
     } finally {
       setPending(false);
     }
+  }
+
+  const feedback =
+    result?.kind === 'found' ? (
+      <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
+        <p>{row ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}` : 'امتیاز آزمایشی این صدور'}</p>
+        <IssuancePoints values={result.points} />
+        {row && (
+          <p className="text-sm text-content-muted">
+            این بررسی فقط برای همین صدور است. برای دیدن تغییرات در فهرست و جمع امتیازها،
+            «به‌روزرسانی سابقهٔ صدور» را بزنید.
+          </p>
+        )}
+      </div>
+    ) : result ? (
+      <p role="alert">
+        {result.kind === 'REFUSED'
+          ? SESSION_REFUSAL_MESSAGES[result.reason]
+          : messages[result.kind]}
+      </p>
+    ) : null;
+  const recheck = recheckRef && (
+    <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
+      {pending
+        ? 'در حال بررسی…'
+        : row
+          ? `بررسی دوبارهٔ امتیاز صدور ${row.number}`
+          : 'بررسی دوبارهٔ امتیاز همین صدور'}
+    </Button>
+  );
+  if (row) {
+    return (
+      <div dir="rtl" className="space-y-2">
+        {recheck}
+        {feedback}
+      </div>
+    );
   }
 
   return (
@@ -106,23 +145,8 @@ export function IssuanceLookup({
               : 'جست‌وجوی امتیاز صدور'}
         </Button>
       </div>
-      {result?.kind === 'found' ? (
-        <div role="status">
-          <p>امتیاز آزمایشی این صدور</p>
-          <IssuancePoints values={result.points} />
-        </div>
-      ) : result ? (
-        <p role="alert">
-          {result.kind === 'REFUSED'
-            ? SESSION_REFUSAL_MESSAGES[result.reason]
-            : messages[result.kind]}
-        </p>
-      ) : null}
-      {recheckRef && (
-        <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
-          {pending ? 'در حال بررسی…' : 'بررسی دوبارهٔ امتیاز همین صدور'}
-        </Button>
-      )}
+      {feedback}
+      {recheck}
     </form>
   );
 }

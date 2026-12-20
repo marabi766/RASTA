@@ -367,7 +367,7 @@ const issuanceHistory = z
 type IssuanceResponse = z.infer<typeof issuanceHistory>;
 export interface IssuanceHistory {
   summary: IssuanceResponse['summary'];
-  history: Omit<IssuanceResponse['history'][number], 'issuanceId'>[];
+  history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & { recheckRef: string })[];
 }
 
 function issuanceActor(session: WebSession): string | null {
@@ -375,19 +375,6 @@ function issuanceActor(session: WebSession): string | null {
   if (!owner || !moduleEnabled('insurance') || !tokenPerson(session.accessToken)?.platformUser)
     return null;
   return owner.userId.value;
-}
-
-async function readMyIssuance(session: WebSession): Promise<ReadResult<IssuanceResponse> | null> {
-  if (!issuanceActor(session)) return null;
-  return readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
-}
-
-function issuancePoints({
-  originalPoints,
-  compensationPoints,
-  remainingPoints,
-}: IssuanceResponse['history'][number]): IssuanceHistory['history'][number] {
-  return { originalPoints, compensationPoints, remainingPoints };
 }
 
 function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, string>): boolean {
@@ -400,6 +387,15 @@ function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, s
 
 const issuancePurpose = 'reward-personal-issuance-statement';
 const issuanceRecheckSeconds = 60 * 60;
+
+function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: string): string {
+  // The signed envelope is readable. Seal only the target, never cached points.
+  const sealed = seal(
+    { actor, issuedAt: session.issuedAt, issuanceId },
+    webServerEnv().WEB_SESSION_SECRET,
+  );
+  return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
+}
 
 export type IssuanceLookupResult =
   | { kind: 'found'; points: z.infer<typeof issuanceStatement>; recheckRef: string }
@@ -448,24 +444,29 @@ export async function lookupIssuance(
   if (result.kind !== 'CREATED') return { kind: 'unavailable' };
   const { statement } = result.data;
   if (!statement) return { kind: 'missing' };
-  // The signed envelope is readable. Seal the target and never replay cached points.
-  const sealed = seal(
-    { actor, issuedAt: session.issuedAt, issuanceId },
-    webServerEnv().WEB_SESSION_SECRET,
-  );
   return {
     kind: 'found',
     points: statement,
-    recheckRef: signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds),
+    recheckRef: issuanceRecheckRef(session, actor, issuanceId),
   };
 }
 
 export async function fetchMyIssuance(
   session: WebSession,
 ): Promise<ReadResult<IssuanceHistory> | null> {
-  const result = await readMyIssuance(session);
-  if (result?.kind !== 'OK') return result;
-  const history = result.data.history.map(issuancePoints);
+  const actor = issuanceActor(session);
+  if (!actor) return null;
+  const result = await readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
+  if (result.kind !== 'OK') return result;
+  // Bind before filtering. Equal points and display positions cannot identify an issuance.
+  const history = result.data.history.map(
+    ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
+      originalPoints,
+      compensationPoints,
+      remainingPoints,
+      recheckRef: issuanceRecheckRef(session, actor, issuanceId),
+    }),
+  );
   return { kind: 'OK', data: { summary: result.data.summary, history } };
 }
 
