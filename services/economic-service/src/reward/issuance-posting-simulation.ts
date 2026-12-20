@@ -71,6 +71,7 @@ type ReconciliationItem = { issuanceId: string } & Awaited<
 interface ReconciliationResult {
   readonly items: readonly ReconciliationItem[];
   readonly nextCursor?: string;
+  readonly retryPage?: Pick<z.infer<typeof reconciliationPage>, 'cursor' | 'limit'>;
 }
 
 function beneficiaryKey({
@@ -160,7 +161,7 @@ export class IssuancePostingFixtureStore {
   }
 
   /** One owner read per award. ACTIVE confirms the frozen award still stands.
-   * Retry the same page after an outage, including any successes. */
+   * After an outage, apply retryPage to the same scope before advancing. */
   async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     const page = reconciliationPage.safeParse(input).data;
     return page ? this.#reconcilePage(page, asOf) : null;
@@ -213,7 +214,14 @@ export class IssuancePostingFixtureStore {
       items.push({ issuanceId, ...result });
     }
     const last = batch.at(-1);
-    return hasMore && last ? { items, nextCursor: last } : { items };
+    const result = hasMore && last ? { items, nextCursor: last } : { items };
+    if (items.some((item) => item.status === 'REFUSED' && item.reason === 'UPSTREAM_UNAVAILABLE')) {
+      // Pin the original range even if new awards extend a short final page.
+      const retryPage =
+        cursor === undefined ? { limit: batch.length } : { cursor, limit: batch.length };
+      return { ...result, retryPage };
+    }
+    return result;
   }
 
   /** Look up only the caller's frozen award. No history scan or owner request. */

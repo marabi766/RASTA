@@ -264,6 +264,75 @@ describe('tenant issuance reconciliation', () => {
     usage: { ...usage, organizationId: otherTenant },
   };
 
+  it.each(['reconcile', 'reconcileTenant'] as const)(
+    '%s pins a short final page across an owner outage and a later issuance',
+    (method) =>
+      runWithContext(principal(), async () => {
+        const { simulate, simulation, readIssuance, recreate } = setup();
+        const terms = { rule: { ...rule, periodCap: 200 }, usage };
+        readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+        await expect(simulate(foreign, foreignFixture)).resolves.toStrictEqual(first);
+        readIssuance.mockResolvedValueOnce({ ...issued, ...sibling });
+        await expect(
+          simulate(sibling, { ...terms, usage: { ...usage, beneficiaryUserId: otherUser } }),
+        ).resolves.toStrictEqual(first);
+        await expect(simulate(nextIssuance, terms)).resolves.toStrictEqual(first);
+        await expect(simulate(request, terms)).resolves.toStrictEqual(first);
+
+        const scope = method === 'reconcile' ? historyScope : { organizationId };
+        const cursor = nextIssuance.issuanceId;
+        readIssuance.mockClear().mockRejectedValueOnce(new Error('private owner failure'));
+        const failed = await simulation[method]({ ...scope, cursor, limit: 3 }, asOf);
+        expect(failed).toStrictEqual({
+          items: [{ issuanceId, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' }],
+          retryPage: { cursor, limit: 1 },
+        });
+        expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
+        expect(simulation.reversal(request)?.balance(request)?.offsets).toEqual([]);
+
+        const later = { ...request, issuanceId: 'test-later' };
+        await expect(simulate(later, terms)).resolves.toStrictEqual(first);
+        readIssuance.mockClear().mockResolvedValue(revoked);
+        const retry = () => recreate()[method]({ ...scope, ...failed?.retryPage }, asOf);
+        await expect(runWithContext(principal(otherTenant), retry)).resolves.toBeNull();
+        await expect(
+          simulation.reconcile(
+            { ...historyScope, beneficiaryUserId: otherUser, ...failed?.retryPage },
+            asOf,
+          ),
+        ).resolves.toBeNull();
+        expect(readIssuance).not.toHaveBeenCalled();
+        await expect(retry()).resolves.toStrictEqual({
+          items: [{ issuanceId, status: 'SIMULATED', addedPoints: -50 }],
+          nextCursor: issuanceId,
+        });
+        await expect(retry()).resolves.toStrictEqual({
+          items: [{ issuanceId, status: 'REPLAY', addedPoints: 0 }],
+          nextCursor: issuanceId,
+        });
+        expect(readIssuance.mock.calls).toStrictEqual([
+          [organizationId, issuanceId],
+          [organizationId, issuanceId],
+        ]);
+        expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+          netPoints: 0,
+          offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -50 }],
+        });
+        for (const award of [sibling, later]) {
+          expect(simulation.reversal(award)?.balance(award)).toStrictEqual({
+            netPoints: 50,
+            offsets: [],
+          });
+        }
+        runWithContext(principal(otherTenant), () => {
+          expect(simulation.reversal(foreign)?.balance(foreign)).toStrictEqual({
+            netPoints: 50,
+            offsets: [],
+          });
+        });
+      }),
+  );
+
   it('pages in tenant posting order and retries failed reads against the stored beneficiaries', () =>
     runWithContext(principal(), async () => {
       const { simulate, simulation, readIssuance, recreate } = setup();
@@ -300,6 +369,7 @@ describe('tenant issuance reconciliation', () => {
           { issuanceId, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' },
           { issuanceId: last.issuanceId, ...refused },
         ],
+        retryPage: { cursor: sibling.issuanceId, limit: 2 },
       });
       expect(simulation.summary(historyScope)?.remainingPoints).toBe(80n);
       const otherScope = { organizationId, beneficiaryUserId: otherUser };
@@ -571,6 +641,7 @@ describe('beneficiary issuance reconciliation', () => {
           { issuanceId: unavailable, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' },
         ],
         nextCursor: unavailable,
+        retryPage: { limit: 4 },
       });
       expect(readIssuance.mock.calls).toStrictEqual(reads);
       const after = [
@@ -647,6 +718,7 @@ describe('beneficiary issuance reconciliation', () => {
       readIssuance.mockRejectedValueOnce(new Error('private owner failure'));
       await expect(simulation.reconcile(page, asOf)).resolves.toStrictEqual({
         items: [{ issuanceId, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' }],
+        retryPage: { cursor: nextIssuance.issuanceId, limit: 1 },
       });
       expect(simulation.history(historyScope)).toStrictEqual(before);
 
