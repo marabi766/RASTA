@@ -1354,6 +1354,124 @@ it('withholds the snapshot for foreign, non-evaluated or inconsistent outstandin
   }
 });
 
+function purchaseFilterQuery(html: string): Record<string, string> {
+  const match = html.match(
+    /href="([^"]+)"[^>]*>(?:فقط پاداش‌های خارج از قواعد ارزیابی اولیه|نمایش همهٔ پاداش‌های این خرید)<\/a>/,
+  );
+  if (!match?.[1]) throw new Error('Missing purchase filter link');
+  const url = new URL(match[1].replaceAll('&amp;', '&'), 'http://portal.test');
+  expect(url.pathname + url.hash).toBe('/rewards#recent-grants');
+  return Object.fromEntries(url.searchParams);
+}
+
+it('filters signed purchase grants outside the initial evaluation without changing gross points or balance', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:OPERATOR'],
+  });
+  jest.mocked(currentSession).mockResolvedValue(session);
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  const matched = { ...purchaseGrant, points: 10 };
+  const unmatched = { ...purchaseGrant, id: rewardId(1), points: 4, ruleId: 'private-second-rule' };
+  const rewards = [matched, unmatched];
+  answer({
+    balance,
+    rewards,
+    purchaseSummary: {
+      ...twiceRewarded,
+      grossPoints: 14,
+      byRule: rewards.map(({ id, points }) => ({
+        ruleGrantId: id,
+        grossPoints: points,
+        grantCount: 1,
+      })),
+    },
+  });
+  const history = await render(query);
+  const detail = detailToken(history);
+  const selection = {
+    ...query,
+    detail,
+    rule: ruleToken(history),
+    limit: '100',
+    cursor: rewardId(501),
+    ...grantDates,
+  };
+  const posted = {
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 14,
+    outstandingRuleCount: 0,
+    grants: rewards.map(({ id, points, grantedAt, triggerEvent }) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent,
+      matchesEvaluation: id === matched.id,
+    })),
+  };
+  answer(posted);
+  const full = await render(selection);
+  const filter = purchaseFilterQuery(full);
+  expect(filter).toEqual({ ...selection, grants: 'unmatched' });
+  const filtered = await render(filter);
+  expect(filtered).toContain('۴ از ۱۴ امتیاز');
+  expect(filtered).toMatch(/>۴ امتیاز<.*خارج از قواعد ارزیابی اولیه/);
+  expect(filtered).not.toMatch(
+    /۱۰ امتیاز|مطابق با قواعد ارزیابی اولیه|پاداش‌های همهٔ قواعد را نشان/,
+  );
+  expect(grantRuleLinks(filtered)).toHaveLength(1);
+  const clear = purchaseFilterQuery(filtered);
+  expect(clear).toEqual(selection);
+  const restored = await render(clear);
+  for (const html of [full, filtered, restored]) {
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱۴ امتیاز</);
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(html, [
+      'private-',
+      'IRR',
+      balance.lifetimeCreditMinor,
+      matched.id,
+      unmatched.id,
+    ]);
+  }
+  for (const html of [
+    full,
+    restored,
+    await render({ ...filter, grants: ['unmatched', 'unmatched'] }),
+  ]) {
+    expect(html).toMatch(
+      />۱۰ امتیاز<.*مطابق با قواعد ارزیابی اولیه.*>۴ امتیاز<.*خارج از قواعد ارزیابی اولیه/,
+    );
+    expect(grantRuleLinks(html)).toHaveLength(2);
+  }
+
+  answer({ ...posted, grants: posted.grants.map((row) => ({ ...row, matchesEvaluation: true })) });
+  const allMatched = await render(filter);
+  expect(allMatched).not.toMatch(/خارج از قواعد|نمایش همهٔ پاداش‌های این خرید/);
+  expect(grantRuleLinks(allMatched)).toHaveLength(2);
+
+  const switched = { ...session, organizationId: 'ORG-B' };
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  gateway.mockClear();
+  answer({ balance: { ...balance, organizationId: 'ORG-B', totalPoints: 12 }, rewards: [] });
+  const reset = await render(filter);
+  expect(reset).toContain('>۱۲</dd>');
+  const replay = await render({ ...filter, ctx: pageContext(switched) });
+  expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
+  for (const html of [reset, replay]) {
+    expectNotDisclosed(html, [
+      detail,
+      'خارج از قواعد',
+      'نمایش همهٔ پاداش‌های این خرید',
+      'grants=',
+      '۱٬۲۳۴',
+    ]);
+  }
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
+});
+
 it('shows outstanding rules separately from posted purchase points and omits unavailable counts', async () => {
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
@@ -1396,10 +1514,15 @@ it('shows outstanding rules separately from posted purchase points and omits una
     expectNotDisclosed(page, ['private-', 'IRR', id]);
   }
   answer(posted);
-  const unknown = await read();
+  const unknown = await render({ ...query, detail, grants: 'unmatched' });
   expect(unknown).toContain('۱٬۲۰۰ امتیاز');
   expect(unknown).toContain('تطبیق با ارزیابی اولیه نامشخص است');
-  expectNotDisclosed(unknown, ['مطابق با قواعد', 'خارج از قواعد']);
+  expectNotDisclosed(unknown, [
+    'مطابق با قواعد',
+    'خارج از قواعد',
+    'نمایش همهٔ پاداش‌های این خرید',
+    'grants=',
+  ]);
   expect(unknown).not.toContain(label);
 });
 
