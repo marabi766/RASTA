@@ -51,11 +51,12 @@ const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SUPPLIER_RETURNS = 'supplier-returns';
 const RETURN_FILTER = { role: 'SUPPLIER', status: 'REQUESTED' } as const;
 const SELLER_LOW_STOCK = 'seller-low-stock';
+const EVALUATED_RFQS = 'evaluated-rfqs';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
-  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
+  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   PURCHASE_REWARDS, '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
@@ -81,6 +82,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
+  [EVALUATED_RFQS]: 'مرور استعلام‌های خرید پس از پایان ارزیابی',
   [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
   [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
   [PURCHASE_REWARDS]: 'مشاهدهٔ امتیازهای شما به تفکیک خرید در این سازمان',
@@ -175,6 +177,12 @@ export default async function HomePage() {
     queues.set(SELLER_LOW_STOCK, {
       href: pageHref(session, SELLER_OFFERS, { status: 'LOW_STOCK' }),
       label: 'کمبود موجودی قطعات',
+    });
+  }
+  if (actingOrganization && visibleDestinations.has(BUYER_RFQS)) {
+    queues.set(EVALUATED_RFQS, {
+      href: pageHref(session, AGGREGATIONS, { view: 'buyer', status: 'EVALUATED' }),
+      label: 'استعلام‌های ارزیابی‌شده',
     });
   }
   if (actingOrganization && visibleDestinations.has(SUPPLIER_INVITATIONS)) {

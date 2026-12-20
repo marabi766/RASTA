@@ -10,7 +10,9 @@ import { portalNavForSession } from '@/server/portal-nav';
 import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { BUYER, REQUESTED, STRANGER, SUPPLIER } from '@/test/return-fixtures';
-import { AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, SELLER_OFFERS, type PortalItem } from './nav';
+import {
+  AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, SELLER_OFFERS, SUPPLIER_INVITATIONS, type PortalItem,
+} from './nav';
 import ReturnsPage from './returns/page';
 
 /**
@@ -78,13 +80,16 @@ jest.mock('@/app/PortalSidebar', () => ({
   visiblePortalNavigation: (session: WebSession) => [
     ...mockNavigation,
     ...portalNavForSession(session).filter(item =>
+      item.destination === BUYER_RFQS || item.destination === SUPPLIER_INVITATIONS ||
       item.destination === PURCHASE_REWARDS || item.href === SELLER_OFFERS || item.href === '/returns'),
   ],
 }));
 let mockRewardsEnabled = false;
 let mockPartsEnabled = false;
+let mockRfqEnabled = false;
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
+  provinceDiscoveryEnabled: (view: string) => view === "aggregations" || mockRfqEnabled,
   provincePageEnabled: (href: string) => mockPartsEnabled || (href !== SELLER_OFFERS && href !== '/returns'),
   moduleEnabled: (name: string) => name === 'rewards' && mockRewardsEnabled,
 }));
@@ -381,6 +386,55 @@ describe('supplier return queue', () => {
   });
 });
 
+describe('evaluated buyer RFQs', () => {
+  const buyerLinks = '[aria-labelledby="home-shortcuts"] a[href*="view=buyer"]';
+  beforeEach(() => {
+    user = makeUser();
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      WEB_HAS_DISCOVERY_PAGES: 'true',
+    });
+    mockRfqEnabled = true;
+    jest.mocked(callGateway).mockClear();
+  });
+  afterEach(() => { mockRfqEnabled = false; jest.restoreAllMocks(); });
+
+  it('keeps the full list and signs the filtered link for the acting buyer without loading RFQs', async () => {
+    mockToken.current = tokenFor(['PROCUREMENT_USER']);
+    const session = (await currentSession())!;
+    const { container } = await renderHome();
+    const links = container.querySelectorAll<HTMLAnchorElement>(buyerLinks);
+    expect(Array.from(links, link => link.getAttribute('href'))).toEqual([
+      pageHref(session, AGGREGATIONS, { view: 'buyer' }),
+      pageHref(session, AGGREGATIONS, { view: 'buyer', status: 'EVALUATED' }),
+    ]);
+    expect(links[1]!.textContent).toContain('استعلام‌های ارزیابی‌شده');
+    expect(links[1]!.outerHTML).not.toContain(session.organizationId);
+    const params = Object.fromEntries(new URL(links[1]!.href).searchParams);
+    expect(params.ctx).toBeTruthy();
+    mockToken.organizationId = 'ORG-B';
+    mockToken.current = tokens.actingAccessToken('ORG-B', ['PROCUREMENT_USER']);
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
+      kind: 'rejected', params: {},
+    });
+    expect(callGateway).not.toHaveBeenCalled();
+  });
+
+  it.each([['SUPPLIER'], ['SUPPLIER', 'PROCUREMENT_USER'], ['AUDITOR', 'PROCUREMENT_USER']])(
+    'withholds both buyer links for %s despite stale identity roles',
+    async (...roles) => {
+      mockToken.current = tokenFor(roles);
+      expect((await renderHome()).container.querySelector(buyerLinks)).toBeNull();
+    },
+  );
+
+  it('withholds both buyer links when RFQ is disabled', async () => {
+    mockRfqEnabled = false;
+    mockToken.current = tokenFor(['PROCUREMENT_USER']);
+    expect((await renderHome()).container.querySelector(buyerLinks)).toBeNull();
+  });
+});
+
 describe('completed-purchase rewards shortcut', () => {
   const actor = { rasta_uid: 'USR-sample-reader' };
   const selector = '[aria-labelledby="home-shortcuts"] a[href^="/rewards"]';
@@ -416,6 +470,7 @@ describe('completed-purchase rewards shortcut', () => {
       '/procurement/demands',
       AGGREGATIONS,
       rfqs,
+      pageHref(session, AGGREGATIONS, { view: 'buyer', status: 'EVALUATED' }),
       history,
       '/suppliers',
     ]);
