@@ -79,16 +79,23 @@ export const operatorDecisionSchema = z.object({ reason: operatorReason }).stric
 
 export type OperatorDecisionDto = z.infer<typeof operatorDecisionSchema>;
 
-export const listPaymentsQuerySchema = z
+const paymentPageSchema = z
   .object({
     cursor: cursorQueryParameter,
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
   })
   .strict();
 
+export const listPaymentsQuerySchema = paymentPageSchema.extend({
+  unresolved: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .optional(),
+});
+
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 
-export const listEscalatedReconciliationsQuerySchema = listPaymentsQuerySchema.extend({
+export const listEscalatedReconciliationsQuerySchema = paymentPageSchema.extend({
   cursor: cursorQueryParameter
     .unwrap()
     .regex(/^[A-Za-z0-9_-]{1,128}$/)

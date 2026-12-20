@@ -3,6 +3,7 @@ import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
+import { INVALID_CURSOR_MESSAGE } from '../src/shared/cursor';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
 import { plantPaymentIntent, cleanup, id } from './helpers';
 
@@ -22,6 +23,8 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
   const org = apiTenant('REPLAY');
   /** Its own tenant for the N1 case, so a wallet it freezes touches no other test. */
   const pendingOrg = apiTenant('PENDING');
+  const historyOrg = apiTenant('HISTORY');
+  const foreignOrg = apiTenant('FOREIGN');
   const asOrg = (organization = org) => `Bearer ${admin(organization)}`;
   const asPlatform = (organization = org) => `Bearer ${admin(organization, ['UNION_ADMIN'])}`;
 
@@ -53,12 +56,15 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [org, pendingOrg]);
+    await cleanup(harness.prisma, [org, pendingOrg, historyOrg, foreignOrg]);
     await harness.close();
   });
 
-  /** A top-up under `key`, which must answer 201 — first time or replayed. */
-  async function topUp(key: string, organization = org) {
+  async function topUp(
+    key: string,
+    organization = org,
+    { instrument, expectedStatus = 201 }: { instrument?: string; expectedStatus?: number } = {},
+  ) {
     const wallet = await request(http)
       .get('/v1/wallets/me')
       .set('authorization', asOrg(organization))
@@ -67,9 +73,120 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .post(`/v1/wallets/${wallet.body.id}/top-up`)
       .set('authorization', asOrg(organization))
       .set('idempotency-key', key)
-      .send({ amountMinor: '4000' })
-      .expect(201);
+      .send({ amountMinor: '4000', instrument })
+      .expect(expectedStatus);
   }
+
+  async function interruptedTopUp(
+    organization: string,
+    stage: 'authorize' | 'capture',
+  ): Promise<string> {
+    const fault = jest
+      .spyOn(provider, stage)
+      .mockRejectedValueOnce(new Error('provider unavailable'));
+    try {
+      await topUp(id(stage), organization, { expectedStatus: 500 });
+      expect(fault).toHaveBeenCalledTimes(1);
+      return fault.mock.calls[0]![0].paymentIntentId;
+    } finally {
+      fault.mockRestore();
+    }
+  }
+
+  const unresolved = (authorization: string, page: { limit?: number; cursor?: string } = {}) =>
+    request(http)
+      .get('/v1/payment-intents')
+      .set('authorization', authorization)
+      .query({ unresolved: 'true', ...page });
+
+  it('pages only unresolved intents, even across intervening completed payments', async () => {
+    const created = await interruptedTopUp(historyOrg, 'authorize');
+    const settled = await topUp(id('settled'), historyOrg);
+    const refundKey = id('lost');
+    const captured = await topUp(refundKey, historyOrg);
+    const refundId = captured.body.paymentIntentId as string;
+    provider.loseNextRefund = true;
+    await request(http)
+      .post(`/v1/payment-intents/${refundId}/refund`)
+      .set('authorization', asPlatform(historyOrg))
+      .set('idempotency-key', id('lost-refund'))
+      .send({ reason: 'lost provider response' })
+      .expect(500);
+    expect((await topUp(refundKey, historyOrg)).body).toEqual(captured.body);
+    const failed = await topUp(id('declined'), historyOrg, {
+      instrument: 'fail:INSUFFICIENT_FUNDS',
+    });
+    expect(failed.body.status).toBe('FAILED');
+    const authorized = await interruptedTopUp(historyOrg, 'capture');
+    const newest = await topUp(id('latest'), historyOrg);
+    const foreign = await interruptedTopUp(foreignOrg, 'authorize');
+
+    const auth = asOrg(historyOrg);
+    const first = await unresolved(auth, { limit: 2 }).expect(200);
+    expect(first.body.items).toMatchObject([
+      {
+        id: authorized,
+        organizationId: historyOrg,
+        status: 'AUTHORIZED',
+        simulated: true,
+        amountMinor: '4000',
+      },
+      {
+        id: refundId,
+        organizationId: historyOrg,
+        status: 'CAPTURED',
+        failureReason: 'REFUND_UNKNOWN',
+      },
+    ]);
+    const second = await unresolved(asPlatform(historyOrg), { limit: 2, cursor: refundId }).expect(
+      200,
+    );
+    expect(second.body.items).toMatchObject([
+      { id: created, organizationId: historyOrg, status: 'CREATED' },
+    ]);
+    const system = `Bearer ${admin(historyOrg, ['SYSTEM_ADMIN'])}`;
+    await unresolved(system, { cursor: created }).expect(200, { items: [] });
+
+    for (const cursor of [foreign, settled.body.paymentIntentId, id('missing')]) {
+      const refused = await unresolved(auth, { cursor }).expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: INVALID_CURSOR_MESSAGE }],
+      });
+    }
+
+    const all = await request(http)
+      .get('/v1/payment-intents')
+      .set('authorization', auth)
+      .expect(200);
+    expect(all.body.items.map((row: { id: string }) => row.id)).toEqual([
+      newest.body.paymentIntentId,
+      authorized,
+      failed.body.paymentIntentId,
+      refundId,
+      settled.body.paymentIntentId,
+      created,
+    ]);
+    await request(http)
+      .get('/v1/payment-intents?unresolved=false')
+      .set('authorization', auth)
+      .expect(200, all.body);
+  });
+
+  it('keeps the filter restricted to payment history and its authorized roles', async () => {
+    await request(http).get('/v1/payment-intents?unresolved=true').expect(401);
+    for (const roles of [['DRIVER'], ['AUDITOR'], ['ORGANIZATION_ADMIN', 'AUDITOR']]) {
+      await unresolved(`Bearer ${admin(org, roles)}`).expect(403);
+    }
+    await request(http)
+      .get('/v1/payment-intents?unresolved=invalid')
+      .set('authorization', asOrg())
+      .expect(400);
+    await request(http)
+      .get('/v1/payment-intents/reconciliation/escalated?unresolved=true')
+      .set('authorization', asPlatform())
+      .expect(400);
+  });
 
   const intentOf = (paymentIntentId: string, organization = org) =>
     request(http)
@@ -157,6 +274,8 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
     it('says "not sent" before the provider is asked, and "the provider has refunded" after', async () => {
       const first = await topUp(id('pending-topup'), pendingOrg);
       const intentId = first.body.paymentIntentId as string;
+      const auth = asOrg(pendingOrg);
+      await unresolved(auth).expect(200, { items: [] });
       const wallet = await request(http)
         .get('/v1/wallets/me')
         .set('authorization', asOrg(pendingOrg))
@@ -183,6 +302,10 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         status: 'CAPTURED',
         failureReason: 'REFUNDED_NOT_REVERSED',
       });
+      const waiting = await unresolved(auth).expect(200);
+      expect(waiting.body.items).toMatchObject([
+        { id: intentId, failureReason: 'REFUNDED_NOT_REVERSED' },
+      ]);
 
       // Every later attempt while it stays inactive — same key or a new one,
       // the wallet now closed — says the same, and asks the provider nothing.
@@ -207,6 +330,8 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         status: 'REFUNDED',
         failureReason: null,
       });
+      await unresolved(auth).expect(200, { items: [] });
+      await unresolved(auth, { cursor: intentId }).expect(400);
     });
   });
 
@@ -218,9 +343,10 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       const key = id(`replay-${marker.toLowerCase()}`);
       const first = await topUp(key);
       await plantPaymentIntent(
-        'UPDATE payment_intent SET failure_reason = $2 WHERE id = $1',
+        'UPDATE payment_intent SET failure_reason = $2 WHERE id = $1 AND organization_id = $3',
         first.body.paymentIntentId,
         marker,
+        org,
       );
 
       const replay = await topUp(key);
@@ -229,6 +355,10 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         status: 'CAPTURED',
         failureReason: marker,
       });
+      const current = await unresolved(asOrg()).expect(200);
+      expect(current.body.items).toContainEqual(
+        expect.objectContaining({ id: first.body.paymentIntentId, failureReason: marker }),
+      );
     },
   );
 });
