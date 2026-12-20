@@ -8,6 +8,7 @@ import { readFlash } from '@/server/flash';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
+import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder } from '@/server/orders';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
@@ -131,13 +132,17 @@ export default async function OrderPage({
     }
   }
 
-  const demoMode = await fetchDemoMode(session);
+  const [demoMode, finance] = await Promise.all([
+    fetchDemoMode(session),
+    isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
+  ]);
 
   return renderOrderPage(
     session,
     <OrderDetailScreen
       result={result}
       isBuyer={isBuyer}
+      finance={finance}
       offerLinks={result.kind === 'OK' ? sellerOfferLinks(session, result.data) : undefined}
       csrfToken={session.csrfToken}
       queueToken={queueToken}
