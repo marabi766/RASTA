@@ -40,6 +40,15 @@ const submit = { expectedVersion: 1 };
 const draftKey = 'draft-key';
 const submitKey = 'submit-key';
 const pending = 'PENDING_PLATFORM_APPROVAL';
+const reviewerOrg = 'ORG-OTHER';
+const decisionKey = 'decision-key';
+const approval = { expectedVersion: 2 };
+const reason = 'دلیل محرمانه رد سیاست';
+const rejection = { ...approval, reason };
+const decisions = [
+  { action: 'approve', input: approval, status: 'ACTIVE', active: true, rejectionReason: null },
+  { action: 'reject', input: rejection, status: 'REJECTED', active: null, rejectionReason: reason },
+] as const;
 
 type Row = Record<string, unknown>;
 function matches(row: Row, where: Row): boolean {
@@ -105,9 +114,7 @@ describe('migration-gated policy writes over HTTP', () => {
   };
   const profile = { provinceId: 'test', modules: ['procurement', 'rfq'] };
   const enqueue = jest.fn();
-  const withinVersion = jest.fn(async (scope: string, target: string) =>
-    (scope === author || scope === buyer) && target === buyer ? 7 : null,
-  );
+  const withinVersion = jest.fn<Promise<number | null>, [string, string]>();
   let app: INestApplication;
   const post = (path: string, key: string, token: string = UNION): request.Test =>
     request(app.getHttpServer())
@@ -124,14 +131,39 @@ describe('migration-gated policy writes over HTTP', () => {
     return response.body.id;
   }
 
+  async function submitDraft(token: string = UNION): Promise<string> {
+    const id = await createDraft(token);
+    await post(root + '/' + id + '/submit', submitKey, token)
+      .send(submit)
+      .expect(200, { id, version: 2 });
+    return id;
+  }
+
+  function snapshot() {
+    return structuredClone({
+      policies: policies.rows,
+      audit: audit.rows,
+      claims: claims.rows,
+      events: enqueue.mock.calls.map(([, event]) => event),
+    });
+  }
+
   beforeAll(async () => {
     const tokenVerifier = {
       async verifyUserToken(token: string) {
-        const organizationId = token === 'foreign' || token === PLATFORM ? 'ORG-OTHER' : author;
-        const role = ['foreign', 'colleague', 'unlinked'].includes(token) ? UNION : token;
+        const reviewer = [PLATFORM, 'second-reviewer', 'unlinked-reviewer', 'no-issuer'].includes(
+          token,
+        );
+        const organizationId = token === 'foreign' || reviewer ? reviewerOrg : author;
+        const role = reviewer
+          ? PLATFORM
+          : ['foreign', 'colleague', 'unlinked'].includes(token)
+            ? UNION
+            : token;
         return {
           sub: token,
-          rastaUserId: token === 'unlinked' ? undefined : 'USR-' + token,
+          issuer: token === 'no-issuer' ? undefined : 'test-realm',
+          rastaUserId: token.startsWith('unlinked') ? undefined : 'USR-' + token,
           organizationId,
           organizationIds: [organizationId],
           organizationRoles: [organizationId + ':' + (role === PLATFORM ? 'DRIVER' : role)],
@@ -193,6 +225,11 @@ describe('migration-gated policy writes over HTTP', () => {
     for (const { rows } of [policies, audit, claims]) rows.length = 0;
     profile.modules = ['procurement', 'rfq'];
     jest.clearAllMocks();
+    withinVersion
+      .mockReset()
+      .mockImplementation(async (scope, target) =>
+        (scope === author || scope === buyer) && target === buyer ? 7 : null,
+      );
   });
   afterAll(async () => app.close());
 
@@ -212,9 +249,6 @@ describe('migration-gated policy writes over HTTP', () => {
       expect(audit.rows).toHaveLength(2);
     }
     await post(root, draftKey).send(draft).expect(201, { id, version: 1 });
-    await post(root + '/' + id + '/approve', 'approve-key', PLATFORM)
-      .send({ expectedVersion: 2 })
-      .expect(404);
     expect(policies.rows).toMatchObject([
       {
         id,
@@ -263,11 +297,162 @@ describe('migration-gated policy writes over HTTP', () => {
     ]);
   });
 
+  it.each(decisions)(
+    'replays $action with one audited decision and a private receipt',
+    async ({ action, input, status, active, rejectionReason }) => {
+      const id = await submitDraft();
+      const path = root + '/' + id + '/' + action;
+      const receipt = { id, version: 3 };
+      const decide = () =>
+        post(path, decisionKey, PLATFORM)
+          .send(input)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, receipt);
+      await decide();
+      const committed = snapshot();
+      await decide();
+      expect(snapshot()).toEqual(committed);
+      expect(policies.rows).toMatchObject([
+        {
+          ...receipt,
+          organizationId: buyer,
+          status,
+          active,
+          rejectionReason,
+          decidedBy: { userId: 'USR-' + PLATFORM },
+          decidedAt: expect.any(Date),
+        },
+      ]);
+      const change = { policyId: id, organizationId: buyer, version: 3, status };
+      expect(audit.rows).toHaveLength(3);
+      expect(audit.rows.at(-1)).toMatchObject({
+        ...change,
+        action,
+        actorOrganizationId: reviewerOrg,
+        actorId: 'USR-' + PLATFORM,
+        correlationId: expect.any(String),
+      });
+      expect(claims.rows).toHaveLength(3);
+      expect(claims.rows.at(-1)).toMatchObject({
+        organizationId: reviewerOrg,
+        key: decisionKey,
+        endpoint: 'purchase-order-policy.' + action,
+        state: 'COMPLETED',
+        responseBody: receipt,
+      });
+      expect(enqueue).toHaveBeenCalledTimes(3);
+      expect(enqueue.mock.calls[2]?.[1].payload).toEqual({
+        ...change,
+        policyVersion: 1,
+        hierarchyVersion: 7,
+      });
+      expect(withinVersion).toHaveBeenCalledTimes(action === 'approve' ? 3 : 2);
+
+      const changed =
+        action === 'approve' ? { expectedVersion: 3 } : { ...input, reason: 'علت متفاوت برای رد' };
+      for (const [token, body] of [
+        [PLATFORM, changed],
+        ['second-reviewer', input],
+      ] as const) {
+        const conflict = await post(path, decisionKey, token).send(body).expect(409);
+        expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+        expect(conflict.text).not.toContain(reason);
+      }
+      await post(path, decisionKey, UNION).send(input).expect(403);
+      profile.modules = ['procurement'];
+      await post(path, decisionKey, PLATFORM).send(input).expect(403);
+      expect(snapshot()).toEqual(committed);
+    },
+  );
+
+  it.each(decisions)(
+    'leaves pending state intact for stale or unauthorized $action',
+    async ({ action, input }) => {
+      const path = root + '/' + (await submitDraft()) + '/' + action;
+      const before = snapshot();
+      await request(app.getHttpServer())
+        .post(path)
+        .set('Idempotency-Key', decisionKey)
+        .send(input)
+        .expect(401);
+      for (const token of [UNION, 'foreign', 'SUPPLIER', 'AUDITOR', 'unlinked-reviewer']) {
+        await post(path, decisionKey, token).send(input).expect(403);
+      }
+      const mismatch = await post(path, decisionKey, PLATFORM)
+        .set('X-Organization-Id', buyer)
+        .send(input)
+        .expect(403);
+      expect(mismatch.body.code).toBe('TENANT_MISMATCH');
+      const stale = await post(path, decisionKey, PLATFORM)
+        .send({ ...input, expectedVersion: 1 })
+        .expect(409);
+      expect(stale.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+      expect(snapshot()).toEqual(before);
+    },
+  );
+
+  it.each(decisions)(
+    'fails closed on forged or ambiguous $action targets',
+    async ({ action, input }) => {
+      const id = await submitDraft();
+      const path = root + '/' + id + '/' + action;
+      const before = snapshot();
+      await post(path, decisionKey, PLATFORM)
+        .query({ organizationId: reviewerOrg })
+        .send(input)
+        .expect(400);
+      await post(path, decisionKey, PLATFORM)
+        .send({ ...input, organizationId: reviewerOrg })
+        .expect(400);
+      await post(root + '/invalid/' + action, decisionKey, PLATFORM)
+        .send(input)
+        .expect(400);
+      await post(path, 'short', PLATFORM).send(input).expect(400);
+      await post(path, decisionKey, PLATFORM)
+        .send({ ...input, expectedVersion: '2' })
+        .expect(400);
+      expect(snapshot()).toEqual(before);
+
+      policies.rows.push({ ...policies.rows[0], organizationId: 'ORG-ANOTHER' });
+      const ambiguous = snapshot();
+      await post(path, decisionKey, PLATFORM).send(input).expect(404);
+      expect(snapshot()).toEqual(ambiguous);
+    },
+  );
+
+  it('requires a valid reason only for rejection and rechecks approval scope', async () => {
+    const path = root + '/' + (await submitDraft());
+    const before = snapshot();
+    for (const body of [
+      approval,
+      { ...approval, reason: '        ' },
+      { ...approval, reason: 'x'.repeat(501) },
+    ]) {
+      await post(path + '/reject', decisionKey, PLATFORM)
+        .send(body)
+        .expect(400);
+    }
+    await post(path + '/approve', decisionKey, PLATFORM)
+      .send(rejection)
+      .expect(400);
+    withinVersion.mockResolvedValueOnce(null);
+    await post(path + '/approve', decisionKey, PLATFORM)
+      .send(approval)
+      .expect(403);
+    expect(snapshot()).toEqual(before);
+  });
+
   it('requires independent approval even when the platform authored and submitted', async () => {
-    const id = await createDraft(PLATFORM);
-    await post(root + '/' + id + '/submit', submitKey, PLATFORM)
-      .send(submit)
-      .expect(200, { id, version: 2 });
+    const id = await submitDraft(PLATFORM);
+    const before = snapshot();
+    await post(root + '/' + id + '/approve', decisionKey, PLATFORM)
+      .send(approval)
+      .expect(403);
+    const unknown = await post(root + '/' + id + '/approve', decisionKey, 'no-issuer')
+      .send(approval)
+      .expect(422);
+    expect(unknown.body.code).toBe('ACTOR_IDENTITY_UNKNOWN');
+    expect(snapshot()).toEqual(before);
     expect(policies.rows).toMatchObject([
       { id, authorRole: PLATFORM, status: pending, active: null, decidedBy: null },
     ]);
