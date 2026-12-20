@@ -328,6 +328,15 @@ function OffersTable({
                   {isLowStock(offer) ? 'کمتر از حداقل سفارش' : 'حداقل سفارش'} (
                   {toPersianDigits(groupDigits(String(offer.minimumQuantity)))})
                 </span>
+                {isLowStock(offer) && (
+                  <span className="block text-xs text-content-muted">
+                    کسری تا حداقل سفارش:{' '}
+                    {toPersianDigits(
+                      groupDigits(String(offer.minimumQuantity - offer.availableQuantity)),
+                    )}{' '}
+                    واحد
+                  </span>
+                )}
                 {isLowStock(offer) && canCheckStock && PRODUCT_ID_PATTERN.test(offer.productId) && (
                   <Link
                     href={pageHref(session, '/inventory', { productId: offer.productId })}

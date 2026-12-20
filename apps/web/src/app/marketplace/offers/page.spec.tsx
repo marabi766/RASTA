@@ -607,6 +607,7 @@ it.each([
       .mockResolvedValueOnce(response({ simulated: true }));
     const { html } = await renderPage({ ...session, accessToken });
     expect(html).toContain('کمتر از حداقل سفارش');
+    expect(html).toContain('کسری تا حداقل سفارش: ۳ واحد');
     expect(html).not.toContain('/inventory');
   },
 );
@@ -643,11 +644,27 @@ it('shows each minimum beside stock and links only eligible published shortages'
     expect(stockCell).toContain(`حداقل سفارش (${minimum})`);
     expect(stockCell).toContain(`>${stock}<`);
     expect(stockCell.includes('کمتر از حداقل سفارش')).toBe(warning);
+    if (warning) {
+      expect(stockCell).toContain('کسری تا حداقل سفارش: ۳ واحد');
+    } else {
+      expect(stockCell).not.toContain('کسری تا حداقل سفارش');
+    }
     expect(row.includes('ویرایش پیشنهاد')).toBe(editable);
     expect(row.includes('href="/inventory?')).toBe(id === lowStock.id);
     if (id === lowStock.id) expect(stockCell).toContain(stockLabel);
   }
   expect(html.match(/href="\/inventory\?/g)).toHaveLength(1);
+});
+
+it('formats a partial stock shortfall with grouped Persian digits', async () => {
+  const offer = { ...published, availableQuantity: 766, minimumQuantity: 2000 };
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [offer], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const { html } = await renderPage();
+  expect(html).toContain('کسری تا حداقل سفارش: ۱٬۲۳۴ واحد');
 });
 
 it('keeps the published low-stock worklist and product search across pages', async () => {
@@ -662,9 +679,11 @@ it('keeps the published low-stock worklist and product search across pages', asy
   const first = await renderPage(session, boundQuery(session, query));
   expect(first.html).toContain(published.id);
   expect(first.html).toContain('کمتر از حداقل سفارش (۳)');
+  expect(first.html).toContain('کسری تا حداقل سفارش: ۳ واحد');
   expect(linkParams(first.html, 'کمبود موجودی')).toEqual(boundQuery(session, query));
   const later = await renderPage(session, linkParams(first.html, 'صفحهٔ بعد'));
   expect(later.html).toContain(next.id);
+  expect(later.html).toContain('کسری تا حداقل سفارش: ۱ واحد');
   expect(linkParams(later.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, query));
   expect(String(calls.mock.calls[2]?.[0])).toBe(
     'http://gateway.test/v1/offers?status=LOW_STOCK&q=OIL&cursor=OFR_PUBLIC',
