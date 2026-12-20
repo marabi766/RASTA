@@ -14,7 +14,7 @@ import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
 import { claimNotices } from './insurance-claim-opened';
-import { rewardGranted } from './reward-granted';
+import { rewardGranted, rewardLevelChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
@@ -191,7 +191,11 @@ describeWithKafka('event flow over Kafka', () => {
     await w.prisma.stop();
   }, 120_000);
 
-  async function optIntoRewards(organizationId: string, userId: string): Promise<void> {
+  async function optIntoRewards(
+    organizationId: string,
+    userId: string,
+    scopeKey = 'reward.granted',
+  ): Promise<void> {
     await runUnscoped('seed scoped in-app reward consent', () =>
       w.prisma.client.notificationPreference.create({
         data: {
@@ -199,7 +203,7 @@ describeWithKafka('event flow over Kafka', () => {
           organizationId,
           userId,
           scope: 'RULE',
-          scopeKey: 'reward.granted',
+          scopeKey,
           channel: 'IN_APP',
           enabled: true,
           updatedBy: userId,
@@ -243,8 +247,9 @@ describeWithKafka('event flow over Kafka', () => {
     await waitFor(
       'deduplicated ' + event.eventName,
       async () => {
-        const { dedupe } = await rowsFor(w.prisma, organizationId);
-        return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
+        const { intents, dedupe } = await rowsFor(w.prisma, organizationId);
+        const intent = intents.find((row) => row.sourceEventId === event.eventId);
+        return dedupe.find((row) => row.intentId === intent?.id && row.seenCount === 2) ?? null;
       },
       DELIVERY_TIMEOUT_MS,
       250,
@@ -329,6 +334,139 @@ describeWithKafka('event flow over Kafka', () => {
       }
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  const levelRuleKey = 'reward.level-changed';
+
+  it(
+    'delivers the first and next level privately once each across broker replays',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      organizations.push(organizationId);
+      const userId = newUserId();
+      const other = newUserId();
+      w.recipients.answers.set(organizationId, [
+        { userId: other, role: 'ORGANIZATION_ADMIN' },
+        { userId, role: 'DRIVER' },
+      ]);
+      await optIntoRewards(organizationId, userId, levelRuleKey);
+      await optIntoRewards(organizationId, other, levelRuleKey);
+      const first = rewardLevelChanged(organizationId, userId, null, 'private-first', 1);
+      const next = rewardLevelChanged(organizationId, userId, 'private-first', 'private-next', 2);
+      for (const event of [first, next]) {
+        await publish(SOURCE_TOPICS.economic, event);
+        await waitFor(
+          'level intent',
+          intentFor(event.eventId, organizationId),
+          DELIVERY_TIMEOUT_MS,
+          250,
+        );
+        await w.worker.tick();
+        await replayAndWait(SOURCE_TOPICS.economic, organizationId, event);
+        await w.worker.tick();
+      }
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(2);
+      expect(rows.deliveries).toHaveLength(2);
+      expect(rows.inApp).toHaveLength(2);
+      expect(rows.resolutions).toHaveLength(2);
+      expect(rows.emailDeliveries).toHaveLength(2);
+      for (const event of [first, next]) {
+        const intent = rows.intents.find((row) => row.sourceEventId === event.eventId);
+        expect(intent?.contextData).toEqual({});
+        const recipient = { userId, intentId: intent!.id };
+        expect(rows.resolutions).toContainEqual(
+          expect.objectContaining({ ...recipient, emailSnapshot: null }),
+        );
+        expect(rows.deliveries).toContainEqual(
+          expect.objectContaining({ ...recipient, status: 'SENT', attemptCount: 1 }),
+        );
+        expect(rows.emailDeliveries).toContainEqual(
+          expect.objectContaining({ ...recipient, status: 'SUPPRESSED', attemptCount: 0 }),
+        );
+        expect(rows.inApp).toContainEqual(expect.objectContaining(recipient));
+      }
+      const page = await asUser(organizationId, userId, () => inbox.list({ limit: 3 }));
+      expect(page.items).toHaveLength(2);
+      for (const item of page.items) {
+        expect(item).toMatchObject({
+          ruleKey: levelRuleKey,
+          actionPath: '/rewards',
+          title: 'سطح مشارکت شما تغییر کرد',
+          body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
+          subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+      }
+      expectNotDisclosed(
+        page,
+        [userId, first.aggregateId, /\b98765\b/, 'private-first', 'private-next'],
+        { input: next },
+      );
+      await asUser(organizationId, other, async () => {
+        expect((await inbox.list({ limit: 3 })).items).toHaveLength(0);
+        await expect(inbox.get(page.items[0]!.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      });
+    },
+    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it(
+    'rejects malformed or cross-tenant level changes and honours withdrawal before dispatch',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      const userId = newUserId();
+      for (const tenant of [organizationId, foreign]) {
+        organizations.push(tenant);
+        w.recipients.answers.set(tenant, [{ userId, role: 'DRIVER' }]);
+        await optIntoRewards(tenant, userId, levelRuleKey);
+      }
+      // A valid record on the same partition fences the preceding rejected records.
+      for (const event of [
+        rewardLevelChanged(organizationId, userId, null, ' ', 1),
+        rewardLevelChanged(organizationId, userId, 'level', 'level', 2),
+        { ...rewardLevelChanged(organizationId, userId, null, 'level', 3), tenantId: foreign },
+      ]) {
+        await publish(SOURCE_TOPICS.economic, event);
+      }
+      const valid = rewardLevelChanged(organizationId, userId, null, 'level', 4);
+      await publish(SOURCE_TOPICS.economic, valid);
+      await waitFor(
+        'pending level intent',
+        intentFor(valid.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      const result = await runUnscoped('withdraw scoped level consent before resolution', () =>
+        w.prisma.client.notificationPreference.updateMany({
+          where: {
+            organizationId,
+            userId,
+            scope: 'RULE',
+            scopeKey: levelRuleKey,
+            channel: 'IN_APP',
+          },
+          data: { enabled: false },
+        }),
+      );
+      expect(result.count).toBe(1);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toMatchObject([{ sourceEventId: valid.eventId }]);
+      expect(rows.deliveries).toMatchObject([
+        { userId, status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT', attemptCount: 0 },
+      ]);
+      expect(rows.emailDeliveries).toMatchObject([
+        { userId, status: 'SUPPRESSED', attemptCount: 0 },
+      ]);
+      expect(rows.inApp).toHaveLength(0);
+      const other = await rowsFor(w.prisma, foreign);
+      expect(other.intents).toHaveLength(0);
+      expect(other.deliveries).toHaveLength(0);
+      expect(other.inApp).toHaveLength(0);
+    },
+    DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   it.each(['revoked', 'foreign', 'no consent'])(

@@ -1100,30 +1100,19 @@ const rewardGrantedPayload = z.object({
   userId: userIdSchema,
 });
 
-function rewardSubject(organizationId: string, rewardId: string, userId: string): string {
-  return createHash('sha256').update([organizationId, rewardId, userId].join('|')).digest('hex');
+function rewardSubject(organizationId: string, sourcePartitionKey: string, userId: string): string {
+  return createHash('sha256')
+    .update([organizationId, sourcePartitionKey, userId].join('|'))
+    .digest('hex');
 }
 
-export const REWARD_GRANTED_RULE: NotificationRule<z.infer<typeof rewardGrantedPayload>> = {
-  ruleKey: 'reward.granted',
-  eventName: 'REWARD_GRANTED',
+const privateReward = {
   eventVersion: 1,
   topic: SOURCE_TOPICS.economic,
   subjectProducer: 'economic-service',
-  payloadSchema: rewardGrantedPayload,
-  organizationId: ({ organizationId }) => organizationId,
-  subjectType: 'Reward',
-  sourceIdentity: ({ rewardId }) => ({
-    aggregateId: rewardId,
-    streamKey: rewardId,
-    requireSequence: true,
-  }),
-  subjectId: ({ organizationId, rewardId, userId }) =>
-    rewardSubject(organizationId, rewardId, userId),
   matchesRecipient: ({ organizationId, sourcePartitionKey, subjectId }, userId, roles) =>
     !roles.includes('AUDITOR') &&
     rewardSubject(organizationId, sourcePartitionKey, userId) === subjectId,
-  dedupeBucket: () => 'granted',
   contextAllowlist: [],
   severity: 'INFO',
   classification: 'ROUTINE',
@@ -1138,12 +1127,75 @@ export const REWARD_GRANTED_RULE: NotificationRule<z.infer<typeof rewardGrantedP
     'UNION_ADMIN',
     'SYSTEM_ADMIN',
   ],
+} as const satisfies Partial<NotificationRule>;
+
+export const REWARD_GRANTED_RULE: NotificationRule<z.infer<typeof rewardGrantedPayload>> = {
+  ...privateReward,
+  ruleKey: 'reward.granted',
+  eventName: 'REWARD_GRANTED',
+  payloadSchema: rewardGrantedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  subjectType: 'Reward',
+  sourceIdentity: ({ rewardId }) => ({
+    aggregateId: rewardId,
+    streamKey: rewardId,
+    requireSequence: true,
+  }),
+  subjectId: ({ organizationId, rewardId, userId }) =>
+    rewardSubject(organizationId, rewardId, userId),
+  dedupeBucket: () => 'granted',
   template: {
     version: TEMPLATE_CATALOGUE_VERSION,
     key: 'reward.granted.in-app',
     requiredVariables: [],
     actionPath: '/rewards',
     title: 'پاداش تازه‌ای برای شما ثبت شد',
+    body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
+  },
+};
+
+const levelName = z.string().trim().normalize().min(1);
+const rewardLevelChangedPayload = z
+  .object({
+    organizationId: organizationIdSchema,
+    userId: userIdSchema,
+    from: levelName.nullable(),
+    to: levelName,
+    totalPoints: z.number().int().nonnegative(),
+    changedAt: z.iso.datetime(),
+  })
+  .refine(({ from, to }) => from !== to, { path: ['to'] });
+
+function rewardBalanceKey({
+  organizationId,
+  userId,
+}: z.infer<typeof rewardLevelChangedPayload>): string {
+  return organizationId + ':' + userId;
+}
+
+export const REWARD_LEVEL_CHANGED_RULE: NotificationRule<
+  z.infer<typeof rewardLevelChangedPayload>
+> = {
+  ...privateReward,
+  ruleKey: 'reward.level-changed',
+  eventName: 'REWARD_LEVEL_CHANGED',
+  payloadSchema: rewardLevelChangedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  subjectType: 'RewardBalance',
+  sourceIdentity: (payload) => {
+    const key = rewardBalanceKey(payload);
+    return { aggregateId: key, streamKey: key, requireSequence: true };
+  },
+  subjectId: (payload) =>
+    rewardSubject(payload.organizationId, rewardBalanceKey(payload), payload.userId),
+  // Each transition has its own sequence, including a return to a previous level.
+  dedupeBucket: (_payload, streamSeq) => 'level:' + streamSeq,
+  template: {
+    version: TEMPLATE_CATALOGUE_VERSION,
+    key: 'reward.level-changed.in-app',
+    requiredVariables: [],
+    actionPath: '/rewards',
+    title: 'سطح مشارکت شما تغییر کرد',
     body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
   },
 };
@@ -1388,6 +1440,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
   [REWARD_GRANTED_RULE.eventName, REWARD_GRANTED_RULE as NotificationRule],
+  [REWARD_LEVEL_CHANGED_RULE.eventName, REWARD_LEVEL_CHANGED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
@@ -1418,7 +1471,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         event === INSPECTION_EXPIRING_RULE.eventName ||
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
         (rule.category === 'FINANCE' &&
-          (event === REWARD_GRANTED_RULE.eventName
+          (event === REWARD_GRANTED_RULE.eventName || event === REWARD_LEVEL_CHANGED_RULE.eventName
             ? profile.modules.includes('rewards')
             : financeEnabled)) ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
