@@ -2784,6 +2784,44 @@ it.each([
         }}
       />
     );
+    function expectComparisonAmounts(
+      comparison: HTMLElement,
+      caption: string,
+      currentOffer: (typeof offers)[keyof typeof offers],
+      differences: readonly [string, string],
+    ): void {
+      expect(comparison).toHaveAccessibleName(caption);
+      const contents = within(comparison);
+      expect(contents.getByText(caption, { selector: 'caption' })).toBeVisible();
+      expect(
+        contents
+          .getAllByRole('columnheader')
+          .map((header) => [header.textContent, header.getAttribute('scope')]),
+      ).toEqual([
+        ['مورد', 'col'],
+        ['مبلغ روی رسید', 'col'],
+        ['پیشنهاد تازه', 'col'],
+        ['تفاوت', 'col'],
+      ]);
+      for (const [label, field, difference] of [
+        ['حق بیمه', 'premiumMinor', differences[0]],
+        ['فرانشیز', 'deductibleMinor', differences[1]],
+      ] as const) {
+        const header = contents.getByRole('rowheader', { name: label });
+        expect(header).toHaveAttribute('scope', 'row');
+        const row = contents.getByRole('row', { name: new RegExp(`^${label} `) });
+        expect(row.firstElementChild).toBe(header);
+        expect(
+          within(row)
+            .getAllByRole('cell')
+            .map((cell) => cell.textContent),
+        ).toEqual([
+          formatMoney(offers[sample][field]),
+          formatMoney(currentOffer[field]),
+          difference,
+        ]);
+      }
+    }
     const view = render(page(true));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
     const table = await screen.findByRole('table', alternativeComparison);
@@ -2795,8 +2833,20 @@ it.each([
     view.rerender(page(false));
     expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
     expect(screen.getByRole('table', receiptComparison)).toBeVisible();
+    expectComparisonAmounts(
+      screen.getByRole('table', receiptComparison),
+      `مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ ${samples[sample]} در همان دورهٔ پوشش`,
+      offers[sample],
+      ['بدون تغییر', 'بدون تغییر'],
+    );
     view.rerender(page(true));
     expect(screen.getByRole('table', alternativeComparison)).toBeVisible();
+    expectComparisonAmounts(
+      screen.getByRole('table', alternativeComparison),
+      `مقایسهٔ رسید شبیه‌سازی ${samples[sample]} با پیشنهاد جایگزین ${samples[alternative]} در همان دورهٔ پوشش`,
+      offers[alternative],
+      [premium, deductible],
+    );
     const updated = JSON.stringify(['newer', 'pending']);
     sessionStorage.setItem(saved, updated);
     fireEvent(window, new Event('pageshow'));
