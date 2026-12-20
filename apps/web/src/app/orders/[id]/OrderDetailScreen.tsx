@@ -18,7 +18,7 @@ import {
   IRR,
   toPersianDigits,
 } from '@/lib/format';
-import { contextHref } from '@/lib/page-context';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { utcInstant } from '@/server/instant';
@@ -123,6 +123,7 @@ export async function ReturnCreditCoverage({
 
 export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
+  readonly retry?: { readonly id: string; readonly context: string };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
   readonly finance?: OrderFinance | null;
@@ -479,6 +480,7 @@ const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
 
 export function OrderDetailScreen({
   result,
+  retry,
   isBuyer = false,
   finance,
   shipments,
@@ -509,11 +511,24 @@ export function OrderDetailScreen({
   }
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
+    // Until the party is verified, carry only the organization tag, never queue or flash data.
+    const retryHref =
+      result.kind === 'UNAVAILABLE' && retry && RETURN_ORDER_ID_PATTERN.test(retry.id)
+        ? `/orders/${retry.id}?${new URLSearchParams({ [CONTEXT_PARAM]: retry.context })}`
+        : null;
     return (
-      <ErrorState
-        description="این سفارش خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div dir="rtl" className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="این سفارش خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {retryHref && (
+          <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+            تلاش دوباره برای مشاهدهٔ سفارش
+          </ButtonLink>
+        )}
+      </div>
     );
   }
 

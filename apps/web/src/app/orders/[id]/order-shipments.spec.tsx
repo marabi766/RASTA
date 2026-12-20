@@ -1,5 +1,5 @@
 import { URLSearchParams as ServerSearchParams } from 'node:url';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import InventoryPage from '@/app/inventory/page';
@@ -128,6 +128,7 @@ async function visit(
     current = order as object,
     enabled = true,
     context = '',
+    target = '',
   } = {},
 ): Promise<WebSession> {
   const session = {
@@ -149,7 +150,10 @@ async function visit(
   let index = 0;
   gateway.mockImplementation(async ({ path }) => {
     const correlationId = 'test-read';
-    if (path === `/v1/orders/${ORDER_ID}`) return { data: current, correlationId };
+    if (path === `/v1/orders/${ORDER_ID}`) {
+      if (current instanceof Error) throw current;
+      return { data: current, correlationId };
+    }
     if (path.startsWith('/v1/returns?')) return { data: page([]), correlationId };
     if (path === '/v1/wallets/provider/disclosure')
       return { data: { simulated: true }, correlationId };
@@ -160,14 +164,20 @@ async function visit(
     }
     throw new Error('Unexpected read');
   });
+  const url = target ? new URL(target) : null;
   const result = await OrderPage({
-    params: Promise.resolve({ id: ORDER_ID }),
-    searchParams: Promise.resolve({
-      [CONTEXT_PARAM]: context || pageContext(session),
-      orderReference: 'other',
-      supplierOrganizationId: STRANGER,
-      cursor: 'ignored',
-    }),
+    params: Promise.resolve({ id: url ? url.pathname.slice('/orders/'.length) : ORDER_ID }),
+    searchParams: Promise.resolve(
+      url
+        ? Object.fromEntries(url.searchParams)
+        : {
+            [CONTEXT_PARAM]: context || pageContext(session),
+            orderReference: 'other',
+            supplierOrganizationId: STRANGER,
+            cursor: 'ignored',
+            flash: 'ignored',
+          },
+    ),
   });
   const { children } = result.props as { children: ReactNode };
   render(<>{children}</>);
@@ -190,6 +200,76 @@ beforeEach(() => {
 });
 afterEach(() => {
   expect(callGatewayWrite).toHaveBeenCalledTimes(expectedWrites);
+});
+
+const retryOrder = { name: 'تلاش دوباره برای مشاهدهٔ سفارش' };
+
+async function clickOrderRetry(): Promise<string> {
+  const session = await visit([], { current: new GatewayRequestError(503, 'test-outage') });
+  expect(screen.getByText('test-outage')).toBeVisible();
+  expect(screen.queryByRole('form')).toBeNull();
+  expect(inventoryReads()).toHaveLength(0);
+  const link = screen.getByRole<HTMLAnchorElement>('link', retryOrder);
+  expect(link).toHaveAttribute('href', `/orders/${ORDER_ID}?ctx=${pageContext(session)}`);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  // jsdom cannot navigate. Capture the clicked URL and send it through OrderPage again.
+  let target = '';
+  link.addEventListener('click', (event) => {
+    event.preventDefault();
+    target = link.href;
+  });
+  fireEvent.click(link);
+  expect(target).toBeTruthy();
+  cleanup();
+  gateway.mockClear();
+  return target;
+}
+
+it('reopens the same order after a 503 with recorded fulfilment and no receipt submission', async () => {
+  const target = await clickOrderRetry();
+  const session = await visit([page([delivered])], { target });
+  const summary = within(screen.getByRole('region', { name: 'وضعیت سفارش' }));
+  expect(summary.getByText(ORDER_ID)).toBeVisible();
+  expect(summary.getByText('تحویل‌شده، منتظر تأیید خریدار')).toBeVisible();
+  expect(
+    summary.getByText('ثبت ارسال یا تحویل توسط فروشنده').nextElementSibling?.querySelector('time'),
+  ).toHaveAttribute('datetime', order.fulfilledAt);
+  expect(screen.getByText('تحویل‌شده')).toBeVisible();
+  expect(within(screen.getByRole('form', receipt)).getByRole('checkbox')).not.toBeChecked();
+  expect(screen.queryByRole('link', retryOrder)).toBeNull();
+  const reads = gateway.mock.calls.map(([request]) => request);
+  expect(reads.filter(({ path }) => path.startsWith('/v1/orders'))).toEqual([
+    expect.objectContaining({ path: `/v1/orders/${ORDER_ID}` }),
+  ]);
+  for (const { method, credential } of reads) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${session.accessToken}`,
+      'x-organization-id': BUYER,
+    });
+  }
+});
+
+it.each([
+  [new GatewayRequestError(404, 'test-absent'), 'سفارشی با این شناسه یافت نشد'],
+  [new GatewayRequestError(403, 'test-forbidden'), 'دسترسی ندارید'],
+  [{ ...order, buyerOrganizationId: STRANGER }, 'این سفارش خوانده نشد. کمی بعد دوباره تلاش کنید.'],
+] as const)('keeps denied or foreign orders private after retry (%#)', async (current, message) => {
+  const target = await clickOrderRetry();
+  await visit([], { target, current });
+  expect(screen.getByText(message)).toBeVisible();
+  expect(screen.queryByRole('link', retryOrder)).toBeNull();
+  expect(screen.queryByRole('form')).toBeNull();
+  expect(document.body.innerHTML).not.toContain(order.trackingReference);
+  expect(inventoryReads()).toHaveLength(0);
+});
+
+it('rejects a retry after an organization switch before reading even a shared order', async () => {
+  const target = await clickOrderRetry();
+  await visit([], { target, organizationId: SUPPLIER });
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(gateway).not.toHaveBeenCalled();
 });
 
 it('reads successive consignee pages without warehouse access and binds each tracking link to the buyer', async () => {
