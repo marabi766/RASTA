@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import crypto from 'node:crypto';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expectNotDisclosed } from '@rasta/testing';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -9,7 +10,8 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref } from '@/server/page-context';
 import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
-import { mintSubmissionId } from '@/server/submission';
+import { signPayload } from '@/server/signed-payload';
+import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
 import { findPurchasePoints } from './actions';
 import RewardsPage from './page';
@@ -209,19 +211,57 @@ function answer(
   });
 }
 
+function expectNoRewardMoney(html: string): void {
+  // Signed link bodies are readable by the browser, even when the text is base64url.
+  const bodies = Array.from(
+    html.matchAll(/[?&](?:amp;)?(?:detail|rule|evaluation)=([\w-]+)\./g),
+    ([, body]) => Buffer.from(body ?? '', 'base64url').toString('utf8'),
+  );
+  expectNotDisclosed(
+    [html, ...bodies],
+    [
+      'IRR',
+      'ریال',
+      balance.lifetimeCreditMinor,
+      grant.creditAmountMinor,
+      '۹۹۰۰۰۱',
+      '۹۹۰۰۰۲',
+      '۹۹۰٬۰۰۱',
+      '۹۹۰٬۰۰۲',
+      '990,001',
+      '990,002',
+    ],
+  );
+}
+
 async function render(query: Record<string, string | string[] | undefined> = {}): Promise<string> {
   const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
+  expectNoRewardMoney(html);
   expect(nonStandardSpelling(html)).toBeNull();
   return html;
 }
 
+function resetSigningInputs(): void {
+  // Variable expiries and nonces can put "IRR" in a MAC. Keep real signing and
+  // distinct form IDs while making the entire markup reproducible per test.
+  jest.spyOn(Date, 'now').mockReturnValue(Date.parse(asOf));
+  let nonceSequence = 0;
+  jest.spyOn(crypto, 'randomBytes').mockImplementation((size: number) => {
+    const nonce = Buffer.alloc(size);
+    nonce.writeUInt32BE(++nonceSequence);
+    return nonce;
+  });
+}
+
 beforeEach(() => {
+  resetSigningInputs();
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
   jest.mocked(currentSession).mockReset().mockResolvedValue(member());
   gateway.mockReset();
 });
 
 afterEach(() => {
+  jest.restoreAllMocks();
   if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
   else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
 });
@@ -703,6 +743,39 @@ function grantRuleLinks(html: string): URL[] {
     ([, href]) => new URL(href?.replaceAll('&amp;', '&') ?? '', 'http://portal.test'),
   );
 }
+
+it.each(['IRR', 'ریال', '990001', '990002', '۹۹۰٬۰۰۱', '۹۹۰٬۰۰۲'])(
+  'detects leaked reward money in hidden markup and signed links (%s)',
+  (value) => {
+    const hidden = `<input type="hidden" value="${value}"/>`;
+    const ttlSeconds = 60 * 60;
+    const token = signPayload(
+      member(),
+      'reward-purchase',
+      { grantId: purchaseGrant.id, value },
+      ttlSeconds,
+    );
+    const link = `<a href="/rewards?history=purchases&amp;detail=${token}">خرید</a>`;
+    expect(() => expectNoRewardMoney(hidden)).toThrow(`discloses ${value}`);
+    expect(() => expectNoRewardMoney(link)).toThrow(`discloses ${value}`);
+  },
+);
+
+it('repeats signed purchase links while issuing distinct session-bound form IDs', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const first = await render(query);
+  const second = await render(query);
+  expect(detailToken(second)).toBe(detailToken(first));
+  expect(ruleToken(second)).toBe(ruleToken(first));
+  const ids = [first, second].map((html) => html.match(/name="submission" value="([^"]+)"/)?.[1]);
+  for (const id of ids) expect(isBoundSubmissionId(id, session)).toBe(true);
+  expect(ids[0]).not.toBe(ids[1]);
+
+  resetSigningInputs();
+  expect(await render(query)).toBe(first);
+});
 
 it('binds purchase rule links to this organization, session, member and purpose', async () => {
   const session = member();
@@ -1532,7 +1605,9 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
   const detail = detailToken(await render(query));
   gateway.mockClear();
-  for (const token of [detail + 'x', [detail, detail], purchaseGrant.sourceReference]) {
+  const tampered = detail.replace(/\.(.)/, (_, first: string) => (first === 'A' ? '.B' : '.A'));
+  expect(tampered).not.toBe(detail);
+  for (const token of [tampered, detail + 'x', [detail, detail], purchaseGrant.sourceReference]) {
     expect(await fetchMyRewards(session, undefined, undefined, query.history, token)).toEqual({
       kind: 'INVALID_HISTORY',
     });
