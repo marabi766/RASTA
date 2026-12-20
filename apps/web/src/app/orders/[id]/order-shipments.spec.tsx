@@ -32,7 +32,7 @@ jest.mock('@/server/env', () => ({
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
     WEB_INVENTORY_ROLES: ['OPERATOR'],
-    WEB_INVENTORY_READER_ROLES: [],
+    WEB_INVENTORY_READER_ROLES: ['FLEET_MANAGER'],
   }),
 }));
 
@@ -63,6 +63,25 @@ const inTransit = {
   status: 'DISPATCHED',
   deliveredAt: null,
   version: 2,
+};
+const created = {
+  ...inTransit,
+  id: 'SHP_01J0000000000000000000000C',
+  status: 'CREATED',
+  dispatchedAt: null,
+  version: 1,
+};
+const supplier = {
+  organizationId: SUPPLIER,
+  roles: ['SUPPLIER', 'OPERATOR'],
+  current: {
+    ...COMPLETED_ORDER,
+    status: 'CONFIRMED',
+    fulfilledAt: null,
+    receiptConfirmedAt: null,
+    completedAt: null,
+    availableActions: ['FULFILL'],
+  },
 };
 const listPath = '/v1/shipments?limit=20&side=consignee';
 const gateway = jest.mocked(callGateway);
@@ -186,28 +205,119 @@ it('reads successive consignee pages without warehouse access and binds each tra
   expect(fields.get('submission')).toBeTruthy();
 });
 
-it('rejects the rendered order link before shipment or tracking reads after switching to the supplier', async () => {
-  const buyer = await visit([page([inTransit])]);
-  const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
-  const url = new URL(link.href);
-  jest.mocked(currentSession).mockResolvedValue({
-    ...buyer,
-    organizationId: SUPPLIER,
-    accessToken: actingAccessToken(SUPPLIER, ['OPERATOR']),
-  });
-  gateway.mockClear();
-  gateway.mockResolvedValue({ data: inTransit, correlationId: 'test-read' });
-
-  const result = await ShipmentPage({
-    params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
-    searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
-  });
-  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([]);
-  const { children } = result.props as { children: ReactNode };
-  const view = render(<>{children}</>);
-  expect(view.container.querySelector('form')).toBeNull();
-  expect(view.container).not.toHaveTextContent(inTransit.id);
+it('bounds origin reads, shows only this buyer and order, and preserves the marketplace step', async () => {
+  const otherBuyer = { ...inTransit, consigneeOrganizationId: STRANGER };
+  const otherOrder = {
+    ...created,
+    id: 'SHP_01J0000000000000000000000D',
+    orderReference: ORDER_ID + 'X',
+  };
+  const session = await visit(
+    [
+      page([otherBuyer, created], 'one'),
+      page([otherOrder], 'two'),
+      page([], 'three'),
+      page([], 'four'),
+      page([delivered], 'five'),
+    ],
+    supplier,
+  );
+  const origin = '/v1/shipments?limit=20&side=origin';
+  const reads = inventoryReads();
+  expect(reads.map(({ path }) => path)).toEqual([
+    origin,
+    ...['one', 'two', 'three', 'four'].map((cursor) => `${origin}&cursor=${cursor}`),
+  ]);
+  for (const { credential, method } of reads) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${session.accessToken}`,
+      'x-organization-id': SUPPLIER,
+    });
+  }
+  expect(screen.getByText(warning)).toBeVisible();
+  expect(screen.getByText(/برای ثبت ارسال یا تحویل/)).toBeVisible();
+  const links = screen.getAllByRole('link', { name: /رهگیری محموله/ });
+  expect(links).toHaveLength(2);
+  for (const [index, shipment] of [created, delivered].entries()) {
+    expect(links[index]).toHaveAttribute(
+      'href',
+      `/inventory/shipments/${shipment.id}?from=order&${CONTEXT_PARAM}=${pageContext(session)}`,
+    );
+    expect(links[index]).toHaveAttribute('referrerpolicy', 'no-referrer');
+  }
+  expect(document.body.innerHTML).not.toContain(otherBuyer.id);
+  expect(document.body.innerHTML).not.toContain(otherOrder.id);
+  expect(document.body.innerHTML).not.toMatch(/private-carrier|private-code|WHS_PRIVATE/);
+  expect(screen.getByText('پذیرفته‌شده توسط فروشنده')).toBeVisible();
+  expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
+  expect(screen.queryByRole('form', receipt)).toBeNull();
+  expect(screen.queryByText('وضعیت تراکنش')).toBeNull();
 });
+
+it.each([
+  ['OPERATOR', true],
+  ['FLEET_MANAGER', false],
+] as const)(
+  'opens the shipment with dispatch gated by the origin role %s',
+  async (role, mayDispatch) => {
+    const session = await visit([page([created])], { ...supplier, roles: ['SUPPLIER', role] });
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
+    const url = new URL(link.href);
+    const path = `/v1/shipments/${created.id}`;
+    gateway.mockClear();
+    gateway.mockImplementation(async (request) => ({
+      data: request.path === path ? created : { ...created, shipmentId: created.id, events: [] },
+      correlationId: 'test-read',
+    }));
+    const result = await ShipmentPage({
+      params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([path, `${path}/tracking`]);
+    const { children } = result.props as { children: ReactNode };
+    const view = render(<>{children}</>);
+    expect(view.container).toHaveTextContent(created.id);
+    const detail = within(view.container);
+    if (mayDispatch) {
+      const form = await detail.findByRole('form', { name: 'ثبت ارسال محموله' });
+      const fields = new FormData(form as HTMLFormElement);
+      expect(fields.get('csrf')).toBe(session.csrfToken);
+      expect(fields.get('submission')).toBeTruthy();
+    } else {
+      expect(detail.queryByRole('form')).toBeNull();
+    }
+  },
+);
+
+it.each([
+  [BUYER, SUPPLIER, ['OPERATOR']],
+  [SUPPLIER, BUYER, ['ORGANIZATION_ADMIN']],
+] as const)(
+  'rejects a link issued to %s before shipment reads after switching to %s',
+  async (from, to, roles) => {
+    const viewer = await visit([page([inTransit])], from === SUPPLIER ? supplier : {});
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
+    const url = new URL(link.href);
+    jest.mocked(currentSession).mockResolvedValue({
+      ...viewer,
+      organizationId: to,
+      accessToken: actingAccessToken(to, roles),
+    });
+    gateway.mockClear();
+    gateway.mockResolvedValue({ data: inTransit, correlationId: 'test-read' });
+
+    const result = await ShipmentPage({
+      params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([]);
+    const { children } = result.props as { children: ReactNode };
+    const view = render(<>{children}</>);
+    expect(view.container.querySelector('form')).toBeNull();
+    expect(view.container).not.toHaveTextContent(inTransit.id);
+  },
+);
 
 it('skips unrelated references and suppliers and never grants receipt from delivery', async () => {
   await visit(
@@ -282,8 +392,32 @@ it('discards earlier matches if the inventory service denies the next page', asy
   expect(screen.getByRole('form', receipt)).toBeVisible();
 });
 
+it('discards all supplier matches when a later origin page contains a foreign warehouse owner', async () => {
+  await visit(
+    [page([created], 'next'), page([{ ...delivered, organizationId: STRANGER }])],
+    supplier,
+  );
+  expect(screen.getByText(warning)).toBeVisible();
+  expect(screen.queryByRole('link', { name: /رهگیری محموله/ })).toBeNull();
+  expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
+});
+
 it.each([
-  ['supplier', { organizationId: SUPPLIER, current: { ...order, availableActions: [] } }],
+  ['supplier with only consignee access', { ...supplier, roles: ['ORGANIZATION_ADMIN'] }],
+  ['supplier without inventory access', { ...supplier, roles: ['SUPPLIER'] }],
+  ['supplier auditor', { ...supplier, roles: ['OPERATOR', 'AUDITOR'] }],
+  [
+    'unrelated reviewer',
+    { ...supplier, organizationId: STRANGER, roles: ['OPERATOR', 'UNION_ADMIN'] },
+  ],
+  [
+    'ambiguous parties',
+    {
+      ...supplier,
+      current: { ...supplier.current, buyerOrganizationId: SUPPLIER },
+      roles: ['OPERATOR', 'ORGANIZATION_ADMIN'],
+    },
+  ],
   ['warehouse-only role', { roles: ['OPERATOR'] }],
   ['auditor', { roles: ['ORGANIZATION_ADMIN', 'AUDITOR'] }],
   ['disabled inventory', { enabled: false }],
