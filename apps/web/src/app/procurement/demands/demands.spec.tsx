@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { act, render, screen } from '@testing-library/react';
+import { expectNotDisclosed } from '@rasta/testing';
+import { act, render, screen, within } from '@testing-library/react';
 
 import * as nav from '@/app/nav';
 import * as demandCommands from '@/lib/demand-commands';
@@ -149,11 +150,15 @@ describe('the list', () => {
 
 describe('the detail', () => {
   it('shows the demand and the window it joined, read-only', () => {
+    const windowWithExtraData = {
+      ...AGGREGATION,
+      contributions: [{ organizationId: 'ORG-OTHER', quantity: 2371 }],
+    };
     const { container } = render(
       <DemandDetailScreen
         context={QUERY.context}
         result={{ kind: 'OK', data: DEMAND }}
-        aggregation={{ kind: 'OK', data: AGGREGATION }}
+        aggregation={{ kind: 'OK', data: windowWithExtraData }}
         notice="submitted"
       />,
     );
@@ -163,15 +168,32 @@ describe('the detail', () => {
       'بودجه تغییر کرد',
       labels.aggregationStatusLabel('CANCELLED'),
       labels.shortfallPolicyLabel('EXTEND'),
-      '۱٬۲۰۰',
-      '۴٬۰۰۰',
       '۳٬۰۰۰',
       demandCommands.DEMAND_NOTICE_TEXT.submitted,
     ]) {
       expect(text).toContain(expected);
     }
+    const demand = within(screen.getByRole('region', { name: 'نیاز' }));
+    expect(demand.getByText('مقدار درخواستی شما')).toBeTruthy();
+    expect(demand.getByText('۱٬۲۰۰ واحد پایه کالا')).toBeTruthy();
+    const aggregation = within(screen.getByRole('region', { name: 'پنجره تجمیع' }));
+    expect(aggregation.getByRole('link', { name: `پنجره تجمیع ${AGGREGATION.id}` })).toBeTruthy();
+    expect(aggregation.getByText('۴٬۰۰۰')).toBeTruthy();
+    expectNotDisclosed(text, ['۲٬۳۷۱', '2371', 'ORG-OTHER']);
     expect(container.querySelector('form')).toBeNull();
     expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('shows the buyer’s requested quantity and unit without a linked window', () => {
+    render(
+      <DemandDetailScreen
+        context={QUERY.context}
+        result={{ kind: 'OK', data: DEMAND }}
+        aggregation={null}
+      />,
+    );
+    expect(screen.getByText('۱٬۲۰۰ واحد پایه کالا')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'پنجره تجمیع' })).toBeNull();
   });
 
   it('another organization’s demand reads exactly like one that does not exist', () => {
