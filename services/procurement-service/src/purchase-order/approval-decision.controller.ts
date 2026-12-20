@@ -33,6 +33,7 @@ import {
   ApprovalCommand,
   type ApprovalDependencies,
 } from './approval-command';
+import { recoverApprovalDecision } from './approval-decision-recovery';
 import { approvalDetailSchema } from './approver-inbox';
 
 // OpenAPI counts code points. ApprovalCommand validates the canonical reason in approval-round.
@@ -95,6 +96,20 @@ async function resolveTarget(
   return target.data;
 }
 
+const decisionSchema = toJsonSchema(
+  z.strictObject({
+    decision: z.enum(['GRANT', 'REJECT']),
+    reason: z.string().max(MAX_REASON_LENGTH).optional(),
+  }),
+);
+const receiptSchema = toJsonSchema(
+  z.strictObject({
+    approvalId,
+    stepOrder: currentStepOrder,
+    decision: z.enum(['APPROVED', 'REJECTED']),
+  }),
+);
+
 @ApiTags('purchase-order-approvals')
 @UseGuards(RfqEnabledGuard)
 @Controller({ path: 'purchase-order-approvals', version: '1' })
@@ -103,7 +118,7 @@ export class ApprovalDecisionController {
     private readonly command: ApprovalCommand,
     @Inject(APPROVAL_DECISION_TARGET) private readonly resolve: ResolveApprovalDecisionTarget,
     @Inject(APPROVAL_DEPENDENCIES)
-    private readonly deps: Pick<ApprovalDependencies, 'auditRefusal'>,
+    private readonly deps: ApprovalDependencies,
   ) {}
 
   @Post(':id/decision')
@@ -120,23 +135,8 @@ export class ApprovalDecisionController {
     operationId: 'decidePurchaseOrderApproval',
     summary: 'Decide one purchase order approval step. The receipt does not indicate issuance.',
   })
-  @ApiBody({
-    schema: toJsonSchema(
-      z.strictObject({
-        decision: z.enum(['GRANT', 'REJECT']),
-        reason: z.string().max(MAX_REASON_LENGTH).optional(),
-      }),
-    ),
-  })
-  @ApiOkResponse({
-    schema: toJsonSchema(
-      z.strictObject({
-        approvalId,
-        stepOrder: currentStepOrder,
-        decision: z.enum(['APPROVED', 'REJECTED']),
-      }),
-    ),
-  })
+  @ApiBody({ schema: decisionSchema })
+  @ApiOkResponse({ schema: receiptSchema })
   async decide(
     @Param('id', zodPipe(approvalId)) id: string,
     @Headers() headers: IdempotencyHeaders,
@@ -146,5 +146,30 @@ export class ApprovalDecisionController {
     const request = idempotentRequest(headers);
     const target = await resolveTarget(this.resolve, this.deps, id, request);
     return this.command.execute(target, input, request);
+  }
+
+  @Post(':id/decision/receipt')
+  @RequirePlatformUserId()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiHeader({ name: 'Idempotency-Key', required: true })
+  @ApiHeader({ name: REPLAY_DEADLINE_HEADER, required: false })
+  @ApiOperation({
+    operationId: 'recoverPurchaseOrderApprovalDecisionReceipt',
+    summary: 'Recover the original approver’s decision receipt',
+    description:
+      'Repeat the original key and decision body. A missing receipt leaves the outcome unconfirmed. A receipt does not indicate issuance.',
+  })
+  @ApiBody({ schema: decisionSchema })
+  @ApiOkResponse({ schema: receiptSchema })
+  async recoverReceipt(
+    @Param('id', zodPipe(approvalId)) id: string,
+    @Headers() headers: IdempotencyHeaders,
+    @Query(zodPipe(z.strictObject({}))) _query: Record<string, never>,
+    @Body() input: unknown,
+  ): ReturnType<ApprovalCommand['execute']> {
+    const request = idempotentRequest(headers);
+    const target = await resolveTarget(this.resolve, this.deps, id, request);
+    return recoverApprovalDecision(this.deps, target, input, request);
   }
 }
