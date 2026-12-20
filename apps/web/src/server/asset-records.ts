@@ -24,8 +24,8 @@ import {
   RECORD_POLICY_FIELDS,
   type RecordInspectionField,
   type RecordInspectionFormValues,
-  type RecordPolicyField,
-  type RecordPolicyFormValues,
+  type RecordPolicyField as BasePolicyField,
+  type RecordPolicyFormValues as BasePolicyValues,
   type ValidityWindow,
 } from '@/lib/asset-record-fields';
 import { INSPECTION_RESULTS } from '@/lib/asset-fields';
@@ -47,7 +47,12 @@ import {
   firstIssuePerField,
   readFields,
 } from './asset-commands';
-import { readFromGateway, type ReadResult } from './assets';
+import {
+  fetchDossier,
+  readFromGateway,
+  type AssetDocumentSummary,
+  type ReadResult,
+} from './assets';
 import { BIDI_CONTROL, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
 import { moduleEnabled } from './province';
@@ -1412,8 +1417,42 @@ export const RECORD_BOUNDS = {
 
 export const END_NOT_AFTER_START_MESSAGE = formMessage('تاریخ پایان باید پس از تاریخ شروع باشد');
 
+export type RecordPolicyField = BasePolicyField | 'documentId';
+export type RecordPolicyFormValues = BasePolicyValues & { documentId?: string };
+export type PolicyDocumentOption = Pick<AssetDocumentSummary, 'documentId' | 'title'>;
+
+const policyDocumentReference = referenceId().min(1).max(64);
+const invalidPolicyDocument = 'سند بیمه‌نامه را از اسناد موجود همین دارایی انتخاب کنید.';
+
+function validDocumentId(id: string): boolean {
+  const parsed = policyDocumentReference.safeParse(id);
+  return parsed.success && parsed.data === id && !BIDI_CONTROL.test(id);
+}
+
+/** Only the document id identifies a file. The dossier row id identifies its link. */
+export function policyDocumentOptions(
+  documents: readonly AssetDocumentSummary[],
+): PolicyDocumentOption[] {
+  const counts = new Map<string, number>();
+  for (const { documentId } of documents) counts.set(documentId, (counts.get(documentId) ?? 0) + 1);
+  return documents
+    .filter(
+      ({ kind, documentId }) =>
+        kind === 'INSURANCE_POLICY' && counts.get(documentId) === 1 && validDocumentId(documentId),
+    )
+    .map(({ documentId, title }) => ({ documentId, title }));
+}
+
 export function recordPolicyFormValues(form: FormData): RecordPolicyFormValues {
-  return readFields(form, RECORD_POLICY_FIELDS);
+  const fields = readFields(form, RECORD_POLICY_FIELDS);
+  const ids = form.getAll('documentId');
+  const [id] = ids;
+  if (!ids.length || (ids.length === 1 && id === '')) return fields;
+  // Fail validation on duplicate, non-text or malformed input without reflecting it.
+  return {
+    ...fields,
+    documentId: ids.length === 1 && typeof id === 'string' && validDocumentId(id) ? id : '',
+  };
 }
 
 export function recordInspectionFormValues(form: FormData): RecordInspectionFormValues {
@@ -1422,6 +1461,7 @@ export function recordInspectionFormValues(form: FormData): RecordInspectionForm
 
 export const recordPolicyFormSchema = z
   .object({
+    documentId: z.string().refine(validDocumentId, formMessage(invalidPolicyDocument)).optional(),
     policyNumber: documentNumber(
       'شمارهٔ بیمه‌نامه',
       RECORD_BOUNDS.policyNumber.min,
@@ -1524,8 +1564,10 @@ export function parseRecordPolicyForm(
   if (parsed.success) return { ok: true, body: parsed.data };
   return {
     ok: false,
-    fieldErrors: firstIssuePerField(parsed.refusal, (value): value is RecordPolicyField =>
-      (RECORD_POLICY_FIELDS as readonly string[]).includes(value),
+    fieldErrors: firstIssuePerField(
+      parsed.refusal,
+      (value): value is RecordPolicyField =>
+        value === 'documentId' || (RECORD_POLICY_FIELDS as readonly string[]).includes(value),
     ),
   };
 }
@@ -1579,6 +1621,7 @@ function mappingOf<F extends string>(paths: Record<string, F>): FieldMapping<F> 
 }
 
 export const RECORD_POLICY_FIELD_MAPPING = mappingOf<RecordPolicyField>({
+  documentId: 'documentId',
   policyNumber: 'policyNumber',
   insurerName: 'insurerName',
   coverage: 'coverage',
@@ -1626,7 +1669,8 @@ function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRe
     .transform(({ id }) => ({ id }));
 }
 
-type PolicyTerms = Pick<InsurancePolicySummary, keyof RecordPolicyBody>;
+// History and receipts deliberately omit the document reference.
+type PolicyTerms = Pick<InsurancePolicySummary, Exclude<keyof RecordPolicyBody, 'documentId'>>;
 
 function samePolicyKey(row: PolicyTerms, body: RecordPolicyBody): boolean {
   return (
@@ -1722,6 +1766,32 @@ export async function recordInsurancePolicy(
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenRecord, RecordPolicyField>> {
   if (!insuranceEnabled()) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+  if (body.documentId !== undefined) {
+    if (!canReviewInsurance(session, assetId) || !actingOrganizationId(session))
+      return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+    // Recheck the live dossier even on retry. Asset-service verifies the file itself.
+    const dossier = await fetchDossier(session, assetId);
+    if (dossier.kind === 'FORBIDDEN' || dossier.kind === 'NOT_FOUND')
+      return { kind: dossier.kind, correlationId: randomUUID() };
+    if (dossier.kind !== 'OK')
+      return {
+        kind: 'INVALID',
+        correlationId: dossier.correlationId,
+        fieldErrors: {},
+        message: 'بررسی اسناد دارایی ممکن نشد. کمی بعد دوباره تلاش کنید.',
+      };
+    if (
+      !policyDocumentOptions(dossier.data.documents).some(
+        ({ documentId }) => documentId === body.documentId,
+      )
+    )
+      return {
+        kind: 'INVALID',
+        correlationId: randomUUID(),
+        fieldErrors: { documentId: invalidPolicyDocument },
+        message: null,
+      };
+  }
   return post(
     session,
     assetId,

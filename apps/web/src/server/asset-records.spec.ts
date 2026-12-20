@@ -158,6 +158,23 @@ describe('where a record’s validity stands, on the server’s clock', () => {
 });
 
 describe('the policy form', () => {
+  it('accepts one exact document ID and never downgrades malformed input to no attachment', () => {
+    const form = new FormData();
+    for (const [name, value] of Object.entries(POLICY_FORM)) form.set(name, value);
+    const parse = () => parseRecordPolicyForm(recordPolicyFormValues(form));
+    form.set('documentId', '');
+    expect(parse()).toEqual(parseRecordPolicyForm(POLICY_FORM));
+    form.set('documentId', 'DOC_POLICY');
+    expect(parse()).toMatchObject({ ok: true, body: { documentId: 'DOC_POLICY' } });
+    form.append('documentId', 'DOC_OTHER');
+    const invalid = { ok: false, fieldErrors: { documentId: expect.any(String) } };
+    expect(parse()).toMatchObject(invalid);
+    for (const id of [' DOC_POLICY ', 'x'.repeat(65), 'DOC_\u202e']) {
+      form.set('documentId', id);
+      expect(parse()).toMatchObject(invalid);
+    }
+  });
+
   it('reads every field of the form, and a missing one as blank', () => {
     const form = new FormData();
     form.set('policyNumber', 'X');
@@ -435,6 +452,56 @@ describe('sending', () => {
     const receiptProof = createHmac('sha256', token).update(message).digest('base64url');
     return { ...receipt, receiptProof };
   }
+
+  it('posts only a current insurance document from the authorized asset dossier', async () => {
+    const accessToken = actingAccessToken(SESSION.organizationId, ['FLEET_MANAGER']);
+    const session = { ...SESSION, accessToken };
+    const body = { ...POLICY_BODY, documentId: 'DOC_POLICY' };
+    const { impl, calls } = recording(201, signedPolicy({}, { token: accessToken }));
+    const send = () => recordInsurancePolicy(session, ASSET, body, 'sub_a', impl);
+    const doc = {
+      id: 'REF_1',
+      documentId: body.documentId,
+      kind: 'INSURANCE_POLICY',
+      title: 'بیمه',
+    };
+    const dossier = {
+      asset: {
+        id: ASSET,
+        organizationId: SESSION.organizationId,
+        name: 'خودرو',
+        type: 'TRUCK',
+        status: 'ACTIVE',
+      },
+      compliance: { operable: true },
+      costs: { totalMinor: '0', maintenanceMinor: '0', partsAndOrdersMinor: '0', entryCount: 0 },
+      documents: [doc],
+    };
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    try {
+      expect(await recordInsurancePolicy(SESSION, ASSET, body, 'sub_a', impl)).toMatchObject({
+        kind: 'FORBIDDEN',
+      });
+      expect(read).not.toHaveBeenCalled();
+      for (const bad of [
+        { ...dossier, documents: [] },
+        { ...dossier, documents: [{ ...doc, kind: 'OTHER' }] },
+        { ...dossier, documents: [{ ...doc, documentId: 'DOC_OTHER', id: body.documentId }] },
+        { ...dossier, documents: [doc, doc] },
+        { ...dossier, asset: { ...dossier.asset, organizationId: 'ORG_OTHER' } },
+        { ...dossier, asset: { ...dossier.asset, id: 'AST_OTHER' } },
+      ]) {
+        read.mockResolvedValueOnce(Response.json(bad));
+        expect(await send()).toMatchObject({ kind: 'INVALID' });
+      }
+      expect(calls).toHaveLength(0);
+      read.mockResolvedValueOnce(Response.json(dossier));
+      expect(await send()).toMatchObject({ kind: 'CREATED' });
+      expect(calls).toMatchObject([{ body, headers: { 'idempotency-key': 'sub_a' } }]);
+    } finally {
+      read.mockRestore();
+    }
+  });
 
   const INSPECTION_CREATED = {
     ...INSPECTION_BODY,

@@ -6,10 +6,10 @@ import {
   RECORD_POLICY_FIELDS,
   type RecordInspectionField,
   type RecordInspectionFormValues,
-  type RecordPolicyField,
-  type RecordPolicyFormValues,
 } from '@/lib/asset-record-fields';
 import {
+  type RecordPolicyField,
+  type RecordPolicyFormValues,
   checkPolicyHistory,
   openAssetRecordBaseline,
   type PolicyHistoryCheck,

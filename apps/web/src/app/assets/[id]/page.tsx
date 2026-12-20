@@ -12,6 +12,7 @@ import {
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   insuranceComparisonTarget,
+  policyDocumentOptions,
   sealAssetRecordBaseline,
 } from '@/server/asset-records';
 import { RECORD_NOTICES } from '@/lib/asset-record-fields';
@@ -300,6 +301,7 @@ export default async function AssetDossierPage({
               insuranceEnabled && recordForms && policies ? (
                 <RecordPolicyForm
                   assetId={id}
+                  documents={policyDocumentOptions(result.data.documents)}
                   policies={
                     policies.kind === 'OK'
                       ? policies.data.map(
