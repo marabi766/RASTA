@@ -113,10 +113,6 @@ export default async function ReturnPage({
     result.kind === 'OK'
       ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments)
       : null;
-  const refundRefresh =
-    refund?.status === 'PENDING' || refund?.status === 'UNVERIFIED'
-      ? { action: href, context: pageContext(session) }
-      : null;
 
   // readReturnRefund verifies the payer, settlement and return together. Mirror
   // the settlement lookup form so its page rechecks the evidence on every visit.
@@ -177,7 +173,7 @@ export default async function ReturnPage({
           orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
-          refundRefresh={refundRefresh}
+          context={pageContext(session)}
           settlementHref={settlementHref}
           shipments={shipments}
           cancelNotInPortal={result.kind === 'OK' && cancelNotInPortal(caller, result.data)}

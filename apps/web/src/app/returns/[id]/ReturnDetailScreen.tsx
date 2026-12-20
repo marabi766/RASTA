@@ -49,7 +49,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
-  readonly refundRefresh?: { readonly action: string; readonly context: string } | null;
+  readonly context: string;
   readonly settlementHref?: string | null;
   readonly orderLinks: { readonly order: string; readonly returns: string } | null;
   readonly result: ReadResult<ReturnRequest>;
@@ -291,13 +291,28 @@ function Goods({
   );
 }
 
+function RefreshReturn({
+  pageHref,
+  context,
+  label,
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context'> & { label: string }): React.JSX.Element {
+  return (
+    <form method="get" action={pageHref} rel="noreferrer">
+      <ContextField context={context} />
+      <Button type="submit" tone="secondary">
+        {label}
+      </Button>
+    </form>
+  );
+}
+
 function RefundNotice({
   refund,
-  refresh,
+  pageHref,
+  context,
   settlementHref,
-}: {
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context'> & {
   refund: ReturnRefund;
-  refresh: ReturnDetailScreenProps['refundRefresh'];
   settlementHref: string | null;
 }): React.JSX.Element {
   const messages = {
@@ -313,13 +328,12 @@ function RefundNotice({
       className="mt-3"
       actions={
         <>
-          {refresh ? (
-            <form method="get" action={refresh.action} rel="noreferrer">
-              <ContextField context={refresh.context} />
-              <Button type="submit" tone="secondary">
-                بررسی دوبارهٔ وضعیت بازپرداخت
-              </Button>
-            </form>
+          {refund.status === 'PENDING' || refund.status === 'UNVERIFIED' ? (
+            <RefreshReturn
+              pageHref={pageHref}
+              context={context}
+              label="بررسی دوبارهٔ وضعیت بازپرداخت"
+            />
           ) : null}
           {refund.status !== 'UNVERIFIED' && settlementHref ? (
             <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
@@ -350,7 +364,7 @@ function RefundNotice({
 
 export function ReturnDetailScreen({
   refund,
-  refundRefresh,
+  context,
   settlementHref = null,
   orderLinks,
   result,
@@ -379,10 +393,19 @@ export function ReturnDetailScreen({
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="این درخواست بازگشت خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col gap-3">
+        <ErrorState
+          description="این درخواست بازگشت خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' ? (
+          <RefreshReturn
+            pageHref={pageHref}
+            context={context}
+            label="تلاش دوباره برای خواندن درخواست بازگشت"
+          />
+        ) : null}
+      </div>
     );
   }
 
@@ -421,7 +444,12 @@ export function ReturnDetailScreen({
           صفحه ممکن نیست.
         </p>
         {request.status === 'RESOLVED' && refund ? (
-          <RefundNotice refund={refund} refresh={refundRefresh} settlementHref={settlementHref} />
+          <RefundNotice
+            refund={refund}
+            pageHref={pageHref}
+            context={context}
+            settlementHref={settlementHref}
+          />
         ) : null}
         <div className="mt-4">
           <History request={request} />

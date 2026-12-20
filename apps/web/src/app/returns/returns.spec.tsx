@@ -379,6 +379,7 @@ describe('buyer refund follow-up on the current page', () => {
 function renderDetail(overrides: Partial<Parameters<typeof ReturnDetailScreen>[0]> = {}) {
   return render(
     <ReturnDetailScreen
+      context={TEST_CONTEXT}
       result={{ kind: 'OK', data: REQUESTED }}
       orderLinks={null}
       productNames={NAMES}
