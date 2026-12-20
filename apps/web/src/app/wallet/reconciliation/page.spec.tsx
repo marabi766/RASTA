@@ -252,9 +252,12 @@ function selected(
   return { ...Object.fromEntries(url.searchParams), ctx, selection };
 }
 
-function formParams(html: string, label: string): { ctx: string; awaitingReview?: string } {
+function getFormFields(html: string, label: string): Record<string, string> {
   const form = html.match(/<form\b[^>]*>.*?<\/form>/gs)?.find((entry) => entry.includes(label));
   if (!form) throw new Error('Missing queue form');
+  expect(form).toContain('method="get"');
+  expect(form).toContain('action="/wallet/reconciliation"');
+  expect(form).toContain('type="submit"');
   const params = Object.fromEntries(
     Array.from(
       form.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]+)"/g),
@@ -262,6 +265,11 @@ function formParams(html: string, label: string): { ctx: string; awaitingReview?
     ),
   );
   expect(params.ctx).toBe(pageContext(actor));
+  return params;
+}
+
+function formParams(html: string, label: string): { ctx: string; awaitingReview?: string } {
+  const params = getFormFields(html, label);
   expect(params.selection).toBeUndefined();
   expect(params.cursor).toBeUndefined();
   return { ...params, ctx: params.ctx! };
@@ -580,6 +588,81 @@ it('rejects a mismatched boundary and never treats an outage as an empty queue',
   const html = await render();
   expect(html).toContain('دریافت صف بازپرداخت‌ها ممکن نشد');
   expect(html).not.toMatch(/PAY-A|موردی برای رسیدگی وجود ندارد/);
+});
+
+describe('retrying a reconciliation read', () => {
+  const retryLabel = 'تلاش دوباره برای دریافت صف';
+
+  async function failedRead(): Promise<Record<string, string>> {
+    actor = asResolver();
+    const filter = { ctx: pageContext(actor), awaitingReview: 'true', kind: 'REFUND' };
+    reviewResponse = refundPage;
+    const next = paging(await render(filter));
+    reviewResponse = refundOnly;
+    const link = selected(await render(next));
+    expect(link).toMatchObject({ ...filter, cursor: next.cursor });
+    status = 503;
+    const count = requests.length;
+    const html = await render({ ...link, paymentIntentId: 'private-id', ticket: 'private-ticket' });
+    expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([QUEUE]);
+    expect(html).toContain('دریافت صف بازپرداخت‌ها ممکن نشد');
+    expect(html).not.toMatch(/PAY-|refund-detail|حالت نمایشی|دلیل رد پیشنهاد/);
+    expect(formParams(html, 'تازه‌سازی از ابتدای صف')).toEqual(filter);
+    const retry = getFormFields(html, retryLabel);
+    expect(retry).toEqual(link);
+    return retry;
+  }
+
+  it('restores the selected pending refund on the same filtered page after a 503', async () => {
+    const retry = await failedRead();
+    const failedUrl = requests.at(-1)!.url;
+    expect(failedUrl.search).toBe(
+      '?limit=10&awaitingReview=true&kind=REFUND&cursor=PRT_PAY-FIRST-9',
+    );
+    status = 200;
+    const count = requests.length;
+    const html = await render(retry, true);
+    expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([
+      QUEUE,
+      detailPath(0),
+      DISCLOSURE,
+    ]);
+    expect(requests[count]!.url.href).toBe(failedUrl.href);
+    expect(html).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+    expect(html).toContain('PAY-A-0');
+    expect(html).toContain('حالت نمایشی');
+    expect(html).toContain('دلیل رد پیشنهاد');
+    expect(html).not.toContain(retryLabel);
+  });
+
+  it.each([
+    [403, 'دسترسی ندارید'],
+    [200, 'CONTRACT_MISMATCH'],
+  ] as const)('withholds the case and actions on a rejected retry (%s)', async (code, message) => {
+    const retry = await failedRead();
+    status = code;
+    if (code === 200) reviewResponse = { ...refundOnly, items: [items[0], items[1]] };
+    const count = requests.length;
+    const html = await render(retry);
+    expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([QUEUE]);
+    expect(html).toContain(message);
+    expect(html).not.toContain(retryLabel);
+    expect(html).not.toMatch(
+      /PAY-|refund-detail|حالت نمایشی|دلیل رد پیشنهاد|name="(selection|cursor)"/,
+    );
+  });
+
+  it('rejects the retry after an organization switch before reading the queue', async () => {
+    const retry = await failedRead();
+    actor = asResolver('USR-SECOND', 'ORG-B');
+    status = 200;
+    const count = requests.length;
+    const html = await render(retry);
+    expect(requests).toHaveLength(count);
+    expect(html).toContain('دیگر معتبر نیست');
+    expect(html).not.toContain(retryLabel);
+    expect(html).not.toMatch(/PAY-|refund-detail|name="(selection|cursor)"/);
+  });
 });
 
 it.each([
