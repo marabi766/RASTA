@@ -8,13 +8,14 @@ import {
   useSyncExternalStore,
   type ReactElement,
 } from 'react';
+import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
-import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { InsuranceReviewForm } from '@/server/asset-records';
-import { Alert, Button, Identifier, TableScroll } from '@/ui';
+import { Alert, Button, Field, Identifier, TableScroll, controlClassName } from '@/ui';
 import { submitInsuranceReview, type InsuranceReviewState } from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
@@ -222,7 +223,132 @@ type ReviewProps = {
   requireSelection: boolean;
 };
 
-type Selection = { picked: keyof Labels | undefined; revision: number };
+const CEILINGS = [
+  ['premium', 'سقف حق بیمه (ریال)'],
+  ['deductible', 'سقف فرانشیز (ریال)'],
+] as const;
+type Limits = Record<(typeof CEILINGS)[number][0], string>;
+const EMPTY_LIMITS: Limits = { premium: '', deductible: '' };
+const MAX_CEILING_LENGTH = formatMoney(MAX_AMOUNT_MINOR, undefined, { withLabel: false }).length;
+type Comparison = {
+  premium: bigint | null | undefined;
+  deductible: bigint | null | undefined;
+  active: boolean;
+  matches: (keyof Labels)[];
+};
+
+// Blank is unbounded. Invalid input must never silently relax a ceiling.
+function ceiling(raw: string): bigint | undefined | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_CEILING_LENGTH) return null;
+  const text = toLatinDigits(trimmed);
+  const digits = /^\d{1,3}(?:[٬,]\d{3})+$/.test(text) ? text.replace(/[٬,]/g, '') : text;
+  const parsed = amountMinorSchema.safeParse(digits);
+  return parsed.success ? BigInt(parsed.data) : null;
+}
+
+function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): Comparison {
+  const premium = ceiling(limits.premium);
+  const deductible = ceiling(limits.deductible);
+  const active = premium !== undefined || deductible !== undefined;
+  const matches = SAMPLES.filter((id) => {
+    const offer = offers?.[id];
+    return (
+      offer?.status === 'AVAILABLE' &&
+      premium !== null &&
+      deductible !== null &&
+      (premium === undefined || BigInt(offer.premiumMinor) <= premium) &&
+      (deductible === undefined || BigInt(offer.deductibleMinor) <= deductible)
+    );
+  });
+  return { premium, deductible, active, matches };
+}
+
+function OfferCeilings({
+  limits,
+  comparison,
+  samples,
+  onChange,
+  disabled,
+}: {
+  limits: Limits;
+  comparison: Comparison;
+  samples: Labels;
+  onChange: (limits: Limits) => void;
+  disabled?: boolean;
+}): ReactElement {
+  const { active, matches, premium, deductible } = comparison;
+  return (
+    <fieldset dir="rtl" disabled={disabled} className="flex min-w-0 flex-col gap-2 text-sm">
+      <legend className="mb-1 font-medium">سقف‌های اختیاری برای مقایسهٔ پیشنهادها</legend>
+      <p className="text-content-muted">
+        مبلغ برابر با سقف هم پذیرفته می‌شود. برای برداشتن هر محدودیت، کادر آن را خالی بگذارید.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {CEILINGS.map(([key, label]) => (
+          <Field
+            key={key}
+            label={label}
+            error={
+              comparison[key] === null
+                ? `عدد صحیح بین ۰ و ${formatMoney(MAX_AMOUNT_MINOR)} وارد کنید.`
+                : undefined
+            }
+          >
+            {(control) => (
+              <input
+                {...control}
+                className={controlClassName}
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                dir="ltr"
+                value={limits[key]}
+                onChange={(event) => onChange({ ...limits, [key]: event.target.value })}
+              />
+            )}
+          </Field>
+        ))}
+      </div>
+      <div aria-live="polite">
+        {active &&
+          premium !== null &&
+          deductible !== null &&
+          (matches.length
+            ? `پیشنهادهای مطابق با سقف‌ها متعلق به ${matches.map((id) => samples[id]).join(' و ')} است.`
+            : 'هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده مطابقت ندارد.')}
+      </div>
+    </fieldset>
+  );
+}
+
+export function ReadOnlyOfferCeilings({
+  offers,
+  samples,
+}: {
+  offers: Preview['offers'];
+  samples: Labels;
+}): ReactElement | null {
+  const [limits, setLimits] = useState(EMPTY_LIMITS);
+  if (!SAMPLES.some((id) => offers[id].status === 'AVAILABLE')) return null;
+  return (
+    <OfferCeilings
+      limits={limits}
+      comparison={compareOffers(offers, limits)}
+      samples={samples}
+      onChange={setLimits}
+    />
+  );
+}
+
+type Selection = {
+  picked: keyof Labels | undefined;
+  revision: number;
+  limits: Limits;
+  focus: boolean;
+};
+type SelectionChange = Selection['picked'] | Limits;
 
 const subscribe = (): (() => void) => () => {};
 
@@ -240,11 +366,11 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 function ScopedReview(props: ReviewProps): ReactElement {
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
-    ({ revision }: Selection, picked: Selection['picked']): Selection => ({
-      picked,
-      revision: revision + 1,
-    }),
-    { picked: undefined, revision: 0 },
+    (current: Selection, change: SelectionChange): Selection =>
+      typeof change === 'object'
+        ? { ...current, limits: change, picked: undefined, focus: false }
+        : { ...current, picked: change, revision: current.revision + 1, focus: true },
+    { picked: undefined, revision: 0, limits: EMPTY_LIMITS, focus: false },
   );
   return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
 }
@@ -519,11 +645,12 @@ function OfferReview({
   samples,
   requireSelection,
   picked,
-  revision,
+  limits,
+  focus,
   select,
 }: ReviewProps &
   Selection & {
-    select: (id: Selection['picked']) => void;
+    select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
   const [initial] = useState(() => restore(slot));
@@ -535,15 +662,16 @@ function OfferReview({
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
   const offers = renewal ? preview?.offers : newSaleOffers;
-  const choices = SAMPLES.filter((id) => review.tokens[id] && offers?.[id].status === 'AVAILABLE');
+  const comparison = compareOffers(offers, limits);
+  const choices = comparison.matches.filter((id) => review.tokens[id]);
+  const explicit = requireSelection || (renewal && comparison.active);
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const selected = reopened
     ? state.sample
-    : (picked ??
-      (state.kind === 'SIMULATED' ? state.sample : requireSelection ? undefined : choices[0]));
+    : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
   const chooseOffer = renewal || requireSelection;
-  const showRadios = chooseOffer && (choices.length > 1 || requireSelection);
-  const focusOffer = revision > 0 ? (picked ?? choices[0]) : undefined;
+  const showRadios = chooseOffer && (choices.length > 1 || explicit);
+  const focusOffer = focus ? (picked ?? choices[0]) : undefined;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
@@ -560,7 +688,8 @@ function OfferReview({
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
-  if (!choices.length && !restored && initial.kind !== 'SAVED_RECEIPT') return null;
+  if (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
+    return null;
   const termsId = (id: keyof Labels): string | undefined =>
     renewal ? undefined : `${groupId}-${id}-terms`;
   function saleTerms(id: keyof Labels): ReactElement | null {
@@ -593,6 +722,24 @@ function OfferReview({
       {state.kind === 'RECEIPT_UNAVAILABLE' && (
         <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>
       )}
+      {!restored &&
+        !message &&
+        !simulated &&
+        !reviewed &&
+        (choices.length > 0 || comparison.active) && (
+          <OfferCeilings
+            limits={limits}
+            comparison={comparison}
+            samples={samples}
+            onChange={select}
+            disabled={pending}
+          />
+        )}
+      {comparison.active &&
+        !restored &&
+        !message &&
+        comparison.matches.length > 0 &&
+        !choices.length && <p>بررسی پیشنهادهای مطابق با سقف‌ها در دسترس نیست.</p>}
       {!restored && choices.length > 0 && (
         <p className="text-sm text-content-muted">
           با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
@@ -671,7 +818,7 @@ function OfferReview({
                 ? 'در حال بررسی…'
                 : 'در حال بررسی دوبارهٔ پیشنهاد…'}
           </p>
-        ) : state.kind === 'REVIEW_RETRY' ? (
+        ) : state.kind === 'REVIEW_RETRY' && choices.includes(state.sample) ? (
           <Alert tone="info">
             پاسخ بررسی پیشنهاد {samples[state.sample]} دریافت نشد. برای دیدن شرایط، پیشنهاد را
             دوباره بررسی کنید.
@@ -715,7 +862,7 @@ function OfferReview({
             </Button>
           </form>
         )}
-        {!pending && (reviewed || (reopened && choices.length > 0)) && (
+        {!pending && (reviewed || (reopened && (choices.length > 0 || comparison.active))) && (
           <Button
             type="button"
             tone="secondary"

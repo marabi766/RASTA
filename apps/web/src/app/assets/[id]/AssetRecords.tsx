@@ -37,7 +37,12 @@ import {
 } from '@/server/asset-records';
 import { ownValue } from '@/lib/own-key';
 import { AssetRecordsPolicyLookup, type PolicyCard } from './AssetRecordsPolicyLookup';
-import { InsuranceReview, RenewalLink, RenewalReceipt } from './InsuranceReview';
+import {
+  InsuranceReview,
+  ReadOnlyOfferCeilings,
+  RenewalLink,
+  RenewalReceipt,
+} from './InsuranceReview';
 
 /**
  * The machine's insurance policies and technical inspections on `/assets/[id]`
@@ -914,6 +919,18 @@ export function AssetRecords({
               ) : null}
               <InsuranceQuotes data={quotes.data} baseline={baseline} />
               <OfferDifferences offers={quotes.data.offers} />
+              {!review && (
+                <ReadOnlyOfferCeilings
+                  key={JSON.stringify([
+                    quoteLinks?.context,
+                    quoteLinks?.assetId,
+                    renewal?.id,
+                    quotes.data.window,
+                  ])}
+                  offers={quotes.data.offers}
+                  samples={samples}
+                />
+              )}
             </>
           ) : rejectedRenewalId ? (
             <Alert tone="info">
@@ -927,6 +944,8 @@ export function AssetRecords({
             <InsuranceReview
               key={JSON.stringify([
                 quoteLinks.context,
+                quoteLinks.assetId,
+                review.renewalPolicyId,
                 quoteLinks.requireSelection,
                 quoteLinks.expiredPolicyId,
                 review.tokens,
