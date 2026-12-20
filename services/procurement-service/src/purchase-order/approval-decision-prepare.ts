@@ -62,6 +62,7 @@ type RequestRow = Pick<
   'id' | 'terms' | 'policy' | 'requester' | 'status' | 'currentStepOrder'
 > & {
   steps: Round['policy']['steps'];
+  evaluatedAt: Date | null;
   quotationId: string;
   receipt: string;
   contentCommitment: string;
@@ -74,12 +75,15 @@ async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<Request
   const rows = await db
     .$queryRaw<RequestRow[]>(
       Prisma.sql`
-    SELECT r.id, r.status, r.current_step_order AS "currentStepOrder", r.requester,
+    SELECT r.id, r.status, po.evaluated_at AS "evaluatedAt", r.current_step_order AS "currentStepOrder", r.requester,
            r.terms, r.steps, r.policy_snapshot AS policy, r.quotation_id AS "quotationId",
            q.content_commitment AS "contentCommitment", c.receipt
     FROM purchase_order_approval_request r
     JOIN rfq f ON f.organization_id = r.organization_id AND f.id = r.rfq_id
-      AND f.status = 'EVALUATED' AND to_jsonb(f.version) = r.terms->'rfqVersion'
+    LEFT JOIN purchase_order po ON po.organization_id = r.organization_id AND po.rfq_id = r.rfq_id
+      AND po.approval_request_id = r.id AND po.quotation_id = r.quotation_id
+      AND po.supplier_organization_id = r.terms->>'supplierOrganizationId'
+      AND po.amount_minor::text = r.terms->>'amountMinor'
     JOIN quotation q ON q.organization_id = r.organization_id AND q.rfq_id = r.rfq_id
       AND q.id = r.quotation_id AND q.status = 'SUBMITTED' AND q.withdrawn_at IS NULL
       AND q.supplier_organization_id = r.terms->>'supplierOrganizationId'
@@ -88,6 +92,10 @@ async function readRequest(db: Tx, scope: Scope, lock: boolean): Promise<Request
       AND c.quotation_id = q.id AND c.revision = q.revision AND c.content_commitment = q.content_commitment
     CROSS JOIN LATERAL jsonb_array_elements(r.steps) AS s(item)
     WHERE r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}
+      AND ((r.status <> 'CONSUMED' AND f.status = 'EVALUATED' AND po.id IS NULL
+            AND to_jsonb(f.version) = r.terms->'rfqVersion')
+        OR (r.status = 'CONSUMED' AND f.status = 'AWARDED' AND po.id IS NOT NULL
+            AND to_jsonb(f.version - 1) = r.terms->'rfqVersion'))
       AND s.item->'stepOrder' = to_jsonb(${currentStepOrder}::int)
       AND s.item->>'authorityOrganizationId' = ${authorityOrganizationId}
       AND s.item->>'role' = ANY(${roles}::text[])
@@ -321,7 +329,14 @@ async function verifyLocked(
     withdrawnAt: null,
   };
   assertApprovalTermsCurrent(terms, selection, opened);
-  return { round, selection, opened };
+  return {
+    round,
+    selection,
+    opened,
+    evaluatedAt: rfq.updatedAt,
+    standingAsOf: standing.asOf,
+    qualifiedIds: frozen.rows.map(({ quotationId }) => quotationId),
+  };
 }
 
 /** ADR-070 §6. Internal adapter only. Requires durable scoped history before registration. */
@@ -376,15 +391,17 @@ export function createPrepareApprovalDecision(deps: Dependencies): Prepare {
         const rfq = await runUnscoped(ACCESS, () =>
           deps.repository.lockRfq(tx, organizationId, rfqId),
         );
+        const awarded = rfq?.status === 'AWARDED';
+        const version = observed.terms.rfqVersion;
         if (
           !rfq ||
           rfq.organizationId !== organizationId ||
           rfq.id !== rfqId ||
-          rfq.status !== 'EVALUATED' ||
+          (!awarded && rfq.status !== 'EVALUATED') ||
           !rfq.closedAt ||
           rfq.cancelledAt ||
-          rfq.version !== observed.terms.rfqVersion ||
-          rfq.version !== CLOSED_VERSION + CLOSED_RFQ_STATES.indexOf('EVALUATED') ||
+          rfq.version !== version + Number(awarded) ||
+          version !== CLOSED_VERSION + CLOSED_RFQ_STATES.indexOf('EVALUATED') ||
           rfq.totalQuantity !== observed.terms.quantity
         )
           return false;
@@ -393,12 +410,26 @@ export function createPrepareApprovalDecision(deps: Dependencies): Prepare {
       },
       async lockRoundAndVerify(tx) {
         if (getContext() !== context || !locked || tx !== locked.tx) return null;
-        const { rfq } = locked;
+        let { rfq } = locked;
         locked = undefined;
         const request = await readRequest(tx, scope, true);
+        // A concurrent final grant can commit while this caller waits for the RFQ.
+        // Reconstruct the signed evaluation only from that round's locked order.
+        if (rfq.status === 'AWARDED') {
+          if (request.status !== 'CONSUMED' || !request.evaluatedAt) return null;
+          rfq = {
+            ...rfq,
+            status: 'EVALUATED',
+            version: observed.terms.rfqVersion,
+            updatedAt: request.evaluatedAt,
+          };
+        } else if (request.status === 'CONSUMED') return null;
         if (
           !isDeepStrictEqual(request, {
             ...observed,
+            ...(observed.status === 'PENDING' && request.status === 'CONSUMED'
+              ? { evaluatedAt: request.evaluatedAt }
+              : {}),
             status: request.status,
             currentStepOrder: request.currentStepOrder,
           })

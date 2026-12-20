@@ -29,6 +29,9 @@ type Scope = Target & {
 type Evidence = {
   readonly round: Parameters<Decide>[0];
   readonly selection: Parameters<Decide>[1];
+  readonly evaluatedAt: Date;
+  readonly standingAsOf: string;
+  readonly qualifiedIds: readonly string[];
   readonly opened: Parameters<Decide>[2];
 };
 type Receipt = Readonly<{
@@ -62,6 +65,12 @@ export interface ApprovalDependencies {
   }>;
   /** Append step evidence and advance only the scoped pending round at the pinned step. */
   record(tx: ExtendedPrismaClient, scope: Scope, transition: Transition): Promise<number>;
+  issue(
+    tx: ExtendedPrismaClient,
+    scope: Scope,
+    evidence: Evidence,
+    final: Extract<Transition, { status: 'APPROVED' }>,
+  ): Promise<void>;
   /** Record denied access independently after rollback, using only the signed caller context. */
   auditRefusal(approvalId: string, code: RastaError['code']): Promise<void>;
   /** Transactional audit outbox. Propagate failures to abort the decision. */
@@ -137,6 +146,8 @@ export class ApprovalCommand {
               requestId,
               correlationId,
             });
+            if (transition.status === 'APPROVED')
+              await this.deps.issue(tx, scope, evidence, transition);
             return fence.complete(tx, receipt, id);
           },
           fence.hold,

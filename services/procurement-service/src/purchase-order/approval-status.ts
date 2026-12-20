@@ -86,7 +86,7 @@ async function readStatuses(
   // The RFQ anchors an empty list. Missing, foreign and conflicted RFQs yield no row.
   // Read the conflict and request in one snapshot, including withdrawn quotations.
   const rows = await prisma.client.$queryRaw<unknown[]>`
-    SELECT a.status, a.current_step_order AS "currentStepOrder",
+    SELECT CASE WHEN a.status = 'CONSUMED' THEN 'APPROVED' ELSE a.status END AS status, a.current_step_order AS "currentStepOrder",
       CASE WHEN ${canReadTerms}::boolean AND a.id IS NOT NULL AND r.status = 'EVALUATED'
         AND a.terms->'quantity' = to_jsonb(r.total_quantity)
       THEN jsonb_build_object(

@@ -145,9 +145,17 @@ describe('ApprovalDecisionController with the original approval observation', ()
     clock: { now: async () => now },
     prepare: async () => ({
       lockRfq: async () => true,
-      lockRoundAndVerify: async () => ({ round, selection, opened }),
+      lockRoundAndVerify: async () => ({
+        round,
+        selection,
+        opened,
+        evaluatedAt: new Date(opened.receivedAt),
+        standingAsOf: opened.receivedAt,
+        qualifiedIds: [selection.quotationId],
+      }),
     }),
     record,
+    issue: jest.fn(),
     enqueueAudit: audit,
     auditRefusal: refused,
   };

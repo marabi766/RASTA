@@ -14,7 +14,7 @@ import {
 import { PROCUREMENT_TOPIC, SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import type { ApprovalDependencies } from './approval-command';
 
-/** ADR-070 §§6,9. A step decision never issues an order.
+/** ADR-070 §§6,9. Step audit is separate from the final issuance event.
  * ApprovalCommand verifies the buyer and RFQ against the locked round before recording
  * the step. The signed tenant is the authority, which may differ from the buyer. */
 export function createEnqueueDecisionAudit(

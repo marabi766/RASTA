@@ -15,6 +15,7 @@ import {
   ApprovalCommand,
   type ApprovalDependencies,
 } from './approval-command';
+import { createIssuePurchaseOrder } from './issue-purchase-order';
 import { createEnqueueDecisionAudit } from './approval-decision-audit';
 import { createPrepareApprovalDecision } from './approval-decision-prepare';
 import { createRecordApprovalDecision } from './approval-decision-store';
@@ -72,6 +73,7 @@ const dependencies = {
       ...shared,
       store,
       prepare: createPrepareApprovalDecision({ ...shared, repository, keys, evidence, standing }),
+      issue: createIssuePurchaseOrder(env),
       record: createRecordApprovalDecision(),
       enqueueAudit: createEnqueueDecisionAudit(env),
       auditRefusal: createApprovalRefusalAudit(shared).auditRefusal,
