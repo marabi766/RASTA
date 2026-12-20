@@ -62,6 +62,8 @@ type PostingPosition = { buyer: number; tenant: number };
 type ReconciliationResult = {
   items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
+  /** Replay in the same SYSTEM scope before advancing. No cursor means the first page. */
+  retryPage?: z.infer<typeof purchaseHistoryRequest>;
 };
 
 function buyerKey(organizationId: string, userId: string): string {
@@ -347,6 +349,13 @@ export class PurchasePostingFixtureStore {
       });
       if (!result || !canAccessPurchaseReservation(organizationId)) return null;
       items.push({ orderId, ...result });
+    }
+    if (items.some(({ status }) => status === 'UNRESOLVED')) {
+      // Pin the actual range so later postings cannot enlarge a short final page.
+      const { cursor } = page;
+      const limit = batch.length;
+      const retryPage = cursor === undefined ? { limit } : { cursor, limit };
+      return { items, ...continuation, retryPage };
     }
     return { items, ...continuation };
   }
