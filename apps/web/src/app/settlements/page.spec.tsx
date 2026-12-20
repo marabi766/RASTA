@@ -266,7 +266,10 @@ it('follows a simulated partial credit to its transaction and dispute only in th
     screen.getByRole<HTMLAnchorElement>('link', { name: transactionLink }).href,
   );
   expect(target.pathname).toBe(`/transactions/${transaction.id}`);
-  expect([...target.searchParams.keys()]).toEqual([CONTEXT_PARAM]);
+  expect([...target.searchParams.entries()]).toEqual([
+    ['from', 'settlement'],
+    [CONTEXT_PARAM, query[CONTEXT_PARAM]],
+  ]);
   view.unmount();
 
   const follow = (): Promise<React.JSX.Element> =>
@@ -283,10 +286,11 @@ it('follows a simulated partial credit to its transaction and dispute only in th
   detail.unmount();
 
   // The other party could read this transaction independently, but cannot reuse this link.
+  jest.mocked(callGateway).mockClear();
   jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
   render(await follow());
   expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
-  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(callGateway).not.toHaveBeenCalled();
 });
 
 it.each([

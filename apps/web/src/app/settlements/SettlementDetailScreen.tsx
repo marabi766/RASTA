@@ -12,13 +12,16 @@ import {
   Section,
 } from '@/ui';
 import { formatJalaliDateLong, formatMoney, IRR } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
+import { contextHref } from '@/lib/page-context';
 import { SETTLEMENT_SIMULATION_NOTICE } from '@/lib/settlement-fields';
 import { formatOrderAmount } from '@/app/orders/OrdersScreen';
 import type { ReadResult, Settlement } from '@/server/settlements';
 import type { ReturnRefund } from '@/server/return-refund';
 
 export const RETURN_ID_PATTERN = /^RET_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+// A bare path drops ctx. Identify the source without forwarding any refund details.
+const TRANSACTION_NAVIGATION = { from: 'settlement' } as const;
 
 interface RefundLookup {
   readonly context: string;
@@ -169,11 +172,11 @@ export function SettlementDetailScreen({
               {transactionContext ? (
                 <ButtonLink
                   tone="secondary"
-                  href={`/transactions/${encodeURIComponent(s.transactionId)}?${new URLSearchParams(
-                    {
-                      [CONTEXT_PARAM]: transactionContext,
-                    },
-                  )}`}
+                  href={contextHref(
+                    transactionContext,
+                    `/transactions/${encodeURIComponent(s.transactionId)}`,
+                    TRANSACTION_NAVIGATION,
+                  )}
                 >
                   مشاهدهٔ تراکنش و وضعیت اعتراض
                 </ButtonLink>
