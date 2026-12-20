@@ -8,6 +8,7 @@ import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
+  EVALUATION_DISCREPANCY,
   EXPANDED_GRANT_LIMIT,
   POINT_DISCREPANCY,
   PURCHASE_HISTORY,
@@ -16,6 +17,7 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  isPurchaseDiscrepancy,
   readPurchaseEvaluation,
   rewardsEnabled,
 } from '@/server/rewards';
@@ -360,7 +362,9 @@ export default async function RewardsPage({
   const params = await pageParams(session, searchParams);
   const purchases = params.history === PURCHASE_HISTORY;
   const discrepancy =
-    purchases && params.discrepancy === POINT_DISCREPANCY ? POINT_DISCREPANCY : undefined;
+    purchases && isPurchaseDiscrepancy(params.discrepancy) ? params.discrepancy : undefined;
+  const outsideEvaluation = discrepancy === EVALUATION_DISCREPANCY;
+  const differentPoints = discrepancy === POINT_DISCREPANCY;
   const pageLimit =
     typeof params.limit === 'string' &&
     (params.limit === String(EXPANDED_GRANT_LIMIT) ||
@@ -462,7 +466,7 @@ export default async function RewardsPage({
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
-  const purchaseFilterHref = (token?: string, difference?: typeof POINT_DISCREPANCY): string =>
+  const purchaseFilterHref = (token?: string, difference?: typeof discrepancy): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: PURCHASE_HISTORY,
       limit: expanded ? String(pageLimit) : undefined,
@@ -597,9 +601,25 @@ export default async function RewardsPage({
                     <Button type="submit">اعمال بازه</Button>
                     <ButtonLink
                       tone="quiet"
-                      href={purchaseFilterHref(rule, discrepancy ? undefined : POINT_DISCREPANCY)}
+                      href={purchaseFilterHref(
+                        rule,
+                        differentPoints ? undefined : POINT_DISCREPANCY,
+                      )}
                     >
-                      {discrepancy ? 'حذف فیلتر مغایرت امتیاز' : 'فقط خریدهای دارای مغایرت امتیاز'}
+                      {differentPoints
+                        ? 'حذف فیلتر مغایرت امتیاز'
+                        : 'فقط خریدهای دارای مغایرت امتیاز'}
+                    </ButtonLink>
+                    <ButtonLink
+                      tone="quiet"
+                      href={purchaseFilterHref(
+                        rule,
+                        outsideEvaluation ? undefined : EVALUATION_DISCREPANCY,
+                      )}
+                    >
+                      {outsideEvaluation
+                        ? 'حذف فیلتر پاداش خارج از ارزیابی'
+                        : 'فقط خریدهای دارای پاداش خارج از قواعد ارزیابی'}
                     </ButtonLink>
                     {(grantedFrom || grantedThrough) && (
                       <ButtonLink tone="quiet" href={clearDatesHref}>
@@ -609,9 +629,11 @@ export default async function RewardsPage({
                   </div>
                   {discrepancy && (
                     <p className="text-sm text-content-muted">
-                      فقط خریدهایی نمایش داده می‌شوند که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش با مقدار
-                      رزروشده تفاوت دارد. جمع امتیاز هر خرید همهٔ پاداش‌های آن را در بازه و قاعدهٔ
-                      انتخابی در بر می‌گیرد.
+                      {outsideEvaluation
+                        ? 'در هر خرید دست‌کم یک پاداش خارج از قواعد ارزیابی اولیه ثبت شده است. خریدهایی که وضعیت تطبیق آن‌ها نامشخص است نمایش داده نمی‌شوند.'
+                        : 'فقط خریدهایی نمایش داده می‌شوند که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش با مقدار رزروشده تفاوت دارد.'}{' '}
+                      جمع امتیاز هر خرید همهٔ پاداش‌های آن را در بازه و قاعدهٔ انتخابی در بر
+                      می‌گیرد.
                     </p>
                   )}
                 </form>
@@ -758,11 +780,13 @@ export default async function RewardsPage({
                   <dl className="grid gap-4 sm:grid-cols-2">
                     <div>
                       <dt className="text-sm text-content-muted">
-                        {discrepancy
-                          ? 'امتیاز خریدهای دارای مغایرت'
-                          : rule
-                            ? 'امتیاز خرید از قاعدهٔ انتخابی'
-                            : 'کل امتیازهای کسب‌شده از خرید'}
+                        {outsideEvaluation
+                          ? 'امتیاز خریدهای دارای پاداش خارج از ارزیابی'
+                          : differentPoints
+                            ? 'امتیاز خریدهای دارای مغایرت'
+                            : rule
+                              ? 'امتیاز خرید از قاعدهٔ انتخابی'
+                              : 'کل امتیازهای کسب‌شده از خرید'}
                       </dt>
                       <dd className="mt-1 text-xl font-bold tabular-nums">
                         {points(result.data.purchaseSummary.grossPoints)}

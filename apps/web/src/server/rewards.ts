@@ -36,6 +36,13 @@ const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
 const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
 export const PURCHASE_HISTORY = 'purchases';
 export const POINT_DISCREPANCY = 'points';
+export const EVALUATION_DISCREPANCY = 'evaluation';
+export function isPurchaseDiscrepancy(
+  value: unknown,
+): value is typeof POINT_DISCREPANCY | typeof EVALUATION_DISCREPANCY {
+  return value === POINT_DISCREPANCY || value === EVALUATION_DISCREPANCY;
+}
+
 const purchaseTrigger = 'ORDER_COMPLETED';
 const maxOutstandingPurchases = 5;
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
@@ -287,7 +294,7 @@ export async function fetchMyRewards(
     return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   const purchases = history === PURCHASE_HISTORY;
-  if (discrepancy !== undefined && (!purchases || discrepancy !== POINT_DISCREPANCY))
+  if (discrepancy !== undefined && (!purchases || !isPurchaseDiscrepancy(discrepancy)))
     return { kind: 'INVALID_HISTORY' };
   const selected =
     purchases && typeof rule === 'string'
@@ -562,7 +569,7 @@ export async function fetchMyRewards(
   const query = new URLSearchParams();
   if (expanded) query.set('limit', String(limit));
   if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
-  if (discrepancy) query.set('discrepancy', POINT_DISCREPANCY);
+  if (discrepancy) query.set('discrepancy', discrepancy);
   if (grantedFrom) query.set('grantedFrom', grantedFrom);
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
   if (selected) query.set('ruleGrantId', selected.grantId);

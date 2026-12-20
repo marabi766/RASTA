@@ -53,6 +53,7 @@ import {
   myPurchaseQuerySchema,
   purchaseLookupSchema,
   myRewardsQuerySchema,
+  purchaseDiscrepancies,
   updateRewardRuleSchema,
   type CreateParticipationRuleDto,
   type CreateRecognitionRuleDto,
@@ -121,9 +122,9 @@ export class RewardController {
   @ApiQuery({
     name: 'discrepancy',
     required: false,
-    enum: ['points'],
+    enum: [...purchaseDiscrepancies],
     description:
-      'Purchase history only. Include orders with at least one grant differing from its frozen point reservation. Rule and date filters still narrow the grants shown and summed.',
+      'Purchase history only. Include orders with a grant outside the member’s frozen evaluation (evaluation) or differing from its reserved points (points). Unknown attribution never qualifies. Rule and date filters still narrow the grants shown and summed.',
   })
   @ApiQuery({
     name: 'outstandingCursor',

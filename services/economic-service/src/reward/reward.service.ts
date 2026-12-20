@@ -325,22 +325,37 @@ async function outstandingPage(
   };
 }
 
+// Match frozenPurchaseRules' ECMAScript whitespace set even under a C database
+// locale, where [:space:] misses non-breaking spaces and other Unicode separators.
+const frozenRuleIdPattern =
+  '^[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$';
+
 // Qualify the entire order before choosing its head or aggregating grants.
-// The newest grant may match even when a sibling differs from its reservation.
-const differentPurchasePoints = Prisma.sql`AND EXISTS (
-    SELECT 1 ${frozenDetails}
+// The newest grant may match while an older sibling falls outside the frozen
+// rules. This comparison needs no point reservation, even for legacy purchases.
+function purchaseDiscrepancy(kind: PurchaseFilter['discrepancy']): Prisma.Sql {
+  if (!kind) return Prisma.empty;
+  const points = kind === 'points';
+  return Prisma.sql`AND EXISTS (
+    SELECT 1 ${points ? frozenDetails : Prisma.sql`FROM reward_source_evaluation e`}
     JOIN reward posted ON posted.organization_id = e.organization_id
       AND posted.user_id = e.subject_user_id AND posted.trigger_event = e.trigger_event
-      AND posted.source_reference = e.source_reference AND posted.rule_id = d.rule_id
+      AND posted.source_reference = e.source_reference
     WHERE e.organization_id = reward.organization_id AND e.subject_user_id = reward.user_id
       AND e.trigger_event = reward.trigger_event AND e.source_reference = reward.source_reference
       AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
-      AND d.points > 0 AND posted.points > 0 AND posted.points <> d.points
+      AND cardinality(e.rule_ids) > 0
+      ${
+        points
+          ? Prisma.sql`AND posted.rule_id = d.rule_id AND d.points > 0 AND posted.points > 0 AND posted.points <> d.points`
+          : Prisma.sql`AND posted.rule_id <> ALL(e.rule_ids)`
+      }
       AND NOT EXISTS (
         SELECT 1 FROM unnest(e.rule_ids) AS f(rule_id)
-        WHERE f.rule_id IS NULL OR f.rule_id !~ '^[^[:space:]]+$'
+        WHERE f.rule_id IS NULL OR f.rule_id COLLATE "C" !~ ${frozenRuleIdPattern}
       )
   )`;
+}
 
 function purchaseScope(owner: RewardOwner, bounds: PurchaseFilter): Prisma.Sql {
   return Prisma.sql`WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
@@ -348,7 +363,7 @@ function purchaseScope(owner: RewardOwner, bounds: PurchaseFilter): Prisma.Sql {
        ${bounds.rule ? Prisma.sql`AND rule_id = ${bounds.rule.id}` : Prisma.empty}
        ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
        ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}
-       ${bounds.discrepancy ? differentPurchasePoints : Prisma.empty}`;
+       ${purchaseDiscrepancy(bounds.discrepancy)}`;
 }
 
 type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt' | 'ruleId'>;
