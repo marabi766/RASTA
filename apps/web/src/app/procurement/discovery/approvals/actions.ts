@@ -25,6 +25,6 @@ export async function submitDecision(form: FormData): Promise<DecisionResult> {
   return decision(form, 'DECIDE');
 }
 
-export async function recoverDecision(form: FormData): Promise<DecisionResult> {
+export async function submitDecisionReceipt(form: FormData): Promise<DecisionResult> {
   return decision(form, 'RECEIPT');
 }
