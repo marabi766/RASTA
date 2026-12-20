@@ -1,12 +1,15 @@
 import { render, screen } from '@testing-library/react';
 
+import TransactionPage from '@/app/transactions/[id]/page';
 import { formatMoney } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { moduleEnabled } from '@/server/province';
 import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
+import type { Transaction } from '@/server/transactions';
 import {
   AUTHORIZED,
   BUYER,
@@ -29,7 +32,12 @@ jest.mock('next/navigation', () => ({
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
+jest.mock('@/app/transactions/[id]/actions', () => ({ submitDisputeCommand: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
 jest.mock('@/server/province', () => {
   const province = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return { ...province, moduleEnabled: jest.fn(province.moduleEnabled) };
@@ -81,6 +89,34 @@ const order = {
   economicTransactionId: settlement.transactionId,
   economicSettlementId: settlement.id,
 };
+const transaction: Transaction = {
+  id: settlement.transactionId,
+  organizationId: BUYER,
+  counterpartyOrganizationId: SUPPLIER,
+  transactionType: 'MARKETPLACE_ORDER',
+  businessLine: 'PARTS',
+  status: 'SETTLED',
+  grossAmountMinor: settlement.grossAmountMinor,
+  commissionAmountMinor: settlement.commissionAmountMinor,
+  netAmountMinor: settlement.netAmountMinor,
+  currency: settlement.currency,
+  occurredAt: '2026-10-01T08:00:00.000Z',
+  createdAt: '2026-10-01T08:00:00.000Z',
+  sourceType: 'ORDER',
+  sourceReference: order.id,
+  disputedAt: '2026-10-02T08:00:00.000Z',
+  disputeReason: 'private-reason',
+  disputeId: 'dispute-1',
+  resolvedDisputeId: 'dispute-1',
+  disputeResolvedAt: '2026-10-03T08:00:00.000Z',
+  disputeResolution: 'private-decision',
+  failureReason: null,
+  settledAt: settlement.settledAt,
+  settlement: { id: settlement.id, settledAt: settlement.settledAt },
+};
+const credited = { ...transaction, status: 'PARTIALLY_REVERSED' };
+const transactionPath = `/v1/transactions/${transaction.id}`;
+const transactionLink = 'مشاهدهٔ تراکنش و وضعیت اعتراض';
 const resolvedAt = '2026-10-12T08:00:00.000Z';
 const request = {
   ...AUTHORIZED,
@@ -128,7 +164,7 @@ function page(
 }
 
 async function submittedForm(): Promise<Record<string, string>> {
-  respond(settlement);
+  respond(settlement, transaction);
   const view = render(await page());
   const form = screen.getByRole<HTMLFormElement>('form', { name: formName });
   expect(form).toHaveAttribute('method', 'get');
@@ -142,7 +178,10 @@ async function submittedForm(): Promise<Record<string, string>> {
   });
   expect(query.returnId).toBe(RETURN_ID);
   expect(Object.values(query)).not.toContain(session().csrfToken);
-  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+    path,
+    transactionPath,
+  ]);
   view.unmount();
   jest.mocked(callGateway).mockClear();
   return query;
@@ -165,14 +204,21 @@ it.each(['bare', 'submitted'])(
     await jest.mocked(moduleEnabled).withImplementation(
       (name) => name === 'procurement' || name === 'rfq',
       async () => {
-        respond(settlement, AUTHORIZED);
+        respond(settlement, {
+          ...transaction,
+          transactionType: 'PROCUREMENT_ORDER',
+          businessLine: 'PROCUREMENT',
+        });
         const view = render(await page(query));
         expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
         expect(fetchReturn).not.toHaveBeenCalled();
         expect(signPayload).not.toHaveBeenCalled();
         expect(screen.queryByRole('form', { name: formName })).toBeNull();
         expect(view.container.querySelector('[name="lookup"]')).toBeNull();
-        expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([path]);
+        expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+          path,
+          transactionPath,
+        ]);
       },
     );
   },
@@ -180,14 +226,17 @@ it.each(['bare', 'submitted'])(
 
 it('refreshes pending evidence into a single simulated partial credit for the submitted return', async () => {
   const query = await submittedForm();
-  respond(settlement, request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+  respond(settlement, transaction, request, order, shipments, {
+    ...reversal,
+    outcome: { status: 'PENDING' },
+  });
   const view = render(await page(query));
   expect(screen.getByText(/در انتظار تصمیم/)).toBeInTheDocument();
   expect(screen.queryByText(credit)).toBeNull();
   expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
   view.unmount();
 
-  respond(settlement, request, order, shipments, reversal);
+  respond(settlement, credited, request, order, shipments, reversal);
   render(await page(query));
   expect(screen.getByText(credit)).toBeInTheDocument();
   expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent(
@@ -195,6 +244,7 @@ it('refreshes pending evidence into a single simulated partial credit for the su
   );
   const reads = [
     path,
+    transactionPath,
     `/v1/returns/${RETURN_ID}`,
     `/v1/orders/${order.id}`,
     `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
@@ -205,6 +255,84 @@ it('refreshes pending evidence into a single simulated partial credit for the su
     ...reads,
   ]);
 });
+
+it('follows a simulated partial credit to its transaction and dispute only in the issuing organization', async () => {
+  const query = await submittedForm();
+  respond(settlement, credited, request, order, shipments, reversal);
+  const view = render(await page(query));
+  expect(screen.getByText(credit)).toBeInTheDocument();
+  expect(view.container.innerHTML).not.toMatch(/private-reason|private-decision|dispute-1/);
+  const target = new URL(
+    screen.getByRole<HTMLAnchorElement>('link', { name: transactionLink }).href,
+  );
+  expect(target.pathname).toBe(`/transactions/${transaction.id}`);
+  expect([...target.searchParams.keys()]).toEqual([CONTEXT_PARAM]);
+  view.unmount();
+
+  const follow = (): Promise<React.JSX.Element> =>
+    TransactionPage({
+      params: Promise.resolve({ id: decodeURIComponent(target.pathname.split('/')[2]!) }),
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+  jest.mocked(callGateway).mockClear();
+  respond(credited);
+  const detail = render(await follow());
+  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([transactionPath]);
+  expect(screen.getByText('برگشت‌خورده جزئی')).toBeInTheDocument();
+  expect(screen.getByText(/اعتراض ثبت شده بود/)).toBeInTheDocument();
+  detail.unmount();
+
+  // The other party could read this transaction independently, but cannot reuse this link.
+  jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
+  render(await follow());
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['different payer', { organizationId: STRANGER }],
+  ['different payee', { counterpartyOrganizationId: STRANGER }],
+  ['reversed parties', { organizationId: SUPPLIER, counterpartyOrganizationId: BUYER }],
+  ['wrong transaction', { id: 'TXN-2' }],
+  ['missing posting', { settlement: null }],
+  ['wrong posting', { settlement: { ...transaction.settlement, id: 'STL_' + 'C'.repeat(26) } }],
+  ['posting time', { settlement: { ...transaction.settlement, settledAt: resolvedAt } }],
+  ['transaction time', { settledAt: resolvedAt }],
+  ['unposted state', { status: 'DISPUTED' }],
+  ['currency', { currency: 'USD' }],
+  ['gross', { grossAmountMinor: '42', netAmountMinor: '42' }],
+  [
+    'split',
+    {
+      commissionAmountMinor: '1',
+      netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
+    },
+  ],
+  ['outside profile', { transactionType: 'UNKNOWN' }],
+  ['malformed dispute', { disputeId: undefined }],
+] as const)('keeps the settlement but withholds the transaction link for %s', async (_, change) => {
+  respond(settlement, { ...transaction, ...change });
+  const view = render(await page());
+  expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+  expect(view.container.querySelector('a[href^="/transactions/"]')).toBeNull();
+  expect(view.container.innerHTML).not.toContain(STRANGER);
+  expect(view.container.innerHTML).not.toContain('private-reason');
+});
+
+it.each([403, 404, 503])(
+  'withholds the link when the transaction read returns %i',
+  async (status) => {
+    respond(settlement);
+    jest
+      .mocked(callGateway)
+      .mockRejectedValueOnce(new GatewayRequestError(status, 'private-trace'));
+    const view = render(await page());
+    expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+    expect(screen.getByText('جزئیات تراکنش در دسترس نیست.')).toBeInTheDocument();
+    expect(view.container.querySelector('a[href^="/transactions/"]')).toBeNull();
+    expect(view.container.innerHTML).not.toContain('private-trace');
+  },
+);
 
 it.each([
   ['return supplier', [settlement, { ...request, supplierOrganizationId: STRANGER }]],
@@ -248,9 +376,9 @@ it.each([
   ],
 ] as const)('stops at mismatched evidence (%s) and discloses no credit', async (_, rows) => {
   const query = await submittedForm();
-  respond(...rows);
+  respond(rows[0], transaction, ...rows.slice(1));
   render(await page(query));
-  expect(callGateway).toHaveBeenCalledTimes(rows.length);
+  expect(callGateway).toHaveBeenCalledTimes(rows.length + 1);
   expect(screen.getByText(/وضعیت بازپرداخت برای این تسویه قابل تأیید نیست/)).toBeInTheDocument();
   expect(screen.queryByText(credit)).toBeNull();
   expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
@@ -259,18 +387,25 @@ it.each([
 
 it.each([SUPPLIER, STRANGER])('offers no lookup to a non-payer (%s)', async (organization) => {
   jest.mocked(currentSession).mockResolvedValue(session(organization));
-  respond(settlement);
+  respond(settlement, transaction);
   render(await page({ returnId: RETURN_ID }));
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
-  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(callGateway).toHaveBeenCalledTimes(organization === SUPPLIER ? 2 : 1);
+  expect(Boolean(screen.queryByRole('link', { name: transactionLink }))).toBe(
+    organization === SUPPLIER,
+  );
 });
 
 it('ignores a previously valid form when the displayed settlement now names the caller as payee', async () => {
   const query = await submittedForm();
-  respond({ ...settlement, payerOrganizationId: SUPPLIER, payeeOrganizationId: BUYER });
+  respond(
+    { ...settlement, payerOrganizationId: SUPPLIER, payeeOrganizationId: BUYER },
+    transaction,
+  );
   render(await page(query));
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
-  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
+  expect(callGateway).toHaveBeenCalledTimes(2);
 });
 
 it.each([
@@ -306,6 +441,7 @@ it('honours loss of the settlement role before reading the return', async () => 
   const query = await submittedForm();
   jest.mocked(currentSession).mockResolvedValue(session(BUYER, ['PROCUREMENT_USER']));
   render(await page(query));
+  expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
   expect(callGateway).not.toHaveBeenCalled();
 });
@@ -314,10 +450,10 @@ it.each([{ returnId: 'private-input' }, { returnId: [RETURN_ID, RETURN_ID] }])(
   'rejects malformed or repeated IDs',
   async (invalid) => {
     const query = await submittedForm();
-    respond(settlement);
+    respond(settlement, transaction);
     const view = render(await page({ ...query, ...invalid }));
     expect(screen.getByText(/شناسهٔ درخواست بازگشت معتبر نیست/)).toBeInTheDocument();
     expect(view.container.innerHTML).not.toContain('private-input');
-    expect(callGateway).toHaveBeenCalledTimes(1);
+    expect(callGateway).toHaveBeenCalledTimes(2);
   },
 );
