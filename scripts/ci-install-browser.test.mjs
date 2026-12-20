@@ -271,6 +271,28 @@ test('the suite runs directly after a proven install, and neither step can be sk
     assert.ok(!('continue-on-error' in step) && !('if' in step), step.name ?? step.uses);
 });
 
+test('credited return replay uses the isolated runtime targets for both services', () => {
+  const runtime = named('Apply live-path migrations').env;
+  const browser = named('Run the browser suite').env;
+  const env = { ...workflow.env, ...workflow.jobs['web-browser'].env, ...browser };
+  for (const flag of ['RASTA_PROVINCIAL_E2E', 'WEB_LIVE_STACK_E2E', 'WEB_LIVE_STACK_E2E_RETURNS'])
+    assert.equal(env[flag], 'true', flag);
+  assert.ok(!('DATABASE_URL' in env));
+  assert.ok(!Object.keys(env).some((key) => key.endsWith('_MIGRATOR')));
+  // Compare without including connection strings in assertion failures.
+  for (const service of ['economic', 'marketplace']) {
+    const key = `DATABASE_URL_${service.toUpperCase()}`;
+    assert.ok(URL.canParse(browser[key]) && browser[key] === runtime[key], key);
+    const url = new URL(browser[key]);
+    assert.equal(url.protocol, 'postgresql:');
+    assert.equal(url.host, 'localhost:5432');
+    assert.equal(url.username, `rasta_${service}`);
+    assert.equal(url.pathname, `/rasta_${service}`);
+    assert.ok(url.search === '?schema=public' && !url.hash);
+  }
+  assert.ok(browser.WEB_E2E_ECONOMIC_DATABASE_URL === browser.DATABASE_URL_ECONOMIC);
+});
+
 test('the Chromium cache is keyed on the locked version only, and restores nothing else', () => {
   const version = named('Read the locked Playwright version');
   const cache = named('Cache the Chromium build');
