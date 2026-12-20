@@ -3,6 +3,7 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
+import * as capabilities from '@/server/rfq-capability';
 import type { RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { rfqProfile } from '@/test/procurement/profiles';
@@ -14,6 +15,10 @@ jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: jest.fn() }),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/rfq-capability', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof capabilities>('@/server/rfq-capability'),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
@@ -78,6 +83,8 @@ beforeEach(() => {
   });
   read.mockReset();
   write.mockReset();
+  // Exercise the future GET contract with the real role and tenant checks.
+  jest.spyOn(capabilities, 'rfqApprovalStatusRegistered').mockReturnValue(true);
   jest.mocked(currentSession).mockResolvedValue(buyer);
   window.history.replaceState(null, '', '/procurement/discovery/' + rfq.id);
 });
@@ -105,7 +112,23 @@ function page(
 }
 
 afterEach(() => {
+  jest.restoreAllMocks();
   expect(write).not.toHaveBeenCalled();
+});
+
+it('keeps the unregistered GET out of buyer links, deep links and direct reads', async () => {
+  jest.restoreAllMocks();
+  for (const params of [{}, query()]) {
+    reply(rfq);
+    const view = render(await page(params));
+    expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'مشاهده مراحل تأیید' })).toBeNull();
+    expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
+    expect(screen.queryByText('دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.')).toBeNull();
+    view.unmount();
+  }
+  expect(await fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root]);
 });
 
 it('opens a context-bound panel for a buyer reader without reading bids or renumbering steps', async () => {

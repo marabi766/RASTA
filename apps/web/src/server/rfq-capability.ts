@@ -10,6 +10,12 @@ export function rfqEnabled(): boolean {
   return provinceDiscoveryEnabled().rfq;
 }
 
+// ADR-070 §6. Enable only after procurement AppModule registers the buyer GET
+// with storage and audit wired. The RFQ profile alone cannot enable this route.
+export function rfqApprovalStatusRegistered(): boolean {
+  return false;
+}
+
 // A demand reader can see buyer RFQs without being allowed to close one.
 export function canIssueRfq(session: WebSession): boolean {
   return discoveryCapabilities(sessionAuthority(session)).issuer;
