@@ -837,6 +837,7 @@ const paymentFailedPayload = simulatedPaymentPayload.extend({
     'DECLINED',
     'CAPTURE_DECLINED',
     'WALLET_BALANCE_LIMIT',
+    'CAPTURE_COMPENSATED',
     'CAPTURE_NOT_CREDITED',
   ]),
   failedAt: z.iso.datetime(),
@@ -969,8 +970,8 @@ export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedP
   eventName: 'PAYMENT_FAILED',
   eventVersion: 1,
   payloadSchema: paymentFailedPayload,
-  // The reconciler also emits this code alongside UNCREDITED_REFUNDED.
-  // The event cannot distinguish it from an immediately compensated capture.
+  // Reconciliation has its own UNCREDITED_REFUNDED notice. Immediate
+  // compensation emits CAPTURE_COMPENSATED and needs this failure warning.
   matches: ({ reason }) => reason !== 'CAPTURE_NOT_CREDITED',
   // A failed top-up is terminal. A new attempt has its own payment intent.
   dedupeBucket: () => 'failed',

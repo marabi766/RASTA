@@ -12,6 +12,7 @@ export function refundEvents(
   uncreditedEscalated: PaymentEvent;
   refundNotReached: PaymentEvent;
   capture: PaymentEvent;
+  compensated: PaymentEvent;
   resolved: PaymentEvent;
   uncreditedDeclined: PaymentEvent;
   notReached: PaymentEvent;
@@ -83,6 +84,10 @@ export function refundEvents(
       reason: 'CAPTURE_NOT_CREDITED',
       providerRefund: 'UNKNOWN',
       detectedAt: occurredAt,
+    }),
+    compensated: event('PAYMENT_FAILED', 1, {
+      reason: 'CAPTURE_COMPENSATED',
+      failedAt: occurredAt,
     }),
     resolved: event('PAYMENT_RECONCILIATION_RESOLVED', 2, {
       ...reconciliation,

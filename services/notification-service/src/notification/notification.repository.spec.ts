@@ -311,6 +311,7 @@ describe('notification dedupe window', () => {
         e.refundNotReached,
         // Same detection time and retention window, different refund attempt.
         { ...e.pending, eventId: ulid(), streamSeq: 3 },
+        refundEvents('org-f', 'PAY_1').compensated,
       ]) {
         await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
@@ -336,6 +337,15 @@ describe('notification dedupe window', () => {
       await consumer.handle(b.pending, economic);
       await consumer.handle(b.declined, economic);
       await consumer.handle({ ...b.pending, eventId: ulid() }, retry);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            organizationId: 'org-f',
+            ruleKey: 'payment.failed',
+            severity: 'WARNING',
+          }),
+        }),
+      );
       expect(
         create.mock.calls.map(([{ data }]) => [
           data.organizationId,
@@ -374,6 +384,7 @@ describe('notification dedupe window', () => {
           { resolution: 'REFUND_NOT_REACHED' },
         ],
         ['org-e', 'payment.refund-unreconciled', 'PENDING', null, {}],
+        ['org-f', 'payment.failed', 'PENDING', null, {}],
         [
           'org-a',
           'payment.reconciliation-escalated',

@@ -468,10 +468,13 @@ describe('semantic deduplication against PostgreSQL', () => {
     current.recipients.answers.set(organizationId, [admin, muted]);
     current.recipients.answers.set(foreign, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
     const topic = SOURCE_TOPICS.economic;
-    const failures = ['PAY_' + ulid(), 'PAY_' + ulid()].map((id) => ({
-      ...refundEvents(organizationId, id).declined,
-      eventName: 'PAYMENT_FAILED',
-    }));
+    const failures = [
+      refundEvents(organizationId, 'PAY_' + ulid()).compensated,
+      {
+        ...refundEvents(organizationId, 'PAY_' + ulid()).declined,
+        eventName: 'PAYMENT_FAILED',
+      },
+    ];
     const first = failures[0]!;
     await expect(deliver(current, { ...first, tenantId: foreign }, topic)).rejects.toBeInstanceOf(
       PoisonEventError,
