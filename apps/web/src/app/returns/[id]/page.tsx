@@ -6,25 +6,29 @@ import { RETURN_COMMANDS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { readReturnRefund } from '@/server/return-refund';
 import { fetchReturnOrder } from '@/server/orders';
+import { pageHref, pageParams } from '@/server/page-context';
+import { moduleEnabled } from '@/server/province';
+import { readReturnRefund } from '@/server/return-refund';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
+  RETURN_ORDER_ID_PATTERN,
   assessShipments,
   cancelNotInPortal,
+  canReadReturns,
   fetchReturn,
   fetchReturnShipments,
   returnCallerOf,
   returnCommandsFor,
 } from '@/server/returns';
+import { actingScope } from '@/server/session-organization';
+import { signPayload } from '@/server/signed-payload';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedReturnCommand } from '../ReturnCommands';
 import { ReturnDetailScreen } from './ReturnDetailScreen';
-import { actingScope } from '@/server/session-organization';
-import { pageParams } from '@/server/page-context';
 
 /**
  * The `/returns/[id]` route — one return request (EXP-003, RUN-005).
@@ -52,7 +56,7 @@ export default async function ReturnPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const { id } = await params;
   const href = `/returns/${encodeURIComponent(id)}`;
   const session = await currentSession();
@@ -87,6 +91,29 @@ export default async function ReturnPage({
           order?.kind === 'OK' ? order.data : null,
           shipments,
         )
+      : null;
+
+  // readReturnRefund verifies the payer, settlement and return together. Mirror
+  // the settlement lookup form so its page rechecks the evidence on every visit.
+  const sessionMaxAgeSeconds = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
+  const settlementId = order?.kind === 'OK' ? order.data.economicSettlementId : null;
+  const settlementHref =
+    refund &&
+    refund.status !== 'UNVERIFIED' &&
+    settlementId &&
+    result.kind === 'OK' &&
+    RETURN_ORDER_ID_PATTERN.test(result.data.orderId) &&
+    moduleEnabled('parts') &&
+    canReadReturns(caller.roles)
+      ? pageHref(session, `/settlements/${encodeURIComponent(settlementId)}`, {
+          lookup: signPayload(
+            session,
+            `settlement-return/${settlementId}`,
+            {},
+            sessionMaxAgeSeconds,
+          ),
+          returnId: id,
+        })
       : null;
 
   const productNames =
@@ -131,12 +158,13 @@ export default async function ReturnPage({
           result={result}
           productNames={productNames}
           refund={refund}
+          settlementHref={settlementHref}
           shipments={shipments}
           cancelNotInPortal={result.kind === 'OK' && cancelNotInPortal(caller, result.data)}
           offered={offered}
           csrfToken={session.csrfToken}
           binding={submissionBinding(session)}
-          sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
+          sessionMaxAgeSeconds={sessionMaxAgeSeconds}
           notice={notice}
           pageHref={href}
         />
