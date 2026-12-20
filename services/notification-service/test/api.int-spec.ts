@@ -190,6 +190,58 @@ describe('notification read API (real application)', () => {
   // The rest of the surface
   // -------------------------------------------------------------------------
 
+  it('paginates only the recipient’s insurance notices within the selected state', async () => {
+    const owner = { organizationId: organization(), userId: newUserId() };
+    const token = userToken(owner.userId, owner.organizationId);
+    const base = Date.now() - 60_000;
+    const older = await seedNotification(api.prisma, { ...owner, createdAt: new Date(base) });
+    const newer = await seedNotification(api.prisma, {
+      ...owner,
+      createdAt: new Date(base + 1000),
+    });
+    const inspection = await seedNotification(api.prisma, {
+      ...owner,
+      ruleKey: 'inspection.expiring',
+      createdAt: new Date(base + 2000),
+    });
+    const readAt = new Date();
+    await seedNotification(api.prisma, { ...owner, createdAt: new Date(base + 3000), readAt });
+    const archived = { ...owner, createdAt: new Date(base + 4000), readAt, dismissedAt: readAt };
+    const dismissed = await seedNotification(api.prisma, archived);
+    await seedNotification(api.prisma, { ...archived, ruleKey: 'inspection.expiring' });
+    await seedNotification(api.prisma, { ...owner, organizationId: organization() });
+    await seedNotification(api.prisma, { ...owner, userId: newUserId() });
+
+    const inbox = '/v1/notifications?state=UNREAD';
+    const mixed = await get(inbox, token);
+    expect(mixed.body.items.map((item: { id: string }) => item.id)).toEqual([
+      inspection.id,
+      newer.id,
+      older.id,
+    ]);
+    const filtered = `${inbox}&ruleKey=insurance.expiring`;
+    const first = await get(`${filtered}&limit=1`, token);
+    expect(first.body).toMatchObject({
+      items: [{ id: newer.id }],
+      hasMore: true,
+      nextCursor: expect.any(String),
+    });
+    const cursor = first.body.nextCursor;
+    const second = await get(`${filtered}&cursor=${cursor}`, token);
+    expect(second.body).toMatchObject({
+      items: [{ id: older.id }],
+      hasMore: false,
+      nextCursor: null,
+    });
+    const archive = '/v1/notifications?state=DISMISSED&ruleKey=insurance.expiring';
+    expect((await get(archive, token)).body.items).toMatchObject([{ id: dismissed.id }]);
+    for (const other of [inbox, archive, `${inbox}&ruleKey=inspection.expiring`]) {
+      const rejected = await get(`${other}&cursor=${cursor}`, token);
+      expect(rejected.status).toBe(400);
+      expect(rejected.body.code).toBe('VALIDATION_FAILED');
+    }
+  });
+
   it('filters by state and hides expired rows everywhere', async () => {
     const org = organization();
     const me = newUserId();

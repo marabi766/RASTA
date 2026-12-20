@@ -88,7 +88,7 @@ describe('the committed OpenAPI document', () => {
     expect(document.info.description).not.toContain('No email is sent');
   });
 
-  it('publishes `limit`, `cursor` and `state` on the list and `id` as a required path parameter', () => {
+  it('publishes optional list filters and a required detail id', () => {
     const document = buildNotificationOpenApiDocument(app);
     const list = (
       document.paths['/v1/notifications'] as {
@@ -98,6 +98,7 @@ describe('the committed OpenAPI document', () => {
     expect(list.parameters.map((p) => `${p.name}${p.required ? '*' : ''}`).sort()).toEqual([
       'cursor',
       'limit',
+      'ruleKey',
       'state',
     ]);
     const detail = (

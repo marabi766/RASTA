@@ -1,24 +1,17 @@
 import { z } from 'zod';
 import { isoDateTime } from '@rasta/contracts';
+import { inboxRuleKeySchema, IN_APP_STATES, type ListNotificationsQuery } from './notification.dto';
+
+type CursorFilters = Pick<ListNotificationsQuery, 'ruleKey' | 'state'>;
 
 /**
  * The opaque page cursor for `GET /v1/notifications`.
  *
- * ## What it carries, and the one thing it deliberately does not
- *
- * A position — the `(createdAt, id)` of the last row of the previous page —
- * and nothing else. In particular it carries **no scope**: not a user, not an
- * organization, not a filter. That is the control, not an omission. A cursor
- * is a value the client holds and can edit, so a cursor that carried scope
- * would be a scope the caller chooses — defect D-2 in a new costume. Scope is
- * recomputed from the verified token on every request, so a cursor lifted
- * from another person's page can move the caller's position within *their
- * own* inbox and nowhere else. `test/api.int-spec.ts` proves exactly that.
- *
- * That is also why there is no signature: the position is applied inside an
- * already-scoped query, so an unsigned one is not dangerous, and a secret
- * would be a key to rotate protecting a value that is not trusted for
- * anything.
+ * The position is the last row's (createdAt, id). Optional filter fields
+ * detect accidental reuse across feeds. The cursor is unsigned and supplies
+ * no authority. Only the position reaches the repository. Each request
+ * derives ownership from the verified token and checks its own filters
+ * against the active deployment. Page size can change between requests.
  *
  * ## Opaque, and meant to stay that way
  *
@@ -46,6 +39,8 @@ const cursorPayload = z
       // alphabet so a decoded cursor cannot smuggle a 10 KB string into a
       // parameter binding.
       .regex(/^[0-9A-Za-z_-]+$/),
+    r: inboxRuleKeySchema.optional(),
+    s: z.enum(IN_APP_STATES).optional(),
   })
   .strict();
 
@@ -71,12 +66,12 @@ export class InvalidCursorError extends Error {
   }
 }
 
-export function encodeCursor(cursor: NotificationCursor): string {
-  const payload = { c: cursor.createdAtUtc, i: cursor.id };
+export function encodeCursor(cursor: NotificationCursor, filters: CursorFilters = {}): string {
+  const payload = { c: cursor.createdAtUtc, i: cursor.id, r: filters.ruleKey, s: filters.state };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
-export function decodeCursor(raw: string): NotificationCursor {
+export function decodeCursor(raw: string, filters: CursorFilters = {}): NotificationCursor {
   let parsed: unknown;
   try {
     const decoded = Buffer.from(raw, 'base64url').toString('utf8');
@@ -89,10 +84,9 @@ export function decodeCursor(raw: string): NotificationCursor {
   if (!result.success) throw new InvalidCursorError();
 
   const cursor = { createdAtUtc: result.data.c, id: result.data.i };
-  // base64url decoding is lenient — a trailing character or a re-ordered
-  // field can still decode to a valid position — so the round trip is the
-  // check: a value that does not re-encode to itself was not minted here.
-  if (encodeCursor(cursor) !== raw) throw new InvalidCursorError();
+  // Re-encode with the request's filters to reject added, removed or changed
+  // filters as well as noncanonical JSON or lenient base64url decoding.
+  if (encodeCursor(cursor, filters) !== raw) throw new InvalidCursorError();
 
   // Older clients may still hold cursors with only milliseconds.
   return { ...cursor, createdAtUtc: cursor.createdAtUtc.replace(/(?<=\.\d{3})Z$/, '000Z') };

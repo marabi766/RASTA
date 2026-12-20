@@ -57,7 +57,8 @@ export class NotificationController {
     summary: 'List the caller’s own in-app notifications',
     description:
       'Only rows belonging to the authenticated user in the active organization, ' +
-      'newest first, paged by an opaque cursor that carries a position and no scope. ' +
+      'newest first. Optional `ruleKey` selects one active rule before pagination. ' +
+      'Unknown and inactive rules return 404. Keep `ruleKey` and `state` unchanged when paging. ' +
       'Omitting `state` returns the inbox (everything not dismissed); `UNREAD`, `READ` ' +
       'and `DISMISSED` narrow it. Expired rows are never returned. `limit` defaults to ' +
       '25 and may not exceed 200.',

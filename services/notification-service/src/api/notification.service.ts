@@ -59,12 +59,16 @@ export class NotificationApiService {
 
   async list(query: ListNotificationsQuery): Promise<NotificationPage> {
     const actor = resolveActor();
-    const cursor = query.cursor === undefined ? undefined : this.parseCursor(query.cursor);
+    if (query.ruleKey !== undefined && !this.activeRuleKeys.includes(query.ruleKey)) {
+      throw RastaError.notFound('NotificationRule');
+    }
+    const cursor = query.cursor === undefined ? undefined : this.parseCursor(query.cursor, query);
 
     const page = await this.repository.listPage({
       actor,
       limit: query.limit,
       state: query.state,
+      ruleKey: query.ruleKey,
       cursor,
       now: new Date(),
     });
@@ -88,6 +92,7 @@ export class NotificationApiService {
       const state = stateOf(row);
       if (
         seen.has(row.id) ||
+        (query.ruleKey !== undefined && row.ruleKey !== query.ruleKey) ||
         !matchesCreatedAt(row.createdAtUtc, row.createdAt) ||
         (previous &&
           (row.createdAtUtc > previous.createdAtUtc ||
@@ -103,7 +108,7 @@ export class NotificationApiService {
     const last = rows[rows.length - 1];
     return {
       items: rows.map(toNotificationView),
-      nextCursor: hasMore && last ? encodeCursor(last) : null,
+      nextCursor: hasMore && last ? encodeCursor(last, query) : null,
       hasMore,
     };
   }
@@ -164,9 +169,9 @@ export class NotificationApiService {
     return { updated };
   }
 
-  private parseCursor(raw: string) {
+  private parseCursor(raw: string, query: ListNotificationsQuery) {
     try {
-      return decodeCursor(raw);
+      return decodeCursor(raw, query);
     } catch (error) {
       if (error instanceof InvalidCursorError) {
         throw RastaError.validation(

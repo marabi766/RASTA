@@ -83,7 +83,6 @@ describe('in-app deployment scope', () => {
     query.mockImplementation(async ({ values }: Prisma.Sql) => {
       const [org, user, expiry, ...rest] = values;
       const take = rest.pop();
-      expect(rest).toEqual(scope.ruleKey.in);
       expect(expiry).toBe(now.toISOString());
       return rows
         .filter((r) => r.organizationId === org && r.userId === user && rest.includes(r.ruleKey))
@@ -93,7 +92,23 @@ describe('in-app deployment scope', () => {
       rows: rows.slice(-4),
       hasMore: false,
     });
+    expect((query.mock.lastCall![0] as Prisma.Sql).values.slice(3, -1)).toEqual(scope.ruleKey.in);
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'inspection.expiring' })).toEqual({
+      rows: rows.slice(-1),
+      hasMore: false,
+    });
     expect(await repository.unreadCount(actor, 5, now)).toBe(4);
+  });
+
+  it('cannot expand the deployment scope with a disabled rule', async () => {
+    const { listPage, query } = harness(parts);
+    await expect(
+      listPage({ actor, now, limit: 1, ruleKey: 'insurance.expiring' }),
+    ).resolves.toEqual({
+      rows: [],
+      hasMore: false,
+    });
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('refuses a mismatched tenant or recipient before executing raw SQL', async () => {
@@ -143,6 +158,18 @@ describe('in-app deployment scope', () => {
           predicate +
           ' AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',
       );
+      await listPage({ actor, now, limit: 1, cursor, state, ruleKey: 'inspection.expiring' });
+      const filtered = query.mock.lastCall![0] as Prisma.Sql;
+      expect(filtered.values).toEqual([
+        actor.organizationId,
+        actor.userId,
+        now.toISOString(),
+        'inspection.expiring',
+        cursor.createdAtUtc,
+        cursor.id,
+        2,
+      ]);
+      expect(filtered.sql).toBe(sql.sql.replace('IN (?,?,?,?)', 'IN (?)'));
     }
     await repository.unreadCount(actor, 3, now);
     expect(findMany).toHaveBeenLastCalledWith({

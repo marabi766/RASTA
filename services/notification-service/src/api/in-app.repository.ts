@@ -59,6 +59,7 @@ export interface ListPageInput {
   readonly actor: NotificationActor;
   readonly limit: number;
   readonly state?: InAppState;
+  readonly ruleKey?: string;
   readonly cursor?: NotificationCursor;
   readonly now: Date;
 }
@@ -107,7 +108,11 @@ export class InAppRepository {
     ) {
       throw RastaError.notFound('Notification');
     }
-    if (!this.activeRuleKeys.length) return { rows: [], hasMore: false };
+    const keys =
+      input.ruleKey === undefined
+        ? this.activeRuleKeys
+        : this.activeRuleKeys.filter((key) => key === input.ruleKey);
+    if (!keys.length) return { rows: [], hasMore: false };
 
     // Prisma DateTime loses the last three digits of timestamptz(6). Carry
     // the exact UTC instant separately and bind it as text on the next read.
@@ -128,7 +133,7 @@ export class InAppRepository {
       FROM in_app_notification
       WHERE organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
         AND expires_at > ${input.now.toISOString()}::timestamptz
-        AND rule_key IN (${Prisma.join(this.activeRuleKeys)})
+        AND rule_key IN (${Prisma.join(keys)})
         AND ${this.stateFilter(input.state)}
         ${boundary}
       ORDER BY created_at DESC, id COLLATE "C" DESC

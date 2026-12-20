@@ -17,6 +17,7 @@ import { ResolutionWorker } from '../src/resolution/resolution.worker';
 import { MailWorker } from '../src/channels/mail.worker';
 import { OutboxRelay } from '@rasta/nest-common';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { INSPECTION_EXPIRING_RULE, INSURANCE_EXPIRING_RULE } from '../src/rules/rules';
 import { newId } from '../src/intake/intake';
 import { databaseUrl } from './helpers';
 
@@ -223,6 +224,7 @@ export async function startApi(): Promise<ApiHarness> {
 // ---------------------------------------------------------------------------
 
 export interface SeedOptions {
+  ruleKey?: 'insurance.expiring' | 'inspection.expiring';
   organizationId: string;
   userId: string;
   /** Defaults to now; earlier values order the row further down the page. */
@@ -245,6 +247,9 @@ export async function seedNotification(
 ): Promise<{ id: string; intentId: string }> {
   const now = new Date();
   const createdAt = options.createdAt ?? now;
+  const inspection = options.ruleKey === 'inspection.expiring';
+  const rule = inspection ? INSPECTION_EXPIRING_RULE : INSURANCE_EXPIRING_RULE;
+  const subjectId = `${inspection ? 'INS' : 'POL'}_${ulid()}`;
   const intentId = newId('intent');
   const deliveryId = newId('delivery');
   const id = newId('inApp');
@@ -255,17 +260,17 @@ export async function seedNotification(
         id: intentId,
         organizationId: options.organizationId,
         sourceEventId: `EVT_${ulid()}`,
-        sourceEventName: 'INSURANCE_EXPIRING',
-        sourceTopic: 'rasta.insurance.v1',
-        sourcePartitionKey: `POL_${ulid()}`,
+        sourceEventName: rule.eventName,
+        sourceTopic: rule.topic,
+        sourcePartitionKey: subjectId,
         occurredAt: createdAt,
         correlationId: `COR_${ulid()}`,
-        ruleKey: 'insurance.expiring',
-        templateKey: 'insurance.expiring.in-app',
+        ruleKey: rule.ruleKey,
+        templateKey: rule.template.key,
         severity: 'WARNING',
         classification: 'ROUTINE',
-        subjectType: 'InsurancePolicy',
-        subjectId: `POL_${ulid()}`,
+        subjectType: rule.subjectType,
+        subjectId,
         dedupeKey: randomBytes(32).toString('hex'),
         contextData: {},
         status: 'DISPATCHED',
@@ -306,12 +311,14 @@ export async function seedNotification(
         intentId,
         organizationId: options.organizationId,
         userId: options.userId,
-        ruleKey: 'insurance.expiring',
+        ruleKey: rule.ruleKey,
         severity: 'WARNING',
         classification: 'ROUTINE',
-        subjectType: 'InsurancePolicy',
-        subjectId: 'POL_SEED',
-        title: options.title ?? 'بیمه‌نامه دستگاه در حال انقضا است',
+        subjectType: rule.subjectType,
+        subjectId,
+        title:
+          options.title ??
+          (inspection ? 'معاینه فنی در حال انقضا است' : 'بیمه‌نامه دستگاه در حال انقضا است'),
         body: options.body ?? 'متن آزمون',
         actionPath: '/assets/AST_SEED',
         occurredAt: createdAt,

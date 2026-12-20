@@ -266,6 +266,64 @@ describe('NotificationApiService', () => {
     },
   );
 
+  it('answers identically for disabled and unknown rules before any lookup', async () => {
+    const { repository } = fake([]);
+    const service = new NotificationApiService(repository, logger(), parts);
+    for (const ruleKey of ['insurance.expiring', 'unknown.rule']) {
+      await expect(asUser(() => service.list({ limit: 1, ruleKey }))).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+        status: 404,
+        message: 'NotificationRule not found',
+      });
+    }
+    expect(repository.listPage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a page containing another active rule before returning any items or cursor', async () => {
+    const { repository } = fake([
+      row({ id: 'NTN_3', ruleKey: 'insurance.expiring' }),
+      row(),
+      row({ id: 'NTN_0' }),
+    ]);
+    const service = new NotificationApiService(repository, logger());
+    await expect(
+      asUser(() => service.list({ limit: 2, ruleKey: 'insurance.expiring' })),
+    ).rejects.toMatchObject(missing);
+  });
+
+  it('continues only within the requested active rule and state', async () => {
+    const filters = { ruleKey: 'insurance.expiring', state: 'UNREAD' } as const;
+    const first = row({ id: 'NTN_2', ruleKey: filters.ruleKey });
+    const last = row({ ruleKey: filters.ruleKey });
+    const { repository } = fake([first, last]);
+    const service = new NotificationApiService(repository, logger());
+    const page = await asUser(() => service.list({ ...filters, limit: 1 }));
+    const cursor = page.nextCursor!;
+    expect(page.items.map((item) => item.id)).toEqual([first.id]);
+    for (const mismatch of [
+      {},
+      { ...filters, ruleKey: 'inspection.expiring' },
+      { ruleKey: filters.ruleKey },
+    ]) {
+      await expect(
+        asUser(() => service.list({ ...mismatch, limit: 1, cursor })),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor' }],
+      });
+    }
+    expect(repository.listPage).toHaveBeenCalledTimes(1);
+    jest.mocked(repository.listPage).mockResolvedValueOnce({ rows: [last], hasMore: false });
+    const end = await asUser(() => service.list({ ...filters, limit: 2, cursor }));
+    expect(repository.listPage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ...filters,
+        cursor: { id: first.id, createdAtUtc: first.createdAtUtc },
+      }),
+    );
+    expect(end).toMatchObject({ items: [{ id: last.id }], nextCursor: null, hasMore: false });
+  });
+
   it('uses the injected provincial rules and accepts an owned row until expiry', async () => {
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts', 'insurance'] }),
@@ -337,7 +395,10 @@ describe('NotificationApiService', () => {
   it('passes a decoded cursor and the state filter through, and refuses a forged one as VALIDATION_FAILED', async () => {
     const { repository, calls } = fake([row()]);
     const service = new NotificationApiService(repository, logger());
-    const cursor = encodeCursor({ createdAtUtc: row().createdAtUtc, id: 'NTN_9' });
+    const cursor = encodeCursor(
+      { createdAtUtc: row().createdAtUtc, id: 'NTN_9' },
+      { state: 'UNREAD' },
+    );
 
     await asUser(() => service.list({ limit: 25, cursor, state: 'UNREAD' }));
     expect((calls.listPage![0] as [{ cursor: { id: string }; state: string }])[0]).toMatchObject({
