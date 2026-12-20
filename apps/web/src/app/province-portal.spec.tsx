@@ -89,7 +89,7 @@ const journey = (href: string): boolean =>
 async function portal(
   actor: WebSession,
   expected: readonly string[],
-  orderSearchRole?: 'BUYER' | 'SUPPLIER',
+  searchScope?: 'BUYER' | 'SUPPLIER' | 'RFQ',
 ): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -107,21 +107,28 @@ async function portal(
     Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
       journey,
     );
-  // Home shortcuts require no reads. Search loads the active role's first order page.
+  // Verify catalog reads separately from requests made when following a shortcut.
   const { callGateway } = await import('@/server/gateway');
   const gateway = jest.mocked(callGateway);
-  if (orderSearchRole) {
+  const searchPaths: string[] = [];
+  if (searchScope) {
     expect(gateway).not.toHaveBeenCalled();
-    gateway.mockResolvedValueOnce({
+    if (searchScope === 'RFQ') {
+      if (expected.includes(buyer)) searchPaths.push('/v1/rfqs?side=BUYER&limit=20');
+    } else {
+      const { ORDERS_PER_PAGE } = await import('@/server/orders');
+      searchPaths.push(`/v1/orders?role=${searchScope}&limit=${ORDERS_PER_PAGE}`);
+      if (expected.includes(offers)) searchPaths.push('/v1/offers');
+    }
+    searchPaths.forEach(() => gateway.mockResolvedValueOnce({
       data: { items: [], nextCursor: null },
-      correlationId: 'search-orders',
-    });
+      correlationId: 'search-catalog',
+    }));
   }
   const { entries } = await loadSearchCatalog(actor);
-  if (orderSearchRole) {
-    const { ORDERS_PER_PAGE } = await import('@/server/orders');
+  if (searchScope) {
     expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
-      .toEqual([[`/v1/orders?role=${orderSearchRole}&limit=${ORDERS_PER_PAGE}`, actor.organizationId]]);
+      .toEqual(searchPaths.map(path => [path, actor.organizationId]));
     gateway.mockClear();
   }
   const hrefs = entries.map(({ href }) => href).filter(journey);
@@ -196,7 +203,7 @@ it.each([
     modules: ['procurement', 'rfq'],
   });
   const actor = session(roles);
-  const { entries, home } = await portal(actor, [...grouped, link]);
+  const { entries, home } = await portal(actor, [...grouped, link], 'RFQ');
   const [entry] = searchEntries(entries, 'RFQ');
   const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
   if (!href) throw new Error('Missing RFQ navigation');
