@@ -4,7 +4,7 @@ import { assetIdSchema, ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
-import { fetchDossier, type AssetSummary } from '@/server/assets';
+import { fetchDossier, type AssetSummary, type ReadResult } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
 import {
   canRecordAssetCompliance,
@@ -66,7 +66,14 @@ import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-cont
 // Only carry a canonical SHA-256 anchor. It is a selection hint, never a gateway ID.
 const ANCHOR_DIGEST = /^[A-Za-z0-9_-]{43}$/;
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
-const RETRYABLE_POLICY_ERRORS = new Set([408, 429]);
+const RETRYABLE_READ_ERRORS = new Set([408, 429]);
+
+function retryableRead(result: ReadResult<unknown> | null | undefined): boolean {
+  return (
+    result?.kind === 'UNAVAILABLE' &&
+    (result.status >= 500 || RETRYABLE_READ_ERRORS.has(result.status))
+  );
+}
 
 function historyAnchor(value: unknown, prefix: 'claim-' | 'policy-'): string | undefined {
   if (typeof value !== 'string' || !value.startsWith(prefix)) return undefined;
@@ -225,13 +232,19 @@ export default async function AssetDossierPage({
 
   // The record forms: a role asset-service admits for both POSTs, on a machine
   // that is still a live record. UX as everywhere — the service decides again.
+  const canRecord = roles !== null && canRecordAssetCompliance(roles);
   const recordForms =
-    roles !== null &&
-    canRecordAssetCompliance(roles) &&
-    result.kind === 'OK' &&
-    result.data.asset.status !== 'DECOMMISSIONED';
+    canRecord && result.kind === 'OK' && result.data.asset.status !== 'DECOMMISSIONED';
 
-  const target = recordForms && policies ? insuranceComparisonTarget(page, policies) : undefined;
+  const scopedAsset = actingOrganizationId(session) && assetIdSchema.safeParse(id).success;
+  const canRetryPolicies = scopedAsset && result.kind === 'OK' && retryableRead(policies);
+  const canRetryDossier = scopedAsset && retryableRead(result);
+  // Carry only selection hints. A failed dossier never authorizes a quote or a form.
+  const selection =
+    policies && (recordForms || (canRetryDossier && canRecord))
+      ? insuranceComparisonTarget(page, policies)
+      : undefined;
+  const target = recordForms ? selection : undefined;
   const quoteLinks = target
     ? {
         context: pageContext(session),
@@ -242,13 +255,28 @@ export default async function AssetDossierPage({
     : undefined;
   const renewal = target?.renewal;
   const claimFocus = historyAnchor(query.claimFocus, 'claim-');
-  const canRetryPolicies =
-    result.kind === 'OK' &&
-    policies?.kind === 'UNAVAILABLE' &&
-    (policies.status >= 500 || RETRYABLE_POLICY_ERRORS.has(policies.status)) &&
-    actingOrganizationId(session) &&
-    assetIdSchema.safeParse(id).success;
+  const retrySelection = {
+    policyFocus: insuranceEnabled ? historyAnchor(query.policyFocus, 'policy-') : undefined,
+    renewalPolicyId: selection ? policyId.safeParse(query.renewalPolicyId).data : undefined,
+    expiredPolicyId: selection?.expiredPolicyId,
+    recompare:
+      selection?.requireSelection && typeof query.recompare === 'string'
+        ? query.recompare
+        : undefined,
+  };
   // A same-URL fragment link only scrolls. Change the query on every retry.
+  const dossierAnchor =
+    retrySelection.renewalPolicyId || retrySelection.recompare
+      ? '#insurance-quotes'
+      : retrySelection.policyFocus
+        ? '#policies'
+        : '';
+  const dossierRetryHref = canRetryDossier
+    ? pageHref(session, `/assets/${encodeURIComponent(id)}${dossierAnchor}`, {
+        ...retrySelection,
+        dossierRetry: query.dossierRetry === '1' ? '2' : '1',
+      })
+    : undefined;
   const claimRetryHref =
     canRetryPolicies && claimFocus
       ? pageHref(session, `/assets/${encodeURIComponent(id)}#${claimFocus}`, {
@@ -259,13 +287,7 @@ export default async function AssetDossierPage({
   const policyRetryHref =
     canRetryPolicies && !claimFocus
       ? pageHref(session, `/assets/${encodeURIComponent(id)}#policies`, {
-          policyFocus: historyAnchor(query.policyFocus, 'policy-'),
-          renewalPolicyId: target ? policyId.safeParse(query.renewalPolicyId).data : undefined,
-          expiredPolicyId: target?.expiredPolicyId,
-          recompare:
-            target?.requireSelection && typeof query.recompare === 'string'
-              ? query.recompare
-              : undefined,
+          ...retrySelection,
           policyRetry: query.policyRetry === '1' ? '2' : '1',
         })
       : undefined;
@@ -302,6 +324,7 @@ export default async function AssetDossierPage({
         context={pageContext(session)}
         result={result}
         assetId={id}
+        dossierRetryHref={dossierRetryHref}
         demoMode={demoMode}
         notice={readFlash(
           session,
