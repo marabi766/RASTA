@@ -492,6 +492,26 @@ describe('what is refused before a socket is opened', () => {
     },
   );
 
+  it('redacts malformed stored variables at the template reader boundary', async () => {
+    const read = templateReader({
+      client: {
+        notificationTemplateVersion: {
+          findUnique: async () => ({
+            subjectTemplate: 'private subject',
+            bodyTemplate: 'private body',
+            requiredVariables: [{ name: 'sensitive-name', format: 'private-value' }],
+          }),
+        },
+      },
+    } as unknown as PrismaService);
+    await expect(read(TEMPLATE.key, TEMPLATE.version, TEMPLATE.locale)).rejects.toMatchObject({
+      name: 'EmailRenderError',
+      reason: 'INVALID_VARIABLES',
+      detail: 'invalid variable definitions',
+      message: 'Template ' + TEMPLATE.key + ': INVALID_VARIABLES (invalid variable definitions)',
+    });
+  });
+
   it('rejects malformed stored variables permanently without trying another locale', async () => {
     const repo = fakeRepository();
     const mail = fakeMail({ outcome: 'SENT' });

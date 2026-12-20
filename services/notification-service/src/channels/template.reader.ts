@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { runUnscoped } from '@rasta/nest-common';
 import type { PrismaService } from '../prisma/prisma.service';
-import { VARIABLE_FORMATS, type EmailTemplate } from './email-render';
+import { EmailRenderError, VARIABLE_FORMATS, type EmailTemplate } from './email-render';
 
 /**
  * Reads one published template version back out of the database.
@@ -56,6 +56,12 @@ export function templateReader(prisma: PrismaService): TemplateReader {
         }),
     );
     if (!row) return null;
+    const variables = storedVariables.safeParse(row.requiredVariables);
+    if (!variables.success) {
+      // Only a positively identified malformed template is a permanent
+      // failure. Never surface the stored content or parser diagnostics.
+      throw new EmailRenderError(templateKey, 'INVALID_VARIABLES', 'invalid variable definitions');
+    }
 
     return {
       key: templateKey,
@@ -63,7 +69,7 @@ export function templateReader(prisma: PrismaService): TemplateReader {
       locale,
       subject: row.subjectTemplate,
       body: row.bodyTemplate,
-      variables: storedVariables.parse(row.requiredVariables),
+      variables: variables.data,
     };
   };
 }

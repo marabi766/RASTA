@@ -1,10 +1,12 @@
 import { ulid } from 'ulid';
+import { PrismaService } from '../src/prisma/prisma.service';
 import {
   asActor,
   cleanup,
   id as fixtureId,
   ITEST_ACTOR,
   newPrisma,
+  ownerDatabaseUrl,
   tenants,
   wire,
 } from './helpers';
@@ -698,9 +700,11 @@ it('counts every purchase grant but each member order once across cursor pages',
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
       const outsideRule = await createRule(member, 3);
       const rollback = new Error('rollback purchase detail fixture');
-      await expect(
+      // Preserve the full runtime-role pass. Only the independent rollback
+      // fixture that shadows settlement tables needs the database owner.
+      const exercise = (fixture: typeof prisma, withReversal: boolean) =>
         asActor(member, () =>
-          prisma.transaction(async (tx) => {
+          fixture.transaction(async (tx) => {
             const matchingOrder = order();
             const shortOrder = order();
             const incompleteOrder = order();
@@ -765,7 +769,7 @@ it('counts every purchase grant but each member order once across cursor pages',
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${nextRule}, 5, '2026-01')
             `;
-            const history = transactionHistory(prisma, tx);
+            const history = transactionHistory(fixture, tx);
             const before = await history.myRewards(1, undefined, triggerEvent);
             expect(before.balance?.totalPoints).toBe(77);
             const pending = before.outstandingPurchases?.find(
@@ -939,7 +943,7 @@ it('counts every purchase grant but each member order once across cursor pages',
             }
 
             // A newer legacy grant must not mask the reversal of the newest frozen grant.
-            await seedAppliedReversal(tx, org.a, org.c, pendingOrder);
+            if (withReversal) await seedAppliedReversal(tx, org.a, org.c, pendingOrder);
             await tx.reward.create({
               data: { ...extraGrant(pendingOrder), grantedAt: new Date(end.getTime() + 4000) },
             });
@@ -947,7 +951,7 @@ it('counts every purchase grant but each member order once across cursor pages',
               const expected = {
                 ...member,
                 grantId: above.id,
-                reversal: { status: 'APPLIED', hasPendingCase: false },
+                ...(withReversal ? { reversal: { status: 'APPLIED', hasPendingCase: false } } : {}),
               };
               expect(await history.lookupPurchase(input)).toEqual(expected);
               expect(await history.lookupPurchase(input)).toEqual(expected);
@@ -960,8 +964,14 @@ it('counts every purchase grant but each member order once across cursor pages',
             }
             throw rollback;
           }),
-        ),
-      ).rejects.toBe(rollback);
+        );
+      await expect(exercise(prisma, false)).rejects.toBe(rollback);
+      const fixture = new PrismaService(ownerDatabaseUrl());
+      try {
+        await expect(exercise(fixture, true)).rejects.toBe(rollback);
+      } finally {
+        await fixture.stop();
+      }
 
       // Six grantless orders and one partially rewarded order tie with the
       // completed order above. Mirror their keys under the same user in B.

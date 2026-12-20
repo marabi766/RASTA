@@ -22,6 +22,15 @@ export {
   assetIdSchema,
 } from './common/identifiers';
 export type { IdPrefix, OrganizationId, UserId, AssetId } from './common/identifiers';
+export {
+  insuranceIssuanceSignalSchema,
+  insuranceIssuanceScopeSchema,
+  insuranceIssuedEvidenceSchema,
+  insuranceIssuanceEvidenceSchema,
+  type InsuranceIssuanceEvidence,
+  type InsuranceIssuanceSignal,
+} from './common/insurance-issuance';
+export { ORGANIZATION_NAME_PATTERN, PERSON_NAME_PATTERN } from './common/directory-names';
 export { topUpReceiptMessage, topUpReceiptProof } from './common/top-up-receipt';
 export {
   insurancePolicyReceiptMessage,
