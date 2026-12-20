@@ -339,7 +339,7 @@ describeWithKafka('event flow over Kafka', () => {
   const levelRuleKey = 'reward.level-changed';
 
   it(
-    'delivers the first and next level privately once each across broker replays',
+    'delivers each level transition privately once across broker replays, even for equal labels',
     async () => {
       const organizationId = 'ORG_' + ulid();
       organizations.push(organizationId);
@@ -353,7 +353,15 @@ describeWithKafka('event flow over Kafka', () => {
       await optIntoRewards(organizationId, other, levelRuleKey);
       const first = rewardLevelChanged(organizationId, userId, null, 'private-first', 1);
       const next = rewardLevelChanged(organizationId, userId, 'private-first', 'private-next', 2);
-      for (const event of [first, next]) {
+      const sameName = rewardLevelChanged(
+        organizationId,
+        userId,
+        'private-next',
+        'private-next',
+        3,
+      );
+      const transitions = [first, next, sameName];
+      for (const event of transitions) {
         await publish(SOURCE_TOPICS.economic, event);
         await waitFor(
           'level intent',
@@ -367,12 +375,12 @@ describeWithKafka('event flow over Kafka', () => {
       }
 
       const rows = await rowsFor(w.prisma, organizationId);
-      expect(rows.intents).toHaveLength(2);
-      expect(rows.deliveries).toHaveLength(2);
-      expect(rows.inApp).toHaveLength(2);
-      expect(rows.resolutions).toHaveLength(2);
-      expect(rows.emailDeliveries).toHaveLength(2);
-      for (const event of [first, next]) {
+      expect(rows.intents).toHaveLength(transitions.length);
+      expect(rows.deliveries).toHaveLength(transitions.length);
+      expect(rows.inApp).toHaveLength(transitions.length);
+      expect(rows.resolutions).toHaveLength(transitions.length);
+      expect(rows.emailDeliveries).toHaveLength(transitions.length);
+      for (const event of transitions) {
         const intent = rows.intents.find((row) => row.sourceEventId === event.eventId);
         expect(intent?.contextData).toEqual({});
         const recipient = { userId, intentId: intent!.id };
@@ -387,8 +395,10 @@ describeWithKafka('event flow over Kafka', () => {
         );
         expect(rows.inApp).toContainEqual(expect.objectContaining(recipient));
       }
-      const page = await asUser(organizationId, userId, () => inbox.list({ limit: 3 }));
-      expect(page.items).toHaveLength(2);
+      const page = await asUser(organizationId, userId, () =>
+        inbox.list({ limit: transitions.length + 1 }),
+      );
+      expect(page.items).toHaveLength(transitions.length);
       for (const item of page.items) {
         expect(item).toMatchObject({
           ruleKey: levelRuleKey,
@@ -408,7 +418,7 @@ describeWithKafka('event flow over Kafka', () => {
         await expect(inbox.get(page.items[0]!.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
       });
     },
-    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+    6 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   it(
@@ -425,12 +435,12 @@ describeWithKafka('event flow over Kafka', () => {
       // A valid record on the same partition fences the preceding rejected records.
       for (const event of [
         rewardLevelChanged(organizationId, userId, null, ' ', 1),
-        rewardLevelChanged(organizationId, userId, 'level', 'level', 2),
+        rewardLevelChanged(organizationId, userId, ' ', 'level', 2),
         { ...rewardLevelChanged(organizationId, userId, null, 'level', 3), tenantId: foreign },
       ]) {
         await publish(SOURCE_TOPICS.economic, event);
       }
-      const valid = rewardLevelChanged(organizationId, userId, null, 'level', 4);
+      const valid = rewardLevelChanged(organizationId, userId, 'level', 'level', 4);
       await publish(SOURCE_TOPICS.economic, valid);
       await waitFor(
         'pending level intent',
