@@ -253,9 +253,15 @@ test('delayed payment recovers and repeated status checks verify one reconciled 
   const selection = new URL(paymentUrl);
   selection.searchParams.delete('paymentRefresh');
   portal.pinPayment('refunded');
-  for (let visit = 0; visit < 2; visit++) {
+  for (const action of ['refresh', 'refresh', 'reload']) {
     const mark = portal.paymentReads.length;
-    await refresh.click();
+    if (action === 'reload') {
+      const before = page.url();
+      await page.reload();
+      expect(page.url() === before).toBe(true);
+    } else {
+      await refresh.click();
+    }
     await expect(status.filter({ hasText: completed })).toBeVisible();
     const updated = new URL(page.url());
     updated.searchParams.delete('paymentRefresh');
@@ -299,6 +305,40 @@ test('delayed payment recovers and repeated status checks verify one reconciled 
   await expect(page.getByText('مجموع', { exact: true })).toHaveCount(0);
   assertNoPaymentEvidence(await page.content());
   expect(portal.writes).toHaveLength(2);
+});
+
+test('a refunded detail without journal proof reports the refund but cannot confirm it', async ({
+  page,
+  portal,
+}) => {
+  await portal.signIn('admin');
+  await page.goto(portal.origin + queue);
+  await openCase(page);
+  await retryRequeue(page, portal);
+
+  portal.pinPayment('refundedWithoutJournal');
+  await page.goto(portal.origin + '/wallet');
+  const mark = portal.paymentReads.length;
+  await page.getByRole('link', { name: `مشاهدهٔ پرداخت ${payment}`, exact: true }).click();
+  const reported = 'بازپرداخت در سامانه گزارش شده است';
+  await expect(page.getByRole('status').filter({ hasText: reported })).toBeVisible();
+  const row = page.getByRole('row').filter({ hasText: payment });
+  await expect(row.getByText(reported)).toBeVisible();
+  await expect(page.getByText(posted)).toBeVisible();
+  await expect(
+    page.getByText('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.'),
+  ).toBeVisible();
+  await expect(page.getByText(/زمان اعلام‌شده برای بازپرداخت/)).toBeVisible();
+  await expect(page.getByText('سند برگشت این پرداخت در دفتر کل ثبت شد.')).toHaveCount(0);
+  await expect(page.getByText(completed)).toHaveCount(0);
+  await expect(page.getByText(completionTime)).toHaveCount(0);
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath, creditPath]);
+  assertPrivate(page.url());
+  const html = await page.content();
+  assertPrivate(html);
+  expect(html.includes(creditId)).toBe(false);
+  expect(portal.writes).toHaveLength(2);
+  expect(portal.committed.size).toBe(1);
 });
 
 test('a denied transaction cannot substantiate the original wallet credit', async ({
