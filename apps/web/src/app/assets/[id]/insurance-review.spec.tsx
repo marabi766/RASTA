@@ -875,11 +875,27 @@ describe('coverage before confirmation', () => {
     expect(screen.queryByRole('list', overlaps)).toBeNull();
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', reviewSecond));
-    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(confirmation).toBeVisible();
+    expect(confirmation).toBeEnabled();
     expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
     expect(action).toHaveBeenCalledTimes(1);
     expect(reviewCall(0)[3].get(BASELINE_FIELD)).toBe(review.tokens.sampleB);
     expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+  }
+
+  function expectPeriods(policyNumber: string, recorded: string, clipped: string): void {
+    const list = within(screen.getByRole('list', overlaps));
+    const number = list.getByText(policyNumber);
+    expect(number).toBeVisible();
+    const row = within(number.closest('li')!);
+    const fullPeriod = row.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/);
+    const overlap = row.getByText(/^بازهٔ هم‌پوشانی از/);
+    expect(fullPeriod).toBeVisible();
+    expect(fullPeriod).toHaveTextContent(recorded);
+    expect(overlap).toBeVisible();
+    expect(overlap).toHaveTextContent(clipped);
   }
 
   describe('renewal', () => {
@@ -928,11 +944,9 @@ describe('coverage before confirmation', () => {
       const list = within(screen.getByRole('list', overlaps));
       expect(list.getAllByRole('listitem')).toHaveLength(1);
       expect(list.getByText(other.insurerName)).toBeVisible();
-      expect(list.getByText(other.policyNumber)).toBeVisible();
-      expect(list.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
+      expectPeriods(
+        other.policyNumber,
         `از ${formatJalaliDateTime(other.validFrom)} تا ${formatJalaliDateTime(other.validTo)} به وقت تهران`,
-      );
-      expect(list.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
         'از ۱۴۰۵/۱۰/۲۰ ۰۳:۳۰ تا ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
       );
       expect(list.queryByRole('link')).toBeNull();
@@ -1000,6 +1014,13 @@ describe('coverage before confirmation', () => {
       {
         ...policy,
         href: undefined,
+        policyNumber: 'test-later',
+        start: Date.parse(validTo),
+        end: Date.parse('2028-01-13T00:00:00Z'),
+      },
+      {
+        ...policy,
+        href: undefined,
         policyNumber: 'test-enclosing',
         end: Date.parse('2028-01-12T00:00:00Z'),
       },
@@ -1009,20 +1030,21 @@ describe('coverage before confirmation', () => {
     const view = render(page(policies));
     await reviewSecondOffer({ ...coverageWindow, validFrom });
     const list = within(screen.getByRole('list', overlaps));
-    expect(list.getAllByRole('listitem')).toHaveLength(2);
+    expect(list.getAllByRole('listitem')).toHaveLength(3);
     expect(list.queryByRole('link')).toBeNull();
-    const partial = within(list.getByText(policy.policyNumber).closest('li')!);
-    expect(partial.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
+    expectPeriods(
+      policy.policyNumber,
       'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
-    );
-    expect(partial.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
       'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ به وقت تهران',
     );
-    const enclosing = within(list.getByText('test-enclosing').closest('li')!);
-    expect(enclosing.getByText(/^دورهٔ ثبت‌شدهٔ بیمه‌نامه از/)).toHaveTextContent(
-      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۲ ۰۳:۳۰ به وقت تهران',
+    expectPeriods(
+      'test-later',
+      'از ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۳ ۰۳:۳۰ به وقت تهران',
+      'از ۱۴۰۵/۱۲/۲۰ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
     );
-    expect(enclosing.getByText(/^بازهٔ هم‌پوشانی از/)).toHaveTextContent(
+    expectPeriods(
+      'test-enclosing',
+      'از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ تا ۱۴۰۶/۱۰/۲۲ ۰۳:۳۰ به وقت تهران',
       'از ۱۴۰۵/۱۱/۲۲ ۰۱:۳۰ تا ۱۴۰۶/۱۰/۲۱ ۰۳:۳۰ به وقت تهران',
     );
     expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
