@@ -2,7 +2,7 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 
 import { Alert, Identifier, StatusBadge } from '@/ui';
-import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import { formatJalaliDateLong, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import {
   RETURN_ORDER_NOT_COMPLETED_NOTE,
   RETURN_REMAINING_UNKNOWN_NOTE,
@@ -12,6 +12,7 @@ import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import { readOrderReturnCredit } from '@/server/return-refund';
 import type { OrderReturnRequests } from '@/server/returns';
 
 import type { ReturnFormLine } from '@/app/returns/ReturnCommandForm';
@@ -55,7 +56,7 @@ export function OrderReturns(
 ): React.JSX.Element | Promise<React.JSX.Element> {
   const { requests } = props;
   if (requests?.kind === 'OK' && requests.data.items.length > 0) {
-    return orderWithLinks(props, requests.data.items);
+    return orderWithLinks(props, requests.data);
   }
   return (
     <OrderReturnsPanel {...props}>
@@ -89,16 +90,27 @@ function RequestsState({
 
 async function orderWithLinks(
   props: OrderReturnsProps,
-  items: OrderReturnRequests['items'],
+  requests: OrderReturnRequests,
 ): Promise<React.JSX.Element> {
   // The order panel receives no organization tag. Resolve it once for the whole list.
   const session = await currentSession();
   if (!session) redirect('/returns');
   const context = pageContext(session);
+  const credit = await readOrderReturnCredit(session, props.orderId, requests);
+  const items = new Map(requests.items.map((request) => [request.id, request]));
   return (
     <OrderReturnsPanel {...props}>
+      {credit !== null ? (
+        <Alert tone="info">
+          <p dir="rtl">
+            مجموع اعتبار بازگشت‌های این سفارش در کیف پول خریدار{' '}
+            <bdi>{formatMoney(credit, IRR)}</bdi> است. تسویه نمایشی است و هیچ انتقال بانکی واقعی
+            انجام نشده است.
+          </p>
+        </Alert>
+      ) : null}
       <ul aria-label="درخواست‌های بازگشت این سفارش" className="flex flex-col gap-2">
-        {items.map((request) => (
+        {Array.from(items.values(), (request) => (
           <li
             key={request.id}
             className="flex flex-wrap items-baseline justify-between gap-2 rounded-md border border-border p-3 text-sm"

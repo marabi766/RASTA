@@ -1,9 +1,15 @@
-import { RETURN_DISPOSITIONS } from '@/lib/return-fields';
+import { isDeepStrictEqual } from 'node:util';
+import { isReturnStatus, RETURN_DISPOSITIONS } from '@/lib/return-fields';
 import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
-import type { ReturnOrder } from './orders';
+import { fetchReturnOrder, type ReturnOrder } from './orders';
+import { moduleEnabled, provincePageEnabled } from './province';
 import {
+  assessShipments,
+  canReadReturns,
+  fetchReturnShipments,
   isShipmentOfRequest,
   returnCallerOf,
+  type OrderReturnRequests,
   type ReturnRequest,
   type ShipmentAssessment,
 } from './returns';
@@ -136,4 +142,112 @@ export async function readReturnRefund(
   return record.outcome.status === 'APPLIED'
     ? { ...record.outcome, receivedValueMinor: ceiling.toString() }
     : record.outcome;
+}
+
+// Bound the extra reads on an order page. Never present a prefix as the total.
+const MAX_RESOLVED_RETURNS = 20;
+const REFUND_BATCH_SIZE = 4;
+const SHIPMENT_PAGES_PER_RETURN = 1;
+
+/** Repeated pages may overlap. Conflicting versions cannot establish a single outcome. */
+function resolvedReturns(
+  requests: OrderReturnRequests,
+  orderId: string,
+  buyerId: string,
+): ReturnRequest[] | null {
+  const distinct = new Map<string, ReturnRequest>();
+  const shipments = new Set<string>();
+  const resolved: ReturnRequest[] = [];
+  for (const request of requests.items) {
+    if (
+      request.orderId !== orderId ||
+      request.buyerOrganizationId !== buyerId ||
+      request.supplierOrganizationId === buyerId ||
+      !isReturnStatus(request.status)
+    )
+      return null;
+    const previous = distinct.get(request.id);
+    if (previous) {
+      if (!isDeepStrictEqual(previous, request)) return null;
+      continue;
+    }
+    distinct.set(request.id, request);
+    if (request.returnShipmentId) {
+      if (shipments.has(request.returnShipmentId)) return null;
+      shipments.add(request.returnShipmentId);
+    }
+    if (request.status !== 'RESOLVED') continue;
+    if (!request.returnShipmentId || resolved.length >= MAX_RESOLVED_RETURNS) return null;
+    resolved.push(request);
+  }
+  return resolved;
+}
+
+/** Only verified APPLIED outcomes contribute. Any unknown outcome hides the entire sum. */
+export async function readOrderReturnCredit(
+  session: WebSession,
+  orderId: string,
+  requests: OrderReturnRequests,
+): Promise<string | null> {
+  if (!requests.complete || !requests.items.some((request) => request.status === 'RESOLVED'))
+    return null;
+  const caller = returnCallerOf(session);
+  if (
+    !caller.organizationId ||
+    !canReadReturns(caller.roles) ||
+    !rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES) ||
+    !moduleEnabled('parts') ||
+    !provincePageEnabled('/settlements')
+  )
+    return null;
+  const resolved = resolvedReturns(requests, orderId, caller.organizationId);
+  if (!resolved?.length) return null;
+
+  const result = await fetchReturnOrder(session, orderId);
+  if (result.kind !== 'OK') return null;
+  const order = result.data;
+  if (
+    order.status !== 'COMPLETED' ||
+    !order.completedAt ||
+    order.buyerOrganizationId !== caller.organizationId ||
+    !order.economicSettlementId ||
+    !order.economicTransactionId ||
+    requests.items.some(
+      (request) => request.supplierOrganizationId !== order.supplierOrganizationId,
+    )
+  )
+    return null;
+
+  // The per-return ceiling alone cannot detect two returns claiming the same sold units.
+  const remaining = new Map(order.lines.map((line) => [line.id, line.quantity]));
+  for (const request of resolved) {
+    for (const line of request.lines) {
+      const available = remaining.get(line.orderLineId);
+      if (available === undefined || line.quantity > available) return null;
+      remaining.set(line.orderLineId, available - line.quantity);
+    }
+  }
+
+  let total = 0n;
+  for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
+    const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
+    const refunds = await Promise.all(
+      batch.map(async (request) => {
+        const listed = await fetchReturnShipments(session, request.id, SHIPMENT_PAGES_PER_RETURN);
+        if (listed.kind !== 'OK' || listed.data.items.length !== 1) return null;
+        return readReturnRefund(
+          session,
+          request.id,
+          request,
+          order,
+          assessShipments(request, listed),
+        );
+      }),
+    );
+    for (const refund of refunds) {
+      if (!refund || refund.status === 'UNVERIFIED') return null;
+      if (refund.status === 'APPLIED') total += BigInt(refund.grossMinor);
+    }
+  }
+  return total > 0n && total <= BigInt(order.totalAmountMinor) ? total.toString() : null;
 }
