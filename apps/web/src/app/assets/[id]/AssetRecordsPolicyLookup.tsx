@@ -849,12 +849,17 @@ export function AssetRecordsPolicyLookup({
     () => false,
   );
   // A new portal target remounts the receipt and discards the buyer's manual limits.
-  // Reuse targets only while their policies remain ready for renewal.
+  // History can still show a saved receipt after the renewal window closes.
   const [receiptHosts, setReceiptHosts] = useState(() => new Map<string, HTMLElement>());
-  const readyIds = new Set(hydrated ? renewals?.ready.map(({ id }) => id) : []);
-  if (readyIds.size !== receiptHosts.size || [...readyIds].some((id) => !receiptHosts.has(id))) {
+  const receiptIds = new Set(
+    hydrated ? history.filter((row) => row.receipt).map(({ id }) => id) : [],
+  );
+  if (
+    receiptIds.size !== receiptHosts.size ||
+    [...receiptIds].some((id) => !receiptHosts.has(id))
+  ) {
     const hosts = new Map<string, HTMLElement>();
-    for (const id of readyIds) {
+    for (const id of receiptIds) {
       let host = receiptHosts.get(id);
       if (!host) {
         host = document.createElement('div');

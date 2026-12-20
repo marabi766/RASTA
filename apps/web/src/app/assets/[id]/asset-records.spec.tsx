@@ -4011,6 +4011,38 @@ describe('fixture comparison', () => {
       offer: bothAvailable.offers.sampleB,
     } as const;
 
+    it('shows a saved receipt in expired history without offering renewal or verification', async () => {
+      action.mockResolvedValueOnce(verified);
+      const expired = {
+        ...first,
+        status: 'EXPIRED',
+        renewalEligible: false,
+        renewalUnavailableReason: 'EXPIRED',
+      } as const;
+      const page = render(
+        <AssetRecords
+          {...home}
+          now={new Date(first.validTo)}
+          policies={ok([expired])}
+          quotes={{ ...outage, review }}
+        />,
+      );
+      expect(row(first).queryByRole('link', { name: /تمدید/ })).toBeNull();
+      expect(row(first).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      open(first);
+      expect(await row(first).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ ب')).toBeVisible();
+      expect(
+        row(first).getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+      ).toBeVisible();
+      expect(row(first).queryByRole('button', { name: /تأیید شبیه‌سازی|بررسی دوباره/ })).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(Array.from(action.mock.calls[0]?.[3].entries() ?? [])).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, 'opaque-a'],
+      ]);
+      expect(page.container.innerHTML).not.toContain('opaque-a');
+    });
+
     it('keeps one status lookup across views for the earlier expiry despite a shared number and lost reply', async () => {
       const earlier = {
         ...second,
