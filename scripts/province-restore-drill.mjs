@@ -18,7 +18,8 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
  * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
  * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
  * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} Drill
- * @typedef {{pin: string, profileDigest: string}} Binding
+ * @typedef {{pin: string, profileDigest: string, revision: string}} Binding
+ * @typedef {Record<string, string[][]>} Transactions
  */
 
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
@@ -34,6 +35,89 @@ const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
 const MARKERS_SQL = `SELECT json_build_array(current_database(),
   json_agg(json_build_array(organization_id, marker) ORDER BY organization_id COLLATE "C"))
 FROM public.province_restore_marker;`;
+
+const TENANTS = ['ORG-DRILL-A', 'ORG-DRILL-B'];
+const SNAPSHOT_FORMAT = 'province-postgres-v1';
+const MARKETPLACE = 'rasta_marketplace';
+const PROCUREMENT = 'rasta_procurement';
+const MARKETPLACE_SQL = `
+SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
+SET bytea_output = 'hex';
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public."order" t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.order_line t WHERE t.organization_id = tenant)
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+const PROCUREMENT_SQL = `
+SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
+SET bytea_output = 'hex';
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.demand_request t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.demand_aggregation t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.rfq t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.quotation t WHERE t.organization_id = tenant)
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+
+// The isolated source runner saves the second element of each result under
+// transactions[database] before export. Only digests leave PostgreSQL.
+// One non-null digest per table and tenant, in the order shown below.
+/** @type {ReadonlyMap<string, {columns: number, sql: string}>} */
+export const TRANSACTION_CHECKS = new Map([
+  [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
+  [PROCUREMENT, { columns: 4, sql: PROCUREMENT_SQL }],
+]);
+
+/**
+ * Trusted restore-manifest.json for a snapshot is compact JSON containing the
+ * original planner output as a string and a hash of the exact dump-manifest.json
+ * bytes. Require canonical serialization to reject shadowed keys at every depth.
+ * @param {string} raw @param {string} dumps @param {Binding} binding
+ * @returns {{restoreManifest: string, transactions: Transactions}}
+ */
+function snapshot(raw, dumps, binding) {
+  if (Buffer.byteLength(raw) > MAX_MANIFEST_BYTES || Buffer.byteLength(dumps) > MAX_MANIFEST_BYTES)
+    throw new Error();
+  const parsed = JSON.parse(raw);
+  const { restoreManifest, transactions } = parsed;
+  if (
+    raw.trim() !== JSON.stringify(parsed) ||
+    !isDeepStrictEqual(parsed, {
+      format: SNAPSHOT_FORMAT,
+      revision: binding.revision,
+      dumpManifestSha256: createHash('sha256').update(dumps).digest('hex'),
+      restoreManifest,
+      transactions,
+    }) ||
+    !/^[a-f0-9]{40}$/.test(binding.revision) ||
+    Object.keys(transactions).length !== TRANSACTION_CHECKS.size
+  )
+    throw new Error();
+  for (const [database, { columns }] of TRANSACTION_CHECKS) {
+    const rows = transactions[database];
+    if (
+      !Array.isArray(rows) ||
+      rows.length !== TENANTS.length ||
+      rows.some(
+        (row, i) =>
+          !Array.isArray(row) ||
+          row.length !== columns + 1 ||
+          row[0] !== TENANTS[i] ||
+          row.slice(1).some((value) => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)),
+      )
+    )
+      throw new Error();
+  }
+  return { restoreManifest, transactions };
+}
 
 /**
  * Preserve the raw input for the planner's duplicate-key and shape checks.
@@ -101,11 +185,27 @@ async function pinDump(directory, { database, bytes, sha256 }) {
  * Only synthetic custom-format archives with public.province_restore_marker
  * (organization_id text, marker text) belong here. The expected marker for
  * each of the two fixture tenants is "<database>/<organization_id>".
+ * Versioned snapshots append "/<full git revision>" to both markers.
  * @param {Bundle} bundle
  * @param {Drill} drill
- * @returns {Promise<{databases: string[]}>}
+ * @returns {Promise<{databases: string[]} & Partial<Awaited<ReturnType<typeof import('./province-rollback-drill.mjs').rollbackProvinceDrill>>>>}
  */
 export async function restoreProvinceDrill(bundle, drill) {
+  let versioned;
+  try {
+    if (Buffer.byteLength(bundle.restoreManifest) > MAX_MANIFEST_BYTES) throw new Error();
+    versioned = Object.hasOwn(JSON.parse(bundle.restoreManifest), 'format');
+  } catch {
+    throw new Error('Province restore drill failed during preflight.');
+  }
+  if (versioned) {
+    const { rollbackProvinceDrill } = await import('./province-rollback-drill.mjs');
+    const report = await rollbackProvinceDrill(undefined, 'misrouted', {
+      restore: (binding) => restoreProvinceFixtures(bundle, drill, binding),
+    });
+    if (!report.recovery) throw new Error('Missing recovery evidence.');
+    return { databases: report.recovery.databases, ...report };
+  }
   const { databases } = await restoreProvinceFixtures(bundle, drill);
   return { databases };
 }
@@ -132,6 +232,8 @@ export async function restoreProvinceFixtures(
       typeof directory !== 'string'
     )
       throw new Error();
+    const source = binding && snapshot(restoreManifest, dumpManifest, binding);
+    if (source) restoreManifest = source.restoreManifest;
     const targets = await verify(
       profile,
       ['--check-restore-manifest'],
@@ -148,6 +250,9 @@ export async function restoreProvinceFixtures(
     if (
       binding !== undefined &&
       (typeof startFresh !== 'function' ||
+        ![...TRANSACTION_CHECKS.keys()].every((db) =>
+          targets.some((target) => target.database === db),
+        ) ||
         !/^[a-f0-9]{64}$/.test(binding.pin) ||
         JSON.parse(restoreManifest).profileDigest !== binding.profileDigest ||
         JSON.parse(dumpManifest).profileDigest !== binding.profileDigest)
@@ -164,8 +269,8 @@ export async function restoreProvinceFixtures(
     }
 
     const destination = ['exec', '-i', project + '-restored'];
-    /** @param {string} database @param {string} input @returns {Promise<unknown>} */
-    const query = async (database, input) =>
+    /** @param {string} input @param {string} database @returns {Promise<unknown>} */
+    const query = async (input, database) =>
       JSON.parse(
         await run(
           'docker',
@@ -189,7 +294,7 @@ export async function restoreProvinceFixtures(
     if (startFresh) {
       phase = 'destination setup';
       await startFresh();
-      if (!isDeepStrictEqual(await query('postgres', DATABASES_SQL), [])) throw new Error();
+      if (!isDeepStrictEqual(await query(DATABASES_SQL, 'postgres'), [])) throw new Error();
       for (const { database } of targets) {
         // createdb takes a positional name and fails if it already exists.
         // Never drop or reuse a previous destination, even an empty one.
@@ -213,18 +318,31 @@ export async function restoreProvinceFixtures(
     const checkInventory = async () =>
       matchRestoreTargets(
         targets.map(({ service }) => service),
-        await query('postgres', DATABASES_SQL),
+        await query(DATABASES_SQL, 'postgres'),
       );
     await checkInventory();
     for (const { database } of targets) {
-      if (!isDeepStrictEqual(await query(database, EMPTY_SQL), [database, true])) throw new Error();
+      if (!isDeepStrictEqual(await query(EMPTY_SQL, database), [database, true])) throw new Error();
     }
 
     /** @param {string} database @returns {Promise<unknown>} */
     async function readMarkers(database) {
-      const actual = await query(database, MARKERS_SQL);
-      const expected = ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [id, database + '/' + id]);
+      const actual = await query(MARKERS_SQL, database);
+      const expected = TENANTS.map((id) => [
+        id,
+        database + '/' + id + (binding ? '/' + binding.revision : ''),
+      ]);
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
+      if (source && TRANSACTION_CHECKS.has(database)) {
+        phase = 'transaction check';
+        const records = await query(
+          database === MARKETPLACE ? MARKETPLACE_SQL : PROCUREMENT_SQL,
+          database,
+        );
+        if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
+          throw new Error();
+        return [actual, records];
+      }
       return actual;
     }
 

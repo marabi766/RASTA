@@ -16,13 +16,52 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
-import { restoreProvinceDrill } from './province-restore-drill.mjs';
+import {
+  restoreProvinceDrill,
+  restoreProvinceFixtures,
+  TRANSACTION_CHECKS,
+} from './province-restore-drill.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
+
+test('snapshot queries fingerprint each transaction table separately for both fixture tenants', () => {
+  const tables = new Map([
+    ['rasta_marketplace', ['"order"', 'order_line']],
+    ['rasta_procurement', ['demand_request', 'demand_aggregation', 'rfq', 'quotation']],
+  ]);
+  assert.deepEqual([...TRANSACTION_CHECKS.keys()], [...tables.keys()]);
+  for (const [database, { sql, columns }] of TRANSACTION_CHECKS) {
+    assert.match(sql, /VALUES \('ORG-DRILL-A'\), \('ORG-DRILL-B'\)/);
+    const scoped = [...sql.matchAll(/FROM public\.(\S+) t WHERE t\.organization_id = tenant/g)];
+    assert.deepEqual(
+      scoped.map((match) => match[1]),
+      tables.get(database),
+    );
+    assert.equal(columns, scoped.length);
+    assert.equal(
+      sql.match(/jsonb_agg\(to_jsonb\(t\) ORDER BY t\.id COLLATE "C"\)/g)?.length,
+      columns,
+    );
+  }
+});
 
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const transactions = Object.fromEntries(
+  [...TRANSACTION_CHECKS].map(([database, { columns }]) => [
+    database,
+    ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [
+      id,
+      ...Array.from({ length: columns }, (_, i) =>
+        createHash('sha256')
+          .update(JSON.stringify([database, id, i]))
+          .digest('hex'),
+      ),
+    ]),
+  ]),
+);
 const databases = [
   'asset',
   'audit',
@@ -52,7 +91,7 @@ function manifest(source, ...args) {
 }
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'swap' | 'extra' | 'missing'} [markers] */
-function fixture(t, markers = 'clean', source = profile) {
+function fixture(t, markers = 'clean', source = profile, versioned = false) {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, 'archives');
@@ -67,7 +106,9 @@ function fixture(t, markers = 'clean', source = profile) {
       if (markers === 'extra') rows.push(['ORG-DRILL-C', db + '/ORG-DRILL-C']);
       if (markers === 'missing') rows.pop();
     }
-    writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(rows)));
+    if (versioned) for (const row of rows) row[1] += '/' + revision;
+    const data = versioned ? { rows, records: transactions[db] } : rows;
+    writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(data)));
   }
   const bundle = {
     profile: source,
@@ -75,6 +116,14 @@ function fixture(t, markers = 'clean', source = profile) {
     restoreManifest: manifest(source, '--create-restore-manifest'),
     dumpManifest: manifest(source, '--create-dump-manifest', directory),
   };
+  if (versioned)
+    bundle.restoreManifest = JSON.stringify({
+      format: 'province-postgres-v1',
+      revision,
+      dumpManifestSha256: createHash('sha256').update(bundle.dumpManifest).digest('hex'),
+      restoreManifest: bundle.restoreManifest,
+      transactions,
+    });
 
   // Only an offline gzip fixture transport runs. The real drill runner pipes
   // binary stdin to a local Node child, then readback inspects its output file.
@@ -133,9 +182,14 @@ function fixture(t, markers = 'clean', source = profile) {
     assert.ok(databases.includes(database));
     const file = join(root, database);
     if (input.includes('pg_catalog.pg_class')) return JSON.stringify([database, !existsSync(file)]);
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    if (input.includes('jsonb_agg')) {
+      assert.equal(input, TRANSACTION_CHECKS.get(database)?.sql);
+      return JSON.stringify([database, data.records]);
+    }
     assert.match(input, markerReadback);
     state.readbacks.push(database);
-    return JSON.stringify([database, JSON.parse(readFileSync(file, 'utf8'))]);
+    return JSON.stringify([database, versioned ? data.rows : data]);
   };
   return { bundle, drill: { project, run }, state, root };
 }
@@ -143,21 +197,28 @@ function fixture(t, markers = 'clean', source = profile) {
 /** @param {ReturnType<typeof fixture>} source */
 function disposable({ bundle, drill, state }) {
   return {
-    bundle,
-    drill: {
-      ...drill,
-      async startFresh() {
-        assert.equal(state.calls, 0);
-        state.inventory = [];
-      },
-    },
+    /** @param {import('./province-restore-drill.mjs').Binding} binding */
+    restore: (binding) =>
+      restoreProvinceFixtures(
+        bundle,
+        {
+          ...drill,
+          async startFresh() {
+            assert.equal(state.calls, 0);
+            state.inventory = [];
+          },
+        },
+        binding,
+      ),
   };
 }
 
 test('misrouted upgrade recovers the pinned build with all restored markers and routes', async (t) => {
-  const source = fixture(t);
+  const source = fixture(t, 'clean', profile, true);
   const { state, bundle, root } = source;
-  const profileDigest = JSON.parse(bundle.restoreManifest).profileDigest;
+  const profileDigest = JSON.parse(
+    JSON.parse(bundle.restoreManifest).restoreManifest,
+  ).profileDigest;
   /** @type {string[]} */
   const slots = [];
   let pin = '';
@@ -167,9 +228,13 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
       slots.push(active.slot);
       if (!pin) pin = active.pin;
       if (active.slot === 'previous') assert.equal(active.pin, pin);
-      const rows = databases.map((db) => [db, JSON.parse(readFileSync(join(root, db), 'utf8'))]);
+      const rows = databases.map((db) => {
+        const data = JSON.parse(readFileSync(join(root, db), 'utf8'));
+        const markers = [db, data.rows];
+        return data.records ? [markers, [db, data.records]] : markers;
+      });
       const digest = createHash('sha256')
-        .update(JSON.stringify([{ pin, profileDigest }, rows]))
+        .update(JSON.stringify([{ pin, profileDigest, revision }, rows]))
         .digest();
       assert.deepEqual(readFileSync(join(dir, 'tenants.json')), digest);
     },
@@ -179,7 +244,7 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
   assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
   assert.deepEqual(state.restores, databases);
   assert.deepEqual(state.readbacks, [...databases, ...databases]);
-  assert.deepEqual(report.recovery, { pin, profileDigest, databases });
+  assert.deepEqual(report.recovery, { pin, profileDigest, revision, databases });
   assert.equal(report.restored, 'previous');
   assert.equal(report.failedRoute, '/v1/rewards/me');
   assert.deepEqual(report.enabled, [
@@ -192,8 +257,63 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
   assert.doesNotMatch(JSON.stringify(report), /ORG-DRILL-|آزمایش/);
 });
 
+test('snapshot rejects cross-revision, cross-archive and incomplete source evidence before startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', profile, true);
+  const raw = bundle.restoreManifest;
+  const trusted = JSON.parse(raw);
+  const binding = {
+    revision,
+    pin: 'a'.repeat(64),
+    profileDigest: JSON.parse(trusted.restoreManifest).profileDigest,
+  };
+  let started = false;
+  for (const restoreManifest of [
+    raw.replace(revision, '0'.repeat(40)),
+    raw.replace(trusted.dumpManifestSha256, '0'.repeat(64)),
+    raw.replace('{', '{"revision":"duplicate",'),
+    raw.replace(JSON.stringify(transactions.rasta_procurement[1][2]), 'null'),
+  ]) {
+    await assert.rejects(
+      restoreProvinceFixtures(
+        { ...bundle, restoreManifest },
+        {
+          ...drill,
+          async startFresh() {
+            started = true;
+          },
+        },
+        binding,
+      ),
+      { message: 'Province restore drill failed during preflight.' },
+    );
+  }
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
+
+test('source mismatch in grouped demands fails before the first selection', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  source.bundle.restoreManifest = source.bundle.restoreManifest.replace(
+    transactions.rasta_procurement[0][2],
+    '0'.repeat(64),
+  );
+  let selected = false;
+  await assert.rejects(
+    rollbackProvinceDrill(
+      () => {
+        selected = true;
+      },
+      'misrouted',
+      disposable(source),
+    ),
+    { message: 'Province rollback drill failed during restore.' },
+  );
+  assert.equal(selected, false);
+  assert.equal(source.state.readbacks.at(-1), 'rasta_procurement');
+});
+
 test('valid manifests for a different province cannot start the disposable destination', async (t) => {
-  const source = fixture(t, 'clean', JSON.stringify({ provinceId: 'نمونه', modules }));
+  const source = fixture(t, 'clean', JSON.stringify({ provinceId: 'نمونه', modules }), true);
   await assert.rejects(rollbackProvinceDrill(undefined, '503', disposable(source)), {
     message: 'Province rollback drill failed during restore.',
   });
@@ -202,7 +322,7 @@ test('valid manifests for a different province cannot start the disposable desti
 });
 
 test('a valid archive missing one tenant blocks even baseline selection', async (t) => {
-  const source = fixture(t, 'missing');
+  const source = fixture(t, 'missing', profile, true);
   let selected = false;
   await assert.rejects(
     rollbackProvinceDrill(
@@ -218,9 +338,15 @@ test('a valid archive missing one tenant blocks even baseline selection', async 
   assert.equal(selected, false);
 });
 
-for (const fault of ['changed build', 'lost marker', 'unhealthy RFQ route']) {
+for (const fault of [
+  'changed build',
+  'lost marker',
+  'lost order',
+  'swapped quotes',
+  'unhealthy RFQ route',
+]) {
   test(`recovery rejects ${fault} on the previous version`, async (t) => {
-    const source = fixture(t);
+    const source = fixture(t, 'clean', profile, true);
     let selections = 0;
     let directory = '';
     const result = rollbackProvinceDrill(
@@ -229,15 +355,25 @@ for (const fault of ['changed build', 'lost marker', 'unhealthy RFQ route']) {
         selections++;
         if (fault === 'changed build' && selections === 2)
           writeFileSync(join(dir, 'previous/runtime/api-gateway/dist/main.js'), 'changed');
-        if (fault === 'lost marker' && selections === 3) {
-          const file = join(source.root, last);
-          writeFileSync(file, JSON.stringify(JSON.parse(readFileSync(file, 'utf8')).slice(0, 1)));
+        if (selections === 3 && fault !== 'unhealthy RFQ route') {
+          const file = join(
+            source.root,
+            fault === 'lost order' ? 'rasta_marketplace' : 'rasta_procurement',
+          );
+          const data = JSON.parse(readFileSync(file, 'utf8'));
+          if (fault === 'lost marker') data.rows.pop();
+          if (fault === 'lost order') data.records[0][1] = null;
+          if (fault === 'swapped quotes')
+            [data.records[0][4], data.records[1][4]] = [data.records[1][4], data.records[0][4]];
+          writeFileSync(file, JSON.stringify(data));
         }
       },
       '503',
       { ...disposable(source), unhealthyRestoredRoute: fault === 'unhealthy RFQ route' },
     );
-    const phase = fault === 'lost marker' ? 'recovery verification' : 'rollback';
+    const phase = ['changed build', 'unhealthy RFQ route'].includes(fault)
+      ? 'rollback'
+      : 'recovery verification';
     await assert.rejects(result, { message: `Province rollback drill failed during ${phase}.` });
     assert.equal(selections, fault === 'changed build' ? 2 : 3);
     assert.equal(existsSync(directory), false);
@@ -386,9 +522,13 @@ if (args[0] === 'compose') {
       assert.equal(db, 'postgres');
       result = fs.readdirSync('db');
     } else if (input.includes('pg_class')) result = [db, fs.statSync(path).size === 0];
-    else {
+    else if (input.includes('jsonb_agg')) {
+      trace('transactions ' + db);
+      result = [db, read(path).records];
+    } else {
       assert.match(input.toString('utf8'), ${markerReadback});
-      const rows = read(path);
+      const data = read(path);
+      const rows = data.rows ?? data;
       for (const [, value] of rows) trace('marker ' + value);
       result = [db, rows];
     }
@@ -403,8 +543,8 @@ if (args[0] === 'compose') {
 `;
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'extra'} [markers] */
-function guardedFixture(t, markers = 'clean') {
-  const { root, bundle } = fixture(t, markers);
+function guardedFixture(t, markers = 'clean', versioned = false) {
+  const { root, bundle } = fixture(t, markers, profile, versioned);
   const trusted = join(root, 'trusted');
   mkdirSync(trusted, { mode: 0o700 });
   mkdirSync(join(root, 'db'));
@@ -450,6 +590,8 @@ function guardedFixture(t, markers = 'clean') {
     assert.ifError(result.error);
     const raw = readFileSync(reportPath, 'utf8');
     assert.doesNotMatch(raw + result.stdout + result.stderr, /ORG-DRILL-|private synthetic|آزمایش/);
+    for (const [, ...hashes] of Object.values(transactions).flat())
+      for (const hash of hashes) assert.ok(!(raw + result.stdout + result.stderr).includes(hash));
     const report = JSON.parse(raw);
     const leftover = existsSync(join(root, 'leftover'));
     assert.equal(report.cleanup.passed, !leftover, result.stderr);
@@ -482,6 +624,41 @@ const restoredDatabase = (db) => [
   'marker ' + db + '/ORG-DRILL-B',
 ];
 const restored = databases.flatMap(restoredDatabase);
+
+test('guarded snapshot CLI verifies both transaction owners and tenants again after route rollback', (t) => {
+  const { execute } = guardedFixture(t, 'clean', true);
+  const { report, operations, status, stderr } = execute();
+  assert.equal(status, 0, stderr);
+  assert.equal(report.passed, true);
+  assert.equal(report.province.recovery.revision, revision);
+  assert.deepEqual(report.province.databases, databases);
+  assert.equal(report.province.restored, 'previous');
+  assert.equal(report.province.failedRoute, '/v1/rewards/me');
+  assert.equal(report.province.enabled.length, 5);
+  const owners = ['transactions rasta_marketplace', 'transactions rasta_procurement'];
+  assert.deepEqual(
+    operations.filter((op) => op.startsWith('transactions ')),
+    [...owners, ...owners],
+  );
+  const checks = restored.filter((op) => op.startsWith('marker ')).map((op) => op + '/' + revision);
+  assert.deepEqual(
+    operations.filter((op) => op.startsWith('marker ')),
+    [...checks, ...checks],
+  );
+});
+
+test('guarded snapshot CLI refuses a different bundle revision before destination setup', (t) => {
+  const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
+  writeFileSync(
+    join(trusted, 'restore-manifest.json'),
+    bundle.restoreManifest.replace(revision, '0'.repeat(40)),
+  );
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.deepEqual(operations, []);
+});
 
 test('guarded provincial CLI journals only selected restores and verifies both tenants per database', (t) => {
   const { execute } = guardedFixture(t);

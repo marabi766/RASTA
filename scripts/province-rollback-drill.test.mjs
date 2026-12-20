@@ -8,7 +8,7 @@ import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
 const ENTRY = 'previous/runtime/api-gateway/dist/main.js';
 
-/** @param {string} root @returns {{slot: string, profile: string, pin: string}} */
+/** @param {string} root @returns {{slot: string, profile: string, pin: string, revision: string}} */
 function selection(root) {
   return JSON.parse(readFileSync(join(root, 'active.json'), 'utf8'));
 }
@@ -45,7 +45,11 @@ for (const scenario of /** @type {const} */ (['good', 'misrouted', '503'])) {
     const [before, upgrade, restored] = states;
     assert.deepEqual(JSON.parse(before.active.profile).modules, PREVIOUS);
     assert.deepEqual(JSON.parse(upgrade.active.profile).modules, [...PREVIOUS, 'rewards']);
-    for (const { active } of states) assert.match(active.pin, /^[a-f0-9]{64}$/);
+    for (const { active } of states) {
+      assert.match(active.pin, /^[a-f0-9]{64}$/);
+      assert.match(active.revision, /^[a-f0-9]{40}$/);
+      assert.equal(active.revision, before.active.revision);
+    }
     assert.notEqual(before.active.pin, upgrade.active.pin);
     assert.equal(upgrade.entry, before.entry);
     assert.deepEqual(upgrade.data, before.data);
@@ -88,7 +92,12 @@ test('an unexpected candidate selection error still restores the original and fa
   assert.deepEqual(switches, ['previous', 'candidate', 'previous']);
 });
 
-for (const file of [ENTRY, 'previous/runtime/api-gateway/selection.json', 'tenants.json']) {
+for (const file of [
+  ENTRY,
+  'previous/runtime/api-gateway/dist/revision.txt',
+  'previous/runtime/api-gateway/selection.json',
+  'tenants.json',
+]) {
   test(`rejects corruption of ${file} during upgrade without disclosing contents`, async () => {
     let directory = '';
     /** @type {string[]} */
