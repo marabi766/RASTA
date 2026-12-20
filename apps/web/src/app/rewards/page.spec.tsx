@@ -849,7 +849,7 @@ describe('exact purchase lookup', () => {
     answer({ ...owner, totalPoints: balance.totalPoints, grossPoints: 48, grants });
     const page = await render(Object.fromEntries(url.searchParams));
     expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
-      rewardsUrl + '/purchase?grantId=' + rewardId(101),
+      rewardsUrl + '/purchase?grantId=' + rewardId(101) + '&includeReservedPoints=true',
     );
     expect(page).toContain('dir="rtl"');
     expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
@@ -1726,7 +1726,7 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     ).not.toContain('private-');
     const page = await render({ ctx, ...query, detail });
     expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
-      rewardsUrl + '/purchase?grantId=' + id,
+      rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true',
     );
     expect(page).toContain(link(query));
     expect(page).toContain('بازگشت به سابقهٔ خریدها');
@@ -2101,7 +2101,63 @@ it('distinguishes a clipped match, a points mismatch and missing detail within m
   expect(page).toMatch(/۵ امتیاز.*امتیاز ثبت‌شده با مقدار رزروشده برابر است/);
   expect(page).toMatch(/۳ امتیاز.*امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد/);
   expect(page).toMatch(/۱٬۲۰۰ امتیاز.*تطبیق امتیاز با مقدار رزروشده نامشخص است/);
+  expect(page).not.toContain('اختلاف با رزرو');
   expectNotDisclosed(page, ['private-', 'IRR', id, rewardId(1), rewardId(2), 'grants=unmatched']);
+});
+
+it('shows posted minus frozen points only for verified grants in the current membership', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:DRIVER'],
+  });
+  jest.mocked(currentSession).mockResolvedValue(session);
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, points, grantedAt, matchesEvaluation: true };
+  answer({
+    ...owner,
+    totalPoints: 1234,
+    grossPoints: 1211,
+    outstandingRuleCount: 0,
+    grants: [
+      { ...row, id: rewardId(1), points: 5, matchesReservationPoints: true, reservedPoints: 5 },
+      { ...row, id: rewardId(2), points: 3, matchesReservationPoints: false, reservedPoints: 2 },
+      { ...row, id: rewardId(3), points: 3, matchesReservationPoints: false, reservedPoints: 1005 },
+      row,
+    ],
+  });
+  const page = await render({ ...query, detail });
+  expect(page).toContain('>۱٬۲۳۴</dd>');
+  expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۱۱ امتیاز/);
+  const comparisons = page
+    .match(/<dl\b[^>]*>.*?<\/dl>/g)
+    ?.filter((list) => list.includes('اختلاف با رزرو'));
+  expect(comparisons).toHaveLength(3);
+  expect(comparisons?.[0]).toMatch(
+    /ثبت‌شده<.*۵ امتیاز.*امتیاز رزروشده<.*<dd>۵<\/dd>.*<bdi dir="ltr">۰<\/bdi>/,
+  );
+  expect(comparisons?.[1]).toMatch(/۳ امتیاز.*<dd>۲<\/dd>.*<bdi dir="ltr">\+۱<\/bdi>/);
+  expect(comparisons?.[2]).toMatch(/۳ امتیاز.*<dd>۱٬۰۰۵<\/dd>.*<bdi dir="ltr">−۱٬۰۰۲<\/bdi>/);
+  expect(page).toMatch(/۱٬۲۰۰ امتیاز.*تطبیق امتیاز با مقدار رزروشده نامشخص است/);
+  expectNotDisclosed(page, [
+    'private-',
+    'IRR',
+    balance.lifetimeCreditMinor,
+    id,
+    rewardId(1),
+    rewardId(2),
+    rewardId(3),
+    'includeReservedPoints',
+  ]);
+  const switched = { ...session, organizationId: 'ORG-B' };
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  gateway.mockClear();
+  const replay = await render({ ...query, ctx: pageContext(switched), detail });
+  expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
+  expectNotDisclosed(replay, [detail, 'اختلاف با رزرو', '۱٬۰۰۵', '۱٬۲۱۱', '۱٬۲۳۴']);
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
 });
 
 it('rejects invalid purchase links, mismatched owners, missing anchors and inexact totals', async () => {
@@ -2129,6 +2185,12 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
   expect(gateway).not.toHaveBeenCalled();
   const { id, triggerEvent, points, grantedAt } = purchaseGrant;
   const row = { ...owner, id, triggerEvent, points, grantedAt };
+  const verified = {
+    ...row,
+    matchesEvaluation: true,
+    matchesReservationPoints: true,
+    reservedPoints: points,
+  };
   for (const change of [
     { userId: 'USR-B' },
     { grants: [{ ...row, organizationId: 'ORG-B' }] },
@@ -2151,6 +2213,15 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     { grants: [{ ...row, matchesEvaluation: true, matchesReservationPoints: 'false' }] },
     { grants: [{ ...row, matchesEvaluation: true, matchesReservationPoints: null }] },
     { grants: [{ ...row, matchesEvaluation: true, reservedPoints: 1200 }] },
+    { grants: [{ ...verified, matchesReservationPoints: false }] },
+    { grants: [{ ...verified, reservedPoints: points + 1 }] },
+    { grants: [{ ...verified, matchesEvaluation: false }] },
+    { grants: [{ ...verified, organizationId: 'ORG-B' }] },
+    { grants: [{ ...verified, ruleId: 'private-rule' }] },
+    { grants: [{ ...verified, sourceReference: purchaseGrant.sourceReference }] },
+    ...[0, 1.5, 1_000_001, '1200', null].map((reservedPoints) => ({
+      grants: [{ ...verified, matchesReservationPoints: false, reservedPoints }],
+    })),
     { grants: [{ ...row, matchesEvaluation: true }], outstandingRuleCount: undefined },
     { grants: [{ ...row, matchesEvaluation: false }], outstandingRuleCount: 0 },
     {
