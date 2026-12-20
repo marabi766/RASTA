@@ -62,6 +62,7 @@ const preview = {
 const choiceProps = { samples, newSale: { window: coverageWindow, offers: preview.offers } };
 const receiptComparison = { name: /مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ/ };
 const proposedPeriods = { name: /دوره‌های پیشنهادی/ };
+const savedComparison = { name: 'مقایسهٔ دو رسید شبیه‌سازی' };
 const renewalComparison = { name: 'مقایسهٔ رسید شبیه‌سازی با بیمه‌نامهٔ فعلی' };
 const premiumLabel = 'سقف حق بیمه (ریال)';
 const deductibleLabel = 'سقف فرانشیز (ریال)';
@@ -1021,6 +1022,36 @@ describe('saved renewal simulation against its source policy', () => {
     );
   };
 
+  it('compares only renewals of the selected policy through status fields', async () => {
+    sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
+    sessionStorage.setItem('rasta:insurance:other:receipt', 'unrelated');
+    action.mockResolvedValue(receipt);
+    render(page(source.validTo, null, true));
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: /نمایش رسید شبیه‌سازی تمدید شمارهٔ ۲ برای بیمه‌نامهٔ test-source/,
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'مقایسه با رسید شمارهٔ ۱ برای بیمه‌نامهٔ test-source',
+      }),
+    );
+    expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+    expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(3);
+    for (const [index, ref] of ['second', 'second', 'first'].entries()) {
+      const [asset, policy, previous, form] = reviewCall(index);
+      expect([asset, policy, previous, ...form.entries()]).toEqual([
+        review.assetId,
+        source.id,
+        { kind: 'IDLE' },
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, ref],
+      ]);
+    }
+  });
+
   it.each([
     ['2027-01-11T00:00:00.000Z', '9223372036854775807', true, '۱ ریال کمتر', 'هم‌زمان'],
     ['2027-01-10T23:30:00Z', '9223372036854775805', false, '۱ ریال بیشتر', /وقفه.*۳۰ دقیقه/],
@@ -1182,7 +1213,9 @@ describe('saved new-sale simulation in policy history', () => {
     view.rerender(page({ ...outage, review: other }, 'org-a', other.assetId));
     csrf.mockReturnValueOnce({ ok: true });
     check.mockResolvedValueOnce(undefined);
-    fireEvent.click(history().getByRole('button', show));
+    await act(async () => {
+      fireEvent.click(history().getByRole('button', show));
+    });
     expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
     expect(check).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -1195,6 +1228,161 @@ describe('saved new-sale simulation in policy history', () => {
     expect({ ...sessionStorage }).toEqual(stored);
   });
 
+  const olderReceipt = {
+    ...receipt,
+    sample: 'sampleA',
+    window: earlierWindow,
+    offer: { ...offer, premiumMinor: '9223372036854775807' },
+  } as const;
+  const twoReferences = JSON.stringify([reference, 'older-reference']);
+  async function compareSaved(): Promise<void> {
+    fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۱' }));
+    expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(history().getAllByRole('button', { name: /مقایسه با رسید/ })).toHaveLength(1);
+    await act(async () => {
+      fireEvent.click(history().getByRole('button', { name: 'مقایسه با رسید شمارهٔ ۲' }));
+    });
+  }
+
+  it('rechecks both sales and aligns exact premiums and both coverage dates by saved receipt', async () => {
+    sessionStorage.setItem(saved, twoReferences);
+    const { submitInsuranceReview: submit } =
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    action.mockImplementation(submit);
+    const check = jest.mocked(confirmInsuranceSimulation).mockClear();
+    const csrf = jest.mocked(verifyCsrf).mockClear();
+    for (const sale of [receipt, receipt, olderReceipt]) {
+      csrf.mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce(sale);
+    }
+    const view = render(page());
+    expect(action).not.toHaveBeenCalled();
+    await compareSaved();
+    const table = await history().findByRole('table', savedComparison);
+    const rows = within(table).getAllByRole('row');
+    expect(rows.map((row) => Array.from(row.children, (cell) => cell.textContent))).toEqual([
+      ['مورد', 'رسید شمارهٔ ۱', 'رسید شمارهٔ ۲'],
+      ['پیشنهاد', samples.sampleB, samples.sampleA],
+      ['پوشش پیشنهادی', expect.any(String), expect.any(String)],
+      [
+        'حق بیمهٔ نمونه',
+        formatMoney(receipt.offer.premiumMinor),
+        formatMoney(olderReceipt.offer.premiumMinor),
+      ],
+      [
+        'شروع پوشش',
+        formatJalaliDateTime(coverageWindow.validFrom),
+        formatJalaliDateTime(earlierWindow.validFrom),
+      ],
+      [
+        'پایان پوشش',
+        formatJalaliDateTime(coverageWindow.validTo),
+        formatJalaliDateTime(earlierWindow.validTo),
+      ],
+    ]);
+    expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(view.container.innerHTML).not.toMatch(/opaque-history-status|older-reference/);
+    expect(csrf).toHaveBeenCalledTimes(3);
+    expect(check.mock.calls.map(([, ...args]) => args)).toEqual(
+      [reference, reference, 'older-reference'].map((ref) => [
+        scope.assetId,
+        null,
+        ref,
+        'NEW_SALE_STATUS',
+      ]),
+    );
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+    fireEvent.click(history().getByRole('button', { name: 'بستن مقایسهٔ رسیدها' }));
+    expect(await history().findByRole('button', { name: show.name + ' شمارهٔ ۱' })).toBeEnabled();
+    expect(history().queryByRole('table', savedComparison)).toBeNull();
+    expect(history().queryByText(/ریال/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['expired first', { kind: 'UNAVAILABLE' }, undefined, /مهلت نمایش/, ['older-reference']],
+    ['expired second', receipt, { kind: 'UNAVAILABLE' }, /مهلت نمایش/, [reference]],
+    [
+      'CSRF',
+      receipt,
+      { kind: 'REFUSED', reason: 'CSRF' },
+      /فرم معتبر نیست/,
+      [reference, 'older-reference'],
+    ],
+    [
+      'unverified',
+      receipt,
+      { kind: 'RETRY', confirmation: 'opaque' },
+      /تأیید رسید فعلاً ممکن نیست/,
+      [reference, 'older-reference'],
+    ],
+  ] as const)(
+    'withdraws both sides when verification fails (%s)',
+    async (_, first, second, message, kept) => {
+      sessionStorage.setItem(saved, twoReferences);
+      action.mockResolvedValueOnce(receipt).mockResolvedValueOnce(first);
+      if (second) action.mockResolvedValueOnce(second);
+      render(page());
+      await compareSaved();
+      expect(await history().findByText(message)).toBeVisible();
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify(kept) });
+      expect(action).toHaveBeenCalledTimes(second ? 3 : 2);
+    },
+  );
+
+  it('drops the comparison during pending recovery and does not restore stale terms afterward', async () => {
+    sessionStorage.setItem(saved, twoReferences);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(olderReceipt);
+    render(page());
+    await compareSaved();
+    expect(await history().findByRole('table', savedComparison)).toBeVisible();
+    sessionStorage.setItem(slot, 'pending-request');
+    fireEvent(window, new Event('pageshow'));
+    expect(history().queryByRole('table', savedComparison)).toBeNull();
+    expect(history().queryByRole('button', { name: /نمایش رسید/ })).toBeNull();
+    sessionStorage.removeItem(slot);
+    fireEvent(window, new Event('pageshow'));
+    expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
+    expect(history().queryByText(/ریال/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([1, 2])(
+    'ignores a late reply at step %i after switching organizations with copied references',
+    async (step) => {
+      sessionStorage.setItem(saved, twoReferences);
+      sessionStorage.setItem('rasta:insurance:other-org:receipt', twoReferences);
+      let resolve!: (value: typeof olderReceipt) => void;
+      action.mockResolvedValueOnce(receipt);
+      if (step === 2) action.mockResolvedValueOnce(receipt);
+      action.mockReturnValueOnce(
+        new Promise((complete) => {
+          resolve = complete;
+        }),
+      );
+      const view = render(page());
+      await compareSaved();
+      expect(await history().findByText(/در حال بررسی رسید/)).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(step + 1);
+      expect(history().queryByText(/ریال/)).toBeNull();
+      view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+      await act(async () => {
+        resolve(olderReceipt);
+      });
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByText(/ریال/)).toBeNull();
+      expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
+      expect(action).toHaveBeenCalledTimes(step + 1);
+      expect(sessionStorage.getItem(saved)).toBe(twoReferences);
+    },
+  );
+
   it('expires only the selected entry and filters duplicate and malformed references', async () => {
     sessionStorage.setItem(
       saved,
@@ -1204,7 +1392,9 @@ describe('saved new-sale simulation in policy history', () => {
     render(page());
     const buttons = history().getAllByRole('button', { name: /نمایش رسید/ });
     expect(buttons).toHaveLength(2);
-    fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۲' }));
+    await act(async () => {
+      fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۲' }));
+    });
     expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
     expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(['new']));
     fireEvent.click(history().getByRole('button', show));
@@ -1395,7 +1585,9 @@ describe('saved new-sale simulation in policy history', () => {
     render(page());
     fireEvent.click(screen.getByRole('button', reopen));
     expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
-    fireEvent.click(history().getByRole('button', show));
+    await act(async () => {
+      fireEvent.click(history().getByRole('button', show));
+    });
     expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
     expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
     expect(screen.queryByRole('button', reopen)).toBeNull();
