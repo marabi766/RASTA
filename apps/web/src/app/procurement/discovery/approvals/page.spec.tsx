@@ -202,6 +202,45 @@ function inboxParams(html: string, user: WebSession): Record<string, string> {
   return Object.fromEntries(new URL(href!, 'http://localhost').searchParams);
 }
 
+function returnParams(detail: string): Record<string, string> {
+  expect(detail).not.toMatch(/صفحه اول|صفحه بعد/);
+  const links = detail.match(/<a [^>]*>بازگشت به کارتابل<\/a>/g);
+  expect(links).toHaveLength(1);
+  const link = links![0]!;
+  expect(link).toMatch(/referrerPolicy="no-referrer"/i);
+  expect(detail.indexOf(link)).toBeGreaterThan(detail.lastIndexOf('</form>'));
+  return inboxParams(link, actor());
+}
+
+it('returns from a single-page selection to a fresh scoped queue and rechecks access', async () => {
+  gateway
+    .mockResolvedValueOnce(Response.json({ items: [last], nextCursor: null }))
+    .mockResolvedValueOnce(Response.json(last));
+  const queue = await render({ ctx: pageContext(actor()) });
+  expect(queue).not.toContain('بازگشت به کارتابل');
+  const back = returnParams(await render(refreshParams(queue)));
+  expectOnlyReads(1);
+  gateway.mockClear();
+
+  session.mockResolvedValueOnce(actor('ORG-B'));
+  const stale = await render(back);
+  withheld(stale);
+  expect(stale).toContain('پیوند صفحه معتبر نیست');
+  session.mockResolvedValueOnce(actor(authority, { org_roles: ['ORG-A:AUDITOR'] }));
+  const denied = await render(back);
+  withheld(denied);
+  expect(denied).toContain('کارتابل برای سازمان');
+  expect(denied).not.toContain('بازگشت به کارتابل');
+  expect(gateway).not.toHaveBeenCalled();
+
+  gateway.mockResolvedValueOnce(Response.json({ items: [items[0]], nextCursor: null }));
+  const current = await render(back);
+  expect(current).toContain('role="search"');
+  expect(current).toContain(items[0]!.approvalId);
+  expect(current).not.toContain(last.approvalId);
+  expectOnlyReads(0);
+});
+
 it('waits for deliberate entry on a bare visit before reading the authorized list', async () => {
   const entry = await render({});
   withheld(entry);
@@ -243,7 +282,7 @@ it('refreshes only the selected step and removes its terms when the step advance
   expect(html).toContain(terms.justification);
   expect(html).not.toContain(items[0]!.approvalId);
   expect(html).not.toContain('صفحه بعد');
-  inboxParams(html, actor());
+  returnParams(html);
 
   gateway.mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }));
   const advanced = await render(refreshParams(html));
@@ -262,6 +301,7 @@ it.each([401, 403, 404, 503])(
     const html = await render(params);
     withheld(html);
     if (status === 404) expect(html).toContain('بازگشت به کارتابل');
+    else expect(html).not.toContain('بازگشت به کارتابل');
     if (status === 503) expect(html).toContain('تلاش دوباره');
     expectOnlyReads(1);
   },
@@ -314,6 +354,8 @@ it('reads two pages under the same signed authority across a buyer tie', async (
   );
   const html = await render(params);
   expect(html).toContain('ORG-SECOND');
+  expect(html).toContain('صفحه اول');
+  expect(html).not.toContain('بازگشت به کارتابل');
   expect(html).not.toContain(terms.organizationId);
   expect(html).not.toContain('صفحه بعد');
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
@@ -445,7 +487,10 @@ describe('explicit review after detail refresh', () => {
 
   async function reviewed(params: Record<string, string>): Promise<FormData> {
     gateway.mockResolvedValueOnce(Response.json(last));
-    const content = await render(params, true);
+    return reviewForm(await render(params, true));
+  }
+
+  function reviewForm(content: string): FormData {
     const form = new FormData();
     for (const [, name, value] of content.matchAll(
       /<input[^>]*name="([^"]+)"[^>]*value="([^"]+)"/g,
@@ -622,8 +667,17 @@ describe('explicit review after detail refresh', () => {
       jest.mocked(decisionTransport).mockReturnValue(adapter);
     });
 
-    async function recordedForm(): Promise<{ form: FormData; key: string; review: FormData }> {
-      const review = await reviewed(await selectLast());
+    async function recordedForm(): Promise<{
+      form: FormData;
+      key: string;
+      review: FormData;
+      back: Record<string, string>;
+    }> {
+      const params = await selectLast();
+      gateway.mockResolvedValueOnce(Response.json(last));
+      const detail = await render(params, true);
+      const review = reviewForm(detail);
+      const back = returnParams(detail);
       gateway
         .mockResolvedValueOnce(Response.json(last))
         .mockResolvedValueOnce(new Response(null, { status: 204 }))
@@ -637,7 +691,18 @@ describe('explicit review after detail refresh', () => {
       form.set('csrf', actor().csrfToken);
       form.set('proof', result.proof);
       form.set('decision', 'GRANT');
-      return { form, key, review };
+      return { form, key, review, back };
+    }
+
+    async function expectReturnAfterDecision(back: Record<string, string>): Promise<void> {
+      gateway.mockClear();
+      adapter.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      const queue = await render(back);
+      withheld(queue);
+      expect(queue).toContain('درخواستی در انتظار تأیید شما نیست');
+      expectOnlyReads(0);
+      expect(adapter).not.toHaveBeenCalled();
     }
 
     it('never promotes an ambiguous observation or a subsequently changed step', async () => {
@@ -749,7 +814,7 @@ describe('explicit review after detail refresh', () => {
     });
 
     it('grants only the recorded step under the original key', async () => {
-      const { form, key } = await recordedForm();
+      const { form, key, back } = await recordedForm();
       gateway.mockResolvedValueOnce(Response.json(last));
       adapter.mockResolvedValueOnce(Response.json(receipt));
       await expect(submitDecision(form)).resolves.toEqual({
@@ -761,6 +826,7 @@ describe('explicit review after detail refresh', () => {
       expect(String(target)).toBe(url);
       expect(new Headers(init.headers).get('idempotency-key')).toBe(key);
       expect(JSON.parse(init.body)).toStrictEqual({ decision: 'GRANT' });
+      await expectReturnAfterDecision(back);
     });
 
     it('leaves mismatched or over-disclosing receipts unresolved', async () => {
@@ -779,7 +845,7 @@ describe('explicit review after detail refresh', () => {
     });
 
     it('recovers a lost rejection with only receipt lookups, no second decision or PO issuance', async () => {
-      const { form, key } = await recordedForm();
+      const { form, key, back } = await recordedForm();
       form.set('decision', 'REJECT');
       form.set('reason', '  نیاز به\r\nبازبینی  ');
       gateway.mockResolvedValueOnce(Response.json(last));
@@ -810,6 +876,7 @@ describe('explicit review after detail refresh', () => {
           reason: 'نیاز به\nبازبینی',
         });
       }
+      await expectReturnAfterDecision(back);
     });
   });
 });
