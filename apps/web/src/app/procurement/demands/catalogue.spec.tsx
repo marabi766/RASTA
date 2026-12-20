@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { submitDemand } from '@/server/demand-commands';
+import { fetchDemands } from '@/server/demands';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
 import type { WebSession } from '@/server/session';
 import { useUnresolvedStore } from '@/server/unresolved-request';
@@ -12,6 +13,8 @@ import {
 } from '@/server/unresolved-request-store';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
+import { submitDemandRequest } from './demand-actions';
+import { IDLE_DEMAND_FORM } from './demand-form-state';
 import DemandsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -29,7 +32,12 @@ jest.mock('@/server/demand-commands', () => ({
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: jest.fn() }),
+  redirect: (url: string): never => {
+    throw new Error(`NEXT_REDIRECT:${url}`);
+  },
+}));
 
 Object.assign(process.env, {
   RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement', 'parts'] }),
@@ -149,6 +157,66 @@ it('searches separately, sends the chosen ID and quantity and preserves the exac
     fireEvent.submit(held);
   });
   expect(submitDemand).toHaveBeenCalledTimes(1);
+});
+
+it('recovers a lost creation response by GET in the acting organization and replays the original demand once', async () => {
+  // Model the service committing before the first response is lost.
+  const committed = new Map<string, string>();
+  const demandId = 'DMD_01J00000000000000000000001';
+  jest.mocked(submitDemand).mockImplementation(async (_session, _body, key) => {
+    const id = committed.get(key);
+    if (id) return { kind: 'CREATED', data: { id }, correlationId: 'replay' };
+    committed.set(key, demandId);
+    return { kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' };
+  });
+  const view = render(
+    await page(boundQuery(session, { q: 'لنت', status: 'WITHDRAWN', cursor: 'old' })),
+  );
+  selectProduct();
+  const form = demandForm();
+  const note = 'یادداشت خصوصی';
+  fireEvent.change(form.querySelector('textarea')!, { target: { value: note } });
+  const sent = new FormData(form);
+  await act(async () => {
+    fireEvent.submit(form);
+  });
+  expect(committed.get(String(sent.get(SUBMISSION_FIELD)))).toBe(demandId);
+  expect(screen.getByRole('button', { name: 'ثبت نیاز' })).toBeDisabled();
+  const link = screen.getByRole('link', { name: 'بررسی وضعیت ثبت نیاز' });
+  expect(link).toHaveAttribute('href', '/procurement/demands');
+  const params = Object.fromEntries(new URL((link as HTMLAnchorElement).href).searchParams);
+
+  // Follow the same link after switching organizations while A still has a hold.
+  jest.mocked(currentSession).mockResolvedValue(buyer('ORG-B'));
+  view.rerender(await page(params));
+  expect(screen.queryByTestId('unresolved-demand')).toBeNull();
+  for (const field of [SUBMISSION_FIELD, REPLAY_FIELD]) {
+    expect(view.container.innerHTML).not.toContain(sent.get(field));
+  }
+  expect(view.container).not.toHaveTextContent(note);
+
+  jest.mocked(currentSession).mockResolvedValue(session);
+  view.rerender(await page(params));
+  expect(fetchDemands).toHaveBeenLastCalledWith(session, { status: undefined, cursor: undefined });
+  expect(screen.getByTestId('unresolved-demand')).toHaveTextContent(
+    String(sent.get(SUBMISSION_FIELD)),
+  );
+  expect(submitDemand).toHaveBeenCalledTimes(1);
+  const held = demandForm();
+  for (const field of [SUBMISSION_FIELD, REPLAY_FIELD, CSRF_FIELD]) {
+    expect(new FormData(held).get(field)).toBe(sent.get(field));
+  }
+  fireEvent.change(held.querySelector('[name="productId"]')!, { target: { value: second.id } });
+  fireEvent.change(held.querySelector('[name="quantity"]')!, { target: { value: '12' } });
+  fireEvent.change(held.querySelector('textarea')!, { target: { value: note } });
+  await expect(submitDemandRequest(IDLE_DEMAND_FORM, new FormData(held))).rejects.toThrow(
+    `NEXT_REDIRECT:/procurement/demands/${demandId}`,
+  );
+  expect(submitDemand).toHaveBeenCalledTimes(2);
+  expect(jest.mocked(submitDemand).mock.calls[1]).toEqual(jest.mocked(submitDemand).mock.calls[0]);
+  expect(committed.size).toBe(1);
+  view.rerender(await page(params));
+  expect(screen.queryByTestId('unresolved-demand')).toBeNull();
 });
 
 it('drops the old organization’s query and selection even when the new catalogue has the same IDs', async () => {

@@ -2,7 +2,7 @@
 
 import { useActionState, useEffect, useId, useState } from 'react';
 
-import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import { Alert, Button, ButtonLink, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import type { CatalogueChoice } from '@/server/marketplace';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -54,11 +54,14 @@ function valuesOf(state: DemandFormState): DemandFormValues {
 
 export function DemandForm({
   csrfToken,
+  recoveryHref,
   submission,
   aggregation,
   products = [],
 }: {
   csrfToken: string;
+  /** Unfiltered GET that reads the acting organization's current hold. */
+  recoveryHref: string;
   aggregation?: AggregationSnapshot;
   products?: readonly CatalogueChoice[];
   /**
@@ -121,6 +124,13 @@ export function DemandForm({
 
       <p className="text-sm text-content-muted">{DEMAND_SUBMIT_CONSEQUENCE}</p>
       <FormBanner state={state} />
+      {state.kind === 'UNCONFIRMED' && (
+        <div>
+          <ButtonLink href={recoveryHref} tone="secondary">
+            بررسی وضعیت ثبت نیاز
+          </ButtonLink>
+        </div>
+      )}
       {locked
         ? Object.entries(values).map(([name, value]) => (
             <input key={name} type="hidden" name={name} value={value} />

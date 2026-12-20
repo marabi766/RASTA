@@ -60,7 +60,9 @@ async function newDemand(
   session: WebSession,
   list: InContext<DemandListQuery>,
   { q: raw, fromAggregation }: PageParams,
+  recoveryHref: string,
 ): Promise<React.JSX.Element> {
+  const formProps = { csrfToken: session.csrfToken, recoveryHref };
   // Resolve the product from an owned window, never from URL product or quantity fields.
   if (fromAggregation !== undefined) {
     const sourceId = typeof fromAggregation === 'string' ? fromAggregation : undefined;
@@ -71,7 +73,7 @@ async function newDemand(
         {window ? (
           <DemandForm
             key={`${window.id}:${window.productId}`}
-            csrfToken={session.csrfToken}
+            {...formProps}
             submission={mintDemandSubmission(session)}
             aggregation={{
               productId: window.productId,
@@ -93,7 +95,7 @@ async function newDemand(
   }
 
   if (!moduleEnabled('parts')) {
-    return <DemandForm csrfToken={session.csrfToken} submission={mintDemandSubmission(session)} />;
+    return <DemandForm {...formProps} submission={mintDemandSubmission(session)} />;
   }
 
   const query = catalogueQuery.safeParse(raw);
@@ -154,7 +156,7 @@ async function newDemand(
       )}
       <DemandForm
         key={query.data}
-        csrfToken={session.csrfToken}
+        {...formProps}
         submission={mintDemandSubmission(session)}
         products={products}
       />
@@ -183,6 +185,7 @@ export default async function DemandsPage({
     cursor: one(params.cursor),
   };
   const context = pageContext(session);
+  const recoveryHref = demandsHref({ context });
 
   const [result, pending] = await Promise.all([
     fetchDemands(session, query),
@@ -242,19 +245,20 @@ export default async function DemandsPage({
                     csrfToken={session.csrfToken}
                     releaseToken={releaseToken(session, DEMAND_SUBMIT_UNRESOLVED, pending.request)}
                     now={pending.now}
-                    listHref={demandsHref({ context })}
+                    listHref={recoveryHref}
                   />
                   {pending.request.ref ? (
                     // The held request keeps its key and its signed stamp,
                     // rebuilt from the server's record, never from a response.
                     <DemandForm
                       csrfToken={session.csrfToken}
+                      recoveryHref={recoveryHref}
                       submission={{ id: pending.request.key, replay: pending.request.ref }}
                     />
                   ) : null}
                 </>
               ) : (
-                await newDemand(session, { ...query, context }, params)
+                await newDemand(session, { ...query, context }, params, recoveryHref)
               )}
             </div>
           }
