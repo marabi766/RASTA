@@ -174,12 +174,35 @@ describe('ranked marketplace results', () => {
     'withholds prices for invalid or ambiguous quantity $quantity',
     async ({ quantity }) => {
       render(await results(boundQuery(buyer, { quantity })));
-      expect(screen.getByRole('alert')).toHaveTextContent('تعداد درخواستی');
-      expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toBeInvalid();
+      const message = 'تعداد درخواستی باید عددی صحیح از ۱ تا ۱۰۰۰۰۰۰ باشد.';
+      const alert = screen.getByRole('alert');
+      const input = screen.getByRole('textbox', { name: /تعداد درخواستی/ });
+      expect(alert).toHaveTextContent(message);
+      expect(input).toBeInvalid();
+      expect(input).toHaveAttribute('aria-describedby', alert.id);
+      expect(input).toHaveAccessibleDescription(message);
       expect(screen.queryByRole('table')).toBeNull();
       expect(callGateway).not.toHaveBeenCalled();
     },
   );
+
+  it('clears the quantity error reference after a valid search', async () => {
+    const view = render(await results(boundQuery(buyer, { quantity: '۰' })));
+    const errorId = screen.getByRole('alert').id;
+    expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveAttribute(
+      'aria-describedby',
+      errorId,
+    );
+
+    view.rerender(await results(boundQuery(buyer, { quantity: '۱۵' })));
+    const input = screen.getByRole('textbox', { name: /تعداد درخواستی/ });
+    expect(input).toHaveValue('15');
+    expect(input).toBeValid();
+    expect(input).not.toHaveAttribute('aria-describedby');
+    expect(input).not.toHaveAccessibleDescription();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('table')).toBeVisible();
+  });
 
   it.each([
     ['PRICE_ASC', ['PRD_2', 'PRD_1', 'PRD_3']],
