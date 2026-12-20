@@ -11,6 +11,7 @@ import { pageContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
 import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
+import { credentialHeaders } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
 import type { Transaction } from '@/server/transactions';
 import {
@@ -207,14 +208,101 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-async function openTransaction(): Promise<ReturnType<typeof render>> {
+async function openTransaction(
+  query: Record<string, string> = {},
+): Promise<ReturnType<typeof render>> {
   return render(
     await TransactionPage({
       params: Promise.resolve({ id: transaction.id }),
-      searchParams: Promise.resolve({}),
+      searchParams: Promise.resolve(query),
     }),
   );
 }
+
+const retryName = 'تلاش دوباره برای خواندن تراکنش';
+
+async function unavailableTransaction(
+  query: Record<string, string> = {},
+): Promise<Record<string, string>> {
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'C-503'));
+  const view = await openTransaction(query);
+  expect(document.body).toHaveTextContent('C-503');
+  expect(document.body).not.toHaveTextContent(formatMoney(transaction.netAmountMinor));
+  expect(document.body).not.toHaveTextContent(settlement.id);
+  const retry = screen.getByRole<HTMLAnchorElement>('link', { name: retryName });
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const url = new URL(retry.href);
+  expect(url.origin).toBe(window.location.origin);
+  expect(url.pathname).toBe(`/transactions/${transaction.id}`);
+  view.unmount();
+  return Object.fromEntries(url.searchParams);
+}
+
+it('re-reads the same posted transaction and verifies its settlement after a 503', async () => {
+  const ctx = pageContext(session());
+  const wallet = { ctx, from: 'wallet', status: 'SETTLED', cursor: 'TXN-2' };
+  const retry = await unavailableTransaction({
+    ...wallet,
+    transactionType: 'INVALID',
+    flash: 'expired',
+    returnTo: '/other',
+  });
+  expect(retry).toEqual(wallet);
+  respond(transaction, settlement);
+  await openTransaction(retry);
+  expect(screen.getByText(transaction.id)).toBeVisible();
+  expect(screen.getByText('تسویه‌شده')).toBeVisible();
+  expect(document.body).toHaveTextContent(formatMoney(transaction.netAmountMinor));
+  expect(screen.getByText('زمان تسویه')).toBeVisible();
+  expect(screen.getByRole('link', { name: /مشاهدهٔ سند تسویه/ })).toHaveAttribute(
+    'href',
+    `/settlements/${settlement.id}?from=transaction&ctx=${ctx}`,
+  );
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  const reads = jest
+    .mocked(callGateway)
+    .mock.calls.map(([call]) => [
+      call.method ?? 'GET',
+      call.path,
+      credentialHeaders(call.credential)['x-organization-id'],
+    ]);
+  expect(reads).toEqual([
+    ['GET', transactionPath, BUYER],
+    ['GET', transactionPath, BUYER],
+    ['GET', path, BUYER],
+  ]);
+});
+
+it('rejects a retry from a bare detail page after switching to the counterparty', async () => {
+  const retry = await unavailableTransaction();
+  expect(retry).toEqual({ from: 'transaction', [CONTEXT_PARAM]: pageContext(session()) });
+  jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
+  await openTransaction(retry);
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it('rechecks financial read authority before retrying in the same organization', async () => {
+  const retry = await unavailableTransaction();
+  jest.mocked(currentSession).mockResolvedValue(session(BUYER, ['OPERATOR']));
+  await openTransaction(retry);
+  expect(screen.getByText('این تراکنش در اختیار شما نیست.')).toBeVisible();
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it('hides a foreign transaction returned on retry without reading its settlement', async () => {
+  const retry = await unavailableTransaction();
+  respond({ ...transaction, organizationId: STRANGER });
+  await openTransaction(retry);
+  expect(screen.getByText('تراکنشی یافت نشد')).toBeVisible();
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  expect(document.body).not.toHaveTextContent(formatMoney(transaction.netAmountMinor));
+  expect(document.body).not.toHaveTextContent(STRANGER);
+  expect(document.body).not.toHaveTextContent(settlement.id);
+  expect(callGateway).toHaveBeenCalledTimes(2);
+});
 
 function expectUnverified(): void {
   expect(screen.getByText(/سند تسویه قابل تأیید نیست/)).toBeVisible();
