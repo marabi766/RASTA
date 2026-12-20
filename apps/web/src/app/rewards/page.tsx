@@ -10,12 +10,14 @@ import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
+  type OutstandingStatus,
   type PurchaseDiscrepancy,
   type PurchaseGroup,
   RECENT_GRANT_LIMIT,
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  isOutstandingStatus,
   isPurchaseDiscrepancy,
   purchaseDiscrepancies,
   readPurchaseEvaluation,
@@ -588,6 +590,7 @@ export default async function RewardsPage({
       params.rule,
       params.outstandingCursor,
       params.discrepancy,
+      params.outstandingStatus,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -603,15 +606,19 @@ export default async function RewardsPage({
     limit: (rule || discrepancy) && expanded ? String(pageLimit) : undefined,
   });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+  const outstandingStatus = isOutstandingStatus(params.outstandingStatus)
+    ? params.outstandingStatus
+    : undefined;
   const outstandingCursor =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE') &&
     typeof params.outstandingCursor === 'string'
       ? params.outstandingCursor
       : undefined;
-  const outstandingHref = (token?: string): string =>
+  const outstandingHref = (status?: OutstandingStatus, token?: string): string =>
     pageHref(session, '/rewards#outstanding-purchases', {
       history: PURCHASE_HISTORY,
       limit: expanded ? String(pageLimit) : undefined,
+      outstandingStatus: status,
       outstandingCursor: token,
     });
   const historyHref = (
@@ -628,6 +635,7 @@ export default async function RewardsPage({
       rule,
       discrepancy,
       cursor,
+      outstandingStatus: cursor ? undefined : outstandingStatus,
       outstandingCursor: cursor ? undefined : outstandingCursor,
       detail: token,
       grants,
@@ -893,7 +901,9 @@ export default async function RewardsPage({
                 </div>
               )}
               {result.data.outstandingPurchases &&
-                (result.data.outstandingPurchases.length > 0 || outstandingCursor) && (
+                (result.data.outstandingPurchases.length > 0 ||
+                  outstandingCursor ||
+                  outstandingStatus) && (
                   <div
                     id="outstanding-purchases"
                     className="mb-4 rounded-lg border border-border bg-surface-base p-4"
@@ -903,8 +913,42 @@ export default async function RewardsPage({
                       برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده است. دریافت امتیاز قطعی
                       نیست.
                     </p>
+                    <nav
+                      aria-label="وضعیت ثبت امتیاز خرید"
+                      className="mt-3 flex flex-wrap items-center gap-2"
+                    >
+                      {(
+                        [
+                          [undefined, 'همهٔ خریدهای در انتظار'],
+                          ['unposted', 'بدون امتیاز ثبت‌شده'],
+                          ['partial', 'ثبت بخشی از امتیازها'],
+                        ] as const
+                      ).map(([status, label]) =>
+                        status === outstandingStatus ? (
+                          <span
+                            key={status ?? 'all'}
+                            aria-current="true"
+                            className="px-3 text-sm font-semibold"
+                          >
+                            {label}
+                          </span>
+                        ) : (
+                          <ButtonLink
+                            key={status ?? 'all'}
+                            tone="quiet"
+                            href={outstandingHref(status)}
+                          >
+                            {label}
+                          </ButtonLink>
+                        ),
+                      )}
+                    </nav>
                     {result.data.outstandingPurchases.length === 0 && (
-                      <p className="mt-2">خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.</p>
+                      <p className="mt-2">
+                        {outstandingStatus
+                          ? 'در این صفحه خریدی با وضعیت انتخاب‌شده وجود ندارد.'
+                          : 'خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.'}
+                      </p>
                     )}
                     <ol className="mt-2 divide-y divide-border">
                       {result.data.outstandingPurchases.map(
@@ -952,13 +996,16 @@ export default async function RewardsPage({
                       {result.data.nextOutstandingCursor && (
                         <ButtonLink
                           tone="quiet"
-                          href={outstandingHref(result.data.nextOutstandingCursor)}
+                          href={outstandingHref(
+                            outstandingStatus,
+                            result.data.nextOutstandingCursor,
+                          )}
                         >
                           ارزیابی‌های قدیمی‌تر
                         </ButtonLink>
                       )}
                       {outstandingCursor && (
-                        <ButtonLink tone="quiet" href={outstandingHref()}>
+                        <ButtonLink tone="quiet" href={outstandingHref(outstandingStatus)}>
                           بازگشت به تازه‌ترین ارزیابی‌ها
                         </ButtonLink>
                       )}

@@ -195,6 +195,7 @@ function answer(
     if (
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
+      String(url).startsWith(purchasesUrl + '&outstandingStatus=') ||
       String(url).startsWith(purchasesUrl + '&outstandingCursor=') ||
       String(url).startsWith(
         rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true',
@@ -573,7 +574,10 @@ describe('exact purchase lookup', () => {
     purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
   };
 
-  async function olderHistory(): Promise<typeof history & { outstandingCursor: string }> {
+  async function olderHistory(
+    outstandingStatus?: 'unposted',
+  ): Promise<typeof history & { outstandingCursor: string; outstandingStatus?: 'unposted' }> {
+    const params = { ...history, ...(outstandingStatus && { outstandingStatus }) };
     answer({
       ...emptyHistory,
       outstandingPurchases: Array.from({ length: 5 }, (_, index) => ({
@@ -582,12 +586,12 @@ describe('exact purchase lookup', () => {
       })),
       nextOutstandingCursor: rawCursor,
     });
-    const first = await render(history);
+    const first = await render(params);
     const outstandingCursor = first.match(/outstandingCursor=([\w.-]+)/)?.[1];
     if (!outstandingCursor) throw new Error('Missing older evaluations link');
     expect(first).not.toContain(rawCursor);
     gateway.mockClear();
-    return { ...history, outstandingCursor };
+    return { ...params, outstandingCursor };
   }
 
   async function pendingForm(
@@ -647,6 +651,7 @@ describe('exact purchase lookup', () => {
       detail: detailToken(row),
       limit: 1,
       outstandingCursor: params.outstandingCursor,
+      outstandingStatus: params.outstandingStatus,
       exp: expect.any(Number),
     });
     return form;
@@ -812,6 +817,109 @@ describe('exact purchase lookup', () => {
       [pending.href, posted.href, detail, empty],
       [rawCursor, evaluationRef, id, orderId],
     );
+  });
+
+  it('keeps the filtered page through posting and lets members switch to the partial list', async () => {
+    const older = await olderHistory('unposted');
+    const form = await pendingForm(older);
+    const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: id }));
+    const posted = await submit(form);
+    expect(Object.fromEntries(posted.searchParams)).toEqual({
+      ...older,
+      detail: expect.any(String),
+    });
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: points,
+      grants: [{ ...owner, id, triggerEvent, points, grantedAt }],
+    });
+    const detail = await render(Object.fromEntries(posted.searchParams));
+    const returned = historyReturn(detail);
+    expect(returned).toEqual(older);
+    gateway.mockClear();
+    answer({
+      balance,
+      rewards: [purchaseGrant],
+      purchaseSummary: singlePurchase,
+      outstandingSummary: { ...owner, triggerEvent, orderCount: 1, outstandingPoints: 15 },
+      outstandingPurchases: [],
+    });
+    const empty = await render(returned);
+    expect(String(gateway.mock.calls[0]?.[0])).toBe(
+      rewardsUrl +
+        '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&outstandingStatus=unposted&outstandingCursor=' +
+        rawCursor,
+    );
+    expect(empty).toContain('در این صفحه خریدی با وضعیت انتخاب‌شده وجود ندارد.');
+    expect(empty).toMatch(/تعداد خریدهای با امتیاز ثبت‌نشده.*?>۱<\/dd>/);
+    expect(empty).not.toContain('name="recheck"');
+    for (const outstandingStatus of [undefined, 'unposted', 'partial']) {
+      expect(empty).toContain(
+        pageHref(member(), '/rewards#outstanding-purchases', {
+          history: history.history,
+          limit: history.limit,
+          outstandingStatus,
+        }).replaceAll('&', '&amp;'),
+      );
+    }
+    const partial = { ...history, outstandingStatus: 'partial' };
+    const recheck = await partialForm(partial);
+    expect(Object.fromEntries((await submit(recheck)).searchParams)).toEqual({
+      ...partial,
+      detail: expect.any(String),
+    });
+    expectNotDisclosed([posted.href, detail, empty], [rawCursor, evaluationRef, id, orderId]);
+  });
+
+  it('rejects switched, malformed and cross-member outstanding filters before history reads', async () => {
+    const { outstandingCursor } = await olderHistory('unposted');
+    const invalid = 'پیوند سابقه امتیازها معتبر نیست';
+    for (const params of [
+      { ...history, outstandingCursor },
+      { ...history, outstandingCursor, outstandingStatus: 'partial' },
+      { ...query, outstandingStatus: 'unknown' },
+      { ...query, outstandingStatus: ['partial', 'unposted'] },
+      { ...query, outstandingStatus: 'unposted', grantedFrom: '2026-01-01' },
+      { ...query, outstandingStatus: 'partial', discrepancy: 'points' },
+      { ctx: query.ctx, outstandingStatus: 'partial' },
+    ])
+      expect(await render(params)).toContain(invalid);
+    const otherMember = {
+      ...member(['DRIVER'], { sub: 'another', rasta_uid: 'USR-B' }),
+      subject: 'another',
+    };
+    jest.mocked(currentSession).mockResolvedValue(otherMember);
+    expect(
+      await render({
+        ...history,
+        ctx: pageContext(otherMember),
+        outstandingCursor,
+        outstandingStatus: 'unposted',
+      }),
+    ).toContain(invalid);
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(rewardsUrl + '?'))).toBe(
+      false,
+    );
+  });
+
+  it('withholds inconsistent filtered responses even when the grant is owned', async () => {
+    for (const [outstandingStatus, row] of [
+      ['partial', { ...pendingPurchase, evaluationRef }],
+      ['unposted', { ...pendingPurchase, matchedGrantId: purchaseGrant.id }],
+      ['unposted', pendingPurchase],
+    ] as const) {
+      answer({
+        balance,
+        rewards: [purchaseGrant],
+        purchaseSummary: singlePurchase,
+        outstandingPurchases: [row],
+      });
+      const html = await render({ ...query, outstandingStatus });
+      expect(html).toContain('دریافت امتیازها ممکن نشد');
+      expect(html).not.toContain('name="recheck"');
+    }
   });
 
   it('rejects an expired page even when its later recheck form is still valid', async () => {
