@@ -61,6 +61,44 @@ type StoredRound = ApprovalDetail & {
   quotationId: string;
 };
 
+const identity = z.string().regex(/\S/u);
+const priorApproval = z.strictObject({
+  stepOrder: z.int().positive(),
+  authorityOrganizationId: organizationIdSchema,
+  role: z.string(),
+  actor: z.strictObject({ userId: identity, issuer: identity, subject: identity }),
+  decision: z.literal('APPROVED'),
+});
+
+// For advanced rounds, require exactly one approval per earlier applicable step.
+// One extra row exposes duplicate evidence or a decision beyond the pending cursor.
+async function previousApprovals(
+  tx: ExtendedPrismaClient,
+  { organizationId, rfqId, approvalId, currentStepOrder, steps }: StoredRound,
+): Promise<z.infer<typeof priorApproval>[]> {
+  const expected = steps.filter((step) => step.stepOrder < currentStepOrder);
+  if (!expected.length) return [];
+  const rows = await tx.$queryRaw<unknown[]>`
+    SELECT step_order AS "stepOrder", authority_organization_id AS "authorityOrganizationId",
+           step_role AS role, actor, decision
+    FROM purchase_order_approval_decision
+    WHERE organization_id = ${organizationId} AND rfq_id = ${rfqId} AND approval_id = ${approvalId}
+    ORDER BY step_order LIMIT ${expected.length + 1}`;
+  const history = z.array(priorApproval).safeParse(rows);
+  if (
+    !history.success ||
+    history.data.length !== expected.length ||
+    history.data.some(
+      (entry, i) =>
+        entry.stepOrder !== expected[i].stepOrder ||
+        entry.authorityOrganizationId !== expected[i].authorityOrganizationId ||
+        entry.role !== expected[i].role,
+    )
+  )
+    throw RastaError.notFound(RESOURCE);
+  return history.data;
+}
+
 export type ApproverInboxDependencies = Pick<
   ApprovalDependencies,
   'access' | 'memberships' | 'env' | 'prisma' | 'clock'
@@ -195,7 +233,7 @@ async function verifyRound(
     authorize(
       {
         ...round,
-        previous: [],
+        previous: await previousApprovals(tx, round),
         bidderOrganizationIds: bids.map((bid) => bid.supplierOrganizationId),
         selectorConflict:
           checkEvaluator && (!distinctFromSelector(keys, rfq, frozen) || verified.selectorConflict),
@@ -282,8 +320,9 @@ async function readInbox(
           let cursor = 'cursor' in target ? target.cursor : undefined;
           let refusal: ApprovalActorConflict | undefined;
           for (let page = 1; ; page++) {
-            // The immutable request stores only the first applicable step as current.
-            const rows = await tx.$queryRaw<StoredRound[]>`
+            // Count the ordinal before testing authority and role. A second match
+            // owned by a different authority must also disqualify the request.
+            const rows: StoredRound[] = await tx.$queryRaw`
         SELECT a.id AS "approvalId", a.current_step_order AS "currentStepOrder",
                a.organization_id AS "organizationId", a.rfq_id AS "rfqId",
                a.quotation_id AS "quotationId", a.terms, a.policy_snapshot AS policy, a.steps, a.requester
@@ -294,9 +333,14 @@ async function readInbox(
           AND to_jsonb(chosen.revision) = a.terms->'revision'
           AND chosen.status = 'SUBMITTED' AND chosen.withdrawn_at IS NULL
         WHERE a.status = 'PENDING'
-          AND a.steps->0->'stepOrder' = to_jsonb(a.current_step_order)
-          AND a.steps->0->>'authorityOrganizationId' = ${organizationId}
-          AND a.steps->0->>'role' = ANY(${eligibleRoles}::text[])
+          AND (
+            SELECT count(*) = 1 AND bool_and(
+              s.item->>'authorityOrganizationId' = ${organizationId}
+              AND s.item->>'role' = ANY(${eligibleRoles}::text[])
+            )
+            FROM jsonb_array_elements(a.steps) AS s(item)
+            WHERE s.item->'stepOrder' = to_jsonb(a.current_step_order)
+          )
           ${position(cursor)}`;
             if ('id' in target && (rows.length !== 1 || rows[0]?.approvalId !== target.id))
               throw RastaError.notFound(RESOURCE);
@@ -313,6 +357,13 @@ async function readInbox(
                 amount > MAX_AMOUNT_MINOR ||
                 amount.toString() !== terms.amountMinor ||
                 !isDeepStrictEqual(row.steps, applicableApprovalSteps(row))
+              )
+                throw RastaError.notFound(RESOURCE);
+              const matches = row.steps.filter((step) => step.stepOrder === currentStepOrder);
+              if (
+                matches.length !== 1 ||
+                matches[0].authorityOrganizationId !== organizationId ||
+                !eligibleRoles.includes(matches[0].role)
               )
                 throw RastaError.notFound(RESOURCE);
               const conflict = await verifyRound(
