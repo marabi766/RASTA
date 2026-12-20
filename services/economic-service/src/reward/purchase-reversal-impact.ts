@@ -7,22 +7,25 @@ type PurchaseReversalImpact = {
   members: MemberImpact[];
   awaitingGrants: { userId: string; ruleId: string }[];
 };
-type PurchaseReversalSummary = {
+type Attribution = {
+  frozenMatchedGrossPoints: bigint;
+  unattributedGrossPoints: bigint;
+};
+type GrossPoints = Attribution & { matchedGrossPoints: bigint };
+type PurchaseReversalSummary = GrossPoints & {
   status: PurchaseReversalStatus;
   hasPendingCase: boolean;
-  matchedGrossPoints: bigint;
   affectedMemberCount: number;
   outstandingFrozenGrantCount: number;
 };
-type RuleImpact = {
+type RuleImpact = GrossPoints & {
   ruleId: string;
-  matchedGrossPoints: bigint;
   outstandingFrozenGrantCount: number;
 };
 type Review = {
   impact: PurchaseReversalImpact;
   hasPendingCase: boolean;
-  pointsByRule: Map<string, bigint>;
+  pointsByRule: Map<string, Attribution>;
   outstanding: Set<string>;
 };
 
@@ -31,6 +34,8 @@ type Review = {
  * in the same authorized snapshot. Count only members with
  * matched grants. Even after partial application, gross points are the original
  * grant values, with no allocation, debit or valuation of outstanding rules.
+ * Only grants for both the frozen subject and one of their frozen rules are
+ * attributed. Legacy grants without that evidence still count toward gross.
  * A pending case can coexist with an applied reversal without changing its status.
  */
 export async function readPurchaseReversalSummary(
@@ -43,11 +48,31 @@ export async function readPurchaseReversalSummary(
   return review && summarize(review);
 }
 
-function summarize({ impact, hasPendingCase }: Review): PurchaseReversalSummary {
+function emptyAttribution(): Attribution {
+  return { frozenMatchedGrossPoints: 0n, unattributedGrossPoints: 0n };
+}
+
+function grossPoints({
+  frozenMatchedGrossPoints,
+  unattributedGrossPoints,
+}: Attribution): GrossPoints {
+  return {
+    matchedGrossPoints: frozenMatchedGrossPoints + unattributedGrossPoints,
+    frozenMatchedGrossPoints,
+    unattributedGrossPoints,
+  };
+}
+
+function summarize({ impact, hasPendingCase, pointsByRule }: Review): PurchaseReversalSummary {
+  const total = emptyAttribution();
+  for (const points of pointsByRule.values()) {
+    total.frozenMatchedGrossPoints += points.frozenMatchedGrossPoints;
+    total.unattributedGrossPoints += points.unattributedGrossPoints;
+  }
   return {
     status: impact.status,
     hasPendingCase,
-    matchedGrossPoints: impact.members.reduce((total, member) => total + member.points, 0n),
+    ...grossPoints(total),
     affectedMemberCount: impact.members.length,
     outstandingFrozenGrantCount: impact.awaitingGrants.length,
   };
@@ -64,12 +89,10 @@ export async function readPurchaseReversalRuleBreakdown(
   if (!review) return null;
 
   const { pointsByRule, outstanding } = review;
-  // One frozen subject per order. A grant for another member can contribute
-  // gross points while the subject's grant for that same rule is still due.
   const ruleIds = new Set([...pointsByRule.keys(), ...outstanding]);
   const rules = [...ruleIds].sort().map((ruleId) => ({
     ruleId,
-    matchedGrossPoints: pointsByRule.get(ruleId) ?? 0n,
+    ...grossPoints(pointsByRule.get(ruleId) ?? emptyAttribution()),
     outstandingFrozenGrantCount: outstanding.has(ruleId) ? 1 : 0,
   }));
   return { ...summarize(review), rules };
@@ -105,9 +128,10 @@ async function readReview(
   const { evaluation } = snapshot;
   if (evaluation && (!evaluation.userId.trim() || evaluation.ruleIds.some((id) => !id.trim())))
     return null;
-  const outstanding = new Set(evaluation?.ruleIds);
+  const frozenRules = new Set(evaluation?.ruleIds);
+  const outstanding = new Set(frozenRules);
   const totals = new Map<string, bigint>();
-  const pointsByRule = new Map<string, bigint>();
+  const pointsByRule = new Map<string, Attribution>();
   for (const { userId, ruleId, points } of snapshot.grants) {
     if (
       !userId?.trim() ||
@@ -117,10 +141,18 @@ async function readReview(
       points <= 0
     )
       return null;
-    if (userId === evaluation?.userId) outstanding.delete(ruleId);
     const gross = BigInt(points);
     totals.set(userId, (totals.get(userId) ?? 0n) + gross);
-    pointsByRule.set(ruleId, (pointsByRule.get(ruleId) ?? 0n) + gross);
+    const attribution = pointsByRule.get(ruleId) ?? emptyAttribution();
+    // Classification depends on the frozen pair, never on posting order or
+    // whether an earlier grant has already cleared the outstanding rule.
+    if (userId === evaluation?.userId && frozenRules.has(ruleId)) {
+      attribution.frozenMatchedGrossPoints += gross;
+      outstanding.delete(ruleId);
+    } else {
+      attribution.unattributedGrossPoints += gross;
+    }
+    pointsByRule.set(ruleId, attribution);
   }
   const members = [...totals]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))

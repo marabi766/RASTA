@@ -182,9 +182,24 @@ function breakdown(
   );
 }
 
-const originalRules = [
-  { ruleId: 'global', matchedGrossPoints: 3n, outstandingFrozenGrantCount: 0 },
-  { ruleId: 'local', matchedGrossPoints: 5n, outstandingFrozenGrantCount: 0 },
+const globalRule = {
+  ruleId: 'global',
+  matchedGrossPoints: 3n,
+  frozenMatchedGrossPoints: 0n,
+  unattributedGrossPoints: 3n,
+  outstandingFrozenGrantCount: 0,
+};
+const localRule = {
+  ruleId: 'local',
+  matchedGrossPoints: 5n,
+  frozenMatchedGrossPoints: 0n,
+  unattributedGrossPoints: 5n,
+  outstandingFrozenGrantCount: 0,
+};
+const legacyRules = [globalRule, localRule];
+const evaluatedRules = [
+  globalRule,
+  { ...localRule, frozenMatchedGrossPoints: 5n, unattributedGrossPoints: 0n },
 ];
 
 function balances(tx: Tx, organizationId: string): Promise<unknown[]> {
@@ -256,9 +271,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
-  it('tracks only the unposted sibling for this buyer, order and subject across replay', async () => {
-    await check('REVERSED', async (tx) => {
-      await applied(tx, gross, 1n);
+  it('tracks the frozen subject across partial and full reversals and late posting', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      await applied(tx, gross - 1n, 1n);
       const otherGrant = id('RWD');
       await tx.$executeRaw`
         INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
@@ -284,6 +299,39 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                ('wrong-order', ${buyer}, 'waiting', 'ORDER_COMPLETED', ${id('ORD')}, 7, false, 0, NULL, 'IRR', 'member-a'),
                (${otherGrant}, ${buyer}, 'waiting', 'ORDER_COMPLETED', ${order}, 7, false, 0, NULL, 'IRR', 'member-b')
       `;
+      const review = {
+        status: 'APPLIED',
+        hasPendingCase: false,
+        matchedGrossPoints: 15n,
+        frozenMatchedGrossPoints: 5n,
+        unattributedGrossPoints: 10n,
+        affectedMemberCount: 2,
+        outstandingFrozenGrantCount: 1,
+      };
+      const byRule = {
+        ...review,
+        rules: [
+          ...evaluatedRules,
+          {
+            ruleId: 'waiting',
+            matchedGrossPoints: 7n,
+            frozenMatchedGrossPoints: 0n,
+            unattributedGrossPoints: 7n,
+            outstandingFrozenGrantCount: 1,
+          },
+        ],
+      };
+      const partial = { ...byRule, status: 'PARTIALLY_APPLIED' };
+      const beforePartial = await writes(tx);
+      await expect(breakdown(tx)).resolves.toStrictEqual(partial);
+      await expect(breakdown(tx)).resolves.toStrictEqual(partial);
+      expect(await writes(tx)).toBe(beforePartial);
+
+      await applied(tx, 1n, 0n);
+      await tx.$executeRaw`
+        UPDATE pg_temp."transaction" SET status = 'REVERSED'
+        WHERE organization_id = ${buyer} AND id = ${transaction}
+      `;
       const before = await writes(tx);
       const outstanding = {
         status: 'APPLIED',
@@ -292,23 +340,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       };
       await expect(impact(tx)).resolves.toStrictEqual(outstanding);
       await expect(impact(tx)).resolves.toStrictEqual(outstanding);
-      const review = {
-        status: 'APPLIED',
-        hasPendingCase: false,
-        matchedGrossPoints: 15n,
-        affectedMemberCount: 2,
-        outstandingFrozenGrantCount: 1,
-      };
       await expect(summary(tx)).resolves.toStrictEqual(review);
       await expect(summary(tx, foreign)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toStrictEqual(review);
-      const byRule = {
-        ...review,
-        rules: [
-          ...originalRules,
-          { ruleId: 'waiting', matchedGrossPoints: 7n, outstandingFrozenGrantCount: 1 },
-        ],
-      };
       await expect(breakdown(tx)).resolves.toStrictEqual(byRule);
       await expect(breakdown(tx, foreign)).resolves.toBeNull();
       await expect(breakdown(tx)).resolves.toStrictEqual(byRule);
@@ -331,20 +365,28 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       };
       await expect(impact(tx)).resolves.toStrictEqual(posted);
       await expect(impact(tx)).resolves.toStrictEqual(posted);
-      await expect(summary(tx)).resolves.toStrictEqual({
+      const afterPosting = {
         ...review,
         matchedGrossPoints: 19n,
+        frozenMatchedGrossPoints: 9n,
         outstandingFrozenGrantCount: 0,
-      });
-      await expect(breakdown(tx)).resolves.toStrictEqual({
-        ...review,
-        matchedGrossPoints: 19n,
-        outstandingFrozenGrantCount: 0,
+      };
+      await expect(summary(tx)).resolves.toStrictEqual(afterPosting);
+      const postedByRule = {
+        ...afterPosting,
         rules: [
-          ...originalRules,
-          { ruleId: 'waiting', matchedGrossPoints: 11n, outstandingFrozenGrantCount: 0 },
+          ...evaluatedRules,
+          {
+            ruleId: 'waiting',
+            matchedGrossPoints: 11n,
+            frozenMatchedGrossPoints: 4n,
+            unattributedGrossPoints: 7n,
+            outstandingFrozenGrantCount: 0,
+          },
         ],
-      });
+      };
+      await expect(breakdown(tx)).resolves.toStrictEqual(postedByRule);
+      await expect(breakdown(tx)).resolves.toStrictEqual(postedByRule);
       expect(await writes(tx)).toBe(after);
     });
   });
@@ -471,6 +513,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         status: 'REJECTED',
         hasPendingCase: false,
         matchedGrossPoints: 0n,
+        frozenMatchedGrossPoints: 0n,
+        unattributedGrossPoints: 0n,
         affectedMemberCount: 0,
         outstandingFrozenGrantCount: 0,
       };
@@ -492,6 +536,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         status: 'PENDING',
         hasPendingCase: true,
         matchedGrossPoints: 15n,
+        frozenMatchedGrossPoints: 0n,
+        unattributedGrossPoints: 15n,
         affectedMemberCount: 2,
         outstandingFrozenGrantCount: 0,
       });
@@ -513,11 +559,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         status: 'PARTIALLY_APPLIED',
         hasPendingCase: false,
         matchedGrossPoints: 8n,
+        frozenMatchedGrossPoints: 0n,
+        unattributedGrossPoints: 8n,
         affectedMemberCount: 1,
         outstandingFrozenGrantCount: 0,
       };
       await expect(summary(tx)).resolves.toStrictEqual(review);
-      await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: originalRules });
+      await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: legacyRules });
       await expect(impact(tx)).resolves.toStrictEqual({
         status: 'PARTIALLY_APPLIED',
         members: [members[0]],
@@ -550,6 +598,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         status: 'APPLIED',
         hasPendingCase: false,
         matchedGrossPoints: 15n,
+        frozenMatchedGrossPoints: 0n,
+        unattributedGrossPoints: 15n,
         affectedMemberCount: 2,
         outstandingFrozenGrantCount: 0,
       };
@@ -677,6 +727,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           status: 'PARTIALLY_APPLIED',
           hasPendingCase,
           matchedGrossPoints: 8n,
+          frozenMatchedGrossPoints: 0n,
+          unattributedGrossPoints: 8n,
           affectedMemberCount: 1,
           outstandingFrozenGrantCount: 0,
         };
@@ -688,7 +740,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         await expect(summary(tx)).resolves.toStrictEqual(review);
         await expect(summary(tx, foreign)).resolves.toBeNull();
         await expect(summary(tx)).resolves.toStrictEqual(review);
-        await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: originalRules });
+        await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: legacyRules });
         await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toStrictEqual({
           status: 'APPLIED',
           rewardIds,
