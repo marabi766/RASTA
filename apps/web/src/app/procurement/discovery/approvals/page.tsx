@@ -1,0 +1,138 @@
+import { notFound, redirect } from 'next/navigation';
+import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
+import { formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { pageParamsWithContext } from '@/server/page-context';
+import { INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
+import { rfqEnabled } from '@/server/rfq-capability';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
+import {
+  AppShell,
+  ButtonLink,
+  EmptyState,
+  Identifier,
+  NoAccessState,
+  PageHeader,
+  Section,
+  TopBar,
+} from '@/ui';
+import { Fact, formatCount } from '../../ProcurementFacts';
+import { ProcurementReadError } from '../../ProcurementReadError';
+
+export const dynamic = 'force-dynamic';
+
+export default async function ApprovalsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
+  if (!rfqEnabled()) notFound();
+  const session = await currentSession();
+  if (!session) redirect('/login?returnTo=' + encodeURIComponent(INBOX_PATH));
+  if (!sessionAuthority(session)?.organizationId) notFound();
+  const context = await pageParamsWithContext(session, searchParams);
+  const result = await readApproverInbox(session, context);
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
+    >
+      <PageHeader
+        title="کارتابل تأیید سفارش خرید"
+        description="شرایط ثبت‌شده هنگام درخواست را برای گام جاری ببینید. این صفحه فقط برای مشاهده است."
+      />
+      <div dir="rtl" className="flex flex-col gap-6">
+        {result.kind === 'FORBIDDEN' && (
+          <NoAccessState description="کارتابل برای سازمان یا نقش فعلی در دسترس نیست." />
+        )}
+        {result.kind === 'UNAVAILABLE' && (
+          <ProcurementReadError
+            description="دریافت کارتابل ممکن نشد. کمی بعد دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+        )}
+        {result.kind === 'EXPIRED' && (
+          <EmptyState
+            title="پیوند صفحه معتبر نیست"
+            action={<ButtonLink href={INBOX_PATH}>بازگشت به صفحه اول</ButtonLink>}
+          />
+        )}
+        {result.kind === 'OK' && (
+          <>
+            {result.items.length === 0 && (
+              <EmptyState
+                title={
+                  result.first
+                    ? 'درخواستی در انتظار تأیید شما نیست'
+                    : 'درخواست دیگری برای نمایش نیست'
+                }
+              />
+            )}
+            {result.items.map(({ approvalId, currentStepOrder, terms }, index) => (
+              <Section
+                key={terms.organizationId + ':' + approvalId}
+                headingId={'approval-' + index}
+                title={
+                  <>
+                    گام {formatCount(currentStepOrder)} · درخواست{' '}
+                    <Identifier>{approvalId}</Identifier>
+                  </>
+                }
+              >
+                <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <Fact label="سازمان خریدار">
+                    <Identifier>{terms.organizationId}</Identifier>
+                  </Fact>
+                  <Fact label="استعلام">
+                    <Identifier>{terms.rfqId}</Identifier> · نسخه {formatCount(terms.rfqVersion)}
+                  </Fact>
+                  <Fact label="سازمان تأمین‌کننده">
+                    <Identifier>{terms.supplierOrganizationId}</Identifier>
+                  </Fact>
+                  <Fact label="پیشنهاد قیمت">
+                    <Identifier>{terms.quotationId}</Identifier> · ویرایش{' '}
+                    {formatCount(terms.revision)}
+                  </Fact>
+                  <Fact label="رتبه پیشنهاد">
+                    {formatCount(terms.rank)} {terms.tied ? ' (مشترک)' : ' (منفرد)'}
+                  </Fact>
+                  <Fact label="مقدار">{formatCount(terms.quantity)}</Fact>
+                  <Fact label="قیمت واحد">
+                    <bdi>{formatMoney(terms.unitPriceMinor)}</bdi>
+                  </Fact>
+                  <Fact label="مبلغ کل">
+                    <bdi>{formatMoney(terms.amountMinor)}</bdi>
+                  </Fact>
+                  <Fact label="اثر انگشت ماتریس ارزیابی">
+                    <Identifier>{terms.matrixDigest}</Identifier>
+                  </Fact>
+                  <div className="col-span-full">
+                    <dt className="text-sm text-content-muted">دلیل انتخاب</dt>
+                    <dd className="whitespace-pre-wrap wrap-anywhere">
+                      <bdi>{terms.justification ?? 'ثبت نشده است'}</bdi>
+                    </dd>
+                  </div>
+                </dl>
+              </Section>
+            ))}
+            <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
+              {!result.first && (
+                <ButtonLink href={INBOX_PATH} tone="secondary">
+                  صفحه اول
+                </ButtonLink>
+              )}
+              {result.nextHref && <ButtonLink href={result.nextHref}>صفحه بعد</ButtonLink>}
+            </nav>
+          </>
+        )}
+      </div>
+    </AppShell>
+  );
+}
