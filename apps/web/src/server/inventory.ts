@@ -14,7 +14,7 @@ import {
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
-import type { OrderDetail } from './orders';
+import { ORDERS_PER_PAGE, type Order } from './orders';
 import { pageHref } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
 import { RETURN_ORDER_ID_PATTERN, sideOf } from './returns';
@@ -454,41 +454,77 @@ export interface OrderShipments {
   }[];
 }
 
-/** Supplier-entered references are hints only (ADR-056 §2). Never derive order actions here. */
+type ShipmentOrder = Pick<Order, 'id' | 'buyerOrganizationId' | 'supplierOrganizationId'>;
+
 export async function readOrderShipments(
   session: WebSession,
-  order: Pick<OrderDetail, 'id' | 'buyerOrganizationId' | 'supplierOrganizationId'>,
+  order: ShipmentOrder,
 ): Promise<OrderShipments | null> {
+  const { id } = order;
+  const side = session.organizationId === order.buyerOrganizationId ? 'consignee' : 'origin';
+  const matches = await readOrderShipmentBatch(session, [order], side);
+  return matches?.get(id) ?? null;
+}
+
+/** One bounded scan per page. Supplier references are hints only (ADR-056 §2). */
+export async function readOrderShipmentBatch(
+  session: WebSession,
+  orders: readonly ShipmentOrder[],
+  side: ShipmentSide,
+): Promise<ReadonlyMap<string, OrderShipments> | null> {
+  if (!orders.length || orders.length > ORDERS_PER_PAGE) return null;
   const pinned = { ...session };
   const authority = sessionAuthority(pinned);
-  const { id, buyerOrganizationId, supplierOrganizationId } = order;
-  if (!authority?.organizationId || supplierOrganizationId === buyerOrganizationId) return null;
-  const party = sideOf(authority, order);
-  if (party === null) return null;
-  const side = party === 'BUYER' ? 'consignee' : 'origin';
+  if (!authority?.organizationId) return null;
+  const party = side === 'consignee' ? 'BUYER' : 'SUPPLIER';
+  const targets = new Map<
+    string,
+    { order: ShipmentOrder; items: OrderShipments['items'][number][] }
+  >();
+  for (const order of orders) {
+    if (
+      !RETURN_ORDER_ID_PATTERN.test(order.id) ||
+      targets.has(order.id) ||
+      order.supplierOrganizationId === order.buyerOrganizationId ||
+      sideOf(authority, order) !== party
+    )
+      return null;
+    const { id, buyerOrganizationId, supplierOrganizationId } = order;
+    targets.set(id, { order: { id, buyerOrganizationId, supplierOrganizationId }, items: [] });
+  }
   if (
-    !RETURN_ORDER_ID_PATTERN.test(id) ||
     !moduleEnabled('parts') ||
     !provincePageEnabled('/inventory/shipments') ||
     !shipmentVisibility(authority.roles, side)[side]
   )
     return null;
 
-  const items: OrderShipments['items'][number][] = [];
+  function finish(state: 'complete' | 'partial' | 'invalid'): ReadonlyMap<string, OrderShipments> {
+    return new Map(
+      Array.from(targets, ([id, { items }]) => [
+        id,
+        { complete: state === 'complete', items: state === 'invalid' ? [] : items },
+      ]),
+    );
+  }
   const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < ORDER_SHIPMENT_PAGE_LIMIT; page++) {
-    const result = await readShipmentPage(pinned, side, cursor, orderShipmentPage);
+    const result = await readShipmentPage(pinned, side, cursor, orderShipmentPage).catch(
+      () => null,
+    );
+    if (!result) return finish('invalid');
     if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') return null;
-    if (result.kind !== 'OK') return { complete: false, items: [] };
+    if (result.kind !== 'OK') return finish('invalid');
     for (const shipment of result.data.items) {
-      if (seen.has(shipment.id)) return { complete: false, items: [] };
+      if (seen.has(shipment.id)) return finish('invalid');
       seen.add(shipment.id);
+      const target = shipment.orderReference && targets.get(shipment.orderReference);
       if (
-        shipment.orderReference !== id ||
-        shipment.organizationId !== supplierOrganizationId ||
-        shipment.consigneeOrganizationId !== buyerOrganizationId
+        !target ||
+        shipment.organizationId !== target.order.supplierOrganizationId ||
+        shipment.consigneeOrganizationId !== target.order.buyerOrganizationId
       )
         continue;
       const { id: key, status, dispatchedAt, deliveredAt } = shipment;
@@ -498,8 +534,8 @@ export async function readOrderShipments(
         (status === 'DELIVERED') !== (deliveredAt !== null) ||
         (status !== 'CREATED') !== (dispatchedAt !== null)
       )
-        return { complete: false, items: [] };
-      items.push({
+        return finish('invalid');
+      target.items.push({
         id: key,
         status,
         // A nonempty query keeps the acting organization's context on the shipment link.
@@ -509,12 +545,12 @@ export async function readOrderShipments(
       });
     }
     const { hasMore, nextCursor } = result.data;
-    if (!hasMore) return { complete: nextCursor === null, items };
+    if (!hasMore) return finish(nextCursor === null ? 'complete' : 'partial');
     if (!nextCursor || cursors.has(nextCursor)) break;
     cursors.add(nextCursor);
     cursor = nextCursor;
   }
-  return { complete: false, items };
+  return finish('partial');
 }
 
 export function fetchShipment(

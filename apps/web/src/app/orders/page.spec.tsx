@@ -59,6 +59,8 @@ jest.mock('@/server/env', () => ({
     WEB_PUBLIC_ORIGIN: 'http://portal.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_INVENTORY_ROLES: ['OPERATOR'],
+    WEB_INVENTORY_READER_ROLES: ['FLEET_MANAGER'],
   }),
 }));
 
@@ -115,6 +117,7 @@ async function visit(
   items: ReturnType<typeof row>[],
   nextCursor: string | null = null,
   active: WebSession = session,
+  shipmentPages: readonly object[] = [],
 ): Promise<void> {
   const target = new URL(url, 'http://portal.test');
   expect(target.pathname).toBe('/orders');
@@ -123,14 +126,17 @@ async function visit(
   gateway
     .mockResolvedValueOnce({ data: { items, nextCursor }, correlationId: 'orders-test' })
     .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+  for (const data of shipmentPages) {
+    gateway.mockResolvedValueOnce({ data, correlationId: 'inventory-test' });
+  }
   const page = await OrdersPage({
     searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
   });
-  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(gateway).toHaveBeenCalledTimes(2 + shipmentPages.length);
   const [[request], [disclosure]] = gateway.mock.calls;
   expect(request.path).toBe(`/v1/orders?${expected}`);
   expect(disclosure.path).toBe('/v1/wallets/provider/disclosure');
-  for (const { credential } of [request, disclosure]) {
+  for (const [{ credential }] of gateway.mock.calls) {
     expect(credentialHeaders(credential)).toEqual({
       authorization: `Bearer ${active.accessToken}`,
       'x-organization-id': active.organizationId,
@@ -140,6 +146,162 @@ async function visit(
   cleanup();
   render(<>{children}</>);
 }
+
+describe('buyer receipt queue shipments', () => {
+  const recipient = {
+    ...session,
+    accessToken: actingAccessToken('ORG_B', [], {
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: [
+        'ORG_A:ORGANIZATION_ADMIN',
+        'ORG_A:PROCUREMENT_USER',
+        'ORG_B:ORGANIZATION_ADMIN',
+        'ORG_B:PROCUREMENT_USER',
+      ],
+    }),
+  };
+  const query = { role: 'BUYER' };
+  const url = pageHref(recipient, '/orders', query);
+  const expected = `role=BUYER&limit=${ORDERS_PER_PAGE}`;
+  const first = {
+    ...row('BUYER', 'AWAITING_RECEIPT_CONFIRMATION'),
+    id: 'ORD_01J0000000000000000000000A',
+    availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'],
+  };
+  const second = {
+    ...first,
+    id: 'ORD_01J0000000000000000000000B',
+    supplierOrganizationId: 'ORG_C',
+  };
+  const delivered = {
+    id: 'SHP_01J0000000000000000000000A',
+    organizationId: first.supplierOrganizationId,
+    consigneeOrganizationId: first.buyerOrganizationId,
+    originWarehouseId: 'WHS_PRIVATE',
+    orderReference: first.id,
+    legs: [{ sequence: 1, carrierName: 'private-carrier', carrierReference: 'private-code' }],
+    status: 'DELIVERED',
+    createdAt: first.createdAt,
+    dispatchedAt: '2026-09-20T08:00:00.000Z',
+    deliveredAt: '2026-09-21T08:00:00.000Z',
+    version: 3,
+  };
+  const transit = {
+    ...delivered,
+    id: 'SHP_01J0000000000000000000000B',
+    orderReference: second.id,
+    organizationId: second.supplierOrganizationId,
+    status: 'DISPATCHED',
+    deliveredAt: null,
+    version: 2,
+  };
+  const page = (items: object[], nextCursor: string | null = null) => ({
+    items,
+    nextCursor,
+    hasMore: nextCursor !== null,
+  });
+  const tracking = /رهگیری محموله/;
+  const incomplete = /فهرست محموله‌ها کامل نیست/;
+
+  it('shares consignee reads, matching each tracking link to its order and supplier only', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    const wrongSupplier = {
+      ...delivered,
+      id: 'SHP_01J0000000000000000000000C',
+      organizationId: 'ORG_C',
+    };
+    const unrelated = {
+      ...delivered,
+      id: 'SHP_01J0000000000000000000000D',
+      orderReference: 'ORD_01J0000000000000000000000E',
+    };
+    await visit(url, expected, [first, second], null, recipient, [
+      page([transit, unrelated], 'next'),
+      page([wrongSupplier, delivered]),
+    ]);
+    const path = '/v1/shipments?limit=20&side=consignee';
+    expect(
+      jest
+        .mocked(callGateway)
+        .mock.calls.slice(2)
+        .map(([request]) => request.path),
+    ).toEqual([path, `${path}&cursor=next`]);
+    for (const [order, shipment, label] of [
+      [first, delivered, 'تحویل‌شده'],
+      [second, transit, 'ارسال‌شده، در راه'],
+    ] as const) {
+      const item = within(screen.getByRole('link', { name: `سفارش ${order.id}` }).closest('li')!);
+      expect(item.getByText(label)).toBeVisible();
+      const link = item.getByRole('link', { name: tracking });
+      expect(href(link)).toBe(
+        pageHref(recipient, `/inventory/shipments/${shipment.id}`, { from: 'order' }),
+      );
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const detail = pageHref(recipient, `/orders/${order.id}`, query);
+      expect(href(item.getByRole('link', { name: 'تأیید دریافت' }))).toBe(
+        `${detail}#command-CONFIRM_RECEIPT`,
+      );
+    }
+    expect(document.body.innerHTML).not.toMatch(/WHS_PRIVATE|private-carrier|private-code/);
+    expect(screen.queryByText(incomplete)).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('bounds the whole queue at five pages and distinguishes partial evidence from no matches', async () => {
+    await visit(
+      url,
+      expected,
+      [first, second],
+      null,
+      recipient,
+      Array.from({ length: 5 }, (_, i) => page(i === 0 ? [transit] : [], `more-${i}`)),
+    );
+    expect(screen.getAllByText(incomplete)).toHaveLength(2);
+    expect(screen.queryByText(/در فهرست قابل مشاهده/)).toBeNull();
+    expect(screen.getByRole('link', { name: tracking })).toHaveTextContent(transit.id);
+    expect(screen.getAllByRole('link', { name: 'تأیید دریافت' })).toHaveLength(2);
+  });
+
+  it.each([
+    ['missing delivery evidence', { ...delivered, deliveredAt: null }],
+    ['another consignee', { ...delivered, consigneeOrganizationId: 'ORG_B' }],
+    ['duplicate shipment', transit],
+  ] as const)(
+    'discards ambiguous evidence on %s without changing receipt actions',
+    async (_, invalid) => {
+      await visit(url, expected, [first, second], null, recipient, [
+        page([transit], 'more'),
+        page([invalid]),
+      ]);
+      expect(screen.getAllByText(incomplete)).toHaveLength(2);
+      expect(screen.queryByRole('link', { name: tracking })).toBeNull();
+      expect(screen.getAllByRole('link', { name: 'تأیید دریافت' })).toHaveLength(2);
+    },
+  );
+
+  it('does not read inventory without consignee access or eligible commands', async () => {
+    await visit('/orders', expected, [first]);
+    expect(screen.getByRole('link', { name: 'تأیید دریافت' })).toBeVisible();
+    expect(screen.queryByText(incomplete)).toBeNull();
+    const blocked = { ...first, availableActions: [] };
+    await visit(url, expected, [blocked], null, recipient);
+    expect(screen.queryByRole('link', { name: 'تأیید دریافت' })).toBeNull();
+  });
+
+  it('rejects stale organization context before reads and starts the next queue without prior evidence', async () => {
+    await visit(url, expected, [first], null, recipient, [page([delivered])]);
+    expect(screen.getByRole('link', { name: tracking })).toBeVisible();
+    const switched = { ...recipient, organizationId: 'ORG_B' };
+    const restart = await expectOrdersRestart(
+      Object.fromEntries(new URL(url, 'http://portal.test').searchParams),
+      switched,
+    );
+    const current = { ...second, buyerOrganizationId: 'ORG_B' };
+    await visit(restart, expected, [current], null, switched, [page([])]);
+    expect(screen.queryByRole('link', { name: tracking })).toBeNull();
+    expect(screen.getByText(/در فهرست قابل مشاهده/)).toBeVisible();
+  });
+});
 
 describe.each(['SUPPLIER', 'BUYER'] as const)('orders as %s', (role) => {
   const first = `role=${role}&limit=${ORDERS_PER_PAGE}`;

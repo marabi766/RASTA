@@ -5,6 +5,7 @@ import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { ORDER_LIST_ROLES, type OrderListRole } from '@/lib/order-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
+import { readOrderShipmentBatch } from '@/server/inventory';
 import { fetchOrders, type OrderListQuery } from '@/server/orders';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
@@ -12,7 +13,7 @@ import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
-import { OrdersScreen } from './OrdersScreen';
+import { OrdersScreen, receiptQueueOrders } from './OrdersScreen';
 
 /**
  * The `/orders` route — سفارش‌ها (docs/16 § ۱۶٫۶, `PROCUREMENT_USER`,
@@ -47,8 +48,9 @@ export default async function OrdersPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<ReactElement> {
-  const session = await currentSession();
-  if (!session) redirect('/login?returnTo=/orders');
+  const active = await currentSession();
+  if (!active) redirect('/login?returnTo=/orders');
+  const session = { ...active };
 
   const { kind, params } = await pageParamsWithContext(session, searchParams);
   // A dispute without an order ID links here with only the buyer's or supplier's context.
@@ -62,6 +64,14 @@ export default async function OrdersPage({
 
   const result = await fetchOrders(session, query);
   const demoMode = await fetchDemoMode(session);
+  const shipments =
+    query.role === 'BUYER' && result.kind === 'OK'
+      ? await readOrderShipmentBatch(
+          session,
+          receiptQueueOrders(result.data, demoMode),
+          'consignee',
+        )
+      : null;
 
   return renderOrdersPage(
     session,
@@ -69,6 +79,7 @@ export default async function OrdersPage({
       result={result}
       query={{ ...query, context: pageContext(session) }}
       demoMode={demoMode}
+      shipments={shipments}
     />,
   );
 }
