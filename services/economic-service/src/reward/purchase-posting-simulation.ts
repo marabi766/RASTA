@@ -1,5 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { FactoryProvider } from '@nestjs/common';
 import {
+  eventEnvelopeSchema,
   ID_PREFIXES,
   organizationIdSchema,
   prefixedIdSchema,
@@ -13,6 +15,7 @@ import { settlementIdSchema } from '../settlement/dto';
 import { invalidCursor } from '../shared/cursor';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
+import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
 import {
@@ -558,27 +561,107 @@ export class PurchasePostingSimulation {
   }
 }
 
-/**
- * Opt in with verified fixture readers only. Inject PurchasePostingSimulation
- * for both SYSTEM deliveries and private controller reads. Allocate the store
- * inside Nest's factory so reusing the provider never shares points across apps.
- */
-export function purchasePostingFixtureProvider({
-  readFixture,
-  readReversal,
-  reversalDb,
-}: {
-  readFixture: ReadFixture;
+interface PurchaseFixtureAdapters {
+  reservation: Parameters<typeof reservePurchasePoints>[1];
+  readDelivery(scope: Readonly<Scope>): Promise<{ event: unknown; asOf: Date } | null>;
+  readFrozen(key: Readonly<z.infer<typeof source>>): Promise<{
+    evaluation: unknown;
+    details: unknown;
+  } | null>;
   readReversal: ReadReversal;
   reversalDb: ReversalReader;
-}): FactoryProvider<PurchasePostingSimulation> {
+}
+
+// Bind the delivery to the requested order before taking any reservation locks.
+// reservePurchasePoints validates the complete claim against both owners.
+const delivery = eventEnvelopeSchema.extend({
+  payload: z.looseObject({ settlementId: settlementIdSchema, completedAt: z.string() }),
+});
+const frozenEvaluation = evidenceSchema.shape.evaluation.extend({
+  eventId: eventEnvelopeSchema.shape.eventId,
+  occurredAt: z.date(),
+});
+
+function reservationReader({
+  reservation,
+  readDelivery,
+  readFrozen,
+}: PurchaseFixtureAdapters): ReadFixture {
+  // A duplicate verifies the owners again but returns no candidates. Only the
+  // original decision in this app may authenticate the frozen rows on retry.
+  const originals = new Map<
+    string,
+    {
+      decision: Extract<PurchasePointsDecision, { eligible: true }>;
+      eventId: string;
+      payload: z.infer<typeof delivery>['payload'];
+    }
+  >();
+  return async (scope) => {
+    const input = await readDelivery({ ...scope });
+    if (!input) return null;
+    const event = delivery.parse(input.event);
+    const { organizationId, orderId, userId } = scope;
+    if (event.tenantId !== organizationId || event.aggregateId !== orderId) return null;
+    const key = JSON.stringify([organizationId, orderId]);
+    const decision = await reservePurchasePoints(
+      event,
+      {
+        ...reservation,
+        marketplace: {
+          async order(tenant, id) {
+            const order = await reservation.marketplace.order(tenant, id);
+            return z.object({ placedBy: z.literal(userId) }).safeParse(order).success
+              ? order
+              : null;
+          },
+        },
+      },
+      z.date().parse(input.asOf),
+    );
+
+    if (decision.eligible) {
+      if (originals.has(key) || decision.userId !== userId) return null;
+      originals.set(key, { decision, eventId: event.eventId, payload: event.payload });
+    } else if (decision.reason !== 'ALREADY_EVALUATED') return null;
+
+    const original = originals.get(key);
+    if (
+      !original ||
+      original.decision.userId !== userId ||
+      !isDeepStrictEqual(original.payload, event.payload)
+    )
+      return null;
+    const frozen = await readFrozen({ ...original.decision.source });
+    if (!frozen) return null;
+    const { eventId, occurredAt, ...evaluation } = frozenEvaluation.parse(frozen.evaluation);
+    if (
+      eventId !== original.eventId ||
+      occurredAt.getTime() !== Date.parse(event.payload.completedAt)
+    )
+      return null;
+    return {
+      settlementId: event.payload.settlementId,
+      decision: original.decision,
+      evaluation,
+      details: frozen.details,
+    };
+  };
+}
+
+/** Opt in only with isolated adapters. Never register in the production module. */
+export function purchasePostingFixtureProvider(
+  createAdapters: () => PurchaseFixtureAdapters,
+): FactoryProvider<PurchasePostingSimulation> {
   return {
     provide: PurchasePostingSimulation,
-    useFactory: () =>
-      new PurchasePostingSimulation(
-        readFixture,
-        readReversal,
-        new PurchasePostingFixtureStore(reversalDb),
-      ),
+    useFactory: () => {
+      const fixture = createAdapters();
+      return new PurchasePostingSimulation(
+        reservationReader(fixture),
+        fixture.readReversal,
+        new PurchasePostingFixtureStore(fixture.reversalDb),
+      );
+    },
   };
 }
