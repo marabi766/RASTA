@@ -50,6 +50,7 @@ const activity = {
 };
 const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
+const unmatchedGrants = 'unmatched';
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
@@ -63,12 +64,14 @@ function evaluationLabel(matches: boolean | undefined): string {
 function PurchaseHistory({
   groups,
   detail,
+  unmatchedFilter,
   ruleFiltered,
   detailHref,
   ruleHref,
 }: {
   groups: PurchaseGroup[];
   detail: boolean;
+  unmatchedFilter?: { active: boolean; grants: PurchaseGroup['grants']; href: string };
   ruleFiltered: boolean;
   detailHref: (token: string) => string;
   ruleHref: (token: string) => string;
@@ -95,8 +98,24 @@ function PurchaseHistory({
                 <strong className="tabular-nums">{points(outstandingRuleCount)}</strong>
               </p>
             )}
+            {unmatchedFilter && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <p>
+                  جمع پاداش‌های خارج از قواعد ارزیابی اولیه{' '}
+                  <strong className="tabular-nums">
+                    {points(unmatchedFilter.grants.reduce((sum, grant) => sum + grant.points, 0))}{' '}
+                    از {points(subtotal)} امتیاز
+                  </strong>
+                </p>
+                <ButtonLink tone="quiet" href={unmatchedFilter.href}>
+                  {unmatchedFilter.active
+                    ? 'نمایش همهٔ پاداش‌های این خرید'
+                    : 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه'}
+                </ButtonLink>
+              </div>
+            )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
-              {grants.map(
+              {(unmatchedFilter?.active ? unmatchedFilter.grants : grants).map(
                 ({ points: value, grantedAt, ruleToken, matchesEvaluation }, component) => (
                   <li
                     key={component}
@@ -359,7 +378,12 @@ export default async function RewardsPage({
     limit: rule && expanded ? String(pageLimit) : undefined,
   });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
-  const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
+  const historyHref = (
+    expand: boolean,
+    cursor?: string,
+    token?: string,
+    grants?: typeof unmatchedGrants,
+  ): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: purchases ? PURCHASE_HISTORY : undefined,
       limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
@@ -368,7 +392,27 @@ export default async function RewardsPage({
       rule,
       cursor,
       detail: token,
+      grants,
     });
+  // A verified purchase detail contains one group. Older replies omit attribution.
+  const unmatched =
+    detail && result.kind === 'OK'
+      ? result.data.purchaseGroups?.[0]?.grants.filter((grant) => grant.matchesEvaluation === false)
+      : undefined;
+  const unmatchedOnly = params.grants === unmatchedGrants;
+  const unmatchedFilter =
+    unmatched?.length && typeof params.detail === 'string'
+      ? {
+          active: unmatchedOnly,
+          grants: unmatched,
+          href: historyHref(
+            expanded,
+            returnCursor,
+            params.detail,
+            unmatchedOnly ? undefined : unmatchedGrants,
+          ),
+        }
+      : undefined;
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
@@ -553,7 +597,7 @@ export default async function RewardsPage({
               {rule &&
                 (detail ? (
                   <p className="mb-2 text-sm text-content-muted">
-                    جزئیات این خرید پاداش‌های همهٔ قواعد را نشان می‌دهد.
+                    جمع ناخالص این خرید شامل پاداش‌های همهٔ قواعد است.
                   </p>
                 ) : (
                   <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -565,7 +609,7 @@ export default async function RewardsPage({
                 ))}
               {detail && (grantedFrom || grantedThrough) && (
                 <p className="mb-2 text-sm text-content-muted">
-                  جزئیات این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
+                  جمع ناخالص این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
                 </p>
               )}
               {!!result.data.outstandingPurchases?.length && (
@@ -664,6 +708,7 @@ export default async function RewardsPage({
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
                   detail={detail}
+                  unmatchedFilter={unmatchedFilter}
                   ruleFiltered={!!rule}
                   detailHref={(token) => historyHref(expanded, returnCursor, token)}
                   ruleHref={ruleHref}
@@ -728,6 +773,7 @@ export default async function RewardsPage({
                       expanded,
                       returnCursor,
                       typeof params.detail === 'string' ? params.detail : undefined,
+                      detail && unmatchedOnly ? unmatchedGrants : undefined,
                     )
                   : '/rewards'
               }
