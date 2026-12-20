@@ -6,6 +6,9 @@ import type { PurchasePointsDecision, PurchasePointsReader } from './purchase-po
 type Subject = Parameters<PurchasePointsReader['snapshot']>;
 type Source = Subject[0];
 type Detail = Extract<PurchasePointsDecision, { eligible: true }>['candidates'][number];
+type ReservationClient = Pick<ExtendedPrismaClient, '$queryRaw' | '$executeRaw'> & {
+  readonly $transaction?: unknown;
+};
 
 export function canAccessPurchaseReservation(organizationId: string | undefined): boolean {
   const caller = tryGetContext();
@@ -20,7 +23,7 @@ export function canAccessPurchaseReservation(organizationId: string | undefined)
 
 /** Internal only. The caller holds the configuration, settlement and subject locks. */
 export class PurchaseReservationRepository {
-  constructor(private readonly tx: ExtendedPrismaClient) {
+  constructor(private readonly tx: ReservationClient) {
     // PrismaService types both the root client and its interactive transaction alike.
     if (typeof tx.$transaction === 'function') throw new Error('TRANSACTION_REQUIRED');
   }

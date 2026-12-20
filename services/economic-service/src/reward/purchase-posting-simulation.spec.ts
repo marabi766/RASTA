@@ -258,7 +258,20 @@ describe('isolated purchase posting simulation', () => {
         return sql.join('').includes('jsonb_agg') ? [full] : discover;
       },
     );
-    return { handler, settled, purchase, grant, db, read, resolve, route, state, full, discover };
+    return {
+      store,
+      handler,
+      settled,
+      purchase,
+      grant,
+      db,
+      read,
+      resolve,
+      route,
+      state,
+      full,
+      discover,
+    };
   }
 
   it('recovers a missed reversal on settlement replay without another reservation', () =>
@@ -278,6 +291,81 @@ describe('isolated purchase posting simulation', () => {
         netPoints: '0',
       });
       expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('recovers a missed case after restart and retains the exact offset before any retry', () =>
+    runWithContext(principal, async () => {
+      const { store, settled, purchase, grant, db, read, resolve, state } =
+        await postedSettlement();
+      const restart = (previous: PurchasePostingFixtureStore): PurchasePostingFixtureStore => {
+        const saved: unknown = JSON.parse(JSON.stringify(previous.checkpoint(purchase)));
+        const fresh = PurchasePostingFixtureStore.restore(db, purchase, saved);
+        if (!fresh) throw new Error('Missing fixture posting');
+        return fresh;
+      };
+      const recovered = restart(store);
+      const handler = new PurchasePostingSimulation(read, state, recovered, resolve);
+      const duplicate = { ...settled, eventId: 'test-duplicate' };
+      expect(await Promise.all([handler.deliver(settled), handler.deliver(duplicate)])).toEqual([
+        { addedPoints: 0 },
+        { addedPoints: 0 },
+      ]);
+      const committed = recovered.checkpoint(purchase);
+      expect(committed?.offsets).toEqual([{ grantId: grant.id, points: '-5' }]);
+      expect(store.checkpoint(purchase)?.offsets).toEqual([]);
+      const fresh = restart(recovered);
+      const retry = new PurchasePostingSimulation(read, state, fresh, resolve);
+      expect(runWithContext(buyer, () => retry.myStatement(first.orderId))).toEqual({
+        originalPoints: '5',
+        compensationPoints: '-5',
+        netPoints: '0',
+      });
+      db.$queryRaw.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await retry.deliver(duplicate)).toBeNull();
+      expect(fresh.checkpoint(purchase)).toStrictEqual(committed);
+      expect(await retry.deliver(settled)).toEqual({ addedPoints: 0 });
+      expect(await retry.compensate(organizationId, caseId)).toBe(0);
+      expect(fresh.checkpoint(purchase)).toStrictEqual(committed);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('rejects foreign, incomplete or inconsistent fixture records before recovery', () =>
+    runWithContext(principal, async () => {
+      const { store, purchase, grant, db, settled, handler } = await postedSettlement();
+      const original = store.checkpoint(purchase);
+      if (!original) throw new Error('Missing fixture posting');
+      const foreign = 'ORG-TEST-OTHER';
+      const restore = (input: unknown): PurchasePostingFixtureStore | null =>
+        PurchasePostingFixtureStore.restore(db, purchase, input);
+      for (const caller of [buyer, { ...principal, organizationId: foreign }]) {
+        expect(runWithContext(caller, () => store.checkpoint(purchase))).toBeNull();
+        expect(runWithContext(caller, () => restore(original))).toBeNull();
+      }
+      const offset = { grantId: grant.id, points: '-5' };
+      const another = {
+        ...grant,
+        ruleId: `RWR_${'2'.repeat(26)}`,
+        id: second.orderId.replace('ORD', 'RWD'),
+      };
+      for (const patch of [
+        { purchase: { ...purchase, userId: 'USR-OTHER' } },
+        { claim: { ...original.claim, payerOrganizationId: foreign } },
+        { grants: [{ ...grant, points: 6 }] },
+        { offsets: [{ ...offset, points: '-4' }] },
+        { offsets: [{ ...offset, grantId: another.id }] },
+        { offsets: [offset, offset] },
+        {
+          offsets: [offset],
+          grants: [grant, another],
+          details: [...original.details, { ...original.details[0], ruleId: another.ruleId }],
+        },
+      ])
+        expect(restore({ ...original, ...patch })).toBeNull();
+      db.$queryRaw.mockResolvedValueOnce([]);
+      expect(await handler().deliver(settled)).toBeNull();
+      expect(store.checkpoint(purchase)).toStrictEqual(original);
       expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
