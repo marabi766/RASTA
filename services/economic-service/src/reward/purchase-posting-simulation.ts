@@ -5,6 +5,8 @@ import {
   userIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
+import type { SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
+import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
@@ -35,6 +37,7 @@ const detail = z.strictObject({
   periodKey: z.string().regex(/^\S+$/u),
 });
 const evidenceSchema = z.strictObject({
+  settlementId: settlementIdSchema,
   decision: z.strictObject({
     eligible: z.literal(true),
     source,
@@ -53,10 +56,50 @@ const evidenceSchema = z.strictObject({
 // Return the original verified reservePurchasePoints result together with its
 // frozen evaluation and source-scoped detail rows. A preview alone cannot post.
 type ReadFixture = (scope: Readonly<Scope>) => Promise<{
+  settlementId: string;
   decision: PurchasePointsDecision;
   evaluation: unknown;
   details: unknown;
 } | null>;
+
+const purchaseSchema = scopeSchema.extend({ settlementId: settlementIdSchema });
+type Purchase = z.infer<typeof purchaseSchema>;
+
+// Synchronous projection of the fixture's current verified economic evidence.
+// As in purchase-reversal, cases are distinct statuses across all siblings.
+// An explicit empty list means no cases. A failed lookup never means clear.
+type ReadReversal = (purchase: Readonly<Purchase>) =>
+  | (Purchase & {
+      status: TransactionStatus;
+      cases: readonly SettlementReversalStatus[];
+      fullyReversed: boolean;
+    })
+  | null;
+
+const reversalSchema = purchaseSchema.extend({
+  status: z.enum(['SETTLED', 'REVERSED']),
+  cases: z.array(z.enum(['APPLIED', 'REJECTED'])),
+  fullyReversed: z.boolean(),
+});
+
+function postingState(purchase: Purchase, read: ReadReversal): 'CLEAR' | 'REVERSED' | null {
+  try {
+    const row = reversalSchema.parse(read({ ...purchase }));
+    if (
+      row.organizationId !== purchase.organizationId ||
+      row.userId !== purchase.userId ||
+      row.orderId !== purchase.orderId ||
+      row.settlementId !== purchase.settlementId ||
+      new Set(row.cases).size !== row.cases.length ||
+      row.cases.includes('APPLIED') !== row.fullyReversed ||
+      (row.status === 'REVERSED') !== row.fullyReversed
+    )
+      return null;
+    return row.fullyReversed ? 'REVERSED' : 'CLEAR';
+  } catch {
+    return null;
+  }
+}
 
 type Rules = ReadonlyMap<string, z.infer<typeof detail>>;
 
@@ -73,31 +116,37 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
 export class PurchasePostingSimulation {
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
-  private readonly orders = new Map<string, { userId: string; rules: Rules }>();
+  private readonly orders = new Map<
+    string,
+    { userId: string; settlementId: string; rules: Rules; posted: boolean }
+  >();
 
-  constructor(private readonly readFixture: ReadFixture) {}
+  constructor(
+    private readonly readFixture: ReadFixture,
+    private readonly readReversal: ReadReversal,
+  ) {}
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     const authorized = authorizedScope(scope);
     if (!authorized) return undefined;
     const { organizationId, userId, orderId } = authorized;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-    return order?.userId === userId ? order.rules.get(ruleId)?.points : undefined;
+    return order?.posted && order.userId === userId ? order.rules.get(ruleId)?.points : undefined;
   }
 
-  /** Added fixture points, zero on exact replay, null when evidence cannot be confirmed. */
+  /** Added fixture points, zero on replay or full reversal, null if unresolved. */
   async simulate(scope: Scope): Promise<number | null> {
     const authorized = authorizedScope(scope);
     if (!authorized) return null;
     const { organizationId, userId, orderId } = authorized;
     let evidence: z.infer<typeof evidenceSchema>;
     try {
-      evidence = evidenceSchema.parse(await this.readFixture(authorized));
+      evidence = evidenceSchema.parse(await this.readFixture({ ...authorized }));
     } catch {
       return null;
     }
 
-    const { decision, evaluation, details } = evidence;
+    const { decision, evaluation, details, settlementId } = evidence;
     if (
       evaluation.organizationId !== organizationId ||
       evaluation.subjectUserId !== userId ||
@@ -119,11 +168,26 @@ export class PurchasePostingSimulation {
     )
       return null;
 
-    // No await between checking the ledger and recording the complete purchase.
+    // Read after the potentially delayed reservation. No await through insertion.
+    const state = postingState({ ...authorized, settlementId }, this.readReversal);
+    if (!state) return null;
     const key = JSON.stringify([organizationId, orderId]);
     const prior = this.orders.get(key);
-    if (prior) return prior.userId === userId && matches(prior.rules, details) ? 0 : null;
-    this.orders.set(key, { userId, rules });
+    if (prior) {
+      if (
+        prior.userId !== userId ||
+        prior.settlementId !== settlementId ||
+        !matches(prior.rules, details) ||
+        (!prior.posted && state === 'CLEAR')
+      )
+        return null;
+      return 0;
+    }
+    // Remember a reversed purchase without issuing points. Stale clearance
+    // cannot reopen it. Previously posted points belong to reversal simulation.
+    const posted = state === 'CLEAR';
+    this.orders.set(key, { userId, settlementId, rules, posted });
+    if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
   }
 }
