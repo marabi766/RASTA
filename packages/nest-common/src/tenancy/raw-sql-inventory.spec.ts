@@ -134,6 +134,17 @@ it('ADR-070 inbox review rejects removal of either current-step authority predic
     expect(unclassified(changed, inventory)).toHaveLength(1);
   }
 });
+it('ADR-070 approval history loses its review if the buyer predicate changes', () => {
+  const file = 'services/procurement-service/src/purchase-order/approval-decision-prepare.ts';
+  const source = readFileSync(join(root, file), 'utf8');
+  const predicate = 'WHERE organization_id = ${organizationId}';
+  const bound = inventory.filter((row) => row.decision === 'has bound organization predicate');
+  const before = unclassified(sites(source, file), bound);
+  for (const replacement of ['WHERE TRUE', 'WHERE organization_id = ${authorityOrganizationId}']) {
+    const changed = sites(source.replace(predicate, replacement), file);
+    expect(unclassified(changed, bound)).toHaveLength(before.length + 1);
+  }
+});
 it('unclassified and reasonless entries cannot grant approval', () => {
   const actual = sites('tx["$executeRawUnsafe"](sql)', 'fixture.ts');
   expect(actual).toHaveLength(1);

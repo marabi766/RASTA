@@ -987,6 +987,27 @@
     "decision": "has bound organization predicate"
   },
   {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 217,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest assertion that the simulated award statement never calls the query mock. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 233,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock queues synthetic reversal evidence with swapped rule awards. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 258,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock queues matching synthetic evidence for reversal and replay. No database access."
+  },
+  {
     "file": "services/economic-service/src/reward/reward.service.ts",
     "line": 360,
     "hash": "749733bdaf9877fcfa64f44e766ab8f666a0fd20ea965d4749ffb7782f5c5432",
@@ -2980,6 +3001,13 @@
     "hash": "c04412b69a8acbac90fba9b921c9619156c149e22629046812a6658798fd1919",
     "occurrence": 0,
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-decision-prepare.ts",
+    "line": 142,
+    "hash": "0c4e6d8cf2beb2b6e639f59a98047c3c7337f3703ac8dd29eb531a3941da401d",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/purchase-order/approver-inbox.ts",
