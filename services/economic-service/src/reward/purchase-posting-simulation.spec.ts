@@ -1,0 +1,265 @@
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { PurchasePostingSimulation } from './purchase-posting-simulation';
+import { reservePurchasePoints } from './purchase-reservation';
+
+const organizationId = 'ORG-TEST-BUYER';
+const supplier = 'ORG-TEST-SUPPLIER';
+const userId = 'USR-TEST-BUYER';
+const first = { organizationId, userId, orderId: 'ORD_00000000000000000000000001' };
+const second = { ...first, orderId: 'ORD_00000000000000000000000002' };
+const third = { ...first, orderId: 'ORD_00000000000000000000000003' };
+const ruleId = 'monthly';
+const triggerEvent = 'ORDER_COMPLETED';
+const completedAt = '2026-03-01T00:00:00.000Z';
+const at = new Date(completedAt);
+const principal = createSystemContext({
+  organizationId,
+  callerService: 'economic-service',
+  correlationId: 'test-posting',
+});
+
+// Run the reservation path with synthetic owner/settlement responses. Capture
+// the actual evaluation and detail insert parameters independently of its return.
+async function reserve({ orderId, userId }: typeof first, used: bigint, returnClear = true) {
+  const settlementId = orderId.replace('ORD', 'STL');
+  const transactionId = orderId.replace('ORD', 'TXN');
+  const payload = {
+    orderId,
+    settlementId,
+    buyerOrganizationId: organizationId,
+    supplierOrganizationId: supplier,
+    totalAmountMinor: '100',
+    commissionAmountMinor: '1',
+    netAmountMinor: '99',
+    currency: 'IRR',
+    completedAt,
+  };
+  const event = {
+    eventId: 'test-' + orderId,
+    eventName: triggerEvent,
+    eventVersion: 1,
+    producer: 'marketplace-service',
+    aggregateType: 'Order',
+    aggregateId: orderId,
+    tenantId: organizationId,
+    correlationId: principal.correlationId,
+    occurredAt: completedAt,
+    actor: { type: 'USER', id: 'USR-TEST-OTHER' },
+    payload,
+  };
+  const marketplace = {
+    order: async () => ({
+      ...payload,
+      id: orderId,
+      placedBy: userId,
+      economicSettlementId: settlementId,
+      economicTransactionId: transactionId,
+      status: 'COMPLETED',
+      confirmedAt: completedAt,
+      receiptConfirmedAt: completedAt,
+      cancelledAt: null,
+      openDisputeId: null,
+      returnClear,
+    }),
+  };
+  const tx = {
+    $queryRaw: jest
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: transactionId }])
+      .mockResolvedValueOnce([
+        {
+          id: settlementId,
+          transactionId,
+          organizationId,
+          payerOrganizationId: organizationId,
+          payeeOrganizationId: supplier,
+          grossAmountMinor: 100n,
+          commissionAmountMinor: 1n,
+          netAmountMinor: 99n,
+          currency: 'IRR',
+          sourceType: 'ORDER',
+          sourceReference: orderId,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
+          status: 'SETTLED',
+        },
+      ])
+      .mockResolvedValueOnce([{ user_id: userId }])
+      .mockResolvedValueOnce([
+        {
+          id: ruleId,
+          organizationId,
+          triggerEvent,
+          rewardType: 'POINTS',
+          points: 15,
+          creditPerPointMinor: null,
+          periodType: 'MONTH',
+          periodCap: 20,
+          condition: null,
+          validFrom: at,
+          validTo: null,
+          historyId: 1n,
+          effectiveAt: at,
+          cutoverAt: at,
+          evaluated: false,
+          used,
+          reservations: 0n,
+        },
+      ]),
+    $executeRaw: jest.fn().mockResolvedValue(1),
+  };
+  const db = {
+    transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+      return work(tx as unknown as ExtendedPrismaClient);
+    },
+  };
+  const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
+  const decision = await reservePurchasePoints(event, { marketplace, db, profile }, at);
+  if (!decision.eligible) return { decision, evaluation: null, details: [] };
+  const [, tenant, trigger, reference, , outcome, ruleIds, subjectUserId] =
+    tx.$executeRaw.mock.calls[1];
+  const [, detailTenant, detailTrigger, detailOrder, ids, points, periods] =
+    tx.$executeRaw.mock.calls[2];
+  expect([detailTenant, detailTrigger, detailOrder]).toEqual([tenant, trigger, reference]);
+  return {
+    decision,
+    evaluation: {
+      organizationId: tenant,
+      triggerEvent: trigger,
+      sourceReference: reference,
+      origin: 'EVENT',
+      outcome,
+      ruleIds,
+      subjectUserId,
+    },
+    details: ids.map((id: string, index: number) => ({
+      ruleId: id,
+      points: points[index],
+      periodKey: periods[index],
+    })),
+  };
+}
+
+describe('isolated purchase posting simulation', () => {
+  it('adds only the frozen five under cap 20 during concurrent retries of both orders', () =>
+    runWithContext(principal, async () => {
+      const fixture = new Map([[first.orderId, await reserve(first, 0n)]]);
+      const ledger = new PurchasePostingSimulation(
+        async ({ orderId }) => fixture.get(orderId) ?? null,
+      );
+      expect(await ledger.simulate(first)).toBe(15);
+      const posted = ledger.postedPoints(first, ruleId);
+      expect(posted).toBe(15);
+      fixture.set(second.orderId, await reserve(second, BigInt(posted!)));
+      expect(fixture.get(second.orderId)?.details).toEqual([
+        { ruleId, points: 5, periodKey: '2026-03' },
+      ]);
+
+      const attempts = [second, first, second, first, second, second];
+      const deltas = await Promise.all(attempts.map((scope) => ledger.simulate(scope)));
+      expect(deltas.sort()).toEqual([0, 0, 0, 0, 0, 5]);
+      expect(ledger.postedPoints(first, ruleId)).toBe(15);
+      expect(ledger.postedPoints(second, ruleId)).toBe(5);
+      const exhausted = await reserve(third, 20n);
+      expect(exhausted.decision).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+      fixture.set(third.orderId, exhausted);
+      expect(await ledger.simulate(third)).toBeNull();
+      expect(ledger.postedPoints(third, ruleId)).toBeUndefined();
+    }));
+
+  it('requires complete matching evidence before any entry, including on replay', () =>
+    runWithContext(principal, async () => {
+      const evidence = await reserve(second, 15n);
+      const { decision, evaluation, details } = evidence;
+      const refused = await reserve(second, 15n, false);
+      expect(refused.decision).toEqual({ eligible: false, reason: 'SOURCE_UNCONFIRMED' });
+      const read = jest.fn().mockResolvedValue(evidence);
+      const ledger = new PurchasePostingSimulation(read);
+      read.mockRejectedValueOnce(new Error('private owner response'));
+      expect(await ledger.simulate(second)).toBeNull();
+      for (const invalid of [
+        null,
+        decision,
+        { ...evidence, decision: refused.decision },
+        { ...evidence, evaluation: null },
+        { ...evidence, details: [] },
+        { ...evidence, details: [...details, ...details] },
+        { ...evidence, details: [{ ...details[0], points: 15 }] },
+        { ...evidence, details: [{ ...details[0], periodKey: '2026-04' }] },
+        ...[
+          { organizationId: supplier },
+          { subjectUserId: 'USR-TEST-OTHER' },
+          { sourceReference: first.orderId },
+          { triggerEvent: 'ORDER_CONFIRMED' },
+          { origin: 'BACKFILL' },
+          { outcome: 'NO_RULE' },
+          { ruleIds: [ruleId, 'missing'] },
+        ].map((change) => ({ ...evidence, evaluation: { ...evaluation, ...change } })),
+      ]) {
+        read.mockResolvedValueOnce(invalid);
+        expect(await ledger.simulate(second)).toBeNull();
+        expect(ledger.postedPoints(second, ruleId)).toBeUndefined();
+      }
+      expect(await ledger.simulate(second)).toBe(5);
+      read.mockResolvedValueOnce(await reserve(second, 0n));
+      expect(await ledger.simulate(second)).toBeNull();
+      expect(await ledger.simulate(second)).toBe(0);
+      expect(ledger.postedPoints(second, ruleId)).toBe(5);
+    }));
+
+  it('posts the complete rule set atomically and refuses a different set on replay', () =>
+    runWithContext(principal, async () => {
+      const single = await reserve(first, 0n);
+      if (!single.decision.eligible) throw new Error('Expected verified reservation');
+      const extra = { ruleId: 'bonus', points: 2, periodKey: '2026-03' };
+      const candidates = [...single.decision.candidates, extra];
+      const both = {
+        decision: { ...single.decision, candidates },
+        evaluation: { ...single.evaluation, ruleIds: [ruleId, extra.ruleId] },
+        details: [extra, ...single.details],
+      };
+      const read = jest.fn().mockResolvedValue(both);
+      const ledger = new PurchasePostingSimulation(read);
+      read.mockResolvedValueOnce({ ...both, details: single.details });
+      expect(await ledger.simulate(first)).toBeNull();
+      expect(ledger.postedPoints(first, ruleId)).toBeUndefined();
+      expect(await ledger.simulate(first)).toBe(17);
+      read.mockResolvedValueOnce({ ...both, details: candidates });
+      expect(await ledger.simulate(first)).toBe(0);
+      read.mockResolvedValueOnce(single);
+      expect(await ledger.simulate(first)).toBeNull();
+      expect(ledger.postedPoints(first, ruleId)).toBe(15);
+      expect(ledger.postedPoints(first, extra.ruleId)).toBe(2);
+    }));
+
+  it('isolates callers, buyers, orders and simulation instances', () =>
+    runWithContext(principal, async () => {
+      const read = jest.fn().mockResolvedValue(await reserve(first, 0n));
+      const ledger = new PurchasePostingSimulation(read);
+      expect(await ledger.simulate(first)).toBe(15);
+      read.mockClear();
+      for (const caller of [
+        { ...principal, organizationId: supplier },
+        { ...principal, roles: [] },
+        { ...principal, callerService: 'marketplace-service' },
+      ]) {
+        await runWithContext(caller, async () => {
+          expect(await ledger.simulate(first)).toBeNull();
+          expect(ledger.postedPoints(first, ruleId)).toBeUndefined();
+        });
+      }
+      expect(read).not.toHaveBeenCalled();
+      const other = { ...first, userId: 'USR-TEST-OTHER' };
+      for (const scope of [second, other]) {
+        expect(await ledger.simulate(scope)).toBeNull();
+        expect(ledger.postedPoints(scope, ruleId)).toBeUndefined();
+      }
+      read.mockResolvedValueOnce(await reserve(other, 0n));
+      expect(await ledger.simulate(other)).toBeNull();
+      expect(ledger.postedPoints(other, ruleId)).toBeUndefined();
+      expect(new PurchasePostingSimulation(read).postedPoints(first, ruleId)).toBeUndefined();
+      expect(ledger.postedPoints(first, ruleId)).toBe(15);
+    }));
+});
