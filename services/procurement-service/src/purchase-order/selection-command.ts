@@ -58,6 +58,9 @@ const choiceSchema = evaluateSchema.extend({
   quotationId: qualificationResultSchema.shape.quotationId,
   justification: z.string().optional(),
 });
+const requestChoiceSchema = choiceSchema.extend({
+  expectedRevision: qualificationResultSchema.shape.revision,
+});
 
 function selectionRefusal(
   code: 'PURCHASE_ORDER_INPUT_CHANGED' | 'WINNER_NOT_ELIGIBLE',
@@ -138,7 +141,12 @@ async function readWinner(
   return { key, supplierId: supplier.data, receipt, standing };
 }
 
-async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string, command: unknown) {
+async function prepareSelection(
+  deps: BuyerSelectionDependencies,
+  rfqId: string,
+  command: unknown,
+  purpose: 'inspect' | 'request',
+) {
   const { access, env, memberships, prisma, repository } = deps;
   if (!rfqEnabled(env.RASTA_PROVINCE_PROFILE)) throw RastaError.forbidden('RFQ is disabled');
   access.assertProcurementEnabled();
@@ -147,7 +155,7 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
   if (!openingId.safeParse(rfqId).success) throw RastaError.validation([]);
 
   // Snapshot input before the first wait. Report validation errors only to authorized buyers.
-  const parsed = choiceSchema.safeParse(command);
+  const parsed = (purpose === 'request' ? requestChoiceSchema : choiceSchema).safeParse(command);
 
   // Preserve the buyer's 404 for foreign RFQs before checking command roles.
   const rfq = await repository.findRfq(rfqId);
@@ -168,7 +176,8 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
 
   if (!parsed.success) throw RastaError.validation([]);
   const choice = parsed.data;
-  const { expectedVersion, quotationId } = choice;
+  const { expectedVersion, quotationId, justification } = choice;
+  const reviewedRevision = 'expectedRevision' in choice ? choice.expectedRevision : undefined;
   if (expectedVersion !== rfq.version) throw RastaError.optimisticLockFailed('Rfq', rfqId);
   if (rfq.status !== 'EVALUATED' || rfq.cancelledAt || !rfq.closedAt)
     throw new RastaError('CONFLICT', 'Selection requires an evaluated RFQ');
@@ -185,7 +194,13 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
       binding,
       rfq: locked,
       contentCommitment,
-    } = await bindLockedSelection(tx, deps, rfqId, { live }, choice).catch((error: unknown) => {
+    } = await bindLockedSelection(
+      tx,
+      deps,
+      rfqId,
+      { live },
+      { expectedVersion, quotationId, justification },
+    ).catch((error: unknown) => {
       if (error instanceof RastaError && error.code === 'OPTIMISTIC_LOCK_FAILED')
         throw selectionRefusal('PURCHASE_ORDER_INPUT_CHANGED');
       throw error;
@@ -196,6 +211,8 @@ async function prepareSelection(deps: BuyerSelectionDependencies, rfqId: string,
       binding.rfqId !== winner.key.rfqId ||
       binding.rfqVersion !== expectedVersion ||
       binding.quotationId !== winner.key.quotationId ||
+      // The winner may already have changed before prefetch, including on replay.
+      (purpose === 'request' && binding.revision !== reviewedRevision) ||
       binding.revision !== winner.key.revision ||
       contentCommitment !== winner.key.contentCommitment ||
       binding.supplierOrganizationId !== winner.supplierId ||
@@ -227,7 +244,7 @@ export async function withBuyerSelection<T>(
   command: unknown,
   consume: (tx: ExtendedPrismaClient, binding: SelectionBinding) => Promise<T>,
 ): Promise<T> {
-  const selection = await prepareSelection(deps, rfqId, command);
+  const selection = await prepareSelection(deps, rfqId, command, 'inspect');
   const winner = await selection.prefetchWinner();
   return deps.prisma.transaction(async (tx) => {
     const { binding } = await selection.lock(tx, winner);
@@ -325,7 +342,7 @@ export async function withBuyerApprovalTerms(
   command: unknown,
   consume: (tx: ExtendedPrismaClient, terms: ApprovalTerms) => Promise<void>,
 ): Promise<void> {
-  const selection = await prepareSelection(deps, rfqId, command);
+  const selection = await prepareSelection(deps, rfqId, command, 'inspect');
   await withPreparedApprovalTerms(deps, selection, consume);
 }
 
@@ -392,7 +409,7 @@ export async function withBuyerApprovalRequestPreview<T>(
   command: unknown,
   inspect: (preview: ApprovalRequestPreview) => Promise<T>,
 ): Promise<T> {
-  const selection = await prepareSelection(deps, rfqId, command);
+  const selection = await prepareSelection(deps, rfqId, command, 'inspect');
   return withLockedRequest(deps, selection, (_tx, preview) => inspect(preview));
 }
 
@@ -441,7 +458,7 @@ export async function requestBuyerApproval(
   command: unknown,
   request: IdempotentRequest,
 ): Promise<ApprovalReceipt> {
-  const selection = await prepareSelection(deps, rfqId, command);
+  const selection = await prepareSelection(deps, rfqId, command, 'request');
   const actor = currentActor({ requirePlatformUserId: true });
   const { result } = await deps.store.execute<ApprovalReceipt>(
     REQUEST_ENDPOINT,
