@@ -36,7 +36,12 @@ import {
   type InsurancePolicySummary,
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
-import { VerificationList, VerificationRow, FixtureStatus } from './InsuranceVerification';
+import {
+  VerificationProvider,
+  VerificationList,
+  VerificationRow,
+  FixtureStatus,
+} from './InsuranceVerification';
 import { ownValue } from '@/lib/own-key';
 import { CompareBlocker, PolicyReceiptSlot, type PolicyCard } from './AssetRecordsPolicyLookup';
 import {
@@ -426,6 +431,19 @@ function claimLinksByPolicy(
   return links;
 }
 
+function policyRefresh(
+  policy: InsurancePolicySummary,
+  assetId: string | undefined,
+): InsurancePolicySummary['verificationRefresh'] {
+  const refresh = policy.verificationRefresh;
+  return policy.verification?.result === 'UNAVAILABLE' &&
+    refresh &&
+    refresh.assetId === assetId &&
+    refresh.policyId === policy.id
+    ? refresh
+    : undefined;
+}
+
 function PolicyList({
   context,
   policies,
@@ -511,12 +529,7 @@ function PolicyList({
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
       const incidents = historyAnchor && followUps.get(historyAnchor);
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
-      const refresh =
-        unavailable &&
-        policy.verificationRefresh?.assetId === verificationAssetId &&
-        policy.verificationRefresh?.policyId === policy.id
-          ? policy.verificationRefresh
-          : undefined;
+      const refresh = policyRefresh(policy, verificationAssetId);
       const item = (
         <VerificationRow
           token={refresh?.token}
@@ -618,6 +631,7 @@ function PolicyList({
             recoveryKey={policy.renewalRecoveryKey}
             review={{ ...recovery, renewalPolicyId: policy.id }}
             policyNumber={policy.policyNumber}
+            refresh={refresh}
             source={renewalSource(policy)}
             renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
             samples={samples}
@@ -1068,6 +1082,14 @@ export function AssetRecords({
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
+  const verificationAssetId =
+    canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
+      ? quoteLinks?.assetId
+      : undefined;
+  const originalPolicy =
+    renewal && policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data)
+      ? policies.data.find((policy) => policy.id === renewal.id)
+      : undefined;
   const retryHref = canCompareHistory
     ? comparisonRetryHref(quotes, quoteLinks, policies, renewal, now)
     : undefined;
@@ -1105,7 +1127,7 @@ export function AssetRecords({
         )
       : undefined;
   return (
-    <>
+    <VerificationProvider>
       {policies ? (
         <Section
           headingId="policies"
@@ -1138,11 +1160,7 @@ export function AssetRecords({
               claims={claims}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
-              verificationAssetId={
-                canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
-                  ? quoteLinks?.assetId
-                  : undefined
-              }
+              verificationAssetId={verificationAssetId}
               showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
               recovery={historyRecovery}
               rejectedRenewalId={rejectedRenewalId}
@@ -1258,6 +1276,7 @@ export function AssetRecords({
               requireSelection={quoteLinks.requireSelection ?? false}
               newSale={newSale}
               overlapCandidates={overlapCandidates}
+              refresh={originalPolicy && policyRefresh(originalPolicy, verificationAssetId)}
               source={renewal ? renewalSource(renewal) : undefined}
               renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
               review={review}
@@ -1287,6 +1306,6 @@ export function AssetRecords({
         )}
         {inspectionForm}
       </Section>
-    </>
+    </VerificationProvider>
   );
 }

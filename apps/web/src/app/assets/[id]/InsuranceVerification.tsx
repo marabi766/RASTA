@@ -137,17 +137,7 @@ function VerificationBatch({
 
 // The history and renewal views render separate copies of the same card.
 // Index by the signed view token so a late reply cannot update another selection.
-export function VerificationList({
-  history,
-  ...props
-}: Omit<Lookup, 'history' | 'renderVerification' | 'hasAnchor'> & {
-  history: readonly Row[];
-}): ReactNode {
-  // Only a new server history should replay policyFocus and clear local filters.
-  const hasAnchor = useCallback(
-    (anchor: string) => history.some((row) => row.historyAnchor === anchor),
-    [history],
-  );
+export function VerificationProvider({ children }: { children: ReactNode }): ReactNode {
   const [states, setStates] = useState<ReadonlyMap<string, State>>(new Map());
   const pending = useRef(new Set<string>());
   async function check(targets: readonly Refresh[]): Promise<void> {
@@ -197,6 +187,23 @@ export function VerificationList({
     }
   }
 
+  return <Verification.Provider value={{ states, check }}>{children}</Verification.Provider>;
+}
+
+export function VerificationList({
+  history,
+  ...props
+}: Omit<Lookup, 'history' | 'renderVerification' | 'hasAnchor'> & {
+  history: readonly Row[];
+}): ReactNode {
+  // Only a new server history should replay policyFocus and clear local filters.
+  const hasAnchor = useCallback(
+    (anchor: string) => history.some((row) => row.historyAnchor === anchor),
+    [history],
+  );
+  const context = useContext(Verification);
+  if (!context) return null;
+  const { states, check } = context;
   const rows = history.map((row) => {
     const state = row.refresh && states.get(row.refresh.token);
     return state && state.kind === 'CHECKED'
@@ -222,14 +229,12 @@ export function VerificationList({
     />
   );
   return (
-    <Verification.Provider value={{ states, check }}>
-      <AssetRecordsPolicyLookup
-        {...props}
-        history={rows}
-        hasAnchor={hasAnchor}
-        renderVerification={renderVerification}
-      />
-    </Verification.Provider>
+    <AssetRecordsPolicyLookup
+      {...props}
+      history={rows}
+      hasAnchor={hasAnchor}
+      renderVerification={renderVerification}
+    />
   );
 }
 
@@ -252,7 +257,9 @@ export function VerificationRow({
 export function FixtureStatus({
   refresh,
   initial,
+  label = 'بررسی دوبارهٔ نمونه',
 }: {
+  label?: string;
   refresh: Refresh;
   initial: string;
 }): ReactNode {
@@ -269,7 +276,9 @@ export function FixtureStatus({
             ? 'در حال بررسی نمونه…'
             : state.kind === 'CHECKED'
               ? state.message
-              : 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.'}
+              : state.kind === 'REFUSED'
+                ? 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.'
+                : 'بررسی دوبارهٔ نمونه ممکن نشد. دوباره تلاش کنید.'}
       </span>
       {context && !resolved && state?.kind !== 'REFUSED' && (
         <Button
@@ -278,7 +287,7 @@ export function FixtureStatus({
           disabled={pending}
           onClick={() => void context.check([refresh])}
         >
-          بررسی دوبارهٔ نمونه
+          {label}
         </Button>
       )}
     </span>
