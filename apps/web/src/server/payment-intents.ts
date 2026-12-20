@@ -30,6 +30,16 @@ const pendingRefund = z.enum([
   'REFUND_DECLINED_RELEASE_PENDING',
 ]);
 
+function precedes(left: string, right: string): boolean {
+  const delta = Date.parse(left) - Date.parse(right);
+  if (delta !== 0 || left === right) return delta < 0;
+  // utcInstant allows more fractional digits than Date.parse preserves.
+  const a = /\.(\d+)/.exec(left)?.[1] ?? '';
+  const b = /\.(\d+)/.exec(right)?.[1] ?? '';
+  const precision = Math.max(a.length, b.length);
+  return a.padEnd(precision, '0') < b.padEnd(precision, '0');
+}
+
 // ADR-064: a provider refund can precede the ledger reversal. Only the
 // service's final transition clears the marker and records refundedAt.
 const intent = z
@@ -49,6 +59,13 @@ const intent = z
     refundedAt: utcInstant.nullable(),
     failedAt: utcInstant.nullable().optional(),
   })
+  .refine(
+    ({ createdAt, capturedAt, refundedAt, failedAt }) =>
+      (capturedAt === null || !precedes(capturedAt, createdAt)) &&
+      (refundedAt === null || (capturedAt !== null && !precedes(refundedAt, capturedAt))) &&
+      (failedAt == null || !precedes(failedAt, createdAt)),
+    { message: 'Inconsistent payment chronology' },
+  )
   .transform(({ status, failureReason, refundedAt, capturedAt, transactionId, ...row }, ctx) => {
     const marker = pendingRefund.safeParse(failureReason);
     const credited = status === 'CAPTURED' || status === 'REFUNDED';
@@ -56,18 +73,25 @@ const intent = z
       credited !== (capturedAt !== null) ||
       credited !== (transactionId !== null) ||
       (status === 'REFUNDED') !== (refundedAt !== null) ||
+      (row.failedAt != null && status !== 'FAILED') ||
       (status === 'REFUNDED' && failureReason !== null) ||
       (status === 'CAPTURED' && failureReason !== null && !marker.success)
     ) {
       ctx.addIssue({ code: 'custom', message: 'Inconsistent payment state' });
       return z.NEVER;
     }
-    return { ...row, progress: status === 'CAPTURED' && marker.success ? marker.data : status };
+    return {
+      ...row,
+      capturedAt,
+      refundedAt,
+      progress: status === 'CAPTURED' && marker.success ? marker.data : status,
+    };
   });
 
 type Payment = z.infer<typeof intent>;
 type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
 export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
+export type PaymentDetail = PaymentRow & Pick<Payment, 'capturedAt' | 'refundedAt'>;
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
   readonly cursor?: string;
@@ -104,7 +128,7 @@ export async function fetchPaymentIntent(
   wallet: PaymentWallet,
   id: string,
   listed?: PaymentRow,
-): Promise<ReadResult<PaymentRow>> {
+): Promise<ReadResult<PaymentDetail>> {
   if (!canRead(session, wallet) || !paymentId.safeParse(id).success) return { kind: 'FORBIDDEN' };
   try {
     const response = await callGateway<unknown>({
@@ -127,7 +151,8 @@ export async function fetchPaymentIntent(
     ) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
-    return { kind: 'OK', data: displayRow(parsed.data) };
+    const { capturedAt, refundedAt } = parsed.data;
+    return { kind: 'OK', data: { ...displayRow(parsed.data), capturedAt, refundedAt } };
   } catch (error) {
     return readFailure(error);
   }
@@ -163,8 +188,7 @@ export async function fetchPaymentIntents(
       if (
         !belongsTo(row, wallet) ||
         seen.has(row.id) ||
-        (filter === 'pendingRefund' &&
-          (row.failedAt != null || !pendingRefund.safeParse(row.progress).success))
+        (filter === 'pendingRefund' && !pendingRefund.safeParse(row.progress).success)
       ) {
         return { kind: 'MALFORMED', correlationId: response.correlationId };
       }

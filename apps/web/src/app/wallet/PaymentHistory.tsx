@@ -2,7 +2,7 @@ import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import type { PaymentHistoryFilter, PaymentPage, PaymentRow } from '@/server/payment-intents';
+import type { PaymentDetail, PaymentHistoryFilter, PaymentPage } from '@/server/payment-intents';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
@@ -65,10 +65,10 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
 
 interface Selection {
   readonly id: string;
-  readonly result: ReadResult<PaymentRow>;
+  readonly result: ReadResult<PaymentDetail>;
 }
 
-function PaymentDetail({ result }: { result: ReadResult<PaymentRow> }): JSX.Element {
+function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
     case 'NOT_FOUND':
@@ -98,6 +98,10 @@ function PaymentDetail({ result }: { result: ReadResult<PaymentRow> }): JSX.Elem
             شناسهٔ پرداخت <Identifier>{row.id}</Identifier>
           </p>
           <p>زمان درخواست {formatJalaliDateTime(row.createdAt)}</p>
+          {row.capturedAt && <p>زمان افزایش موجودی {formatJalaliDateTime(row.capturedAt)}</p>}
+          {row.progress === 'REFUNDED' && row.refundedAt && (
+            <p>زمان تکمیل بازپرداخت {formatJalaliDateTime(row.refundedAt)}</p>
+          )}
           <p>مبلغ {formatMoney(row.amountMinor)}</p>
           <p role="status" className="font-semibold">
             {labels[row.progress]}
@@ -254,7 +258,7 @@ export function PaymentHistory({
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
-      {selection && <PaymentDetail result={selection.result} />}
+      {selection && <PaymentDetailView result={selection.result} />}
       {page && page.items.length > 0 && <RefundSummary items={page.items} />}
       <Rows
         result={result}
