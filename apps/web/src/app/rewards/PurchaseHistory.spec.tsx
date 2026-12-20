@@ -142,6 +142,13 @@ it('shows exact personal fixture points outside the balance and retries the same
   });
   fireEvent.click(screen.getByText('تلاش دوباره'));
   await screen.findByText('۰');
+  const purchase = screen.getByRole('listitem');
+  expect(purchase).toContainElement(screen.getByText('۵'));
+  expect(purchase).toContainElement(screen.getByText('−۵'));
+  expect(purchase).toContainElement(screen.getByText('۰'));
+  expect(screen.queryByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷')).toBeNull();
+  expect(screen.queryByText('−۴')).toBeNull();
+  expect(screen.queryByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳')).toBeNull();
   expect(screen.queryByText(more)).toBeNull();
   expect(gateway.mock.calls.slice(1).map(([input]) => input.body)).toEqual([
     { limit: 5, cursor: orderId },
