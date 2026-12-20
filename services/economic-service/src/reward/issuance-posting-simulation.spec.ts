@@ -1093,6 +1093,41 @@ describe('isolated issuance awards', () => {
       expect(readIssuance).toHaveBeenCalledTimes(7);
     }));
 
+  it('reads only the requested award across handlers and rejects non-personal access', async () => {
+    const modules = ['insurance', 'rewards'];
+    const { store, simulate, recreate, readIssuance } = setup(modules);
+    await expect(simulate()).resolves.toStrictEqual(first);
+    await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+    const history = jest.spyOn(store, 'historyPage');
+    const sibling = runWithContext(principal(), () => store.reversal(request))!;
+    const unrelated = jest.spyOn(sibling, 'compensationPoints');
+    const read = () => recreate().myStatement(nextIssuance.issuanceId);
+    const reader = {
+      ...principal(),
+      authType: 'USER' as const,
+      roles: ['DRIVER'],
+      userId: beneficiaryUserId,
+      platformUserId: true,
+    };
+    expect(read).toThrow();
+    expect(() => runWithContext(principal(), read)).toThrow();
+    for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
+      expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
+    }
+    expect(runWithContext(reader, read)).toStrictEqual({
+      originalPoints: '30',
+      compensationPoints: '0',
+      remainingPoints: '30',
+    });
+    expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
+    expect(runWithContext({ ...reader, organizationId: otherTenant }, read)).toBeNull();
+    modules.pop();
+    expect(() => runWithContext(reader, read)).toThrow();
+    expect(history).not.toHaveBeenCalled();
+    expect(unrelated).not.toHaveBeenCalled();
+    expect(readIssuance).toHaveBeenCalledTimes(2);
+  });
+
   it('isolates history and totals by beneficiary and tenant even when issuance IDs coincide', async () => {
     const { simulate, readIssuance, recreate } = setup();
     await expect(simulate()).resolves.toStrictEqual(first);
@@ -1115,6 +1150,23 @@ describe('isolated issuance awards', () => {
 
     const row = { issuanceId, originalPoints: 50, compensationPoints: 0, remainingPoints: 50 };
     const foreignScope = { ...historyScope, organizationId: otherTenant };
+    for (const [tenant, points] of [
+      [organizationId, '50'],
+      [otherTenant, '30'],
+    ] as const) {
+      const reader = {
+        ...principal(tenant),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      expect(runWithContext(reader, () => recreate().myStatement(issuanceId))).toStrictEqual({
+        originalPoints: points,
+        compensationPoints: '0',
+        remainingPoints: points,
+      });
+    }
     runWithContext(principal(), () => {
       const snapshot = recreate().history(historyScope);
       expect(snapshot).toStrictEqual([row]);
