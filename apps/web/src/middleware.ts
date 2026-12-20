@@ -1,9 +1,10 @@
-import { cursorPaginationSchema, RFQ_STATES } from '@rasta/contracts';
+import { RFQ_STATES } from '@rasta/contracts';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { BRANCH_STATUSES, ORDER_LIST_ROLES, ORDER_SPINE } from '@/lib/order-fields';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { webServerEnv } from '@/server/env';
+import { CONTEXT_TAG, LIST_CURSOR, RETURNS_PATH, returnsLoginTarget } from '@/server/login-target';
 import { provincePageEnabled } from '@/server/province';
 import { refuseBeforeBody } from '@/server/request-gate';
 import { provinceDiscoveryEnabled } from '@/server/rfq-discovery-policy';
@@ -110,12 +111,10 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
 const DISCOVERY_PATH = '/procurement/discovery';
 const ORDERS_PATH = '/orders';
-const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
 const AGGREGATION_STATUS_FILTER = z.literal('OPEN').or(z.literal(''));
 const RFQ_STATUS_FILTER = z.enum(RFQ_STATES).or(z.literal(''));
 const ORDER_ROLE = z.enum(ORDER_LIST_ROLES);
 const ORDER_STATUS = z.enum([...ORDER_SPINE, ...BRANCH_STATUSES]);
-const ORDER_CURSOR = cursorPaginationSchema.shape.cursor.unwrap().regex(/^[A-Za-z0-9_-]+$/u);
 
 function ordersReturnTo(query: URLSearchParams): string {
   // Only pageParams can verify the tag against the organization chosen at login.
@@ -123,7 +122,7 @@ function ordersReturnTo(query: URLSearchParams): string {
   if (!tag || !CONTEXT_TAG.test(tag)) return ORDERS_PATH;
   const role = ORDER_ROLE.safeParse(singleParam(query, 'role')).data;
   const status = ORDER_STATUS.safeParse(singleParam(query, 'status')).data;
-  const cursor = ORDER_CURSOR.safeParse(singleParam(query, 'cursor')).data;
+  const cursor = LIST_CURSOR.safeParse(singleParam(query, 'cursor')).data;
   // Never reuse a cursor under a different side or filter after dropping a bad field.
   if (
     (query.has('role') && !role) ||
@@ -150,11 +149,12 @@ function pageResponse(request: NextRequest, headers: Headers): NextResponse {
   // A loading boundary can commit a 200 before the page redirects.
   // Decide only anonymous list navigations here, after renewal and both gates.
   if (
-    (pathname === ORDERS_PATH || pathname === DISCOVERY_PATH) &&
+    (pathname === ORDERS_PATH || pathname === RETURNS_PATH || pathname === DISCOVERY_PATH) &&
     (request.method === 'GET' || request.method === 'HEAD') &&
     !request.cookies.get(SESSION_COOKIE)?.value
   ) {
     if (pathname === ORDERS_PATH) return redirectToLogin(ordersReturnTo(searchParams));
+    if (pathname === RETURNS_PATH) return redirectToLogin(returnsLoginTarget(searchParams));
 
     const policy = provinceDiscoveryEnabled();
     const view = discoveryView(singleParam(searchParams, 'view'));

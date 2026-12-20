@@ -69,6 +69,18 @@ describe('reading the attempt cookie out of a raw Cookie header (L5-08)', () => 
 });
 
 describe('where a login may send the browser afterwards', () => {
+  it('rebuilds a direct returns login target from the tagged search alone', () => {
+    const ctx = 'abcdefghijklmnop';
+    const orderId = 'ORD_01J0000000000000000000000D';
+    const target = `/returns?orderId=${orderId}&ctx=${ctx}`;
+    expect(safeReturnTo(`/returns?ctx=${ctx}&orderId=+${orderId}+&note=omit`)).toBe(target);
+    expect(safeReturnTo(target)).toBe(target);
+    expect(safeReturnTo(target + '&orderId=')).toBe('/returns');
+    expect(safeReturnTo(target + '&status=')).toBe('/returns');
+    expect(safeReturnTo(`/returns?orderId=${orderId}`)).toBe('/returns');
+    expect(safeReturnTo(`/returns?ctx=${ctx}&orderId=${orderId.slice(0, -1)}I`)).toBe('/returns');
+  });
+
   it('keeps an in-app path', () => {
     expect(safeReturnTo('/assets/AST_1')).toBe('/assets/AST_1');
     expect(safeReturnTo('/')).toBe('/');

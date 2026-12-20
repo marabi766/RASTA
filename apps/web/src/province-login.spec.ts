@@ -129,6 +129,99 @@ describe('post-login orders access', () => {
   });
 });
 
+describe('post-login returns search', () => {
+  const ctx = contextTagFor(secret, organizationId);
+  const orderId = 'ORD_01J0000000000000000000000D';
+  const filters = `status=REQUESTED&orderId=${orderId}&cursor=RET_NEXT-2`;
+  const target = `/returns?role=SUPPLIER&${filters}&ctx=${ctx}`;
+
+  it.each(['GET', 'HEAD'])('keeps the parts gate ahead of %s login', async (method) => {
+    configureProfile(['procurement', 'rfq']);
+    const { middleware } = await import('./middleware');
+    const response = await middleware(new NextRequest(origin + target, { method }));
+    expect(response.status).toBe(404);
+    expect(response.headers.has('location')).toBe(false);
+  });
+
+  it('preserves the buyer search form fields without adding a status or cursor', async () => {
+    configureProfile(['parts']);
+    const { middleware } = await import('./middleware');
+    const response = await middleware(
+      new NextRequest(`${origin}/returns?ctx=${ctx}&role=BUYER&orderId=${orderId}`),
+    );
+    const login = new URL(response.headers.get('location') ?? '');
+    expect(login.searchParams.get('returnTo')).toBe(
+      `/returns?role=BUYER&orderId=${orderId}&ctx=${ctx}`,
+    );
+  });
+
+  it.each([
+    ['GET', organizationId],
+    ['HEAD', organizationId],
+    ['GET', 'ORG-OTHER'],
+  ])('resumes %s only in the original organization (active %s)', async (method, active) => {
+    configureProfile(['parts']);
+    const { middleware } = await import('./middleware');
+    const anonymous = await middleware(
+      new NextRequest(`https://proxy.test${target}&returnTo=//other.test&note=omit&limit=1`, {
+        method,
+      }),
+    );
+    expect(anonymous.status).toBe(307);
+    expect(anonymous.headers.get('cache-control')).toBe('private, no-store');
+    expect(anonymous.headers.get('content-security-policy')).toBeTruthy();
+    const login = new URL(anonymous.headers.get('location') ?? '');
+    expect(login.origin + login.pathname).toBe(origin + '/login');
+    expect([...login.searchParams]).toEqual([['returnTo', target]]);
+    const request = await afterLogin(login.searchParams.get('returnTo') ?? '', 'SUPPLIER', active);
+    expect((await middleware(request)).headers.get('x-middleware-next')).toBe('1');
+
+    const { currentSession } = await import('@/server/current-session');
+    const { credentialFetch } = await import('@/server/credential-fetch');
+    const { default: returnsPage } = await import('./app/returns/page');
+    const session = openSession(request.cookies.get(SESSION_COOKIE)?.value ?? '', secret);
+    if (!session) throw new Error('Missing callback session');
+    jest.mocked(currentSession).mockResolvedValueOnce(session);
+    const read = jest.mocked(credentialFetch);
+    read.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    await returnsPage({
+      searchParams: Promise.resolve(Object.fromEntries(request.nextUrl.searchParams)),
+    });
+    if (active !== organizationId) {
+      expect(read).not.toHaveBeenCalled();
+      return;
+    }
+    expect(read.mock.calls.map(([url]) => String(url))).toEqual([
+      `http://gateway.test:3000/v1/returns?role=SUPPLIER&limit=20&${filters}`,
+    ]);
+    const init = read.mock.calls[0]?.[1];
+    expect(init?.method).toBe('GET');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('x-organization-id')).toBe(active);
+    expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+  });
+
+  it.each([
+    `orderId=${orderId}`,
+    `ctx=invalid&orderId=${orderId}`,
+    `ctx=${ctx}&%63tx=${ctx}&orderId=${orderId}`,
+    `ctx=${ctx}&orderId=${orderId}&%6FrderId=${orderId}`,
+    `ctx=${ctx}&orderId=${orderId}%26note%3Domit`,
+    `ctx=${ctx}&orderId=${orderId}&role=BUYER&role=SUPPLIER`,
+    `ctx=${ctx}&orderId=${orderId}&role=PLATFORM`,
+    `ctx=${ctx}&orderId=${orderId}&status=REQUESTED&status=REQUESTED`,
+    `ctx=${ctx}&orderId=${orderId}&status=CONFIRMED`,
+    `ctx=${ctx}&orderId=${orderId}&cursor=next&cursor=next`,
+    `ctx=${ctx}&orderId=${orderId}&cursor=next%26note%3Domit`,
+    `ctx=${ctx}&orderId=${orderId}&cursor=${'x'.repeat(513)}`,
+  ])('drops the entire malformed returns search #%#', async (query) => {
+    configureProfile(['parts']);
+    const { middleware } = await import('./middleware');
+    const response = await middleware(new NextRequest(`${origin}/returns?${query}`));
+    expect(response.headers.get('location')).toBe(origin + '/login?returnTo=%2Freturns');
+  });
+});
+
 describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }])(
   'post-login discovery access with $modules',
   ({ modules }) => {
