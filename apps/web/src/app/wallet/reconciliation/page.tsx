@@ -41,7 +41,7 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
   return <time dateTime={instant}>{formatJalaliDateTime(instant)}</time>;
 }
 
-function ProposalHistory({
+function ReconciliationHistory({
   requeue,
   detail,
   awaitingReview,
@@ -87,6 +87,26 @@ function ProposalHistory({
           ))}
         </ol>
       )}
+      <div className="space-y-2 border-t border-border pt-3 text-sm">
+        <h3 className="font-semibold">سابقهٔ بازگشت به صف بررسی</h3>
+        {detail.requeuedAt.length === 0 ? (
+          <p>برای این مورد بازگشتی به صف ثبت نشده است.</p>
+        ) : (
+          <>
+            <p>
+              این مورد پیش از ارجاع فعلی {toPersianDigits(String(detail.requeuedAt.length))} بار به
+              صف بررسی بازگشته است.
+            </p>
+            <ol className="list-inside list-disc space-y-1">
+              {detail.requeuedAt.map((instant, index) => (
+                <li key={index}>
+                  <LocalTime instant={instant} />
+                </li>
+              ))}
+            </ol>
+          </>
+        )}
+      </div>
       {requeue}
     </Section>
   );
@@ -136,7 +156,7 @@ function Queue({
             </p>
           )}
           {result.detail && (
-            <ProposalHistory
+            <ReconciliationHistory
               requeue={requeue}
               detail={result.detail}
               awaitingReview={awaitingReview}
