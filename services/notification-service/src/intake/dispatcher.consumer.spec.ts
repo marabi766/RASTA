@@ -1,10 +1,14 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
-import { orderFulfilled } from '../../test/order-fulfilled';
+import { orderFulfilled, orderReceiptConfirmed } from '../../test/order-fulfilled';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
-import { ORDER_FULFILLED_RULE, rulesForProfile } from '../rules/rules';
+import {
+  ORDER_FULFILLED_RULE,
+  ORDER_RECEIPT_CONFIRMED_RULE,
+  rulesForProfile,
+} from '../rules/rules';
 import type { EventEnvelope } from '@rasta/contracts';
 import { registry } from '@rasta/observability';
 import { refundEvents } from '../../test/refund-events';
@@ -118,6 +122,7 @@ describe('DispatcherConsumer.handle', () => {
     const buyer = 'ORG-BUYER';
     const supplier = 'ORG-SUPPLIER';
     const event = orderFulfilled(buyer, supplier);
+    const receipt = orderReceiptConfirmed(event);
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
 
@@ -174,10 +179,67 @@ describe('DispatcherConsumer.handle', () => {
       expect(new Set(keys).size).toBe(3);
     });
 
+    it('deduplicates receipt separately from fulfillment and discloses only the order link', async () => {
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(receipt, marketplace);
+      await consumer.handle(receipt, retry);
+      await consumer.handle({ ...receipt, eventId: ulid() }, retry);
+      await consumer.handle(event, marketplace);
+      await consumer.handle(orderReceiptConfirmed(orderFulfilled(buyer, supplier)), marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
+      expect(new Set(keys).size).toBe(3);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.receipt-confirmed',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+      expect(ORDER_RECEIPT_CONFIRMED_RULE.recipientRoles).toEqual(
+        ORDER_FULFILLED_RULE.recipientRoles,
+      );
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_RECEIPT_CONFIRMED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'دریافت سفارش قطعات تأیید شد',
+        body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [supplier, 'USR_PRIVATE', '918273645', 'IRR'],
+        { input: receipt.payload },
+      );
+    });
+
+    it('rejects a supplier tenant, mismatched source and invalid receipt data', async () => {
+      const { consumer, ingest, logger } = setup();
+      for (const override of [
+        { tenantId: supplier },
+        { producer: 'economic-service' },
+        { aggregateId: 'ORD_' + ulid() },
+        { payload: { ...receipt.payload, supplierOrganizationId: buyer } },
+        { payload: { ...receipt.payload, totalAmountMinor: '1.50' } },
+        { payload: { ...receipt.payload, confirmedAt: null } },
+      ]) {
+        await expect(
+          consumer.handle({ ...receipt, ...override }, marketplace),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [supplier, 'USR_PRIVATE', '918273645'], {
+        input: receipt.payload,
+      });
+    });
+
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
       for (const source of [marketplace, retry]) {
         await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
       }
       expect(ingest).not.toHaveBeenCalled();
     });

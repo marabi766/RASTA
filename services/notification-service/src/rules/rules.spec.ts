@@ -7,6 +7,7 @@ import {
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_FULFILLED_RULE,
+  ORDER_RECEIPT_CONFIRMED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
@@ -52,6 +53,7 @@ const RULES = [
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_FULFILLED_RULE,
+  ORDER_RECEIPT_CONFIRMED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
@@ -77,6 +79,7 @@ describe('rule catalogue', () => {
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
       'ORDER_FULFILLED',
+      'ORDER_RECEIPT_CONFIRMED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
@@ -90,7 +93,10 @@ describe('rule catalogue', () => {
   });
 
   it.each([
-    { modules: ['parts'], events: [...financeEvents, 'ORDER_FULFILLED'] },
+    {
+      modules: ['parts'],
+      events: [...financeEvents, 'ORDER_FULFILLED', 'ORDER_RECEIPT_CONFIRMED'],
+    },
     { modules: ['procurement', 'rfq'], events: financeEvents },
     { modules: ['rewards'], events: financeEvents },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
@@ -289,7 +295,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
       new RegExp(`export const ${schemaName} = z\\.object\\(\\{([\\s\\S]*?)\\}\\)`),
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
-    return [...(block[1] as string).matchAll(/^\s*(\w+):/gm)].map((match) => match[1] as string);
+    return [...(block[1] as string).matchAll(/^\s*(\w+)[:,]/gm)].map((match) => match[1] as string);
   }
 
   it('INSURANCE_EXPIRING', () => {
@@ -314,12 +320,12 @@ describe('the producers still declare the fields the catalogue reads', () => {
     for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
   });
 
-  it('ORDER_FULFILLED', () => {
-    const upstream = fieldsOf(
-      producerSource('marketplace-service/src/events/events.ts'),
-      'orderFulfilledPayload',
-    );
-    for (const key of declaredKeys(ORDER_FULFILLED_RULE)) expect(upstream).toContain(key);
+  it.each([
+    ['orderFulfilledPayload', ORDER_FULFILLED_RULE],
+    ['orderReceiptConfirmedPayload', ORDER_RECEIPT_CONFIRMED_RULE],
+  ] as const)('%s', (schema, rule) => {
+    const upstream = fieldsOf(producerSource('marketplace-service/src/events/events.ts'), schema);
+    for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
   });
 
   it('MAINTENANCE_DUE', () => {
