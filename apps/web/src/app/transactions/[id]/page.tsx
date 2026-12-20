@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -7,22 +8,20 @@ import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { mintDisputeSubmission } from '@/server/dispute-replay';
+import { pageParamsWithContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
 import { disputeCommandsFor, fetchTransaction } from '@/server/transactions';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { TransactionDetailScreen } from './TransactionDetailScreen';
-import {
-  actingScope,
-  sessionAuthority,
-} from '@/server/session-organization';
-import { pageParams } from '@/server/page-context';
 
 /**
  * The `/transactions/[id]` route — one transaction and its dispute (EXP-003).
  *
- * **No role check on the read.** economic-service answers 404 for a
+ * The portal checks the session's read authority and economic-service answers 404 for a
  * transaction the caller is not party to, exactly as for a missing one, and the
  * screen renders both the same way. Which dispute forms are drawn is
  * `disputeCommandsFor`'s mirror of what the service would refuse, from the
@@ -42,12 +41,14 @@ export default async function TransactionPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/transactions/${id}`)}`);
 
-  const query = await pageParams(session, searchParams);
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  // Both parties can read this transaction. Only the original organization may follow a tagged link.
+  if (kind === 'rejected') return renderTransactionPage(session, null);
   const flash = query[FLASH_PARAM];
   const notice = readFlash(
     session,
@@ -68,34 +69,46 @@ export default async function TransactionPage({
         })
       : [];
 
+  return renderTransactionPage(
+    session,
+    <TransactionDetailScreen
+      result={result}
+      commands={commands}
+      csrfToken={session.csrfToken}
+      mintSubmission={(target) => mintDisputeSubmission(session, target)}
+      binding={submissionBinding(session)}
+      sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
+      notice={notice}
+    />,
+  );
+}
+
+function renderTransactionPage(session: WebSession, detail: ReactElement | null): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/wallet" />}
     >
       <PageHeader
         title="جزئیات تراکنش"
-        description="وضعیت این تراکنش و اعتراض آن، همان‌طور که سامانهٔ مالی ثبت کرده است."
+        description={
+          detail
+            ? 'وضعیت این تراکنش و اعتراض آن، همان‌طور که سامانهٔ مالی ثبت کرده است.'
+            : 'این پیوند برای سازمان فعلی معتبر نیست. تراکنش را از فهرست تراکنش‌های کیف پول باز کنید.'
+        }
       />
       <div className="mt-2">
         <ButtonLink href="/wallet" tone="quiet">
           بازگشت به کیف پول و تراکنش‌ها
         </ButtonLink>
       </div>
-      <div className="mt-4">
-        <TransactionDetailScreen
-          result={result}
-          commands={commands}
-          csrfToken={session.csrfToken}
-          mintSubmission={(target) => mintDisputeSubmission(session, target)}
-          binding={submissionBinding(session)}
-          sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
-          notice={notice}
-        />
-      </div>
+      {detail ? <div className="mt-4">{detail}</div> : null}
     </AppShell>
   );
 }
