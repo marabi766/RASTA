@@ -165,8 +165,9 @@ function RenewalComparison({
 }
 
 type LocalState =
-  | (InsuranceReviewState & { recoveryReference?: string })
-  | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' };
+  | (InsuranceReviewState & { recoveryReference?: string; reopened?: true })
+  | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string }
+  | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
 
 function reviewMessage(state: LocalState): string | null {
   switch (state.kind) {
@@ -232,13 +233,55 @@ function ScopedReview(props: ReviewProps): ReactElement {
   return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
 }
 
+function receiptSlot(slot: string): string {
+  return `${slot}:receipt`;
+}
+
 function restore(slot: string | undefined): LocalState {
   try {
     const reference = slot && sessionStorage.getItem(slot);
-    return reference ? { kind: 'RETRY', confirmation: reference } : { kind: 'IDLE' };
+    if (reference) return { kind: 'RETRY', confirmation: reference };
+    const saved = slot && sessionStorage.getItem(receiptSlot(slot));
+    return saved ? { kind: 'SAVED_RECEIPT', reference: saved } : { kind: 'IDLE' };
   } catch {
     return { kind: 'STORAGE_FAILED' };
   }
+}
+
+async function reopenReceipt(
+  review: InsuranceReviewForm,
+  slot: string,
+  reference: string,
+): Promise<LocalState> {
+  // Storage is untrusted. Only the scoped status action can supply receipt terms.
+  const form = new FormData();
+  form.set(CSRF_FIELD, review.csrfToken);
+  form.set(
+    review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD,
+    reference,
+  );
+  const retry = { kind: 'RECEIPT_RETRY', reference } as const;
+  let result: InsuranceReviewState;
+  try {
+    result = await submitInsuranceReview(
+      review.assetId,
+      review.renewalPolicyId,
+      { kind: 'IDLE' },
+      form,
+    );
+  } catch {
+    return retry;
+  }
+  if (result.kind === 'REFUSED') return result;
+  if (result.kind === 'SIMULATED') return { ...result, reopened: true };
+  if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED') return retry;
+  try {
+    const key = receiptSlot(slot);
+    if (sessionStorage.getItem(key) === reference) sessionStorage.removeItem(key);
+  } catch {
+    // A surviving reference still requires server verification.
+  }
+  return { kind: 'RECEIPT_UNAVAILABLE' };
 }
 
 async function submitWithRecovery(
@@ -250,6 +293,8 @@ async function submitWithRecovery(
   const submit = () =>
     submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
   if (!slot || form.has(BASELINE_FIELD)) return submit();
+  if (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY')
+    return reopenReceipt(review, slot, previous.reference);
   const sending = form.has(SUBMISSION_FIELD);
   const reference = sending
     ? 'recoveryReference' in previous && previous.recoveryReference
@@ -257,7 +302,7 @@ async function submitWithRecovery(
   if (!reference || typeof reference !== 'string') return { kind: 'STORAGE_FAILED' };
   if (sending) {
     const existing = restore(slot);
-    if (existing.kind !== 'IDLE') return existing;
+    if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return existing;
     try {
       // Persist before dispatch, including when navigation interrupts the action itself.
       sessionStorage.setItem(slot, reference);
@@ -279,7 +324,11 @@ async function submitWithRecovery(
   )
     return { ...result, confirmation: reference };
   try {
-    if (sessionStorage.getItem(slot) === reference) sessionStorage.removeItem(slot);
+    if (sessionStorage.getItem(slot) === reference) {
+      // Promote only the matching pending lookup. A late reply cannot replace a newer receipt.
+      if (result.kind === 'SIMULATED') sessionStorage.setItem(receiptSlot(slot), reference);
+      sessionStorage.removeItem(slot);
+    }
   } catch {
     // A surviving reference can only repeat a status check.
   }
@@ -318,15 +367,18 @@ function OfferReview({
   const choices = SAMPLES.filter(
     (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
   );
-  const selected =
-    picked ??
-    (state.kind === 'SIMULATED' ? state.sample : requireSelection ? undefined : choices[0]);
+  const reopened = state.kind === 'SIMULATED' && state.reopened;
+  const selected = reopened
+    ? state.sample
+    : (picked ??
+      (state.kind === 'SIMULATED' ? state.sample : requireSelection ? undefined : choices[0]));
   const chooseOffer = renewal || requireSelection;
   const showRadios = chooseOffer && (choices.length > 1 || requireSelection);
   const focusOffer = revision > 0 ? (picked ?? choices[0]) : undefined;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
-  const restored = initial.kind === 'RETRY';
+  const restored = initial.kind === 'RETRY' || reopened;
+  const canReopen = state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY';
   const simulated =
     state.kind === 'SIMULATED' &&
     (restored || choices.includes(state.sample)) &&
@@ -338,7 +390,7 @@ function OfferReview({
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
-  if (!choices.length && !restored) return null;
+  if (!choices.length && !restored && initial.kind !== 'SAVED_RECEIPT') return null;
   return (
     <div dir="rtl" className="flex flex-col gap-3">
       <h3 className="font-medium text-content">
@@ -346,13 +398,26 @@ function OfferReview({
           ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
           : 'بررسی آزمایشی تمدید بیمه‌نامه'}
       </h3>
-      {!restored && (
+      {canReopen && (
+        <form action={action} className="flex flex-col gap-2">
+          {state.kind === 'RECEIPT_RETRY' && !pending && (
+            <Alert tone="info">تأیید رسید فعلاً ممکن نیست. کمی بعد دوباره بررسی کنید.</Alert>
+          )}
+          <Button type="submit" tone="secondary" disabled={pending}>
+            نمایش آخرین رسید شبیه‌سازی در این زبانه
+          </Button>
+        </form>
+      )}
+      {state.kind === 'RECEIPT_UNAVAILABLE' && (
+        <Alert tone="info">رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است.</Alert>
+      )}
+      {!restored && choices.length > 0 && (
         <p className="text-sm text-content-muted">
           با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
           بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
         </p>
       )}
-      {chooseOffer && !message && !restored ? (
+      {chooseOffer && choices.length > 0 && !message && !restored ? (
         <>
           {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
@@ -399,7 +464,13 @@ function OfferReview({
       </div>
       <div aria-live="polite">
         {pending ? (
-          <p>{checking ? 'در حال بررسی وضعیت شبیه‌سازی…' : 'در حال بررسی دوبارهٔ پیشنهاد…'}</p>
+          <p>
+            {checking
+              ? 'در حال بررسی وضعیت شبیه‌سازی…'
+              : canReopen
+                ? 'در حال بررسی…'
+                : 'در حال بررسی دوبارهٔ پیشنهاد…'}
+          </p>
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
@@ -456,14 +527,14 @@ function OfferReview({
             </Button>
           </form>
         )}
-        {!pending && reviewed && (
+        {!pending && (reviewed || (reopened && choices.length > 0)) && (
           <Button
             type="button"
             tone="secondary"
             className="mt-2 w-full"
             onClick={() => select(undefined)}
           >
-            کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد
+            {reopened ? 'بازگشت به انتخاب پیشنهاد' : 'کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد'}
           </Button>
         )}
       </div>
