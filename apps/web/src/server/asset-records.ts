@@ -440,9 +440,10 @@ const reviewSelection = z.object({
   original: sampleAmounts.optional(),
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
-const simulationSelection = reviewSelection
-  .pick({ assetId: true, sample: true, terms: true })
-  .extend({ submissionId: z.uuidv4(), renewalPolicyId: policyId.nullable().prefault(null) });
+const simulationSelection = reviewSelection.extend({
+  submissionId: z.uuidv4(),
+  renewalPolicyId: policyId.nullable().prefault(null),
+});
 const simulationReceipt = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
@@ -659,6 +660,23 @@ type ReviewFailure =
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
 
+function changedQuote(
+  data: InsuranceQuoteResponse,
+  { sample, original, terms }: z.infer<typeof reviewSelection>,
+  renewal?: InsurancePolicySummary,
+): ReviewFailure {
+  const offer = data.offers[sample];
+  // Restore only signed fixture amounts. Policy, ownership, dates and overlap must still match.
+  if (
+    offer.status === 'AVAILABLE' &&
+    original &&
+    termsDigest(data, sample, renewal, original) === terms
+  ) {
+    return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
+  }
+  return { kind: 'CHANGED' };
+}
+
 type ReviewedTerms = {
   sample: Sample;
   window: InsuranceComparison['window'];
@@ -727,12 +745,7 @@ export async function reviewInsuranceQuote(
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
   if (termsDigest(result.data, sample, renewal) !== selection.terms) {
-    const { original } = selection;
-    // Restore only the fixture amounts. The fresh policy, window and overlap must still match.
-    if (original && termsDigest(result.data, sample, renewal, original) === selection.terms) {
-      return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
-    }
-    return { kind: 'CHANGED' };
+    return changedQuote(result.data, selection, renewal);
   }
   const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
   if (renewal && !result.data.ownershipBinding) return reviewed;
@@ -746,7 +759,12 @@ export async function reviewInsuranceQuote(
   const ttl = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
   return {
     ...reviewed,
-    confirmation: signPayload(session, SIMULATION_PURPOSE, command, ttl),
+    confirmation: signPayload(
+      session,
+      SIMULATION_PURPOSE,
+      { ...command, original: amountsOf(offer) },
+      ttl,
+    ),
     recoveryReference: await new EncryptJWT(command)
       .setProtectedHeader(RECOVERY_HEADER)
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
@@ -814,7 +832,7 @@ export async function confirmInsuranceSimulation(
   ) {
     // A changed quote cannot establish the outcome of an earlier dispatch.
     return operation === 'CONFIRM'
-      ? { kind: 'CHANGED' }
+      ? changedQuote(quotes.data, selection, renewal)
       : { kind: 'STATUS_TERMS_CHANGED', confirmation: token };
   }
 
