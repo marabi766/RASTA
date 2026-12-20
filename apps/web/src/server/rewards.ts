@@ -442,7 +442,14 @@ export type PurchaseStatementResult =
   | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 
 export function purchaseStatementsEnabled(session: WebSession): boolean {
-  return rewardOwner(session) !== null && moduleEnabled('parts');
+  // Only a deployment with PurchasePostingSimulation registered may opt in.
+  // The personal statement also requires a platform ID, unlike ordinary lookup.
+  return (
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE === 'true' &&
+    rewardOwner(session) !== null &&
+    moduleEnabled('parts') &&
+    tokenPerson(session.accessToken)?.platformUser === true
+  );
 }
 
 export async function lookupPurchaseStatement(
