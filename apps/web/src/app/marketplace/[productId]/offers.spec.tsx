@@ -4,16 +4,23 @@ import type { DemoMode } from '@/lib/demo-mode';
 import { axe } from 'jest-axe';
 
 import { OffersScreen } from './OffersScreen';
+import { submitPlaceOrder } from './place-order-actions';
 import ProductOffersPage from './page';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { callGateway } from '@/server/gateway';
+import type { WebSession } from '@/server/session';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('./place-order-actions', () => ({ submitPlaceOrder: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
 
 /**
  * The offer-comparison screen, in every state the two independent reads it
@@ -96,6 +103,17 @@ describe('the product header', () => {
 });
 
 describe('the offers table', () => {
+  it.each(['product', 'offers'] as const)(
+    'allows reloading malformed %s data without showing prices',
+    (read) => {
+      const failure = { kind: 'MALFORMED', correlationId: 'invalid-read' } as const;
+      const view = read === 'product' ? render_(failure) : render_(undefined, failure);
+      expect(view.getByRole('alert')).toHaveTextContent('invalid-read');
+      expect(view.getByRole('link', { name: /تلاش دوباره/ })).toBeInTheDocument();
+      expect(view.queryByRole('table')).toBeNull();
+    },
+  );
+
   it('keeps prices and lead times with the reason each offer is unavailable', () => {
     const items = [
       { ...OFFER, availableQuantity: 0 },
@@ -167,8 +185,85 @@ describe('the offers table', () => {
   });
 });
 
-describe('resubmitting the offers page sort', () => {
+function buyerSession(organizationId = 'ORG-BUYER'): WebSession {
+  return {
+    subject: 'user-test',
+    username: 'buyer',
+    organizationId,
+    csrfToken: 'test-csrf',
+    accessToken: actingAccessToken(organizationId, ['PROCUREMENT_USER']),
+    refreshToken: 'test-refresh',
+    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+    issuedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+function mockReads(failure?: { read: 'product' | 'offers'; status: number }): void {
+  const seller = {
+    id: 'SUP_9',
+    organizationId: 'ORG-SELLER',
+    displayName: 'بازرگانی البرز',
+    status: 'ACTIVE',
+    capabilities: ['GOODS_SUPPLY'],
+    qualifiedFor: ['GOODS_SUPPLY'],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+  };
+
+  const gateway = jest.mocked(callGateway);
+  if (failure?.read === 'product') {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(failure.status, 'product-failure'));
+  } else {
+    gateway.mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' });
+  }
+  if (failure?.read === 'offers') {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(failure.status, 'offers-failure'));
+  } else {
+    gateway.mockResolvedValueOnce({
+      data: {
+        items: [
+          {
+            ...OFFER,
+            supplierOrganizationId: seller.organizationId,
+            supplierQualification: 'QUALIFIED',
+          },
+        ],
+      },
+      correlationId: 'offers',
+    });
+  }
+  gateway.mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+  if (failure?.read !== 'offers') {
+    gateway.mockResolvedValueOnce({
+      data: { items: [seller], nextCursor: null, hasMore: false },
+      correlationId: 'directory',
+    });
+  }
+}
+
+async function readPage(
+  buyer: WebSession,
+  productId: string,
+  query: Record<string, string | string[] | undefined>,
+): Promise<ReturnType<typeof render>> {
+  jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+  const page = await ProductOffersPage({
+    params: Promise.resolve({ productId }),
+    searchParams: Promise.resolve(query),
+  });
+  return render(<>{(page.props as { children: ReactNode }).children}</>);
+}
+
+function retryUrl(view: ReturnType<typeof render>): URL {
+  const retry = view.getByRole('link', { name: /تلاش دوباره/ });
+  if (!(retry instanceof HTMLAnchorElement)) throw new Error('Expected a retry anchor');
+  return new URL(retry.href);
+}
+
+describe('reading the offers page', () => {
   beforeEach(() => {
+    jest.mocked(callGateway).mockReset();
+    jest.mocked(callGatewayWrite).mockReset();
+    jest.mocked(submitPlaceOrder).mockClear();
     jest.replaceProperty(process, 'env', {
       NODE_ENV: 'test',
       API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -183,6 +278,82 @@ describe('resubmitting the offers page sort', () => {
     jest.restoreAllMocks();
   });
 
+  it.each(['product', 'offers'] as const)(
+    'recovers from a %s 503 by reading the same comparison again without ordering',
+    async (read) => {
+      const buyer = buyerSession();
+      const sort = 'LEAD_TIME_ASC';
+      const query = boundQuery(buyer, { sort, quantity: '5' });
+      mockReads({ read, status: 503 });
+      const failed = await readPage(buyer, PRODUCT.id, { ...query, extra: 'discard' });
+      expect(failed.getByRole('alert')).toHaveTextContent(read + '-failure');
+      expect(failed.queryByRole('table')).toBeNull();
+      expect(failed.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      const url = retryUrl(failed);
+      expect(url.origin).toBe(window.location.origin);
+      expect(url.pathname).toBe('/marketplace/' + PRODUCT.id);
+      expect([...url.searchParams]).toHaveLength(3);
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual(query);
+      failed.unmount();
+
+      const firstReads = jest.mocked(callGateway).mock.calls.length;
+      mockReads();
+      const recovered = await readPage(
+        buyer,
+        decodeURIComponent(url.pathname.split('/')[2]!),
+        params,
+      );
+      const calls = jest.mocked(callGateway).mock.calls.slice(firstReads);
+      for (const [request] of calls) expect(request.method ?? 'GET').toBe('GET');
+      expect(calls.map(([request]) => request.path)).toEqual(
+        expect.arrayContaining([
+          '/v1/products/PRD_1',
+          '/v1/products/PRD_1/offers?sort=LEAD_TIME_ASC',
+        ]),
+      );
+      expect(recovered.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(sort);
+      expect(recovered.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('5');
+      const table = within(recovered.getByRole('table'));
+      expect(table.getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
+      fireEvent.click(table.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+      const checkout = within(recovered.getByRole('form', { name: 'ثبت سفارش' }));
+      expect(checkout.getByRole('combobox')).toHaveValue(OFFER.id);
+      expect(checkout.getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+        formatMoney(1_500_000n),
+      );
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['product', 'offers'] as const)(
+    'keeps offers hidden after a denied %s read',
+    async (read) => {
+      mockReads({ read, status: 403 });
+      const view = await readPage(buyerSession(), PRODUCT.id, {});
+      expect(view.getByText('دسترسی ندارید')).toBeInTheDocument();
+      expect(view.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+      expect(view.queryByRole('table')).toBeNull();
+      expect(view.container).not.toHaveTextContent('بازرگانی البرز');
+      expect(view.container).not.toHaveTextContent(formatMoney(OFFER.unitPriceMinor));
+      expect(view.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('pins even an unsorted retry to the original organization before any reads', async () => {
+    mockReads({ read: 'product', status: 503 });
+    const failed = await readPage(buyerSession(), PRODUCT.id, {});
+    const params = Object.fromEntries(retryUrl(failed).searchParams);
+    failed.unmount();
+    jest.mocked(callGateway).mockClear();
+    const switched = await readPage(buyerSession('ORG-OTHER'), PRODUCT.id, params);
+    expect(switched.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
   it.each([
     { quantity: '5', expected: ['5'] },
     { quantity: '05', expected: [] },
@@ -192,56 +363,11 @@ describe('resubmitting the offers page sort', () => {
   ])(
     'keeps the selected sort and only a canonical URL quantity ($quantity)',
     async ({ quantity, expected }) => {
-      const organizationId = 'ORG-BUYER';
-      const buyer = {
-        subject: 'user-test',
-        username: 'buyer',
-        organizationId,
-        csrfToken: 'test-csrf',
-        accessToken: actingAccessToken(organizationId, ['PROCUREMENT_USER']),
-        refreshToken: 'test-refresh',
-        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
-        issuedAt: Math.floor(Date.now() / 1000),
-      };
-      const seller = {
-        id: 'SUP_9',
-        organizationId: 'ORG-SELLER',
-        displayName: 'بازرگانی البرز',
-        status: 'ACTIVE',
-        capabilities: ['GOODS_SUPPLY'],
-        qualifiedFor: ['GOODS_SUPPLY'],
-        registeredAt: '2026-08-01T08:00:00.000Z',
-      };
-      jest.mocked(currentSession).mockResolvedValueOnce(buyer);
-      jest
-        .mocked(callGateway)
-        .mockReset()
-        .mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' })
-        .mockResolvedValueOnce({
-          data: {
-            items: [
-              {
-                ...OFFER,
-                supplierOrganizationId: seller.organizationId,
-                supplierQualification: 'QUALIFIED',
-              },
-            ],
-          },
-          correlationId: 'offers',
-        })
-        .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
-        .mockResolvedValueOnce({
-          data: { items: [seller], nextCursor: null, hasMore: false },
-          correlationId: 'directory',
-        });
-
+      const buyer = buyerSession();
+      mockReads();
       const sort = 'LEAD_TIME_ASC';
       const query = boundQuery(buyer, { sort, quantity });
-      const page = await ProductOffersPage({
-        params: Promise.resolve({ productId: PRODUCT.id }),
-        searchParams: Promise.resolve(query),
-      });
-      const view = render(<>{(page.props as { children: ReactNode }).children}</>);
+      const view = await readPage(buyer, PRODUCT.id, query);
       expect(view.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue(
         expected[0] ?? '',
       );
