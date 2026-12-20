@@ -3,9 +3,12 @@ import { formatMoney } from '@/lib/format';
 import { TopBar } from '@/ui';
 
 import { RfqSelectionDraft } from './RfqSelectionDraft';
-import { submitRfqApprovalPreview } from './selection-actions';
+import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
 
-jest.mock('./selection-actions', () => ({ submitRfqApprovalPreview: jest.fn() }));
+jest.mock('./selection-actions', () => ({
+  submitRfqApprovalPreview: jest.fn(),
+  submitRfqApprovalRequest: jest.fn(),
+}));
 
 const draft = { context: 'tenant-A', quotationTag: 'ranked-A', version: 4, required: true };
 const reason = 'تحویل زودتر قطعات';
@@ -78,6 +81,7 @@ it.each([{ context: 'tenant-B' }, { quotationTag: 'ranked-B' }, { version: 5 }])
 
 describe('buyer approval preview', () => {
   const request = jest.mocked(submitRfqApprovalPreview);
+  const submit = jest.mocked(submitRfqApprovalRequest);
   const data = {
     rfqId: 'RFQ-1',
     rfqVersion: 4,
@@ -114,6 +118,7 @@ describe('buyer approval preview', () => {
   afterEach(() => {
     window.history.replaceState(null, '', '/');
     request.mockReset();
+    submit.mockReset();
   });
 
   it('only sends reviewed fields on demand and shows exact frozen terms in policy order', async () => {
@@ -134,6 +139,9 @@ describe('buyer approval preview', () => {
       justification: reason,
     });
     expect(panel.closest('form')).toBeNull();
+    expect(screen.getByRole('button', { name: 'ارسال درخواست تأیید خرید' })).toBeDisabled();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(submit).not.toHaveBeenCalled();
     for (const field of [
       data.rfqId,
       data.quotationId,
@@ -152,6 +160,78 @@ describe('buyer approval preview', () => {
     expect(steps[1]).toHaveTextContent(/مرحله ۴.*بازبینی خرید.*ORG-E/);
     fireEvent.change(editor(), { target: { value: 'تغییر' } });
     expect(panel).not.toBeInTheDocument();
+  });
+
+  async function reviewTerms(): Promise<HTMLElement> {
+    request.mockResolvedValueOnce({ ...reply, confirmation: 'signed-review' });
+    render(<TopBar logoutCsrfToken="synthetic-csrf" />);
+    render(<RfqSelectionDraft {...draft} />);
+    preview(reason);
+    check();
+    const box = await screen.findByRole('checkbox', { name: /شرایط ثابت پیشنهاد/ });
+    const send = screen.getByRole('button', { name: 'ارسال درخواست تأیید خرید' });
+    expect(send).toBeDisabled();
+    fireEvent.click(box);
+    expect(send).toBeEnabled();
+    expect(submit).not.toHaveBeenCalled();
+    return send;
+  }
+
+  it('requires fresh confirmation on every preview and drops it on edits', async () => {
+    await reviewTerms();
+    request.mockResolvedValueOnce({ ...reply, confirmation: 'new-review' });
+    check();
+    expect(await screen.findByRole('checkbox')).not.toBeChecked();
+    fireEvent.change(editor(), { target: { value: 'تغییر' } });
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('discards the confirmation if the current RFQ changes before sending', async () => {
+    const send = await reviewTerms();
+    window.history.replaceState(null, '', '/procurement/discovery/RFQ-2');
+    fireEvent.click(send);
+    expect(submit).not.toHaveBeenCalled();
+    expect(screen.getByText(/امکان ارسال درخواست نیست/)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  it('locks the reviewed draft during one submission and shows only a pending receipt', async () => {
+    const send = await reviewTerms();
+    const approvalId = 'POA_01J00000000000000000000000';
+    let finish!: () => void;
+    submit.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ kind: 'PENDING', approvalId });
+      }),
+    );
+    fireEvent.click(send);
+    fireEvent.click(send);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(submit.mock.calls[0]?.[0] ?? [])).toEqual({
+      ...Object.fromEntries(request.mock.calls[0]?.[0] ?? []),
+      confirmation: 'signed-review',
+      confirmed: 'yes',
+    });
+    expect(editor()).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'پاک کردن پیش‌نویس' })).toBeDisabled();
+    await act(async () => finish());
+    expect(screen.getByText(approvalId)).toBeInTheDocument();
+    expect(screen.getByText(/در انتظار تأیید است.*سفارش خریدی صادر نشده است/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'ارسال درخواست تأیید خرید' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not offer a fresh submission or leak errors after losing the response', async () => {
+    const send = await reviewTerms();
+    submit.mockRejectedValueOnce(new Error('private'));
+    fireEvent.click(send);
+    expect(await screen.findByText(/نتیجه ارسال مشخص نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(/private|در انتظار تأیید/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'پیش‌نمایش مراحل تأیید' })).not.toBeInTheDocument();
+    expect(editor()).toBeDisabled();
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it.each([{ context: 'tenant-B' }, { quotationTag: 'ranked-B' }, { version: 5 }])(

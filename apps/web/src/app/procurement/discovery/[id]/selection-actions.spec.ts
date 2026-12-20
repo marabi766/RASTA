@@ -6,7 +6,9 @@ import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
-import { submitRfqApprovalPreview } from './selection-actions';
+import { requestRfqApproval, reviewRfqApproval } from '@/server/rfq-approval-request';
+import { isBoundSubmissionId } from '@/server/submission';
+import { submitRfqApprovalPreview, submitRfqApprovalRequest } from './selection-actions';
 
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
@@ -14,8 +16,8 @@ jest.mock('@/server/current-session', () => ({
 }));
 jest.mock('@/server/credential-fetch', () => {
   const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
-  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
-    actual.credentialFetch(input, init, gateway);
+  const credentialFetch: typeof actual.credentialFetch = (input, init, fetchImpl = gateway) =>
+    actual.credentialFetch(input, init, fetchImpl);
   return { ...actual, credentialFetch };
 });
 
@@ -113,7 +115,7 @@ function answer(value: unknown, status = 200): void {
   gateway.mockImplementationOnce(async () => Response.json(value, { status }));
 }
 
-function frozen(tied = false): void {
+function frozen(tied = false, leading = first): void {
   answer(rfq);
   answer({
     rfqId: rfq.id,
@@ -134,7 +136,7 @@ function frozen(tied = false): void {
     rfqId: rfq.id,
     opened: true,
     count: 2,
-    items: [first, second].map(({ quotationId, supplierOrganizationId, unitPriceMinor }) => ({
+    items: [leading, second].map(({ quotationId, supplierOrganizationId, unitPriceMinor }) => ({
       quotationId,
       supplierOrganizationId,
       status: 'SUBMITTED',
@@ -274,4 +276,184 @@ it.each([
   answer({ ...terms, ...change });
   expect(await submitRfqApprovalPreview(form())).toEqual(unavailable);
   expect(gateway).toHaveBeenCalledTimes(4);
+});
+
+describe('frozen purchase approval request', () => {
+  const post = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
+  const approvalId = 'POA_01J00000000000000000000000';
+  const reason = 'تحویل زودتر قطعات';
+
+  beforeEach(() => {
+    post.mockReset();
+  });
+
+  async function confirmed(text = reason): Promise<FormData> {
+    frozen();
+    answer(terms);
+    const input = form(first.quotationId, text);
+    const review = await reviewRfqApproval(buyer, input, post);
+    if (review.kind !== 'PREVIEW' || !review.confirmation) throw new Error('Missing confirmation');
+    input.set('confirmation', review.confirmation);
+    input.set('confirmed', 'yes');
+    gateway.mockClear();
+    return input;
+  }
+
+  it('keeps production closed even with a valid proof and checks the session first', async () => {
+    const input = await confirmed();
+    expect(await submitRfqApprovalRequest(input)).toEqual(unavailable);
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await submitRfqApprovalRequest(input)).toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the exact terms and sends one tenant-bound keyed command for a pending receipt', async () => {
+    const input = await confirmed('  ا\u0653ماده\r\nتحویل  ');
+    frozen();
+    answer(terms);
+    post.mockResolvedValueOnce(Response.json({ approvalId }, { status: 202 }));
+    expect(await requestRfqApproval(buyer, input, post)).toEqual({ kind: 'PENDING', approvalId });
+    expect(gateway).toHaveBeenCalledTimes(4);
+    expect(post).toHaveBeenCalledTimes(1);
+    const [url, init] = post.mock.calls[0] ?? [];
+    expect(String(url)).toBe(root + '/purchase-order');
+    expect(init).toMatchObject({ method: 'POST', redirect: 'manual', cache: 'no-store' });
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+    expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+    expect(isBoundSubmissionId(headers.get('idempotency-key'), buyer)).toBe(true);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      expectedVersion: rfq.version,
+      quotationId: first.quotationId,
+      justification: 'آماده\nتحویل',
+    });
+    expect(init?.body).toBe(gateway.mock.calls[3]?.[1]?.body);
+  });
+
+  it('keeps one key across a replay of the same proof and omits an empty reason', async () => {
+    const input = await confirmed('');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      frozen();
+      answer(terms);
+      post.mockResolvedValueOnce(Response.json({ approvalId }, { status: 202 }));
+      await requestRfqApproval(buyer, input, post);
+    }
+    const keys = post.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get('idempotency-key'),
+    );
+    expect(keys).toEqual([expect.any(String), keys[0]]);
+    expect(JSON.parse(String(post.mock.calls[0]?.[1]?.body))).toEqual({
+      expectedVersion: rfq.version,
+      quotationId: first.quotationId,
+    });
+  });
+
+  it.each([
+    ['confirmed', 'no'],
+    ['confirmation', 'forged'],
+    ['csrf', 'other'],
+    ['context', 'foreign'],
+    ['rfqId', 'RFQ_01J00000000000000000000003'],
+    ['version', '5'],
+    ['quotationTag', second.quotationId],
+    ['justification', 'ویرایش'],
+    ['amountMinor', '1'],
+    ['submissionId', 'other'],
+  ])('refuses changed or injected %s without any reads or writes', async (name, value) => {
+    const input = await confirmed();
+    input.set(name, name === 'quotationTag' ? rankedQuotationTag(rfq, value) : value);
+    expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'confirmation', 'quotationTag'])('rejects duplicate %s', async (name) => {
+    const input = await confirmed();
+    input.append(name, String(input.get(name)));
+    expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the tenant, actor, session and issuing capability before reading prices', async () => {
+    const input = await confirmed();
+    for (const change of [
+      { subject: 'other' },
+      { csrfToken: 'new' },
+      {
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
+      },
+      {
+        accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-other' }),
+      },
+      {
+        accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'AUDITOR'], {
+          rasta_uid: 'USR-test',
+        }),
+      },
+    ]) {
+      expect(await requestRfqApproval({ ...buyer, ...change }, input, post)).toEqual(unavailable);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('rejects an expired confirmation before reading any bid', async () => {
+    const input = await confirmed();
+    const sixMinutes = 6 * 60 * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + sixMinutes);
+    try {
+      expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('blocks a one-rial unit price change even if the new quote and preview agree', async () => {
+    const input = await confirmed();
+    const changed = { unitPriceMinor: '9007199254740994', amountMinor: '27021597764222982' };
+    frozen(false, { ...first, ...changed });
+    answer({ ...terms, ...changed });
+    expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(4);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([{ revision: 3 }, { steps: [last] }])(
+    'stops on changed frozen terms %j',
+    async (change) => {
+      const input = await confirmed();
+      frozen();
+      answer({ ...terms, ...change });
+      expect(await requestRfqApproval(buyer, input, post)).toEqual(unavailable);
+      expect(gateway).toHaveBeenCalledTimes(4);
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [202, { approvalId, ...terms }],
+    [202, { approvalId: 'invalid' }],
+    [200, { approvalId }],
+    [503, { message: 'private' }],
+    [0, null],
+  ] as const)(
+    'does not retry or disclose an uncertain response (case %#)',
+    async (status, body) => {
+      const input = await confirmed();
+      frozen();
+      answer(terms);
+      if (status) post.mockResolvedValueOnce(Response.json(body, { status }));
+      else post.mockRejectedValueOnce(new Error('private'));
+      expect(await requestRfqApproval(buyer, input, post)).toEqual({ kind: 'UNKNOWN_OUTCOME' });
+      expect(post).toHaveBeenCalledTimes(1);
+    },
+  );
 });
