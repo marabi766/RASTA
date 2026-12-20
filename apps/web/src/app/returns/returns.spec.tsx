@@ -131,9 +131,69 @@ describe('buyer refund follow-up on the current page', () => {
     status: 'RESOLVED',
     resolvedAt: '2026-10-07T08:00:00.000Z',
   });
-  const applied = { status: 'APPLIED', grossMinor: '8900000' } as const;
+  const applied = { status: 'APPLIED', grossMinor: '200', belowReceivedValue: false } as const;
+  const below = { status: 'APPLIED', grossMinor: '150', belowReceivedValue: true } as const;
   const pending = { status: 'PENDING' } as const;
   const nextCursor = resolved(9).id;
+
+  // Jest stubs global CSS. Compile the rendered utilities to exercise real filter visibility.
+  async function applyFilterStyles(container: HTMLElement, filter: HTMLElement): Promise<void> {
+    const utilities = await compile('@tailwind utilities;');
+    const style = document.createElement('style');
+    style.textContent = utilities.build(Array.from(filter.closest('div')?.classList ?? []));
+    container.append(style);
+  }
+
+  it('isolates 150 of 200 IRR from full credit and follow-up cases on the same page', async () => {
+    const items = [resolved(1), resolved(2), resolved(3), resolved(4), REQUESTED];
+    const unverified = { status: 'UNVERIFIED', belowReceivedValue: true } as const;
+    const refunds = new Map<string, ListRefund>([
+      [items[0].id, below],
+      [items[1].id, applied],
+      [items[2].id, pending],
+      [items[3].id, unverified],
+      [REQUESTED.id, below],
+    ]);
+    const { container } = render(
+      <ReturnsScreen query={query} result={page(items)} refunds={refunds} actionable={new Set()} />,
+    );
+    const filter = screen.getByRole('radio', { name: /اعتبار کمتر از ارزش.*۱/ });
+    const followUp = screen.getByRole('radio', { name: /پیگیری بازپرداخت.*۲/ });
+    const all = screen.getByRole('radio', { name: /همهٔ بازگشت‌های این صفحه/ });
+    await applyFilterStyles(container, filter);
+    const rows = screen.getAllByRole('listitem');
+    expect(all).toBeChecked();
+    expect(rows[1]).toHaveTextContent(formatMoney('200'));
+    fireEvent.click(filter);
+    expect(screen.getAllByRole('listitem')).toEqual([rows[0]]);
+    expect(rows[0]).toHaveTextContent(formatMoney('150'));
+    expect(rows[0]).not.toHaveTextContent(/بدهی|طلب|مانده/);
+    fireEvent.click(followUp);
+    expect(screen.getAllByRole('listitem')).toEqual([rows[2], rows[3]]);
+    fireEvent.click(all);
+    expect(screen.getAllByRole('listitem')).toEqual(rows);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('toggles below-value credits alone and resets the selection on navigation', async () => {
+    const items = [resolved(1), resolved(2)];
+    const props = {
+      result: page(items),
+      actionable: new Set<string>(),
+      refunds: new Map<string, ListRefund>([
+        [items[0].id, below],
+        [items[1].id, applied],
+      ]),
+    };
+    const { container, rerender } = render(<ReturnsScreen {...props} query={query} />);
+    const filter = screen.getByRole('checkbox', { name: /اعتبار کمتر از ارزش.*۱/ });
+    await applyFilterStyles(container, filter);
+    fireEvent.click(filter);
+    expect(screen.getByRole('listitem')).toHaveTextContent(formatMoney('150'));
+    rerender(<ReturnsScreen {...props} query={{ ...query, cursor: nextCursor }} />);
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  });
 
   it('narrows only evidenced resolved rows and keeps the order, context and next page', async () => {
     const items = [
@@ -160,12 +220,8 @@ describe('buyer refund follow-up on the current page', () => {
       refunds,
     };
     const { container, rerender } = render(<ReturnsScreen {...props} query={query} />);
-    // Jest stubs global CSS. Compile the rendered utilities to exercise real checkbox visibility.
     const filter = screen.getByRole('checkbox', { name: /پیگیری بازپرداخت در این صفحه.*۴/ });
-    const utilities = await compile('@tailwind utilities;');
-    const style = document.createElement('style');
-    style.textContent = utilities.build(Array.from(filter.closest('div')?.classList ?? []));
-    container.append(style);
+    await applyFilterStyles(container, filter);
     const rows = screen.getAllByRole('listitem');
     expect(rows).toHaveLength(items.length);
     expect(rows[1]).toHaveTextContent(formatMoney(applied.grossMinor));
@@ -222,7 +278,7 @@ describe('buyer refund follow-up on the current page', () => {
     (side) => {
       const rows = [resolved(1), resolved(2)];
       const refunds = new Map<string, ListRefund>([
-        [rows[0].id, applied],
+        [rows[0].id, below],
         [rows[1].id, pending],
       ]);
       const { container } = render(
@@ -234,12 +290,11 @@ describe('buyer refund follow-up on the current page', () => {
         />,
       );
       expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
-      expect(container).not.toHaveTextContent(/بازپرداخت|پیگیری|کیف پول|ریال/);
-      expectNotDisclosed(container.innerHTML, [
-        applied.grossMinor,
-        formatMoney(applied.grossMinor),
-      ]);
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+      expect(container).not.toHaveTextContent(/بازپرداخت|پیگیری|کیف پول|ریال|اعتبار/);
+      expectNotDisclosed(container.innerHTML, [below.grossMinor, formatMoney(below.grossMinor)]);
       expect(container.querySelector('[data-follow-up]')).toBeNull();
+      expect(container.querySelector('[data-below-received]')).toBeNull();
     },
   );
 });

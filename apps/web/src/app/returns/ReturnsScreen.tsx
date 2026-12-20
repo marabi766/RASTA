@@ -40,7 +40,7 @@ import { CONTEXT_PARAM, withContext, type InContext } from '@/lib/page-context';
  *
  * A pure function of what the server read: every state is renderable in a
  * test. Side, order, status and paging live in the URL, so a filtered list is a link
- * somebody can send. The buyer's follow-up checkbox only narrows the rows
+ * somebody can send. The buyer's refund filter only narrows the rows
  * already on this page and resets on navigation.
  */
 
@@ -188,6 +188,35 @@ function needsFollowUp(refund: ListRefund | undefined): boolean {
   return refund !== undefined && refund.status !== 'APPLIED';
 }
 
+function belowReceivedValue(refund: ListRefund | undefined): boolean {
+  return refund?.status === 'APPLIED' && refund.belowReceivedValue === true;
+}
+
+function RefundFilter({
+  id,
+  label,
+  exclusive,
+}: {
+  id: 'return-all' | 'return-follow-up' | 'return-below-received';
+  label: string;
+  exclusive: boolean;
+}): React.JSX.Element {
+  return (
+    <label htmlFor={id} className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+      <input
+        type={exclusive ? 'radio' : 'checkbox'}
+        name={exclusive ? 'return-refund-filter' : undefined}
+        id={id}
+        aria-labelledby={`${id}-label`}
+        defaultChecked={id === 'return-all'}
+        autoComplete="off"
+        className="size-4"
+      />
+      <span id={`${id}-label`}>{label}</span>
+    </label>
+  );
+}
+
 function ReturnRow({
   request,
   actionable,
@@ -201,6 +230,7 @@ function ReturnRow({
   return (
     <li
       data-follow-up={needsFollowUp(refund) ? '' : undefined}
+      data-below-received={belowReceivedValue(refund) ? '' : undefined}
       className="rounded-lg border border-border bg-surface-raised p-4"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -268,6 +298,9 @@ function ReturnsBody({
         : undefined,
   }));
   const followUpCount = rows.filter(({ refund }) => needsFollowUp(refund)).length;
+  const belowCount = rows.filter(({ refund }) => belowReceivedValue(refund)).length;
+  // The two groups are disjoint. Offer a single toggle or mutually exclusive choices.
+  const both = followUpCount > 0 && belowCount > 0;
   return (
     <Section headingId="returns" title={RETURN_LIST_SIDE_LABELS[query.side]}>
       {page.items.length === 0 ? (
@@ -283,34 +316,34 @@ function ReturnsBody({
         />
       ) : (
         <div
-          key={hrefWith(query, {})}
+          key={`${hrefWith(query, {})}:${followUpCount > 0}:${belowCount > 0}`}
           className={cn(
             'flex flex-col gap-3',
-            followUpCount > 0 && '[&:has(input:checked)_li:not([data-follow-up])]:hidden',
+            followUpCount > 0 &&
+              '[&:has(#return-follow-up:checked)_li:not([data-follow-up])]:hidden',
+            belowCount > 0 &&
+              '[&:has(#return-below-received:checked)_li:not([data-below-received])]:hidden',
           )}
         >
+          {both && <RefundFilter id="return-all" label="همهٔ بازگشت‌های این صفحه" exclusive />}
           {followUpCount > 0 ? (
-            <label
-              htmlFor="return-follow-up"
-              className="flex cursor-pointer items-center gap-2 text-sm font-medium"
-            >
-              <input
-                type="checkbox"
-                id="return-follow-up"
-                aria-labelledby="return-follow-up-label"
-                autoComplete="off"
-                className="size-4"
-              />
-              <span id="return-follow-up-label">
-                فقط بازگشت‌های نیازمند پیگیری بازپرداخت در این صفحه (
-                {toPersianDigits(String(followUpCount))})
-              </span>
-            </label>
+            <RefundFilter
+              id="return-follow-up"
+              label={`فقط بازگشت‌های نیازمند پیگیری بازپرداخت در این صفحه (${toPersianDigits(String(followUpCount))})`}
+              exclusive={both}
+            />
           ) : rows.some(({ refund }) => refund) ? (
             <p className="text-sm text-content-muted">
               در میان بازپرداخت‌های بررسی‌شدهٔ این صفحه موردی برای پیگیری نیست.
             </p>
           ) : null}
+          {belowCount > 0 && (
+            <RefundFilter
+              id="return-below-received"
+              label={`فقط بازگشت‌های این صفحه با اعتبار کمتر از ارزش کالای دریافت‌شده (${toPersianDigits(String(belowCount))})`}
+              exclusive={both}
+            />
+          )}
           <ul className="flex flex-col gap-3">
             {rows.map(({ request, refund }) => (
               <ReturnRow

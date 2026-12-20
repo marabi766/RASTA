@@ -516,6 +516,8 @@ describe('resolved return to payer settlement', () => {
       expect(rows[0]).toHaveTextContent(credit);
       expect(rows[0]).toHaveTextContent('تسویهٔ نمایشی');
       expect(rows[0]).toHaveTextContent('هیچ انتقال بانکی واقعی');
+      expect(screen.getByRole('radio', { name: /اعتبار کمتر از ارزش.*۱/ })).toBeVisible();
+      expect(screen.getByRole('radio', { name: /پیگیری بازپرداخت.*۶/ })).toBeVisible();
       expect(rows[1]).toHaveTextContent('بازپرداخت در انتظار تصمیم');
       expect(rows[2]).toHaveTextContent('بازپرداخت رد شده');
       expect(rows[3]).toHaveTextContent('پروندهٔ بازپرداختی در تسویه ثبت نشده');
@@ -553,6 +555,8 @@ describe('resolved return to payer settlement', () => {
       const row = screen.getByRole('listitem');
       expect(row).toHaveTextContent(RETURN_ID);
       expect(row).not.toHaveTextContent(/بازپرداخت|تسویه|کیف پول|ریال/);
+      expect(screen.queryByText(/اعتبار کمتر از ارزش/)).toBeNull();
+      expect(row).not.toHaveAttribute('data-below-received');
       expect(gateway).toHaveBeenCalledTimes(1);
       expect(gateway.mock.calls[0]?.[0].path).toBe(
         `/v1/returns?role=${role}&limit=${RETURNS_PER_PAGE}`,
@@ -694,6 +698,42 @@ describe('resolved return to payer settlement', () => {
       })),
     };
     const evidence = { ...reversal, grossAmountMinor: purchase.totalAmountMinor };
+
+    it.each([
+      { grossMinor: '99', below: true },
+      { grossMinor: '150', below: true },
+      { grossMinor: '200', below: false },
+      { grossMinor: '201', below: false },
+    ])(
+      'filters only applied credit strictly below received value on the list ($grossMinor IRR)',
+      async ({ grossMinor, below }) => {
+        respond({ items: [request] }, purchase, receipt, {
+          ...evidence,
+          outcome: { status: 'APPLIED', grossMinor },
+        });
+        await visit(payer, { ctx: pageContext(payer), role: 'BUYER' });
+        const row = screen.getByRole('listitem');
+        const filter = screen.queryByRole('checkbox', { name: /اعتبار کمتر از ارزش.*۱/ });
+        if (below) {
+          expect(filter).toBeVisible();
+          expect(row).toHaveAttribute('data-below-received');
+          expect(document.body.innerHTML).not.toContain(formatMoney('200'));
+          expect(screen.getAllByText(/ریال/)).toEqual([screen.getByText(formatMoney(grossMinor))]);
+        } else {
+          expect(filter).toBeNull();
+          expect(row).not.toHaveAttribute('data-below-received');
+        }
+        if (grossMinor === '201') {
+          expect(row).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+          expect(row).not.toHaveTextContent(/ریال/);
+        } else {
+          expect(row).toHaveTextContent(formatMoney(grossMinor));
+          expect(row).not.toHaveAttribute('data-follow-up');
+        }
+        expect(document.body).not.toHaveTextContent(/بدهی|طلب|مانده/);
+        expect(callGatewayWrite).not.toHaveBeenCalled();
+      },
+    );
 
     it.each(['150', '200'])(
       'shows %s IRR beside the original value without a balance',

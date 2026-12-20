@@ -17,7 +17,11 @@ import type { WebSession } from './session';
 // Keep the received-value ceiling and all settlement references off the list.
 export type ListRefund =
   | Exclude<ReturnRefund, { status: 'APPLIED' }>
-  | { readonly status: 'APPLIED'; readonly grossMinor: string };
+  | {
+      readonly status: 'APPLIED';
+      readonly grossMinor: string;
+      readonly belowReceivedValue: boolean;
+    };
 
 const BATCH_SIZE = 4;
 const SHIPMENT_PAGES = 1;
@@ -74,7 +78,11 @@ export async function readReturnListRefunds(
     refunds.set(
       row.id,
       refund.status === 'APPLIED'
-        ? { status: refund.status, grossMinor: refund.grossMinor }
+        ? {
+            status: refund.status,
+            grossMinor: refund.grossMinor,
+            belowReceivedValue: BigInt(refund.grossMinor) < BigInt(refund.receivedValueMinor),
+          }
         : { status: refund.status },
     );
   }
