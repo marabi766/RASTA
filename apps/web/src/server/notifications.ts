@@ -4,6 +4,7 @@ import {
   assetIdSchema,
   prefixedIdSchema,
   returnResolvedPayloadSchema,
+  seedIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -24,25 +25,42 @@ const message = z.object({
   createdAt: z.iso.datetime({ offset: true }),
 });
 const notification = message.extend({
+  ruleKey: z.unknown().optional(),
   subjectType: z.unknown().optional(),
   subjectId: z.unknown().optional(),
   actionPath: z.unknown().optional(),
 });
 const claimId = prefixedIdSchema(ID_PREFIXES.insuranceClaim);
 const CLAIM_PATH = /^\/assets\/([^/#]+)#insurance-claims$/;
+const POLICY_PATH = /^\/assets\/([^/?#]+)$/;
+const expiringPolicyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
+const expiredPolicyId = prefixedIdSchema(ID_PREFIXES.insurancePolicy);
 type InboxItem = z.infer<typeof message> & {
   orderId?: string;
   returnId?: string;
-  claimAssetId?: string;
+  insurance?: { kind: 'claims' | 'expiry'; assetId: string };
 };
 
 // Keep an invalid destination inert without losing the notification or its read state.
 function inboxItem({
+  ruleKey,
   subjectType,
   subjectId,
   actionPath,
   ...item
 }: z.infer<typeof notification>): InboxItem {
+  if (ruleKey === 'insurance.expiring' || ruleKey === 'insurance.expired') {
+    const policyId = ruleKey === 'insurance.expiring' ? expiringPolicyId : expiredPolicyId;
+    if (
+      subjectType !== 'InsurancePolicy' ||
+      !policyId.safeParse(subjectId).success ||
+      typeof actionPath !== 'string'
+    ) {
+      return item;
+    }
+    const asset = assetIdSchema.safeParse(POLICY_PATH.exec(actionPath)?.[1]);
+    return asset.success ? { ...item, insurance: { kind: 'expiry', assetId: asset.data } } : item;
+  }
   if (
     subjectType === 'Order' &&
     typeof subjectId === 'string' &&
@@ -63,7 +81,7 @@ function inboxItem({
     typeof actionPath === 'string'
   ) {
     const asset = assetIdSchema.safeParse(CLAIM_PATH.exec(actionPath)?.[1]);
-    if (asset.success) return { ...item, claimAssetId: asset.data };
+    if (asset.success) return { ...item, insurance: { kind: 'claims', assetId: asset.data } };
   }
   return item;
 }

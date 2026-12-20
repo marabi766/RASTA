@@ -62,15 +62,15 @@ export async function Center({
   // An unread-only view cannot supply positive evidence of a read.
   const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
-  const hasClaims = inbox?.items.some(({ claimAssetId }) => claimAssetId);
+  const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
   const navigation =
-    hasClaims || inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
+    hasInsurance || inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
       ? visiblePortalNavigation(session)
       : [];
   const canOpenOrders = navigation.some(({ href }) => href === '/orders');
   const canOpenReturns = navigation.some(({ href }) => href === '/returns');
-  const canOpenClaims =
-    hasClaims &&
+  const canOpenInsurance =
+    hasInsurance &&
     navigation.some(({ href }) => href === '/assets') &&
     canRecordAssetCompliance(sessionWriteRoles(session) ?? []) &&
     moduleEnabled('insurance');
@@ -100,13 +100,16 @@ export async function Center({
               },
             }
           : {}),
-        ...(canOpenClaims && message.claimAssetId
+        ...(canOpenInsurance && message.insurance
           ? {
               detail: {
-                href: `/assets/${encodeURIComponent(message.claimAssetId)}?${CONTEXT_PARAM}=${encodeURIComponent(context)}#insurance-claims`,
+                href: `/assets/${encodeURIComponent(message.insurance.assetId)}?${CONTEXT_PARAM}=${encodeURIComponent(context)}${message.insurance.kind === 'claims' ? '#insurance-claims' : ''}`,
                 label: (
                   <>
-                    مشاهدهٔ خسارت‌های ماشین <bdi dir="ltr">{message.claimAssetId}</bdi>
+                    {message.insurance.kind === 'claims'
+                      ? 'مشاهدهٔ خسارت‌های ماشین'
+                      : 'مشاهدهٔ پروندهٔ ماشین'}{' '}
+                    <bdi dir="ltr">{message.insurance.assetId}</bdi>
                   </>
                 ),
               },
