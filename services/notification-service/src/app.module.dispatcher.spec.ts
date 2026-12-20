@@ -19,16 +19,18 @@ describe('AppModule dispatcher subscriptions', () => {
   const inspections = [SOURCE_TOPICS.insurance];
   const withFinance = [...inspections, SOURCE_TOPICS.economic];
 
+  const withParts = [...withFinance, SOURCE_TOPICS.marketplace];
+
   it.each([
     { modules: ['procurement'], topics: inspections },
     { modules: ['inventory'], topics: inspections },
     { modules: ['insurance'], topics: inspections },
     { modules: ['procurement', 'inventory', 'insurance'], topics: inspections },
-    { modules: ['parts'], topics: withFinance },
+    { modules: ['parts'], topics: withParts },
     { modules: ['procurement', 'rfq'], topics: withFinance },
     { modules: ['rewards'], topics: withFinance },
-    { modules: ['parts', 'inventory', 'return-shipments'], topics: withFinance },
-    { modules: ['parts', 'procurement', 'rfq', 'insurance'], topics: withFinance },
+    { modules: ['parts', 'inventory', 'return-shipments'], topics: withParts },
+    { modules: ['parts', 'procurement', 'rfq', 'insurance'], topics: withParts },
   ])('starts only on enabled topics for $modules', async ({ modules, topics }) => {
     const providers = Reflect.getMetadata('providers', AppModule) as unknown[];
     const dispatcher = providers.find(

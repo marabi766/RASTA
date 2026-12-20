@@ -1,5 +1,12 @@
 import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@rasta/config';
-import { assetIdSchema } from '@rasta/contracts';
+import {
+  assetIdSchema,
+  ID_PREFIXES,
+  organizationIdSchema,
+  plainText,
+  prefixedIdSchema,
+  ULID_REGEX,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import type { ContextData } from './context-sanitiser';
@@ -32,6 +39,7 @@ export const SOURCE_TOPICS = {
   economic: 'rasta.economic.v1',
   insurance: 'rasta.insurance.v1',
   maintenance: 'rasta.maintenance.v1',
+  marketplace: 'rasta.marketplace.v1',
 } as const;
 
 // The consumer declaration scanner checks every possible topic across profiles.
@@ -54,7 +62,7 @@ export type Classification = 'ROUTINE' | 'MANDATORY';
  * in the table, invisible in effect, and impossible to explain to the person
  * who set it.
  */
-export const NOTIFICATION_CATEGORIES = ['EXPIRY', 'MAINTENANCE', 'FINANCE'] as const;
+export const NOTIFICATION_CATEGORIES = ['EXPIRY', 'MAINTENANCE', 'FINANCE', 'ORDERS'] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 
 export interface NotificationRule<TPayload = unknown> {
@@ -65,6 +73,8 @@ export interface NotificationRule<TPayload = unknown> {
   readonly subjectProducer?: string;
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
+  /** The recipient tenant in the validated payload must match the envelope. */
+  organizationId(payload: TPayload): string;
   readonly subjectType: string;
   subjectId(payload: TPayload): string;
   /**
@@ -195,6 +205,7 @@ export const INSURANCE_EXPIRING_RULE: NotificationRule<z.infer<typeof insuranceE
   eventName: 'INSURANCE_EXPIRING',
   topic: SOURCE_TOPICS.insurance,
   payloadSchema: insuranceExpiringPayload,
+  organizationId: (payload) => payload.organizationId,
   subjectType: 'InsurancePolicy',
   subjectId: (payload) => payload.policyId,
   // Banded on `daysRemaining`, which the producer already puts on the payload
@@ -215,6 +226,7 @@ export const INSPECTION_EXPIRING_RULE: NotificationRule<z.infer<typeof inspectio
     eventName: 'INSPECTION_EXPIRING',
     topic: SOURCE_TOPICS.insurance,
     payloadSchema: inspectionExpiringPayload,
+    organizationId: (payload) => payload.organizationId,
     subjectType: 'TechnicalInspection',
     subjectId: (payload) => payload.inspectionId,
     dedupeBucket: (payload) => `band:${bandFor(payload.daysRemaining, EXPIRY_BANDS_DAYS)}`,
@@ -232,6 +244,7 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
   eventName: 'MAINTENANCE_DUE',
   topic: SOURCE_TOPICS.maintenance,
   payloadSchema: maintenanceDuePayload,
+  organizationId: (payload) => payload.organizationId,
   subjectType: 'MaintenanceSchedule',
   subjectId: (payload) => payload.scheduleId,
   // The producer already guards re-announcement (`due_announced_at IS NULL`),
@@ -245,6 +258,53 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
   mandatoryChannels: [],
   recipientRoles: ASSET_WARNING_RECIPIENTS,
   template: maintenanceDueTemplate,
+};
+
+const FULFILLMENT_PREFIX = 'FUL_';
+const orderFulfilledPayload = z
+  .object({
+    orderId: prefixedIdSchema(ID_PREFIXES.order),
+    fulfillmentId: z
+      .string()
+      .startsWith(FULFILLMENT_PREFIX)
+      .refine((id) => ULID_REGEX.test(id.slice(FULFILLMENT_PREFIX.length))),
+    buyerOrganizationId: organizationIdSchema,
+    supplierOrganizationId: organizationIdSchema,
+    trackingReference: plainText().min(1).max(128).nullable(),
+    fulfilledAt: z.iso.datetime(),
+    receiptDueAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  })
+  .refine((payload) => Date.parse(payload.receiptDueAt) > Date.parse(payload.fulfilledAt), {
+    path: ['receiptDueAt'],
+  });
+
+export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
+  ruleKey: 'order.fulfilled',
+  eventName: 'ORDER_FULFILLED',
+  topic: SOURCE_TOPICS.marketplace,
+  subjectProducer: 'marketplace-service',
+  payloadSchema: orderFulfilledPayload,
+  organizationId: (payload) => payload.buyerOrganizationId,
+  subjectType: 'Order',
+  subjectId: (payload) => payload.orderId,
+  dedupeBucket: () => 'fulfilled',
+  contextAllowlist: ['orderId'],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'ORDERS',
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+  template: {
+    key: 'order.fulfilled.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'سفارش قطعات در انتظار تأیید دریافت است',
+    body: 'تأمین‌کننده انجام سفارش را ثبت کرده است. جزئیات سفارش را بررسی کنید و فقط پس از تحویل، دریافت آن را تأیید کنید.',
+    requiredVariables: ['orderId'],
+    actionPath: '/orders/{{orderId}}',
+  },
 };
 
 // Match the intent columns and exclude controls, whitespace and the dedupe separator.
@@ -273,6 +333,8 @@ const refundFailedPayload = simulatedPaymentPayload.extend({
 
 // No amount, wallet id, operator or provider diagnostics in context or links.
 const paymentScope = {
+  organizationId: (payload: z.infer<typeof simulatedPaymentPayload>): string =>
+    payload.organizationId,
   topic: SOURCE_TOPICS.economic,
   subjectProducer: 'economic-service',
   subjectType: 'PaymentIntent',
@@ -374,6 +436,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_CAPTURE_UNRECONCILED_RULE.eventName,
     PAYMENT_CAPTURE_UNRECONCILED_RULE as NotificationRule,
   ],
+  [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
@@ -385,6 +448,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
     [...RULES_BY_EVENT].filter(
       ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
+        (event === ORDER_FULFILLED_RULE.eventName && profile.modules.includes('parts')) ||
         (financeEnabled && rule.category === 'FINANCE') ||
         (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
     ),

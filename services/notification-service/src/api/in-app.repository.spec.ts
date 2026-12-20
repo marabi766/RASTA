@@ -59,11 +59,12 @@ describe('in-app deployment scope', () => {
         'payment.refunded',
         'payment.refund-failed',
         'payment.capture-unreconciled',
+        'order.fulfilled',
       ],
     },
   };
 
-  it('keeps only owned inspections and payments on the page behind newer hidden notices', async () => {
+  it('keeps only owned inspections, payments and orders on the page behind newer hidden notices', async () => {
     const { unreadCount, query, listPage } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
@@ -77,6 +78,9 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.capture-unreconciled' },
       { ...actor, userId: 'USR_B', ruleKey: 'payment.capture-unreconciled' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.fulfilled' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.fulfilled' },
+      { ...actor, id: 'NTN_6', ruleKey: 'order.fulfilled' },
       { ...actor, id: 'NTN_5', ruleKey: 'payment.capture-unreconciled' },
       { ...actor, id: 'NTN_4', ruleKey: 'payment.refunded' },
       { ...actor, id: 'NTN_3', ruleKey: 'payment.refund-failed' },
@@ -92,8 +96,8 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 5 })).toEqual({
-      rows: rows.slice(-5),
+    expect(await listPage({ actor, now, limit: 6 })).toEqual({
+      rows: rows.slice(-6),
       hasMore: false,
     });
     expect(
@@ -103,7 +107,7 @@ describe('in-app deployment scope', () => {
       rows: rows.slice(-1),
       hasMore: false,
     });
-    expect(await unreadCount(actor, 6)).toBe(5);
+    expect(await unreadCount(actor, 7)).toBe(6);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {
