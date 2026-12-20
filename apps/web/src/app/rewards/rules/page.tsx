@@ -56,6 +56,12 @@ const validityLabels = {
   EXPIRED: 'منقضی',
   EFFECTIVE: 'معتبر',
 };
+const comparisonLabels = {
+  ENTERING: 'فقط در زمان دوم معتبر است',
+  LEAVING: 'فقط در زمان اول معتبر است',
+  REMAINING: 'در هر دو زمان معتبر است',
+  NEITHER: 'در هیچ‌یک از دو زمان معتبر نیست',
+};
 
 type RuleWindow = {
   status: 'ACTIVE' | 'INACTIVE';
@@ -69,6 +75,11 @@ function ruleValidity(rule: RuleWindow, asOf: number): keyof typeof validityLabe
   if (asOf < Date.parse(rule.validFrom)) return 'SCHEDULED';
   if (rule.validTo !== null && asOf >= Date.parse(rule.validTo)) return 'EXPIRED';
   return 'EFFECTIVE';
+}
+
+function compareValidity(first: boolean, second: boolean): keyof typeof comparisonLabels {
+  if (first) return second ? 'REMAINING' : 'LEAVING';
+  return second ? 'ENTERING' : 'NEITHER';
 }
 
 function digits(value: number): string {
@@ -114,15 +125,51 @@ function PurchasePointsNotice({
   );
 }
 
+type PreviewTime = ReturnType<typeof rewardRuleTime> | undefined;
+
+function PreviewField({
+  name,
+  label,
+  time,
+}: {
+  name: 'asOf' | 'compareAt';
+  label: string;
+  time: PreviewTime;
+}): React.JSX.Element {
+  const errorId = `${name}-error`;
+  return (
+    <div className="space-y-1">
+      <Label htmlFor={name}>{label}</Label>
+      <JalaliDateInput
+        id={name}
+        name={name}
+        type="datetime-local"
+        step={1}
+        required={name === 'asOf'}
+        dir="ltr"
+        defaultValue={time?.local}
+        aria-invalid={time === null}
+        aria-describedby={time === null ? errorId : undefined}
+        className={controlClassName}
+      />
+      {time === null && (
+        <p id={errorId} role="alert" className="text-sm text-danger">
+          تاریخ و ساعت معتبر وارد کنید.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function OrderPreviewForm({
   context,
-  local,
-  invalid,
+  preview,
+  compareAt,
   resetHref,
 }: {
   context: string;
-  local: string | undefined;
-  invalid: boolean;
+  preview: PreviewTime;
+  compareAt: PreviewTime;
   resetHref: string;
 }): React.JSX.Element {
   return (
@@ -130,33 +177,22 @@ function OrderPreviewForm({
       <ContextField context={context} />
       <input type="hidden" name="trigger" value={orderTrigger} />
       <input type="hidden" name="validity" value="EFFECTIVE" />
-      <div className="max-w-sm space-y-1">
-        <Label htmlFor="asOf">زمان تکمیل سفارش به وقت تهران</Label>
-        <JalaliDateInput
-          id="asOf"
-          name="asOf"
-          type="datetime-local"
-          step={1}
-          required
-          dir="ltr"
-          defaultValue={local}
-          aria-invalid={invalid}
-          aria-describedby={invalid ? 'preview-error' : undefined}
-          className={controlClassName}
+      <div className="grid max-w-3xl gap-4 sm:grid-cols-2">
+        <PreviewField name="asOf" label="زمان اول تکمیل سفارش به وقت تهران" time={preview} />
+        <PreviewField
+          name="compareAt"
+          label="زمان دوم برای مقایسه به وقت تهران (اختیاری)"
+          time={compareAt}
         />
-        {invalid && (
-          <p id="preview-error" role="alert" className="text-sm text-danger">
-            تاریخ و ساعت معتبر وارد کنید.
-          </p>
-        )}
       </div>
       <p className="text-sm text-content-muted">
         پیش‌نمایش بر اساس وضعیت فعلی قواعد است. لحظهٔ آغاز در بازه حساب می‌شود و لحظهٔ پایان خارج از
-        بازه است. شرایط سفارش و سقف امتیاز هر فرد بررسی نمی‌شود.
+        بازه است. شرایط سفارش و سقف امتیاز هر فرد بررسی نمی‌شود. مقایسه فقط دو زمان انتخابی را بررسی
+        می‌کند و امتیازی ثبت نمی‌کند.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button type="submit">پیش‌نمایش قواعد معتبر</Button>
-        {(local || invalid) && (
+        {preview !== undefined && (
           <ButtonLink href={resetHref} tone="quiet">
             بازگشت به زمان فعلی
           </ButtonLink>
@@ -296,12 +332,22 @@ export default async function RewardRulesPage({
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
-  const preview = ordersOnly && params.asOf !== undefined ? rewardRuleTime(params.asOf) : undefined;
-  const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger, asOf: preview?.local });
+  // An empty optional control is submitted by the GET form even for a single instant.
+  const compareAt =
+    ordersOnly && params.compareAt !== undefined && params.compareAt !== ''
+      ? rewardRuleTime(params.compareAt)
+      : undefined;
+  const preview =
+    ordersOnly && (params.asOf !== undefined || compareAt !== undefined)
+      ? rewardRuleTime(params.asOf ?? '')
+      : undefined;
+  const validSelection = preview !== null && compareAt !== null;
+  const times = validSelection ? { asOf: preview?.local, compareAt: compareAt?.local } : {};
+  const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger, ...times });
   const effectiveHref = pageHref(session, rulesPath, {
     trigger: orderTrigger,
     validity: 'EFFECTIVE',
-    asOf: preview?.local,
+    ...times,
   });
   const { title, emptyTitle, retryHref } = effectiveOnly
     ? {
@@ -324,14 +370,31 @@ export default async function RewardRulesPage({
         };
   const asOf = preview?.utc ?? new Date().toISOString();
   const timestamp = Date.parse(asOf);
+  const second = compareAt && preview ? Date.parse(compareAt.utc) : undefined;
   const rules =
-    result.kind === 'OK' && preview !== null
+    result.kind === 'OK' && validSelection
       ? result.data.items
           .filter((rule) => !ordersOnly || rule.triggerEvent === orderTrigger)
-          .map((rule) => ({ rule, validity: ruleValidity(rule, timestamp) }))
+          .map((rule) => {
+            const validity = ruleValidity(rule, timestamp);
+            const change =
+              second === undefined
+                ? undefined
+                : compareValidity(
+                    validity === 'EFFECTIVE',
+                    ruleValidity(rule, second) === 'EFFECTIVE',
+                  );
+            return { rule, validity, change };
+          })
       : [];
-  const effective = rules.filter(({ validity }) => validity === 'EFFECTIVE');
+  const effective = rules.filter(
+    ({ validity, change }) => validity === 'EFFECTIVE' || change === 'ENTERING',
+  );
   const visible = effectiveOnly ? effective : rules;
+  const counts = { ENTERING: 0, LEAVING: 0, REMAINING: 0 };
+  for (const { change } of effective) {
+    if (change && change !== 'NEITHER') counts[change]++;
+  }
   const platformCount = effective.filter(({ rule }) => rule.platform).length;
   const organizationCount = effective.length - platformCount;
 
@@ -361,11 +424,18 @@ export default async function RewardRulesPage({
           title={title}
           description={
             <>
-              {preview !== null && (
+              {preview && compareAt ? (
                 <>
-                  {preview ? 'پیش‌نمایش اعتبار' : 'وضعیت اعتبار'} در {instant(asOf, !!preview)} به
+                  زمان اول {instant(preview.utc, true)} و زمان دوم {instant(compareAt.utc, true)} به
                   وقت تهران.{' '}
                 </>
+              ) : (
+                validSelection && (
+                  <>
+                    {preview ? 'پیش‌نمایش اعتبار' : 'وضعیت اعتبار'} در {instant(asOf, !!preview)} به
+                    وقت تهران.{' '}
+                  </>
+                )
               )}
               سقف هر قاعده برای هر فرد بر اساس زمان جهانی (UTC) محاسبه می‌شود.
             </>
@@ -373,13 +443,15 @@ export default async function RewardRulesPage({
           actions={
             (result.kind === 'OK' || ordersOnly) && (
               <div className="flex flex-wrap gap-2">
-                {ordersOnly && preview !== null && (
+                {ordersOnly && validSelection && (
                   <ButtonLink href={effectiveOnly ? ordersHref : effectiveHref} tone="secondary">
                     {effectiveOnly
                       ? 'نمایش همهٔ قواعد تکمیل سفارش'
-                      : preview
-                        ? 'فقط قواعد معتبر در زمان انتخابی'
-                        : 'فقط قواعد معتبر در این لحظه'}
+                      : compareAt
+                        ? 'فقط قواعد معتبر در یکی از دو زمان یا هر دو'
+                        : preview
+                          ? 'فقط قواعد معتبر در زمان انتخابی'
+                          : 'فقط قواعد معتبر در این لحظه'}
                   </ButtonLink>
                 )}
                 <ButtonLink href={ordersOnly ? rulesPath : ordersHref} tone="secondary">
@@ -408,12 +480,19 @@ export default async function RewardRulesPage({
           {ordersOnly && (
             <OrderPreviewForm
               context={pageContext(session)}
-              local={preview?.local}
-              invalid={preview === null}
+              preview={preview}
+              compareAt={compareAt}
               resetHref={pageHref(session, rulesPath, { trigger: orderTrigger })}
             />
           )}
-          {preview && visible.length > 0 && (
+          {second !== undefined && visible.length > 0 && (
+            <p className="font-medium">
+              از زمان اول به زمان دوم، {digits(counts.ENTERING)} قاعده وارد فهرست قواعد معتبر شده،{' '}
+              {digits(counts.LEAVING)} قاعده از آن خارج شده و {digits(counts.REMAINING)} قاعده در هر
+              دو زمان معتبر است.
+            </p>
+          )}
+          {preview && !compareAt && visible.length > 0 && (
             <p className="font-medium">
               {effective.length === 0
                 ? noCoverage
@@ -423,7 +502,7 @@ export default async function RewardRulesPage({
                 ' قواعد سراسری و سازمانی هم‌پوشانی دارند.'}
             </p>
           )}
-          {ordersOnly && preview !== null && result.kind === 'OK' && (
+          {ordersOnly && validSelection && !compareAt && result.kind === 'OK' && (
             <NextOrderChange rules={rules} />
           )}
           {result.kind !== 'OK' ? (
@@ -432,16 +511,26 @@ export default async function RewardRulesPage({
               correlationId={result.correlationId}
               retryHref={retryHref}
             />
-          ) : preview === null ? null : visible.length === 0 ? (
-            <EmptyState title={emptyTitle} />
+          ) : !validSelection ? null : visible.length === 0 ? (
+            <EmptyState
+              title={
+                compareAt
+                  ? 'در هیچ‌یک از دو زمان قاعدهٔ معتبری برای تکمیل سفارش وجود ندارد'
+                  : emptyTitle
+              }
+            />
           ) : (
             <ul className="divide-y divide-border">
-              {visible.map(({ rule, validity }, index) => (
+              {visible.map(({ rule, validity, change }, index) => (
                 <li key={index} className="space-y-3 py-4">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="font-bold">{triggers[rule.triggerEvent]}</h3>
                     <span>{rule.platform ? 'سراسری' : 'ویژهٔ این سازمان'}</span>
-                    <StatusBadge status={validity} label={validityLabels[validity]} />
+                    {change ? (
+                      <StatusBadge status={change} label={comparisonLabels[change]} />
+                    ) : (
+                      <StatusBadge status={validity} label={validityLabels[validity]} />
+                    )}
                   </div>
                   <dl className="grid gap-3 tabular-nums sm:grid-cols-2 lg:grid-cols-4">
                     <div>
