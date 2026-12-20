@@ -502,12 +502,16 @@ function claimEvidenceSchema(organizationId: string, assetId: string, claimId: s
     );
 }
 
+export type InsuranceClaimRead = ReadResult<ClaimFollowUp[]> & { readonly retryHref?: string };
+
+const RETRYABLE_CLAIM_ERRORS = new Set([408, 429]);
+
 export async function fetchInsuranceClaims(
   session: WebSession,
   assetId: string,
   policies: readonly InsurancePolicySummary[],
   focus: unknown,
-): Promise<ReadResult<ClaimFollowUp[]> | undefined> {
+): Promise<InsuranceClaimRead | undefined> {
   const organizationId = actingOrganizationId(session);
   if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
     return undefined;
@@ -525,6 +529,19 @@ export async function fetchInsuranceClaims(
     path,
     z.array(claim).refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
   );
+  if (
+    list.kind === 'UNAVAILABLE' &&
+    ((list.status >= 500 && list.status < 600) || RETRYABLE_CLAIM_ERRORS.has(list.status))
+  ) {
+    // A fresh document GET even on repeated outages. Reopen only the list, never a
+    // claim detail or a form. Readers without comparison rights need the same scope.
+    return {
+      ...list,
+      retryHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#insurance-claims`, {
+        claimRetry: randomUUID(),
+      }),
+    };
+  }
   if (list.kind !== 'OK') return list;
 
   const history = new Map(policies.map((policy) => [policy.id, policy]));

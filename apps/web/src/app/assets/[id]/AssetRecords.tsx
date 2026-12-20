@@ -33,6 +33,7 @@ import {
   validityWindowOf,
   type ClaimFollowUp,
   type InspectionSummary,
+  type InsuranceClaimRead,
   type InsurancePolicySummary,
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
@@ -66,7 +67,7 @@ import {
  */
 
 export interface AssetRecordsProps {
-  readonly claims?: ReadResult<ClaimFollowUp[]> | undefined;
+  readonly claims?: InsuranceClaimRead | undefined;
   readonly policyRetryHref?: string | undefined;
   readonly claimRetryHref?: string | undefined;
   readonly quotes?: InsuranceQuoteRead | undefined;
@@ -992,9 +993,20 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
   );
 }
 
-function ClaimList({ claims }: { claims: ReadResult<ClaimFollowUp[]> }): ReactNode {
+function ClaimList({ claims }: { claims: InsuranceClaimRead }): ReactNode {
   if (claims.kind === 'NOT_FOUND') return <Alert tone="info">سوابق خسارت در دسترس نیست.</Alert>;
-  if (claims.kind !== 'OK') return <Failure result={claims} what="پرونده‌های خسارت" />;
+  if (claims.kind !== 'OK') {
+    return (
+      <>
+        <Failure result={claims} what="پرونده‌های خسارت" />
+        {claims.kind === 'UNAVAILABLE' && claims.retryHref && (
+          <a className="font-medium underline underline-offset-4" href={claims.retryHref}>
+            تلاش دوباره برای دریافت پرونده‌های خسارت
+          </a>
+        )}
+      </>
+    );
+  }
   if (claims.data.length === 0) {
     return (
       <EmptyState
