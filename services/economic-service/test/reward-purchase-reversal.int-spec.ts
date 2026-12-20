@@ -187,6 +187,24 @@ async function seedPurchase(
   `;
 }
 
+async function seedWorklistPurchase(
+  tx: Tx,
+  digit: string,
+  status: TransactionStatus,
+  organizationId = buyer,
+  orderId = id('ORD'),
+): Promise<{
+  organizationId: string;
+  orderId: string;
+  transactionId: string;
+  settlementId: string;
+}> {
+  const transactionId = id('TXN');
+  const settlementId = `STL_${digit.repeat(26)}`;
+  await seedPurchase(tx, status, organizationId, orderId, transactionId, settlementId);
+  return { organizationId, orderId, transactionId, settlementId };
+}
+
 function worklist(
   tx: Tx,
   organizationId = buyer,
@@ -1049,6 +1067,81 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('filters pending settlements by posted buyer grants before paging, including partial reversals', async () => {
+    await check('SETTLED', async (tx) => {
+      const reserved = await seedWorklistPurchase(tx, '1', 'SETTLED');
+      const proposed = await seedWorklistPurchase(tx, '2', 'SETTLED');
+      const foreignOnly = await seedWorklistPurchase(tx, '3', 'PARTIALLY_REVERSED');
+      const partial = await seedWorklistPurchase(tx, '4', 'PARTIALLY_REVERSED');
+      const invalid = await seedWorklistPurchase(tx, '5', 'PARTIALLY_REVERSED');
+      const other = await seedWorklistPurchase(tx, '6', 'SETTLED', foreign, proposed.orderId);
+      await applied(tx, 1n, 0n, foreignOnly);
+      await applied(tx, 5n, 1n, partial);
+      await applied(tx, 1n, 0n, { ...invalid, journalOwner: foreign });
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED'),
+               (${buyer}, ${reserved.transactionId}, ${reserved.settlementId}, 'OPEN'),
+               (${buyer}, ${proposed.transactionId}, ${proposed.settlementId}, 'PROPOSED'),
+               (${buyer}, ${foreignOnly.transactionId}, ${foreignOnly.settlementId}, 'OPEN'),
+               (${buyer}, ${partial.transactionId}, ${partial.settlementId}, 'OPEN'),
+               (${buyer}, ${partial.transactionId}, ${partial.settlementId}, 'OPEN'),
+               (${buyer}, ${invalid.transactionId}, ${invalid.settlementId}, 'OPEN'),
+               (${foreign}, ${other.transactionId}, ${other.settlementId}, 'OPEN')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${reserved.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['local'], 'member-a')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${reserved.orderId}, 'local', 5, '2026-01')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${proposed.orderId}, 3, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${foreign}, 'global', 'ORDER_COMPLETED', ${foreignOnly.orderId}, 3, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, 'foreign', 'ORDER_COMPLETED', ${foreignOnly.orderId}, 3, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, 'local', 'ORDER_COMPLETED', ${partial.orderId}, 5, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${partial.orderId}, 3, false, 0, NULL, 'IRR', 'member-b'),
+               (${id('RWD')}, ${buyer}, 'local', 'ORDER_COMPLETED', ${invalid.orderId}, 5, false, 0, NULL, 'IRR', 'member-a')
+      `;
+
+      const first = {
+        orderId: proposed.orderId,
+        settlementId: proposed.settlementId,
+        status: 'PENDING',
+      };
+      const last = {
+        orderId: partial.orderId,
+        settlementId: partial.settlementId,
+        status: 'PARTIALLY_APPLIED',
+      };
+      const filter = { postedGrantsOnly: true };
+      const before = await writes(tx);
+      const all = await worklist(tx);
+      expect(all?.items.map((item) => item.orderId)).toStrictEqual([
+        reserved.orderId,
+        proposed.orderId,
+        foreignOnly.orderId,
+        partial.orderId,
+      ]);
+      await expect(worklist(tx, buyer, { postedGrantsOnly: false })).resolves.toStrictEqual(all);
+      await expect(worklist(tx, buyer, filter)).resolves.toStrictEqual({ items: [first, last] });
+      await expect(worklist(tx, foreign, filter)).resolves.toStrictEqual({ items: [] });
+      const page = await worklist(tx, buyer, { ...filter, limit: 1 });
+      expect(page).toStrictEqual({ items: [first], nextCursor: proposed.settlementId });
+      const next = { ...filter, limit: 1, cursor: page?.nextCursor };
+      await expect(worklist(tx, buyer, next)).resolves.toStrictEqual({ items: [last] });
+      await expect(worklist(tx, buyer, next)).resolves.toStrictEqual({ items: [last] });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it('pages equal-point beneficiary and rule substitutions independently of reservation gaps', async () => {
     await check('SETTLED', async (tx) => {
       async function reviewedPurchase(
@@ -1143,27 +1236,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('pages only verified applications once per settlement across partial, full and mixed cases', async () => {
     await check('SETTLED', async (tx) => {
-      async function purchase(
-        digit: string,
-        status: TransactionStatus,
-        organizationId = buyer,
-        orderId = id('ORD'),
-      ): Promise<{
-        organizationId: string;
-        orderId: string;
-        transactionId: string;
-        settlementId: string;
-      }> {
-        const transactionId = id('TXN');
-        const settlementId = `STL_${digit.repeat(26)}`;
-        await seedPurchase(tx, status, organizationId, orderId, transactionId, settlementId);
-        return { organizationId, orderId, transactionId, settlementId };
-      }
-      const mixed = await purchase('5', 'PARTIALLY_REVERSED');
-      const full = await purchase('4', 'REVERSED');
-      const invalid = await purchase('3', 'REVERSED');
-      const partial = await purchase('1', 'PARTIALLY_REVERSED');
-      const other = await purchase('2', 'REVERSED', foreign, partial.orderId);
+      const mixed = await seedWorklistPurchase(tx, '5', 'PARTIALLY_REVERSED');
+      const full = await seedWorklistPurchase(tx, '4', 'REVERSED');
+      const invalid = await seedWorklistPurchase(tx, '3', 'REVERSED');
+      const partial = await seedWorklistPurchase(tx, '1', 'PARTIALLY_REVERSED');
+      const other = await seedWorklistPurchase(tx, '2', 'REVERSED', foreign, partial.orderId);
       await applied(tx, 1n, 0n, partial);
       await applied(tx, gross, 1n, other);
       await applied(tx, gross, 1n, invalid);
