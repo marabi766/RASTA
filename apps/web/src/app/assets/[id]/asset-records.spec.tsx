@@ -1294,6 +1294,105 @@ describe('fixture comparison', () => {
     };
     const selectedLinks = { ...quoteLinks, expiredPolicyId: second.id, requireSelection: true };
 
+    describe('simulation links in the history comparison', () => {
+      const current = { ...renewal, historyAnchor: 'current-record' };
+      const past = { ...second, historyAnchor: 'past-record' };
+      const history = { ...props, policies: ok([past, current]), quotes: selectable };
+      const firstChoice = (): HTMLElement =>
+        screen.getByRole('combobox', { name: 'بیمه‌نامهٔ اول' });
+      const secondChoice = (): HTMLElement =>
+        screen.getByRole('combobox', { name: 'بیمه‌نامهٔ دوم' });
+      const compare = (): void => {
+        fireEvent.change(firstChoice(), { target: { value: current.historyAnchor } });
+        fireEvent.change(secondChoice(), { target: { value: past.historyAnchor } });
+      };
+      const table = (): HTMLElement => screen.getByRole('table', { name: /مقایسهٔ سوابق بیمه/ });
+
+      it.each([
+        [0, /بررسی پیشنهادهای تمدید آزمایشی/, 'مقایسهٔ آزمایشی تمدید', current],
+        [1, name, title, past],
+      ] as const)(
+        'follows column %i to its pinned simulation without submitting',
+        (column, label, heading, record) => {
+          const action = jest.mocked(submitInsuranceReview).mockClear();
+          const { rerender } = render(<AssetRecords {...history} />);
+          compare();
+          const row = within(table()).getByRole('row', { name: /پیشنهادهای آزمایشی/ });
+          const cell = within(row).getAllByRole('cell')[column]!;
+          const link = within(cell).getByRole<HTMLAnchorElement>('link', { name: label });
+          expect(link).toHaveAccessibleName(expect.stringContaining(record.policyNumber));
+          link.addEventListener('click', (event) => event.preventDefault(), { once: true });
+          fireEvent.click(link);
+          const url = new URL(link.href);
+          expect(url.pathname).toBe('/assets/AST-TEST');
+          expect(url.hash).toBe('#insurance-quotes');
+          const params = Object.fromEntries(url.searchParams);
+          expect(params).toEqual({
+            ctx: quoteLinks.context,
+            ...(record === current
+              ? { renewalPolicyId: current.id }
+              : { expiredPolicyId: past.id, recompare: expect.any(String) }),
+          });
+          const refreshed = ok([current, past]);
+          const target = insuranceComparisonTarget({ kind: 'valid', params }, refreshed);
+          expect(target?.renewal).toBe(record === current ? current : undefined);
+          expect(target?.expiredPolicyId).toBe(record === past ? past.id : undefined);
+          expect(target?.requireSelection).toBe(record === past);
+          rerender(
+            <AssetRecords
+              {...history}
+              policies={refreshed}
+              renewal={target?.renewal}
+              quoteLinks={{ ...quoteLinks, ...target }}
+              quotes={{
+                ...selectable,
+                review: { ...selectable.review, renewalPolicyId: target?.renewal?.id ?? null },
+              }}
+            />,
+          );
+          const section = within(screen.getByRole('region', { name: heading }));
+          expect(section.getByText(record.policyNumber)).toBeInTheDocument();
+          if (record === past) expect(section.getByText(interval)).toBeInTheDocument();
+          expect(action).not.toHaveBeenCalled();
+        },
+      );
+
+      it('drops a rejected renewal, then removes the last link when expiry is no longer authorized', () => {
+        const { rerender } = render(<AssetRecords {...history} />);
+        compare();
+        expect(within(table()).getAllByRole('link')).toHaveLength(2);
+        const rejected = {
+          ...history,
+          renewal: current,
+          quotes: { kind: 'UNAVAILABLE' as const, status: 422, correlationId: 'test' },
+        };
+        rerender(<AssetRecords {...rejected} />);
+        expect(within(table()).getByRole('link')).toHaveAccessibleName(name);
+        const ineligible = { ...past, renewalUnavailableReason: undefined };
+        rerender(<AssetRecords {...rejected} policies={ok([ineligible, current])} />);
+        expect(within(table()).queryByRole('link')).toBeNull();
+        rerender(<AssetRecords {...history} quotes={{ kind: 'FORBIDDEN' }} />);
+        expect(within(table()).queryByRole('link')).toBeNull();
+      });
+
+      it('clears both actionable selections across organizations even with identical records', () => {
+        const action = jest.mocked(submitInsuranceReview).mockClear();
+        const { rerender } = render(<AssetRecords {...history} />);
+        compare();
+        const links = within(table()).getAllByRole('link');
+        expect(links).toHaveLength(2);
+        rerender(
+          <AssetRecords {...history} quoteLinks={{ ...quoteLinks, context: 'other-org' }} />,
+        );
+        expect(firstChoice()).toHaveValue('');
+        expect(secondChoice()).toHaveValue('');
+        expect(secondChoice()).toBeDisabled();
+        expect(screen.queryByRole('table', { name: /مقایسهٔ سوابق بیمه/ })).toBeNull();
+        for (const link of links) expect(link).not.toBeInTheDocument();
+        expect(action).not.toHaveBeenCalled();
+      });
+    });
+
     it.each([
       ['2027-01-10T20:29:59.999Z', '۱۴۰۵/۱۰/۲۰ ۲۳:۵۹:۵۹٫۹۹۹', null],
       ['2027-01-10T20:30:00Z', '۱۴۰۵/۱۰/۲۱ ۰۰:۰۰', '۳ ساعت و ۳۰ دقیقه'],

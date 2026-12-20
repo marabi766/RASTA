@@ -393,6 +393,17 @@ function PolicyList({
               expiredPolicyId: policy.id,
             })
           : undefined;
+      const simulationLink =
+        link ??
+        (newSaleHref ? (
+          <a
+            className="self-start text-sm font-medium underline underline-offset-4"
+            aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
+            href={newSaleHref}
+          >
+            مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
+          </a>
+        ) : null);
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
       const item = (
@@ -467,16 +478,7 @@ function PolicyList({
               <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
             ) : null}
           </dl>
-          {link}
-          {newSaleHref ? (
-            <a
-              className="self-start text-sm font-medium underline underline-offset-4"
-              aria-label={`مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید پس از انقضای بیمه‌نامهٔ ${policy.policyNumber}`}
-              href={newSaleHref}
-            >
-              مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید
-            </a>
-          ) : null}
+          {simulationLink}
         </li>
       );
       return {
@@ -493,6 +495,7 @@ function PolicyList({
         validTo: policy.validTo,
         premium: policy.premiumMinor,
         insuredValue: policy.insuredValueMinor,
+        simulationLink,
         item,
       };
     });
