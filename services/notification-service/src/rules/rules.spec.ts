@@ -8,6 +8,7 @@ import { resolvePreference } from '../preferences/precedence';
 import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
+  INSURANCE_CLAIM_OPENED_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_CANCELLED_RULE,
@@ -72,6 +73,7 @@ function declaredKeys(rule: NotificationRule): string[] {
 const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
+  INSURANCE_CLAIM_OPENED_RULE,
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   ORDER_CANCELLED_RULE,
@@ -171,6 +173,7 @@ describe('rule catalogue', () => {
   it('indexes each supported event and rule key once', () => {
     expect([...RULES_BY_EVENT.keys()].sort()).toEqual([
       'INSPECTION_EXPIRING',
+      'INSURANCE_CLAIM_OPENED',
       'INSURANCE_EXPIRED',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
@@ -234,7 +237,12 @@ describe('rule catalogue', () => {
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
     {
       modules: ['insurance'],
-      events: ['INSURANCE_EXPIRING', 'INSURANCE_EXPIRED', 'INSPECTION_EXPIRING'],
+      events: [
+        'INSURANCE_EXPIRING',
+        'INSURANCE_EXPIRED',
+        'INSURANCE_CLAIM_OPENED',
+        'INSPECTION_EXPIRING',
+      ],
     },
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
@@ -696,6 +704,11 @@ describe('the producers still declare the fields the catalogue reads', () => {
   it('INSURANCE_EXPIRING', () => {
     const upstream = fieldsOf(assetEvents, 'insuranceExpiringPayload');
     for (const key of declaredKeys(INSURANCE_EXPIRING_RULE)) expect(upstream).toContain(key);
+  });
+
+  it('INSURANCE_CLAIM_OPENED', () => {
+    const upstream = fieldsOf(assetEvents, 'insuranceClaimOpenedPayload');
+    for (const key of declaredKeys(INSURANCE_CLAIM_OPENED_RULE)) expect(upstream).toContain(key);
   });
 
   it('INSURANCE_EXPIRED', () => {

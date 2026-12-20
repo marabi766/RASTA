@@ -60,6 +60,7 @@ export interface PreferenceRow {
 
 /** What the ladder needs to know about the rule that fired. */
 export interface RuleFacts {
+  readonly requiresScopedOptIn?: boolean;
   readonly ruleKey: string;
   readonly category: string;
   readonly classification: Classification;
@@ -124,6 +125,9 @@ export function resolvePreference(
     (row) => row.scope === 'CATEGORY' && row.scopeKey === rule.category,
   );
   if (categoryRow) return decisionFrom(categoryRow.enabled, 'CATEGORY');
+
+  // Channel-wide consent alone cannot subscribe someone to sensitive notices.
+  if (rule.requiresScopedOptIn) return decisionFrom(false, 'CHANNEL_DEFAULT');
 
   // 4 — what they said about this channel as a whole.
   const globalRow = forChannel.find((row) => row.scope === 'GLOBAL');

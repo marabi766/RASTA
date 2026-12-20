@@ -218,6 +218,7 @@ export class ResolutionWorker implements OnApplicationShutdown {
         this.recipients.resolve({
           organizationId: intent.organizationId,
           roles: rule.recipientRoles,
+          ...(rule.requiresScopedOptIn ? { fresh: true } : {}),
           limit: this.options.maxRecipients,
           correlationId: intent.correlationId,
         }),
@@ -235,16 +236,17 @@ export class ResolutionWorker implements OnApplicationShutdown {
       );
     }
 
-    if (resolved.recipients.length === 0) {
+    const candidates = resolved.recipients.filter(({ role }) => rule.recipientRoles.includes(role));
+    if (candidates.length === 0) {
       await this.suppress(intent, SUPPRESSION_REASONS.NO_ELIGIBLE_RECIPIENT);
       return;
     }
 
     const rendered = this.render(rule, intent);
-    const recipients: ResolvedRecipient[] = resolved.recipients.map((candidate) => ({
+    const recipients: ResolvedRecipient[] = candidates.map((candidate) => ({
       userId: candidate.userId,
       role: candidate.role,
-      email: candidate.email,
+      email: rule.requiresScopedOptIn ? null : candidate.email,
     }));
     const emailTemplate = emailTemplateForRule(rule.ruleKey);
 
@@ -261,6 +263,7 @@ export class ResolutionWorker implements OnApplicationShutdown {
           classification: rule.classification,
           severity: rule.severity,
           mandatoryChannels: rule.mandatoryChannels,
+          ...(rule.requiresScopedOptIn ? { requiresScopedOptIn: true } : {}),
         },
         channelDefaults: CHANNEL_DEFAULTS,
         emailTemplate: emailTemplate

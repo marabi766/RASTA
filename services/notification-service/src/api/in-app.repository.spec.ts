@@ -290,7 +290,14 @@ describe('in-app deployment scope', () => {
     expect(enabled.findFirst).toHaveBeenCalledWith({
       where: {
         ...scope,
-        ruleKey: { in: ['insurance.expiring', 'insurance.expired', ...scope.ruleKey.in] },
+        ruleKey: {
+          in: [
+            'insurance.expiring',
+            'insurance.expired',
+            'insurance.claim-opened',
+            ...scope.ruleKey.in,
+          ],
+        },
         id: 'NTN_RETAINED',
       },
     });

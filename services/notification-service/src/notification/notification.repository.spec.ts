@@ -1302,6 +1302,7 @@ describe('provincial notification claims', () => {
       keys: [
         'insurance.expiring',
         'insurance.expired',
+        'insurance.claim-opened',
         'inspection.expiring',
         ...paymentKeys,
         'order.created',
