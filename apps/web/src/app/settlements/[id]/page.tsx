@@ -20,6 +20,7 @@ import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { fetchSettlement, type Settlement } from '@/server/settlements';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
+import { fetchTransaction } from '@/server/transactions';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
@@ -29,6 +30,37 @@ export const dynamic = 'force-dynamic';
 
 const returnIdSchema = z.string().regex(RETURN_ID_PATTERN);
 const unavailable = { status: 'UNVERIFIED' } as const;
+
+// Partial and full reversals retain the original posting and its split.
+const POSTED_STATUSES = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
+
+async function verifiedTransactionContext(
+  session: WebSession,
+  settlement: Settlement,
+): Promise<string | undefined> {
+  const result = await fetchTransaction(session, settlement.transactionId);
+  if (result.kind !== 'OK') return undefined;
+
+  // Even a platform reader must see the same posting in both directions.
+  const transaction = result.data;
+  if (
+    transaction.id !== settlement.transactionId ||
+    transaction.settlement?.id !== settlement.id ||
+    transaction.organizationId !== settlement.payerOrganizationId ||
+    transaction.counterpartyOrganizationId !== settlement.payeeOrganizationId ||
+    !POSTED_STATUSES.has(transaction.status) ||
+    transaction.settledAt !== settlement.settledAt ||
+    transaction.settlement.settledAt !== settlement.settledAt ||
+    transaction.currency !== settlement.currency ||
+    transaction.grossAmountMinor !== settlement.grossAmountMinor ||
+    transaction.commissionAmountMinor !== settlement.commissionAmountMinor ||
+    transaction.netAmountMinor !== settlement.netAmountMinor
+  )
+    return undefined;
+
+  // Keep dispute text and source details on the separately authorized detail page.
+  return pageContext(session);
+}
 
 async function lookupRefund(
   session: WebSession,
@@ -90,20 +122,19 @@ export default async function SettlementPage({
   const caller = returnCallerOf(session);
   const payer = result.kind === 'OK' && caller.organizationId === result.data.payerOrganizationId;
   const parsed = returnIdSchema.safeParse(query.returnId);
-  const lookup =
-    moduleEnabled('parts') && payer && canReadReturns(caller.roles)
-      ? {
-          context: pageContext(session),
-          stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
-          invalid: submitted && !parsed.success,
-          evidence: parsed.success
-            ? {
-                returnId: parsed.data,
-                refund: await lookupRefund(session, result.data, parsed.data),
-              }
-            : undefined,
-        }
-      : undefined;
+  const canLookup = moduleEnabled('parts') && payer && canReadReturns(caller.roles);
+  const [transactionContext, refund] = await Promise.all([
+    result.kind === 'OK' ? verifiedTransactionContext(session, result.data) : undefined,
+    canLookup && parsed.success ? lookupRefund(session, result.data, parsed.data) : undefined,
+  ]);
+  const lookup = canLookup
+    ? {
+        context: pageContext(session),
+        stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
+        invalid: submitted && !parsed.success,
+        evidence: parsed.success && refund ? { returnId: parsed.data, refund } : undefined,
+      }
+    : undefined;
 
   return (
     <AppShell
@@ -123,7 +154,11 @@ export default async function SettlementPage({
         </ButtonLink>
       </div>
       <div className="mt-4">
-        <SettlementDetailScreen result={result} lookup={lookup} />
+        <SettlementDetailScreen
+          result={result}
+          lookup={lookup}
+          transactionContext={transactionContext}
+        />
       </div>
     </AppShell>
   );

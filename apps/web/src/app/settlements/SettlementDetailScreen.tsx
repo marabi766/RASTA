@@ -3,6 +3,7 @@ import { OrganizationReference } from '@/app/OrganizationReference';
 import {
   Alert,
   Button,
+  ButtonLink,
   controlClassName,
   EmptyState,
   ErrorState,
@@ -11,6 +12,7 @@ import {
   Section,
 } from '@/ui';
 import { formatJalaliDateLong, formatMoney, IRR } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { SETTLEMENT_SIMULATION_NOTICE } from '@/lib/settlement-fields';
 import { formatOrderAmount } from '@/app/orders/OrdersScreen';
 import type { ReadResult, Settlement } from '@/server/settlements';
@@ -104,6 +106,7 @@ function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): Re
 export interface SettlementDetailScreenProps {
   readonly result: ReadResult<Settlement>;
   readonly lookup?: RefundLookup | undefined;
+  readonly transactionContext?: string | undefined;
 }
 
 function Row({ term, children }: { term: string; children: React.ReactNode }) {
@@ -118,6 +121,7 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 export function SettlementDetailScreen({
   result,
   lookup,
+  transactionContext,
 }: SettlementDetailScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="این تسویه در اختیار شما نیست." />;
@@ -160,7 +164,23 @@ export function SettlementDetailScreen({
             <OrganizationReference id={s.payeeOrganizationId} />
           </Row>
           <Row term="تراکنش">
-            <Identifier>{s.transactionId}</Identifier>
+            <div className="flex flex-wrap items-center gap-2">
+              <Identifier>{s.transactionId}</Identifier>
+              {transactionContext ? (
+                <ButtonLink
+                  tone="secondary"
+                  href={`/transactions/${encodeURIComponent(s.transactionId)}?${new URLSearchParams(
+                    {
+                      [CONTEXT_PARAM]: transactionContext,
+                    },
+                  )}`}
+                >
+                  مشاهدهٔ تراکنش و وضعیت اعتراض
+                </ButtonLink>
+              ) : (
+                <span className="text-content-muted">جزئیات تراکنش در دسترس نیست.</span>
+              )}
+            </div>
           </Row>
           <Row term="سند دفتر کل">
             <Identifier>{s.journalId}</Identifier>
