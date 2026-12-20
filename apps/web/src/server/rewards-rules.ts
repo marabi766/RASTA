@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { TZDate } from '@date-fns/tz';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { DISPLAY_TIME_ZONE, toLatinDigits } from '@/lib/format';
@@ -93,12 +94,14 @@ const recognitionTerm = z.object({
 });
 const level = recognitionTerm.extend({ rank: z.int().positive() });
 const badge = recognitionTerm.extend({ code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/) });
+const recognitionPath = '/v1/rewards/recognition-rules';
+const recognitionBasis = z.enum(['REWARD_POINTS_CUMULATIVE', 'PARTICIPATION_SCORE']);
 const recognitionVersion = z
   .object({
     ...platformOnly,
     version: z.int32().positive(),
     createdAt: utcInstant,
-    basis: z.enum(['REWARD_POINTS_CUMULATIVE', 'PARTICIPATION_SCORE']),
+    basis: recognitionBasis,
     levels: z.array(level).max(maxLevels),
     badges: z
       .array(badge)
@@ -130,7 +133,7 @@ export async function fetchRecognitionRules(
   session: WebSession,
 ): Promise<ReadResult<z.infer<typeof recognitionRulesSchema>>> {
   if (!canReadRewardRules(session)) return { kind: 'FORBIDDEN' };
-  return readFromGateway(session, '/v1/rewards/recognition-rules', recognitionRulesSchema);
+  return readFromGateway(session, recognitionPath, recognitionRulesSchema);
 }
 
 export function rewardRuleTime(raw: string | string[]): { local: string; utc: string } | null {
@@ -372,4 +375,153 @@ export async function createInactiveOrderRule(
   if (result.kind === 'INVALID' && result.message)
     return { kind: 'REJECTED', message: result.message };
   return { kind: 'REJECTED' };
+}
+
+const recognitionStamps = replayStamps('recognition-rule-create/v1');
+
+export function newRecognitionSubmission(
+  session: WebSession,
+  rules: RuleList,
+  history: Awaited<ReturnType<typeof fetchRecognitionRules>>,
+): { id: string; replay: string; expectedCurrentVersion: number } | null {
+  const creator = ruleCreator(session);
+  if (
+    !creator ||
+    rules.kind !== 'OK' ||
+    rules.data.grantsAvailable !== true ||
+    history.kind !== 'OK'
+  )
+    return null;
+  const version = history.data.items[0]?.version ?? null;
+  return {
+    ...recognitionStamps.mintSubmission(
+      session,
+      creator.organizationId,
+      Date.now(),
+      rewardReplayEnv(),
+      version,
+    ),
+    expectedCurrentVersion: version ?? 0,
+  };
+}
+
+const unsigned = z
+  .string()
+  .max(10)
+  .transform(toLatinDigits)
+  .pipe(z.string().regex(/^\d+$/))
+  .transform(Number)
+  .pipe(z.int32().nonnegative());
+const counts = z.object({
+  levels: unsigned.pipe(z.number().max(maxLevels)),
+  badges: unsigned.pipe(z.number().max(maxBadges)),
+});
+const recognitionInput = z
+  .object({
+    basis: recognitionBasis,
+    levels: z.array(z.object({ name: recognitionTerm.shape.name, threshold: unsigned })),
+    badges: z.array(
+      z.object({ name: recognitionTerm.shape.name, threshold: unsigned, code: badge.shape.code }),
+    ),
+  })
+  .refine(
+    ({ levels, badges }) =>
+      levels.length + badges.length > 0 &&
+      new Set(levels.map((item) => item.name)).size === levels.length &&
+      new Set(badges.map((item) => item.code)).size === badges.length &&
+      levels.every(({ threshold }, i) => i === 0 || threshold > levels[i - 1]!.threshold),
+  );
+
+function recognitionFields(form: FormData) {
+  const fields = new Map(form.entries());
+  if (fields.size !== Array.from(form.keys()).length) return null;
+  const take = (key: string): FormDataEntryValue | undefined => {
+    const value = fields.get(key);
+    fields.delete(key);
+    return value;
+  };
+  for (const key of [CSRF_FIELD, SUBMISSION_FIELD, REPLAY_FIELD, 'expectedCurrentVersion'])
+    fields.delete(key);
+  const sizes = counts.safeParse({ levels: take('levels'), badges: take('badges') });
+  if (!sizes.success) return null;
+  const parsed = recognitionInput.safeParse({
+    basis: take('basis'),
+    levels: Array.from({ length: sizes.data.levels }, (_, i) => ({
+      name: take(`levels.${i}.name`),
+      threshold: take(`levels.${i}.threshold`),
+    })),
+    badges: Array.from({ length: sizes.data.badges }, (_, i) => ({
+      code: take(`badges.${i}.code`),
+      name: take(`badges.${i}.name`),
+      threshold: take(`badges.${i}.threshold`),
+    })),
+  });
+  return fields.size === 0 && parsed.success ? parsed.data : null;
+}
+
+export type RecognitionOutcome =
+  | 'CREATED'
+  | 'INVALID'
+  | 'REFUSED'
+  | 'EXPIRED'
+  | 'STALE'
+  | 'UNCONFIRMED'
+  | 'UNAVAILABLE'
+  | 'REJECTED';
+const staleRecognition = 'نسخهٔ جاری تغییر کرده است.';
+
+export async function createRecognitionRule(
+  session: WebSession,
+  form: FormData,
+): Promise<RecognitionOutcome> {
+  const creator = ruleCreator(session);
+  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok) return 'REFUSED';
+  const submissionId = form.get(SUBMISSION_FIELD);
+  if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED';
+  const now = Date.now();
+  const terms = recognitionStamps.terms(
+    session,
+    form.get(REPLAY_FIELD),
+    submissionId,
+    creator.organizationId,
+    now,
+    rewardReplayEnv(),
+  );
+  if (!terms) return 'REFUSED';
+  if (now >= terms.deadline) return 'EXPIRED';
+  const expectedCurrentVersion = terms.version ?? 0;
+  if (form.get('expectedCurrentVersion') !== String(expectedCurrentVersion)) return 'REFUSED';
+  const definition = recognitionFields(form);
+  if (!definition) return 'INVALID';
+
+  // Recheck policy, but leave version comparison to the service after idempotent replay.
+  const rules = await fetchRewardRules(session);
+  if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return 'UNAVAILABLE';
+  const result = await writeThroughGateway(session, {
+    path: recognitionPath,
+    body: { expectedCurrentVersion, ...definition },
+    submissionId,
+    replayDeadline: terms.deadline,
+    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleRecognition } },
+    schema: z.strictObject({
+      id: z.string().regex(/^RCR_[0-9A-HJKMNP-TV-Z]{26}$/),
+      createdAt: utcInstant,
+      createdBy: z.literal(creator.actor),
+      version: z.literal(expectedCurrentVersion + 1),
+      label: z.null(),
+      basis: z.literal(definition.basis),
+      levels: z.array(z.unknown()).refine((rows) =>
+        isDeepStrictEqual(
+          rows,
+          definition.levels.map((row, i) => ({ ...row, rank: i + 1 })),
+        ),
+      ),
+      badges: z.array(z.unknown()).refine((rows) => isDeepStrictEqual(rows, definition.badges)),
+    }),
+  });
+  if (result.kind === 'CREATED') return 'CREATED';
+  if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') return 'UNCONFIRMED';
+  if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return 'EXPIRED';
+  if (result.kind === 'INVALID' && result.message === staleRecognition) return 'STALE';
+  return result.kind === 'FORBIDDEN' ? 'REFUSED' : 'REJECTED';
 }
