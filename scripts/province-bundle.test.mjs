@@ -37,8 +37,13 @@ const rewardPages = {
   '/rewards/page': 'app/rewards/page.js',
   '/rewards/rules/page': 'app/rewards/rules/page.js',
 };
-const rfqRoute = '/procurement/discovery/[id]/page';
-const rfqPage = 'app/procurement/discovery/[id]/page.js';
+const settingsPages = {
+  '/procurement/aggregation-settings/page': 'app/procurement/aggregation-settings/page.js',
+};
+const rfqPages = {
+  '/procurement/discovery/[id]/page': 'app/procurement/discovery/[id]/page.js',
+  '/procurement/discovery/approvals/page': 'app/procurement/discovery/approvals/page.js',
+};
 const routeCode = 'throw Error("must not load route");';
 
 /** @param {string[]} modules @returns {Record<string, string>} */
@@ -59,13 +64,14 @@ function appPathsFor(modules) {
     paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
   }
   if (modules.includes('procurement')) {
+    Object.assign(paths, settingsPages);
     paths['/procurement/demands/page'] = demandsPage;
     paths['/procurement/demands/[id]/page'] = 'app/procurement/demands/[id]/page.js';
     paths['/procurement/discovery/page'] = 'app/procurement/discovery/page.js';
     paths['/procurement/discovery/aggregations/[id]/page'] =
       'app/procurement/discovery/aggregations/[id]/page.js';
   }
-  if (modules.includes('rfq')) paths[rfqRoute] = rfqPage;
+  if (modules.includes('rfq')) Object.assign(paths, rfqPages);
   if (modules.includes('rewards')) Object.assign(paths, rewardPages);
   return paths;
 }
@@ -229,6 +235,7 @@ for (const [modules, services] of [
     [...shared, 'economic', 'procurement', 'supplier'],
   ],
   [['parts'], [...shared, 'economic', 'marketplace', 'supplier']],
+  [['parts', 'procurement'], combined],
   [
     ['parts', 'rewards'],
     [...shared, 'economic', 'marketplace', 'supplier'],
@@ -596,7 +603,8 @@ for (const modules of [['parts'], ['rewards'], ['procurement'], ['parts', 'procu
 for (const { modules, pages } of [
   { modules: ['parts'], pages: { ...sellerPages, ...returnPages } },
   { modules: ['parts', 'rewards'], pages: rewardPages },
-  { modules: ['procurement', 'rfq'], pages: { [rfqRoute]: rfqPage } },
+  { modules: ['procurement'], pages: settingsPages },
+  { modules: ['procurement', 'rfq'], pages: rfqPages },
 ]) {
   for (const [route, page] of Object.entries(pages)) {
     for (const problem of ['missing', 'swapped']) {
