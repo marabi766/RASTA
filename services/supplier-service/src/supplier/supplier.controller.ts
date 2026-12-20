@@ -10,7 +10,13 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { AllowService, Roles, zodPipe } from '@rasta/nest-common';
+import { AllowService, getOrganizationId, Roles, zodPipe } from '@rasta/nest-common';
+import { PerformanceReadService } from '../performance/performance-read.service';
+import {
+  performanceSummary,
+  performanceSupplierIdSchema,
+  type PerformanceSummary,
+} from '../performance/performance-summary';
 import { SupplierService } from './supplier.service';
 import { QualificationService } from './qualification.service';
 import { SuspensionService } from './suspension.service';
@@ -61,14 +67,6 @@ import {
  * whose id is the word "qualified". `openapi/document.spec.ts` asserts the
  * order rather than trusting it.
  *
- * ## What is not here
- *
- * `GET /v1/suppliers/{id}/performance` — named in `docs/04` § 4.10 and
- * deliberately absent. Q-12 has not defined a score, so the endpoint would have
- * to return either an invented number or a permanent placeholder. ADR-041 made
- * the same call for marketplace's qualification check and named the reason: a
- * check that does not exist must not look like one that passed.
- *
  * `AUDITOR` appears in no `@Roles` below. `docs/09` § 9.3 gives the oversight
  * role aggregate access only, and `access.ts` refuses it again on the row — the
  * three-layer defence economic-service, marketplace-service and
@@ -81,6 +79,7 @@ export class SupplierController {
     private readonly suppliers: SupplierService,
     private readonly qualifications: QualificationService,
     private readonly suspensions: SuspensionService,
+    private readonly performance: PerformanceReadService,
   ) {}
 
   // -- profile --------------------------------------------------------------
@@ -113,7 +112,7 @@ export class SupplierController {
       'document identifiers, no decision notes, no actor identifiers and no suspension ' +
       'reasons. `qualifiedFor` returns only suppliers with a current approval, which ' +
       'excludes every suspended supplier. There is no free-text or rating sort: no search ' +
-      'index is deployed for this service, and no performance score exists (Q-12).',
+      'index is deployed for this service, and private performance is excluded.',
   })
   async search(@Query(zodPipe(searchSuppliersQuerySchema)) query: SearchSuppliersQuery) {
     return this.suppliers.search(query);
@@ -201,6 +200,22 @@ export class SupplierController {
   })
   async reviewQueue(@Query(zodPipe(reviewQueueQuerySchema)) query: ReviewQueueQuery) {
     return this.qualifications.reviewQueue(query);
+  }
+
+  @Get(':id/performance')
+  @Roles(...SUPPLIER_SIDE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Read the supplier’s own private performance summary',
+    description:
+      'Supplier-side users in the owning organization only. Foreign and missing suppliers answer 404. ' +
+      'Unavailable results carry a reason without a score. Replay evidence remains private.',
+  })
+  async getPerformance(
+    @Param('id', zodPipe(performanceSupplierIdSchema)) id: string,
+  ): Promise<PerformanceSummary> {
+    const result = await this.performance.readOwn(id);
+    return performanceSummary(id, getOrganizationId(), result);
   }
 
   @Get(':id')

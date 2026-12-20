@@ -1,3 +1,8 @@
+import type {
+  OwnPerformance,
+  PerformanceReadService,
+} from '../performance/performance-read.service';
+import { asOwner, SUPPLIER_ORG } from './service-fakes';
 import { SupplierController } from './supplier.controller';
 import type { SupplierService } from './supplier.service';
 import type { QualificationService } from './qualification.service';
@@ -30,6 +35,7 @@ function recorder(methods: string[], calls: Call[]) {
 
 function harness() {
   const calls: Call[] = [];
+  const readOwn = jest.fn<Promise<OwnPerformance>, [string]>();
 
   const controller = new SupplierController(
     recorder(
@@ -41,9 +47,10 @@ function harness() {
       calls,
     ) as unknown as QualificationService,
     recorder(['suspend', 'reinstate'], calls) as unknown as SuspensionService,
+    { readOwn } as unknown as PerformanceReadService,
   );
 
-  return { controller, calls };
+  return { controller, calls, readOwn };
 }
 
 describe('profile routes', () => {
@@ -153,4 +160,92 @@ describe('the controller holds no logic', () => {
     expect(await controller.get('SUP_1')).toEqual({ recorded: 'get' });
     expect(await controller.search({ limit: 25 })).toEqual({ recorded: 'search' });
   });
+});
+
+describe('private performance projection', () => {
+  const subject = { supplierId: 'SUP_OWNER', organizationId: SUPPLIER_ORG };
+  const evidence = {
+    formulaVersionId: 'private-formula',
+    formulaVersion: 3,
+    windowStart: new Date('2026-01-01T04:30:00+03:30'),
+    windowEnd: new Date('2026-02-01T04:30:00+03:30'),
+    calculatedAt: new Date('2026-02-01T04:30:01+03:30'),
+    eligibleSampleCount: 2,
+    coverageBp: 7500,
+    sourceEventIds: ['private-source'],
+    provenance: {
+      kind: 'PRIVATE_REPLAY' as const,
+      organizationId: SUPPLIER_ORG,
+      performanceEventIds: ['private-event'],
+      concludedOutcomeEventIds: ['private-outcome'],
+    },
+  };
+  const components = [
+    {
+      component: 'QUALITY' as const,
+      configuredWeightBp: 2500,
+      effectiveWeightBp: null,
+      componentScoreCentis: null,
+      sampleCount: 0,
+    },
+    {
+      component: 'ON_TIME' as const,
+      configuredWeightBp: 7500,
+      effectiveWeightBp: 10000,
+      componentScoreCentis: 5000,
+      sampleCount: 2,
+    },
+  ];
+
+  it('removes all evidence even when an unavailable replay has sources', async () => {
+    const { controller, readOwn } = harness();
+    readOwn.mockResolvedValue({
+      ...evidence,
+      status: 'UNAVAILABLE',
+      reason: 'INSUFFICIENT_COVERAGE',
+    });
+    await expect(
+      asOwner(() => controller.getPerformance(subject.supplierId)),
+    ).resolves.toStrictEqual({
+      ...subject,
+      status: 'UNAVAILABLE',
+      reason: 'INSUFFICIENT_COVERAGE',
+    });
+    expect(readOwn).toHaveBeenCalledWith(subject.supplierId);
+  });
+
+  it('preserves configured rows and nulls, strips private fields and emits UTC', async () => {
+    const { controller, readOwn } = harness();
+    readOwn.mockResolvedValue({
+      ...evidence,
+      status: 'MEASURED',
+      score: '50.00',
+      components: components.map((row) => ({ ...row, sourceEventIds: ['private'] })),
+    });
+    await expect(
+      asOwner(() => controller.getPerformance(subject.supplierId)),
+    ).resolves.toStrictEqual({
+      ...subject,
+      status: 'MEASURED',
+      score: '50.00',
+      formulaVersion: 3,
+      windowStart: '2026-01-01T01:00:00.000Z',
+      windowEnd: '2026-02-01T01:00:00.000Z',
+      calculatedAt: '2026-02-01T01:00:01.000Z',
+      eligibleSampleCount: 2,
+      coverageBp: 7500,
+      components,
+    });
+  });
+
+  it.each(['100.01', '0.0', '50', '-1.00', '1.000'])(
+    'fails closed on malformed score %s',
+    async (score) => {
+      const { controller, readOwn } = harness();
+      readOwn.mockResolvedValue({ ...evidence, status: 'MEASURED', score, components });
+      await expect(asOwner(() => controller.getPerformance(subject.supplierId))).rejects.toThrow(
+        'Invalid supplier performance summary',
+      );
+    },
+  );
 });

@@ -5,6 +5,7 @@ import { AllExceptionsFilter } from '@rasta/nest-common';
 import { SUPPLIER_CAPABILITIES } from './capabilities';
 import { QualificationService } from './qualification.service';
 import { SupplierController } from './supplier.controller';
+import { PerformanceReadService } from '../performance/performance-read.service';
 import { SupplierService } from './supplier.service';
 import { SuspensionService } from './suspension.service';
 
@@ -27,6 +28,7 @@ describe('a supplier write carrying a bidi control (HTTP)', () => {
       controllers: [SupplierController],
       providers: [
         { provide: SupplierService, useValue: {} },
+        { provide: PerformanceReadService, useValue: {} },
         { provide: QualificationService, useValue: qualifications },
         { provide: SuspensionService, useValue: suspensions },
       ],

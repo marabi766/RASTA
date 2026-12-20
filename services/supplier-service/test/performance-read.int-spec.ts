@@ -1,3 +1,5 @@
+import request from 'supertest';
+import { startApi, supplierActor } from './api-helpers';
 import { ulid } from 'ulid';
 import { ConcludedOutcomeRepository } from '../src/performance/concluded-outcome.repository';
 import { PerformanceFormulaRepository } from '../src/performance/formula.repository';
@@ -72,7 +74,8 @@ describe('private supplier performance (ADR-052)', () => {
         });
       }),
     );
-    expect(await asSupplier(org, () => read.readOwn(owner.id))).toMatchObject({
+    const measured = await asSupplier(org, () => read.readOwn(owner.id));
+    expect(measured).toMatchObject({
       status: 'MEASURED',
       score: '77.78',
       formulaVersionId: draft.id,
@@ -86,6 +89,31 @@ describe('private supplier performance (ADR-052)', () => {
         concludedOutcomeEventIds: [done],
       },
     });
+    if (measured.status !== 'MEASURED') throw new Error('Expected measured owner fixture');
+    const api = await startApi();
+    try {
+      const response = await request(api.app.getHttpServer())
+        .get(`/v1/suppliers/${owner.id}/performance`)
+        .set('authorization', `Bearer ${supplierActor(org)}`)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+      const utc = expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      expect(response.body).toStrictEqual({
+        supplierId: owner.id,
+        organizationId: org,
+        status: 'MEASURED',
+        score: '77.78',
+        formulaVersion: measured.formulaVersion,
+        windowStart: utc,
+        windowEnd: utc,
+        calculatedAt: utc,
+        eligibleSampleCount: 1,
+        coverageBp: 4500,
+        components: measured.components,
+      });
+    } finally {
+      await api.close();
+    }
     expect(await asSupplier(other, () => read.readOwn(stranger.id))).toMatchObject({
       status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_DATA',

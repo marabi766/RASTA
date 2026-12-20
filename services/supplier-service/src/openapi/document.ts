@@ -1,6 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import type { OpenAPIObject } from '@nestjs/swagger';
 import { z } from 'zod';
+import { performanceSummarySchema } from '../performance/performance-summary';
 import {
   applyOperationSecurity,
   INTERNAL_TOKEN_SCHEME,
@@ -69,9 +70,11 @@ const reviewQueueEntrySchema = qualificationViewSchema.extend({
  * create something and answer `201`; the other five act on something that
  * already exists and answer `200`.
  */
+const PERFORMANCE_ROUTE = 'GET /v1/suppliers/{id}/performance';
 const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/suppliers': { status: '201', schema: supplierDetailViewSchema },
   'GET /v1/suppliers/{id}': { status: '200', schema: supplierDetailViewSchema },
+  [PERFORMANCE_ROUTE]: { status: '200', schema: performanceSummarySchema },
   'POST /v1/suppliers/{id}/suspend': { status: '200', schema: supplierDetailViewSchema },
   'POST /v1/suppliers/{id}/reinstate': { status: '200', schema: supplierDetailViewSchema },
 
@@ -195,6 +198,13 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         operation.responses ??= {};
         operation.responses[response.status] = {
           description: 'Success',
+          ...(key === PERFORMANCE_ROUTE
+            ? {
+                headers: {
+                  'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },
+                },
+              }
+            : {}),
           content: { 'application/json': { schema: toJsonSchema(response.schema) } },
         };
       }

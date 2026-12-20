@@ -1,5 +1,6 @@
 import request from 'supertest';
 import {
+  actor,
   apiTenant,
   auditorActor,
   internalToken,
@@ -119,6 +120,7 @@ describe('supplier HTTP API', () => {
       ['get', '/v1/suppliers/qualified?capability=WORKSHOP_SERVICE'],
       ['get', '/v1/suppliers/qualifications'],
       ['get', '/v1/suppliers/SUP_X'],
+      ['get', '/v1/suppliers/SUP_X/performance'],
       ['post', '/v1/suppliers/SUP_X/qualifications'],
       ['post', '/v1/suppliers/SUP_X/qualifications/QLF_X/approve'],
       ['post', '/v1/suppliers/SUP_X/qualifications/QLF_X/reject'],
@@ -129,8 +131,8 @@ describe('supplier HTTP API', () => {
       ['get', '/v1/suppliers/standing-snapshot/ORG_X'],
     ];
 
-    it('answers 401 without a token on all thirteen endpoints', async () => {
-      expect(routes).toHaveLength(13);
+    it('answers 401 without a token on all fourteen endpoints', async () => {
+      expect(routes).toHaveLength(14);
       for (const [method, path] of routes) {
         const response = await http()[method](path);
         expect({ path, status: response.status }).toEqual({
@@ -158,6 +160,7 @@ describe('supplier HTTP API', () => {
         '/v1/suppliers',
         '/v1/suppliers/qualified?capability=WORKSHOP_SERVICE',
         `/v1/suppliers/${supplierId}`,
+        `/v1/suppliers/${supplierId}/performance`,
       ]) {
         await http()
           .get(path)
@@ -544,6 +547,54 @@ describe('supplier HTTP API', () => {
         .get('/v1/suppliers/qualifications?state=PENDING')
         .set('authorization', `Bearer ${platformAdmin(platformOrg)}`)
         .expect(400);
+    });
+  });
+
+  describe('GET /v1/suppliers/:id/performance', () => {
+    const getSummary = (id: string, token: string) =>
+      http().get(`/v1/suppliers/${id}/performance`).set('authorization', `Bearer ${token}`);
+
+    it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'CONTRACTOR', 'WORKSHOP'])(
+      'returns only a private unavailable reason for an owner with no samples (%s)',
+      async (role) => {
+        const response = await getSummary(supplierId, actor(supplierOrg, [role]))
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200);
+        expect(response.body).toStrictEqual({
+          supplierId,
+          organizationId: supplierOrg,
+          status: 'UNAVAILABLE',
+          reason: expect.stringMatching(/^(NO_ACTIVE_FORMULA|INSUFFICIENT_DATA)$/),
+        });
+      },
+    );
+
+    it('does not distinguish another organization’s profile from a missing one', async () => {
+      const owner = supplierActor(supplierOrg);
+      for (const id of [otherSupplierId, 'SUP_DOES_NOT_EXIST']) {
+        const response = await getSummary(id, owner).expect(404);
+        expect(JSON.stringify(response.body)).not.toContain(otherSupplierOrg);
+        expect(response.body).not.toHaveProperty('score');
+      }
+    });
+
+    it('refuses platform, procurement, mixed auditor and tenant-bound service callers', async () => {
+      for (const token of [
+        platformAdmin(supplierOrg),
+        procurementUser(supplierOrg),
+        actor(supplierOrg, ['SUPPLIER', 'AUDITOR']),
+      ]) {
+        await getSummary(supplierId, token).expect(403);
+      }
+      const service = await internalToken('marketplace-service', { organizationId: supplierOrg });
+      await http()
+        .get(`/v1/suppliers/${supplierId}/performance`)
+        .set('x-internal-token', service)
+        .expect(403);
+    });
+
+    it('rejects invalid identifiers before reading', async () => {
+      await getSummary('SUP_%E2%80%AE', supplierActor(supplierOrg)).expect(400);
     });
   });
 
