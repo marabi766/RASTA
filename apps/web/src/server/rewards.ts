@@ -99,6 +99,7 @@ export interface PurchaseGroup {
     ruleToken?: string;
     matchesEvaluation?: boolean;
     matchesReservationPoints?: boolean;
+    reservedPoints?: number;
   }[];
 }
 
@@ -341,6 +342,7 @@ export async function fetchMyRewards(
               triggerEvent: z.literal(purchaseTrigger),
               matchesEvaluation: z.boolean().optional(),
               matchesReservationPoints: z.boolean().optional(),
+              reservedPoints: grant.shape.points.optional(),
             })
             .strict(),
         ),
@@ -349,7 +351,10 @@ export async function fetchMyRewards(
       .refine(({ grossPoints, grants, outstandingRuleCount }) => {
         if (
           grants.some(
-            (row) => row.matchesReservationPoints !== undefined && row.matchesEvaluation !== true,
+            ({ matchesEvaluation, matchesReservationPoints, reservedPoints, points }) =>
+              (matchesReservationPoints !== undefined && matchesEvaluation !== true) ||
+              (reservedPoints !== undefined &&
+                matchesReservationPoints !== (points === reservedPoints)),
           )
         )
           return false;
@@ -372,7 +377,7 @@ export async function fetchMyRewards(
       });
     const result = await readFromGateway(
       session,
-      '/v1/rewards/me/purchase?' + new URLSearchParams(link),
+      '/v1/rewards/me/purchase?' + new URLSearchParams({ ...link, includeReservedPoints: 'true' }),
       detailSchema,
     );
     if (result.kind === 'UNAVAILABLE' && result.status === 400)
@@ -394,11 +399,19 @@ export async function fetchMyRewards(
             subtotal: grossPoints,
             outstandingRuleCount,
             grants: grants.map(
-              ({ id, points, grantedAt, matchesEvaluation, matchesReservationPoints }) => ({
+              ({
+                id,
                 points,
                 grantedAt,
                 matchesEvaluation,
                 matchesReservationPoints,
+                reservedPoints,
+              }) => ({
+                points,
+                grantedAt,
+                matchesEvaluation,
+                matchesReservationPoints,
+                reservedPoints,
                 ruleToken: purchaseRuleToken(session, id),
               }),
             ),

@@ -285,6 +285,12 @@ export class RewardController {
     required: true,
     description: 'An owned ORDER_COMPLETED reward ID from /me.',
   })
+  @ApiQuery({
+    name: 'includeReservedPoints',
+    required: false,
+    enum: ['true'],
+    description: 'Include verified post-cap points for matched grants on this purchase.',
+  })
   @ApiOkResponse({
     schema: {
       type: 'object',
@@ -325,6 +331,13 @@ export class RewardController {
                 description:
                   'Whether posted points equal the frozen reservation after caps. Omitted unless the rule matched and reservation detail exists.',
               },
+              reservedPoints: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 1_000_000,
+                description:
+                  'Frozen points after caps. Only returned with includeReservedPoints=true and matchesReservationPoints present. Subtract from posted points for the signed difference.',
+              },
             },
           },
         },
@@ -336,7 +349,10 @@ export class RewardController {
     @Query(zodPipe(myPurchaseQuerySchema)) query: MyPurchaseQuery,
   ): Promise<PurchaseDetail> {
     this.assertAccess();
-    const detail = await this.rewards.myPurchase(query.grantId);
+    const detail = await this.rewards.myPurchase(
+      query.grantId,
+      query.includeReservedPoints === 'true',
+    );
     assertOwnRewardRows([detail, ...detail.grants]);
     return detail;
   }

@@ -59,6 +59,40 @@ function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
 }
 
+function signedPoints(value: number): string {
+  const sign = value > 0 ? '+' : value < 0 ? '−' : '';
+  return sign + points(Math.abs(value));
+}
+
+function GrantPoints({
+  posted,
+  reserved,
+}: {
+  posted: number;
+  reserved?: number;
+}): React.JSX.Element {
+  const amount = <span className="tabular-nums">{points(posted)} امتیاز</span>;
+  if (reserved === undefined) return amount;
+  return (
+    <dl className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+      <div>
+        <dt className="text-xs text-content-muted">ثبت‌شده</dt>
+        <dd>{amount}</dd>
+      </div>
+      <div>
+        <dt className="text-xs text-content-muted">امتیاز رزروشده</dt>
+        <dd>{points(reserved)}</dd>
+      </div>
+      <div>
+        <dt className="text-xs text-content-muted">اختلاف با رزرو</dt>
+        <dd>
+          <bdi dir="ltr">{signedPoints(posted - reserved)}</bdi> امتیاز
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
 function evaluationLabel(matches: boolean | undefined): string {
   if (matches === undefined) return 'تطبیق با ارزیابی اولیه نامشخص است';
   return matches ? 'مطابق با قواعد ارزیابی اولیه' : 'خارج از قواعد ارزیابی اولیه';
@@ -133,6 +167,7 @@ function PurchaseHistory({
                     ruleToken,
                     matchesEvaluation,
                     matchesReservationPoints,
+                    reservedPoints,
                   },
                   component,
                 ) => (
@@ -144,7 +179,10 @@ function PurchaseHistory({
                       {formatJalaliDateTime(grantedAt)}
                     </time>
                     <div>
-                      <span className="tabular-nums">{points(value)} امتیاز</span>
+                      <GrantPoints
+                        posted={value}
+                        reserved={detail && matchesEvaluation ? reservedPoints : undefined}
+                      />
                       {detail && (
                         <p className="text-xs text-content-muted">
                           {evaluationLabel(matchesEvaluation)}

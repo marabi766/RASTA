@@ -911,7 +911,8 @@ describe('reward module selection', () => {
     it('compares clipped points per rule without changing posted totals or guessing legacy amounts', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;
-      const read = () => api('driver').get(purchasePath).query({ grantId });
+      const read = () =>
+        api('driver').get(purchasePath).query({ grantId, includeReservedPoints: 'true' });
       const clipped = { ...purchase, id: rewardId(3), ruleId: 'RWR_private', points: 5 };
       const reserved = { ...owner, ruleId: clipped.ruleId, points: 5 };
       tx.reward.findFirst.mockResolvedValue(purchase);
@@ -929,7 +930,13 @@ describe('reward module selection', () => {
         points: 3,
         grantedAt: at.toISOString(),
       };
-      const match = { ...row, id: clipped.id, points: 5, matchesReservationPoints: true };
+      const match = {
+        ...row,
+        id: clipped.id,
+        points: 5,
+        matchesReservationPoints: true,
+        reservedPoints: 5,
+      };
       const detail = { ...owner, totalPoints: 28, grossPoints: 8, outstandingRuleCount: 0 };
       tx.$queryRaw.mockResolvedValueOnce([reserved]);
       expect((await read().expect(200)).body).toEqual({ ...detail, grants: [match, row] });
@@ -946,14 +953,20 @@ describe('reward module selection', () => {
         ]);
         expect((await read().expect(200)).body).toEqual({
           ...detail,
-          grants: [match, { ...row, matchesReservationPoints: false }],
+          grants: [match, { ...row, matchesReservationPoints: false, reservedPoints: points }],
         });
       }
+      tx.$queryRaw.mockResolvedValueOnce([reserved]);
+      const legacy = await api('driver').get(purchasePath).query({ grantId }).expect(200);
+      expect(legacy.body.grants[0]).toHaveProperty('matchesReservationPoints', true);
+      expect(legacy.body.grants[0]).not.toHaveProperty('reservedPoints');
       for (const invalid of [
         [{ ...reserved, organizationId: tenantB }],
         [{ ...reserved, userId: 'USR_peer' }],
         [{ ...reserved, ruleId: 'RWR_outside' }],
         [{ ...reserved, points: 0 }],
+        [{ ...reserved, points: 1.5 }],
+        [{ ...reserved, points: 1_000_001 }],
         [reserved, reserved],
       ]) {
         tx.$queryRaw.mockResolvedValueOnce(invalid);
@@ -1068,6 +1081,10 @@ describe('reward module selection', () => {
       const { app, api, tx } = harness;
       await request(app.getHttpServer()).get(purchasePath).query({ grantId }).expect(401);
       await api('auditor').get(purchasePath).query({ grantId }).expect(403);
+      await api('auditor')
+        .get(purchasePath)
+        .query({ grantId, includeReservedPoints: 'true' })
+        .expect(403);
       await api('driver')
         .get(purchasePath)
         .set('x-organization-id', tenantB)
@@ -1077,6 +1094,8 @@ describe('reward module selection', () => {
         {},
         { grantId: 'bad' },
         { grantId: [grantId, grantId] },
+        { grantId, includeReservedPoints: '1' },
+        { grantId, includeReservedPoints: ['true', 'true'] },
         { grantId, userId: owner.userId },
         { grantId, sourceReference: purchase.sourceReference },
       ]) {

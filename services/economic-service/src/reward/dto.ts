@@ -281,7 +281,10 @@ export const myRewardsQuerySchema = z
   );
 
 export const myPurchaseQuerySchema = z
-  .object({ grantId: prefixedIdSchema(ID_PREFIXES.reward) })
+  .object({
+    grantId: prefixedIdSchema(ID_PREFIXES.reward),
+    includeReservedPoints: z.literal('true').optional(),
+  })
   .strict();
 export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
 
