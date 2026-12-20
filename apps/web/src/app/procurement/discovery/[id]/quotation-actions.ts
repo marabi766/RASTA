@@ -1,6 +1,8 @@
 'use server';
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import { webServerEnv } from '@/server/env';
 import {
   checkReceipt,
   writeQuotation,
@@ -9,7 +11,23 @@ import {
 } from '@/server/rfq-quotation';
 import { isUnresolvedState } from '@/server/unconfirmed-retry';
 
-export async function checkQuotationReceipt(input: unknown): Promise<ReceiptCheck> {
+const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/;
+const RETRY_SEAL = /^[a-f0-9]{64}$/;
+type Unconfirmed = Extract<QuotationResult, { kind: 'UNCONFIRMED' }> & { seal?: string };
+export type QuotationActionResult = Exclude<QuotationResult, { kind: 'UNCONFIRMED' }> | Unconfirmed;
+
+function unresolved(previous: unknown): Unconfirmed | null {
+  if (!isUnresolvedState(previous)) return null;
+  const { correlationId, seal } = previous as { correlationId?: unknown; seal?: unknown };
+  return {
+    kind: 'UNCONFIRMED',
+    correlationId:
+      typeof correlationId === 'string' && CORRELATION_ID.test(correlationId) ? correlationId : '-',
+    ...(typeof seal === 'string' && RETRY_SEAL.test(seal) ? { seal } : {}),
+  };
+}
+
+async function inspect(input: unknown): Promise<ReceiptCheck> {
   try {
     const session = await currentSession();
     if (session) return await checkReceipt(session, input);
@@ -17,6 +35,27 @@ export async function checkQuotationReceipt(input: unknown): Promise<ReceiptChec
     // Keep transport details and the reason for an access denial private.
   }
   return { kind: 'UNAVAILABLE' };
+}
+
+// A read describes the latest receipt, never the outcome of the held command.
+export async function checkQuotationReceipt(
+  previousOrReference: unknown,
+  reference?: unknown,
+): Promise<ReceiptCheck | (Unconfirmed & { check: ReceiptCheck })> {
+  const held = unresolved(previousOrReference);
+  if (!held) return inspect(previousOrReference);
+  return { ...held, check: await inspect(reference) };
+}
+
+// Include the session-bound signed baseline (with its submission ID), CSRF and
+// every entry including duplicates. Never expose a guessable hash of bid terms.
+function retrySeal(form: FormData): string | null {
+  const entries = Array.from(form.entries());
+  if (entries.some(([, value]) => typeof value !== 'string')) return null;
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update('rfq-quotation-retry:v1\0')
+    .update(JSON.stringify(entries))
+    .digest('hex');
 }
 
 async function attempt(form: FormData): Promise<QuotationResult> {
@@ -30,22 +69,20 @@ async function attempt(form: FormData): Promise<QuotationResult> {
   }
 }
 
-// Unlike redirecting actions, only an inline validated receipt settles an uncertain send.
+// Only an inline validated receipt for the exact same request settles an uncertain send.
 export async function submitQuotation(
-  previous: Extract<QuotationResult, { kind: 'UNCONFIRMED' }> | null,
+  previous: Unconfirmed | null,
   form: FormData,
-): Promise<QuotationResult> {
+): Promise<QuotationActionResult> {
+  const held = unresolved(previous);
+  if (previous !== null && !held) return { kind: 'INVALID' };
+  if (!(form instanceof FormData)) return held ?? { kind: 'INVALID' };
+  const seal = retrySeal(form);
+  if (!seal) return held ?? { kind: 'INVALID' };
+  if (held && (!held.seal || !timingSafeEqual(Buffer.from(held.seal), Buffer.from(seal))))
+    return held;
+
   const result = await attempt(form);
-  if (result.kind !== 'CONFIRMED' && isUnresolvedState(previous)) {
-    const id = previous?.correlationId;
-    return {
-      kind: 'UNCONFIRMED',
-      correlationId:
-        typeof id === 'string' &&
-        /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/.test(id)
-          ? id
-          : '-',
-    };
-  }
-  return result;
+  if (held && result.kind !== 'CONFIRMED') return held;
+  return result.kind === 'UNCONFIRMED' ? { ...result, seal } : result;
 }

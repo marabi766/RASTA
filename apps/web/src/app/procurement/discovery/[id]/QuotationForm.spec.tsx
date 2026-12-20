@@ -210,9 +210,43 @@ it('holds the original request in memory after transport loss, then clears the d
   expect(screen.queryByRole('button')).toBeNull();
 });
 
+it('keeps a lost send unresolved on refusal and blocks changed terms even without a server response', async () => {
+  submit
+    .mockRejectedValueOnce(new Error('lost'))
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  show();
+  fireEvent.change(screen.getByLabelText(/قیمت واحد/), { target: { value: '۳۲' } });
+  fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
+  fireEvent.click(reviewDraft().getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }));
+  const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
+  fireEvent.click(retry);
+  await screen.findByRole('button', { name: 'تکرار همان درخواست' });
+  expect(submit).toHaveBeenCalledTimes(2);
+  const post = submit.mock.calls[0][1];
+  expect(submit.mock.calls[1][1]).toBe(post);
+  post.set('unitPriceMinor', '۹۹');
+  post.set(BASELINE_FIELD, 'different-token');
+  fireEvent.click(retry);
+  expect(await screen.findByText(/ارسال دوباره متوقف شد/)).toBeVisible();
+  expect(retry).toBeDisabled();
+  check.mockResolvedValueOnce({ kind: 'ABSENT' });
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }));
+  await screen.findByText(/هنوز رسیدی دیده نشد/);
+  expect(check).toHaveBeenCalledWith(
+    { kind: 'UNCONFIRMED', correlationId: '-' },
+    { csrfToken: fields.csrfToken, baseline: fields.baseline },
+  );
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
+});
+
 it('keeps an uncertain revision and its signed submission key together only in memory', async () => {
   const store = jest.spyOn(Storage.prototype, 'setItem');
-  const uncertain = { kind: 'UNCONFIRMED', correlationId: 'COR-TEST' } as const;
+  const uncertain = {
+    kind: 'UNCONFIRMED',
+    correlationId: 'COR-TEST',
+    seal: 'f'.repeat(64),
+  } as const;
   submit.mockResolvedValueOnce(uncertain).mockResolvedValueOnce({
     kind: 'CONFIRMED',
     receipt: { ...receipt, revision: 2, receipt: 'c'.repeat(64) },
@@ -250,10 +284,12 @@ it('keeps an uncertain revision and its signed submission key together only in m
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(screen.queryByText('۱٬۳۶۸ ریال')).toBeNull();
   const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
-  check.mockResolvedValueOnce({ kind: 'UNCHANGED', receipt }).mockResolvedValueOnce({
-    kind: 'UPDATED',
-    receipt: { ...receipt, revision: 2, receipt: 'd'.repeat(64) },
-  });
+  check
+    .mockResolvedValueOnce({ ...uncertain, check: { kind: 'UNCHANGED', receipt } })
+    .mockResolvedValueOnce({
+      ...uncertain,
+      check: { kind: 'UPDATED', receipt: { ...receipt, revision: 2, receipt: 'd'.repeat(64) } },
+    });
   expect(screen.queryByText(receipt.receipt)).toBeNull();
   fireEvent.click(inspect);
   expect(inspect).toBeDisabled();
@@ -268,7 +304,11 @@ it('keeps an uncertain revision and its signed submission key together only in m
   expect(screen.getByText(/این رسید نتیجه درخواست شما را تأیید نمی‌کند/)).toBeVisible();
   expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
   const reference = { csrfToken: fields.csrfToken, baseline: fields.baseline };
-  expect(check.mock.calls).toEqual([[reference], [reference]]);
+  expect(check.mock.calls).toEqual([
+    [uncertain, reference],
+    [uncertain, reference],
+  ]);
+  expect(document.body.innerHTML).not.toContain(uncertain.seal);
   expect(submit).toHaveBeenCalledTimes(1);
   expect(document.body.innerHTML).not.toContain('پاسخ آزمایشی');
   expect(document.body.innerHTML).not.toContain('test-é');
