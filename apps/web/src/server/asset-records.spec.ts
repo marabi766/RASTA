@@ -1847,25 +1847,66 @@ describe('reading', () => {
           },
         );
 
+        it.each([null, renewal.id])(
+          'returns only signed fixture amounts on confirmation repricing without dispatch (policy %s)',
+          async (policy) => {
+            const form = await (policy ? renewalConfirmation() : confirmationForm());
+            form.set('premiumMinor', '1');
+            form.set('deductibleMinor', '0');
+            const current = policy ? { ...repricedRenewal, ownershipBinding: binding } : repriced;
+            const methods: (string | undefined)[] = [];
+            const result = await withFetch(
+              async (url, init) => {
+                methods.push(init?.method);
+                return answering(
+                  String(url).endsWith('/insurance-policies') ? [renewal] : current,
+                ).impl(url, init);
+              },
+              () => submit(form, ASSET, policy),
+            );
+            expect(methods).toEqual(policy ? ['GET', 'GET'] : ['GET']);
+            if (result.kind !== 'CHANGED') throw new Error('Expected fresh review');
+            const { repricing, ...recovery } = result;
+            expect(repricing).toEqual({ sample: 'sampleB', original, fresh });
+            expectRecovery(recovery, 'CHANGED', policy ?? undefined);
+          },
+        );
+
         it.each([
-          ['repricing', { ...repricedRenewal, ownershipBinding: binding }],
-          ['transfer and return', { ...renewing, ownershipBinding: 'B'.repeat(43) }],
-          ['missing binding', renewing],
-        ] as const)('blocks renewal dispatch on %s', async (_reason, current) => {
-          const form = await renewalConfirmation();
-          const methods: (string | undefined)[] = [];
-          const result = await withFetch(
-            async (url, init) => {
-              methods.push(init?.method);
-              return answering(
-                String(url).endsWith('/insurance-policies') ? [renewal] : current,
-              ).impl(url, init);
-            },
-            () => submit(form, ASSET, renewal.id),
-          );
-          expectRecovery(result, 'CHANGED', renewal.id);
-          expect(methods).toEqual(['GET', 'GET']);
-        });
+          [
+            'transfer and return',
+            { ...repricedRenewal, ownershipBinding: 'B'.repeat(43) },
+            renewal,
+          ],
+          ['missing binding', repricedRenewal, renewal],
+          [
+            'changed dates',
+            { ...repriced, ownershipBinding: binding },
+            { ...renewal, validTo: both.window.validFrom },
+          ],
+          [
+            'changed policy premium',
+            { ...repricedRenewal, ownershipBinding: binding },
+            { ...renewal, premiumMinor: '1' },
+          ],
+        ] as const)(
+          'blocks renewal dispatch and repricing on %s',
+          async (_reason, current, policy) => {
+            const form = await renewalConfirmation();
+            const methods: (string | undefined)[] = [];
+            const result = await withFetch(
+              async (url, init) => {
+                methods.push(init?.method);
+                return answering(
+                  String(url).endsWith('/insurance-policies') ? [policy] : current,
+                ).impl(url, init);
+              },
+              () => submit(form, ASSET, renewal.id),
+            );
+            expectRecovery(result, 'CHANGED', renewal.id);
+            expect(methods).toEqual(['GET', 'GET']);
+          },
+        );
 
         it.each([SUBMISSION_FIELD, RENEWAL_STATUS_FIELD])(
           'refuses renewal substitution, downgrade, scope loss and invalid CSRF before I/O for %s',
@@ -2037,7 +2078,19 @@ describe('reading', () => {
           },
         );
 
-        it.each([repriced, { ...both, coverageOverlap: true }, comparison])(
+        it('suppresses confirmation repricing when the sale window also moves', async () => {
+          const form = await confirmationForm();
+          jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+          const gateway = answering(repricedRenewal);
+          expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
+          expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
+        });
+
+        it.each([
+          { ...repriced, coverageOverlap: true },
+          { ...both, coverageOverlap: true },
+          comparison,
+        ])(
           'requires fresh review before POST on changed terms or withdrawal %#',
           async (changed) => {
             const form = await confirmationForm();

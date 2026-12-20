@@ -371,11 +371,23 @@ describe('new-sale choices', () => {
     const change = await screen.findByRole('table', {
       name: /تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ ب/,
     });
-    expect(change).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
-    expect(change).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال');
-    const deductible = within(change).getByRole('row', { name: /فرانشیز/ });
-    expect(within(deductible).getByRole('cell', { name: '۰ ریال' })).toBeVisible();
-    expect(within(deductible).getByRole('cell', { name: '۱ ریال' })).toBeVisible();
+    expect(
+      within(change)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال',
+      '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال',
+      '۱ ریال کاهش',
+      '۰ ریال',
+      '۱ ریال',
+      '۱ ریال افزایش',
+    ]);
+    expect(screen.getByText(/درخواستی برای شبیه‌سازی ارسال نشد/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+      'href',
+      '/assets/AST-TEST',
+    );
     expect(Array.from(reviewCall(1)[3].entries())).toEqual([
       [CSRF_FIELD, review.csrfToken],
       [SUBMISSION_FIELD, 'signed-b'],
@@ -483,6 +495,50 @@ const freshSecond = {
   confirmation: 'fresh-b',
   recoveryReference: 'status-b',
 } as const;
+
+it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
+  const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
+  action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
+    kind: 'CHANGED',
+    comparisonHref,
+    repricing: {
+      sample: 'sampleB',
+      original: freshSecond.offer,
+      fresh: { premiumMinor: '510001', deductibleMinor: '0' },
+    },
+  });
+  render(
+    <InsuranceReview
+      {...choiceProps}
+      requireSelection={false}
+      review={{ ...review, recoveryKey: 'scope', renewalPolicyId: policyId, preview }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+  fireEvent.click(screen.getByRole('button', reviewSecond));
+  fireEvent.click(await screen.findByRole('button', confirm));
+  const table = await screen.findByRole('table', { name: /تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ ب/ });
+  expect(
+    within(table)
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent),
+  ).toEqual([
+    '۵۱۰٬۰۰۰ ریال',
+    '۵۱۰٬۰۰۱ ریال',
+    '۱ ریال افزایش',
+    '۳۵٬۰۰۰ ریال',
+    '۰ ریال',
+    '۳۵٬۰۰۰ ریال کاهش',
+  ]);
+  expect(screen.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+    'href',
+    comparisonHref,
+  );
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+});
 
 it.each([
   [null, false],

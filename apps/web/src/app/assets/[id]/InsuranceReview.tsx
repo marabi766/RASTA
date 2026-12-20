@@ -48,7 +48,7 @@ function RepricedOffer({
     : `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
   const headings = receipt
     ? ['مورد', 'مبلغ روی رسید', 'پیشنهاد تازه', 'تفاوت']
-    : ['مورد', 'هنگام انتخاب', 'بررسی تازه', 'تفاوت'];
+    : ['مورد', 'مبلغ قبلی', 'مبلغ تازه', 'تفاوت'];
   const rows = [
     ['حق بیمه', original.premiumMinor, fresh.premiumMinor],
     ['فرانشیز', original.deductibleMinor, fresh.deductibleMinor],
@@ -215,7 +215,7 @@ function reviewMessage(state: LocalState): string | null {
         : SESSION_REFUSAL_MESSAGES[state.reason];
     case 'CHANGED':
       if (state.repricing)
-        return 'مبالغ پیشنهاد نمونه تغییر کرده است. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
+        return 'مبالغ پیشنهاد نمونه تغییر کرده است. در این مرحله درخواستی برای شبیه‌سازی ارسال نشد. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
       return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
     case 'UNAVAILABLE':
       return state.comparisonHref
