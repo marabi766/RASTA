@@ -14,7 +14,8 @@ import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import { canPlaceOrder } from '@/server/place-order';
 import { fetchAssets } from '@/server/assets';
-import { fetchWarehouses } from '@/server/inventory';
+import { fetchShipments, fetchWarehouses } from '@/server/inventory';
+import { inventoryCallerOf, mayOperateInventory, shipmentMovesFor } from '@/server/inventory-commands';
 import { fetchProjects } from '@/server/projects';
 import { fetchReturns } from '@/server/returns';
 import { EVALUATION_DISCREPANCY, fetchMyRewards, POINT_DISCREPANCY, PURCHASE_HISTORY } from '@/server/rewards';
@@ -51,6 +52,8 @@ const BUYER_RETURNS = 'buyer-returns';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SUPPLIER_RETURNS = 'supplier-returns';
+const OUTBOUND_SHIPMENT = 'outbound-shipment';
+const SHIPMENT_ID_PATTERN = /^SHP_[0-9A-HJKMNP-TV-Z]{26}$/;
 const RETURN_QUEUES = [
   {
     destination: SUPPLIER_RETURNS,
@@ -76,7 +79,7 @@ const PURCHASE_FILTERS = [
 ] as const;
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
-  SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
+  SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK, OUTBOUND_SHIPMENT,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   PURCHASE_REWARDS, OUTSTANDING_PURCHASES, ...PURCHASE_FILTERS.map(filter => filter.destination),
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
@@ -93,6 +96,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/projects': 'مشاهده و پیگیری پروژه‌ها',
   '/inventory': 'انبارها و موجودی کالاها',
   [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
+  [OUTBOUND_SHIPMENT]: 'بررسی وضعیت ارسال یا تحویل محموله از انبار سازمان شما',
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
@@ -149,12 +153,15 @@ export default async function HomePage() {
     ? RETURN_QUEUES.filter(({ filter }) => filter.role === 'BUYER' ? buyer : seller)
     : [];
   const canReadPurchaseRewards = actingOrganization && visibleDestinations.has(PURCHASE_REWARDS);
+  const inventoryCaller = inventoryCallerOf(session);
+  const canFollowOutbound =
+    actingOrganization && visibleDestinations.has('/inventory') && mayOperateInventory(inventoryCaller);
   const overviewRequests = actingOrganization ? [
     {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [result, province, overview, returns, rewards, discrepancies] = await Promise.all([
+  const [result, province, overview, returns, rewards, discrepancies, shipments] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
@@ -188,6 +195,7 @@ export default async function HomePage() {
           return match.kind === 'OK' && match.data.purchaseGroups?.length ? filter : null;
         }))
       : [],
+    canFollowOutbound ? fetchShipments(session, { side: 'origin' }) : null,
   ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
@@ -220,6 +228,18 @@ export default async function HomePage() {
   }
   for (const queue of returns) {
     if (queue) queues.set(queue.destination, queue);
+  }
+  if (shipments?.kind === 'OK') {
+    // Keep the dashboard to one page and use the same move rules as shipment detail.
+    const shipment = shipments.data.items.find(item =>
+      SHIPMENT_ID_PATTERN.test(item.id) && shipmentMovesFor(inventoryCaller, item).length > 0,
+    );
+    if (shipment) {
+      queues.set(OUTBOUND_SHIPMENT, {
+        href: pageHref(session, `/inventory/shipments/${encodeURIComponent(shipment.id)}`, { from: 'home' }),
+        label: 'پیگیری محمولهٔ خروجی',
+      });
+    }
   }
   if (actingOrganization && seller) {
     queues.set(SELLER_LOW_STOCK, {

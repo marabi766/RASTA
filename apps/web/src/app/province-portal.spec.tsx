@@ -39,7 +39,10 @@ jest.mock('@/server/assets', () => ({
   fetchAssets: async () => ({ kind: 'FORBIDDEN' }),
 }));
 jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
-jest.mock('@/server/inventory', () => ({ fetchWarehouses: mockReadWarehouses }));
+jest.mock('@/server/inventory', () => ({
+  ...jest.requireActual('@/server/inventory'),
+  fetchWarehouses: mockReadWarehouses,
+}));
 jest.mock('@/server/marketplace', () => ({
   ...jest.requireActual('@/server/marketplace'),
   searchProducts: async () => ({ kind: 'OK', data: { items: [] } }),
@@ -82,6 +85,8 @@ const supplierQueues = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role
 const confirmationQueue = `${supplierQueues}[href*="&status=FUNDS_HELD&"]`;
 const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
+const outboundQueue = '[aria-labelledby="home-shortcuts"] a[href^="/inventory/shipments/"]';
+const originPath = '/v1/shipments?limit=20&side=origin';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const evaluatedRfqs = `${buyer}&status=EVALUATED`;
@@ -701,6 +706,83 @@ describe('incoming shipment navigation', () => {
   });
 });
 
+describe('outbound shipment follow-up', () => {
+  const outbound = {
+    id: 'SHP_01J0000000000000000000000A',
+    organizationId: 'ORG-A',
+    consigneeOrganizationId: 'ORG-B',
+    originWarehouseId: 'WHS_01J0000000000000000000000A',
+    createdAt: '2026-01-01T00:00:00Z',
+    version: 1,
+    status: 'CREATED',
+  };
+  const incoming = {
+    ...outbound,
+    id: 'SHP_01J0000000000000000000000C',
+    organizationId: 'ORG-C',
+    consigneeOrganizationId: 'ORG-A',
+    originWarehouseId: 'WHS_01J0000000000000000000000C',
+  };
+  const delivered = { ...outbound, id: 'SHP_01J0000000000000000000000D', status: 'DELIVERED' };
+
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['inventory'] });
+    process.env.WEB_INVENTORY_ROLES = 'SUPPLIER';
+    process.env.WEB_INVENTORY_READER_ROLES = 'PROCUREMENT_USER';
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'SUPPLIER,PROCUREMENT_USER';
+  });
+
+  it.each(['CREATED', 'DISPATCHED'])('links only the active origin’s %s shipment', async status => {
+    const [actor, switched] = switchingSessions('SUPPLIER');
+    const { callGateway, callGatewayWrite } = await import('@/server/gateway');
+    const records = [incoming, delivered, { ...outbound, status }];
+    const read = async ({ credential, path }: Parameters<typeof callGateway>[0]) => ({
+      data: {
+        items: records.filter(item => item.organizationId === credential.organizationId ||
+          (path !== originPath && item.consigneeOrganizationId === credential.organizationId)),
+      },
+      correlationId: 'shipments',
+    });
+    jest.mocked(callGateway).mockImplementationOnce(read).mockImplementationOnce(read);
+    const { home } = await portal(actor, [], undefined, [originPath]);
+    const links = home.querySelectorAll(outboundQueue);
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute('aria-label')).toBe('پیگیری محمولهٔ خروجی');
+    const href = links[0]?.getAttribute('href') ?? '';
+    expect(href).not.toContain(actor.organizationId);
+    const url = new URL(href, 'https://portal.test');
+    expect(url.pathname).toBe(`/inventory/shipments/${outbound.id}`);
+    const { pageParamsWithContext } = await import('@/server/page-context');
+    const params = Object.fromEntries(url.searchParams);
+    expect(await pageParamsWithContext(actor, params)).toEqual({ kind: 'valid', params: { from: 'home' } });
+    expect(await pageParamsWithContext(switched, params)).toEqual({ kind: 'rejected', params: {} });
+    const second = await portal(switched, [], undefined, [originPath]);
+    expect(second.home.querySelector(outboundQueue)).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'wrong origin', items: [incoming, outbound] },
+    { reason: 'no available move', items: [delivered, { ...outbound, status: 'UNKNOWN' }] },
+    { reason: 'invalid shipment ID', items: [{ ...outbound, id: '..' }] },
+  ])('omits the shortcut for $reason', async ({ items }) => {
+    const { callGateway } = await import('@/server/gateway');
+    jest.mocked(callGateway).mockResolvedValueOnce({ data: { items }, correlationId: 'shipments' });
+    const { home } = await portal(session(['SUPPLIER']), [], undefined, [originPath]);
+    expect(home.querySelector(outboundQueue)).toBeNull();
+  });
+
+  it('skips the read without operator access', async () => {
+    const [, reader] = switchingSessions();
+    const { home } = await portal(reader, []);
+    expect(home.querySelector('nav a[href="/inventory"]')).not.toBeNull();
+    expect(home.querySelector(outboundQueue)).toBeNull();
+    for (const actor of [session(['SUPPLIER', 'AUDITOR']), session(['SUPPLIER'], ['SYSTEM_ADMIN'])]) {
+      expect((await portal(actor, [])).home.querySelector(outboundQueue)).toBeNull();
+    }
+  });
+});
+
 describe('personal purchase reward history', () => {
   const person = { rasta_uid: 'USR-sample-reader' };
   const query = 'پاداش خرید';
@@ -827,8 +909,13 @@ it.each(['insurance', 'inventory'])(
   async (enabled) => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: [enabled] });
     const actor = session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER']);
-    const { entries, home } = await portal(actor, []);
     const inventory = enabled === 'inventory';
+    if (inventory) {
+      const { callGateway } = await import('@/server/gateway');
+      jest.mocked(callGateway).mockResolvedValueOnce({ data: { items: [] }, correlationId: 'shipments' });
+    }
+    const { entries, home } = await portal(actor, [], undefined, inventory ? [originPath] : []);
+    expect(home.querySelector(outboundQueue)).toBeNull();
     const excluded = [
       'drivers', 'usage', 'maintenance', 'fleet-insights', 'projects', 'tenders',
       'contracts', 'suppliers', 'wallet', 'transactions', 'settlements', 'returns', 'rewards',
