@@ -37,6 +37,11 @@ export const dynamic = 'force-dynamic';
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
 const PATH = '/wallet/reconciliation';
 const DETAIL_HEADING = 'refund-detail';
+const PROVIDER_CLAIM: Record<RefundDetail['proposals'][number]['providerOutcome'], string> = {
+  REFUNDED: 'ارائه‌دهنده وجه را بازپرداخت کرده است',
+  DECLINED: 'ارائه‌دهنده درخواست بازپرداخت را رد کرده است',
+  NOT_REACHED: 'درخواست بازپرداخت به ارائه‌دهنده نرسیده است',
+};
 
 function LocalTime({ instant }: { instant: string }): JSX.Element {
   return <time dateTime={instant}>{formatJalaliDateTime(instant)}</time>;
@@ -66,16 +71,24 @@ function ReconciliationHistory({
           : 'فقط پیشنهادهای این نوبت ارجاع نمایش داده می‌شوند.'
       }
     >
+      {detail.proposals.length > 0 && (
+        <p className="text-sm">
+          نتیجهٔ گزارش‌شده بر پایهٔ شواهد هر پیشنهاد است و به معنی تأیید تسویه نیست.
+        </p>
+      )}
       {detail.proposals.length === 0 ? (
         <p>برای این نوبت ارجاع پیشنهادی ثبت نشده است.</p>
       ) : (
         <ol className="divide-y divide-border text-sm">
-          {detail.proposals.map(({ status, proposedAt, decidedAt }, index) => (
+          {detail.proposals.map(({ status, providerOutcome, proposedAt, decidedAt }, index) => (
             <li key={index} className="flex flex-wrap items-center gap-3 py-3">
               <StatusBadge
                 status={status}
                 label={status === 'PENDING_APPROVAL' ? 'در انتظار تأیید' : 'پیشنهاد رد شده'}
               />
+              <span className="font-medium">
+                طبق ادعای پیشنهاددهنده، {PROVIDER_CLAIM[providerOutcome]}.
+              </span>
               <span>
                 زمان پیشنهاد <LocalTime instant={proposedAt} />
               </span>

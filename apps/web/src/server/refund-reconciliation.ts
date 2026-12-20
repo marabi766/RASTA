@@ -135,6 +135,7 @@ export type RefundDetail = {
   } | null;
   proposals: {
     status: 'PENDING_APPROVAL' | 'REJECTED';
+    providerOutcome: Proposal['providerOutcome'];
     proposedAt: string;
     decidedAt: string | null;
   }[];
@@ -246,7 +247,7 @@ async function readDetail(
       if (entry.status === 'PENDING_APPROVAL') return malformed;
       continue;
     }
-    const { status, proposedAt, decidedAt } = entry;
+    const { status, providerOutcome, proposedAt, decidedAt } = entry;
     // Approval closes the task. Never present a mixed read as an open case.
     if (status === 'APPROVED') return { kind: 'STALE' };
     if (
@@ -261,7 +262,7 @@ async function readDetail(
     )
       return malformed;
     if (status === 'PENDING_APPROVAL') pending = entry;
-    proposals.push({ status, proposedAt, decidedAt });
+    proposals.push({ status, providerOutcome, proposedAt, decidedAt });
   }
   const actorId = resolverId(session);
   const rejection =

@@ -208,7 +208,7 @@ async function render(
   // Exclude the shared top bar's sign-out form.
   const html = renderToStaticMarkup(shell.props.children);
   if (!writable) expect(html).not.toMatch(/method="post"|formAction=|name="ticket"/i);
-  // Static select choices are public. No recorded outcome belongs in the markup.
+  // Only static select choices may contain wire codes. History uses localized claims.
   expect(html.replace(/<option value="(?:NOT_REACHED|REFUNDED|DECLINED)"/g, '')).not.toMatch(
     /private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i,
   );
@@ -311,11 +311,13 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
     requeues: [requeue],
     resolutions: [
       { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
-      rejected,
+      { ...rejected, providerOutcome: 'DECLINED' },
     ],
   };
   const open = await render(params);
   expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  expect(open).toContain('طبق ادعای پیشنهاددهنده، درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
+  expect(open).not.toContain('ارائه‌دهنده درخواست بازپرداخت را رد کرده است');
   expect(open).toContain(formatJalaliDateTime(requeue.createdAt));
   expect(open).not.toContain('پیشنهاد رد شده');
 
@@ -482,6 +484,35 @@ it('rejects a mismatched boundary and never treats an outage as an empty queue',
   expect(html).not.toMatch(/PAY-A|موردی برای رسیدگی وجود ندارد/);
 });
 
+it.each([
+  ['REFUNDED', 'ارائه‌دهنده وجه را بازپرداخت کرده است'],
+  ['DECLINED', 'ارائه‌دهنده درخواست بازپرداخت را رد کرده است'],
+  ['NOT_REACHED', 'درخواست بازپرداخت به ارائه‌دهنده نرسیده است'],
+] as const)(
+  'presents %s only as a claim for either proposal status',
+  async (providerOutcome, label) => {
+    const queue = await render();
+    expect(queue).not.toContain('طبق ادعای پیشنهاددهنده');
+    const params = selected(queue);
+    for (const [entry, badge] of [
+      [pending, 'در انتظار تأیید'],
+      [rejected, 'پیشنهاد رد شده'],
+    ] as const) {
+      const { status, proposedAt, decidedAt } = entry;
+      detailResponse = { ...detail(), resolutions: [{ ...entry, providerOutcome }] };
+      const result = await fetchRefundQueue(actor, { kind: 'valid', params });
+      expect(result.kind === 'OK' && result.detail?.proposals).toEqual([
+        { status, providerOutcome, proposedAt, decidedAt },
+      ]);
+      const html = await render(params, entry === rejected);
+      expect(html).toContain('به معنی تأیید تسویه نیست');
+      const rows = html.match(/<li\b[^>]*>.*?<\/li>/gs)?.filter((row) => row.includes(badge));
+      expect(rows).toHaveLength(1);
+      expect(rows?.[0]).toContain(`طبق ادعای پیشنهاددهنده، ${label}.`);
+    }
+  },
+);
+
 it('rereads the credited refund and its current proposals on every open', async () => {
   const params = selected(await render());
   const open = await render(params);
@@ -497,9 +528,20 @@ it('rereads the credited refund and its current proposals on every open', async 
     ...detail(),
     resolutions: [
       { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: later },
-      rejected,
-      { ...rejected, id: 'PRR_' + '3'.repeat(26), taskId: 'PRT_PAY-OLD' },
-      { ...rejected, id: 'PRR_' + '4'.repeat(26), proposedAt: older, decidedAt: older },
+      { ...rejected, providerOutcome: 'DECLINED' },
+      {
+        ...rejected,
+        id: 'PRR_' + '3'.repeat(26),
+        taskId: 'PRT_PAY-OLD',
+        providerOutcome: 'REFUNDED',
+      },
+      {
+        ...rejected,
+        id: 'PRR_' + '4'.repeat(26),
+        proposedAt: older,
+        decidedAt: older,
+        providerOutcome: 'REFUNDED',
+      },
     ],
     requeues: [requeue],
   };
@@ -507,6 +549,9 @@ it('rereads the credited refund and its current proposals on every open', async 
   expect(reread).toContain(formatJalaliDateTime(later));
   expect(reread).toContain(formatJalaliDateTime(decidedAt));
   expect(reread.match(/پیشنهاد رد شده/g)).toHaveLength(1);
+  expect(reread).toContain('ارائه‌دهنده درخواست بازپرداخت را رد کرده است');
+  expect(reread).toContain('درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
+  expect(reread).not.toContain('ارائه‌دهنده وجه را بازپرداخت کرده است');
   expect(reread).not.toContain(formatJalaliDateTime(older));
   expect(requests.map(({ url }) => url.pathname)).toEqual([
     QUEUE,
@@ -560,6 +605,7 @@ it('cannot carry visible requeues into another organization even with a fresh co
     const html = await render({ ...params, ctx });
     expect(html).toContain('دیگر معتبر نیست');
     expect(detailTimes(html)).toEqual([]);
+    expect(html).not.toContain('طبق ادعای پیشنهاددهنده');
     expect(html).not.toContain(formatJalaliDateTime(requeue.createdAt));
   }
   expect(requests).toHaveLength(count);
@@ -625,7 +671,9 @@ it('never looks up a removed, replaced or re-escalated selection by its former p
     [{ ...items[0], escalatedAt: proposedAt }],
   ]) {
     response = { ...empty, items: current };
-    expect(await render(params)).toContain('دیگر معتبر نیست');
+    const html = await render(params);
+    expect(html).toContain('دیگر معتبر نیست');
+    expect(html).not.toContain('طبق ادعای پیشنهاددهنده');
     expect(requests.at(-1)?.url.pathname).toBe(QUEUE);
   }
   expect(requests).toHaveLength(5);
@@ -652,7 +700,7 @@ it.each([
   detailResponse = { ...detail(), ...change };
   const html = await render(params);
   expect(html).toContain('دیگر معتبر نیست');
-  expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|name="cursor"/);
+  expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|name="cursor"|طبق ادعای پیشنهاددهنده/);
 });
 
 it.each([
@@ -670,6 +718,8 @@ it.each([
 
 it.each([
   [pending, pending],
+  [{ ...pending, providerOutcome: 'private-invalid' }],
+  [pending, { ...rejected, id: 'PRR_' + '2'.repeat(26), providerOutcome: null }],
   [{ ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T07:00:00.000Z' }, pending],
   [{ ...pending, decisionReason: 'private-reason' }],
   [{ ...pending, proposedBy: ' ' }],
@@ -683,7 +733,7 @@ it.each([
   detailResponse = { ...detail(), resolutions };
   const html = await render(params);
   expect(html).toContain('CONTRACT_MISMATCH');
-  expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها/);
+  expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|طبق ادعای پیشنهاددهنده/);
 });
 
 it.each([
@@ -696,7 +746,9 @@ it.each([
   detailStatus = code;
   const html = await render(params);
   expect(html).toContain(message);
-  expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|name="cursor"|حالت نمایشی/);
+  expect(html).not.toMatch(
+    /PAY-|سابقهٔ پیشنهادها|name="cursor"|حالت نمایشی|طبق ادعای پیشنهاددهنده/,
+  );
   expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
 });
 
@@ -737,6 +789,16 @@ describe('admin requeue', () => {
     form.set('confirm', 'requeue');
     return form;
   }
+
+  it('withholds requeue if the displayed claim changes on the same rejection', async () => {
+    detailResponse = { ...detail(), resolutions: [rejected] };
+    const form = decisionForm(await render(selected(await render()), true));
+    form.set('reason', reason);
+    form.set('confirm', 'requeue');
+    detailResponse = { ...detail(), resolutions: [{ ...rejected, providerOutcome: 'REFUNDED' }] };
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+  });
 
   it('rechecks the signed cursor and leaves the final authorization decision to economic', async () => {
     response = newerPage;
