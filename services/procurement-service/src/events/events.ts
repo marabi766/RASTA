@@ -4,6 +4,8 @@ import {
   ERROR_CODES,
   isoDateTime,
   organizationIdSchema,
+  PROCUREMENT_APPROVAL_EVENT_SCHEMAS,
+  PROCUREMENT_APPROVAL_EVENTS,
   PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   PROCUREMENT_QUOTATION_EVENTS,
   PROCUREMENT_RFQ_EVENT_SCHEMAS,
@@ -33,8 +35,8 @@ import { policyStatuses } from '../policy/policy.state-machine';
  * `QUOTATION_REVISED` (each a receipt-chain link, which audit-service's RFQ evidence consumer holds)
  * and `QUOTATION_WITHDRAWN` — from `events/procurement-quotation.ts`, keyed by the RFQ too.
  *
- * The payloads are defined here because this service owns them (ADR-032); the only cross-service
- * contract in `packages/contracts` is the audit trail.
+ * The approval request shares the RFQ stream. Its evidence contract lives in
+ * `events/procurement-approval.ts` and identifies the request by approvalId.
  *
  * ## What these payloads never carry
  *
@@ -54,6 +56,7 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_CANCELLED: 'AGGREGATION_CANCELLED',
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
   PURCHASE_ORDER_POLICY_CHANGED: 'PURCHASE_ORDER_POLICY_CHANGED',
+  ...PROCUREMENT_APPROVAL_EVENTS,
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
   RFQ_ISSUE_DENIED: 'RFQ_ISSUE_DENIED',
@@ -248,6 +251,7 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
     hierarchyVersion: z.int().positive(),
     status: z.enum(policyStatuses),
   }),
+  ...PROCUREMENT_APPROVAL_EVENT_SCHEMAS,
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   RFQ_ISSUE_DENIED: z.strictObject({
