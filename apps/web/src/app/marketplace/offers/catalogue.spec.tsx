@@ -15,6 +15,7 @@ import { fetchOffers } from '@/server/marketplace';
 import { stampOffer } from '@/server/offer-stamp';
 import { mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
@@ -837,6 +838,146 @@ it('reopens only the published draft and returns to the original filters without
   expect(screen.queryByText('ویرایش پیشنهاد')).not.toBeInTheDocument();
   expect(screen.queryByText(formatMoney(price))).not.toBeInTheDocument();
   expect(screen.queryByText('بازگشت به فهرست پیشنهادها')).not.toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+const continueLabel = 'ادامهٔ جست‌وجوی پیشنهاد ذخیره‌شده';
+
+async function openContinuation(): Promise<{
+  view: ReturnType<typeof render>;
+  next: Record<string, string>;
+  published: SellerOffer;
+}> {
+  const filters = { status: 'DRAFT', offerQ: draftSearch, productId: saved.productId };
+  const fields = await openDraft(filters);
+  const published = { ...saved, revision: '2026-10-20T12:00:00.001Z' };
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(published));
+  const { saved: focus } = await confirmedFilters(fields, filters);
+  const reads = jest.mocked(callGateway).mockClear();
+  for (const id of ['OFR_5', 'OFR_4', 'OFR_3']) {
+    reads.mockResolvedValueOnce(response({ items: [{ ...published, id }], nextCursor: id }));
+  }
+  const view = render(await sellerPage(boundQuery(seller, { focus })));
+  const path = '/v1/offers?q=OFR_1&productId=PRD_B';
+  expect(reads.mock.calls.map(([request]) => request.path)).toEqual([
+    path,
+    path + '&cursor=OFR_5',
+    path + '&cursor=OFR_4',
+  ]);
+  expect(screen.queryByText('نمایش پیشنهاد ذخیره‌شده ممکن نشد')).not.toBeInTheDocument();
+  expect(screen.queryByText(/OFR_|ویرایش پیشنهاد|درخواست شما ثبت شد/)).not.toBeInTheDocument();
+  expect(screen.queryByText(formatMoney(price))).not.toBeInTheDocument();
+  expect(offerLink('بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(seller, filters));
+  const next = offerLink(continueLabel);
+  expect(next).toEqual(boundQuery(seller, { focus, resume: expect.any(String) }));
+  expect(JSON.parse(Buffer.from(next.resume!.split('.')[0]!, 'base64url').toString())).toEqual({
+    offerId: published.id,
+    productId: published.productId,
+    cursor: 'OFR_3',
+    exp: expect.any(Number),
+  });
+  return { view, next, published };
+}
+
+it('resumes on page four and shows only the exact publication without republishing', async () => {
+  const { view, next, published } = await openContinuation();
+  const reads = jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(
+      response({
+        items: [{ ...published, id: 'OFR_2' }, published],
+        nextCursor: published.id,
+      }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(
+    await sellerPage({
+      ...next,
+      cursor: 'OFR_9',
+      offerQ: 'OFR_2',
+      productId: first.id,
+      status: 'DRAFT',
+    }),
+  );
+  expect(reads.mock.calls[3]![0]).toMatchObject({
+    path: '/v1/offers?q=OFR_1&productId=PRD_B&cursor=OFR_3',
+    credential: { organizationId: seller.organizationId },
+  });
+  expect(reads).toHaveBeenCalledTimes(5);
+  expect(screen.getByText(saved.id)).toBeInTheDocument();
+  expect(screen.getAllByText('ویرایش پیشنهاد')).toHaveLength(1);
+  expect(screen.queryByText(/OFR_2|درخواست شما ثبت شد/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: continueLabel })).not.toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('ends the resumed search only after exhausting the remaining results', async () => {
+  const { view, next } = await openContinuation();
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [{ ...saved, id: 'OFR_2' }], nextCursor: null }));
+  view.rerender(await sellerPage(next));
+  expect(screen.getByText('این پیشنهاد در نتایج فعلی پیدا نشد.')).toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: continueLabel })).not.toBeInTheDocument();
+  expect(screen.queryByText(/OFR_|ویرایش پیشنهاد/)).not.toBeInTheDocument();
+  expect(callGateway).toHaveBeenCalledTimes(4);
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('offers a read-only restart when the resumed anchor is stale', async () => {
+  const { view, next } = await openContinuation();
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(400, 'test-stale'));
+  view.rerender(await sellerPage(next));
+  expect(offerLink('جست‌وجو از ابتدا')).toEqual(boundQuery(seller, { focus: next.focus }));
+  expect(screen.queryByRole('link', { name: continueLabel })).not.toBeInTheDocument();
+  expect(callGateway).toHaveBeenCalledTimes(4);
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('rejects altered, ambiguous or transplanted continuations before reading', async () => {
+  const { view, next } = await openContinuation();
+  const target = { offerId: saved.id, productId: saved.productId, filters: {} };
+  for (const params of [
+    { resume: next.resume },
+    { ...next, resume: next.resume + 'x' },
+    { ...next, resume: [next.resume!, next.resume!] },
+    { ...next, resume: next.focus },
+    { ...next, focus: signPayload(seller, 'seller-offer-link', target, -1) },
+    ...[{ offerId: 'OFR_9' }, { productId: first.id }].map((change) => ({
+      ...next,
+      focus: signPayload(seller, 'seller-offer-link', { ...target, ...change }, 60),
+    })),
+  ]) {
+    view.rerender(await sellerPage(boundQuery(seller, params)));
+    expect(screen.queryByText('بازگشت به فهرست پیشنهادها')).not.toBeInTheDocument();
+  }
+  expect(callGateway).toHaveBeenCalledTimes(3);
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('rejects a previous organization’s continuation even beside a valid new focus', async () => {
+  const { view, next } = await openContinuation();
+  const other = {
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const focus = signPayload(
+    other,
+    'seller-offer-link',
+    {
+      offerId: saved.id,
+      productId: saved.productId,
+      filters: {},
+    },
+    60,
+  );
+  view.rerender(await sellerPage(boundQuery(other, { ...next, focus })));
+  expect(screen.queryByText(/OFR_|ویرایش پیشنهاد/)).not.toBeInTheDocument();
+  expect(screen.queryByText(formatMoney(price))).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: continueLabel })).not.toBeInTheDocument();
+  expect(callGateway).toHaveBeenCalledTimes(3);
   expect(callGatewayWrite).toHaveBeenCalledTimes(1);
 });
 
