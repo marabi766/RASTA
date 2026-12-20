@@ -68,14 +68,15 @@ function ReconciliationHistory({
       description={
         awaitingReview
           ? 'برای دیدن سابقهٔ پیشنهادها، همهٔ بازپرداخت‌ها را انتخاب کنید و جزئیات پرداخت را باز کنید.'
-          : 'فقط پیشنهادهای این نوبت ارجاع نمایش داده می‌شوند.'
+          : 'اقدام‌های این صفحه فقط برای نوبت فعلی ارجاع هستند.'
       }
     >
-      {detail.proposals.length > 0 && (
+      {(detail.proposals.length > 0 || detail.earlierRejections.length > 0) && (
         <p className="text-sm">
           نتیجهٔ گزارش‌شده بر پایهٔ شواهد هر پیشنهاد است و به معنی تأیید تسویه نیست.
         </p>
       )}
+      {!awaitingReview && <h3 className="font-semibold">پیشنهادهای نوبت فعلی</h3>}
       {detail.proposals.length === 0 ? (
         <p>برای این نوبت ارجاع پیشنهادی ثبت نشده است.</p>
       ) : (
@@ -101,6 +102,22 @@ function ReconciliationHistory({
           ))}
         </ol>
       )}
+      {action}
+      {detail.earlierRejections.length > 0 && (
+        <div className="space-y-2 border-t border-border pt-3 text-sm">
+          <h3 className="font-semibold">پیشنهادهای ردشده در ارجاع‌های قبلی</h3>
+          <ol className="divide-y divide-border">
+            {detail.earlierRejections.map(({ providerOutcome, decidedAt }, index) => (
+              <li key={index} className="flex flex-wrap items-center gap-3 py-3">
+                <span>طبق ادعای پیشنهاددهنده، {PROVIDER_CLAIM[providerOutcome]}.</span>
+                <span>
+                  زمان تصمیم <LocalTime instant={decidedAt} />
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
       <div className="space-y-2 border-t border-border pt-3 text-sm">
         <h3 className="font-semibold">سابقهٔ بازگشت به صف بررسی</h3>
         {detail.requeuedAt.length === 0 ? (
@@ -121,7 +138,6 @@ function ReconciliationHistory({
           </>
         )}
       </div>
-      {action}
     </Section>
   );
 }

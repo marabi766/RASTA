@@ -137,6 +137,10 @@ export type RefundDetail = {
     pendingDigest: string | null;
   } | null;
   requeuedAt: string[];
+  earlierRejections: {
+    providerOutcome: Proposal['providerOutcome'];
+    decidedAt: string;
+  }[];
   rejection: { resolutionId: string; baseline: string; submissionId: string } | null;
   requeue: {
     id: string;
@@ -248,7 +252,9 @@ async function readDetail(
   }
   requeuedAt.sort((a, b) => Date.parse(b) - Date.parse(a));
 
-  // Proposals belong to the current escalation only.
+  // Keep previous decisions out of the current proposal list and all action targets.
+  const earlierRejections: RefundDetail['earlierRejections'] = [];
+  const requeueTimes = requeuedAt.map((instant) => Date.parse(instant));
   const proposals: RefundDetail['proposals'] = [];
   let pending: Proposal | undefined;
   const seen = new Set<string>();
@@ -256,13 +262,31 @@ async function readDetail(
     if (entry.paymentIntentId !== paymentIntentId || seen.has(entry.id)) return malformed;
     seen.add(entry.id);
     if (entry.taskId !== row.id) continue;
-    if (Date.parse(entry.proposedAt) < since) {
-      if (entry.status === 'PENDING_APPROVAL') return malformed;
-      continue;
-    }
     const { status, providerOutcome, proposedAt, decidedAt } = entry;
     // Approval closes the task. Never present a mixed read as an open case.
     if (status === 'APPROVED') return { kind: 'STALE' };
+    const proposed = Date.parse(proposedAt);
+    if (proposed < created) return malformed;
+    if (proposed < since) {
+      // Requeue requires the pending decision to have closed. In descending
+      // history the last matching requeue is the first one after this proposal.
+      const boundary = requeueTimes.findLast((time) => time >= proposed);
+      if (
+        status !== 'REJECTED' ||
+        !entry.fourEyes ||
+        !entry.proposedBy.trim() ||
+        !entry.decidedBy?.trim() ||
+        entry.decidedBy.trim() === entry.proposedBy.trim() ||
+        !entry.decisionReason?.trim() ||
+        !decidedAt ||
+        Date.parse(decidedAt) < proposed ||
+        boundary === undefined ||
+        Date.parse(decidedAt) > boundary
+      )
+        return malformed;
+      earlierRejections.push({ providerOutcome, decidedAt });
+      continue;
+    }
     if (
       status === 'PENDING_APPROVAL'
         ? decidedAt !== null ||
@@ -271,12 +295,13 @@ async function readDetail(
           !entry.proposedBy.trim() ||
           !entry.fourEyes ||
           proposals.length > 0
-        : !decidedAt || !entry.decidedBy || Date.parse(decidedAt) < Date.parse(proposedAt)
+        : !decidedAt || !entry.decidedBy || Date.parse(decidedAt) < proposed
     )
       return malformed;
     if (status === 'PENDING_APPROVAL') pending = entry;
     proposals.push({ status, providerOutcome, proposedAt, decidedAt });
   }
+  earlierRejections.sort((a, b) => Date.parse(b.decidedAt) - Date.parse(a.decidedAt));
   const actorId = resolverId(session);
   const rejection =
     pending && actorId && pending.proposedBy !== actorId
@@ -336,7 +361,15 @@ async function readDetail(
       : null;
   return {
     kind: 'OK',
-    detail: { paymentIntentId, proposals, requeuedAt, requeue, rejection, proposalTarget },
+    detail: {
+      paymentIntentId,
+      proposals,
+      earlierRejections,
+      requeuedAt,
+      requeue,
+      rejection,
+      proposalTarget,
+    },
   };
 }
 
@@ -403,7 +436,7 @@ export async function fetchRefundQueue(
       if (awaitingReview) {
         const proposals = detail.proposals.filter((entry) => entry.status === 'PENDING_APPROVAL');
         if (!proposals.length) return { kind: 'STALE' };
-        detail = { ...detail, proposals };
+        detail = { ...detail, proposals, earlierRejections: [] };
       }
     }
     return {
